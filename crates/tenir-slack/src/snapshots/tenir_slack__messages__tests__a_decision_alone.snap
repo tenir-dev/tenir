@@ -1,0 +1,62 @@
+---
+source: crates/tenir-slack/src/messages.rs
+expression: "shown(&matter(&decision, false))"
+---
+Decision for ops · cluster lab
+About growth/release-notes.
+Add the host to growth's reach, or keep the reach as it is?
+• Add the host. Every growth workload could then reach that host.
+• Keep the reach. The run keeps failing at the refused call.
+Until it is answered: Runs continue at 2Gi.
+Since 2026-11-20 07:12 UTC · https://github.com/example/record/pull/31
+---
+[
+  {
+    "text": {
+      "text": "*Decision for ops* · cluster lab",
+      "type": "mrkdwn",
+      "verbatim": true
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "About growth/release-notes.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "Add the host to growth's reach, or keep the reach as it is?\n• Add the host. Every growth workload could then reach that host.\n• Keep the reach. The run keeps failing at the refused call.\nUntil it is answered: Runs continue at 2Gi.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "elements": [
+      {
+        "action_id": "open",
+        "text": {
+          "text": "Open on GitHub",
+          "type": "plain_text"
+        },
+        "type": "button",
+        "url": "https://github.com/example/record/pull/31"
+      }
+    ],
+    "type": "actions"
+  },
+  {
+    "elements": [
+      {
+        "text": "Since <!date^1795158724^{date_short_pretty} at {time}|2026-11-20 07:12 UTC>",
+        "type": "mrkdwn",
+        "verbatim": true
+      }
+    ],
+    "type": "context"
+  }
+]

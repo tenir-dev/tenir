@@ -1,0 +1,132 @@
+---
+source: crates/tenir-slack/src/messages.rs
+expression: "shown(&matter(&unmet(), true))"
+---
+growth/release-notes is unmet · cluster lab
+Its 07:00 run called hosts.example.com. Growth's reach does not list that host, so the call was refused.
+Likely cause: The version accepted yesterday calls a host the one before did not.
+The last accepted version keeps running.
+Decision for ops
+Add the host to growth's reach, or keep the reach as it is?
+• Add the host. Every growth workload could then reach that host.
+• Keep the reach. The run keeps failing at the refused call.
+Since 2026-11-20 07:12 UTC · https://github.com/example/record/pull/31
+---
+[
+  {
+    "text": {
+      "text": "*growth/release-notes is unmet* · cluster lab",
+      "type": "mrkdwn",
+      "verbatim": true
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "Its 07:00 run called hosts.example.com. Growth's reach does not list that host, so the call was refused.\nLikely cause: The version accepted yesterday calls a host the one before did not.\nThe last accepted version keeps running.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "text": "*Decision for ops*",
+      "type": "mrkdwn",
+      "verbatim": true
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "Add the host to growth's reach, or keep the reach as it is?\n• Add the host. Every growth workload could then reach that host.\n• Keep the reach. The run keeps failing at the refused call.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "elements": [
+      {
+        "action_id": "decide.0",
+        "confirm": {
+          "confirm": {
+            "text": "Answer",
+            "type": "plain_text"
+          },
+          "deny": {
+            "text": "Cancel",
+            "type": "plain_text"
+          },
+          "text": {
+            "emoji": false,
+            "text": "Add the host. Every growth workload could then reach that host.",
+            "type": "plain_text"
+          },
+          "title": {
+            "emoji": false,
+            "text": "Answer for ops?",
+            "type": "plain_text"
+          }
+        },
+        "text": {
+          "emoji": false,
+          "text": "Add the host",
+          "type": "plain_text"
+        },
+        "type": "button",
+        "value": "20261120t071204-release-notes-host allow-host"
+      },
+      {
+        "action_id": "decide.1",
+        "confirm": {
+          "confirm": {
+            "text": "Answer",
+            "type": "plain_text"
+          },
+          "deny": {
+            "text": "Cancel",
+            "type": "plain_text"
+          },
+          "text": {
+            "emoji": false,
+            "text": "Keep the reach. The run keeps failing at the refused call.",
+            "type": "plain_text"
+          },
+          "title": {
+            "emoji": false,
+            "text": "Answer for ops?",
+            "type": "plain_text"
+          }
+        },
+        "text": {
+          "emoji": false,
+          "text": "Keep the reach",
+          "type": "plain_text"
+        },
+        "type": "button",
+        "value": "20261120t071204-release-notes-host refuse"
+      },
+      {
+        "action_id": "open",
+        "text": {
+          "text": "Open on GitHub",
+          "type": "plain_text"
+        },
+        "type": "button",
+        "url": "https://github.com/example/record/pull/31"
+      }
+    ],
+    "type": "actions"
+  },
+  {
+    "elements": [
+      {
+        "text": "Since <!date^1795158724^{date_short_pretty} at {time}|2026-11-20 07:12 UTC>",
+        "type": "mrkdwn",
+        "verbatim": true
+      }
+    ],
+    "type": "context"
+  }
+]

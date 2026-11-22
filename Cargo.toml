@@ -53,12 +53,14 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml = "1.2.1"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 tower = "0.5.3"
 wiremock = "0.6.5"
 
 tenir-api = { path = "crates/tenir-api" }
 tenir-ax = { path = "crates/tenir-ax" }
 tenir-charter = { path = "crates/tenir-charter" }
+tenir-chat = { path = "crates/tenir-chat" }
 tenir-cluster = { path = "crates/tenir-cluster" }
 tenir-engine = { path = "crates/tenir-engine" }
 tenir-githost = { path = "crates/tenir-githost" }
