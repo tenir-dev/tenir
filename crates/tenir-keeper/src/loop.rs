@@ -97,6 +97,9 @@ pub async fn run<H, S, G, C, L, F>(
         if let Some(views) = keeper.last_views() {
             shared.record_views(views).await;
         }
+        if let Some(record) = keeper.last_record() {
+            shared.record_snapshot(record).await;
+        }
     }
 }
 
@@ -257,6 +260,19 @@ pub async fn serve_engine(
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(listener, crate::engine_jobs::router(pending))
+        .with_graceful_shutdown(stop)
+        .await
+}
+
+/// Serves `app` on `address`: the engine's port, where the engine jobs'
+/// endpoints and the agent's questions listen apart from the rest.
+pub async fn serve_router(
+    address: SocketAddr,
+    app: Router,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    axum::serve(listener, app)
         .with_graceful_shutdown(stop)
         .await
 }

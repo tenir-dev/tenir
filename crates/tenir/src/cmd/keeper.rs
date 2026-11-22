@@ -41,6 +41,14 @@ pub struct Keeper {
     /// engine Job's pod may reach this port of the keeper and no other.
     #[arg(long, env = "TENIR_ENGINE_LISTEN", default_value = "0.0.0.0:8081")]
     pub engine_listen: SocketAddr,
+    /// The token of the agent that answers in Slack, from a mounted Secret.
+    /// Without it, the agent's questions on the engine's port are refused.
+    #[arg(
+        long,
+        env = "TENIR_AGENT_TOKEN_FILE",
+        default_value = "/var/run/secrets/tenir/agent/token"
+    )]
+    pub agent_token_file: PathBuf,
     /// Where the keeper keeps its working copy of the record.
     #[arg(long, env = "TENIR_WORKDIR", default_value = "/var/lib/tenir/record")]
     pub workdir: PathBuf,
@@ -304,13 +312,27 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
             });
             pending
         });
+        let agent_token = std::fs::read_to_string(&args.agent_token_file)
+            .ok()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        let look = tenir_keeper::look::Look {
+            shared: shared.clone(),
+            client: Some(reader.read_only_client()),
+            runs: Some(runs.clone()),
+            token: agent_token.as_deref().map(tenir_keeper::look::digest),
+        };
         let server = tokio::spawn(serve_with(args.listen, shared.clone(), Some(runs), async {
             let _ = tokio::signal::ctrl_c().await;
         }));
-        if let Some(pending) = engine {
+        if engine.is_some() || look.token.is_some() {
             let listen = args.engine_listen;
+            let mut app = tenir_keeper::look::router(look);
+            if let Some(pending) = engine {
+                app = app.merge(tenir_keeper::engine_jobs::router(pending));
+            }
             tokio::spawn(async move {
-                if let Err(e) = tenir_keeper::r#loop::serve_engine(listen, pending, async {
+                if let Err(e) = tenir_keeper::r#loop::serve_router(listen, app, async {
                     let _ = tokio::signal::ctrl_c().await;
                 })
                 .await

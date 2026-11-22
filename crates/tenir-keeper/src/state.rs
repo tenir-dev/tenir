@@ -147,6 +147,9 @@ pub struct Report {
     /// The charter's slack entry, when it has one.
     #[serde(skip)]
     pub slack: Option<tenir_record::charter::Slack>,
+    /// The record as the last tick read it.
+    #[serde(skip)]
+    pub record: Option<Arc<tenir_record::Snapshot>>,
 }
 
 /// What a tick saw of the workloads and the platform.
@@ -225,10 +228,15 @@ impl Shared {
             changelog: Vec::new(),
             matters: Vec::new(),
             slack: None,
+            record: None,
         })))
     }
 
     /// Keeps what the last tick saw of the workloads and the platform.
+    pub async fn record_snapshot(&self, record: Arc<tenir_record::Snapshot>) {
+        self.0.write().await.record = Some(record);
+    }
+
     pub async fn record_views(&self, views: Views) {
         let mut report = self.0.write().await;
         report.components = views.components;

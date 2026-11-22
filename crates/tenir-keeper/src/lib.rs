@@ -22,6 +22,7 @@ pub mod engine_jobs;
 pub mod evidence;
 pub mod execute;
 pub mod expiry;
+pub mod look;
 pub mod r#loop;
 pub mod materialise;
 pub mod matters;
@@ -166,6 +167,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// again on main's head.
     catching_up: Mutex<Option<ChangeStatus>>,
     views: Mutex<Option<state::Views>>,
+    /// The record as the last tick read it.
+    record: Mutex<Option<Arc<Snapshot>>>,
     /// Tries declarations and drafts them, when set.
     pub trials: Option<Arc<dyn trial::Trials>>,
     /// Runs placed workloads' scenarios, when set.
@@ -227,6 +230,7 @@ impl<H, S> Keeper<H, S> {
             picked_up: Mutex::new(Vec::new()),
             catching_up: Mutex::new(None),
             views: Mutex::new(None),
+            record: Mutex::new(None),
             trials: None,
             scenarios: None,
             run_checks: None,
@@ -262,6 +266,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             picked_up: Mutex::new(Vec::new()),
             catching_up: Mutex::new(None),
             views: Mutex::new(None),
+            record: Mutex::new(None),
             trials: self.trials,
             scenarios: self.scenarios,
             run_checks: self.run_checks,
@@ -432,6 +437,11 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
     /// What the last tick saw of the workloads and the platform, once.
     pub fn last_views(&self) -> Option<state::Views> {
         self.views.lock().ok().and_then(|mut v| v.take())
+    }
+
+    /// The record as the last tick read it, once.
+    pub fn last_record(&self) -> Option<Arc<Snapshot>> {
+        self.record.lock().ok().and_then(|mut r| r.take())
     }
 
     pub fn picked_up(&self) -> Vec<declare::PickedUp> {
@@ -1522,6 +1532,9 @@ where
     /// The workloads' states and the platform's components, from the record
     /// at the head and the open pull requests that bring a workload's file.
     async fn observe(&self, record: &Snapshot) {
+        if let Ok(mut last) = self.record.lock() {
+            *last = Some(Arc::new(record.clone()));
+        }
         let Ok(changes) = self.host.all_open_changes().await else {
             return;
         };
