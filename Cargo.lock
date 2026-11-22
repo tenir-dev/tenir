@@ -3743,6 +3743,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tenir-chat",
  "tenir-secrets",
  "thiserror",
  "tokio",
