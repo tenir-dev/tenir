@@ -89,12 +89,24 @@ spec:
             - { name: ate-token, mountPath: /var/run/secrets/ateapi, readOnly: true }
             - { name: podidentity, mountPath: /run/podidentity.podcert.ate.dev, readOnly: true }
             - { name: servicedns-ca, mountPath: /run/servicedns-ca, readOnly: true }
+            # The tokens of the agent and of the Slack process, when the
+            # charter puts Tenir in Slack.
+            - { name: agent-token, mountPath: /var/run/secrets/tenir/agent, readOnly: true }
+            - { name: slack-token, mountPath: /var/run/secrets/tenir/slack-keeper, readOnly: true }
       volumes:
         - name: work
           emptyDir: {}
         - name: github-app
           secret:
             secretName: tenir-github-app
+            optional: true
+        - name: agent-token
+          secret:
+            secretName: tenir-agent
+            optional: true
+        - name: slack-token
+          secret:
+            secretName: tenir-slack-keeper
             optional: true
         - name: ate-token
           projected:

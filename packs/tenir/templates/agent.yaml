@@ -1,0 +1,128 @@
+{%- if slack %}
+# The agent that answers in Slack: it holds the model key, asks the keeper's
+# read-only questions on the engine's port, and answers the Slack process
+# alone. Its account has no rights on the cluster.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tenir-agent
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tenir-agent
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+spec:
+  selector:
+    app.kubernetes.io/name: tenir-agent
+  ports:
+    - { name: http, port: 8090, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tenir-agent
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/name: tenir-agent
+    app.kubernetes.io/managed-by: tenir
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tenir-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tenir-agent
+    spec:
+      serviceAccountName: tenir-agent
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: agent
+          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/aymensegni/tenir:{{ component.version[1:] }}{% endif %}
+          args: [agent]
+          env:
+            - { name: TENIR_KEEPER, value: "http://tenir-keeper:8081" }
+            - { name: TENIR_AGENT_TOKEN_FILE, value: /var/run/secrets/tenir/agent/token }
+            - { name: TENIR_AGENT_DOOR_FILE, value: /var/run/secrets/tenir/agent-door/token }
+            - name: TENIR_ENGINE_KEY
+              valueFrom: { secretKeyRef: { name: {{ params.agentModelSecret }}, key: key } }
+            - name: TENIR_ENGINE_MODEL
+              valueFrom: { secretKeyRef: { name: {{ params.agentModelSecret }}, key: model, optional: true } }
+            - name: TENIR_ENGINE_URL
+              valueFrom: { secretKeyRef: { name: {{ params.agentModelSecret }}, key: url, optional: true } }
+            - name: TENIR_ENGINE_PROVIDER
+              valueFrom: { secretKeyRef: { name: {{ params.agentModelSecret }}, key: provider, optional: true } }
+          ports:
+            - { containerPort: 8090, name: http }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: "1", memory: 256Mi }
+          volumeMounts:
+            - { name: agent, mountPath: /var/run/secrets/tenir/agent, readOnly: true }
+            - { name: door, mountPath: /var/run/secrets/tenir/agent-door, readOnly: true }
+      volumes:
+        - name: agent
+          secret: { secretName: tenir-agent }
+        - name: door
+          secret: { secretName: tenir-agent-door }
+---
+# Only the Slack process reaches the agent. The agent reaches the keeper's
+# engine port, the cluster's DNS, and the model over HTTPS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tenir-agent
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tenir-agent
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tenir-slack
+      ports:
+        - { protocol: TCP, port: 8090 }
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tenir-keeper
+      ports:
+        - { protocol: TCP, port: 8081 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8]
+      ports:
+        - { protocol: TCP, port: 443 }
+{%- endif %}

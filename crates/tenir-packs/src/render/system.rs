@@ -36,13 +36,24 @@ struct File {
     kept: Option<Vec<u8>>,
 }
 
+/// What the templates take from the charter.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Charted {
+    /// The Secrets that hold the crews' webhook addresses, as the charter
+    /// names them: the only Secrets the keeper reads.
+    pub webhooks: Vec<String>,
+    /// Whether the charter puts Tenir in Slack, so that its Slack process
+    /// and its agent run.
+    pub slack: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render(
     cluster: &Name,
     platform: &Platform,
     patches: &[(&RelPath, &LocalPatch)],
     registry: Option<&RegistryPath>,
-    webhooks: &[String],
+    charted: &Charted,
     packs: &Index,
     marks: &dyn Marks,
     committed: &dyn Fn(&RecordPath) -> Option<Vec<u8>>,
@@ -67,7 +78,7 @@ pub(super) fn render(
             continue;
         };
         let mut files = match component_files(
-            &env, cluster, component, pack, registry, webhooks, packs, committed,
+            &env, cluster, component, pack, registry, charted, packs, committed,
         ) {
             Ok(files) => files,
             Err(found) => {
@@ -185,7 +196,7 @@ fn component_files(
     component: &Component,
     pack: &Pack,
     registry: Option<&RegistryPath>,
-    webhooks: &[String],
+    charted: &Charted,
     packs: &Index,
     committed: &dyn Fn(&RecordPath) -> Option<Vec<u8>>,
 ) -> Result<Vec<File>, Vec<RenderError>> {
@@ -203,7 +214,7 @@ fn component_files(
     let (steps, keep) =
         steps(component, pack).map_err(|message| vec![RenderError::new("", message)])?;
     let context = minijinja::Value::from(Serde(context(
-        cluster, component, pack, version, registry, webhooks,
+        cluster, component, pack, version, registry, charted,
     )?));
     let level = level(pack, packs, 0);
     let header = format!(
@@ -501,15 +512,14 @@ fn steps<'p>(component: &Component, pack: &'p Pack) -> Result<StepsAndKept<'p>, 
 /// What a template sees: the cluster, the component, the pack's images,
 /// pulled from the charter's registry when it names one, and the
 /// parameters, the pack's defaults overlaid with the platform file's values.
-/// `webhooks` are the Secrets that hold the crews' webhook addresses, as the
-/// charter names them: the only Secrets the keeper reads.
+/// `charted` is what the templates take from the charter.
 fn context(
     cluster: &Name,
     component: &Component,
     pack: &Pack,
     version: &str,
     registry: Option<&RegistryPath>,
-    webhooks: &[String],
+    charted: &Charted,
 ) -> Result<Value, Vec<RenderError>> {
     let mut params = Map::new();
     for parameter in &pack.parameters {
@@ -576,7 +586,8 @@ fn context(
         },
         "images": images,
         "params": params,
-        "webhooks": webhooks,
+        "webhooks": charted.webhooks,
+        "slack": charted.slack,
     }))
 }
 
@@ -593,7 +604,7 @@ pub(super) fn checks(
         pack,
         pack.pin.version(),
         registry,
-        &[],
+        &Charted::default(),
     )?));
     let env = environment();
     let invalid = |e: serde_json::Error| vec![RenderError::new("checks", e.to_string())];

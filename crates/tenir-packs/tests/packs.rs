@@ -527,6 +527,90 @@ fn the_keeper_reads_only_the_webhook_secrets_the_charter_names() {
     assert!(secrets(&role(without.into_bytes())).is_empty());
 }
 
+/// Tenir's Slack process and its agent run only when the charter puts
+/// Tenir in Slack. Neither account holds a right on the cluster, and each
+/// pod mounts only the Secrets it needs: the Slack process never the model
+/// key, the agent never a Slack token, and neither the GitHub App's key.
+#[test]
+fn the_slack_process_and_the_agent_run_only_where_the_charter_puts_tenir_in_slack() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let tenir = packs.get("tenir").expect("the tenir pack");
+    let charter = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/charters/valid/lab.yaml"),
+    )
+    .unwrap();
+    let platform = format!(
+        "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.4.0\ncomponents:\n  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git }}\n    reason: Tenir keeps this cluster.\n",
+        tenir.pin.version()
+    );
+    let tree = |charter: String| {
+        let (record, errors) = Snapshot::from_files(
+            [
+                ("charter/lab.yaml".to_owned(), charter.into_bytes()),
+                (
+                    "platform/lab/platform.yaml".to_owned(),
+                    platform.clone().into_bytes(),
+                ),
+            ]
+            .into(),
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+        render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap()
+    };
+    let without = tree(charter.clone());
+    for file in ["slack.yaml", "agent.yaml"] {
+        let path = format!("platform/lab/system/tenir/{file}");
+        assert!(
+            objects(&without, &path).is_empty(),
+            "{file} renders nothing without the slack entry"
+        );
+    }
+    let with = tree(format!("{charter}slack:\n  channels: [C0123456789]\n"));
+    let slack = objects(&with, "platform/lab/system/tenir/slack.yaml");
+    let agent = objects(&with, "platform/lab/system/tenir/agent.yaml");
+    let deployment = |objects: &[Value], name: &str| -> Value {
+        objects
+            .iter()
+            .find(|o| o["kind"] == "Deployment" && o["metadata"]["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("the Deployment {name}"))
+    };
+    let mounted = |deployment: &Value| -> String {
+        let spec = &deployment["spec"]["template"]["spec"];
+        format!("{} {}", spec["volumes"], spec["containers"][0]["env"])
+    };
+    let process = deployment(&slack, "tenir-slack");
+    let answering = deployment(&agent, "tenir-agent");
+    for (who, pod) in [("tenir-slack", &process), ("tenir-agent", &answering)] {
+        let spec = &pod["spec"]["template"]["spec"];
+        assert_eq!(spec["serviceAccountName"], who);
+        assert_eq!(spec["automountServiceAccountToken"], false, "{who}");
+    }
+    let process_sees = mounted(&process);
+    assert!(process_sees.contains("tenir-slack") && process_sees.contains("bot-token"));
+    assert!(
+        !process_sees.contains("tenir-agent-model"),
+        "the Slack process holds no model key"
+    );
+    assert!(!process_sees.contains("private-key"), "{process_sees}");
+    let agent_sees = mounted(&answering);
+    assert!(agent_sees.contains("tenir-agent-model"));
+    assert!(
+        !agent_sees.contains("bot-token") && !agent_sees.contains("\"tenir-slack\""),
+        "the agent holds no Slack token"
+    );
+    assert!(!agent_sees.contains("tenir-github-app"));
+    // No Role or binding gives either account a right.
+    for object in slack.iter().chain(&agent) {
+        if object["kind"] == "RoleBinding" || object["kind"] == "ClusterRoleBinding" {
+            let subject = object["subjects"][0]["name"].as_str().unwrap();
+            assert_ne!(subject, "tenir-slack");
+            assert_ne!(subject, "tenir-agent");
+        }
+    }
+}
+
 /// The keeper may create a run's Job in each team's runs namespace, and
 /// nothing else there: `tenir run` under its own account.
 #[test]

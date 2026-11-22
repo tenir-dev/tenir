@@ -49,6 +49,11 @@ parameters:
     from: keeper.registryEndpoints
     default: ""
     change: { class: reach, undo: revert }
+  # The Secret that holds the model key of the agent that answers in Slack,
+  # with `key` and optionally `model`, `url` and `provider`.
+  - name: agentModelSecret
+    default: tenir-agent-model
+    change: { class: reach, undo: revert }
   - name: gitopsEngine
     default: argo-cd
     change: { class: platform-swap, undo: revert }
@@ -60,7 +65,7 @@ steps:
     - id: keeper
       class: platform-install
       undo: revert
-      renders: [namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml]
+      renders: [namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml, slack.yaml, agent.yaml]
       checks: [keeper]
   # Tenir moves itself in two steps. The release it runs renders the first,
   # which changes only the keeper's image; the keeper restarts on the new
@@ -76,7 +81,7 @@ steps:
     - id: keeper
       class: platform-upgrade
       undo: restore
-      renders: [namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml]
+      renders: [namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml, slack.yaml, agent.yaml]
       checks: [keeper]
   remove:
     - id: keeper

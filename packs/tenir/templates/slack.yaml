@@ -1,0 +1,207 @@
+{%- if slack %}
+# Tenir in Slack: the Slack process, which holds the team's own Slack app's
+# two tokens and opens a socket to Slack from here, so that nothing in the
+# cluster is reachable from outside. Its account has no rights on the
+# cluster. Ops create the Secret tenir-slack, with bot-token and app-token,
+# from the app they created out of `tenir slack manifest`; no Secret of
+# theirs is rendered here, so a sync never overwrites one.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tenir-slack
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+automountServiceAccountToken: false
+---
+# The tokens the Slack process, the agent and the keeper know each other by:
+# random values made once in the cluster, and kept when they exist.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tenir-chat-tokens
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tenir-chat-tokens
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [tenir-agent, tenir-agent-door, tenir-slack-keeper]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tenir-chat-tokens
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tenir-chat-tokens
+subjects:
+  - kind: ServiceAccount
+    name: tenir-chat-tokens
+    namespace: {{ params.namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tenir-chat-tokens
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      serviceAccountName: tenir-chat-tokens
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+{%- for name in ["tenir-agent", "tenir-agent-door"] %}
+        - name: {{ name }}
+          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/aymensegni/tenir:{{ component.version[1:] }}{% endif %}
+          args: [ensure-secret, --namespace, {{ params.namespace }}, --name, {{ name }}, --key, token]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+{%- endfor %}
+      containers:
+        - name: tenir-slack-keeper
+          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/aymensegni/tenir:{{ component.version[1:] }}{% endif %}
+          args: [ensure-secret, --namespace, {{ params.namespace }}, --name, tenir-slack-keeper, --key, token]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tenir-slack
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/name: tenir-slack
+    app.kubernetes.io/managed-by: tenir
+spec:
+  # One socket: two would each answer every mention.
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tenir-slack
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tenir-slack
+    spec:
+      serviceAccountName: tenir-slack
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: slack
+          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/aymensegni/tenir:{{ component.version[1:] }}{% endif %}
+          args: [slack]
+          env:
+            - { name: TENIR_KEEPER, value: "http://tenir-keeper:8080" }
+            - { name: TENIR_AGENT, value: "http://tenir-agent:8090" }
+            - { name: TENIR_SLACK_TOKENS, value: /var/run/secrets/tenir/slack }
+            - { name: TENIR_SLACK_LEDGER, value: /var/lib/tenir/slack/ledger.json }
+            - name: TENIR_REPOSITORY
+              valueFrom: { configMapKeyRef: { name: tenir-keeper, key: TENIR_REPOSITORY } }
+            # The tenir app's client ID alone, for people who act in their
+            # own name: never its key.
+            - name: TENIR_GITHUB_CLIENT_ID
+              valueFrom: { secretKeyRef: { name: tenir-github-app, key: client-id, optional: true } }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits: { cpu: 500m, memory: 128Mi }
+          volumeMounts:
+            - { name: tokens, mountPath: /var/run/secrets/tenir/slack, readOnly: true }
+            - { name: ledger, mountPath: /var/lib/tenir/slack }
+      volumes:
+        - name: tokens
+          projected:
+            sources:
+              - secret:
+                  name: tenir-slack
+                  items:
+                    - { key: bot-token, path: bot-token }
+                    - { key: app-token, path: app-token }
+              - secret:
+                  name: tenir-slack-keeper
+                  items: [{ key: token, path: keeper-token }]
+              - secret:
+                  name: tenir-agent-door
+                  items: [{ key: token, path: agent-token }]
+        # Outlives a restart of the container, not of the pod: the open
+        # matters are then posted afresh.
+        - name: ledger
+          emptyDir: {}
+---
+# The Slack process reaches the keeper, the agent, the cluster's DNS, and
+# Slack and GitHub over HTTPS. Nothing reaches it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tenir-slack
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tenir-slack
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tenir-keeper
+      ports:
+        - { protocol: TCP, port: 8080 }
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tenir-agent
+      ports:
+        - { protocol: TCP, port: 8090 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8]
+      ports:
+        - { protocol: TCP, port: 443 }
+{%- endif %}

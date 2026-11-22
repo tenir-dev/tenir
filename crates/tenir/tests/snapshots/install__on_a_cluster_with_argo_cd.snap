@@ -411,6 +411,12 @@ spec:
         - mountPath: /run/servicedns-ca
           name: servicedns-ca
           readOnly: true
+        - mountPath: /var/run/secrets/tenir/agent
+          name: agent-token
+          readOnly: true
+        - mountPath: /var/run/secrets/tenir/slack-keeper
+          name: slack-token
+          readOnly: true
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -423,6 +429,14 @@ spec:
         secret:
           optional: true
           secretName: tenir-github-app
+      - name: agent-token
+        secret:
+          optional: true
+          secretName: tenir-agent
+      - name: slack-token
+        secret:
+          optional: true
+          secretName: tenir-slack-keeper
       - name: ate-token
         projected:
           sources:
