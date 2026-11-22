@@ -18,6 +18,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `people` | `People` | yes |  |
 | `pins` | list of `Pin` | no | Components that must stay where they are. |
 | `reach` | object | no | What each team's workloads may reach. |
+| `slack` | `Slack` | no | Tenir in Slack. Without it, Tenir is in no channel. |
 | `state` | `CharterState` | no | `held` stops every change from Tenir until ops sets `active` again. |
 | `version` | `Version` | yes |  |
 
@@ -149,6 +150,21 @@ One of: string.
 The sandboxes a workload may run in. This release uses gVisor only.
 
 One of: `gvisor`.
+
+### `Slack`
+
+Tenir in Slack, for a cluster whose team created Tenir's Slack app.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `actForPeople` | boolean | no | Whether a person who connected their account at the Git host may act from Slack, in their own name. Without it, Tenir only tells, answers and prepares there. |
+| `channels` | list of `SlackChannel` | yes | The channels Tenir speaks and answers in. Everyone in them reads what Tenir says about this cluster. |
+
+### `SlackChannel`
+
+A Slack channel's id such as C0123456789.
+
+One of: string.
 
 ### `Version`
 

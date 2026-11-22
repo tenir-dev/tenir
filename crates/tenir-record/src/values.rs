@@ -343,6 +343,44 @@ string_schema!(
     "A host name such as api.github.com."
 );
 
+/// A Slack channel by its id, such as `C0123456789`: what Slack shows in a
+/// channel's details, not the channel's name, which can change.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SlackChannel {
+    text: String,
+}
+
+impl SlackChannel {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let valid = (9..=21).contains(&text.len())
+            && text.starts_with(['C', 'G'])
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        if valid {
+            Ok(Self {
+                text: text.to_owned(),
+            })
+        } else {
+            Err(format!(
+                "{text:?} is not a Slack channel's id such as C0123456789: the id from the channel's details, not its name"
+            ))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+text_value!(SlackChannel);
+string_deserialize!(SlackChannel);
+string_schema!(
+    SlackChannel,
+    "^[CG][A-Z0-9]{8,20}$",
+    "A Slack channel's id such as C0123456789."
+);
+
 /// A login on the Git host, such as `alice`, or an app's bot such as
 /// `tenir[bot]`. Logins compare without regard to case, as GitHub's do.
 #[derive(Debug, Clone)]
