@@ -38,6 +38,9 @@ pub struct EngineJob {
     pub url: String,
     #[arg(long, env = "TENIR_ENGINE_MODEL")]
     pub model: String,
+    /// `openai` for any endpoint that speaks OpenAI's API, or `anthropic`.
+    #[arg(long, env = "TENIR_ENGINE_PROVIDER", default_value = "")]
+    pub provider: String,
 }
 
 /// The job's document, without the tag that names the job.
@@ -77,7 +80,8 @@ pub fn run(args: &EngineJob) -> anyhow::Result<ExitCode> {
             .json()
             .await
             .context("reading the job's evidence")?;
-        let engine = Adk::openai(&args.key, &args.url, &args.model)?;
+        let provider = tenir_engine::adk::Provider::parse(&args.provider)?;
+        let engine = Adk::with(provider, &args.key, &args.url, &args.model)?;
         let limits = Limits {
             turns: args.turns,
             tokens: args.tokens,

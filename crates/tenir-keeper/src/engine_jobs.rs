@@ -192,6 +192,8 @@ impl ClusterEngine {
                                 { "name": "TENIR_ENGINE_KEY", "valueFrom": secret("key") },
                                 { "name": "TENIR_ENGINE_URL", "valueFrom": secret("url") },
                                 { "name": "TENIR_ENGINE_MODEL", "valueFrom": secret("model") },
+                                { "name": "TENIR_ENGINE_PROVIDER", "valueFrom": { "secretKeyRef": {
+                                    "name": self.model_secret, "key": "provider", "optional": true } } },
                             ],
                             "securityContext": {
                                 "allowPrivilegeEscalation": false,

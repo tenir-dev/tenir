@@ -83,7 +83,7 @@ Each row is a call that the code makes. The part that makes it is named in the f
 | Keeper | AX | Creates and deletes gateways and workspaces: from `ax/`, and for trials; runs the canary task, trials' tasks and scenario runs; deletes the tasks that killed runs left behind | gRPC | A pod labelled as an AX client, in a namespace Tenir manages; AX checks nothing else |
 | Keeper | Agent Substrate's router | Runs a scenario's check command inside the scenario's task | gRPC over mutual TLS | Its pod certificate, which the router lists |
 | Keeper | The crews' webhooks | Posts one line and a link | HTTPS | The address in the Secret the charter's `notify` names |
-| Engine job | The model's endpoint | Sends its evidence, and gets back its answer | HTTPS, an OpenAI-compatible API | The key in the Secret that `--engine-model-secret` names |
+| Engine job | The model's endpoint | Sends its evidence, and gets back its answer | HTTPS, OpenAI's API or Anthropic's Messages API | The key in the Secret that `--engine-model-secret` names |
 | Wrap Job | Registries | Pulls the owner's image and AX's runner layer, and pushes the wrapped image to the charter's registry | OCI distribution, HTTPS | The Secret `tenir-registry-push` |
 | Run driver, trial | AX | Creates, resumes and deletes the run's task | gRPC | A pod labelled as an AX client |
 | Run driver, trial | Kubernetes API | Reads the worker pool's log, and writes the result onto its own Job | The Kubernetes API | `tenir-run-driver` of its team; `tenir-trial` for a trial |

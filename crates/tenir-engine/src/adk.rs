@@ -36,7 +36,74 @@ pub struct Adk {
     model: Arc<dyn Llm>,
 }
 
+/// Where the engine's model is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    /// Any endpoint that speaks OpenAI's chat completions.
+    OpenAiCompatible,
+    /// Anthropic's Messages API, for Claude.
+    Anthropic,
+}
+
+impl Provider {
+    /// `openai` or `anthropic`. Empty means `openai`, as before there was a
+    /// choice.
+    pub fn parse(text: &str) -> std::result::Result<Self, Error> {
+        match text.trim() {
+            "" | "openai" => Ok(Self::OpenAiCompatible),
+            "anthropic" => Ok(Self::Anthropic),
+            other => Err(Error::Failed {
+                job: "setup",
+                why: format!("{other:?} is not a provider: openai or anthropic"),
+            }),
+        }
+    }
+}
+
+/// How many tokens one answer of Claude's may hold.
+const CLAUDE_MAX_TOKENS: u32 = 16_000;
+
 impl Adk {
+    /// An engine on the provider's model. `url` is the provider's address;
+    /// for Anthropic, empty means Anthropic's own.
+    pub fn with(
+        provider: Provider,
+        key: &str,
+        url: &str,
+        model: &str,
+    ) -> std::result::Result<Self, Error> {
+        match provider {
+            Provider::OpenAiCompatible => Self::openai(key, url, model),
+            Provider::Anthropic => {
+                Self::anthropic(key, Some(url).filter(|u| !u.trim().is_empty()), model)
+            }
+        }
+    }
+
+    /// An engine on Claude, through Anthropic's Messages API.
+    pub fn anthropic(
+        key: &str,
+        base_url: Option<&str>,
+        model: &str,
+    ) -> std::result::Result<Self, Error> {
+        let mut config = AnthropicConfig::new(key, model).with_max_tokens(CLAUDE_MAX_TOKENS);
+        if let Some(url) = base_url {
+            config = config.with_base_url(url.trim_end_matches('/'));
+        }
+        let client = AnthropicClient::new(config).map_err(|e| Error::Failed {
+            job: "setup",
+            why: e.to_string(),
+        })?;
+        Ok(Self {
+            model: Arc::new(client),
+        })
+    }
+
+    /// The model, for an agent of another kind than the four jobs.
+    pub fn model(&self) -> Arc<dyn Llm> {
+        self.model.clone()
+    }
+
     /// An engine on an OpenAI-compatible endpoint.
     pub fn openai(key: &str, base_url: &str, model: &str) -> std::result::Result<Self, Error> {
         let client =
