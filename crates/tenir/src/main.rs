@@ -67,6 +67,9 @@ enum Command {
     Status(cmd::status::Status),
     /// Check a change to a record repository against its charter.
     Verify(cmd::verify::Verify),
+    /// Answer questions put to Tenir in Slack, with a model, inside the
+    /// cluster.
+    Agent(cmd::agent::Agent),
     /// Run Tenir's Slack process, inside the cluster; or print the manifest
     /// to create Tenir's Slack app from.
     Slack(cmd::slack::Slack),
@@ -120,6 +123,7 @@ fn main() -> ExitCode {
         Some(Command::Status(args)) => cmd::status::run(&args),
         Some(Command::Verify(args)) => cmd::verify::run(&args),
         Some(Command::Slack(args)) => cmd::slack::run(&args),
+        Some(Command::Agent(args)) => cmd::agent::run(&args),
         Some(Command::Follows(args)) => cmd::follows::run(&args),
         Some(Command::Starts(args)) => cmd::starts::run(&args),
         Some(Command::Wrap(args)) => cmd::wrap::run(&args),
