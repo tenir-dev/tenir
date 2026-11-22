@@ -12,5 +12,7 @@
 pub mod api;
 pub mod escape;
 pub mod events;
+pub mod ledger;
+pub mod matters;
 pub mod messages;
 pub mod socket;
