@@ -69,6 +69,7 @@ fn line(label: &str, value: &str) -> CardLine {
 fn views() -> Views {
     Views {
         matters: Vec::new(),
+        slack: None,
         components: vec![
             ComponentView {
                 name: "agent-substrate".into(),

@@ -33,6 +33,7 @@ tenir-keeper.workspace = true
 tenir-oci.workspace = true
 tenir-packs.workspace = true
 tenir-record.workspace = true
+tenir-slack.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]

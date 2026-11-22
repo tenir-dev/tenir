@@ -9,10 +9,14 @@
 //! Nothing here reaches a cluster or holds a model key. Text that comes
 //! from Slack is data, and text that goes to Slack is escaped first.
 
+pub mod answers;
 pub mod api;
 pub mod escape;
 pub mod events;
+pub mod keeper;
 pub mod ledger;
 pub mod matters;
+pub mod mention;
 pub mod messages;
+pub mod process;
 pub mod socket;

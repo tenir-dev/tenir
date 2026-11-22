@@ -294,10 +294,21 @@ async fn changes(State(shared): State<Shared>) -> impl IntoResponse {
     axum::Json(shared.report().await.changes)
 }
 
-/// `GET /slack/matters`: what a channel should show now, the open matters
-/// and those that ended in the last day.
+/// `GET /slack/matters`: where Tenir lives in Slack, as the charter says,
+/// and what those channels should show now: the open matters and those that
+/// ended in the last day.
 async fn matters(State(shared): State<Shared>) -> impl IntoResponse {
-    axum::Json(shared.report().await.matters)
+    let report = shared.report().await;
+    axum::Json(tenir_chat::Listing {
+        cluster: report.cluster.clone(),
+        channels: report
+            .slack
+            .as_ref()
+            .map(|s| s.channels.iter().map(ToString::to_string).collect())
+            .unwrap_or_default(),
+        act_for_people: report.slack.as_ref().is_some_and(|s| s.act_for_people),
+        matters: report.matters,
+    })
 }
 
 async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {

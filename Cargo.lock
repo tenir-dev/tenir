@@ -3657,6 +3657,7 @@ dependencies = [
  "tenir-oci",
  "tenir-packs",
  "tenir-record",
+ "tenir-slack",
  "tokio",
  "toml",
  "wiremock",

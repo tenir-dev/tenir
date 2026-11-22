@@ -8,6 +8,10 @@
 //! Every text in here is data. The Slack process escapes it before it
 //! reaches a channel.
 
+pub mod answer;
+pub mod listing;
 pub mod matter;
 
+pub use answer::{Answer, Line, Question, Request, Said};
+pub use listing::{Listing, WorkloadLine};
 pub use matter::{Asked, Choice, Ended, Given, Matter, MatterKind, Outcome, Waiting};

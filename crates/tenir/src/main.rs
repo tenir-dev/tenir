@@ -67,6 +67,9 @@ enum Command {
     Status(cmd::status::Status),
     /// Check a change to a record repository against its charter.
     Verify(cmd::verify::Verify),
+    /// Run Tenir's Slack process, inside the cluster; or print the manifest
+    /// to create Tenir's Slack app from.
+    Slack(cmd::slack::Slack),
     /// Append the runner layer to an owner's image and push the result.
     Wrap(cmd::wrap::Wrap),
     /// Check that a wrapped image is its original plus exactly the runner layer.
@@ -116,6 +119,7 @@ fn main() -> ExitCode {
         Some(Command::Runs(args)) => cmd::run::runs(&args),
         Some(Command::Status(args)) => cmd::status::run(&args),
         Some(Command::Verify(args)) => cmd::verify::run(&args),
+        Some(Command::Slack(args)) => cmd::slack::run(&args),
         Some(Command::Follows(args)) => cmd::follows::run(&args),
         Some(Command::Starts(args)) => cmd::starts::run(&args),
         Some(Command::Wrap(args)) => cmd::wrap::run(&args),

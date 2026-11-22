@@ -144,6 +144,9 @@ pub struct Report {
     /// ended in the last day.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub matters: Vec<tenir_chat::Matter>,
+    /// The charter's slack entry, when it has one.
+    #[serde(skip)]
+    pub slack: Option<tenir_record::charter::Slack>,
 }
 
 /// What a tick saw of the workloads and the platform.
@@ -151,6 +154,8 @@ pub struct Report {
 pub struct Views {
     /// What a channel should show now.
     pub matters: Vec<tenir_chat::Matter>,
+    /// The charter's slack entry, when it has one.
+    pub slack: Option<tenir_record::charter::Slack>,
     pub workloads: Vec<WorkloadView>,
     pub components: Vec<ComponentView>,
     /// Workloads that moved between kept and unmet in this tick, once for
@@ -219,6 +224,7 @@ impl Shared {
             changes: Vec::new(),
             changelog: Vec::new(),
             matters: Vec::new(),
+            slack: None,
         })))
     }
 
@@ -232,6 +238,7 @@ impl Shared {
         report.changes = views.changes;
         report.changelog = views.changelog;
         report.matters = views.matters;
+        report.slack = views.slack;
         report.moves.extend(views.moves);
         let excess = report.moves.len().saturating_sub(MOVES_KEPT);
         report.moves.drain(..excess);

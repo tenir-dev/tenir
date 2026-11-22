@@ -14,7 +14,7 @@
 //! object of the plain kind, where it can neither mention, link nor format.
 
 use serde_json::{Value, json};
-use tenir_chat::{Asked, Matter, MatterKind, Outcome};
+use tenir_chat::{Answer, Asked, Matter, MatterKind, Outcome};
 
 use crate::escape::{address, cut, escape, moment, utc};
 
@@ -110,6 +110,68 @@ pub fn ended_line(matter: &Matter) -> String {
         (_, Some(Outcome::Withdrawn) | None) => "This is no longer needed.".to_owned(),
     };
     escape(&line)
+}
+
+/// The most sections an answer is drawn in.
+const ANSWER_SECTIONS: usize = 4;
+
+/// The message that stands for an answer while it is being worked out:
+/// what Tenir is looking at, the latest last.
+pub fn thinking(seen: &[String]) -> Message {
+    let mut text = "Thinking…".to_owned();
+    if let Some(latest) = seen.last() {
+        text = format!("Thinking… {latest}");
+    }
+    let mut draw = Draw::default();
+    draw.plain(&text);
+    draw.done()
+}
+
+/// An answer, with where its facts come from.
+pub fn answer(answer: &Answer) -> Message {
+    let mut draw = Draw::default();
+    let text = escape(answer.text.trim());
+    let chars: Vec<char> = text.chars().collect();
+    let size = SECTION - 100;
+    let parts = chars.chunks(size).count();
+    for (n, part) in chars.chunks(size).take(ANSWER_SECTIONS).enumerate() {
+        let mut part: String = part.iter().collect();
+        if n + 1 == ANSWER_SECTIONS && parts > ANSWER_SECTIONS {
+            part.push_str("\nThe rest did not fit in one message.");
+        }
+        draw.blocks.push(json!({
+            "type": "section",
+            "text": { "type": "plain_text", "text": part, "emoji": false },
+        }));
+    }
+    let (plain, _) = cut(&text, 3900);
+    draw.lines.push(plain);
+    let sources: Vec<String> = answer
+        .sources
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace(['*', '_', '~', '`'], ""))
+        .collect();
+    if !sources.is_empty() {
+        let (from, _) = cut(&escape(&format!("From {}", sources.join("; "))), 2000);
+        draw.context(&from, &from);
+    }
+    draw.done()
+}
+
+/// What stands where an answer could not be given.
+pub fn failed(why: &str) -> Message {
+    let mut draw = Draw::default();
+    draw.plain(&format!("I could not answer: {why}"));
+    draw.done()
+}
+
+/// A line Tenir says in a thread.
+pub fn line(text: &str) -> Message {
+    let mut draw = Draw::default();
+    draw.plain(text);
+    draw.done()
 }
 
 /// What Tenir answers where the charter does not let it live.
@@ -567,6 +629,39 @@ mod tests {
             .unwrap();
         assert_eq!(actions["elements"].as_array().unwrap().len(), BUTTONS + 1);
         assert!(message.text.contains("Option 8."));
+    }
+
+    #[test]
+    fn an_answer_is_plain_text_with_its_sources_and_cannot_format() {
+        let message = answer(&Answer {
+            text: "It waits for room. <!channel> *bold*".into(),
+            sources: vec![
+                "the runs in growth-runs".into(),
+                "growth's *allocation*".into(),
+            ],
+            request: None,
+        });
+        assert_eq!(
+            message.text,
+            "It waits for room. &lt;!channel&gt; *bold*\nFrom the runs in growth-runs; growth's allocation"
+        );
+        assert_eq!(message.blocks[0]["text"]["type"], "plain_text");
+        let long = answer(&Answer {
+            text: "x".repeat(20_000),
+            ..Answer::default()
+        });
+        let sections = long.blocks.as_array().unwrap().len();
+        assert_eq!(sections, ANSWER_SECTIONS);
+        assert!(
+            long.blocks[ANSWER_SECTIONS - 1]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("The rest did not fit in one message.")
+        );
+        assert_eq!(
+            thinking(&["reading events".into()]).text,
+            "Thinking… reading events"
+        );
     }
 
     #[test]
