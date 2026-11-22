@@ -330,6 +330,23 @@ pub fn retire(
         login,
         &format!("retire {workload}"),
     )?;
+    retirement(
+        record,
+        workload,
+        format!("retire/{}/{}/{login}", workload.team, workload.name),
+        &format!("{login} retires {workload}"),
+    )
+}
+
+/// The retirement of a workload, on `branch`, without asking the charter
+/// who may: for Tenir's own pull request, which a person the charter names
+/// still approves. `who` says who retires it, in the pull request's words.
+pub fn retirement(
+    record: &Snapshot,
+    workload: &WorkloadRef,
+    branch: String,
+    who: &str,
+) -> anyhow::Result<NewChange> {
     let dir = format!("workloads/{}/{}/", workload.team, workload.name);
     let paths: Vec<String> = record
         .files
@@ -341,11 +358,9 @@ pub fn retire(
         bail!("{workload} has no files on main");
     }
     Ok(NewChange {
-        branch: format!("retire/{}/{}/{login}", workload.team, workload.name),
+        branch,
         title: format!("Retire {workload}"),
-        body: format!(
-            "{login} retires {workload}: Tenir takes it off the platform once this merges."
-        ),
+        body: format!("{who}: Tenir takes it off the platform once this merges."),
         files: paths.into_iter().map(|p| (p, None)).collect(),
     })
 }
@@ -364,6 +379,28 @@ pub fn new_version(
         login,
         &format!("change {workload}"),
     )?;
+    version(
+        record,
+        workload,
+        image,
+        own_branch(&format!(
+            "version/{}/{}/{login}",
+            workload.team, workload.name
+        )),
+        &format!("{login} moves {workload} to `{image}`"),
+    )
+}
+
+/// A new version of a workload, on `branch`, without asking the charter who
+/// may: for Tenir's own pull request, which a person the charter names still
+/// approves. `what` says who moves it where, in the pull request's words.
+pub fn version(
+    record: &Snapshot,
+    workload: &WorkloadRef,
+    image: &str,
+    branch: String,
+    what: &str,
+) -> anyhow::Result<NewChange> {
     let path = format!(
         "workloads/{}/{}/workload.yaml",
         workload.team, workload.name
@@ -386,14 +423,9 @@ pub fn new_version(
         anyhow!("the workload file would not read: {}", lines.join("; "))
     })?;
     Ok(NewChange {
-        branch: own_branch(&format!(
-            "version/{}/{}/{login}",
-            workload.team, workload.name
-        )),
+        branch,
         title: format!("A new version of {workload}"),
-        body: format!(
-            "{login} moves {workload} to `{image}`. Tenir proves it beside the running version first."
-        ),
+        body: format!("{what}. Tenir proves it beside the running version first."),
         files: [(path, Some(changed.into_bytes()))].into(),
     })
 }

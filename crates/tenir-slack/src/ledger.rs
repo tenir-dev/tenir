@@ -55,12 +55,36 @@ impl Entry {
     }
 }
 
-/// Every message that stands for a matter.
+/// Every message that stands for a matter, and what Tenir follows to
+/// report back in a thread.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
     /// By channel and matter: see [`Ledger::name`].
     #[serde(default)]
     pub matters: BTreeMap<String, Entry>,
+    /// What someone asked for in a thread, until it ends.
+    #[serde(default)]
+    pub follows: Vec<Follow>,
+}
+
+/// Something asked for in a thread, which Tenir reports on there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Follow {
+    pub channel: String,
+    pub thread: String,
+    pub what: Followed,
+    /// What was last said about it, so that each stage is said once.
+    pub last: String,
+    /// When it was asked for, as an RFC 3339 time.
+    pub since: String,
+}
+
+/// What is followed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Followed {
+    Run { workload: String, job: String },
+    Change { number: u64, title: String },
 }
 
 impl Ledger {

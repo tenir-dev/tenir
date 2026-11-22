@@ -5,7 +5,8 @@
 //! show, the plain status, and what a person asked for.
 
 use serde::de::DeserializeOwned;
-use tenir_chat::{Listing, WorkloadLine};
+use serde::{Deserialize, Serialize};
+use tenir_chat::{Listing, Request, WorkloadLine};
 
 use crate::api::Token;
 
@@ -45,17 +46,119 @@ impl Keeper {
         self.get("/workloads").await
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, KeeperError> {
-        let mut request = self.http.get(format!("{}{path}", self.base));
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token.expose());
-        }
-        let answer = request
+    /// Starts a run of a workload, given as `<team>/<name>`, and names its
+    /// Job.
+    pub async fn start_run(&self, workload: &str) -> Result<String, KeeperError> {
+        let (team, name) = split(workload)?;
+        let answer = self
+            .request(reqwest::Method::POST, &format!("/runs/{team}/{name}"))
+            .send()
+            .await
+            .map_err(|e| KeeperError::Unreachable(e.without_url().to_string()))?;
+        let started: Started = read(answer).await?;
+        Ok(started.job)
+    }
+
+    /// A workload's recent runs, the latest first.
+    pub async fn runs(&self, workload: &str) -> Result<Vec<RunLine>, KeeperError> {
+        let (team, name) = split(workload)?;
+        self.get(&format!("/runs/{team}/{name}")).await
+    }
+
+    /// Has the keeper prepare a change in Tenir's own name.
+    pub async fn prepare(&self, asked: &Prepare) -> Result<Prepared, KeeperError> {
+        let answer = self
+            .request(reqwest::Method::POST, "/slack/prepare")
+            .json(asked)
             .send()
             .await
             .map_err(|e| KeeperError::Unreachable(e.without_url().to_string()))?;
         read(answer).await
     }
+
+    /// Where a pull request stands.
+    pub async fn standing(&self, number: u64) -> Result<Standing, KeeperError> {
+        self.get(&format!("/slack/change/{number}")).await
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let request = self.http.request(method, format!("{}{path}", self.base));
+        match &self.token {
+            Some(token) => request.bearer_auth(token.expose()),
+            None => request,
+        }
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, KeeperError> {
+        let answer = self
+            .request(reqwest::Method::GET, path)
+            .send()
+            .await
+            .map_err(|e| KeeperError::Unreachable(e.without_url().to_string()))?;
+        read(answer).await
+    }
+}
+
+fn split(workload: &str) -> Result<(&str, &str), KeeperError> {
+    workload
+        .split_once('/')
+        .filter(|(team, name)| {
+            let fine = |s: &str| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            };
+            fine(team) && fine(name)
+        })
+        .ok_or_else(|| {
+            KeeperError::Refused(format!(
+                "{workload:?} is not a workload such as growth/release-notes"
+            ))
+        })
+}
+
+#[derive(Debug, Deserialize)]
+struct Started {
+    job: String,
+}
+
+/// A run, as the keeper lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RunLine {
+    pub job: String,
+    /// `waiting`, `running`, `succeeded` or `failed`.
+    pub state: String,
+}
+
+/// A change asked for in Slack, as the keeper takes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Prepare {
+    pub request: Request,
+    pub asked_by: String,
+    pub channel: String,
+}
+
+/// The pull request the keeper opened or updated.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Prepared {
+    pub number: u64,
+    pub title: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub updated: bool,
+}
+
+/// Where a pull request stands.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Standing {
+    pub number: u64,
+    pub title: String,
+    /// `open`, `merged` or `closed`.
+    pub state: String,
+    /// `passed`, `pending`, or what the gate said.
+    pub gate: String,
 }
 
 /// The body of a keeper's answer, or its refusal in its own words.

@@ -146,11 +146,17 @@ fn serve(args: &Run) -> anyhow::Result<ExitCode> {
         if let Some(dir) = args.ledger.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
         }
+        let inbox = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let desk = Arc::new(tenir_slack::asks::Desk {
+            keeper: keeper.clone(),
+            inbox: inbox.clone(),
+            people: None,
+        });
         let mentions = Arc::new(Mentions::new(
             slack.clone(),
             me,
             answers,
-            None,
+            Some(desk),
             Arc::new(tokio::sync::RwLock::new(Default::default())),
         ));
         let process = Process {
@@ -161,6 +167,7 @@ fn serve(args: &Run) -> anyhow::Result<ExitCode> {
             }),
             mentions,
             clicks: None,
+            inbox,
             every: Duration::from_secs(args.every.max(1)),
         };
         anyhow::Ok(process.run().await)

@@ -3788,6 +3788,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "tenir-api",
  "tenir-ax",
  "tenir-charter",
  "tenir-chat",

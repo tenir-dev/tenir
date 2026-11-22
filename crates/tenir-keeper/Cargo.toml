@@ -15,6 +15,7 @@ readme.workspace = true
 
 [dependencies]
 axum.workspace = true
+tenir-api.workspace = true
 jiff.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true

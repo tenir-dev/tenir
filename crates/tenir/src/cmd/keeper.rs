@@ -22,7 +22,7 @@ use tenir_keeper::checks::platform::PlatformChecks;
 use tenir_keeper::checks::probe::{Canary, KubeProbe};
 use tenir_keeper::checks::run::ClusterRunChecks;
 use tenir_keeper::checks::scenario::{ClusterScenarios, Router};
-use tenir_keeper::r#loop::{run as run_loop, serve_with};
+use tenir_keeper::r#loop::run as run_loop;
 use tenir_keeper::plan::Inputs;
 use tenir_keeper::run::PoolLogs;
 use tenir_keeper::trial::{ClusterTrials, TrialSettings};
@@ -49,6 +49,14 @@ pub struct Keeper {
         default_value = "/var/run/secrets/tenir/agent/token"
     )]
     pub agent_token_file: PathBuf,
+    /// The token of Tenir's Slack process, from a mounted Secret. Without
+    /// it, nothing asked for in Slack is prepared.
+    #[arg(
+        long,
+        env = "TENIR_SLACK_TOKEN_FILE",
+        default_value = "/var/run/secrets/tenir/slack-keeper/token"
+    )]
+    pub slack_token_file: PathBuf,
     /// Where the keeper keeps its working copy of the record.
     #[arg(long, env = "TENIR_WORKDIR", default_value = "/var/lib/tenir/record")]
     pub workdir: PathBuf,
@@ -199,6 +207,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
             .context("the cluster, from inside")?;
         let shared = Shared::new(cluster.as_str());
         let packs = super::packs()?;
+        let slack_config = github_config_for_reading(&github);
         let source = GitHub::new(Config {
             workdir: args.workdir.with_extension("read"),
             ..github_config_for_reading(&github)
@@ -322,9 +331,34 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
             runs: Some(runs.clone()),
             token: agent_token.as_deref().map(tenir_keeper::look::digest),
         };
-        let server = tokio::spawn(serve_with(args.listen, shared.clone(), Some(runs), async {
-            let _ = tokio::signal::ctrl_c().await;
-        }));
+        let slack_token = std::fs::read_to_string(&args.slack_token_file)
+            .ok()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        let mut app = tenir_keeper::r#loop::app(shared.clone(), Some(runs));
+        if let Some(token) = slack_token {
+            // Its own working copy, so that preparing a change never meets
+            // the keeper's tick in the same directory.
+            let desk = std::sync::Arc::new(tenir_keeper::asked::Desk {
+                host: GitHub::new(Config {
+                    workdir: args.workdir.with_extension("slack"),
+                    ..slack_config
+                }),
+                shared: shared.clone(),
+                record_url: Some(url.trim_end_matches(".git").to_owned()),
+                token: Some(tenir_keeper::look::digest(&token)),
+            });
+            app = app.merge(tenir_keeper::asked::router(desk));
+        }
+        let listen = args.listen;
+        let server = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+        });
         if engine.is_some() || look.token.is_some() {
             let listen = args.engine_listen;
             let mut app = tenir_keeper::look::router(look);

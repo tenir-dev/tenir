@@ -35,6 +35,8 @@ pub struct Process {
     pub keep: Arc<dyn Keep>,
     pub mentions: Arc<Mentions>,
     pub clicks: Option<Arc<dyn Clicks>>,
+    /// What was asked for in threads lately, to follow.
+    pub inbox: Arc<std::sync::Mutex<Vec<crate::ledger::Follow>>>,
     /// How often the channels are brought in step with the keeper.
     pub every: Duration,
 }
@@ -88,6 +90,14 @@ impl Process {
             eprintln!("tenir slack: channel {}: {}", trouble.channel, trouble.why);
         }
         *listing.write().await = fresh;
+        crate::asks::follow_round(
+            &self.slack,
+            &self.keeper,
+            &self.inbox,
+            ledger,
+            jiff::Timestamp::now(),
+        )
+        .await;
         if *ledger != before
             && let Err(e) = self.keep.save(ledger).await
         {
