@@ -27,6 +27,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tenir-ax.workspace = true
 tenir-charter.workspace = true
+tenir-chat.workspace = true
 tenir-cluster.workspace = true
 tenir-engine.workspace = true
 tenir-githost.workspace = true

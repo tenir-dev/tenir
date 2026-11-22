@@ -3782,6 +3782,7 @@ dependencies = [
  "tempfile",
  "tenir-ax",
  "tenir-charter",
+ "tenir-chat",
  "tenir-cluster",
  "tenir-engine",
  "tenir-githost",

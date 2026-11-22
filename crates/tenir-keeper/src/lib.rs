@@ -24,6 +24,7 @@ pub mod execute;
 pub mod expiry;
 pub mod r#loop;
 pub mod materialise;
+pub mod matters;
 pub mod notify;
 pub mod plan;
 pub mod repair;
@@ -177,6 +178,11 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub runs: Option<Arc<dyn runs::Runs>>,
     /// The failing last runs the latest tick saw, with their diagnosis.
     failing: Mutex<Vec<checks::run::RunCheck>>,
+    /// What is remembered of the matters between ticks, to say how each
+    /// ended.
+    matters: Mutex<matters::Memory>,
+    /// The engine's reading of why each unmet workload's run failed.
+    likely: Mutex<BTreeMap<tenir_record::values::WorkloadRef, String>>,
     /// Tells the crews when a decision opens or a promise becomes unmet.
     pub notifier: Option<Arc<notify::Notifier>>,
     /// Words drafts, explanations and decisions, and proposes patches; every
@@ -227,6 +233,8 @@ impl<H, S> Keeper<H, S> {
             open_causes: Mutex::new(BTreeMap::new()),
             runs: None,
             failing: Mutex::new(Vec::new()),
+            matters: Mutex::new(matters::Memory::default()),
+            likely: Mutex::new(BTreeMap::new()),
             notifier: None,
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
@@ -260,6 +268,8 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             open_causes: self.open_causes,
             runs: self.runs,
             failing: self.failing,
+            matters: self.matters,
+            likely: self.likely,
             notifier: self.notifier,
             engine: self.engine,
             releases: self.releases,
@@ -1596,6 +1606,9 @@ where
                 && let Some(why) = self.explained(record, check).await
             {
                 *line = format!("{line}. Likely cause: {why}");
+                if let Ok(mut likely) = self.likely.lock() {
+                    likely.insert(workload.clone(), why);
+                }
             }
         }
         for (workload, unmet, line) in &moves {
@@ -1610,7 +1623,9 @@ where
                 .await;
             }
         }
+        let matters = self.matters(record, &runs, &waiting).await;
         let views = state::Views {
+            matters,
             workloads: state::workload_views(record, &self.cluster, &open, &runs),
             components: state::component_views(record, &self.cluster),
             moves: moves.into_iter().map(|(_, _, line)| line).collect(),
@@ -1621,6 +1636,50 @@ where
         };
         if let Ok(mut last) = self.views.lock() {
             *last = Some(views);
+        }
+    }
+
+    /// What a channel should show now: see [`matters`].
+    async fn matters(
+        &self,
+        record: &Snapshot,
+        runs: &[checks::run::RunCheck],
+        waiting: &[tenir_githost::ChangeStatus],
+    ) -> Vec<tenir_chat::Matter> {
+        // A reading is good for the stretch it was made in.
+        let likely = match self.likely.lock() {
+            Ok(mut likely) => {
+                likely.retain(|w, _| {
+                    runs.iter()
+                        .any(|r| &r.workload == w && !r.findings.is_empty())
+                });
+                likely.clone()
+            }
+            Err(_) => BTreeMap::new(),
+        };
+        let left = match self.matters.lock() {
+            Ok(memory) => memory.no_longer_waiting(waiting),
+            Err(_) => Vec::new(),
+        };
+        let mut landed = BTreeMap::new();
+        for change in left {
+            if let Ok(status) = self.host.change(&change).await {
+                landed.insert(change.number, status.state);
+            }
+        }
+        let look = matters::Seen {
+            record,
+            cluster: &self.cluster,
+            runs,
+            waiting,
+            record_url: self.notifier.as_ref().map(|n| n.record_url.as_str()),
+            now: tenir_record::values::Timestamp::now(),
+            likely: &likely,
+        };
+        let seen = matters::seen(&look);
+        match self.matters.lock() {
+            Ok(mut memory) => memory.turn(&look, seen, &landed),
+            Err(_) => seen,
         }
     }
 

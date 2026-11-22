@@ -140,11 +140,17 @@ pub struct Report {
     /// The latest changelog entries, the latest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changelog: Vec<ChangelogLine>,
+    /// What a channel should show now: the open matters, and those that
+    /// ended in the last day.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub matters: Vec<tenir_chat::Matter>,
 }
 
 /// What a tick saw of the workloads and the platform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Views {
+    /// What a channel should show now.
+    pub matters: Vec<tenir_chat::Matter>,
     pub workloads: Vec<WorkloadView>,
     pub components: Vec<ComponentView>,
     /// Workloads that moved between kept and unmet in this tick, once for
@@ -212,6 +218,7 @@ impl Shared {
             blocked: Vec::new(),
             changes: Vec::new(),
             changelog: Vec::new(),
+            matters: Vec::new(),
         })))
     }
 
@@ -224,6 +231,7 @@ impl Shared {
         report.blocked = views.blocked;
         report.changes = views.changes;
         report.changelog = views.changelog;
+        report.matters = views.matters;
         report.moves.extend(views.moves);
         let excess = report.moves.len().saturating_sub(MOVES_KEPT);
         report.moves.drain(..excess);

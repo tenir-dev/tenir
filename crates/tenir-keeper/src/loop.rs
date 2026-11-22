@@ -119,6 +119,7 @@ pub fn router(shared: Shared) -> Router {
         .route("/decisions", get(decisions))
         .route("/changelog", get(changelog))
         .route("/changes", get(changes))
+        .route("/slack/matters", get(matters))
         .with_state(shared)
 }
 
@@ -291,6 +292,12 @@ async fn changelog(State(shared): State<Shared>) -> impl IntoResponse {
 
 async fn changes(State(shared): State<Shared>) -> impl IntoResponse {
     axum::Json(shared.report().await.changes)
+}
+
+/// `GET /slack/matters`: what a channel should show now, the open matters
+/// and those that ended in the last day.
+async fn matters(State(shared): State<Shared>) -> impl IntoResponse {
+    axum::Json(shared.report().await.matters)
 }
 
 async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {

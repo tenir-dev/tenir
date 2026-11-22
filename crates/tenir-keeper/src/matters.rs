@@ -1,0 +1,887 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a channel should show now: the matters of this cluster. A workload
+//! whose last run failed is one matter, with its decision inside when one
+//! is open about it. A decision about nothing that failed, a change that
+//! waits for someone's approval and a draft whose time runs out are one
+//! matter each.
+//!
+//! The keeper lists them, and whoever draws them decides nothing: when a
+//! channel is told stays the keeper's judgement. A matter that ended stays
+//! listed for a day, with how it ended.
+
+use std::collections::BTreeMap;
+
+use tenir_chat::{Asked, Choice, Ended, Given, Matter, MatterKind, Outcome, Waiting};
+use tenir_githost::{ChangeRef, ChangeStatus, Gate};
+use tenir_record::decision::Decision;
+use tenir_record::values::{Timestamp, WorkloadRef};
+use tenir_record::workload::Completeness;
+use tenir_record::{Id, Name, RecordPath, Snapshot};
+
+use crate::checks::run::RunCheck;
+
+/// How long an ended matter stays listed, in seconds.
+pub const LISTED_FOR: i64 = 24 * 60 * 60;
+
+const DAY: i64 = 24 * 60 * 60;
+
+/// What the keeper sees in one tick.
+pub struct Seen<'a> {
+    pub record: &'a Snapshot,
+    pub cluster: &'a Name,
+    /// The last run of each placed workload, judged.
+    pub runs: &'a [RunCheck],
+    /// Tenir's own open changes.
+    pub waiting: &'a [ChangeStatus],
+    /// The record repository's web address, for the links.
+    pub record_url: Option<&'a str>,
+    pub now: Timestamp,
+    /// The engine's reading of why a workload's run failed, where it gave
+    /// one.
+    pub likely: &'a BTreeMap<WorkloadRef, String>,
+}
+
+impl Seen<'_> {
+    fn link(&self, path: &str) -> Option<String> {
+        self.record_url
+            .map(|url| format!("{}/{path}", url.trim_end_matches('/')))
+    }
+
+    fn decisions(&self) -> impl Iterator<Item = (&Id, &Decision)> {
+        self.record
+            .decisions
+            .iter()
+            .filter(|(_, d)| &d.cluster == self.cluster)
+    }
+
+    fn lately(&self, at: &Timestamp) -> bool {
+        self.now.as_jiff().as_second() - at.as_jiff().as_second() < LISTED_FOR
+    }
+}
+
+/// The open matters, and the decisions answered in the last day, from what
+/// the keeper sees now.
+pub fn seen(seen: &Seen<'_>) -> Vec<Matter> {
+    let mut matters = Vec::new();
+    let mut inside: Vec<&Id> = Vec::new();
+    for run in seen.runs.iter().filter(|r| !r.findings.is_empty()) {
+        let about = seen
+            .decisions()
+            .filter(|(_, d)| d.about.as_ref() == Some(&run.workload))
+            .filter(|(_, d)| d.answer.as_ref().is_none_or(|a| seen.lately(&a.at)))
+            // An open one before an answered one, and the latest of each.
+            .max_by_key(|(_, d)| (d.answer.is_none(), d.opened_at));
+        if let Some((id, _)) = about {
+            inside.push(id);
+        }
+        matters.push(unmet(seen, run, about));
+    }
+    for (id, decision) in seen.decisions().filter(|(id, _)| !inside.contains(id)) {
+        match &decision.answer {
+            None => matters.push(alone(seen, id, decision, None)),
+            Some(answer) if seen.lately(&answer.at) => matters.push(alone(
+                seen,
+                id,
+                decision,
+                Some(Ended {
+                    at: answer.at.to_string(),
+                    outcome: Outcome::Answered,
+                    how: String::new(),
+                }),
+            )),
+            Some(_) => {}
+        }
+    }
+    for change in seen.waiting {
+        let Gate::Failed { summary } = &change.gate else {
+            continue;
+        };
+        let waits_for: Vec<&str> = summary
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains("approval from"))
+            .collect();
+        if waits_for.is_empty() {
+            continue;
+        }
+        matters.push(Matter {
+            key: change_key(change.change.number),
+            kind: MatterKind::Change,
+            cluster: seen.cluster.to_string(),
+            workload: None,
+            since: seen.now.to_string(),
+            what: "Tenir opened a change that it may not make alone.".into(),
+            likely_cause: None,
+            doing: None,
+            meanwhile: None,
+            asked: None,
+            waiting: Some(Waiting {
+                change: change.change.number,
+                title: change.title.clone(),
+                waits_for: waits_for.join("; "),
+            }),
+            link: seen.link(&format!("pull/{}", change.change.number)),
+            ended: None,
+        });
+    }
+    matters.extend(drafts(seen));
+    matters
+}
+
+fn unmet(seen: &Seen<'_>, run: &RunCheck, about: Option<(&Id, &Decision)>) -> Matter {
+    let found: Vec<&str> = run.findings.iter().map(|f| f.evidence.as_str()).collect();
+    let mut what = format!("Its run {}: {}.", run.job, found.join("; "));
+    if let Some(diagnosis) = &run.diagnosis {
+        let origin = match &diagnosis.origin {
+            crate::diagnose::Origin::TenirChange { .. } => "Tenir's own change",
+            crate::diagnose::Origin::Platform => "the platform",
+            crate::diagnose::Origin::Workload => "the workload",
+            crate::diagnose::Origin::Reach { .. } => "the workload's reach",
+            crate::diagnose::Origin::Outside { .. } => "something outside",
+        };
+        what.push_str(&format!(" It started in {origin}: {}", diagnosis.because));
+    }
+    // The run before the failing ones names the stretch: it does not move
+    // while the workload stays unmet.
+    let stretch = run.last_good.as_deref().unwrap_or("first");
+    Matter {
+        key: format!("unmet/{}/{stretch}", run.workload),
+        kind: MatterKind::Unmet,
+        cluster: seen.cluster.to_string(),
+        workload: Some(run.workload.to_string()),
+        since: run.started.clone().unwrap_or_else(|| seen.now.to_string()),
+        what,
+        likely_cause: seen.likely.get(&run.workload).cloned(),
+        doing: None,
+        meanwhile: about.map(|(_, d)| d.fallback.clone()),
+        asked: about.map(|(id, d)| asked(id, d)),
+        waiting: None,
+        link: match about {
+            Some((id, _)) => seen.link(&format!(
+                "blob/main/{}",
+                RecordPath::Decision { id: id.clone() }
+            )),
+            None => seen.link(&format!(
+                "tree/main/workloads/{}/{}",
+                run.workload.team, run.workload.name
+            )),
+        },
+        ended: None,
+    }
+}
+
+fn alone(seen: &Seen<'_>, id: &Id, decision: &Decision, ended: Option<Ended>) -> Matter {
+    Matter {
+        key: decision_key(id),
+        kind: MatterKind::Decision,
+        cluster: seen.cluster.to_string(),
+        workload: decision.about.as_ref().map(ToString::to_string),
+        since: decision.opened_at.to_string(),
+        what: decision
+            .about
+            .as_ref()
+            .map(|w| format!("About {w}."))
+            .unwrap_or_default(),
+        likely_cause: None,
+        doing: None,
+        meanwhile: Some(decision.fallback.clone()),
+        asked: Some(asked(id, decision)),
+        waiting: None,
+        link: seen.link(&format!(
+            "blob/main/{}",
+            RecordPath::Decision { id: id.clone() }
+        )),
+        ended,
+    }
+}
+
+fn asked(id: &Id, decision: &Decision) -> Asked {
+    Asked {
+        id: id.to_string(),
+        owner: decision.owner.to_string(),
+        question: decision.question.clone(),
+        options: decision
+            .options
+            .iter()
+            .map(|o| Choice {
+                id: o.id.to_string(),
+                summary: o.summary.clone(),
+                cost: o.cost.clone(),
+            })
+            .collect(),
+        given: decision.answer.as_ref().map(|a| Given {
+            option: a.option.to_string(),
+            by: a.by.to_string(),
+            at: a.at.to_string(),
+        }),
+    }
+}
+
+/// The placed drafts whose period ends within its last quarter, or its last
+/// day when that is shorter: the stretch in which their team is told.
+fn drafts(seen: &Seen<'_>) -> Vec<Matter> {
+    let period = seen
+        .record
+        .charters
+        .get(seen.cluster)
+        .and_then(|c| {
+            c.allocations
+                .get(&Name::new(tenir_record::charter::DRAFT).ok()?)
+        })
+        .and_then(|a| a.expires_after.as_ref())
+        .map(|d| i64::try_from(d.seconds()).unwrap_or(i64::MAX));
+    let (Some(period), Some(platform)) = (period, seen.record.platforms.get(seen.cluster)) else {
+        return Vec::new();
+    };
+    let window = (period / 4).min(DAY);
+    let now = seen.now.as_jiff().as_second();
+    let at = |second: i64| {
+        jiff::Timestamp::from_second(second)
+            .map(|t| t.to_string())
+            .unwrap_or_default()
+    };
+    let mut matters = Vec::new();
+    for placed in &platform.workloads {
+        let Some(dir) = seen.record.workloads.get(&placed.workload) else {
+            continue;
+        };
+        let (Completeness::Draft, Some(placed_at)) = (
+            dir.workload.completeness(dir.scenarios.len()),
+            placed.placed_at,
+        ) else {
+            continue;
+        };
+        let start = placed_at.as_jiff().as_second();
+        let ends = start.saturating_add(period);
+        if now < ends - window || now >= ends {
+            continue;
+        }
+        let ends_at = jiff::Timestamp::from_second(ends)
+            .map(|t| t.strftime("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_default();
+        matters.push(Matter {
+            key: draft_key(&placed.workload, start),
+            kind: MatterKind::Draft,
+            cluster: seen.cluster.to_string(),
+            workload: Some(placed.workload.to_string()),
+            since: at(ends - window),
+            what: format!(
+                "It has no scenarios, so it runs as a draft. Tenir retires it at {ends_at} unless its owner adds scenarios."
+            ),
+            likely_cause: None,
+            doing: None,
+            meanwhile: None,
+            asked: None,
+            waiting: None,
+            link: seen.link(&format!(
+                "tree/main/workloads/{}/{}",
+                placed.workload.team, placed.workload.name
+            )),
+            ended: None,
+        });
+    }
+    matters
+}
+
+fn decision_key(id: &Id) -> String {
+    format!("decision/{id}")
+}
+
+fn change_key(number: u64) -> String {
+    format!("change/{number}")
+}
+
+fn draft_key(workload: &WorkloadRef, placed: i64) -> String {
+    format!("draft/{workload}/{placed}")
+}
+
+/// What the keeper remembers between ticks, to say how a matter ended. It
+/// is lost when the keeper restarts: a matter that ends unseen is then
+/// simply no longer listed, and whoever draws it ends it without a reason.
+#[derive(Debug, Default)]
+pub struct Memory {
+    /// The open matters of the last tick, by key.
+    open: BTreeMap<String, Matter>,
+    /// The matters that ended lately.
+    ended: Vec<Matter>,
+    /// The changes that waited in the last tick, to ask how each ended.
+    changes: BTreeMap<u64, ChangeRef>,
+}
+
+impl Memory {
+    /// The changes that waited in the last tick and are not among `waiting`
+    /// now: the ones to ask the Git host about.
+    pub fn no_longer_waiting(&self, waiting: &[ChangeStatus]) -> Vec<ChangeRef> {
+        self.changes
+            .iter()
+            .filter(|(number, _)| !waiting.iter().any(|w| w.change.number == **number))
+            .map(|(_, change)| change.clone())
+            .collect()
+    }
+
+    /// The matters to list after this tick. `seen` is what [`seen()`] gave,
+    /// `landed` says how each change that no longer waits ended, as the Git
+    /// host has it.
+    pub fn turn(
+        &mut self,
+        look: &Seen<'_>,
+        seen: Vec<Matter>,
+        landed: &BTreeMap<u64, tenir_githost::State>,
+    ) -> Vec<Matter> {
+        let now = look.now.to_string();
+        let mut listed: BTreeMap<String, Matter> = BTreeMap::new();
+        for mut matter in seen {
+            // A matter keeps the moment it was first seen at.
+            if let Some(before) = self.open.get(&matter.key) {
+                matter.since.clone_from(&before.since);
+            }
+            listed.insert(matter.key.clone(), matter);
+        }
+        for (key, before) in &self.open {
+            if listed.contains_key(key) {
+                continue;
+            }
+            let (outcome, how) = ending(look, before, landed);
+            let mut over = before.clone();
+            over.ended = Some(Ended {
+                at: now.clone(),
+                outcome,
+                how,
+            });
+            self.ended.push(over);
+        }
+        self.ended.retain(|m| {
+            let lately = m
+                .ended
+                .as_ref()
+                .and_then(|e| Timestamp::parse(&e.at).ok())
+                .is_some_and(|at| look.lately(&at));
+            // A matter that is open again, or that the record itself lists
+            // as ended, is not listed a second time.
+            lately && !listed.contains_key(&m.key)
+        });
+        self.open = listed
+            .iter()
+            .filter(|(_, m)| m.is_open())
+            .map(|(k, m)| (k.clone(), m.clone()))
+            .collect();
+        self.changes = look
+            .waiting
+            .iter()
+            .filter(|w| self.open.contains_key(&change_key(w.change.number)))
+            .map(|w| (w.change.number, w.change.clone()))
+            .collect();
+        listed
+            .into_values()
+            .chain(self.ended.iter().cloned())
+            .collect()
+    }
+}
+
+/// How a matter that is no longer seen ended.
+fn ending(
+    look: &Seen<'_>,
+    matter: &Matter,
+    landed: &BTreeMap<u64, tenir_githost::State>,
+) -> (Outcome, String) {
+    let workload = matter
+        .workload
+        .as_deref()
+        .and_then(|w| WorkloadRef::parse(w).ok());
+    let placed = workload.as_ref().is_some_and(|w| {
+        look.record
+            .platforms
+            .get(look.cluster)
+            .is_some_and(|p| p.workloads.iter().any(|placed| &placed.workload == w))
+    });
+    match matter.kind {
+        MatterKind::Unmet => {
+            let run = workload
+                .as_ref()
+                .and_then(|w| look.runs.iter().find(|r| &r.workload == w));
+            match run {
+                Some(run) if run.findings.is_empty() => (
+                    Outcome::KeptAgain,
+                    format!("Its run {} kept its promise.", run.job),
+                ),
+                _ if !placed => (Outcome::Retired, String::new()),
+                _ => (Outcome::Withdrawn, String::new()),
+            }
+        }
+        MatterKind::Decision => (Outcome::Withdrawn, String::new()),
+        MatterKind::Change => {
+            let number = matter.waiting.as_ref().map(|w| w.change);
+            match number.and_then(|n| landed.get(&n)) {
+                Some(tenir_githost::State::Merged) => (Outcome::Merged, String::new()),
+                Some(tenir_githost::State::Closed) => (Outcome::Closed, String::new()),
+                _ => (
+                    Outcome::Withdrawn,
+                    "It no longer waits for an approval.".into(),
+                ),
+            }
+        }
+        MatterKind::Draft => {
+            let promoted = workload.as_ref().is_some_and(|w| {
+                look.record.workloads.get(w).is_some_and(|dir| {
+                    dir.workload.completeness(dir.scenarios.len()) == Completeness::Complete
+                })
+            });
+            if promoted {
+                (Outcome::Promoted, "Its owner added scenarios.".into())
+            } else {
+                (Outcome::Retired, String::new())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checks::run::{Cause, Finding};
+    use crate::run::{Outcome as RunOutcome, RunResult};
+    use tenir_githost::{Revision, State};
+
+    const LAB: &str = "lab";
+    const NOTES: &str = "growth/release-notes";
+    const URL: &str = "https://github.com/example/record";
+
+    fn record() -> Snapshot {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/built");
+        let (record, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        record
+    }
+
+    fn with_decision(mut record: Snapshot, fixture: &str, id: &str) -> Snapshot {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/decisions/valid")
+            .join(fixture);
+        let decision: Decision =
+            tenir_record::parse::from_yaml(&std::fs::read_to_string(path).unwrap()).unwrap();
+        record.decisions.insert(Id::new(id).unwrap(), decision);
+        record
+    }
+
+    /// The built record with `growth/triage` placed as a draft at `placed_at`.
+    /// The built charter's draft period is 72 hours.
+    fn with_draft(mut record: Snapshot, placed_at: &str) -> Snapshot {
+        let mut placed: tenir_record::platform::Platform = tenir_record::parse::from_yaml(&format!(
+            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.3.0\ncomponents: []\nworkloads:\n  - workload: growth/triage\n    image: ghcr.io/acme/agents/triage:wrap-1-2@sha256:{d}\n    original: ghcr.io/acme/triage@sha256:{d}\n    command: [/agent]\n    finishWithin: 5m\n    allocation: {{ cpu: 250m, memory: 256Mi, atOnce: 1 }}\n    reach: {{}}\n    placedAt: {placed_at}\n",
+            d = "d".repeat(64)
+        ))
+        .unwrap();
+        let lab = Name::new(LAB).unwrap();
+        record.platforms.get_mut(&lab).unwrap().workloads = std::mem::take(&mut placed.workloads);
+        record
+    }
+
+    fn run(workload: &str, job: &str, found: &[(Cause, &str)]) -> RunCheck {
+        RunCheck {
+            workload: WorkloadRef::parse(workload).unwrap(),
+            job: job.into(),
+            result: RunResult {
+                workload: workload.into(),
+                run: job.into(),
+                outcome: RunOutcome::Exited,
+                exit_code: Some(0),
+                exit_code_from: String::new(),
+                ready_after_seconds: None,
+                ran_for_seconds: None,
+                cpu_seconds: 0.0,
+                peak_memory_bytes: 0,
+                usage_complete: true,
+                refused_hosts: Vec::new(),
+                scenario: None,
+                log_tail: String::new(),
+                detail: None,
+                memory_limit: None,
+                output: String::new(),
+            },
+            findings: found
+                .iter()
+                .map(|(cause, evidence)| Finding {
+                    cause: *cause,
+                    evidence: (*evidence).to_owned(),
+                })
+                .collect(),
+            started: Some("2026-11-20T07:00:03Z".into()),
+            last_good: Some("2026-11-19T07:00:02Z".into()),
+            diagnosis: None,
+            before: Vec::new(),
+        }
+    }
+
+    fn change(number: u64, title: &str, gate: Gate) -> ChangeStatus {
+        ChangeStatus {
+            change: ChangeRef {
+                number,
+                branch: format!("tenir/change-{number}"),
+            },
+            title: title.into(),
+            author: "tenir[bot]".into(),
+            state: State::Open,
+            head: Revision("0".repeat(40)),
+            gate,
+            approvals: Vec::new(),
+            paths: Vec::new(),
+        }
+    }
+
+    struct Tick {
+        record: Snapshot,
+        runs: Vec<RunCheck>,
+        waiting: Vec<ChangeStatus>,
+        now: &'static str,
+        likely: BTreeMap<WorkloadRef, String>,
+    }
+
+    impl Tick {
+        fn at(now: &'static str) -> Self {
+            Self {
+                record: record(),
+                runs: Vec::new(),
+                waiting: Vec::new(),
+                now,
+                likely: BTreeMap::new(),
+            }
+        }
+
+        fn look<'a>(&'a self, cluster: &'a Name) -> Seen<'a> {
+            Seen {
+                record: &self.record,
+                cluster,
+                runs: &self.runs,
+                waiting: &self.waiting,
+                record_url: Some(URL),
+                now: Timestamp::parse(self.now).unwrap(),
+                likely: &self.likely,
+            }
+        }
+
+        fn seen(&self) -> Vec<Matter> {
+            let lab = Name::new(LAB).unwrap();
+            seen(&self.look(&lab))
+        }
+
+        fn turn(&self, memory: &mut Memory, landed: &[(u64, State)]) -> Vec<Matter> {
+            let lab = Name::new(LAB).unwrap();
+            let look = self.look(&lab);
+            let landed: BTreeMap<u64, State> = landed.iter().copied().collect();
+            memory.turn(&look, seen(&look), &landed)
+        }
+    }
+
+    const FAILED: &[(Cause, &str)] = &[
+        (Cause::Failed, "it exited with 137"),
+        (
+            Cause::Memory,
+            "it was killed at its 2048 MiB limit, at a peak of 2048 MiB",
+        ),
+    ];
+
+    #[test]
+    fn a_workload_that_keeps_its_promise_gives_nothing() {
+        let mut tick = Tick::at("2026-11-20T07:05:00Z");
+        tick.runs = vec![run(NOTES, "release-notes-29420580", &[])];
+        assert_eq!(tick.seen(), []);
+    }
+
+    #[test]
+    fn a_failing_run_is_one_matter_with_everything_that_was_found() {
+        let mut tick = Tick::at("2026-11-20T07:05:00Z");
+        tick.runs = vec![run(NOTES, "release-notes-29420580", FAILED)];
+        tick.likely.insert(
+            WorkloadRef::parse(NOTES).unwrap(),
+            "The new version loads its whole input at once.".into(),
+        );
+        let matters = tick.seen();
+        let [matter] = matters.as_slice() else {
+            panic!("{matters:#?}");
+        };
+        assert_eq!(matter.kind, MatterKind::Unmet);
+        assert_eq!(
+            matter.key,
+            "unmet/growth/release-notes/2026-11-19T07:00:02Z"
+        );
+        assert_eq!(matter.workload.as_deref(), Some(NOTES));
+        assert_eq!(matter.since, "2026-11-20T07:00:03Z");
+        assert_eq!(
+            matter.what,
+            "Its run release-notes-29420580: it exited with 137; it was killed at its 2048 MiB limit, at a peak of 2048 MiB."
+        );
+        assert_eq!(
+            matter.likely_cause.as_deref(),
+            Some("The new version loads its whole input at once.")
+        );
+        assert_eq!(matter.asked, None);
+        assert_eq!(
+            matter.link.as_deref(),
+            Some("https://github.com/example/record/tree/main/workloads/growth/release-notes")
+        );
+        assert!(matter.is_open());
+    }
+
+    #[test]
+    fn a_decision_about_the_failing_workload_is_inside_its_matter() {
+        let mut tick = Tick::at("2026-11-20T07:05:00Z");
+        tick.record = with_decision(tick.record, "open.yaml", "20261120t070003-notes-memory");
+        tick.runs = vec![run(NOTES, "release-notes-29420580", FAILED)];
+        let matters = tick.seen();
+        let [matter] = matters.as_slice() else {
+            panic!("one matter, not a second for the decision: {matters:#?}");
+        };
+        assert_eq!(matter.kind, MatterKind::Unmet);
+        let asked = matter.asked.as_ref().unwrap();
+        assert_eq!(asked.id, "20261120t070003-notes-memory");
+        assert_eq!(asked.owner, "team growth");
+        assert_eq!(asked.options.len(), 3);
+        assert_eq!(asked.given, None);
+        assert_eq!(
+            matter.meanwhile.as_deref(),
+            Some("The last accepted version of release-notes keeps running.")
+        );
+        assert_eq!(
+            matter.link.as_deref(),
+            Some(
+                "https://github.com/example/record/blob/main/decisions/20261120t070003-notes-memory.yaml"
+            )
+        );
+    }
+
+    #[test]
+    fn a_decision_about_nothing_that_failed_is_a_matter_of_its_own() {
+        let mut tick = Tick::at("2026-11-20T07:05:00Z");
+        tick.record = with_decision(tick.record, "open.yaml", "20261120t070003-notes-memory");
+        tick.runs = vec![run(NOTES, "release-notes-29420580", &[])];
+        let matters = tick.seen();
+        let [matter] = matters.as_slice() else {
+            panic!("{matters:#?}");
+        };
+        assert_eq!(matter.kind, MatterKind::Decision);
+        assert_eq!(matter.key, "decision/20261120t070003-notes-memory");
+        assert_eq!(matter.what, "About growth/release-notes.");
+        assert_eq!(matter.since, "2026-11-20T07:00:03Z");
+        assert!(matter.is_open());
+    }
+
+    #[test]
+    fn an_answered_decision_stays_listed_for_a_day_with_who_answered() {
+        let mut tick = Tick::at("2026-11-20T10:00:00Z");
+        tick.record = with_decision(tick.record, "answered.yaml", "20261120t070003-notes-host");
+        let matters = tick.seen();
+        let [matter] = matters.as_slice() else {
+            panic!("{matters:#?}");
+        };
+        let ended = matter.ended.as_ref().unwrap();
+        assert_eq!(ended.outcome, Outcome::Answered);
+        assert_eq!(ended.at, "2026-11-20T09:12:00Z");
+        let given = matter.asked.as_ref().unwrap().given.as_ref().unwrap();
+        assert_eq!(given.option, "refuse");
+        assert!(!given.by.is_empty());
+
+        let mut later = Tick::at("2026-11-21T09:12:00Z");
+        later.record = with_decision(later.record, "answered.yaml", "20261120t070003-notes-host");
+        assert_eq!(later.seen(), []);
+    }
+
+    #[test]
+    fn a_change_that_waits_for_an_approval_is_a_matter_and_one_still_being_checked_is_not() {
+        let mut tick = Tick::at("2026-11-20T07:05:00Z");
+        tick.waiting = vec![
+            change(
+                16,
+                "Place growth/weekly-digest on lab",
+                Gate::Failed {
+                    summary: "tenir verify\n  waits for approval from ops (a-login): authority.team is ask\n".into(),
+                },
+            ),
+            change(17, "Upgrade worker-pool to 0.4.0", Gate::Pending),
+            change(
+                18,
+                "Change the charter",
+                Gate::Failed {
+                    summary: "the charter is not Tenir's to change".into(),
+                },
+            ),
+        ];
+        let matters = tick.seen();
+        let [matter] = matters.as_slice() else {
+            panic!("{matters:#?}");
+        };
+        assert_eq!(matter.kind, MatterKind::Change);
+        assert_eq!(matter.key, "change/16");
+        let waiting = matter.waiting.as_ref().unwrap();
+        assert_eq!(waiting.title, "Place growth/weekly-digest on lab");
+        assert_eq!(
+            waiting.waits_for,
+            "waits for approval from ops (a-login): authority.team is ask"
+        );
+        assert_eq!(
+            matter.link.as_deref(),
+            Some("https://github.com/example/record/pull/16")
+        );
+    }
+
+    #[test]
+    fn a_draft_in_the_last_stretch_of_its_period_is_a_matter() {
+        // Placed at 07:00 on the 20th with 72 hours: its team is told from
+        // 18 hours before the end, a quarter of the period.
+        let placed = "2026-11-20T07:00:00Z";
+        let mut early = Tick::at("2026-11-22T12:59:59Z");
+        early.record = with_draft(early.record, placed);
+        assert_eq!(early.seen(), []);
+
+        let mut tick = Tick::at("2026-11-22T13:00:00Z");
+        tick.record = with_draft(tick.record, placed);
+        let matters = tick.seen();
+        let [matter] = matters.as_slice() else {
+            panic!("{matters:#?}");
+        };
+        assert_eq!(matter.kind, MatterKind::Draft);
+        assert_eq!(matter.workload.as_deref(), Some("growth/triage"));
+        assert_eq!(matter.since, "2026-11-22T13:00:00Z");
+        assert_eq!(
+            matter.what,
+            "It has no scenarios, so it runs as a draft. Tenir retires it at 2026-11-23 07:00 UTC unless its owner adds scenarios."
+        );
+
+        let mut over = Tick::at("2026-11-23T07:00:00Z");
+        over.record = with_draft(over.record, placed);
+        assert_eq!(over.seen(), []);
+    }
+
+    #[test]
+    fn a_workload_kept_again_ends_its_matter_once_and_stays_listed_for_a_day() {
+        let mut memory = Memory::default();
+        let mut failing = Tick::at("2026-11-20T07:05:00Z");
+        failing.runs = vec![run(NOTES, "release-notes-29420580", FAILED)];
+        assert!(failing.turn(&mut memory, &[])[0].is_open());
+
+        let mut kept = Tick::at("2026-11-20T09:41:00Z");
+        kept.runs = vec![run(NOTES, "release-notes-29420640", &[])];
+        let listed = kept.turn(&mut memory, &[]);
+        let [matter] = listed.as_slice() else {
+            panic!("{listed:#?}");
+        };
+        assert_eq!(
+            matter.key,
+            "unmet/growth/release-notes/2026-11-19T07:00:02Z"
+        );
+        let ended = matter.ended.as_ref().unwrap();
+        assert_eq!(ended.outcome, Outcome::KeptAgain);
+        assert_eq!(ended.at, "2026-11-20T09:41:00Z");
+        assert_eq!(
+            ended.how,
+            "Its run release-notes-29420640 kept its promise."
+        );
+
+        let mut still = Tick::at("2026-11-20T12:00:00Z");
+        still.runs = vec![run(NOTES, "release-notes-29420640", &[])];
+        let listed = still.turn(&mut memory, &[]);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].ended.as_ref().unwrap().at,
+            "2026-11-20T09:41:00Z",
+            "it ended once"
+        );
+
+        let mut next_day = Tick::at("2026-11-21T09:41:00Z");
+        next_day.runs = vec![run(NOTES, "release-notes-29420640", &[])];
+        assert_eq!(next_day.turn(&mut memory, &[]), []);
+    }
+
+    #[test]
+    fn a_matter_keeps_the_moment_it_was_first_seen_at() {
+        let waits = Gate::Failed {
+            summary: "waits for approval from ops (a-login)".into(),
+        };
+        let mut memory = Memory::default();
+        let mut first = Tick::at("2026-11-20T07:05:00Z");
+        first.waiting = vec![change(
+            16,
+            "Place growth/weekly-digest on lab",
+            waits.clone(),
+        )];
+        assert_eq!(
+            first.turn(&mut memory, &[])[0].since,
+            "2026-11-20T07:05:00Z"
+        );
+        let mut second = Tick::at("2026-11-20T08:00:00Z");
+        second.waiting = vec![change(16, "Place growth/weekly-digest on lab", waits)];
+        assert_eq!(
+            second.turn(&mut memory, &[])[0].since,
+            "2026-11-20T07:05:00Z"
+        );
+    }
+
+    #[test]
+    fn a_change_that_no_longer_waits_ends_as_the_git_host_has_it() {
+        let waits = Gate::Failed {
+            summary: "waits for approval from ops (a-login)".into(),
+        };
+        for (state, outcome) in [
+            (State::Merged, Outcome::Merged),
+            (State::Closed, Outcome::Closed),
+        ] {
+            let mut memory = Memory::default();
+            let mut first = Tick::at("2026-11-20T07:05:00Z");
+            first.waiting = vec![change(
+                16,
+                "Place growth/weekly-digest on lab",
+                waits.clone(),
+            )];
+            first.turn(&mut memory, &[]);
+            let second = Tick::at("2026-11-20T08:00:00Z");
+            let left = memory.no_longer_waiting(&second.waiting);
+            assert_eq!(left.len(), 1);
+            assert_eq!(left[0].number, 16);
+            let listed = second.turn(&mut memory, &[(16, state)]);
+            assert_eq!(listed[0].ended.as_ref().unwrap().outcome, outcome);
+            assert!(memory.no_longer_waiting(&second.waiting).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_decision_answered_while_the_workload_is_still_unmet_shows_the_answer_in_its_matter() {
+        let mut tick = Tick::at("2026-11-20T10:00:00Z");
+        tick.record = with_decision(tick.record, "answered.yaml", "20261120t070003-notes-host");
+        tick.runs = vec![run(NOTES, "release-notes-29420580", FAILED)];
+        let matters = tick.seen();
+        let [matter] = matters.as_slice() else {
+            panic!("{matters:#?}");
+        };
+        assert_eq!(matter.kind, MatterKind::Unmet);
+        assert!(matter.is_open());
+        assert!(matter.asked.as_ref().unwrap().given.is_some());
+    }
+
+    #[test]
+    fn a_draft_that_got_its_scenarios_is_a_draft_no_longer() {
+        let placed = "2026-11-20T07:00:00Z";
+        let mut memory = Memory::default();
+        let mut draft = Tick::at("2026-11-22T13:00:00Z");
+        draft.record = with_draft(draft.record, placed);
+        assert!(draft.turn(&mut memory, &[])[0].is_open());
+
+        let mut promoted = Tick::at("2026-11-22T14:00:00Z");
+        promoted.record = with_draft(promoted.record, placed);
+        let triage = WorkloadRef::parse("growth/triage").unwrap();
+        let dir = promoted.record.workloads.get_mut(&triage).unwrap();
+        dir.scenarios.insert(
+            Name::new("weekly").unwrap(),
+            tenir_record::parse::from_yaml(
+                "kind: Scenario\nversion: v1alpha1\ngoal: Triage\ncheck: { exitCode: 0 }\n",
+            )
+            .unwrap(),
+        );
+        dir.workload.pass = Some(tenir_record::workload::PassRule { passes: 1, runs: 1 });
+        let listed = promoted.turn(&mut memory, &[]);
+        let ended = listed[0].ended.as_ref().unwrap();
+        assert_eq!(ended.outcome, Outcome::Promoted);
+        assert_eq!(ended.how, "Its owner added scenarios.");
+    }
+}
