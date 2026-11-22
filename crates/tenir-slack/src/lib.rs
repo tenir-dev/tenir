@@ -19,5 +19,6 @@ pub mod ledger;
 pub mod matters;
 pub mod mention;
 pub mod messages;
+pub mod people;
 pub mod process;
 pub mod socket;

@@ -15,13 +15,18 @@ readme.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+jiff.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 tenir-githost.workspace = true
 tenir-record.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+wiremock.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 

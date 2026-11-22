@@ -174,6 +174,10 @@ impl Mentions {
                 }
                 None => "I cannot carry that out from Slack here.".to_owned(),
             };
+            // Nothing is said in the thread when the person alone was told.
+            if said.is_empty() {
+                return Ok(());
+            }
             let message = messages::line(&said);
             self.slack
                 .post(&Post {

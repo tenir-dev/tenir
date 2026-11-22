@@ -704,6 +704,60 @@ pub async fn open_as_person(
     ))
 }
 
+/// Approves a pull request in a person's name, with their token. On their
+/// own pull request GitHub takes no approval, and nothing is done.
+pub async fn approve_as_person(
+    api: &str,
+    owner: &str,
+    repo: &str,
+    token: &str,
+    number: u64,
+    body: &str,
+) -> Result<(), Error> {
+    let client = Octocrab::builder()
+        .base_uri(api)
+        .map_err(host)?
+        .personal_token(token.to_owned())
+        .build()
+        .map_err(host)?;
+    let approved: Result<Value, _> = client
+        .post(
+            format!("/repos/{owner}/{repo}/pulls/{number}/reviews"),
+            Some(&json!({ "event": "APPROVE", "body": body })),
+        )
+        .await;
+    match approved {
+        Ok(_) => Ok(()),
+        Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 422 => Ok(()),
+        Err(e) => Err(host(e)),
+    }
+}
+
+/// Merges a pull request in a person's name, with their token, by
+/// squashing it. GitHub refuses what its rules hold back.
+pub async fn merge_as_person(
+    api: &str,
+    owner: &str,
+    repo: &str,
+    token: &str,
+    number: u64,
+) -> Result<(), Error> {
+    let client = Octocrab::builder()
+        .base_uri(api)
+        .map_err(host)?
+        .personal_token(token.to_owned())
+        .build()
+        .map_err(host)?;
+    let _: Value = client
+        .put(
+            format!("/repos/{owner}/{repo}/pulls/{number}/merge"),
+            Some(&json!({ "merge_method": "squash" })),
+        )
+        .await
+        .map_err(host)?;
+    Ok(())
+}
+
 /// The pull request that `tenir accept` merges: the declaration's own.
 pub struct Acceptance<'a> {
     /// The workload's file, which the pull request must hold.

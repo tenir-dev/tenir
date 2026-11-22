@@ -3674,6 +3674,9 @@ name = "tenir-api"
 version = "0.4.3"
 dependencies = [
  "anyhow",
+ "jiff 1.0.0",
+ "reqwest 0.13.5",
+ "serde",
  "serde-saphyr",
  "serde_json",
  "tempfile",
@@ -3681,6 +3684,7 @@ dependencies = [
  "tenir-record",
  "thiserror",
  "tokio",
+ "wiremock",
 ]
 
 [[package]]
@@ -3870,6 +3874,7 @@ dependencies = [
 name = "tenir-slack"
 version = "0.4.0"
 dependencies = [
+ "anyhow",
  "futures",
  "insta",
  "jiff 1.0.0",
@@ -3878,7 +3883,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "tenir-api",
  "tenir-chat",
+ "tenir-githost",
+ "tenir-record",
  "thiserror",
  "tokio",
  "tokio-tungstenite",

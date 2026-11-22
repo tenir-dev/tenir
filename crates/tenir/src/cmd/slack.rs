@@ -69,6 +69,38 @@ pub struct Run {
     /// How often the channels are brought in step with the keeper.
     #[arg(long, env = "TENIR_SLACK_SECONDS", default_value_t = 10)]
     pub every: u64,
+    /// The client ID of the team's own `tenir` GitHub App, for people who
+    /// act from Slack in their own name where the charter allows it.
+    /// Without it, nobody acts from Slack.
+    #[arg(long, env = "TENIR_GITHUB_CLIENT_ID")]
+    pub github_client_id: Option<String>,
+    /// The record repository, such as https://github.com/acme/record.
+    #[arg(long, env = "TENIR_REPOSITORY")]
+    pub repository: Option<String>,
+    /// GitHub, where people sign in.
+    #[arg(long, default_value = "https://github.com")]
+    pub github: String,
+    /// GitHub's API, where people act.
+    #[arg(long, default_value = "https://api.github.com")]
+    pub github_api: String,
+}
+
+/// `owner` and `name` from a repository's address.
+fn owner_and_name(repository: &str) -> anyhow::Result<(String, String)> {
+    let path = repository
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .rsplitn(3, '/')
+        .take(2)
+        .collect::<Vec<_>>();
+    match path.as_slice() {
+        [name, owner] if !name.is_empty() && !owner.is_empty() && !owner.contains(':') => {
+            Ok(((*owner).to_owned(), (*name).to_owned()))
+        }
+        _ => bail!(
+            "{repository:?} is not a repository's address such as https://github.com/acme/record"
+        ),
+    }
 }
 
 pub fn run(args: &Slack) -> anyhow::Result<ExitCode> {
@@ -146,11 +178,34 @@ fn serve(args: &Run) -> anyhow::Result<ExitCode> {
         if let Some(dir) = args.ledger.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
         }
+        let people = match (&args.github_client_id, &args.repository) {
+            (Some(client_id), Some(repository)) => {
+                let (owner, repo) = owner_and_name(repository)?;
+                Some(tenir_slack::people::People::new(
+                    slack.clone(),
+                    keeper.clone(),
+                    Arc::new(tenir_slack::people::GitHubHands {
+                        api: args.github_api.clone(),
+                        owner,
+                        repo,
+                    }),
+                    tenir_slack::people::SignInAt {
+                        github: args.github.clone(),
+                        api: args.github_api.clone(),
+                        client_id: client_id.clone(),
+                    },
+                    Duration::from_secs(180),
+                ))
+            }
+            _ => None,
+        };
         let inbox = Arc::new(std::sync::Mutex::new(Vec::new()));
         let desk = Arc::new(tenir_slack::asks::Desk {
             keeper: keeper.clone(),
             inbox: inbox.clone(),
-            people: None,
+            people: people
+                .clone()
+                .map(|p| p as Arc<dyn tenir_slack::asks::ActsForPeople>),
         });
         let mentions = Arc::new(Mentions::new(
             slack.clone(),
@@ -166,7 +221,7 @@ fn serve(args: &Run) -> anyhow::Result<ExitCode> {
                 path: args.ledger.clone(),
             }),
             mentions,
-            clicks: None,
+            clicks: people.map(|p| p as Arc<dyn tenir_slack::process::Clicks>),
             inbox,
             every: Duration::from_secs(args.every.max(1)),
         };
@@ -182,6 +237,22 @@ fn serve(args: &Run) -> anyhow::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repository_s_address_gives_its_owner_and_name() {
+        for address in [
+            "https://github.com/acme/record",
+            "https://github.com/acme/record.git",
+            "https://github.com/acme/record/",
+        ] {
+            assert_eq!(
+                owner_and_name(address).unwrap(),
+                ("acme".into(), "record".into()),
+                "{address}"
+            );
+        }
+        assert!(owner_and_name("record").is_err());
+    }
 
     #[test]
     fn the_manifest_asks_for_four_permissions_and_a_socket() {

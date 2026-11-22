@@ -31,7 +31,12 @@ const CHANGE_FOR: i64 = 14 * 24 * 60 * 60;
 /// Carries out in a person's name what needs it. Where the charter lets
 /// Slack act for people, the Slack process has one.
 pub trait ActsForPeople: Send + Sync {
-    fn act<'a>(&'a self, taken: Taken<'a>) -> Pin<Box<dyn Future<Output = String> + Send + 'a>>;
+    /// The line for the thread, or nothing when the person alone was told
+    /// why not.
+    fn act<'a>(
+        &'a self,
+        taken: Taken<'a>,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
 }
 
 /// What asks are carried out with.
@@ -112,7 +117,7 @@ impl Desk {
                 }
             }
             _ if in_their_name => match &self.people {
-                Some(people) => people.act(taken).await,
+                Some(people) => people.act(taken).await.unwrap_or_default(),
                 None => unreachable_line(),
             },
             request => by_hand(request),

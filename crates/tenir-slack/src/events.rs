@@ -60,6 +60,28 @@ pub struct Click {
     trigger: String,
 }
 
+impl Click {
+    /// A click as a test makes it up.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        channel: &str,
+        user: &str,
+        action: &str,
+        value: &str,
+        message_ts: &str,
+    ) -> Self {
+        Self {
+            channel: channel.into(),
+            user: user.into(),
+            action: action.into(),
+            value: value.into(),
+            message_ts: message_ts.into(),
+            thread: None,
+            trigger: format!("trigger-{message_ts}-{action}"),
+        }
+    }
+}
+
 impl Event {
     /// What makes this the same event when Slack delivers it a second time.
     pub fn key(&self) -> String {
