@@ -1,0 +1,309 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The platform: what Tenir has assembled on one cluster, at
+//! `platform/<cluster>/platform.yaml`. Tenir writes it; people change it
+//! through pins in the charter.
+//!
+//! ```yaml
+//! kind: Platform
+//! version: v1alpha1
+//! cluster: lab
+//! release: 0.1.0                 # the Tenir release whose packs it follows
+//! components:
+//!   - name: ax
+//!     pack: ax
+//!     version: 68877621f9e2
+//!     parameters: { storageClass: standard }
+//!     reason: growth/release-notes runs as a task in a gVisor sandbox
+//!     workloads: [growth/release-notes]
+//!     pin: { version: 68877621f9e2, until: 2027-01-31 }   # copied from the charter
+//!     change: { phase: upgrade, target: 1a2b3c4d5e6f, step: server, entry: 20261201t090000-upgrade-ax }
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::Version;
+use crate::name::{Id, Name};
+use crate::parse::{Errors, FieldError, Validate};
+use crate::values::{Date, Duration, ImageRef, Timestamp, WorkloadRef};
+use crate::workload::{Schedule, WorkloadAllocation, WorkloadReach};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Platform {
+    pub kind: PlatformKind,
+    pub version: Version,
+    pub cluster: Name,
+    /// The Tenir release whose packs the platform follows.
+    pub release: String,
+    #[serde(default)]
+    pub components: Vec<Component>,
+    /// The workloads whose objects are on the platform, each as it was last
+    /// accepted: a change to a workload file reaches the cluster only when
+    /// Tenir materialises it here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workloads: Vec<Placed>,
+}
+
+/// A workload as it was materialised. Its objects under `system/`, `apps/`
+/// and `ax/` are rendered from this entry and the charter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Placed {
+    pub workload: WorkloadRef,
+    /// The wrapped image, in the charter's registry, pinned by digest.
+    pub image: ImageRef,
+    /// The owner's image it was made from, pinned by digest.
+    pub original: ImageRef,
+    /// The command the task runs: the workload's own, or else the image's
+    /// entrypoint followed by its command.
+    pub command: Vec<String>,
+    /// Without a schedule, the workload runs on demand only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Schedule>,
+    pub finish_within: Duration,
+    pub allocation: WorkloadAllocation,
+    #[serde(default)]
+    pub reach: WorkloadReach,
+    /// When Tenir placed it: a draft's period runs from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_at: Option<Timestamp>,
+    /// While true, its schedule is suspended and Tenir starts none of its
+    /// runs: its crew answered a decision about it with `pause`, or one is
+    /// open and its `whileOpen` is `pause`. A new version is placed without
+    /// it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// The accepted new version, proven beside this one. Nothing renders
+    /// from it: this one keeps running until its scenarios pass, or its team
+    /// decides to switch anyway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Box<Placed>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum PlatformKind {
+    Platform,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Component {
+    pub name: Name,
+    /// The pack that knows how to install, check, upgrade and remove it.
+    pub pack: Name,
+    /// The component's version or commit, as the pack pins it.
+    pub version: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, Parameter>,
+    /// Why the component is there.
+    pub reason: String,
+    /// The workloads that need it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workloads: Vec<WorkloadRef>,
+    /// The charter's pin that holds the component, when one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<PinNote>,
+    /// Set while a change moves the component.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<InChange>,
+}
+
+/// A parameter's value: text, a whole number or a flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Parameter {
+    Flag(bool),
+    Number(i64),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PinNote {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Date>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InChange {
+    pub phase: Phase,
+    /// The version an upgrade moves the component to. An install or a removal has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The step of the change that is under way: the steps before it are done.
+    pub step: Name,
+    /// The changelog entry of the change.
+    pub entry: Id,
+    /// While true, the workloads' schedules are paused: the step that
+    /// pauses runs sets it, and the change's end or its undo clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// The workloads' images wrapped with the runner the change moves to,
+    /// by `<team>/<name>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wrapped: BTreeMap<String, ImageRef>,
+    /// Whether the workloads' templates run the wrapped images: from the
+    /// step that switches them, until the change ends and they become the
+    /// placements' own, or its undo drops them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub switched: bool,
+    /// The record's revision when the change began. An undo that reverts
+    /// the whole change brings the cluster's tree back to it, as it was
+    /// committed there, since a release renders only its own versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+/// Which of its pack's steps a change goes through.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    Install,
+    Upgrade,
+    Remove,
+}
+
+impl Platform {
+    /// Whether a change under way has paused the workloads' schedules.
+    pub fn paused(&self) -> bool {
+        self.components
+            .iter()
+            .any(|c| c.change.as_ref().is_some_and(|change| change.paused))
+    }
+
+    /// The image the workload's template runs: the one a change under way
+    /// switched it to, or else its own.
+    pub fn running_image<'a>(&'a self, placed: &'a Placed) -> &'a ImageRef {
+        let key = placed.workload.to_string();
+        self.components
+            .iter()
+            .filter_map(|c| c.change.as_ref())
+            .filter(|change| change.switched)
+            .find_map(|change| change.wrapped.get(&key))
+            .unwrap_or(&placed.image)
+    }
+
+    pub fn component(&self, name: &str) -> Option<&Component> {
+        self.components.iter().find(|c| c.name.as_str() == name)
+    }
+}
+
+impl Validate for Platform {
+    fn validate(&self) -> Vec<FieldError> {
+        let mut errors = Errors::default();
+        if !is_release(&self.release) {
+            errors.push(
+                "release",
+                format!("{:?} is not a Tenir release such as 0.1.0", self.release),
+            );
+        }
+        let mut names = BTreeSet::new();
+        for (i, c) in self.components.iter().enumerate() {
+            let field = format!("components[{i}]");
+            if !names.insert(&c.name) {
+                errors.push(
+                    format!("{field}.name"),
+                    format!("{} appears more than once", c.name),
+                );
+            }
+            if c.version.trim().is_empty() {
+                errors.push(format!("{field}.version"), "must not be empty");
+            }
+            if c.reason.trim().is_empty() {
+                errors.push(
+                    format!("{field}.reason"),
+                    "every component says why it is there",
+                );
+            }
+            if let Some(change) = &c.change {
+                let at = format!("{field}.change.target");
+                match (change.phase, &change.target) {
+                    (Phase::Upgrade, None) => {
+                        errors.push(at, "an upgrade names the version it moves to");
+                    }
+                    (Phase::Upgrade, Some(target)) if *target == c.version => {
+                        errors.push(at, "a change moves the component to another version");
+                    }
+                    (Phase::Install | Phase::Remove, Some(_)) => {
+                        errors.push(at, "only an upgrade has a target");
+                    }
+                    _ => {}
+                }
+                // A revert is judged against this revision, so it must name
+                // one commit, not a ref that could be moved to the change.
+                if let Some(from) = &change.from
+                    && !is_commit_id(from)
+                {
+                    errors.push(
+                        format!("{field}.change.from"),
+                        "must be a full commit id, the one the change began from",
+                    );
+                }
+            }
+            for key in c.parameters.keys() {
+                let ok = key.chars().next().is_some_and(|ch| ch.is_ascii_lowercase())
+                    && key.chars().all(|ch| ch.is_ascii_alphanumeric());
+                if !ok {
+                    errors.push(
+                        format!("{field}.parameters.{key}"),
+                        "parameter names are lowerCamelCase",
+                    );
+                }
+            }
+        }
+        let mut placed = BTreeSet::new();
+        for (i, w) in self.workloads.iter().enumerate() {
+            let field = format!("workloads[{i}]");
+            if !placed.insert(&w.workload) {
+                errors.push(
+                    format!("{field}.workload"),
+                    format!("{} appears more than once", w.workload),
+                );
+            }
+            for (key, image) in [("image", &w.image), ("original", &w.original)] {
+                if image.digest().is_none() {
+                    errors.push(format!("{field}.{key}"), "must be pinned by digest");
+                }
+            }
+            if w.command.is_empty() {
+                errors.push(
+                    format!("{field}.command"),
+                    "a task runs only the command it names",
+                );
+            }
+            if w.finish_within.seconds() == 0 {
+                errors.push(format!("{field}.finishWithin"), "must be longer than zero");
+            }
+            if w.allocation.at_once == 0 {
+                errors.push(format!("{field}.allocation.atOnce"), "must be at least 1");
+            }
+        }
+        errors.into_vec()
+    }
+}
+
+/// `MAJOR.MINOR.PATCH`, with an optional `-pre.N` suffix.
+fn is_release(text: &str) -> bool {
+    let (core, pre) = text.split_once('-').unwrap_or((text, ""));
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && (pre.is_empty() || pre.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
+}
+
+/// Whether `text` is a full Git commit id: 40 hex digits, or 64 in a
+/// repository that uses SHA-256.
+pub fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}

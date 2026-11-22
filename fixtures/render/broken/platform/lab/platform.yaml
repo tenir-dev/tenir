@@ -1,0 +1,29 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: kagent
+    pack: kagent
+    version: v0.7.0
+    reason: A pack this release does not carry.
+  - name: base-old
+    pack: base
+    version: v1.0.0
+    parameters: { mode: "on" }
+    reason: A version the pack does not pin.
+  - name: app
+    pack: app
+    version: v0.3.0
+    parameters: { colour: red }
+    reason: A parameter the pack does not have.
+  - name: base
+    pack: base
+    version: v1.2.0
+    reason: No value for the mode parameter, which has no default.
+  - name: base-early
+    pack: base
+    version: v1.2.0
+    parameters: { mode: "on" }
+    reason: A step the pack does not have.
+    change: { phase: install, step: configure, entry: 20261117t130000-install-base }

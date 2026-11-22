@@ -1,0 +1,65 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+kind: Pack
+name: argo-cd
+pin:
+  release: v3.6.1
+# upstream/install.yaml is Argo CD v3.6.1's manifests/install.yaml as it is
+# (https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.1/manifests/install.yaml),
+# with upstream's licence in LICENSE. It names its images by tag; the
+# renderer pins them to these digests.
+images:
+  argocd: quay.io/argoproj/argocd:v3.6.1@sha256:296e3d74f449b2ce45265613fcb68c18ed7366488360c8ea32f5f2a93d2e5c54
+  dex: ghcr.io/dexidp/dex:v2.46.0@sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777
+  redis: public.ecr.aws/docker/library/redis:8.10.1-alpine@sha256:ef216d85ec44f4fdf7c0e6df2d1757a4734ed32fbb278cabd3181b5a27353b79
+# Two projects with different rights. tenir-system takes platform/<cluster>/system/
+# with cluster-wide kinds. tenir-apps takes platform/<cluster>/apps/ with
+# namespaced kinds in the teams' runs namespaces only, never in tenir-install,
+# whose account is cluster-admin. Both applications sync only what is out of
+# sync, so that a Job is created again only when its own manifest changes.
+parameters:
+  - name: namespace
+    default: argocd
+    change: { class: platform-upgrade, undo: restore }
+  - name: recordRepository
+    from: keeper.recordRepository
+    change: { class: reach, undo: revert }
+  - name: revision
+    default: main
+    change: { class: platform-upgrade, undo: revert }
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: restore }
+steps:
+  install:
+    - id: argo-cd
+      class: platform-install
+      undo: revert
+      renders: [namespace.yaml, upstream/install.yaml]
+      namespace: "{{ params.namespace }}"
+      checks: [server, repo-server, application-controller]
+    - id: applications
+      class: platform-install
+      undo: revert
+      renders: [projects.yaml, applications.yaml]
+  upgrade:
+    - id: argo-cd
+      class: platform-upgrade
+      undo: restore
+      renders: [namespace.yaml, upstream/install.yaml]
+      namespace: "{{ params.namespace }}"
+      checks: [server, repo-server, application-controller]
+  remove:
+    - id: argo-cd
+      class: platform-remove
+      undo: none
+checks:
+  - id: server
+    check:
+      ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: argocd-server }
+  - id: repo-server
+    check:
+      ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: argocd-repo-server }
+  - id: application-controller
+    check:
+      ready: { kind: StatefulSet, namespace: "{{ params.namespace }}", name: argocd-application-controller }

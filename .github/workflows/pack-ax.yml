@@ -1,0 +1,209 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: pack-ax
+
+# Builds AX at one commit for linux/amd64 and linux/arm64 and publishes, by
+# digest under ghcr.io/tenir-dev/tenir-packs: the server, the default task
+# runner, the CLI, and the runner as one layer per architecture for wrapping.
+# Then pushes a branch that pins the commit in packs/ax/pack.yaml with those
+# digests and with upstream's manifests and protos from the same commit, and
+# opens a pull request when the repository lets workflows open one.
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "An AX commit whose own end-to-end run passed, 12 to 40 hex digits"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pack-ax
+  cancel-in-progress: false
+
+env:
+  REPO: ghcr.io/tenir-dev/tenir-packs
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      commit: ${{ steps.commit.outputs.full }}
+      short: ${{ steps.commit.outputs.short }}
+      server: ${{ steps.server.outputs.digest }}
+      runner: ${{ steps.runner.outputs.digest }}
+      cli: ${{ steps.cli.outputs.digest }}
+      layer: ${{ steps.layer.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: commit
+        name: The commit in full
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "${COMMIT}" =~ ^[0-9a-f]{12,40}$ ]] || { echo "not a commit: ${COMMIT}"; exit 1; }
+          full=$(gh api "repos/google/ax/commits/${COMMIT}" --jq .sha)
+          echo "full=${full}" >> "${GITHUB_OUTPUT}"
+          echo "short=${full:0:12}" >> "${GITHUB_OUTPUT}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: google/ax
+          ref: ${{ steps.commit.outputs.full }}
+          path: ax
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: ax/go.mod
+          cache-dependency-path: ax/go.sum
+      - name: Static binaries, as AX's Makefile builds them
+        working-directory: ax
+        run: |
+          for arch in amd64 arm64; do
+            for cmd in ax-server ax-task-runner ax; do
+              GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 \
+                go build -trimpath -ldflags="-s -w" -o "bin/linux_${arch}/${cmd}" "./cmd/${cmd}"
+            done
+          done
+          file bin/linux_*/*
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: server
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ax
+          file: .github/pack-ax/server.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ env.REPO }}/ax-server:${{ steps.commit.outputs.short }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://github.com/google/ax
+            org.opencontainers.image.revision=${{ steps.commit.outputs.full }}
+            org.opencontainers.image.licenses=Apache-2.0
+      - id: runner
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ax
+          file: .github/pack-ax/task-runner.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ env.REPO }}/ax-task-runner:${{ steps.commit.outputs.short }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://github.com/google/ax
+            org.opencontainers.image.revision=${{ steps.commit.outputs.full }}
+            org.opencontainers.image.licenses=Apache-2.0
+      - id: cli
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ax
+          file: .github/pack-ax/cli.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ env.REPO }}/ax-cli:${{ steps.commit.outputs.short }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://github.com/google/ax
+            org.opencontainers.image.revision=${{ steps.commit.outputs.full }}
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: crane
+        run: go install github.com/google/go-containerregistry/cmd/crane@v0.21.7
+      # One layer per architecture, with the same bytes every time: the
+      # runner at usr/local/bin/ax-task-runner (0755, root) and AX's licence.
+      # No directory entries, so the layer changes nothing else in an image.
+      - id: layer
+        name: The runner as one layer per architecture
+        env:
+          SHORT: ${{ steps.commit.outputs.short }}
+        run: |
+          for arch in amd64 arm64; do
+            root="layer-${arch}"
+            install -D -m 0755 "ax/bin/linux_${arch}/ax-task-runner" "${root}/usr/local/bin/ax-task-runner"
+            install -D -m 0644 ax/LICENSE "${root}/usr/local/share/licenses/ax/LICENSE"
+            tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime=@0 -C "${root}" \
+              -cf "runner-${arch}.tar" usr/local/bin/ax-task-runner usr/local/share/licenses/ax/LICENSE
+            gzip -n -9 "runner-${arch}.tar"
+            crane append --oci-empty-base -f "runner-${arch}.tar.gz" -t "${REPO}/ax-runner-layer:${SHORT}-${arch}"
+            crane mutate --set-platform "linux/${arch}" \
+              --label "org.opencontainers.image.revision=${{ steps.commit.outputs.full }}" \
+              --label "org.opencontainers.image.licenses=Apache-2.0" \
+              -t "${REPO}/ax-runner-layer:${SHORT}-${arch}" "${REPO}/ax-runner-layer:${SHORT}-${arch}"
+          done
+          crane index append -t "${REPO}/ax-runner-layer:${SHORT}" \
+            -m "${REPO}/ax-runner-layer:${SHORT}-amd64" -m "${REPO}/ax-runner-layer:${SHORT}-arm64"
+          echo "digest=$(crane digest "${REPO}/ax-runner-layer:${SHORT}")" >> "${GITHUB_OUTPUT}"
+      - name: Every image carries AX's licence
+        env:
+          SHORT: ${{ steps.commit.outputs.short }}
+        run: |
+          for image in ax-server ax-task-runner ax-cli ax-runner-layer; do
+            for arch in amd64 arm64; do
+              licence=$(crane export --platform "linux/${arch}" "${REPO}/${image}:${SHORT}" - \
+                | tar -xO usr/local/share/licenses/ax/LICENSE)
+              [[ "${licence}" == *"Apache License"* ]] \
+                || { echo "${image} linux/${arch} lacks AX's licence"; exit 1; }
+            done
+          done
+
+  pin:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: google/ax
+          ref: ${{ needs.build.outputs.commit }}
+          path: ax
+          persist-credentials: false
+      - name: The pin, the digests and upstream's files
+        env:
+          SHORT: ${{ needs.build.outputs.short }}
+          SERVER: ${{ needs.build.outputs.server }}
+          RUNNER: ${{ needs.build.outputs.runner }}
+          LAYER: ${{ needs.build.outputs.layer }}
+          CLI: ${{ needs.build.outputs.cli }}
+        run: |
+          python3 .github/pack-ax/pin.py
+          rm -rf ax
+          git diff --stat
+      - name: A branch, and a pull request when workflows may open one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHORT: ${{ needs.build.outputs.short }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          branch="pack/ax-${SHORT}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "${branch}"
+          git add packs/ax
+          git commit -q -s -m "chore(packs): pin AX at ${SHORT}" -m "Built from google/ax ${COMMIT} by ${RUN}."
+          git push -f origin "${branch}"
+          body="AX at google/ax@${COMMIT}, built by ${RUN}. Check the digests with crane digest."
+          if gh pr create --base main --head "${branch}" --title "chore(packs): pin AX at ${SHORT}" --body "${body}"; then
+            exit 0
+          fi
+          echo "This repository does not let workflows open pull requests: open one from ${branch}." >> "${GITHUB_STEP_SUMMARY}"

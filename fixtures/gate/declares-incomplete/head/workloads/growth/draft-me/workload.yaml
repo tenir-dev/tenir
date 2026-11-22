@@ -1,0 +1,5 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agents/draft-me:0.1.0

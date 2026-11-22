@@ -1,0 +1,45 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: Bug report
+description: Something Tenir does that it should not, or does not do that it should.
+labels: [bug, triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting. Security problems do not belong here: follow SECURITY.md instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce it
+      description: The smallest set of steps that shows the bug. Commands as you ran them.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output and logs
+      description: The command's output, the keeper's log, or the pull request Tenir opened. Remove any secret first.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Tenir version
+      description: The output of `tenir --version`, or the keeper's image digest.
+    validations:
+      required: true
+  - type: input
+    id: cluster
+    attributes:
+      label: Cluster
+      description: Kubernetes version and distribution (kind, k3s, GKE, ...), and the GitOps engine.
+    validations:
+      required: true

@@ -1,0 +1,35 @@
+---
+source: crates/tenir-keeper/src/draft.rs
+expression: "card(&Card\n{\n    workload: &workload, completed: &completed, found: &found, charter:\n    &charter, needs_ops: &needs,\n})"
+---
+```text
+release-notes · proposed
+Runs:            ghcr.io/acme/release-notes-agent@sha256:9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c as a task, on the schedule `0 7 * * 1-5`
+Keeps true:      each run finishes within 7m · no scenarios yet, so it runs as a draft for 72h unless you add some
+May reach:       its model through growth-openai · api.github.com · https://github.com/acme/app.git · nothing else
+May use:         400m CPU, 896Mi per run, 1 at once, from the growth allocation
+Asks you first:  a new image, model, tool, host or repository
+While a decision is open: keep the last accepted version running
+Not covered:     what it produces beyond your scenarios · token spend, which is not capped
+Still to prove:  scenarios in the sandbox · the finish time, measured once
+Needs ops:       workload growth/release-notes added: authority.team is ask
+Runs on:         AX task · Agent Substrate · gVisor
+Measured:        ready after 1.2 s, ran 192 s, 41.8 CPU seconds, peak 584 MiB, exit code 0
+Refused hosts:   none that the egress gateway logged
+```
+
+A host that no rule names fails to resolve in the sandbox, and nothing records it, so the refused hosts are only those the egress gateway saw.
+The image needs `git`, to clone the repositories the workload names.
+
+The end of the trial's log, which the agent can also write to:
+
+```text
+started
+wrote the notes
+```
+
+The model credential is not injected in the trial: the team's grant comes with the workload.
+
+Accept it with `tenir accept growth/release-notes`, change the file in this pull request, or close it.
+
+<!-- tenir:declaration drafted -->

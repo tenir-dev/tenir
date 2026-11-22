@@ -1,0 +1,4 @@
+kind: Scenario
+version: v1alpha1
+goal: A scenario of a workload whose file does not load
+check: { exitCode: 0 }

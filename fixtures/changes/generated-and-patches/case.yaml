@@ -1,0 +1,11 @@
+base: lab
+remove:
+  - platform/lab/system/agent-substrate/access-policy.yaml
+  - platform/lab/patches/installer-retries.yaml
+expect:
+  - generated platform/lab/REBUILD.md changed
+  - generated platform/lab/apps/claims/triage.yaml added
+  - generated platform/lab/system/agent-substrate/access-policy.yaml removed
+  - generated platform/lab/system/agent-substrate/installer-access.yaml changed
+  - patch lab/installer-retries.yaml removed
+  - patch lab/worker-pool-nodes.yaml added

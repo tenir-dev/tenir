@@ -1,0 +1,137 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ax-postgres-password
+  namespace: {{ params.namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ax-postgres-password
+  namespace: {{ params.namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [ax-postgres]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ax-postgres-password
+  namespace: {{ params.namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ax-postgres-password
+subjects:
+  - kind: ServiceAccount
+    name: ax-postgres-password
+    namespace: {{ params.namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ax-postgres-password
+  namespace: {{ params.namespace }}
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      serviceAccountName: ax-postgres-password
+      restartPolicy: Never
+      containers:
+        - name: ensure-secret
+          image: {{ params.tenirImage }}
+          args: [ensure-secret, --namespace, {{ params.namespace }}, --name, ax-postgres, --key, password]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ax-postgres
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/name: ax-postgres
+    app.kubernetes.io/part-of: ax
+spec:
+  replicas: 1
+  serviceName: ax-postgres
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ax-postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ax-postgres
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: postgres
+          image: {{ images.postgres }}
+          env:
+            - { name: POSTGRES_USER, value: ax }
+            - { name: POSTGRES_DB, value: ax }
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: ax-postgres, key: password }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports:
+            - { containerPort: 5432, name: postgres }
+          readinessProbe:
+            exec:
+              command: [pg_isready, -U, ax, -d, ax]
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: 1000m, memory: 1Gi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: ax-postgres
+          app.kubernetes.io/part-of: ax
+      spec:
+        accessModes: [ReadWriteOnce]
+{%- if params.storageClass %}
+        storageClassName: {{ params.storageClass }}
+{%- endif %}
+        resources:
+          requests:
+            storage: {{ params.databaseSize }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ax-postgres
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/name: ax-postgres
+    app.kubernetes.io/part-of: ax
+spec:
+  ports:
+    - { port: 5432, targetPort: 5432, name: postgres }
+  selector:
+    app.kubernetes.io/name: ax-postgres
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ax-postgres
+  namespace: {{ params.namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ax-postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ax-server
+      ports:
+        - { protocol: TCP, port: 5432 }

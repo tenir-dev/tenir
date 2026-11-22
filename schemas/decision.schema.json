@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Decision",
+  "type": "object",
+  "properties": {
+    "about": {
+      "description": "The workload it concerns, if any.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkloadRef"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "answer": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Answer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "cause": {
+      "description": "What the decision is about, as a stable key, so that the same\nquestion is opened once.",
+      "type": "string"
+    },
+    "cluster": {
+      "$ref": "#/$defs/Name"
+    },
+    "fallback": {
+      "description": "What applies while the decision is open.",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/DecisionKind"
+    },
+    "openedAt": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "options": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DecisionOption"
+      }
+    },
+    "owner": {
+      "description": "The one crew that answers.",
+      "$ref": "#/$defs/Crew"
+    },
+    "question": {
+      "type": "string"
+    },
+    "version": {
+      "$ref": "#/$defs/Version"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "version",
+    "cluster",
+    "owner",
+    "cause",
+    "question",
+    "options",
+    "fallback",
+    "openedAt"
+  ],
+  "$defs": {
+    "Answer": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "by": {
+          "$ref": "#/$defs/Login"
+        },
+        "option": {
+          "description": "The id of the chosen option.",
+          "$ref": "#/$defs/Name"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "option",
+        "by",
+        "at"
+      ]
+    },
+    "Crew": {
+      "description": "A crew: ops, or one team of the AI crew.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "ops"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "team": {
+              "$ref": "#/$defs/Name"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "team"
+          ]
+        }
+      ]
+    },
+    "DecisionKind": {
+      "type": "string",
+      "enum": [
+        "Decision"
+      ]
+    },
+    "DecisionOption": {
+      "type": "object",
+      "properties": {
+        "cost": {
+          "description": "What choosing it costs, in the owner's terms.",
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/Name"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "summary",
+        "cost"
+      ]
+    },
+    "Login": {
+      "description": "A GitHub login, or an app's bot such as tenir[bot].",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9-]{1,39}(\\[bot\\])?$"
+    },
+    "Name": {
+      "description": "Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.",
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "Timestamp": {
+      "description": "An RFC 3339 time such as 2026-11-20T07:00:03Z.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "Version": {
+      "description": "The version of every record file. A change to the shape of a file after\nthe first tagged release comes with a new version and a migration note.",
+      "type": "string",
+      "enum": [
+        "v1alpha1"
+      ]
+    },
+    "WorkloadRef": {
+      "description": "A workload by team and name, such as growth/release-notes.",
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    }
+  }
+}

@@ -1,0 +1,224 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # The release runs it on the tagged commit before it publishes anything.
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A newer push cancels an older run on a branch or a pull request. On main
+# every commit keeps its own run, so each commit's result stays readable: the
+# group there is the run itself.
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      registry:
+        image: registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+        ports:
+          - 5000:5000
+    env:
+      TENIR_TEST_REGISTRY: localhost:5000
+      # With full debug information the workspace's test binaries outgrow
+      # the runner's disk and the linker dies; line tables keep backtraces.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: tools
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-deny@0.21
+      # The four commands report on their own: once the tools are in place,
+      # each runs whatever the others showed, and any one failing fails the
+      # job.
+      - name: cargo fmt --check
+        run: cargo fmt --check
+      - name: cargo clippy
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # The live tests are ignored unless asked for. CI has a registry, so it
+      # runs the ones that need only that; suite/live.sh runs the rest
+      # against the suite's cluster.
+      - name: cargo test
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          cargo test --workspace
+          cargo test -p tenir-oci -- --ignored
+      - name: cargo deny check
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: cargo deny check
+
+  workflows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint, checked against its release's checksums
+        env:
+          VERSION: 1.7.12
+        run: |
+          base="https://github.com/rhysd/actionlint/releases/download/v${VERSION}"
+          file="actionlint_${VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -O "${base}/${file}" -O "${base}/actionlint_${VERSION}_checksums.txt"
+          grep " ${file}\$" "actionlint_${VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "${file}" actionlint
+          sudo install actionlint /usr/local/bin/actionlint
+          rm -f actionlint "${file}" "actionlint_${VERSION}_checksums.txt"
+      - name: Lint these workflows and the gate's workflow that tenir init writes
+        run: |
+          actionlint
+          gate="${RUNNER_TEMP}/gate/.github/workflows"
+          mkdir -p "${gate}"
+          sed 's/__TENIR_VERSION__/0.0.0/' crates/tenir/assets/init/tenir-verify.yml > "${gate}/tenir-verify.yml"
+          actionlint "${gate}/tenir-verify.yml"
+      - name: Lint the suite's, the packs' and the sample agents' scripts
+        run: |
+          find suite .github/packs fixtures/agents -name '*.sh' -print0 | xargs -0 shellcheck
+          shellcheck packs/agent-substrate/installer/docker packs/agent-substrate/installer/in-cluster \
+            packs/agent-substrate/installer/tenir-access-policy
+          shellcheck fixtures/agents/echo/agent fixtures/agents/chat/agent
+      - name: The pack workflows' own scripts
+        run: python3 .github/pack-substrate/test_pin.py -v
+
+  # The two sample agents and the model stand-in build and run as plain
+  # containers.
+  samples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: fixtures/agents/plain.sh
+
+  # Every image a pack pins is in its registry under that digest, and its tag
+  # still points there.
+  packs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: crane
+        run: |
+          curl -fsSL -o crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tar.gz" | sha256sum -c -
+          tar -xzf crane.tar.gz crane && sudo mv crane /usr/local/bin/crane
+      # Every pinned digest must exist in its repository. A tag that has
+      # moved on since, such as an upstream's postgres:18-alpine, is noted
+      # and is not an error: the pack keeps the digest its upstream pins.
+      - name: crane digest confirms every pinned digest
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          crane auth login ghcr.io -u "${ACTOR}" --password-stdin <<< "${TOKEN}"
+          failed=0
+          while read -r pack name ref; do
+            tagged="${ref%@*}" pinned="${ref#*@}"
+            repository="${tagged%:*}"
+            found=$(crane digest "${repository}@${pinned}" 2>&1) || found="unreadable: ${found}"
+            if [[ "${found}" != "${pinned}" ]]; then
+              echo "::error::${pack} ${name}: ${repository}@${pinned} is ${found}"
+              failed=1
+              continue
+            fi
+            echo "ok ${pack} ${name} ${ref}"
+            current=$(crane digest "${tagged}" 2>/dev/null) || current="unreadable"
+            if [[ "${current}" != "${pinned}" ]]; then
+              echo "::notice::${pack} ${name}: ${tagged} is now ${current}; the pack pins ${pinned}"
+            fi
+          done < <(.github/packs/images.sh)
+          exit "${failed}"
+
+  # Every source file carries the licence header, and every commit of a pull
+  # request is signed off under the Developer Certificate of Origin.
+  hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Licence headers
+        run: python3 scripts/licence-headers.py
+      - name: Every commit is signed off
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          failed=0
+          for commit in $(git rev-list "${BASE}..${HEAD}"); do
+            author=$(git show -s --format='%an <%ae>' "${commit}")
+            # Bots such as Dependabot cannot sign off; a person reviews them.
+            [[ "${author}" == *"[bot]@users.noreply.github.com>" ]] && continue
+            if ! git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "${commit}" | grep -qxF "${author}"; then
+              echo "::error::${commit} is not signed off by its author, ${author}. Sign it off with git commit -s."
+              failed=1
+            fi
+          done
+          exit "${failed}"
+
+  # The documentation: its links resolve, its spelling is checked, its
+  # Markdown is consistent, and the API documentation builds without a
+  # warning.
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Links within the repository
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          args: --offline --include-fragments --no-progress './**/*.md'
+          fail: true
+      - name: Spelling
+        uses: crate-ci/typos@4c8b7f51ca60df14e3c5ca82770dfbbe6c3dae85 # v1.52.0
+      - name: Markdown
+        uses: DavidAnson/markdownlint-cli2-action@696eb3f2509270d7b882d2aa68347bc676e7af34 # v25.0.0
+        with:
+          globs: |
+            *.md
+            docs/**/*.md
+            crates/**/*.md
+            packs/*.md
+            fixtures/*.md
+            suite/*.md
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: cargo doc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked

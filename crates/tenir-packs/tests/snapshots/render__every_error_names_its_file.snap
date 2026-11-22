@@ -1,0 +1,10 @@
+---
+source: crates/tenir-packs/tests/render.rs
+expression: "failures(\"broken\")"
+---
+platform/lab/platform.yaml: components.kagent: names pack kagent, which this release does not carry
+platform/lab/platform.yaml: components.base-old: is at v1.0.0, and this release's base pack pins v1.2.0
+platform/lab/platform.yaml: components.app: parameters.colour: is not one of the app pack's parameters
+platform/lab/platform.yaml: components.base: parameters.mode: has no value, and the base pack gives it no default
+platform/lab/platform.yaml: components.base-early: change.step: configure is not one of the base pack's install steps
+platform/lab/patches/nothing.yaml: target base/Deployment/missing matches no generated object

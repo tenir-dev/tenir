@@ -1,0 +1,972 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! GitHub, as Tenir's app: it signs in as the app's installation on the
+//! record repository, pushes branches through git with the installation's
+//! token, and reads and merges pull requests through the REST API. A pull
+//! request merges only when the check `tenir/verify`, which another app
+//! posts, has passed at its head.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use octocrab::Octocrab;
+use ring::rand::SystemRandom;
+use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+use serde_json::{Value, json};
+use tenir_record::RecordPath;
+use tokio::sync::Mutex;
+
+use crate::repo::{Identity, Workdir};
+use crate::{
+    ChangeRef, ChangeStatus, Comment, Error, Files, Gate, GitHost, NewChange, Revision, State,
+    is_under,
+};
+
+const MAIN: &str = "main";
+
+/// The app that Tenir acts as.
+#[derive(Clone)]
+pub struct App {
+    /// The app's ID, or its client ID, which GitHub also takes as the issuer.
+    pub id: String,
+    pub installation: u64,
+    pub private_key_pem: String,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    /// `https://api.github.com`, or a test server.
+    pub api: String,
+    /// The repository's clone URL, such as `https://github.com/acme/record.git`.
+    pub remote: String,
+    pub owner: String,
+    pub repo: String,
+    pub app: App,
+    /// Where the working copy of the record lives.
+    pub workdir: PathBuf,
+    pub identity: Identity,
+    /// The gate's check, `tenir/verify`.
+    pub check: String,
+    /// The id of the app that posts the gate's check: the `tenir-verify`
+    /// app. A check of the same name from any other app, such as a workflow
+    /// job in a pushed branch, is not the gate's.
+    pub check_app: u64,
+    /// The gate's workflow file, `tenir-verify.yml`.
+    pub workflow: String,
+}
+
+/// How long one call to GitHub may take: a GitHub that never answers ends
+/// in an error.
+pub const CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub struct GitHub {
+    config: Config,
+    token: Mutex<Option<(String, SystemTime)>>,
+    limit: std::time::Duration,
+}
+
+impl GitHub {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            token: Mutex::new(None),
+            limit: CALL_LIMIT,
+        }
+    }
+
+    /// The same host, each call to GitHub having `limit`.
+    #[must_use]
+    pub fn within(mut self, limit: std::time::Duration) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The working copy, fetched from GitHub now, for reading the record.
+    pub async fn fetched(&self) -> Result<PathBuf, Error> {
+        let work = self.workdir().await?;
+        work.fetch()?;
+        Ok(work.dir().to_owned())
+    }
+
+    /// Asks the gate's workflow to check one pull request again, as after an approval.
+    pub async fn run_gate(&self, change: &ChangeRef) -> Result<(), Error> {
+        let route = format!(
+            "{}/actions/workflows/{}/dispatches",
+            self.base(),
+            self.config.workflow
+        );
+        let body = json!({ "ref": MAIN, "inputs": { "pr": change.number.to_string() } });
+        let response = self
+            .client()
+            .await?
+            ._post(route, Some(&body))
+            .await
+            .map_err(host)?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(Error::Host(format!(
+                "asking the gate's workflow to run: {}",
+                response.status()
+            )))
+        }
+    }
+
+    fn base(&self) -> String {
+        format!("/repos/{}/{}", self.config.owner, self.config.repo)
+    }
+
+    /// The installation's token, kept until five minutes before it expires.
+    async fn token(&self) -> Result<String, Error> {
+        let mut cached = self.token.lock().await;
+        if let Some((token, until)) = cached.as_ref()
+            && *until > SystemTime::now() + Duration::from_secs(300)
+        {
+            return Ok(token.clone());
+        }
+        let jwt = jwt(&self.config.app, SystemTime::now())?;
+        let app = Octocrab::builder()
+            .base_uri(self.config.api.as_str())
+            .map_err(host)?
+            .personal_token(jwt)
+            .set_connect_timeout(Some(self.limit))
+            .set_read_timeout(Some(self.limit))
+            .set_write_timeout(Some(self.limit))
+            .build()
+            .map_err(host)?;
+        let route = format!(
+            "/app/installations/{}/access_tokens",
+            self.config.app.installation
+        );
+        let answer: Value = app.post(route, None::<&()>).await.map_err(host)?;
+        let token = answer["token"]
+            .as_str()
+            .ok_or_else(|| Error::Host("GitHub gave no installation token".into()))?
+            .to_owned();
+        let until = SystemTime::now() + Duration::from_secs(3600);
+        *cached = Some((token.clone(), until));
+        Ok(token)
+    }
+
+    async fn client(&self) -> Result<Octocrab, Error> {
+        let token = self.token().await?;
+        Octocrab::builder()
+            .base_uri(self.config.api.as_str())
+            .map_err(host)?
+            .personal_token(token)
+            .set_connect_timeout(Some(self.limit))
+            .set_read_timeout(Some(self.limit))
+            .set_write_timeout(Some(self.limit))
+            .build()
+            .map_err(host)
+    }
+
+    /// Every page of a list, a hundred at a time, as one array: a list that
+    /// is longer than a page is read whole.
+    async fn every_page(&self, url: &str) -> Result<Value, Error> {
+        let joiner = if url.contains('?') { '&' } else { '?' };
+        let mut all = Vec::new();
+        for page in 1.. {
+            let found = self
+                .get(format!("{url}{joiner}per_page=100&page={page}"))
+                .await?;
+            let items = found.as_array().cloned().unwrap_or_default();
+            let full = items.len() == 100;
+            all.extend(items);
+            if !full {
+                break;
+            }
+        }
+        Ok(Value::Array(all))
+    }
+
+    async fn get(&self, route: String) -> Result<Value, Error> {
+        self.client()
+            .await?
+            .get(route, None::<&()>)
+            .await
+            .map_err(host)
+    }
+
+    /// The working copy, cloned on first use, authenticated with the token.
+    async fn workdir(&self) -> Result<Workdir, Error> {
+        let token = self.token().await?;
+        let basic = STANDARD.encode(format!("x-access-token:{token}"));
+        let header = Some(format!("Authorization: Basic {basic}"));
+        let dir = &self.config.workdir;
+        if dir.join(".git").exists() {
+            Ok(Workdir::open(dir, self.config.identity.clone()).with_header(header))
+        } else {
+            Workdir::clone_with(
+                &self.config.remote,
+                dir,
+                self.config.identity.clone(),
+                header,
+            )
+        }
+    }
+
+    async fn status(&self, number: u64) -> Result<ChangeStatus, Error> {
+        let base = self.base();
+        let pull = self.get(format!("{base}/pulls/{number}")).await?;
+        let head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
+        let state = match (pull["state"].as_str(), pull["merged"].as_bool()) {
+            (Some("open"), _) => State::Open,
+            (_, Some(true)) => State::Merged,
+            _ => State::Closed,
+        };
+        let checks = self
+            .get(format!(
+                "{base}/commits/{head}/check-runs?check_name={}&app_id={}",
+                self.config.check, self.config.check_app
+            ))
+            .await?;
+        let gate = gate(&checks, self.config.check_app);
+        let reviews = self
+            .every_page(&format!("{base}/pulls/{number}/reviews"))
+            .await?;
+        let approvals = approvals(&reviews);
+        let mut paths = Vec::new();
+        for page in 1.. {
+            let files = self
+                .get(format!(
+                    "{base}/pulls/{number}/files?per_page=100&page={page}"
+                ))
+                .await?;
+            let names: Vec<String> = files
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f["filename"].as_str().map(str::to_owned))
+                .collect();
+            let full = names.len() == 100;
+            paths.extend(names);
+            if !full {
+                break;
+            }
+        }
+        Ok(ChangeStatus {
+            change: ChangeRef {
+                number,
+                branch: pull["head"]["ref"].as_str().unwrap_or_default().to_owned(),
+            },
+            title: pull["title"].as_str().unwrap_or_default().to_owned(),
+            author: pull["user"]["login"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            state,
+            head: Revision(head),
+            gate,
+            approvals,
+            paths,
+        })
+    }
+}
+
+impl GitHost for GitHub {
+    async fn head(&self) -> Result<Revision, Error> {
+        let reference = self
+            .get(format!("{}/git/ref/heads/{MAIN}", self.base()))
+            .await?;
+        reference["object"]["sha"]
+            .as_str()
+            .map(|sha| Revision(sha.to_owned()))
+            .ok_or_else(|| Error::Host("the main branch has no commit".into()))
+    }
+
+    async fn open_change(&self, change: NewChange) -> Result<ChangeRef, Error> {
+        let work = self.workdir().await?;
+        work.fetch()?;
+        work.branch_from(&change.branch, MAIN)?;
+        work.commit(&change.files, &change.title)?;
+        work.push(&change.branch)?;
+        let body = json!({ "title": change.title, "head": change.branch, "base": MAIN, "body": change.body });
+        let pull: Value = self
+            .client()
+            .await?
+            .post(format!("{}/pulls", self.base()), Some(&body))
+            .await
+            .map_err(host)?;
+        let number = pull["number"]
+            .as_u64()
+            .ok_or_else(|| Error::Host("GitHub gave no pull request number".into()))?;
+        Ok(ChangeRef {
+            number,
+            branch: change.branch,
+        })
+    }
+
+    async fn push_to_change(&self, change: &ChangeRef, files: Files) -> Result<(), Error> {
+        let work = self.workdir().await?;
+        work.fetch()?;
+        work.checkout(&change.branch)?;
+        work.commit(&files, &format!("Update pull request #{}", change.number))?;
+        work.push(&change.branch)
+    }
+
+    async fn change(&self, change: &ChangeRef) -> Result<ChangeStatus, Error> {
+        self.status(change.number).await
+    }
+
+    async fn find_change(&self, branch: &str) -> Result<Option<ChangeStatus>, Error> {
+        let pulls = self
+            .get(format!(
+                "{}/pulls?state=all&head={}:{branch}&per_page=1",
+                self.base(),
+                self.config.owner
+            ))
+            .await?;
+        match pulls
+            .as_array()
+            .and_then(|p| p.first())
+            .and_then(|p| p["number"].as_u64())
+        {
+            Some(number) => Ok(Some(self.status(number).await?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn has_branch(&self, branch: &str) -> Result<bool, Error> {
+        self.workdir().await?.remote_has(branch)
+    }
+
+    async fn delete_branch(&self, branch: &str) -> Result<(), Error> {
+        self.workdir().await?.delete_remote(branch)
+    }
+
+    async fn open_changes(&self, under: &RecordPath) -> Result<Vec<ChangeStatus>, Error> {
+        let mut open = self.all_open_changes().await?;
+        open.retain(|status| status.paths.iter().any(|p| is_under(p, under)));
+        Ok(open)
+    }
+
+    async fn all_open_changes(&self) -> Result<Vec<ChangeStatus>, Error> {
+        let pulls = self
+            .every_page(&format!("{}/pulls?state=open", self.base()))
+            .await?;
+        let mut open = Vec::new();
+        for pull in pulls.as_array().into_iter().flatten() {
+            if let Some(number) = pull["number"].as_u64() {
+                open.push(self.status(number).await?);
+            }
+        }
+        Ok(open)
+    }
+
+    async fn comments(&self, change: &ChangeRef) -> Result<Vec<Comment>, Error> {
+        let mut bodies = Vec::new();
+        for page in 1.. {
+            let comments = self
+                .get(format!(
+                    "{}/issues/{}/comments?per_page=100&page={page}",
+                    self.base(),
+                    change.number
+                ))
+                .await?;
+            let found: Vec<Comment> = comments
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    Some(Comment {
+                        author: c["user"]["login"].as_str().unwrap_or_default().to_owned(),
+                        body: c["body"].as_str()?.to_owned(),
+                    })
+                })
+                .collect();
+            let full = found.len() == 100;
+            bodies.extend(found);
+            if !full {
+                break;
+            }
+        }
+        Ok(bodies)
+    }
+
+    async fn merge(&self, change: &ChangeRef) -> Result<Revision, Error> {
+        let status = self.status(change.number).await?;
+        let refuse = |why: String| Error::NotMergeable {
+            number: change.number,
+            why,
+        };
+        match (&status.state, &status.gate) {
+            (State::Open, Gate::Passed) => {}
+            (State::Open, Gate::Failed { summary }) => {
+                return Err(refuse(format!("the gate failed: {summary}")));
+            }
+            (State::Open, Gate::Pending) => {
+                return Err(refuse("the gate has not passed yet".into()));
+            }
+            (state, _) => return Err(refuse(format!("it is {state:?}").to_lowercase())),
+        }
+        let body = json!({ "sha": status.head.0, "merge_method": "merge" });
+        let merged: Value = self
+            .client()
+            .await?
+            .put(
+                format!("{}/pulls/{}/merge", self.base(), change.number),
+                Some(&body),
+            )
+            .await
+            .map_err(host)?;
+        merged["sha"]
+            .as_str()
+            .map(|sha| Revision(sha.to_owned()))
+            .ok_or_else(|| Error::Host("GitHub gave no merge commit".into()))
+    }
+
+    async fn comment(&self, change: &ChangeRef, body: &str) -> Result<(), Error> {
+        let _: Value = self
+            .client()
+            .await?
+            .post(
+                format!("{}/issues/{}/comments", self.base(), change.number),
+                Some(&json!({ "body": body })),
+            )
+            .await
+            .map_err(host)?;
+        Ok(())
+    }
+}
+
+/// Opens a pull request in a person's name, with their own token, through
+/// the REST API alone: a branch from the main branch, each file as a commit
+/// on it, and the pull request. `tenir declare` uses it until Tenir signs
+/// people in. Gives the pull request and its address.
+/// A file on the main branch, read with a person's own token; nothing when
+/// it is not there.
+pub async fn read_as_person(
+    api: &str,
+    owner: &str,
+    repo: &str,
+    token: &str,
+    path: &str,
+) -> Result<Option<Vec<u8>>, Error> {
+    let client = Octocrab::builder()
+        .base_uri(api)
+        .map_err(host)?
+        .personal_token(token.to_owned())
+        .build()
+        .map_err(host)?;
+    let found = client
+        .repos(owner, repo)
+        .get_content()
+        .path(path)
+        .r#ref("main")
+        .send()
+        .await;
+    match found {
+        Ok(mut items) => Ok(items
+            .take_items()
+            .into_iter()
+            .next()
+            .and_then(|item| item.decoded_content())
+            .map(String::into_bytes)),
+        Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => {
+            Ok(None)
+        }
+        Err(e) => Err(host(e)),
+    }
+}
+
+/// The files under `dir` on the main branch, read with a person's own
+/// token.
+pub async fn list_as_person(
+    api: &str,
+    owner: &str,
+    repo: &str,
+    token: &str,
+    dir: &str,
+) -> Result<Vec<String>, Error> {
+    let client = Octocrab::builder()
+        .base_uri(api)
+        .map_err(host)?
+        .personal_token(token.to_owned())
+        .build()
+        .map_err(host)?;
+    let tree: Value = client
+        .get(
+            format!("/repos/{owner}/{repo}/git/trees/{MAIN}?recursive=1"),
+            None::<&()>,
+        )
+        .await
+        .map_err(host)?;
+    Ok(tree["tree"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["type"] == "blob")
+        .filter_map(|e| e["path"].as_str())
+        .filter(|p| p.starts_with(dir))
+        .map(str::to_owned)
+        .collect())
+}
+
+pub async fn open_as_person(
+    api: &str,
+    owner: &str,
+    repo: &str,
+    token: &str,
+    change: &NewChange,
+) -> Result<(ChangeRef, String), Error> {
+    let client = Octocrab::builder()
+        .base_uri(api)
+        .map_err(host)?
+        .personal_token(token.to_owned())
+        .build()
+        .map_err(host)?;
+    let base = format!("/repos/{owner}/{repo}");
+    let main: Value = client
+        .get(format!("{base}/git/ref/heads/{MAIN}"), None::<&()>)
+        .await
+        .map_err(host)?;
+    let sha = main["object"]["sha"]
+        .as_str()
+        .ok_or_else(|| Error::Host("the main branch has no commit".into()))?;
+    let _: Value = client
+        .post(
+            format!("{base}/git/refs"),
+            Some(&json!({ "ref": format!("refs/heads/{}", change.branch), "sha": sha })),
+        )
+        .await
+        .map_err(host)?;
+    for (path, content) in &change.files {
+        // A file that is there already is changed or deleted by its sha.
+        let sha = client
+            .get::<Value, _, _>(
+                format!("{base}/contents/{path}?ref={}", change.branch),
+                None::<&()>,
+            )
+            .await
+            .ok()
+            .and_then(|v| v["sha"].as_str().map(str::to_owned));
+        match content {
+            Some(bytes) => {
+                let mut body = json!({
+                    "message": change.title,
+                    "content": STANDARD.encode(bytes),
+                    "branch": change.branch,
+                });
+                if let Some(sha) = &sha {
+                    body["sha"] = json!(sha);
+                }
+                let _: Value = client
+                    .put(format!("{base}/contents/{path}"), Some(&body))
+                    .await
+                    .map_err(host)?;
+            }
+            None => {
+                let Some(sha) = sha else {
+                    continue;
+                };
+                let _: Value = client
+                    .delete(
+                        format!("{base}/contents/{path}"),
+                        Some(&json!({ "message": change.title, "sha": sha, "branch": change.branch })),
+                    )
+                    .await
+                    .map_err(host)?;
+            }
+        }
+    }
+    let pull: Value = client
+        .post(
+            format!("{base}/pulls"),
+            Some(&json!({ "title": change.title, "head": change.branch, "base": MAIN, "body": change.body })),
+        )
+        .await
+        .map_err(host)?;
+    let number = pull["number"]
+        .as_u64()
+        .ok_or_else(|| Error::Host("GitHub gave no pull request number".into()))?;
+    Ok((
+        ChangeRef {
+            number,
+            branch: change.branch.clone(),
+        },
+        pull["html_url"].as_str().unwrap_or_default().to_owned(),
+    ))
+}
+
+/// The pull request that `tenir accept` merges: the declaration's own.
+pub struct Acceptance<'a> {
+    /// The workload's file, which the pull request must hold.
+    pub path: &'a str,
+    /// The declaration's branch, `declare/<team>/<name>`.
+    pub branch: &'a str,
+    /// Its number, when the person names it. Otherwise the open pull request
+    /// from `branch`.
+    pub number: Option<u64>,
+    /// Who may have opened it: the workload's team, as the charter names it.
+    pub authors: &'a [String],
+    /// The gate's check, `tenir/verify`.
+    pub check: &'a str,
+    /// The id of the app that posts the gate's check. Without it, the record
+    /// repository's variable `TENIR_VERIFY_APP_ID` gives it, as
+    /// `docs/guides/gate-setup.md` sets it.
+    pub check_app: Option<u64>,
+}
+
+/// Accepts a declaration in a person's name, with their token: approves its
+/// own pull request, and merges it once the gate's app has passed its head.
+/// Another pull request on the same file is left alone, and so is one that
+/// someone outside the team opened. A pull request whose gate has not passed
+/// stays approved and open: GitHub on the free plan would not refuse the
+/// merge, so the check is read here.
+pub async fn accept_as_person(
+    api: &str,
+    owner: &str,
+    repo: &str,
+    token: &str,
+    acceptance: &Acceptance<'_>,
+) -> Result<u64, Error> {
+    let client = Octocrab::builder()
+        .base_uri(api)
+        .map_err(host)?
+        .personal_token(token.to_owned())
+        .build()
+        .map_err(host)?;
+    let base = format!("/repos/{owner}/{repo}");
+    let pull: Value = match acceptance.number {
+        Some(number) => client
+            .get(format!("{base}/pulls/{number}"), None::<&()>)
+            .await
+            .map_err(host)?,
+        None => {
+            let pulls: Value = client
+                .get(
+                    format!(
+                        "{base}/pulls?state=open&head={owner}:{}&per_page=100",
+                        acceptance.branch
+                    ),
+                    None::<&()>,
+                )
+                .await
+                .map_err(host)?;
+            pulls
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| p["head"]["ref"].as_str() == Some(acceptance.branch))
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Host(format!("no open pull request from {}", acceptance.branch))
+                })?
+        }
+    };
+    let number = pull["number"]
+        .as_u64()
+        .ok_or_else(|| Error::Host("a pull request without a number".into()))?;
+    if pull["state"].as_str().is_some_and(|state| state != "open") {
+        return Err(Error::Host(format!("pull request #{number} is not open")));
+    }
+    let author = pull["user"]["login"].as_str().unwrap_or_default();
+    if !acceptance
+        .authors
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(author))
+    {
+        return Err(Error::Host(format!(
+            "pull request #{number} was opened by {author:?}, who is not on the workload's team"
+        )));
+    }
+    let files: Value = client
+        .get(
+            format!("{base}/pulls/{number}/files?per_page=100"),
+            None::<&()>,
+        )
+        .await
+        .map_err(host)?;
+    let holds = files
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|f| f["filename"].as_str() == Some(acceptance.path));
+    if !holds {
+        return Err(Error::Host(format!(
+            "pull request #{number} does not hold {}",
+            acceptance.path
+        )));
+    }
+    let head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
+    let approved: Result<Value, _> = client
+        .post(
+            format!("{base}/pulls/{number}/reviews"),
+            Some(&json!({ "event": "APPROVE", "body": "Accepted with tenir accept." })),
+        )
+        .await;
+    match approved {
+        Ok(_) => {}
+        // A person's own pull request.
+        Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 422 => {}
+        Err(e) => return Err(host(e)),
+    }
+    let app = match acceptance.check_app {
+        Some(app) => app,
+        None => {
+            let variable: Value = client
+                .get(
+                    format!("{base}/actions/variables/TENIR_VERIFY_APP_ID"),
+                    None::<&()>,
+                )
+                .await
+                .map_err(|e| {
+                    Error::Host(format!(
+                        "the record repository's variable TENIR_VERIFY_APP_ID cannot be read ({e}): name the tenir-verify app's id with --verify-app"
+                    ))
+                })?;
+            variable["value"]
+                .as_str()
+                .and_then(|v| v.trim().parse().ok())
+                .ok_or_else(|| Error::Host("TENIR_VERIFY_APP_ID is not an app id".into()))?
+        }
+    };
+    let checks: Value = client
+        .get(
+            format!(
+                "{base}/commits/{head}/check-runs?check_name={}&app_id={app}",
+                acceptance.check
+            ),
+            None::<&()>,
+        )
+        .await
+        .map_err(host)?;
+    match gate(&checks, app) {
+        Gate::Passed => {}
+        Gate::Pending => {
+            return Err(Error::NotMergeable {
+                number,
+                why: "it is approved, and waits on the gate: run tenir accept again once the gate has passed".into(),
+            });
+        }
+        Gate::Failed { summary } => {
+            return Err(Error::NotMergeable {
+                number,
+                why: format!("it is approved, and the gate failed: {summary}"),
+            });
+        }
+    }
+    let _: Value = client
+        .put(
+            format!("{base}/pulls/{number}/merge"),
+            Some(&json!({ "sha": head, "merge_method": "merge" })),
+        )
+        .await
+        .map_err(|e| Error::NotMergeable {
+            number,
+            why: e.to_string(),
+        })?;
+    Ok(number)
+}
+
+/// The gate's result from the check runs of a commit: the latest run of the
+/// check that the gate's app posted. The query asks GitHub for that app's
+/// runs alone, and each run's app is checked again here.
+fn gate(checks: &Value, app: u64) -> Gate {
+    let Some(run) = checks["check_runs"].as_array().and_then(|runs| {
+        runs.iter()
+            .find(|run| run["app"]["id"].as_u64() == Some(app))
+    }) else {
+        return Gate::Pending;
+    };
+    match (run["status"].as_str(), run["conclusion"].as_str()) {
+        (Some("completed"), Some("success")) => Gate::Passed,
+        (Some("completed"), _) => Gate::Failed {
+            summary: run["output"]["title"]
+                .as_str()
+                .or_else(|| run["output"]["summary"].as_str())
+                .unwrap_or("tenir verify failed")
+                .to_owned(),
+        },
+        _ => Gate::Pending,
+    }
+}
+
+/// The logins whose latest review approves.
+fn approvals(reviews: &Value) -> Vec<String> {
+    let mut latest: BTreeMap<String, String> = BTreeMap::new();
+    for review in reviews.as_array().into_iter().flatten() {
+        let (Some(login), Some(state)) =
+            (review["user"]["login"].as_str(), review["state"].as_str())
+        else {
+            continue;
+        };
+        if state == "COMMENTED" {
+            continue;
+        }
+        latest.insert(login.to_owned(), state.to_owned());
+    }
+    latest
+        .into_iter()
+        .filter(|(_, state)| state == "APPROVED")
+        .map(|(login, _)| login)
+        .collect()
+}
+
+/// The app's sign-in token: an RS256 JSON Web Token, valid nine minutes.
+pub fn jwt(app: &App, now: SystemTime) -> Result<String, Error> {
+    let seconds = now
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| Error::Host(e.to_string()))?
+        .as_secs();
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(
+        json!({ "iat": seconds - 60, "exp": seconds + 540, "iss": app.id })
+            .to_string()
+            .as_bytes(),
+    );
+    let message = format!("{header}.{claims}");
+    let key = key(&app.private_key_pem)?;
+    let mut signature = vec![0; key.public().modulus_len()];
+    key.sign(
+        &RSA_PKCS1_SHA256,
+        &SystemRandom::new(),
+        message.as_bytes(),
+        &mut signature,
+    )
+    .map_err(|_| Error::Host("signing the app's token failed".into()))?;
+    Ok(format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)))
+}
+
+/// An RSA private key from PEM, PKCS#1 as GitHub hands it out, or PKCS#8.
+fn key(pem: &str) -> Result<RsaKeyPair, Error> {
+    let body: String = pem
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect::<Vec<_>>()
+        .concat();
+    let der = STANDARD
+        .decode(body.trim())
+        .map_err(|_| Error::Host("the app's private key is not PEM".into()))?;
+    let parsed = if pem.contains("BEGIN RSA PRIVATE KEY") {
+        RsaKeyPair::from_der(&der)
+    } else {
+        RsaKeyPair::from_pkcs8(&der)
+    };
+    parsed.map_err(|e| Error::Host(format!("the app's private key: {e}")))
+}
+
+fn host(error: impl std::fmt::Display) -> Error {
+    Error::Host(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use ring::signature::{KeyPair, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+
+    use super::*;
+
+    /// A throwaway key made for the test, never written to the repository.
+    fn test_key() -> Option<String> {
+        let out = std::process::Command::new("openssl")
+            .args(["genrsa", "2048"])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[test]
+    fn the_app_token_is_signed_and_says_who_and_when() {
+        let Some(pem) = test_key() else {
+            eprintln!("no openssl: skipped");
+            return;
+        };
+        let app = App {
+            id: "123456".into(),
+            installation: 7,
+            private_key_pem: pem.clone(),
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let token = jwt(&app, now).expect("a token");
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(
+            claims,
+            json!({ "iat": 1_799_999_940u64, "exp": 1_800_000_540u64, "iss": "123456" })
+        );
+        let public = key(&pem).unwrap();
+        UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, public.public_key().as_ref())
+            .verify(
+                format!("{}.{}", parts[0], parts[1]).as_bytes(),
+                &URL_SAFE_NO_PAD.decode(parts[2]).unwrap(),
+            )
+            .expect("the signature verifies");
+    }
+
+    #[test]
+    fn approvals_are_each_reviewer_s_latest_review() {
+        let reviews = json!([
+            { "user": { "login": "alice" }, "state": "APPROVED" },
+            { "user": { "login": "alice" }, "state": "CHANGES_REQUESTED" },
+            { "user": { "login": "avery" }, "state": "APPROVED" },
+            { "user": { "login": "avery" }, "state": "COMMENTED" },
+            { "user": { "login": "bob" }, "state": "DISMISSED" },
+        ]);
+        assert_eq!(approvals(&reviews), ["avery"]);
+    }
+
+    #[test]
+    fn the_gate_is_the_latest_run_of_the_gate_s_app() {
+        let app = json!({ "id": 424242, "slug": "tenir-verify" });
+        let other = json!({ "id": 15368, "slug": "github-actions" });
+        assert_eq!(gate(&json!({ "check_runs": [] }), 424242), Gate::Pending);
+        assert_eq!(
+            gate(
+                &json!({ "check_runs": [{ "status": "in_progress", "conclusion": null, "app": app }] }),
+                424242
+            ),
+            Gate::Pending
+        );
+        assert_eq!(
+            gate(
+                &json!({ "check_runs": [{ "status": "completed", "conclusion": "success", "app": app }] }),
+                424242
+            ),
+            Gate::Passed
+        );
+        assert_eq!(
+            gate(
+                &json!({ "check_runs": [{ "status": "completed", "conclusion": "failure", "app": app,
+                "output": { "title": "1 of 2 changes are not allowed yet" } }] }),
+                424242
+            ),
+            Gate::Failed {
+                summary: "1 of 2 changes are not allowed yet".into()
+            }
+        );
+        // Another app's run of the same name counts for nothing, before or
+        // after the gate's own.
+        assert_eq!(
+            gate(
+                &json!({ "check_runs": [{ "status": "completed", "conclusion": "success", "app": other }] }),
+                424242
+            ),
+            Gate::Pending
+        );
+        assert_eq!(
+            gate(
+                &json!({ "check_runs": [
+                    { "status": "completed", "conclusion": "success", "app": other },
+                    { "status": "completed", "conclusion": "failure", "app": app,
+                      "output": { "title": "refused" } }] }),
+                424242
+            ),
+            Gate::Failed {
+                summary: "refused".into()
+            }
+        );
+    }
+}

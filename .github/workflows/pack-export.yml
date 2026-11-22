@@ -1,0 +1,56 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: pack-export
+
+# Saves the images that packs pin in Tenir's registry as OCI layouts in an
+# artifact, so that a machine that cannot read the registry pushes the same
+# digests into a local one: crane push <layout> <reference>.
+on:
+  workflow_dispatch:
+    inputs:
+      packs:
+        description: "Packs, separated by spaces; all when empty"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: crane
+        run: |
+          curl -fsSL -o crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tar.gz" | sha256sum -c -
+          tar -xzf crane.tar.gz crane && sudo mv crane /usr/local/bin/crane
+      - name: The layouts
+        env:
+          PACKS: ${{ inputs.packs }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          crane auth login ghcr.io -u "${ACTOR}" --password-stdin <<< "${TOKEN}"
+          # shellcheck disable=SC2086 # PACKS is a list of names
+          .github/packs/images.sh ${PACKS} | while read -r pack name ref; do
+            case "${ref}" in ghcr.io/tenir-dev/*) ;; *) continue ;; esac
+            dir="layouts/${pack}-${name}"
+            crane pull --format=oci "${ref}" "${dir}"
+            echo "${ref}" > "${dir}/REFERENCE"
+          done
+          ls layouts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pack-images
+          path: layouts/
+          retention-days: 7
+          if-no-files-found: error

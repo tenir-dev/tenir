@@ -1,0 +1,9 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agents/crawler@sha256:2222222222222222222222222222222222222222222222222222222222222222
+run: { finishWithin: 30m }
+reach:
+  hosts: [api.github.com, docs.example.com]
+allocation: { cpu: "1", memory: 4Gi, atOnce: 3 }

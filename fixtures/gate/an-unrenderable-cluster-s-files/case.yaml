@@ -1,0 +1,9 @@
+# The record's cluster cannot be rendered by the judging release: AX is at a
+# commit it does not pin. Tenir changes a generated file by hand anyway.
+# What the gate cannot render does not pass as rendered.
+base: unrenderable
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: generated platform/lab/system/ax/server.yaml changed, outcome: needs, from: [ops] }

@@ -1,0 +1,793 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The trial: a declared image wrapped and run once, under the charter's
+//! draft allocation and with only the reach its owner named, so that the
+//! draft rests on measurement. A trial spans ticks. Each tick finds the
+//! declaration's Jobs in Tenir's namespace by their labels and moves it one
+//! step: the wrap, which also inspects the image, then the run. Trials run in
+//! an atespace of their own, which no team's sync cleans, and without
+//! credentials, because a team's grant comes with its materialised workload.
+//!
+//! On a cluster without a platform there is nothing to run on: the draft then
+//! rests on inspection alone, read without credentials, and the trial waits
+//! for the build.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::{Node, Pod};
+use kube::api::{ListParams, LogParams};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tenir_ax::{Ax, AxApi, Gateway, Repository, Workspace};
+use tenir_cluster::jobs::{JobState, result_of};
+use tenir_cluster::{Reader, Writer};
+use tenir_oci::registry::CredentialSource;
+use tenir_oci::wrap::Endpoint;
+use tenir_packs::mirror;
+use tenir_packs::render::TaskTemplate;
+use tenir_record::charter::{Charter, DRAFT};
+use tenir_record::platform::{Parameter, Platform};
+use tenir_record::{Name, Snapshot};
+
+use crate::declare::Declaration;
+use crate::draft::Found;
+use crate::run::RunResult;
+use crate::wrap::{JOB_LABEL, WrapJob, job as wrap_job, result as wrap_result};
+
+/// The label that ties a Job to the declaration's pull request.
+pub const DECLARATION_LABEL: &str = "tenir.dev/declaration";
+/// Where every trial's task, gateway and workspace go.
+pub const TRIAL_ATESPACE: &str = "tenir-trial";
+/// A run's task is the template's name and a run id of 20 characters.
+const MAX_TRIAL_NAME: usize = 42;
+
+#[derive(Debug, Clone)]
+pub struct TrialSettings {
+    /// Tenir's namespace, where the trial's Jobs run.
+    pub namespace: String,
+    /// Tenir's own image, which wraps and drives the run.
+    pub tenir_image: String,
+    /// The Secret, of type `kubernetes.io/dockerconfigjson`, with the
+    /// credential that pushes to the charter's registry.
+    pub registry_secret: String,
+    /// Where pods reach a registry elsewhere than at its name, as in kind.
+    pub endpoints: Vec<Endpoint>,
+    /// AX's address for the keeper's own calls.
+    pub ax: String,
+    /// AX's address for the trial's run driver, inside the cluster.
+    pub job_ax: String,
+    pub service_account: String,
+    pub wrap_memory: String,
+    /// How long a trial may run when the declaration names no finish time.
+    pub deadline: Duration,
+    /// The runner layer the wrap Jobs append, instead of this release's
+    /// AX pack's: for a cluster that two releases share in a test.
+    pub runner_layer: Option<tenir_record::values::ImageRef>,
+}
+
+impl TrialSettings {
+    pub fn new(tenir_image: impl Into<String>, ax: impl Into<String>) -> Self {
+        let ax = ax.into();
+        Self {
+            namespace: "tenir-system".into(),
+            tenir_image: tenir_image.into(),
+            registry_secret: "tenir-registry-push".into(),
+            endpoints: Vec::new(),
+            job_ax: ax.clone(),
+            ax,
+            service_account: "tenir-trial".into(),
+            wrap_memory: "1Gi".into(),
+            deadline: Duration::from_secs(900),
+            runner_layer: None,
+        }
+    }
+}
+
+/// Where a declaration's trial is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Progress {
+    Wrapping,
+    Running,
+    /// What the trial found, for the draft.
+    Done(Box<Found>),
+}
+
+/// Where the wrap of an accepted workload's image is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wrap {
+    Running,
+    Wrapped(Box<tenir_oci::Wrapped>),
+    Failed(String),
+}
+
+/// The label that ties a wrap Job to the workload it places.
+pub const PLACING_LABEL: &str = "tenir.dev/placing";
+
+/// What the keeper holds to try declarations, as an object it can keep
+/// without knowing the cluster's adapters.
+pub trait Trials: Send + Sync {
+    /// Wraps an accepted workload's image to place it: the wrap Job,
+    /// labelled with `key`, `<team>.<name>`.
+    fn wrap<'a>(
+        &'a self,
+        key: &'a str,
+        image: &'a str,
+        record: &'a Snapshot,
+        cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Wrap> + Send + 'a>>;
+    /// Deletes the wrap Job of `key`.
+    fn clean_wrap<'a>(&'a self, key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    fn advance<'a>(
+        &'a self,
+        declaration: &'a Declaration,
+        record: &'a Snapshot,
+        cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Progress> + Send + 'a>>;
+    /// Deletes the trial's Jobs and AX objects, once its draft is pushed.
+    fn clean<'a>(
+        &'a self,
+        declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+/// Trials on the cluster the keeper runs in.
+pub struct ClusterTrials {
+    pub reader: Reader,
+    pub writer: Writer,
+    pub settings: TrialSettings,
+}
+
+/// The trial's name: the workload's, cut short, its pull request's number
+/// and `-trial`, at most `MAX_TRIAL_NAME` characters. Two teams'
+/// declarations of one name have trials of their own.
+pub fn trial_name(declaration: &Declaration) -> String {
+    let end = format!("-{}-trial", declaration.change.number);
+    let name = declaration.workload.name.as_str();
+    let short = &name[..name.len().min(MAX_TRIAL_NAME.saturating_sub(end.len()))];
+    format!("{}{end}", short.trim_end_matches('-'))
+}
+
+fn kind(job: &Job) -> Option<&str> {
+    job.metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(JOB_LABEL))
+        .map(String::as_str)
+}
+
+fn done(notes: Vec<String>) -> Progress {
+    Progress::Done(Box::new(Found {
+        notes,
+        ..Found::default()
+    }))
+}
+
+/// The platform's components that a trial runs on, when they are built.
+fn pool(platform: Option<&Platform>) -> Option<(String, String)> {
+    let platform = platform?;
+    let built = |pack: &str| {
+        platform
+            .components
+            .iter()
+            .any(|c| c.pack.as_str() == pack && c.change.is_none())
+    };
+    if !(built("agent-substrate") && built("ax") && built("worker-pool")) {
+        return None;
+    }
+    let component = platform
+        .components
+        .iter()
+        .find(|c| c.pack.as_str() == "worker-pool")?;
+    let namespace = match component.parameters.get("namespace") {
+        Some(Parameter::Text(namespace)) => namespace.clone(),
+        _ => "tenir-workers".into(),
+    };
+    Some((namespace, component.name.to_string()))
+}
+
+/// The labels of the declaration's Jobs.
+fn labels(declaration: &Declaration, job: &str) -> Vec<(String, String)> {
+    vec![
+        (
+            DECLARATION_LABEL.into(),
+            declaration.change.number.to_string(),
+        ),
+        (JOB_LABEL.into(), job.into()),
+    ]
+}
+
+fn short_hash(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .take(5)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl ClusterTrials {
+    async fn jobs(&self, declaration: &Declaration) -> Result<Vec<Job>, String> {
+        let params = ListParams::default().labels(&format!(
+            "{DECLARATION_LABEL}={}",
+            declaration.change.number
+        ));
+        self.reader
+            .list_in::<Job>(&self.settings.namespace, &params)
+            .await
+            .map(|list| list.items)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The log of a Job's pods.
+    async fn log(&self, job: &Job) -> String {
+        let name = job.metadata.name.clone().unwrap_or_default();
+        let params = ListParams::default().labels(&format!("job-name={name}"));
+        let Ok(pods) = self
+            .reader
+            .list_in::<Pod>(&self.settings.namespace, &params)
+            .await
+        else {
+            return String::new();
+        };
+        let mut text = String::new();
+        for pod in pods.items {
+            let pod = pod.metadata.name.unwrap_or_default();
+            if let Ok(log) = self
+                .reader
+                .logs(&self.settings.namespace, &pod, &LogParams::default())
+                .await
+            {
+                text.push_str(&log);
+            }
+        }
+        text
+    }
+
+    async fn architecture(&self) -> Result<String, String> {
+        let nodes = self
+            .reader
+            .list::<Node>(&ListParams::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        nodes
+            .items
+            .iter()
+            .find_map(|n| {
+                n.status
+                    .as_ref()?
+                    .node_info
+                    .as_ref()
+                    .map(|i| i.architecture.clone())
+            })
+            .ok_or_else(|| "the cluster has no node".to_owned())
+    }
+
+    /// Inspection alone, with no credentials, for a draft without a trial.
+    async fn inspected(&self, declaration: &Declaration, note: String) -> Progress {
+        let mut notes = vec![note];
+        let inspection = match self.architecture().await {
+            Ok(architecture) => {
+                match tenir_oci::inspect(&declaration.image, &architecture, &CredentialSource::None)
+                    .await
+                {
+                    Ok(inspection) => Some(inspection),
+                    Err(e) => {
+                        notes.push(format!("Tenir could not read the image: {e}."));
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                notes.push(format!("Tenir could not read the cluster's nodes: {e}."));
+                None
+            }
+        };
+        Progress::Done(Box::new(Found {
+            inspection,
+            notes,
+            ..Found::default()
+        }))
+    }
+
+    async fn advance(
+        &self,
+        declaration: &Declaration,
+        record: &Snapshot,
+        cluster: &Name,
+    ) -> Progress {
+        let Some(charter) = record.charters.get(cluster) else {
+            return done(vec!["The cluster has no charter.".into()]);
+        };
+        let Some((pool_namespace, pool)) = pool(record.platforms.get(cluster)) else {
+            return self
+                .inspected(
+                    declaration,
+                    "The cluster has no platform yet, so Tenir did not try the image: the trial runs after the build.".into(),
+                )
+                .await;
+        };
+        let Some(registry) = charter.must_reuse.registry.as_ref() else {
+            return self
+                .inspected(
+                    declaration,
+                    "The charter names no registry for wrapped images, so Tenir could not wrap or try the image.".into(),
+                )
+                .await;
+        };
+        let jobs = match self.jobs(declaration).await {
+            Ok(jobs) => jobs,
+            Err(e) => return done(vec![format!("Tenir could not read its Jobs: {e}.")]),
+        };
+        let architecture = match self.architecture().await {
+            Ok(architecture) => architecture,
+            Err(e) => {
+                return done(vec![format!(
+                    "Tenir could not read the cluster's nodes: {e}."
+                )]);
+            }
+        };
+
+        let Some(wrap) = jobs.iter().find(|j| kind(j) == Some("wrap")) else {
+            let Some(runner) = self.settings.runner_layer.clone().or_else(|| {
+                tenir_packs::Index::builtin().ok().and_then(|packs| {
+                    packs
+                        .get("ax")
+                        .and_then(|p| p.images.get("runnerLayer"))
+                        .cloned()
+                })
+            }) else {
+                return done(vec!["This release's AX pack has no runner layer.".into()]);
+            };
+            let runner = mirror::pulled(&runner, Some(registry));
+            let labels = labels(declaration, "wrap");
+            let job = wrap_job(&WrapJob {
+                namespace: &self.settings.namespace,
+                tenir: &self.settings.tenir_image,
+                image: &declaration.image,
+                runner: &runner,
+                to: registry.as_str(),
+                architecture: &architecture,
+                credential: &self.settings.registry_secret,
+                endpoints: &self.settings.endpoints,
+                memory: &self.settings.wrap_memory,
+                labels: &labels,
+            });
+            return match self.writer.start_job(&self.settings.namespace, &job).await {
+                Ok(_) => Progress::Wrapping,
+                Err(e) => done(vec![format!("Tenir could not start the wrap: {e}.")]),
+            };
+        };
+        let wrapped = match result_of(wrap).state {
+            JobState::Running => return Progress::Wrapping,
+            JobState::Failed { .. } | JobState::Succeeded => {
+                match wrap_result(&self.log(wrap).await) {
+                    Ok(wrapped) => wrapped,
+                    Err(tail) => {
+                        return done(vec![format!(
+                            "Tenir could not wrap the image:\n\n```text\n{tail}\n```"
+                        )]);
+                    }
+                }
+            }
+        };
+
+        let mut notes = Vec::new();
+        if declaration.declared.reach.model.is_some() {
+            notes.push("The model credential is not injected in the trial: the team's grant comes with the workload.".to_owned());
+        }
+        let Some(trial) = jobs.iter().find(|j| kind(j) == Some("trial")) else {
+            return match self
+                .start_trial(
+                    declaration,
+                    charter,
+                    &wrapped.wrapped,
+                    wrapped.inspection.argv(),
+                    &pool_namespace,
+                    &pool,
+                )
+                .await
+            {
+                Ok(()) => Progress::Running,
+                Err(e) => Progress::Done(Box::new(Found {
+                    inspection: Some(wrapped.inspection),
+                    wrapped: Some(wrapped.wrapped),
+                    notes: vec![format!("Tenir could not start the trial: {e}.")],
+                    result: None,
+                })),
+            };
+        };
+        let found = result_of(trial);
+        if found.state == JobState::Running {
+            return Progress::Running;
+        }
+        let result = found
+            .result
+            .and_then(|value| serde_json::from_value::<RunResult>(value).ok());
+        if result.is_none() {
+            let log = self.log(trial).await;
+            let tail: Vec<&str> = log.lines().rev().take(10).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            notes.push(format!(
+                "The trial wrote no result:\n\n```text\n{}\n```",
+                tail.join("\n")
+            ));
+        }
+        Progress::Done(Box::new(Found {
+            inspection: Some(wrapped.inspection),
+            wrapped: Some(wrapped.wrapped),
+            result,
+            notes,
+        }))
+    }
+
+    async fn start_trial(
+        &self,
+        declaration: &Declaration,
+        charter: &Charter,
+        image: &str,
+        command: Vec<String>,
+        pool_namespace: &str,
+        pool: &str,
+    ) -> Result<(), String> {
+        let name = trial_name(declaration);
+        let reach = &declaration.declared.reach;
+        let mut hosts: Vec<String> = reach
+            .hosts
+            .iter()
+            .map(|h| h.as_str().to_owned())
+            .chain(reach.repositories.iter().map(|r| r.host().to_owned()))
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        let ax = Ax::connect(&self.settings.ax)
+            .await
+            .map_err(|e| e.to_string())?;
+        ax.ensure_gateway(&Gateway {
+            atespace: TRIAL_ATESPACE.into(),
+            name: name.clone(),
+            https_hosts: hosts,
+            injected: Vec::new(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let workspace = if reach.repositories.is_empty() {
+            None
+        } else {
+            let repositories: Vec<Repository> = reach
+                .repositories
+                .iter()
+                .map(|r| Repository {
+                    url: r.as_str().to_owned(),
+                    reference: String::new(),
+                    dir: String::new(),
+                })
+                .collect();
+            let urls: Vec<&str> = reach.repositories.iter().map(|r| r.as_str()).collect();
+            let workspace = format!("{name}-{}", short_hash(&urls.join("\n")));
+            ax.ensure_workspace(&Workspace {
+                atespace: TRIAL_ATESPACE.into(),
+                name: workspace.clone(),
+                repositories,
+                files: Vec::new(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            Some(workspace)
+        };
+        let draft = charter
+            .allocations
+            .get(&Name::new(DRAFT).map_err(|e| e.to_string())?);
+        let template = TaskTemplate {
+            atespace: TRIAL_ATESPACE.into(),
+            name: name.clone(),
+            image: image.to_owned(),
+            command,
+            env: Default::default(),
+            workspace,
+            gateway: Some(name),
+            debug: false,
+            goal: None,
+            cpu: Some(draft.map_or("1".into(), |a| a.cpu.as_str().to_owned())),
+            memory: Some(draft.map_or("2Gi".into(), |a| a.memory.as_str().to_owned())),
+        };
+        let deadline = declaration
+            .declared
+            .run
+            .finish_within
+            .as_ref()
+            .map_or(self.settings.deadline.as_secs(), |d| d.seconds());
+        let job = trial_job(&TrialJob {
+            settings: &self.settings,
+            declaration,
+            template: &template,
+            deadline,
+            pool_namespace,
+            pool,
+        });
+        self.writer
+            .start_job(&self.settings.namespace, &job)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn clean(&self, declaration: &Declaration) {
+        if let Ok(jobs) = self.jobs(declaration).await {
+            for job in jobs {
+                let name = job.metadata.name.unwrap_or_default();
+                let _ = self
+                    .writer
+                    .delete_job(&self.settings.namespace, &name)
+                    .await;
+            }
+        }
+        if let Ok(ax) = Ax::connect(&self.settings.ax).await {
+            let name = trial_name(declaration);
+            let _ = ax.delete_gateway(TRIAL_ATESPACE, &name).await;
+            if let Ok(workspaces) = ax.list_workspaces(TRIAL_ATESPACE).await {
+                for workspace in workspaces
+                    .iter()
+                    .filter(|w| w.starts_with(&format!("{name}-")))
+                {
+                    let _ = ax.delete_workspace(TRIAL_ATESPACE, workspace).await;
+                }
+            }
+        }
+    }
+}
+
+impl ClusterTrials {
+    async fn wrap(&self, key: &str, image: &str, record: &Snapshot, cluster: &Name) -> Wrap {
+        let Some(registry) = record
+            .charters
+            .get(cluster)
+            .and_then(|c| c.must_reuse.registry.as_ref())
+        else {
+            return Wrap::Failed("the charter names no registry for wrapped images".into());
+        };
+        let params = ListParams::default().labels(&format!("{PLACING_LABEL}={key}"));
+        let jobs = match self
+            .reader
+            .list_in::<Job>(&self.settings.namespace, &params)
+            .await
+        {
+            Ok(list) => list.items,
+            Err(e) => return Wrap::Failed(format!("reading the wrap Jobs: {e}")),
+        };
+        // A wrap of another image for the same workload is stale.
+        let wanted = |job: &Job| {
+            job.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("tenir.dev/image"))
+                .is_some_and(|i| i == image)
+        };
+        for stale in jobs.iter().filter(|j| !wanted(j)) {
+            let name = stale.metadata.name.clone().unwrap_or_default();
+            let _ = self
+                .writer
+                .delete_job(&self.settings.namespace, &name)
+                .await;
+        }
+        let Some(job) = jobs.iter().find(|j| wanted(j)) else {
+            let architecture = match self.architecture().await {
+                Ok(architecture) => architecture,
+                Err(e) => return Wrap::Failed(format!("the cluster's nodes: {e}")),
+            };
+            let Some(runner) = self.settings.runner_layer.clone().or_else(|| {
+                tenir_packs::Index::builtin().ok().and_then(|packs| {
+                    packs
+                        .get("ax")
+                        .and_then(|p| p.images.get("runnerLayer"))
+                        .cloned()
+                })
+            }) else {
+                return Wrap::Failed("this release's AX pack has no runner layer".into());
+            };
+            let runner = mirror::pulled(&runner, Some(registry));
+            let labels = vec![(PLACING_LABEL.to_owned(), key.to_owned())];
+            let mut job = wrap_job(&WrapJob {
+                namespace: &self.settings.namespace,
+                tenir: &self.settings.tenir_image,
+                image,
+                runner: &runner,
+                to: registry.as_str(),
+                architecture: &architecture,
+                credential: &self.settings.registry_secret,
+                endpoints: &self.settings.endpoints,
+                memory: &self.settings.wrap_memory,
+                labels: &labels,
+            });
+            job.metadata
+                .annotations
+                .get_or_insert_with(Default::default)
+                .insert("tenir.dev/image".into(), image.to_owned());
+            return match self.writer.start_job(&self.settings.namespace, &job).await {
+                Ok(_) => Wrap::Running,
+                Err(e) => Wrap::Failed(format!("starting the wrap: {e}")),
+            };
+        };
+        match result_of(job).state {
+            JobState::Running => Wrap::Running,
+            JobState::Failed { .. } | JobState::Succeeded => {
+                match wrap_result(&self.log(job).await) {
+                    Ok(wrapped) => Wrap::Wrapped(Box::new(wrapped)),
+                    Err(tail) => Wrap::Failed(format!("the wrap failed: {tail}")),
+                }
+            }
+        }
+    }
+
+    async fn clean_wrap(&self, key: &str) {
+        let params = ListParams::default().labels(&format!("{PLACING_LABEL}={key}"));
+        if let Ok(jobs) = self
+            .reader
+            .list_in::<Job>(&self.settings.namespace, &params)
+            .await
+        {
+            for job in jobs.items {
+                let name = job.metadata.name.unwrap_or_default();
+                let _ = self
+                    .writer
+                    .delete_job(&self.settings.namespace, &name)
+                    .await;
+            }
+        }
+    }
+}
+
+impl Trials for ClusterTrials {
+    fn wrap<'a>(
+        &'a self,
+        key: &'a str,
+        image: &'a str,
+        record: &'a Snapshot,
+        cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Wrap> + Send + 'a>> {
+        Box::pin(ClusterTrials::wrap(self, key, image, record, cluster))
+    }
+
+    fn clean_wrap<'a>(&'a self, key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(ClusterTrials::clean_wrap(self, key))
+    }
+
+    fn advance<'a>(
+        &'a self,
+        declaration: &'a Declaration,
+        record: &'a Snapshot,
+        cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Progress> + Send + 'a>> {
+        Box::pin(ClusterTrials::advance(self, declaration, record, cluster))
+    }
+
+    fn clean<'a>(
+        &'a self,
+        declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(ClusterTrials::clean(self, declaration))
+    }
+}
+
+/// What the trial's Job runs.
+pub struct TrialJob<'a> {
+    pub settings: &'a TrialSettings,
+    pub declaration: &'a Declaration,
+    pub template: &'a TaskTemplate,
+    pub deadline: u64,
+    pub pool_namespace: &'a str,
+    pub pool: &'a str,
+}
+
+/// The run driver as a Job in Tenir's namespace, with the template inline.
+pub fn trial_job(spec: &TrialJob<'_>) -> Job {
+    let mut labels = json!({ "app.kubernetes.io/managed-by": "tenir" });
+    for (key, value) in self::labels(spec.declaration, "trial") {
+        labels[key] = json!(value);
+    }
+    let mut pod_labels = labels.clone();
+    pod_labels["tenir.dev/ax-client"] = json!("true");
+    let template = serde_json::to_string(spec.template)
+        .unwrap_or_else(|e| unreachable!("a template is JSON: {e}"));
+    serde_json::from_value(json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "generateName": "tenir-trial-",
+            "namespace": spec.settings.namespace,
+            "labels": labels,
+        },
+        "spec": {
+            "backoffLimit": 0,
+            "activeDeadlineSeconds": spec.deadline + 120,
+            "ttlSecondsAfterFinished": 86_400,
+            "template": {
+                "metadata": { "labels": pod_labels },
+                "spec": {
+                    "serviceAccountName": spec.settings.service_account,
+                    "restartPolicy": "Never",
+                    "enableServiceLinks": false,
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": 10001,
+                        "runAsGroup": 10001,
+                        "seccompProfile": { "type": "RuntimeDefault" },
+                    },
+                    "containers": [{
+                        "name": "run-driver",
+                        "image": spec.settings.tenir_image,
+                        "args": [
+                            "run-driver",
+                            "--workload", spec.declaration.workload.to_string(),
+                            "--deadline", format!("{}s", spec.deadline),
+                            "--ax", spec.settings.job_ax,
+                            "--pool-namespace", spec.pool_namespace,
+                            "--pool", spec.pool,
+                        ],
+                        "env": [
+                            { "name": "TENIR_TASK_JSON", "value": template },
+                            { "name": "TENIR_JOB_NAME", "valueFrom": { "fieldRef": {
+                                "fieldPath": "metadata.labels['batch.kubernetes.io/job-name']" } } },
+                            { "name": "TENIR_JOB_NAMESPACE", "valueFrom": { "fieldRef": {
+                                "fieldPath": "metadata.namespace" } } },
+                        ],
+                        "resources": {
+                            "requests": { "cpu": "50m", "memory": "64Mi" },
+                            "limits": { "memory": "256Mi" },
+                        },
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "readOnlyRootFilesystem": true,
+                            "capabilities": { "drop": ["ALL"] },
+                        },
+                    }],
+                },
+            },
+        },
+    }))
+    .unwrap_or_else(|e| unreachable!("the trial Job's template is a Job: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenir_githost::{ChangeRef, Revision};
+    use tenir_record::values::WorkloadRef;
+    use tenir_record::workload::Workload;
+
+    fn declaration(workload: &str, number: u64) -> Declaration {
+        let w = WorkloadRef::parse(workload).unwrap();
+        Declaration {
+            change: ChangeRef {
+                number,
+                branch: format!("declare/{w}"),
+            },
+            declared: tenir_record::parse::from_yaml::<Workload>(&format!(
+                "kind: Workload\nversion: v1alpha1\ntype: task\nteam: {}\nimage: ghcr.io/acme/notes:1.0\n",
+                w.team
+            ))
+            .unwrap(),
+            workload: w,
+            author: "alice".into(),
+            head: Revision("0".repeat(40)),
+            image: "ghcr.io/acme/notes:1.0".into(),
+        }
+    }
+
+    /// Two teams' declarations of one name have trials of their own, and
+    /// a trial's name stays short enough for its tasks' names.
+    #[test]
+    fn a_trial_is_named_by_its_pull_request() {
+        let growth = trial_name(&declaration("growth/notes", 4));
+        let claims = trial_name(&declaration("claims/notes", 7));
+        assert_ne!(growth, claims);
+        let long = trial_name(&declaration(
+            "growth/a-very-long-workload-name-that-goes-on-and-on",
+            123_456,
+        ));
+        assert!(long.len() <= MAX_TRIAL_NAME, "{long}");
+        assert!(long.ends_with("-123456-trial"), "{long}");
+    }
+}

@@ -1,0 +1,14 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.0
+    parameters:
+      kindCluster: lab
+      routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
+      globalOwners: system:serviceaccount:ax-system:ax-server
+    reason: growth/release-notes runs as a task in a gVisor sandbox.
+    workloads: [growth/release-notes]

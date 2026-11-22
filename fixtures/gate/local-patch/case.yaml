@@ -1,0 +1,7 @@
+# Tenir proposes a local patch. A local patch always goes to ops.
+base: lab
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: patch lab/worker-pool-nodes.yaml added, outcome: needs, from: [ops], why: a local patch always goes to ops }

@@ -1,0 +1,18 @@
+# Tenir places growth's first workloads: their objects, and growth's runs
+# namespace, quota and access on the system path. A new team goes to ops.
+base: built
+author: tenir[bot]
+passes: false
+expect:
+  - { change: "workload growth/release-notes placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+  - { change: "workload growth/triage placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+  - { change: generated platform/lab/REBUILD.md changed, outcome: allowed }
+  - { change: generated platform/lab/apps/growth/release-notes.yaml added, outcome: allowed }
+  - { change: generated platform/lab/apps/growth/triage.yaml added, outcome: allowed }
+  - { change: generated platform/lab/ax/gateways/growth-release-notes.yaml added, outcome: allowed }
+  - { change: generated platform/lab/ax/gateways/growth-triage.yaml added, outcome: allowed }
+  - { change: generated platform/lab/ax/workspaces/growth-release-notes.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-credentials/policy.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-credentials/restart.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-runs-growth/runs.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-runs-growth/workers.yaml added, outcome: allowed }

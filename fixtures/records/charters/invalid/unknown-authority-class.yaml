@@ -1,0 +1,19 @@
+# expect: authority.platform-delete | unknown variant `platform-delete`
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+mayRun: [{ type: task, sandbox: gvisor }]
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  platform-delete: ask
+  reach: ask
+  allocation: ask
+  team: ask

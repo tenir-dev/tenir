@@ -1,0 +1,2530 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The keeper: on every tick it reads the record, checks it, and moves the
+//! platform one step toward what the record asks, through pull requests that
+//! the gate checks. It has no state of its own: which step is under way is
+//! in `platform.yaml`, what each step proved is in its changelog entry, and
+//! the open pull request is on the Git host, so a restarted keeper picks up
+//! where the last one stopped.
+
+pub mod adopt;
+pub mod ax_sync;
+pub mod branch;
+pub mod bypass;
+pub mod changelog;
+pub mod checks;
+pub mod decisions;
+pub mod declare;
+pub mod diagnose;
+pub mod draft;
+pub mod engine_jobs;
+pub mod evidence;
+pub mod execute;
+pub mod expiry;
+pub mod r#loop;
+pub mod materialise;
+pub mod notify;
+pub mod plan;
+pub mod repair;
+pub mod run;
+pub mod runs;
+pub mod self_update;
+pub mod state;
+pub mod trial;
+pub mod upgrade;
+pub mod wrap;
+
+use crate::branch::Branch;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use crate::ax_sync::{AxSync, Synced};
+
+use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
+use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
+use tenir_packs::model::Step;
+use tenir_packs::{Index, Pack};
+use tenir_record::changelog::{CheckRecord, CheckResult, Outcome, StepResult};
+use tenir_record::platform::{Component, InChange, Phase, Platform, PlatformKind};
+use tenir_record::values::Timestamp;
+use tenir_record::{Id, Name, RecordError, RecordPath, Snapshot, Version};
+
+use crate::adopt::Found;
+use crate::execute::{Checker, Transition};
+use crate::plan::{Inputs, Planned, PlannedStep};
+pub use state::{Report, Shared, Status};
+
+/// Where the keeper reads the record at a revision.
+pub trait RecordSource {
+    fn record(
+        &self,
+        revision: &Revision,
+    ) -> impl Future<Output = Result<(Snapshot, Vec<RecordError>), Error>> + Send;
+}
+
+/// A Git repository on disk, such as the local host's bare repository or the
+/// keeper's working copy after a fetch.
+#[derive(Debug, Clone)]
+pub struct GitDir(pub PathBuf);
+
+impl RecordSource for GitDir {
+    async fn record(&self, revision: &Revision) -> Result<(Snapshot, Vec<RecordError>), Error> {
+        Snapshot::from_git(&self.0, &revision.0).map_err(|e| Error::Record(e.to_string()))
+    }
+}
+
+/// GitHub: the keeper's working copy, fetched before each read. The main
+/// branch's head comes from GitHub, so the copy reads it as `origin/main`'s commit.
+impl RecordSource for tenir_githost::github::GitHub {
+    async fn record(&self, revision: &Revision) -> Result<(Snapshot, Vec<RecordError>), Error> {
+        let dir = self.fetched().await?;
+        Snapshot::from_git(&dir, &revision.0).map_err(|e| Error::Record(e.to_string()))
+    }
+}
+
+/// No GitOps engine set: nothing counts as applied, so nothing moves on.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoEngine;
+
+impl GitOpsEngine for NoEngine {
+    async fn applied(
+        &self,
+        _app: &AppRef,
+        _revision: &str,
+    ) -> Result<Applied, tenir_cluster::Error> {
+        Ok(Applied {
+            revision: None,
+            synced: false,
+            healthy: false,
+            message: Some("no GitOps engine is set up for the keeper".into()),
+        })
+    }
+}
+
+/// No checks set: every check is unknown, so the keeper waits after a merge.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoChecks;
+
+impl Checker for NoChecks {
+    async fn check(&self, _: &Name, _: &Component, _: &Pack, step: &Step) -> Vec<CheckRecord> {
+        vec![CheckRecord {
+            name: format!("{}-checks", step.id),
+            result: CheckResult::Unknown,
+            at: now(),
+            evidence: "no checker is set up for the keeper".into(),
+        }]
+    }
+}
+
+/// How long a step's objects have, by default, to be applied synced and
+/// healthy.
+pub const APPLY_WITHIN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+pub fn now() -> Timestamp {
+    Timestamp::parse(&jiff::Timestamp::now().to_string()).expect("the clock is a valid time")
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("reading the record: {0}")]
+    Record(String),
+    #[error(transparent)]
+    Host(#[from] tenir_githost::Error),
+    #[error("the GitOps engine: {0}")]
+    Engine(String),
+    #[error("{0}")]
+    Change(String),
+}
+
+pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
+    pub cluster: Name,
+    pub host: H,
+    pub source: S,
+    pub packs: Index,
+    /// The branches Tenir opens start with this.
+    pub branch_prefix: String,
+    pub gitops: G,
+    /// The GitOps engine's application for `system/`.
+    pub app: AppRef,
+    /// The GitOps engine's application for `apps/`, where the placed
+    /// workloads' objects render.
+    pub apps: AppRef,
+    /// How long a step's objects have, from the step's start, to be applied
+    /// synced and healthy: past it, the step fails its checks.
+    pub apply_within: std::time::Duration,
+    pub checker: C,
+    pub inputs: Inputs,
+    /// Brings AX's objects to the record after each merge, when set.
+    pub ax: Option<Arc<dyn AxSync>>,
+    ax_synced: Mutex<Option<Synced>>,
+    picked_up: Mutex<Vec<declare::PickedUp>>,
+    views: Mutex<Option<state::Views>>,
+    /// Tries declarations and drafts them, when set.
+    pub trials: Option<Arc<dyn trial::Trials>>,
+    /// Runs placed workloads' scenarios, when set.
+    pub scenarios: Option<Arc<dyn checks::scenario::Scenarios>>,
+    /// Judges placed workloads' last runs, when set.
+    pub run_checks: Option<Arc<dyn checks::run::RunChecks>>,
+    /// The causes open for each workload, from its last run.
+    open_causes: Mutex<BTreeMap<tenir_record::values::WorkloadRef, BTreeSet<checks::run::Cause>>>,
+    /// Starts runs again, when set.
+    pub runs: Option<Arc<dyn runs::Runs>>,
+    /// The failing last runs the latest tick saw, with their diagnosis.
+    failing: Mutex<Vec<checks::run::RunCheck>>,
+    /// Tells the crews when a decision opens or a promise becomes unmet.
+    pub notifier: Option<Arc<notify::Notifier>>,
+    /// Words drafts, explanations and decisions, and proposes patches; every
+    /// place that asks also works without one.
+    pub engine: Arc<dyn tenir_engine::Engine>,
+    /// Where the keeper finds newer releases of Tenir, when it moves itself.
+    pub releases: Option<Arc<dyn self_update::Releases>>,
+}
+
+impl<H, S> Keeper<H, S> {
+    pub fn new(cluster: Name, host: H, source: S, packs: Index) -> Self {
+        Self {
+            cluster,
+            host,
+            source,
+            packs,
+            branch_prefix: "tenir/".into(),
+            gitops: NoEngine,
+            app: AppRef {
+                namespace: "argocd".into(),
+                name: "tenir-system".into(),
+            },
+            apps: AppRef {
+                namespace: "argocd".into(),
+                name: "tenir-apps".into(),
+            },
+            apply_within: APPLY_WITHIN,
+            checker: NoChecks,
+            inputs: Inputs {
+                keeper_image: format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION")),
+                keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
+                record_repository: String::new(),
+                kind_cluster: None,
+                default_storage_class: None,
+                gitops_present: true,
+                today: None,
+                also: Vec::new(),
+            },
+            ax: None,
+            ax_synced: Mutex::new(None),
+            picked_up: Mutex::new(Vec::new()),
+            views: Mutex::new(None),
+            trials: None,
+            scenarios: None,
+            run_checks: None,
+            open_causes: Mutex::new(BTreeMap::new()),
+            runs: None,
+            failing: Mutex::new(Vec::new()),
+            notifier: None,
+            engine: Arc::new(tenir_engine::NoEngine),
+            releases: None,
+        }
+    }
+}
+
+impl<H, S, G, C> Keeper<H, S, G, C> {
+    /// The same keeper with a GitOps engine, a checker and the planner's inputs.
+    pub fn with<G2, C2>(self, gitops: G2, checker: C2, inputs: Inputs) -> Keeper<H, S, G2, C2> {
+        Keeper {
+            cluster: self.cluster,
+            host: self.host,
+            source: self.source,
+            packs: self.packs,
+            branch_prefix: self.branch_prefix,
+            gitops,
+            app: self.app,
+            apps: self.apps,
+            apply_within: self.apply_within,
+            checker,
+            inputs,
+            ax: self.ax,
+            ax_synced: Mutex::new(None),
+            picked_up: Mutex::new(Vec::new()),
+            views: Mutex::new(None),
+            trials: self.trials,
+            scenarios: self.scenarios,
+            run_checks: self.run_checks,
+            open_causes: self.open_causes,
+            runs: self.runs,
+            failing: self.failing,
+            notifier: self.notifier,
+            engine: self.engine,
+            releases: self.releases,
+        }
+    }
+
+    /// The same keeper, keeping AX's objects in step with the record.
+    pub fn with_ax(mut self, ax: Arc<dyn AxSync>) -> Self {
+        self.ax = Some(ax);
+        self
+    }
+
+    /// The same keeper, trying and drafting declarations.
+    pub fn with_trials(mut self, trials: Arc<dyn trial::Trials>) -> Self {
+        self.trials = Some(trials);
+        self
+    }
+
+    pub fn with_releases(mut self, releases: Arc<dyn self_update::Releases>) -> Self {
+        self.releases = Some(releases);
+        self
+    }
+
+    pub fn with_scenarios(mut self, scenarios: Arc<dyn checks::scenario::Scenarios>) -> Self {
+        self.scenarios = Some(scenarios);
+        self
+    }
+
+    pub fn with_run_checks(mut self, run_checks: Arc<dyn checks::run::RunChecks>) -> Self {
+        self.run_checks = Some(run_checks);
+        self
+    }
+
+    /// The planner's inputs with today's date, when the keeper keeps one, so
+    /// that pins run out on time.
+    fn inputs_now(&self) -> plan::Inputs {
+        let mut inputs = self.inputs.clone();
+        if inputs.today.is_some() {
+            inputs.today = Some(jiff::Timestamp::now().strftime("%Y-%m-%d").to_string());
+        }
+        inputs
+    }
+
+    pub fn with_runs(mut self, runs: Arc<dyn runs::Runs>) -> Self {
+        self.runs = Some(runs);
+        self
+    }
+
+    pub fn with_notifier(mut self, notifier: Arc<notify::Notifier>) -> Self {
+        self.notifier = Some(notifier);
+        self
+    }
+
+    /// Where each failing run's failure started.
+    fn diagnose(&self, record: &Snapshot, runs: &mut [checks::run::RunCheck]) {
+        let Some(platform) = record.platforms.get(&self.cluster) else {
+            return;
+        };
+        let changelog: Vec<_> = record
+            .changelog
+            .iter()
+            .filter(|((c, _), _)| c == &self.cluster)
+            .map(|((_, id), entry)| (id, entry))
+            .collect();
+        let charter = record.charters.get(&self.cluster);
+        let others = runs.to_vec();
+        for run in runs.iter_mut().filter(|r| !r.findings.is_empty()) {
+            let Some(placed) = platform
+                .workloads
+                .iter()
+                .find(|p| p.workload == run.workload)
+            else {
+                continue;
+            };
+            let model_host = record
+                .workloads
+                .get(&run.workload)
+                .and_then(|d| d.workload.reach.model.as_ref())
+                .and_then(|m| charter.and_then(|c| c.credentials.get(m)))
+                .map(|c| c.host.as_str().to_owned());
+            let time = |t: &Option<String>| {
+                t.as_deref()
+                    .and_then(|t| tenir_record::values::Timestamp::parse(t).ok())
+            };
+            let diagnosis = diagnose::diagnose(&diagnose::Clues {
+                run,
+                placed,
+                model_host: model_host.as_deref(),
+                failed_at: time(&run.started).unwrap_or_else(now),
+                last_good_at: time(&run.last_good),
+                changelog: &changelog,
+                platform: &[],
+                others: &others,
+            });
+            run.diagnosis = Some(diagnosis);
+        }
+    }
+
+    /// The moves between kept and unmet that `runs` make, once for each
+    /// cause, and the causes kept for the next tick: the workload, whether it
+    /// became unmet, and the line.
+    fn moves(
+        &self,
+        runs: &[checks::run::RunCheck],
+    ) -> Vec<(tenir_record::values::WorkloadRef, bool, String)> {
+        let Ok(mut open) = self.open_causes.lock() else {
+            return Vec::new();
+        };
+        let mut moves = Vec::new();
+        for run in runs {
+            let now = run.causes();
+            // A workload this keeper has not judged since it started was
+            // told of its run before this one.
+            let before = open
+                .get(&run.workload)
+                .cloned()
+                .unwrap_or_else(|| run.before.iter().copied().collect());
+            for finding in run.findings.iter().filter(|f| !before.contains(&f.cause)) {
+                moves.push((
+                    run.workload.clone(),
+                    true,
+                    format!(
+                        "{} is unmet: its run {}: {}",
+                        run.workload, run.job, finding.evidence
+                    ),
+                ));
+            }
+            if !before.is_empty() && now.is_empty() {
+                moves.push((
+                    run.workload.clone(),
+                    false,
+                    format!(
+                        "{} is kept again: its run {} kept its promise",
+                        run.workload, run.job
+                    ),
+                ));
+            }
+            open.insert(run.workload.clone(), now);
+        }
+        moves
+    }
+
+    /// Tells a crew, when the keeper has a notifier and the charter names the
+    /// crew's webhook. A failed post does not stop the tick.
+    async fn tell(&self, record: &Snapshot, crew: &tenir_record::Crew, line: &str, link: String) {
+        if let (Some(notifier), Some(charter)) =
+            (&self.notifier, record.charters.get(&self.cluster))
+            && let Err(e) = notifier.post(charter, crew, line, &link).await
+        {
+            eprintln!("tenir keeper: {e}");
+        }
+    }
+
+    /// What the last tick's sync of AX's objects did, once.
+    pub fn last_ax_sync(&self) -> Option<Synced> {
+        self.ax_synced.lock().ok().and_then(|mut s| s.take())
+    }
+
+    /// The declarations picked up since this was last asked.
+    /// What the last tick saw of the workloads and the platform, once.
+    pub fn last_views(&self) -> Option<state::Views> {
+        self.views.lock().ok().and_then(|mut v| v.take())
+    }
+
+    pub fn picked_up(&self) -> Vec<declare::PickedUp> {
+        self.picked_up
+            .lock()
+            .map(|mut p| std::mem::take(&mut *p))
+            .unwrap_or_default()
+    }
+}
+
+impl<H, S, G, C> Keeper<H, S, G, C>
+where
+    H: GitHost + Sync,
+    S: RecordSource + Sync,
+    G: GitOpsEngine + Sync,
+    C: Checker + Sync,
+{
+    /// One look at the record and one step at most.
+    pub async fn tick(&self) -> Status {
+        match self.decide().await {
+            Ok(status) => status,
+            Err(e) => Status::Failed {
+                error: e.to_string(),
+            },
+        }
+    }
+
+    /// Moves each declaration that waits for its draft one step: its trial,
+    /// then the completed file and the card.
+    async fn draft(
+        &self,
+        main: &Snapshot,
+        charter: &tenir_record::charter::Charter,
+        trials: &dyn trial::Trials,
+    ) -> Result<(), Error> {
+        use tenir_record::workload::Completeness;
+        for status in self.host.all_open_changes().await? {
+            if charter.bot.matches(&status.author) {
+                continue;
+            }
+            // Only Tenir's own marks count: one that anyone else writes
+            // starts nothing.
+            let comments = self.host.comments(&status.change).await?;
+            let waiting = declare::marked(&comments, charter, declare::DRAFTING)
+                && !declare::marked(&comments, charter, draft::DRAFTED)
+                && !declare::marked(&comments, charter, declare::REFUSED);
+            if !waiting {
+                continue;
+            }
+            let Some(workload) = status
+                .paths
+                .iter()
+                .find_map(|p| match RecordPath::parse(p) {
+                    Ok(RecordPath::Workload { team, name }) => {
+                        Some(tenir_record::values::WorkloadRef { team, name })
+                    }
+                    _ => None,
+                })
+            else {
+                continue;
+            };
+            let (head, errors) = self.source.record(&status.head).await?;
+            if !errors.is_empty() {
+                continue;
+            }
+            let Some(dir) = head.workload(workload.team.as_str(), workload.name.as_str()) else {
+                continue;
+            };
+            if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared {
+                continue;
+            }
+            let declaration = declare::Declaration {
+                change: status.change.clone(),
+                workload: workload.clone(),
+                author: status.author.clone(),
+                head: status.head.clone(),
+                image: dir.workload.image.to_string(),
+                declared: dir.workload.clone(),
+            };
+            // The author must still be on the team, by the charter on main,
+            // for each step of the draft.
+            if let Some(reason) = declare::refusal(charter, &workload, &status.author) {
+                self.host
+                    .comment(
+                        &status.change,
+                        &format!("{reason} The draft stops here.\n\n{}", declare::REFUSED),
+                    )
+                    .await?;
+                trials.clean(&declaration).await;
+                continue;
+            }
+            let trial::Progress::Done(found) =
+                trials.advance(&declaration, main, &self.cluster).await
+            else {
+                continue;
+            };
+            let draft_allocation = charter
+                .allocations
+                .get(
+                    &Name::new(tenir_record::charter::DRAFT)
+                        .map_err(|e| Error::Change(e.to_string()))?,
+                )
+                .cloned()
+                .ok_or_else(|| Error::Change("the charter has no draft allocation".into()))?;
+            let sized = draft::size(found.result.as_ref(), &draft_allocation);
+            let labelled = found
+                .inspection
+                .as_ref()
+                .map(|i| draft::labelled(&i.labels))
+                .unwrap_or_default();
+            let mut completed = draft::complete(&dir.workload, &found, &sized);
+            draft::reach_from(&mut completed, &labelled.hosts, charter);
+            let mut pushed = tenir_githost::Files::new();
+            let mut scenarios: Vec<Name> = dir.scenarios.keys().cloned().collect();
+            for (name, scenario) in &labelled.scenarios {
+                if dir.scenarios.contains_key(name) {
+                    continue;
+                }
+                pushed.insert(
+                    format!(
+                        "workloads/{}/{}/scenarios/{name}/scenario.yaml",
+                        workload.team, workload.name
+                    ),
+                    Some(draft::scenario_file(name, scenario).into_bytes()),
+                );
+                scenarios.push(name.clone());
+            }
+            scenarios.sort();
+            draft::pass_for(&mut completed, scenarios.len(), &labelled);
+            let text = draft::file(&completed);
+            let path = format!(
+                "workloads/{}/{}/workload.yaml",
+                workload.team, workload.name
+            );
+            pushed.insert(path, Some(text.into_bytes()));
+            self.host
+                .push_to_change(&status.change, pushed.clone())
+                .await?;
+            let mut files = head.files.clone();
+            files.extend(
+                pushed
+                    .into_iter()
+                    .filter_map(|(path, bytes)| bytes.map(|b| (path, b))),
+            );
+            let (with_draft, _) = Snapshot::from_files(files);
+            let needs_ops = draft::dry_run(main, &with_draft, &status.author, &self.packs);
+            let mut found = found;
+            found.notes.extend(labelled.notes);
+            let mut body = draft::card(&draft::Card {
+                workload: &workload,
+                completed: &completed,
+                found: &found,
+                charter,
+                needs_ops: &needs_ops,
+                scenarios: &scenarios,
+            });
+            if let Some(words) = self.draft_words(&workload, &found).await {
+                body.push_str(&words);
+            }
+            self.host.comment(&status.change, &body).await?;
+            trials.clean(&declaration).await;
+        }
+        Ok(())
+    }
+
+    /// Whether a pull request is Tenir's own: one that the charter's bot
+    /// opened. A pull request on a branch named as Tenir names its own, but
+    /// opened by someone else, is theirs, and Tenir never merges it.
+    fn own(&self, record: &Snapshot, change: &ChangeStatus) -> bool {
+        record
+            .charters
+            .get(&self.cluster)
+            .is_some_and(|charter| charter.bot.matches(&change.author))
+    }
+
+    /// Moves Tenir's own open repair changes on, or repairs the first
+    /// failing workload that a repair suits.
+    /// `busy` when a decision holds the platform back: then only repairs
+    /// that touch no platform file are made. A repair that waits for its
+    /// gate is judged against main, so it stops the others meanwhile.
+    async fn repair(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        busy: bool,
+    ) -> Result<Option<Status>, Error> {
+        let prefix = format!("{}repair/", self.branch_prefix);
+        for open in self.host.all_open_changes().await? {
+            if !open.change.branch.starts_with(&prefix) || !self.own(record, &open) {
+                continue;
+            }
+            if open.gate == Gate::Passed {
+                let revision = self.host.merge(&open.change).await?;
+                return Ok(Some(Status::Merged {
+                    change: open.change.number,
+                    revision: revision.0,
+                }));
+            }
+            return Ok(Some(Status::Waiting {
+                change: open.change.number,
+                title: open.title,
+                gate: open.gate,
+            }));
+        }
+        let Some(charter) = record.charters.get(&self.cluster) else {
+            return Ok(None);
+        };
+        let failing = self.failing.lock().map(|f| f.clone()).unwrap_or_default();
+        for check in &failing {
+            let (Some(diagnosis), Some(placed)) = (
+                check.diagnosis.as_ref(),
+                platform
+                    .workloads
+                    .iter()
+                    .find(|p| p.workload == check.workload),
+            ) else {
+                continue;
+            };
+            // A paused workload runs nothing, and nothing is repaired.
+            if placed.paused {
+                continue;
+            }
+            // A run that a repair answered, or one that ran with less memory
+            // than its workload has now, tells nothing more: the workload's
+            // next run does.
+            if repair::repaired(record, &self.cluster, check)
+                || checks::run::ran_with_less(&check.result, placed)
+            {
+                continue;
+            }
+            let attempts = repair::tries(record, &self.cluster, check);
+            let Some(chosen) = repair::choose(
+                check,
+                diagnosis,
+                placed,
+                &platform.workloads,
+                record,
+                charter,
+                attempts,
+            ) else {
+                // What Tenir may not repair becomes one decision for its crew.
+                let while_open = record
+                    .workloads
+                    .get(&check.workload)
+                    .map(|d| d.workload.while_open)
+                    .unwrap_or_default();
+                let Some((stem, decision)) = decisions::for_run(
+                    check,
+                    placed,
+                    &platform.workloads,
+                    while_open,
+                    charter,
+                    &self.cluster,
+                    attempts,
+                    now(),
+                ) else {
+                    continue;
+                };
+                match self.open_decision(record, &stem, &decision).await? {
+                    Some(status) => return Ok(Some(status)),
+                    None => continue,
+                }
+            };
+            let at = now();
+            let entry = repair::entry(&chosen, check, diagnosis, charter, at);
+            let stem = format!(
+                "repair-{}-{}-{}",
+                check.workload.team,
+                check.workload.name,
+                check.job.rsplit('-').next().unwrap_or("run")
+            );
+            let id = execute::entry_id(record, &self.cluster, &stem);
+            let branch = format!("{prefix}{id}");
+            if !branch::branch(&self.host, &branch).await?.is_free() {
+                continue;
+            }
+            // A repair that rewrites the platform waits for the platform.
+            if busy && !matches!(chosen, repair::Repair::RunAgain { .. }) {
+                continue;
+            }
+            let mut files = tenir_githost::Files::new();
+            match &chosen {
+                repair::Repair::RunAgain { .. } => {
+                    let Some(runs) = &self.runs else {
+                        continue;
+                    };
+                    if runs.start(&check.workload).await.is_err() {
+                        continue;
+                    }
+                }
+                repair::Repair::Revert { entry: reverted } => {
+                    let Some(before) = self.platform_before(record, reverted).await? else {
+                        continue;
+                    };
+                    files.extend(
+                        execute::platform_files(record, &self.cluster, &self.packs, &before)
+                            .map_err(Error::Change)?,
+                    );
+                }
+                repair::Repair::RaiseMemory { to, .. } => {
+                    let memory = tenir_record::values::Quantity::parse(&format!("{to}Mi"))
+                        .map_err(Error::Change)?;
+                    let mut next = platform.clone();
+                    if let Some(p) = next
+                        .workloads
+                        .iter_mut()
+                        .find(|p| p.workload == check.workload)
+                    {
+                        p.allocation.memory = memory.clone();
+                    }
+                    let mut file_record = record.clone();
+                    if let Some(dir) = file_record.workloads.get_mut(&check.workload)
+                        && let Some(allocation) = dir.workload.allocation.as_mut()
+                    {
+                        allocation.memory = memory;
+                        files.insert(
+                            format!(
+                                "workloads/{}/{}/workload.yaml",
+                                check.workload.team, check.workload.name
+                            ),
+                            Some(
+                                serde_saphyr::to_string(&dir.workload)
+                                    .map_err(|e| Error::Change(e.to_string()))?
+                                    .into_bytes(),
+                            ),
+                        );
+                    }
+                    files.extend(
+                        execute::platform_files(&file_record, &self.cluster, &self.packs, &next)
+                            .map_err(Error::Change)?,
+                    );
+                }
+            }
+            files.insert(
+                RecordPath::ChangelogEntry {
+                    cluster: self.cluster.clone(),
+                    entry: id,
+                }
+                .to_string(),
+                Some(
+                    serde_saphyr::to_string(&entry)
+                        .map_err(|e| Error::Change(e.to_string()))?
+                        .into_bytes(),
+                ),
+            );
+            let title = entry.summary.clone();
+            let change = branch::open(
+                &self.host,
+                tenir_githost::NewChange {
+                    branch,
+                    title: title.clone(),
+                    body: format!(
+                        "{}\n\nWhere it started: {}",
+                        entry.reason, diagnosis.because
+                    ),
+                    files,
+                },
+            )
+            .await?;
+            return Ok(Some(Status::Opened {
+                change: change.number,
+                title,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Pauses a placed workload that its decisions pause, or resumes one
+    /// they no longer do: one change of Tenir's that sets its `paused`.
+    async fn pause(&self, record: &Snapshot, platform: &Platform) -> Result<Option<Status>, Error> {
+        for placed in &platform.workloads {
+            let while_open = record
+                .workloads
+                .get(&placed.workload)
+                .map(|d| d.workload.while_open)
+                .unwrap_or_default();
+            let wanted = decisions::pausing(record, &self.cluster, placed, while_open);
+            if wanted == placed.paused {
+                continue;
+            }
+            let w = &placed.workload;
+            let (verb, branch) = if wanted {
+                (
+                    "Pause",
+                    format!("{}pause/{}/{}", self.branch_prefix, w.team, w.name),
+                )
+            } else {
+                (
+                    "Resume",
+                    format!("{}resume/{}/{}", self.branch_prefix, w.team, w.name),
+                )
+            };
+            match branch::branch(&self.host, &branch).await? {
+                Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+                Branch::Open(found) => {
+                    if found.gate == Gate::Passed && self.own(record, &found) {
+                        let revision = self.host.merge(&found.change).await?;
+                        return Ok(Some(Status::Merged {
+                            change: found.change.number,
+                            revision: revision.0,
+                        }));
+                    }
+                    return Ok(Some(Status::Waiting {
+                        change: found.change.number,
+                        title: found.title,
+                        gate: found.gate,
+                    }));
+                }
+                // A person closed it: it stays as it is.
+                Branch::Closed(_) => continue,
+            }
+            let mut next = platform.clone();
+            for p in &mut next.workloads {
+                if &p.workload == w {
+                    p.paused = wanted;
+                }
+            }
+            let files = execute::platform_files(record, &self.cluster, &self.packs, &next)
+                .map_err(Error::Change)?;
+            let title = format!("{verb} {w} on {}", self.cluster);
+            let body = if wanted {
+                format!(
+                    "A decision about `{w}` pauses it: its schedule is suspended, and Tenir starts none of its runs."
+                )
+            } else {
+                format!("No decision about `{w}` pauses it any more: its schedule runs again.")
+            };
+            let change = branch::open(
+                &self.host,
+                tenir_githost::NewChange {
+                    branch,
+                    title: title.clone(),
+                    body,
+                    files,
+                },
+            )
+            .await?;
+            return Ok(Some(Status::Opened {
+                change: change.number,
+                title,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Opens one decision for its crew, unless one for its cause is open: a
+    /// change of Tenir's that adds it, which the crew is told about.
+    async fn open_decision(
+        &self,
+        record: &Snapshot,
+        stem: &str,
+        decision: &tenir_record::decision::Decision,
+    ) -> Result<Option<Status>, Error> {
+        // An open decision for the cause, or one answered since the
+        // workload was placed as it is, settles it.
+        let since = decision.about.as_ref().and_then(|w| {
+            record
+                .platforms
+                .get(&self.cluster)?
+                .workloads
+                .iter()
+                .find(|p| &p.workload == w)?
+                .placed_at
+        });
+        if decisions::settled(record, &self.cluster, &decision.cause, since) {
+            return Ok(None);
+        }
+        let decision = &self.worded(decision).await;
+        let stamp = decision
+            .opened_at
+            .to_string()
+            .replace(['-', ':'], "")
+            .to_lowercase();
+        let stamp = stamp
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('z');
+        let id = Id::new(format!("{stamp}-{stem}")).map_err(|e| Error::Change(e.to_string()))?;
+        let branch = format!("{}repair/decide-{stem}", self.branch_prefix);
+        // One under way waits, and one a person closed stays closed.
+        if matches!(
+            branch::branch(&self.host, &branch).await?,
+            Branch::Open(_) | Branch::Closed(_)
+        ) {
+            return Ok(None);
+        }
+        let title = format!("A decision for {}: {}", decision.owner, decision.question);
+        let change = branch::open(
+            &self.host,
+            tenir_githost::NewChange {
+                branch,
+                title: title.clone(),
+                body: format!(
+                    "{}\n\nMeanwhile: {}\n\nAnswer it with `tenir decide {id} <option>`.",
+                    decision.question, decision.fallback
+                ),
+                files: [(
+                    RecordPath::Decision { id }.to_string(),
+                    Some(
+                        serde_saphyr::to_string(decision)
+                            .map_err(|e| Error::Change(e.to_string()))?
+                            .into_bytes(),
+                    ),
+                )]
+                .into(),
+            },
+        )
+        .await?;
+        if let Some(notifier) = &self.notifier {
+            let link = notifier.change(change.number);
+            self.tell(record, &decision.owner, &title, link).await;
+        }
+        Ok(Some(Status::Opened {
+            change: change.number,
+            title,
+        }))
+    }
+
+    /// The decision in the engine's words: the same options, in the same
+    /// order, with their summaries and costs reworded; as code wrote it
+    /// without an engine, or when the engine fails.
+    async fn worded(
+        &self,
+        decision: &tenir_record::decision::Decision,
+    ) -> tenir_record::decision::Decision {
+        let bundle = evidence::word_decision(decision);
+        let mut worded = decision.clone();
+        if let Ok(Some(tenir_engine::Output::WordDecision(text))) = self
+            .engine
+            .run(&bundle.job, tenir_engine::Limits::default())
+            .await
+        {
+            worded.question = text.question;
+            for (option, words) in worded.options.iter_mut().zip(text.options) {
+                option.summary = words.summary;
+                option.cost = words.cost;
+            }
+        }
+        worded
+    }
+
+    /// The engine's explanation of a failing run, in its owner's terms;
+    /// nothing without an engine, or when it fails.
+    async fn explained(&self, record: &Snapshot, check: &checks::run::RunCheck) -> Option<String> {
+        let recent: Vec<String> = record
+            .changelog
+            .iter()
+            .filter(|((c, _), _)| c == &self.cluster)
+            .rev()
+            .take(5)
+            .map(|(_, e)| e.summary.clone())
+            .collect();
+        let bundle = evidence::explain(check, &[], &recent);
+        match self
+            .engine
+            .run(&bundle.job, tenir_engine::Limits::default())
+            .await
+        {
+            Ok(Some(tenir_engine::Output::Explain(e))) => {
+                Some(format!("{} {}", e.cause, e.explanation))
+            }
+            _ => None,
+        }
+    }
+
+    /// The engine's wording of a draft, under its card: the promise and the
+    /// questions left open. Nothing without an engine, or when it fails.
+    async fn draft_words(
+        &self,
+        workload: &tenir_record::values::WorkloadRef,
+        found: &draft::Found,
+    ) -> Option<String> {
+        let bundle = evidence::draft(workload, found, None);
+        match self
+            .engine
+            .run(&bundle.job, tenir_engine::Limits::default())
+            .await
+        {
+            Ok(Some(tenir_engine::Output::Draft(d))) => Some(draft::words(&d)),
+            _ => None,
+        }
+    }
+
+    /// A local patch the engine proposes for a step that failed its checks,
+    /// as a pull request for ops to review. The keeper never merges it.
+    async fn propose_patch(
+        &self,
+        record: &Snapshot,
+        component: &Component,
+        step: &str,
+        failure: &str,
+    ) -> Result<(), Error> {
+        let prefix = format!("platform/{}/system/{}/", self.cluster, component.name);
+        let files: Vec<(String, String)> = record
+            .files
+            .range(prefix.clone()..)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            .filter_map(|(path, bytes)| {
+                String::from_utf8(bytes.clone())
+                    .ok()
+                    .map(|text| (path.clone(), text))
+            })
+            .collect();
+        if files.is_empty() {
+            return Ok(());
+        }
+        let bundle = evidence::propose_patch(
+            self.cluster.as_str(),
+            component.name.as_str(),
+            step,
+            failure,
+            &files,
+        );
+        let Ok(Some(tenir_engine::Output::ProposePatch(proposal))) = self
+            .engine
+            .run(&bundle.job, tenir_engine::Limits::default())
+            .await
+        else {
+            return Ok(());
+        };
+        let branch = format!("{}propose/{}-{step}", self.branch_prefix, component.name);
+        if !branch::branch(&self.host, &branch).await?.is_free() {
+            return Ok(());
+        }
+        let patch = tenir_record::patch::LocalPatch {
+            target: proposal.target.clone(),
+            reason: Some(proposal.reason.clone()),
+            patch: proposal
+                .patch
+                .iter()
+                .map(|op| tenir_record::patch::PatchOp {
+                    op: match op.op.as_str() {
+                        "add" => tenir_record::patch::Op::Add,
+                        "remove" => tenir_record::patch::Op::Remove,
+                        _ => tenir_record::patch::Op::Replace,
+                    },
+                    path: op.path.clone(),
+                    value: op
+                        .value
+                        .as_deref()
+                        .and_then(|v| serde_json::from_str(v).ok()),
+                })
+                .collect(),
+        };
+        let path = format!(
+            "platform/{}/patches/{}-{step}.yaml",
+            self.cluster, component.name
+        );
+        let mut files = record.files.clone();
+        let text = serde_saphyr::to_string(&patch).map_err(|e| Error::Change(e.to_string()))?;
+        files.insert(path.clone(), text.clone().into_bytes());
+        let (patched, _) = Snapshot::from_files(files);
+        let platform = record
+            .platforms
+            .get(&self.cluster)
+            .cloned()
+            .ok_or_else(|| Error::Change("the cluster has no platform".into()))?;
+        // A patch that does not render is the engine's mistake; it does not
+        // stop the keeper.
+        let Ok(mut changed) =
+            execute::platform_files(&patched, &self.cluster, &self.packs, &platform)
+        else {
+            return Ok(());
+        };
+        changed.insert(path, Some(text.into_bytes()));
+        let title = format!(
+            "A patch for ops to review: {}'s {step} step",
+            component.name
+        );
+        let change = branch::open(&self.host, tenir_githost::NewChange {
+                branch,
+                title: title.clone(),
+                body: format!(
+                    "The {step} step of {} failed its checks: {failure}\n\nThe engine proposes a local patch to {}: {}\n\nOps review it; Tenir does not merge it.",
+                    component.name, proposal.target, proposal.reason
+                ),
+                files: changed,
+            })
+            .await?;
+        if let Some(notifier) = &self.notifier {
+            let link = notifier.change(change.number);
+            self.tell(record, &tenir_record::Crew::Ops, &title, link)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// A new version proven beside the running one: Tenir switches to it
+    /// once its scenarios pass, or once its team decides to. When they fail,
+    /// its team has one decision, and the running version keeps running.
+    async fn versions(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+    ) -> Result<Option<Status>, Error> {
+        for placed in &platform.workloads {
+            let Some(candidate) = placed.next.as_deref() else {
+                continue;
+            };
+            let w = &placed.workload;
+            let cause = decisions::version_cause(candidate);
+            let switch = match checks::scenario::passed(record, &self.cluster, candidate) {
+                None => continue,
+                Some(true) => true,
+                Some(false) => match decisions::answer(record, &self.cluster, &cause) {
+                    Some(option) => option == "use-new-version",
+                    None => {
+                        let failed: Vec<String> =
+                            checks::scenario::proof(record, &self.cluster, candidate)
+                                .map(|e| {
+                                    e.steps
+                                        .iter()
+                                        .filter(|s| s.result == Some(StepResult::Failed))
+                                        .map(|s| s.summary.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        let (stem, decision) = decisions::for_version(
+                            placed,
+                            candidate,
+                            &failed,
+                            &self.cluster,
+                            now(),
+                        );
+                        if let Some(status) = self.open_decision(record, &stem, &decision).await? {
+                            return Ok(Some(status));
+                        }
+                        continue;
+                    }
+                },
+            };
+            if !switch {
+                continue;
+            }
+            let branch = format!(
+                "{}switch/{}/{}-{}",
+                self.branch_prefix,
+                w.team,
+                w.name,
+                checks::scenario::short(&candidate.image)
+            );
+            match branch::branch(&self.host, &branch).await? {
+                Branch::Free | Branch::Orphan => {}
+                Branch::Open(found) => {
+                    if found.gate == Gate::Passed && self.own(record, &found) {
+                        let revision = self.host.merge(&found.change).await?;
+                        return Ok(Some(Status::Merged {
+                            change: found.change.number,
+                            revision: revision.0,
+                        }));
+                    }
+                    return Ok(Some(Status::Waiting {
+                        change: found.change.number,
+                        title: found.title,
+                        gate: found.gate,
+                    }));
+                }
+                Branch::Merged(_) | Branch::Closed(_) => continue,
+            }
+            let mut next = platform.clone();
+            for p in &mut next.workloads {
+                if &p.workload == w {
+                    *p = tenir_record::platform::Placed {
+                        next: None,
+                        ..candidate.clone()
+                    };
+                }
+            }
+            let files = execute::platform_files(record, &self.cluster, &self.packs, &next)
+                .map_err(Error::Change)?;
+            let title = format!("Switch {w} to its new version on {}", self.cluster);
+            let change = branch::open(
+                &self.host,
+                tenir_githost::NewChange {
+                    branch,
+                    title: title.clone(),
+                    body: format!(
+                        "`{w}` now runs `{}`, made from `{}`.",
+                        candidate.image, candidate.original
+                    ),
+                    files,
+                },
+            )
+            .await?;
+            return Ok(Some(Status::Opened {
+                change: change.number,
+                title,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// A draft whose period ends soon: its team hears once. A draft whose
+    /// period is over: Tenir retires it, its files and its placement.
+    async fn expire(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+    ) -> Result<Option<Status>, Error> {
+        let Some(charter) = record.charters.get(&self.cluster) else {
+            return Ok(None);
+        };
+        let prefix = format!("{}repair/", self.branch_prefix);
+        for due in expiry::due(record, &self.cluster, now()) {
+            let (workload, stem, summary, reason) = match &due {
+                expiry::Due::Notice { workload, ends } => {
+                    let placed_at = platform
+                        .workloads
+                        .iter()
+                        .find(|p| &p.workload == workload)
+                        .and_then(|p| p.placed_at)
+                        .unwrap_or_else(now);
+                    (
+                        workload,
+                        expiry::notice_stem(workload, &placed_at),
+                        format!("{workload}'s draft period ends at {ends}"),
+                        format!(
+                            "{workload} has no scenarios, so it runs as a draft; Tenir retires it at {ends} unless its owner adds scenarios"
+                        ),
+                    )
+                }
+                expiry::Due::Retire { workload, ended } => (
+                    workload,
+                    format!("retire-{}-{}", workload.team, workload.name),
+                    format!("Retire {workload}: its draft period ended at {ended}"),
+                    format!("{workload} ran as a draft, without scenarios, until {ended}"),
+                ),
+            };
+            let branch = format!("{prefix}{stem}");
+            if !branch::branch(&self.host, &branch).await?.is_free() {
+                continue;
+            }
+            let at = now();
+            let entry = tenir_record::ChangelogEntry {
+                kind: tenir_record::changelog::ChangelogKind::ChangelogEntry,
+                version: tenir_record::Version::V1alpha1,
+                summary: summary.clone(),
+                reason,
+                class: tenir_record::ChangeClass::WorkloadSameVersion,
+                undo: tenir_record::UndoKind::Revert,
+                rule: tenir_record::changelog::Rule {
+                    field: "authority.workload-same-version".into(),
+                    authority: charter
+                        .authority
+                        .get(&tenir_record::charter::AuthorityClass::WorkloadSameVersion)
+                        .copied()
+                        .unwrap_or(tenir_record::charter::Authority::Ask),
+                },
+                workloads: vec![workload.clone()],
+                opened_at: at,
+                steps: Vec::new(),
+                approvals: Vec::new(),
+                outcome: Some(Outcome::Done),
+            };
+            let id = execute::entry_id(record, &self.cluster, &stem);
+            let mut files = tenir_githost::Files::new();
+            if let expiry::Due::Retire { .. } = due {
+                let dir = format!("workloads/{}/{}/", workload.team, workload.name);
+                for path in record.files.keys().filter(|p| p.starts_with(&dir)) {
+                    files.insert(path.clone(), None);
+                }
+                let mut next = platform.clone();
+                next.workloads.retain(|p| &p.workload != workload);
+                let mut without = record.clone();
+                without.workloads.remove(workload);
+                files.extend(
+                    execute::platform_files(&without, &self.cluster, &self.packs, &next)
+                        .map_err(Error::Change)?,
+                );
+            }
+            files.insert(
+                RecordPath::ChangelogEntry {
+                    cluster: self.cluster.clone(),
+                    entry: id,
+                }
+                .to_string(),
+                Some(
+                    serde_saphyr::to_string(&entry)
+                        .map_err(|e| Error::Change(e.to_string()))?
+                        .into_bytes(),
+                ),
+            );
+            let change = branch::open(
+                &self.host,
+                tenir_githost::NewChange {
+                    branch,
+                    title: summary.clone(),
+                    body: entry.reason.clone(),
+                    files,
+                },
+            )
+            .await?;
+            if let (expiry::Due::Notice { .. }, Some(notifier)) = (&due, &self.notifier) {
+                let link = notifier.workload(workload);
+                self.tell(
+                    record,
+                    &tenir_record::Crew::Team(workload.team.clone()),
+                    &summary,
+                    link,
+                )
+                .await;
+            }
+            return Ok(Some(Status::Opened {
+                change: change.number,
+                title: summary,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// A generated file on main that is not what its sources render to:
+    /// one decision for ops, and once answered, the change that adopts or
+    /// reverts the edit.
+    async fn bypass(&self, record: &Snapshot) -> Result<Option<Status>, Error> {
+        // A tree another release rendered cannot be judged by this one; the
+        // planner moves the component this release does not pin.
+        if record
+            .platforms
+            .get(&self.cluster)
+            .and_then(|platform| tenir_packs::render::another_release(platform, &self.packs))
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let prefix = format!("{}platform/{}/", "", self.cluster);
+        let mismatches: Vec<_> =
+            tenir_packs::render::check(record, &self.packs, &tenir_packs::render::ArgoCd)
+                .into_iter()
+                .filter(|m| m.path.starts_with(&prefix) && !m.path.contains("/patches/"))
+                .collect();
+        let branches = format!("{}repair/bypass-", self.branch_prefix);
+        // Answered decisions act once.
+        for (id, decision) in record.decisions.iter().filter(|(_, d)| {
+            d.cluster == self.cluster && d.cause.starts_with("generated/") && d.answer.is_some()
+        }) {
+            let path = decision.cause.trim_start_matches("generated/").to_owned();
+            if !mismatches.iter().any(|m| m.path == path) {
+                continue;
+            }
+            let option = decision
+                .answer
+                .as_ref()
+                .map(|a| a.option.to_string())
+                .unwrap_or_default();
+            let branch = format!("{branches}{id}-{option}");
+            if !branch::branch(&self.host, &branch).await?.is_free() {
+                continue;
+            }
+            let Some(platform) = record.platforms.get(&self.cluster) else {
+                continue;
+            };
+            let (title, files) = if option == "adopt" {
+                let tree = tenir_packs::render::render(
+                    record,
+                    &self.cluster,
+                    &self.packs,
+                    &tenir_packs::render::ArgoCd,
+                )
+                .map_err(|e| Error::Change(format!("{e:?}")))?;
+                let rendered = tree
+                    .files
+                    .iter()
+                    .find(|(p, _)| p.to_string() == path)
+                    .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                let edited = record
+                    .files
+                    .get(&path)
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                let component = path
+                    .trim_start_matches(&prefix)
+                    .split('/')
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let found =
+                    bypass::patches(&component, &rendered, &edited).map_err(Error::Change)?;
+                let mut files = tenir_githost::Files::new();
+                for (file, patch) in found {
+                    files.insert(
+                        format!("{prefix}patches/{file}"),
+                        Some(
+                            serde_saphyr::to_string(&patch)
+                                .map_err(|e| Error::Change(e.to_string()))?
+                                .into_bytes(),
+                        ),
+                    );
+                }
+                (format!("Adopt the edit of {path} as a local patch"), files)
+            } else {
+                (
+                    format!("Render {path} from its sources again"),
+                    execute::platform_files(record, &self.cluster, &self.packs, platform)
+                        .map_err(Error::Change)?,
+                )
+            };
+            let change = branch::open(
+                &self.host,
+                tenir_githost::NewChange {
+                    branch,
+                    title: title.clone(),
+                    body: format!("Ops answered {id}: {option}."),
+                    files,
+                },
+            )
+            .await?;
+            return Ok(Some(Status::Opened {
+                change: change.number,
+                title,
+            }));
+        }
+        // A file that differs, and no decision about it yet.
+        for m in &mismatches {
+            let cause = bypass::cause(&m.path);
+            let decided = record
+                .decisions
+                .values()
+                .any(|d| d.cluster == self.cluster && d.cause == cause);
+            if decided {
+                continue;
+            }
+            let at = now();
+            let decision = bypass::decision(&self.cluster, &m.path, &m.message, at);
+            let stem = m
+                .path
+                .trim_start_matches(&prefix)
+                .replace(['/', '.'], "-")
+                .to_lowercase();
+            let stamp = at.to_string().replace(['-', ':'], "").to_lowercase();
+            let stamp = stamp
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('z');
+            let id = Id::new(format!("{stamp}-bypass-{stem}"))
+                .map_err(|e| Error::Change(e.to_string()))?;
+            let branch = format!("{branches}{stem}");
+            // One under way waits, and one a person closed stays closed.
+            if matches!(
+                branch::branch(&self.host, &branch).await?,
+                Branch::Open(_) | Branch::Closed(_)
+            ) {
+                continue;
+            }
+            let title = format!("A decision for ops: {}", decision.question);
+            let change = branch::open(
+                &self.host,
+                tenir_githost::NewChange {
+                    branch,
+                    title: title.clone(),
+                    body: format!("{}\n\nMeanwhile: {}", decision.question, decision.fallback),
+                    files: [(
+                        RecordPath::Decision { id }.to_string(),
+                        Some(
+                            serde_saphyr::to_string(&decision)
+                                .map_err(|e| Error::Change(e.to_string()))?
+                                .into_bytes(),
+                        ),
+                    )]
+                    .into(),
+                },
+            )
+            .await?;
+            if let Some(notifier) = &self.notifier {
+                let link = notifier.change(change.number);
+                self.tell(record, &decision.owner, &title, link).await;
+            }
+            return Ok(Some(Status::Opened {
+                change: change.number,
+                title,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// The platform file as it was before a change of Tenir's, from the
+    /// revision before the change's first merge.
+    async fn platform_before(
+        &self,
+        record: &Snapshot,
+        entry: &str,
+    ) -> Result<Option<Platform>, Error> {
+        execute::reverting(&self.source, record, &self.cluster, entry).await
+    }
+
+    /// The workloads' states and the platform's components, from the record
+    /// at the head and the open pull requests that bring a workload's file.
+    async fn observe(&self, record: &Snapshot) {
+        let Ok(changes) = self.host.all_open_changes().await else {
+            return;
+        };
+        let change_lines: Vec<state::ChangeLine> = changes
+            .iter()
+            .map(|c| state::ChangeLine {
+                number: c.change.number,
+                title: c.title.clone(),
+                author: c.author.clone(),
+                gate: match &c.gate {
+                    Gate::Passed => "passed".into(),
+                    Gate::Pending => "pending".into(),
+                    Gate::Failed { summary } => summary.clone(),
+                },
+            })
+            .collect();
+        let mut entries: Vec<_> = record
+            .changelog
+            .iter()
+            .filter(|((c, _), _)| c == &self.cluster)
+            .collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.1.opened_at));
+        let changelog_lines: Vec<state::ChangelogLine> = entries
+            .into_iter()
+            .take(state::CHANGELOG_KEPT)
+            .map(|((_, id), e)| state::ChangelogLine {
+                id: id.to_string(),
+                summary: e.summary.clone(),
+                opened_at: e.opened_at.to_string(),
+                outcome: e.outcome.map(|o| format!("{o:?}").to_lowercase()),
+            })
+            .collect();
+        let waiting: Vec<_> = changes
+            .iter()
+            .filter(|c| c.change.branch.starts_with(&self.branch_prefix))
+            .cloned()
+            .collect();
+        let mut open = Vec::new();
+        for status in changes {
+            let Some(workload) = status
+                .paths
+                .iter()
+                .find_map(|p| match RecordPath::parse(p) {
+                    Ok(RecordPath::Workload { team, name }) => {
+                        Some(tenir_record::values::WorkloadRef { team, name })
+                    }
+                    _ => None,
+                })
+            else {
+                continue;
+            };
+            let drafted = match record.charters.get(&self.cluster) {
+                Some(charter) => self
+                    .host
+                    .comments(&status.change)
+                    .await
+                    .is_ok_and(|comments| declare::marked(&comments, charter, draft::DRAFTED)),
+                None => false,
+            };
+            open.push(state::OpenWorkload {
+                workload,
+                change: status.change.number,
+                drafted,
+            });
+        }
+        let mut runs = match (&self.run_checks, record.platforms.get(&self.cluster)) {
+            (Some(checks), Some(platform)) => checks.latest(&platform.workloads).await,
+            _ => Vec::new(),
+        };
+        self.diagnose(record, &mut runs);
+        if let Ok(mut failing) = self.failing.lock() {
+            *failing = runs
+                .iter()
+                .filter(|r| !r.findings.is_empty())
+                .cloned()
+                .collect();
+        }
+        let mut moves = self.moves(&runs);
+        for (workload, unmet, line) in &mut moves {
+            if *unmet
+                && let Some(check) = runs.iter().find(|r| &r.workload == workload)
+                && let Some(why) = self.explained(record, check).await
+            {
+                *line = format!("{line}. Likely cause: {why}");
+            }
+        }
+        for (workload, unmet, line) in &moves {
+            if *unmet && let Some(notifier) = &self.notifier {
+                let link = notifier.workload(workload);
+                self.tell(
+                    record,
+                    &tenir_record::Crew::Team(workload.team.clone()),
+                    line,
+                    link,
+                )
+                .await;
+            }
+        }
+        let views = state::Views {
+            workloads: state::workload_views(record, &self.cluster, &open, &runs),
+            components: state::component_views(record, &self.cluster),
+            moves: moves.into_iter().map(|(_, _, line)| line).collect(),
+            decisions: decisions::list(record, &self.cluster, &waiting),
+            blocked: plan::plan(record, &self.cluster, &self.packs, &self.inputs_now()).blocked,
+            changes: change_lines,
+            changelog: changelog_lines,
+        };
+        if let Ok(mut last) = self.views.lock() {
+            *last = Some(views);
+        }
+    }
+
+    async fn decide(&self) -> Result<Status, Error> {
+        let head = self.host.head().await?;
+        let (record, errors) = self.source.record(&head).await?;
+        if !errors.is_empty() {
+            return Ok(Status::Invalid {
+                revision: head.0,
+                errors: errors.iter().map(ToString::to_string).collect(),
+            });
+        }
+        self.observe(&record).await;
+        let Some(charter) = record.charters.get(&self.cluster) else {
+            return Ok(Status::NoCharter {
+                cluster: self.cluster.to_string(),
+            });
+        };
+        if charter.is_held() {
+            return Ok(Status::Held {
+                cluster: self.cluster.to_string(),
+            });
+        }
+        if let Some(status) = self.bypass(&record).await? {
+            return Ok(status);
+        }
+        let mut ax_changed = false;
+        if let Some(ax) = &self.ax {
+            let mut synced = ax.sync(&record, &self.cluster).await;
+            ax_changed = !synced.ensured.is_empty();
+            // The tasks killed runs left go, for the workloads without a run
+            // Job that lives.
+            if let (Some(runs), Some(platform)) = (&self.runs, record.platforms.get(&self.cluster))
+            {
+                let mut idle = Vec::new();
+                for placed in &platform.workloads {
+                    if let Ok(found) = runs.list(&placed.workload).await
+                        && !found
+                            .iter()
+                            .any(|r| r.state == "running" || r.state == "waiting")
+                    {
+                        idle.push(placed.workload.clone());
+                    }
+                }
+                let swept = ax.sweep(&record, &self.cluster, &idle).await;
+                synced.deleted.extend(swept.deleted);
+                synced.failed.extend(swept.failed);
+            }
+            if let Ok(mut last) = self.ax_synced.lock() {
+                *last = Some(synced);
+            }
+        }
+        let picked = declare::pick_up(&self.host, &self.source, charter).await?;
+        if let Ok(mut last) = self.picked_up.lock() {
+            last.extend(picked);
+        }
+        if let Some(trials) = &self.trials {
+            self.draft(&record, charter, trials.as_ref()).await?;
+        }
+        // Every step of a change rewrites platform.yaml, so Tenir's open
+        // changes for the cluster are the ones that touch it.
+        let platform_path = RecordPath::Platform {
+            cluster: self.cluster.clone(),
+        };
+        let open: Vec<_> = self
+            .host
+            .open_changes(&platform_path)
+            .await?
+            .into_iter()
+            .filter(|c| c.change.branch.starts_with(&self.branch_prefix) && self.own(&record, c))
+            .collect();
+        // A change that waits for its gate is judged against main, so
+        // nothing else of Tenir's moves main meanwhile.
+        if let Some(change) = open.first() {
+            if change.gate == Gate::Passed {
+                let revision = self.host.merge(&change.change).await?;
+                return Ok(Status::Merged {
+                    change: change.change.number,
+                    revision: revision.0,
+                });
+            }
+            return Ok(Status::Waiting {
+                change: change.change.number,
+                title: change.title.clone(),
+                gate: change.gate.clone(),
+            });
+        }
+        let platform = record
+            .platforms
+            .get(&self.cluster)
+            .cloned()
+            .unwrap_or_else(|| Platform {
+                kind: PlatformKind::Platform,
+                version: Version::V1alpha1,
+                cluster: self.cluster.clone(),
+                release: self_update::this_release(&self.packs),
+                components: Vec::new(),
+                workloads: Vec::new(),
+            });
+        // While a decision holds a change back, no pull request of Tenir's
+        // is open on the platform: the keeper still checks runs, proves and
+        // tells, and changes no platform file.
+        if let Some(component) = platform.components.iter().find(|c| c.change.is_some()) {
+            if !execute::held_back(&record, &self.cluster, component.name.as_str()) {
+                return self
+                    .continue_change(&record, &head, &platform, component)
+                    .await;
+            }
+            let held = Status::HeldBack {
+                component: component.name.to_string(),
+            };
+            return self
+                .beside(&record, &head, &platform, ax_changed, held)
+                .await;
+        }
+        let plan = plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now());
+        let next = plan.components.iter().find(|p| {
+            !execute::held_back(&record, &self.cluster, p.component.name.as_str())
+                && !execute::left(
+                    &record,
+                    &self.cluster,
+                    p.component.name.as_str(),
+                    &p.component.version,
+                )
+                && !execute::declined(&record, &self.cluster, &execute::stem(p))
+        });
+        match next {
+            None => {
+                if let Some(status) = self.move_self(&record, &platform).await? {
+                    return Ok(status);
+                }
+                let placing = match &self.trials {
+                    Some(trials) => {
+                        materialise::materialise(
+                            &self.host,
+                            trials.as_ref(),
+                            &record,
+                            &self.cluster,
+                            &platform,
+                            &self.packs,
+                            &self.branch_prefix,
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
+                // Proofs go on while an image is being wrapped or cannot be.
+                if let Some(status) = &placing
+                    && !matches!(status, Status::Materialising { .. })
+                {
+                    return Ok(placing.unwrap_or(Status::Idle { revision: head.0 }));
+                }
+                if let Some(scenarios) = &self.scenarios
+                    && checks::scenario::pending(&record, &self.cluster, &platform)
+                {
+                    // A scenario runs against what the record placed, so the
+                    // engine applies it first: `system/` and `apps/`.
+                    for app in [&self.app, &self.apps] {
+                        let applied = self
+                            .gitops
+                            .applied(app, &head.0)
+                            .await
+                            .map_err(|e| Error::Engine(e.to_string()))?;
+                        if !(applied.synced && applied.healthy) {
+                            return Ok(Status::Applying {
+                                revision: head.0.clone(),
+                                why: applied.message.unwrap_or_else(|| {
+                                    format!(
+                                        "{} has not applied the placement yet, so its proof waits",
+                                        app.name
+                                    )
+                                }),
+                            });
+                        }
+                    }
+                    // Agent Substrate takes up a gateway AX has just been
+                    // given a moment later, and a run before that reaches
+                    // nothing.
+                    if ax_changed {
+                        return Ok(Status::Applying {
+                            revision: head.0.clone(),
+                            why:
+                                "AX's objects changed in this tick, so the proof waits for the next"
+                                    .into(),
+                        });
+                    }
+                    if let Some(status) = checks::scenario::prove(
+                        &self.host,
+                        scenarios.as_ref(),
+                        &record,
+                        &self.cluster,
+                        &platform,
+                        &self.branch_prefix,
+                    )
+                    .await?
+                    {
+                        return Ok(status);
+                    }
+                }
+                if let Some(status) = self.versions(&record, &platform).await? {
+                    return Ok(status);
+                }
+                if let Some(status) = self.pause(&record, &platform).await? {
+                    return Ok(status);
+                }
+                if let Some(status) = self.repair(&record, &platform, false).await? {
+                    return Ok(status);
+                }
+                if let Some(status) = self.expire(&record, &platform).await? {
+                    return Ok(status);
+                }
+                Ok(placing.unwrap_or(Status::Idle { revision: head.0 }))
+            }
+            Some(planned) => self.start(&record, &platform, planned).await,
+        }
+    }
+
+    /// What the keeper does while a decision holds the platform back, as
+    /// `waiting` says: proofs, which bring only a changelog entry, and the
+    /// repairs and decisions that touch no platform file. Else, `waiting`.
+    async fn beside(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        platform: &Platform,
+        ax_changed: bool,
+        waiting: Status,
+    ) -> Result<Status, Error> {
+        if let Some(scenarios) = &self.scenarios
+            && !ax_changed
+            && checks::scenario::pending(record, &self.cluster, platform)
+        {
+            let mut applied_all = true;
+            for app in [&self.app, &self.apps] {
+                let applied = self
+                    .gitops
+                    .applied(app, &head.0)
+                    .await
+                    .map_err(|e| Error::Engine(e.to_string()))?;
+                applied_all &= applied.synced && applied.healthy;
+            }
+            if applied_all
+                && let Some(status) = checks::scenario::prove(
+                    &self.host,
+                    scenarios.as_ref(),
+                    record,
+                    &self.cluster,
+                    platform,
+                    &self.branch_prefix,
+                )
+                .await?
+            {
+                return Ok(status);
+            }
+        }
+        if let Some(status) = self.repair(record, platform, true).await? {
+            return Ok(status);
+        }
+        Ok(waiting)
+    }
+
+    /// When the keeper carries Tenir and a newer release is out, the move to
+    /// it, unless the charter pins Tenir or ops declined that move.
+    async fn move_self(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+    ) -> Result<Option<Status>, Error> {
+        let Some(releases) = &self.releases else {
+            return Ok(None);
+        };
+        if !self.inputs.also.iter().any(|name| name == "tenir") {
+            return Ok(None);
+        }
+        let pinned = record
+            .charters
+            .get(&self.cluster)
+            .is_some_and(|charter| charter.pins.iter().any(|p| p.component.as_str() == "tenir"));
+        // An open decision about Tenir, such as a move that failed, holds the
+        // next one back until ops answer it.
+        if pinned || execute::held_back(record, &self.cluster, "tenir") {
+            return Ok(None);
+        }
+        let listed = match releases.list().await {
+            Ok(listed) => listed,
+            Err(why) => {
+                eprintln!("tenir keeper: the releases cannot be read: {why}");
+                return Ok(None);
+            }
+        };
+        let Some(release) = self_update::newer(&self_update::this_release(&self.packs), &listed)
+        else {
+            return Ok(None);
+        };
+        let Some(planned) = self_update::planned(platform, &self.packs, release) else {
+            return Ok(None);
+        };
+        if execute::declined(record, &self.cluster, &execute::stem(&planned)) {
+            return Ok(None);
+        }
+        self.start(record, platform, &planned).await.map(Some)
+    }
+
+    async fn open(&self, record: &Snapshot, t: Transition) -> Result<Status, Error> {
+        let change =
+            execute::new_change(record, &self.cluster, &self.packs, &t).map_err(Error::Change)?;
+        self.open_built(record, t, change).await
+    }
+
+    async fn open_built(
+        &self,
+        record: &Snapshot,
+        t: Transition,
+        change: tenir_githost::NewChange,
+    ) -> Result<Status, Error> {
+        // A step, an end or an undo under way waits for its gate, and one a
+        // person closed without a merge stays closed.
+        match branch::branch(&self.host, &change.branch).await? {
+            Branch::Open(found) => {
+                if found.gate == Gate::Passed && self.own(record, &found) {
+                    let revision = self.host.merge(&found.change).await?;
+                    return Ok(Status::Merged {
+                        change: found.change.number,
+                        revision: revision.0,
+                    });
+                }
+                return Ok(Status::Waiting {
+                    change: found.change.number,
+                    title: found.title,
+                    gate: found.gate,
+                });
+            }
+            Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
+            Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+        }
+        let opened = branch::open(&self.host, change).await?;
+        if let (Some((_, decision)), Some(notifier)) = (&t.decision, &self.notifier) {
+            let link = notifier.change(opened.number);
+            let line = format!("A decision for {}: {}", decision.owner, decision.question);
+            self.tell(record, &decision.owner, &line, link).await;
+        }
+        Ok(Status::Opened {
+            change: opened.number,
+            title: t.title,
+        })
+    }
+
+    async fn start(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        planned: &Planned,
+    ) -> Result<Status, Error> {
+        let Some(first) = planned.steps.first() else {
+            return Ok(Status::Idle {
+                revision: String::new(),
+            });
+        };
+        let id = execute::entry_id(record, &self.cluster, &execute::stem(planned));
+        let branch = format!("{}{id}-{}", self.branch_prefix, first.id);
+        let charter = &record.charters[&self.cluster];
+        if let Branch::Closed(found) = branch::branch(&self.host, &branch).await? {
+            return self
+                .record_declined(record, platform, planned, first, id, found.title)
+                .await;
+        }
+        if planned.phase == Phase::Install
+            && let Some(pack) = self.packs.get(planned.component.pack.as_str())
+        {
+            match self
+                .checker
+                .survey(&self.cluster, &planned.component, pack)
+                .await
+            {
+                Found::Nothing => {}
+                Found::Foreign { difference } => {
+                    return Ok(Status::Foreign {
+                        component: planned.component.name.to_string(),
+                        difference,
+                    });
+                }
+                Found::Adoptable { evidence } => {
+                    return self.adopt(record, platform, planned, evidence).await;
+                }
+            }
+        }
+        let mut component = planned.component.clone();
+        let existing = platform.component(component.name.as_str()).cloned();
+        let target = (planned.phase == Phase::Upgrade).then(|| component.version.clone());
+        if let Some(existing) = &existing
+            && planned.phase == Phase::Upgrade
+        {
+            component.version = existing.version.clone();
+        }
+        let mut change = InChange {
+            phase: planned.phase,
+            target,
+            step: Name::new(first.id.as_str()).map_err(|e| Error::Change(e.to_string()))?,
+            entry: id.clone(),
+            paused: false,
+            wrapped: BTreeMap::new(),
+            switched: false,
+            from: Some(self.host.head().await?.0),
+        };
+        let first_action = self.packs.get(component.pack.as_str()).and_then(|pack| {
+            execute::phase_steps(pack, planned.phase, &component.version)
+                .into_iter()
+                .find(|s| s.id.as_str() == first.id)
+                .and_then(|s| s.action)
+        });
+        upgrade::opening(&mut change, first_action);
+        component.change = Some(change);
+        let mut next = platform.clone();
+        next.components.retain(|c| c.name != component.name);
+        next.components.push(component);
+        let entry = changelog::opened(planned, charter, first, now());
+        let title = format!("{}: the {} step", entry.summary, first.id);
+        self.open(
+            record,
+            Transition {
+                platform: next,
+                entry: (id, entry.clone()),
+                decision: None,
+                branch,
+                title,
+                body: plan_body(planned),
+            },
+        )
+        .await
+    }
+
+    /// Takes over a component the cluster runs already, at the pack's
+    /// release: one pull request that records it, done, with the reason
+    /// "found at adoption" and what Tenir looked at as the step's evidence.
+    async fn adopt(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        planned: &Planned,
+        evidence: Vec<CheckRecord>,
+    ) -> Result<Status, Error> {
+        let name = planned.component.name.to_string();
+        let version = planned.component.version.clone();
+        let stem = format!("adopt-{name}-{}", version.to_lowercase().replace('.', "-"));
+        let id = execute::entry_id(record, &self.cluster, &stem);
+        let branch = format!("{}{id}", self.branch_prefix);
+        if let Branch::Closed(found) = branch::branch(&self.host, &branch).await? {
+            return Ok(Status::Declined { title: found.title });
+        }
+        let mut component = planned.component.clone();
+        component.reason = adopt::FOUND_AT_ADOPTION.into();
+        component.change = None;
+        let mut next = platform.clone();
+        next.components.retain(|c| c.name != component.name);
+        next.components.push(component);
+        let at = now();
+        let step = PlannedStep {
+            id: "adopt".into(),
+            class: tenir_record::ChangeClass::PlatformInstall,
+            undo: tenir_record::UndoKind::Revert,
+        };
+        let mut entry = changelog::opened(planned, &record.charters[&self.cluster], &step, at);
+        entry.summary = format!("Adopt {name} {version}");
+        entry.reason = adopt::FOUND_AT_ADOPTION.into();
+        changelog::finish(&mut entry, "adopt", StepResult::Passed, evidence, "", at);
+        if let Some(step) = entry.steps.first_mut() {
+            step.revision = None;
+        }
+        changelog::close(&mut entry, Outcome::Done);
+        let title = format!("{}: found at adoption", entry.summary);
+        let body = format!(
+            "{name} {version} runs on the cluster already, at the release this pack pins. Merging records it with the reason \"found at adoption\". The settings it was installed with are not on the cluster, so the install's converging Job applies Tenir's, which are in platform/{}/system/{name}/ in this change.",
+            self.cluster
+        );
+        self.open(
+            record,
+            Transition {
+                platform: next,
+                entry: (id, entry),
+                decision: None,
+                branch,
+                title,
+                body,
+            },
+        )
+        .await
+    }
+
+    /// Records a change whose pull request was closed without a merge,
+    /// through a pull request of its own that holds only the changelog entry.
+    async fn record_declined(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        planned: &Planned,
+        first: &PlannedStep,
+        id: Id,
+        title: String,
+    ) -> Result<Status, Error> {
+        let branch = format!("{}{id}-declined", self.branch_prefix);
+        match branch::branch(&self.host, &branch).await? {
+            Branch::Free | Branch::Orphan => {}
+            Branch::Open(found) => {
+                if found.gate == Gate::Passed && self.own(record, &found) {
+                    let revision = self.host.merge(&found.change).await?;
+                    return Ok(Status::Merged {
+                        change: found.change.number,
+                        revision: revision.0,
+                    });
+                }
+                return Ok(Status::Waiting {
+                    change: found.change.number,
+                    title: found.title,
+                    gate: found.gate,
+                });
+            }
+            Branch::Merged(_) | Branch::Closed(_) => return Ok(Status::Declined { title }),
+        }
+        let at = now();
+        let mut entry = changelog::opened(planned, &record.charters[&self.cluster], first, at);
+        changelog::finish(
+            &mut entry,
+            &first.id,
+            StepResult::Declined,
+            Vec::new(),
+            "",
+            at,
+        );
+        if let Some(step) = entry.steps.first_mut() {
+            step.revision = None;
+        }
+        changelog::close(&mut entry, Outcome::Declined);
+        let summary = format!("{}: declined", entry.summary);
+        self.open(
+            record,
+            Transition {
+                platform: platform.clone(),
+                entry: (id, entry),
+                decision: None,
+                branch,
+                title: summary,
+                body: format!(
+                    "\"{title}\" was closed without a merge, so Tenir does not open it again."
+                ),
+            },
+        )
+        .await?;
+        Ok(Status::Declined { title })
+    }
+
+    async fn continue_change(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        platform: &Platform,
+        component: &Component,
+    ) -> Result<Status, Error> {
+        let change = component.change.clone().expect("a change under way");
+        // A step that failed waits for its change to reach ops, before
+        // anything else of the change moves.
+        let undo = format!(
+            "{}{}-undo-{}",
+            self.branch_prefix, change.entry, change.step
+        );
+        match branch::branch(&self.host, &undo).await? {
+            Branch::Open(found) => {
+                if found.gate == Gate::Passed && self.own(record, &found) {
+                    let revision = self.host.merge(&found.change).await?;
+                    return Ok(Status::Merged {
+                        change: found.change.number,
+                        revision: revision.0,
+                    });
+                }
+                return Ok(Status::Waiting {
+                    change: found.change.number,
+                    title: found.title,
+                    gate: found.gate,
+                });
+            }
+            Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
+            Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+        }
+        let applied = self
+            .gitops
+            .applied(&self.app, &head.0)
+            .await
+            .map_err(|e| Error::Engine(e.to_string()))?;
+        let mut checks = Vec::new();
+        if applied.synced && applied.healthy {
+            checks.push(CheckRecord {
+                name: "applied".into(),
+                result: CheckResult::Passed,
+                at: now(),
+                evidence: format!("the GitOps engine applied {}: synced and healthy", head.0),
+            });
+        } else {
+            // Waiting has an end: the step's start, and the time its
+            // objects have.
+            let started = record
+                .changelog
+                .get(&(self.cluster.clone(), change.entry.clone()))
+                .and_then(|e| e.steps.iter().rev().find(|s| s.id == change.step))
+                .map(|s| s.started_at.as_jiff().as_second());
+            let within = i64::try_from(self.apply_within.as_secs()).unwrap_or(i64::MAX);
+            let late =
+                started.is_some_and(|at| at.saturating_add(within) <= now().as_jiff().as_second());
+            let why = applied.message.unwrap_or_else(|| "not applied yet".into());
+            if !late {
+                return Ok(Status::Applying {
+                    revision: head.0.clone(),
+                    why,
+                });
+            }
+            checks.push(CheckRecord {
+                name: "applied".into(),
+                result: CheckResult::Failed,
+                at: now(),
+                evidence: format!(
+                    "the GitOps engine did not report {} synced and healthy within {}m of the step's start: {why}",
+                    head.0,
+                    self.apply_within.as_secs() / 60
+                ),
+            });
+        }
+        let pack = self.packs.get(component.pack.as_str()).ok_or_else(|| {
+            Error::Change(format!("this release carries no {} pack", component.pack))
+        })?;
+        let steps = execute::phase_steps(pack, change.phase, &component.version);
+        let index = steps
+            .iter()
+            .position(|s| s.id == change.step)
+            .ok_or_else(|| {
+                Error::Change(format!("{} is not one of the pack's steps", change.step))
+            })?;
+        let step = steps[index];
+        let unapplied = checks.iter().any(|c| c.result == CheckResult::Failed);
+        let mut wrapped_now = BTreeMap::new();
+        if !unapplied && let Some(action) = step.action {
+            let adapters = upgrade::ax::Adapters {
+                trials: self.trials.as_deref(),
+                scenarios: self.scenarios.as_deref(),
+                runs: self.runs.as_deref(),
+            };
+            let (acted, wrapped) =
+                upgrade::ax::act(adapters, action, record, &self.cluster, platform, &change).await;
+            let result = match acted {
+                upgrade::Acted::Waiting(why) => {
+                    return Ok(Status::Checking {
+                        component: component.name.to_string(),
+                        step: step.id.to_string(),
+                        why,
+                    });
+                }
+                upgrade::Acted::Done(evidence) => (CheckResult::Passed, evidence),
+                upgrade::Acted::Failed(evidence) => (CheckResult::Failed, evidence),
+            };
+            wrapped_now = wrapped;
+            checks.push(CheckRecord {
+                name: upgrade::name(action).into(),
+                result: result.0,
+                at: now(),
+                evidence: result.1,
+            });
+        }
+        if !unapplied {
+            checks.extend(
+                self.checker
+                    .check(&self.cluster, component, pack, step)
+                    .await,
+            );
+        }
+        let failed = checks.iter().any(|c| c.result == CheckResult::Failed);
+        if !failed && let Some(unknown) = checks.iter().find(|c| c.result != CheckResult::Passed) {
+            return Ok(Status::Checking {
+                component: component.name.to_string(),
+                step: step.id.to_string(),
+                why: format!("{}: {}", unknown.name, unknown.evidence),
+            });
+        }
+        let passed = !failed;
+        let mut entry = record
+            .changelog
+            .get(&(self.cluster.clone(), change.entry.clone()))
+            .cloned()
+            .ok_or_else(|| {
+                Error::Change(format!("the changelog entry {} is missing", change.entry))
+            })?;
+        let mut next = platform.clone();
+        let at = now();
+        let prefix = &self.branch_prefix;
+        let id: &Id = &change.entry;
+        if passed {
+            changelog::finish(
+                &mut entry,
+                step.id.as_str(),
+                StepResult::Passed,
+                checks,
+                &head.0,
+                at,
+            );
+            let slot = next
+                .components
+                .iter_mut()
+                .find(|c| c.name == component.name)
+                .expect("the component");
+            if let Some(following) = steps.get(index + 1) {
+                // The next step is the new release's to render: its keeper,
+                // which the passed step started, continues from here.
+                if !following.by_current
+                    && change
+                        .target
+                        .as_deref()
+                        .is_some_and(|t| t != pack.pin.version())
+                {
+                    return Ok(Status::Checking {
+                        component: component.name.to_string(),
+                        step: following.id.to_string(),
+                        why: format!(
+                            "{} moves to {}, whose keeper continues from the changelog entry",
+                            component.name,
+                            change.target.as_deref().unwrap_or_default()
+                        ),
+                    });
+                }
+                entry.steps.push(changelog::started(
+                    &PlannedStep {
+                        id: following.id.to_string(),
+                        class: following.class,
+                        undo: following.undo,
+                    },
+                    at,
+                ));
+                if let Some(c) = slot.change.as_mut() {
+                    c.step = following.id.clone();
+                    c.wrapped.extend(wrapped_now);
+                    upgrade::opening(c, following.action);
+                }
+                if component.pack.as_str() == "tenir" && !following.by_current {
+                    next.release = self_update::this_release(&self.packs);
+                }
+                let title = format!("{}: the {} step", entry.summary, following.id);
+                return self
+                    .open(
+                        record,
+                        Transition {
+                            platform: next,
+                            entry: (id.clone(), entry),
+                            decision: None,
+                            branch: format!("{prefix}{id}-{}", following.id),
+                            title,
+                            body: format!("The {} step passed its checks.", step.id),
+                        },
+                    )
+                    .await;
+            }
+            match change.phase {
+                Phase::Remove => next.components.retain(|c| c.name != component.name),
+                Phase::Upgrade => {
+                    if let Some(target) = &change.target {
+                        slot.version = target.clone();
+                    }
+                    slot.change = None;
+                }
+                Phase::Install => slot.change = None,
+            }
+            if change.switched {
+                let mut wrapped = change.wrapped.clone();
+                wrapped.extend(wrapped_now);
+                for placed in &mut next.workloads {
+                    if let Some(image) = wrapped.get(&placed.workload.to_string()) {
+                        placed.image = image.clone();
+                    }
+                }
+            }
+            changelog::close(&mut entry, Outcome::Done);
+            let title = format!("{}: done", entry.summary);
+            return self
+                .open(
+                    record,
+                    Transition {
+                        platform: next,
+                        entry: (id.clone(), entry),
+                        decision: None,
+                        branch: format!("{prefix}{id}-done"),
+                        title,
+                        body: "Every step passed its checks.".into(),
+                    },
+                )
+                .await;
+        }
+        let evidence: Vec<String> = checks
+            .iter()
+            .filter(|c| c.result != CheckResult::Passed)
+            .map(|c| format!("{}: {}", c.name, c.evidence))
+            .collect();
+        let evidence = evidence.join("; ");
+        changelog::finish(
+            &mut entry,
+            step.id.as_str(),
+            StepResult::Failed,
+            checks,
+            &head.0,
+            at,
+        );
+        let decision = execute::failed_decision(
+            &self.cluster,
+            component,
+            change.phase,
+            step.id.as_str(),
+            &evidence,
+            at,
+        );
+        let decision_id =
+            Id::new(format!("{id}-{}-check", step.id)).map_err(|e| Error::Change(e.to_string()))?;
+        // A step that a revert undoes goes back: an install takes the
+        // component out, and a removal leaves it as it was. An upgrade that a
+        // revert undoes throughout, as AX's, goes back whole: the change
+        // clears, so the component renders at its old version, with its old
+        // images and its schedules running. Other upgrades' steps undo by
+        // restoring, which this release cannot render.
+        if step.undo == tenir_record::UndoKind::Revert {
+            let whole = steps
+                .iter()
+                .all(|s| s.undo == tenir_record::UndoKind::Revert);
+            match change.phase {
+                Phase::Install => next.components.retain(|c| c.name != component.name),
+                Phase::Upgrade if step.by_current => {
+                    // The release the component is at rendered this step, so
+                    // it renders the component as it was where the move began.
+                    if let Some(from) = &change.from {
+                        let (before, _) = self.source.record(&Revision(from.clone())).await?;
+                        if let (Some(old), Some(slot)) = (
+                            before
+                                .platforms
+                                .get(&self.cluster)
+                                .and_then(|p| p.component(component.name.as_str()))
+                                .cloned(),
+                            next.components
+                                .iter_mut()
+                                .find(|c| c.name == component.name),
+                        ) {
+                            *slot = old;
+                        }
+                    }
+                }
+                Phase::Upgrade => {
+                    if whole && let Some(from) = &change.from {
+                        let (to, _) = self.source.record(&Revision(from.clone())).await?;
+                        changelog::close(&mut entry, Outcome::Undone);
+                        let title =
+                            format!("{}: the {} step failed its checks", entry.summary, step.id);
+                        let t = Transition {
+                            platform: next,
+                            entry: (id.clone(), entry),
+                            decision: Some((decision_id, decision)),
+                            branch: format!("{prefix}{id}-undo-{}", step.id),
+                            title,
+                            body: format!(
+                                "The {} step failed its checks: {evidence}. The whole upgrade is reverted: the cluster's tree goes back to {from}, as it was committed there.",
+                                step.id
+                            ),
+                        };
+                        let files = execute::reverted_files(record, &self.cluster, &to, &t);
+                        let change = tenir_githost::NewChange {
+                            branch: t.branch.clone(),
+                            title: t.title.clone(),
+                            body: t.body.clone(),
+                            files,
+                        };
+                        return self.open_built(record, t, change).await;
+                    }
+                }
+                Phase::Remove => {
+                    if let Some(slot) = next
+                        .components
+                        .iter_mut()
+                        .find(|c| c.name == component.name)
+                    {
+                        slot.change = None;
+                    }
+                }
+            }
+            changelog::close(&mut entry, Outcome::Undone);
+        }
+        self.propose_patch(record, component, step.id.as_str(), &evidence)
+            .await?;
+        let title = format!("{}: the {} step failed its checks", entry.summary, step.id);
+        self.open(
+            record,
+            Transition {
+                platform: next,
+                entry: (id.clone(), entry),
+                decision: Some((decision_id, decision)),
+                branch: format!("{prefix}{id}-undo-{}", step.id),
+                title,
+                body: format!("The {} step failed its checks: {evidence}", step.id),
+            },
+        )
+        .await
+    }
+}
+
+fn plan_body(planned: &Planned) -> String {
+    let steps: Vec<String> = planned.steps.iter().map(|s| s.id.clone()).collect();
+    format!(
+        "{} {} in {} steps: {}.\n\n{}",
+        planned.component.name,
+        planned.component.version,
+        steps.len(),
+        steps.join(", "),
+        planned.component.reason
+    )
+}

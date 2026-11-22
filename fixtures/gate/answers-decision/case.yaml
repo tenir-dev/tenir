@@ -1,0 +1,7 @@
+# A member of growth answers growth's decision in their own name.
+base: lab
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: decision 20261120-growth-memory answered, outcome: allowed }

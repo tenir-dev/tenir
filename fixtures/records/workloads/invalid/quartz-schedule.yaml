@@ -1,0 +1,8 @@
+# Quartz's L for "last day" is not something a Kubernetes CronJob accepts.
+# expect: run.schedule | "L" is not a number, a name or *
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agent:1.0
+run: { schedule: "0 0 L * *" }

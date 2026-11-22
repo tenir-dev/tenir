@@ -1,0 +1,11 @@
+# A workload without a schedule runs on demand. It pauses while a decision is open.
+kind: Workload
+version: v1alpha1
+type: task
+team: claims
+image: localhost:5001/echo-agent:0.1@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+run:
+  finishWithin: 90s
+pass: 1 of 1
+allocation: { cpu: 250m, memory: 128Mi, atOnce: 2 }
+whileOpen: pause

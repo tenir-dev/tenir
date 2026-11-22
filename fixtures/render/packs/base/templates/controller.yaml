@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ component.name }}-controller
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/version: {{ component.version }}
+spec:
+  replicas: {{ params.replicas }}
+  selector:
+    matchLabels: { app: {{ component.name }}-controller }
+  template:
+    metadata:
+      labels: { app: {{ component.name }}-controller }
+    spec:
+      containers:
+        - name: controller
+          image: {{ images.controller }}
+          env:
+            - { name: MODE, value: {{ params.mode | tojson }} }
+            - { name: CLUSTER, value: {{ cluster }} }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ component.name }}-setup
+  namespace: {{ params.namespace }}
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ component.name }}-installer
+      containers:
+        - name: setup
+          image: {{ images.controller }}
+          args: [setup]

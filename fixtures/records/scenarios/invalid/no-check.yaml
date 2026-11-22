@@ -1,0 +1,4 @@
+# expect: . | missing field `check`
+kind: Scenario
+version: v1alpha1
+goal: Say hello

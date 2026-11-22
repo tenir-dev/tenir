@@ -1,0 +1,224 @@
+# Security model
+
+This page says what Tenir trusts, which identity may do what, what the gate enforces, how secrets and network reach are handled, and, plainly, what Tenir does not protect against today. It is for operators deciding whether to let Tenir into a cluster, and for anyone reviewing its security. The words it uses are defined in [concepts](concepts.md), and the parts in [architecture](architecture.md). To report a vulnerability, follow [SECURITY.md](../SECURITY.md).
+
+## The idea
+
+Tenir acts on clusters that teams depend on, and part of it calls a language model that reads text an attacker can write. So Tenir is built to keep the charter's limits even when the keeper, or the model, is wrong or taken over:
+
+- **Code decides; the model only drafts.** Every action is taken by deterministic code. A model's output is a typed proposal that the same code validates, and Tenir works without a model at all.
+- **The keeper holds no cluster-wide write.** It writes only in `tenir-system` and creates run Jobs in the teams' runs namespaces. Everything else reaches the cluster as a merged commit that the GitOps engine applies.
+- **The gate sits outside the keeper.** Every change Tenir makes is a pull request. A required check, `tenir verify`, judges it in the record repository's CI, against the charter on the default branch, and posts its result under an identity the keeper does not hold.
+- **Kubernetes holds the rest.** Roles, Pod Security levels, quotas, network policies and Agent Substrate's egress gateway carry the limits, so they hold whatever Tenir's code does.
+
+Each of these has limits. The [last section](#what-tenir-does-not-protect-against) lists every one known today.
+
+## Trust boundaries
+
+| Boundary | What crosses it | What guards it |
+| --- | --- | --- |
+| People and GitHub | Pull requests, approvals and merges | GitHub's sign-in. Tenir knows people only by their GitHub login, and the charter says who is ops and who is on each team. |
+| GitHub and the cluster | What merges to the record's default branch | The gate, enforced by a GitHub ruleset. Argo CD applies only the default branch. |
+| The gate and the keeper | The `tenir/verify` check | Two GitHub Apps. The keeper holds Tenir's app, never the gate's, and counts a check only from the gate's app. |
+| The keeper and the rest of the cluster | Kubernetes API calls | The keeper's service account and its roles. |
+| The sandbox and everything else | The agent's processes and its network traffic | gVisor, and Agent Substrate's egress gateway. |
+| The engine and everything else | Evidence in, a typed document out | An engine pod has no Kubernetes rights, sees only filtered text, and reaches only the keeper and HTTPS on public addresses. |
+| The cluster and the outside | Model calls, registry pulls and pushes, the hosts in each workload's reach, webhooks | Network policies, the egress gateway, and credentials that live only in Secrets. |
+
+## Identities
+
+| Identity | Held by | What it may do |
+| --- | --- | --- |
+| **A person** | Their GitHub account. The CLI signs them in with `tenir login`, through the `tenir` GitHub App's device flow, and keeps the sign-in on their machine, readable by them alone. | Open pull requests, approve and merge, in their own name only. The CLI asks the charter first and refuses an action their crew may not take; the gate judges whatever is opened. |
+| **The `tenir` GitHub App** (Tenir's identity, the charter's `bot`) | The keeper, through its private key in the Secret `tenir-github-app`, which only the keeper's pod mounts | On the record repository only: read and write contents and pull requests, read checks, read and write Actions (to ask the gate to run again). It has no permission on workflow files, so it cannot change the gate's workflow. |
+| **The `tenir-verify` GitHub App** (the gate) | A secret of the GitHub environment `tenir-verify`, which only a workflow run from the default branch may use. It never enters the cluster. | Post check runs. Read pull requests and contents. |
+| **The gate workflow's token** | GitHub Actions | Read contents, pull requests and packages. [Setting up the gate](guides/gate-setup.md) also makes every workflow's token read-only and keeps workflows from approving pull requests. |
+| **`tenir-keeper`** | The keeper's pod | See [the keeper's account](#the-keepers-account) below. |
+| **`tenir-trial`** | Trial runs in `tenir-system` | `get` and `patch` on Jobs in `tenir-system`; `list` and `get` on pods, and `get` on `pods/log`, in the worker pool's namespace. |
+| **`tenir-engine`** | Engine pods | Nothing: the account mounts no token. |
+| **The wrap Job** | Its pod in `tenir-system` | No service account token. It mounts the registry push credential. |
+| **`tenir-run-driver`** | One per team, in `tenir-runs-<team>` | `get` and `patch` on Jobs in its runs namespace; `list` and `get` on pods, and `get` on `pods/log`, in the worker pool's namespace. |
+| **`ax-server`** | AX's server | `get`, `list` and `watch` on Secrets in `ax-system` and in each team's runs namespace. A global owner of Agent Substrate. |
+| **`agent-substrate-installer`** | Agent Substrate's install, upgrade, uninstall and access-policy Jobs, in `tenir-install` | `cluster-admin`, through the ClusterRoleBinding `tenir-agent-substrate-installer`. |
+| **Argo CD** | Its own accounts, in `argocd` | Applies the record through two projects. `tenir-system` takes `platform/<cluster>/system/` and may create any kind, cluster-wide kinds included, in any namespace. `tenir-apps` takes `apps/` and may create only ConfigMaps and CronJobs, only in `tenir-runs-*`, and no cluster-wide kind. |
+
+Two small accounts do one thing each: `tenir-credential-restart` may `get` and `patch` the credential provider's Deployment and nothing else, and `ax-postgres-password` may create AX's database password when it is missing and read it.
+
+### The keeper's account
+
+The keeper runs as the service account `tenir-keeper` in `tenir-system`. It has exactly these rights.
+
+| Role | Where | Rights |
+| --- | --- | --- |
+| ClusterRole `tenir-reader` | The whole cluster | `get`, `list` and `watch` on the core group's configmaps, endpoints, events, limitranges, namespaces, nodes, persistentvolumeclaims, persistentvolumes, pods, replicationcontrollers, resourcequotas, serviceaccounts and services: not Secrets. The same on every resource of the groups `admissionregistration.k8s.io`, `apiextensions.k8s.io`, `apiregistration.k8s.io`, `apps`, `argoproj.io`, `ate.dev`, `autoscaling`, `batch`, `certificates.k8s.io`, `coordination.k8s.io`, `discovery.k8s.io`, `events.k8s.io`, `networking.k8s.io`, `node.k8s.io`, `policy`, `rbac.authorization.k8s.io`, `scheduling.k8s.io` and `storage.k8s.io`. `get` on the API's discovery paths. No write. |
+| Role `tenir-keeper` | `tenir-system` | Every verb on Jobs, CronJobs and ConfigMaps. `get`, `list`, `watch` and `delete` on pods, and `get` on `pods/log`. `get` on the Secrets that the charter's `notify` names, by name, and no other Secret. `create` and `patch` on events. Its Lease. |
+| Role `tenir-keeper-runs` | Each `tenir-runs-<team>` | `create` on Jobs, and nothing else, to start a run on demand. |
+| Role `tenir-keeper-egress-log` | `ate-system` | `list` and `get` on pods, and `get` on `pods/log`, to read which hosts the egress gateway refused. |
+| Role `tenir-trial` | `tenir-workers` | `list` and `get` on pods, and `get` on `pods/log`, to read scenario runs' lines. |
+
+Outside Kubernetes roles, the keeper's pod holds Tenir's GitHub App key, carries the label that AX's network policy admits, and has a pod certificate that Agent Substrate's router lists, so it can run commands in tasks that have `debug: true`.
+
+`tenir-system` enforces the Pod Security level `restricted`, so the keeper cannot start a pod there that runs privileged or mounts the node.
+
+## What the gate enforces
+
+The gate is `tenir verify`, run by the workflow `.github/workflows/tenir-verify.yml` that `tenir init` writes and ops own. It runs on `pull_request_target`, so it always runs the default branch's copy of the workflow, never one from the pull request. It reads both revisions from Git as data: nothing from the pull request is checked out or run.
+
+### How a pull request is judged
+
+- **Against the default branch.** A pull request into any other branch fails. The gate runs again when a pull request's base changes and when the default branch moves, so a verdict is judged again whenever the branch it was given against moves.
+- **With the base's charter.** The charter, the people and the authority table are read from the base revision, never from the change. A pull request cannot authorise itself.
+- **By its author and its approvals.** The author is the account that opened the pull request. Only approvals of the head commit count, each reviewer's latest review. An approval by the author, or by Tenir's bot, never counts.
+- **Change by change.** The gate lists every change in the pull request, gives each its class and undo kind, and judges each one. The pull request passes only when every change is allowed and neither revision has an error.
+- **With the release the record follows.** The gate judges with the newest of its workflow's own release and those that `platform/<cluster>/platform.yaml` names at the base and at the head. A pull request can move the gate forward, never back.
+- **Closed when in doubt.** A cluster the head cannot be rendered in makes every generated file the change touches a mismatch. A wrapped image the gate cannot read in the registry fails.
+
+The check passes when every change is allowed. Otherwise it fails with "Not every change is allowed yet", and its report names, change by change, the approvals still needed or the reason for a refusal; a pull request it cannot read fails too. An approval does not start a new run: run the workflow by hand, as [setting up the gate](guides/gate-setup.md) shows, or wait for its next scheduled run, at most six hours later.
+
+### The rules, by what a pull request touches
+
+| What changes | Rule |
+| --- | --- |
+| A charter | Tenir never changes one. A person's change needs an ops member of the base charter, as author or approver. The first charter is committed before the gate is required. |
+| A workload file | Only its team declares, changes or retires it: the author or an approver must be on the team. The file must be complete: an image by digest, an allocation, a finish time, and a pass rule when it has scenarios. The charter must allow tasks in gVisor. While the charter is held, no new workload is accepted. What goes beyond the team's reach or allocation, or a team the charter does not name, is judged by that class's authority as well. A change Tenir makes to a workload's file needs the team as well, except a resize inside the team's allocation, which `workload-same-version` governs. Tenir may retire a draft whose period has ended. |
+| A decision | Only Tenir opens one. Only the crew that owns it answers it, once, and the answer must carry the name of a member of that crew, who must be the author or approve. A decision is never rewritten or removed. |
+| The changelog | Only Tenir adds an entry or adds to one. Nothing rewrites or removes an entry. |
+| `platform.yaml` | Only Tenir writes it. Each change in it is judged by its class and undo kind against the authority table: a component installed, moved, swapped or removed; each parameter changed, on its own; each step a change opens or moves to; each workload placed. A step whose undo kind is `none` always goes to ops. A change under way names the full commit it began from, which must be the base's commit when it opens and must not change after. |
+| A placement | What `platform.yaml` places must be what was accepted: the same image, schedule, finish time, allocation and reach. Its wrapped image must be, in the registry, the original plus exactly AX's runner layer, and it must run the original image's own command. |
+| A generated file | Only Tenir changes one, and only to exactly what its sources render to, with the base's charter. A revert counts only when the cluster's tree equals, byte for byte, the commit its change began from. A generated file the gate cannot check needs ops. |
+| A local patch | Always needs ops. |
+| The gate's workflow, `CODEOWNERS`, anything else under `.github/` | Tenir never changes them. A person's change needs ops. |
+| `README.md` | Free text. |
+| A path outside the record | Tenir writes only the record. A person's change passes. |
+| Anything, while the charter is held | Every change from Tenir is refused. |
+
+### How authority classes work
+
+Every change Tenir makes falls into one [class](concepts.md#authority), and the charter's `authority` table gives the class `alone`, `ask` or `never`:
+
+- `never`: the gate refuses the change.
+- `ask`: the change waits for an approval from the crew that owns it: the workload's team for `workload-same-version`, ops for every other class.
+- `alone`: the change passes with no approval, unless its undo kind is `none`, in which case it still goes to ops.
+
+A person's change to a workload always needs the workload's team, and declaring or changing a workload (`workload-new-version`) is always the team's, whatever the charter says. What a workload asks beyond its team's part of the charter is judged by the class it falls into as well: a host or credential the team does not have is `reach`, more than its share is `allocation`, and a team the charter does not name is `team`. A team member's approval meets the team's need; ops' approval meets ops'.
+
+### What GitHub must enforce
+
+The gate only advises unless GitHub requires it. [Setting up the gate](guides/gate-setup.md) installs what makes it binding:
+
+- a ruleset on the default branch: a pull request is required, `tenir/verify` is required from the `tenir-verify` app only, nobody may bypass, force-push or delete;
+- the environment `tenir-verify`, which holds the gate app's key and admits only the default branch;
+- workflows with a read-only token that cannot approve pull requests.
+
+On a private repository, rulesets and environments need a paid GitHub plan. The keeper adds its own two guards: it counts `tenir/verify` only from the app whose ID its Secret names (`verify-app-id`), and it merges only pull requests whose author is the charter's bot. `tenir accept` merges only the declaration's own pull request, and only once that app's check has passed on its head.
+
+## What runs where, and with what rights
+
+| What | Where | Kubernetes rights | Holds | Network |
+| --- | --- | --- | --- | --- |
+| Keeper | `tenir-system` | [Its account](#the-keepers-account) | Tenir's GitHub App key | Unrestricted egress. Admitted by AX. Listed at Agent Substrate's router. |
+| Engine pod | `tenir-system` | None | The model key | The keeper's port 8081, DNS, and port 443 on public addresses, plus any address ranges and ports ops add for a model on a private network |
+| Wrap Job | `tenir-system` | None | The registry push credential | Not admitted by AX |
+| Trial run | `tenir-system` | `tenir-trial` | Nothing | Admitted by AX |
+| Run driver | `tenir-runs-<team>` | `tenir-run-driver` | Nothing | Admitted by AX |
+| The agent | A gVisor sandbox on a worker in `tenir-workers` | None | No credential | HTTPS to the hosts its reach names, through the egress gateway |
+| AX | `ax-system` | Secrets of its namespace and the runs namespaces | Its database password | Admits only Tenir's labelled clients |
+| Agent Substrate | `ate-system`, and every node | Its own, as upstream sets them | Its certificates | Its router admits only AX's server and the keeper |
+| Installer Jobs | `tenir-install` | `cluster-admin` | Nothing of Tenir's | Unrestricted |
+
+Agent Substrate's node agent runs as root with host paths, and its workers run as root with `SYS_ADMIN` and `NET_ADMIN`. The agent runs inside gVisor on those workers.
+
+`tenir-system` and every `tenir-runs-<team>` enforce the Pod Security level `restricted`. Each runs namespace has a quota: as many pods as the team's `atOnce`, with requests and memory limits at the run driver's own sizes, so a pod that asks for more, or names none, does not fit. A task's own CPU and memory come from its placement, which the gate checks against the accepted file, and the gate checks that a team's workloads fit its allocation together.
+
+## Secrets
+
+No secret value belongs in the record. `tenir install` prints placeholders for the keeper's Secrets, which ops fill in on the cluster.
+
+| Secret | Where | Created by | Used by |
+| --- | --- | --- | --- |
+| `tenir-github-app`: Tenir's app ID, installation ID and private key, and the `tenir-verify` app's ID | `tenir-system` | Ops | Mounted into the keeper's pod |
+| `tenir-engine-model`: the key, an OpenAI-compatible URL and the model | `tenir-system`; optional | Ops | Mounted into engine pods |
+| `tenir-registry-push`: a push credential for the charter's registry | `tenir-system` | Ops | Mounted into wrap Jobs |
+| Each crew's webhook, named in the charter's `notify`, with its `url` | `tenir-system` | Ops | Read by the keeper, by name |
+| Each team's credentials, named in the charter, labelled `ax.io/credential: "true"` | `tenir-runs-<team>` | Ops | AX, and Agent Substrate's credential provider, which lets each team's atespace resolve the labelled Secrets of its own runs namespace and no other |
+| `tenir-record-repository`: Argo CD's read access to the record | `argocd` | Ops | Argo CD |
+| `ax-postgres`: AX's database password | `ax-system` | A one-time Job, when missing | AX and its database |
+| The `tenir-verify` app's private key | The GitHub environment `tenir-verify` | Ops | The gate's workflow, on the default branch |
+| A person's sign-in | Their own machine | `tenir login` | The CLI |
+
+The keeper's account reads no Secret but the webhooks the charter names. It never holds the model key or the push credential: only the Jobs that need them mount them. The keeper hands its GitHub token to `git` through the environment, never as an argument, and an error names only the `git` subcommand.
+
+**The secret filter** removes known secret shapes, using gitleaks' rules and Stakpak's. Text passes through it before it reaches an engine job, before `/status` serves it, before the end of a trial's log goes onto a card, and before a notification is posted.
+
+## Reach
+
+A workload's **reach** is everything its agent may contact, and nothing else is reachable.
+
+- Each placed workload has an AX gateway, generated at `platform/<cluster>/ax/gateways/<team>-<name>.yaml`. It allows HTTPS to the hosts the workload's reach names and to the hosts of its repositories. For its model credential, it allows HTTPS to the credential's host and replaces one header of each request with the credential's value.
+- Agent Substrate's egress gateway enforces the gateway outside the sandbox. The sandbox's DNS resolves only the names a rule lists, so a host no rule names fails to resolve. The egress gateway logs the connections it refuses, and the keeper reads that log to report the refused hosts of each run.
+- The agent never holds a credential. If the credential names an `env` variable, the agent gets that variable with the value `placeholder`, so that it sends the header at all; the gateway puts the real value in.
+- The gate judges reach: a credential, host or repository host that the charter does not give the team is a `reach` change, which `tenir init`'s charter sends to ops.
+- A trial runs with no credential.
+- AX's server admits only pods labelled `tenir.dev/ax-client` in namespaces labelled `app.kubernetes.io/managed-by: tenir`. Engine pods may reach only the keeper's engine port, DNS, and port 443 on public addresses, plus what ops add for a model on a private network.
+
+## Hold
+
+`tenir hold --cluster lab` is ops' brake. Once it merges, the keeper opens and merges nothing and changes nothing in AX, and the gate refuses every change from Tenir and every new workload. The gate runs again when the default branch moves, so a hold reaches every open pull request at once. Runs go on, because CronJobs do not need the keeper. `tenir release --cluster lab` lifts it.
+
+## What Tenir does not protect against
+
+Each item below is true of the code today.
+
+### People and GitHub
+
+- **Ops.** Any one person in the charter's `people.ops` can change the charter, approve any change and answer any ops decision, alone. Tenir has no two-person rule. Whoever administers the record repository can change its ruleset, and whoever has `cluster-admin` can change the cluster around Tenir.
+- **A stolen sign-in.** Tenir knows people only by their GitHub login. Whoever holds a person's GitHub session, or the sign-in the CLI keeps on their machine, acts as them.
+- **A repository where GitHub does not enforce the gate.** Without the ruleset and the environment, which a private repository has only on a paid plan, nothing stops a merge or a push to the default branch that the gate never passed: by a person with write access, or by Tenir's identity, which can write contents. Argo CD applies whatever is on the default branch, `system/` with cluster-wide rights. Only the keeper's own code, which merges only after the gate's app has passed, and people's restraint then hold the limits.
+- **The opener counts, not who pushed.** The gate judges a pull request by the account that opened it. A commit that anyone else pushes onto its branch is judged as the opener's. That includes a commit that Tenir's identity pushes onto an ops member's pull request. Tenir itself pushes its draft onto the declarer's pull request, which is then judged as the declarer's.
+- **The judging image by tag.** The gate's workflow runs Tenir's image, and the image of the release it judges with, by tag, not by digest. Whoever can push a tag to that image repository decides what judges every pull request.
+- **No proof on GitHub yet.** The gate's rules are tested case by case against fixtures and a mock of GitHub's API. They have not yet been run end to end on GitHub with the two apps, the environment and the ruleset in place, and neither has the keeper building a platform through them.
+- **Secrets committed to the record.** The gate does not look for secrets in a pull request. A secret committed to the record stays in its history.
+
+### The keeper and the Jobs it starts
+
+- **A keeper that is taken over** can act as Tenir on GitHub: push branches, open and comment on pull requests, and merge those the gate passed. It can create, change and delete anything in AX for every team, run commands in every task that has `debug: true`, start runs of any workload, and read most of the cluster. It cannot change Kubernetes objects outside its namespaces, or get a change past an enforced gate.
+- **Jobs in `tenir-system` can mount its Secrets.** The keeper's account cannot read the model key or the registry push credential, but a Job it creates in `tenir-system` can mount them, and Kubernetes checks no right of the keeper's for that. So can a Job mount Tenir's own GitHub App key.
+- **A run's Job is the keeper's to write.** The keeper may create Jobs in every runs namespace, and Kubernetes does not check what such a Job holds. A keeper that is taken over could make one that mounts a team's credential.
+- **`patch` on every Job.** `tenir-trial` may patch every Job in `tenir-system`, and each team's `tenir-run-driver` every Job in its runs namespace, because a run writes its result onto its own Job and Kubernetes cannot narrow `patch` to one Job with a generated name. A trial or run driver that is taken over can rewrite other runs' results.
+- **The keeper reads most of the cluster.** Every core object but Secrets, ConfigMaps and pod specs included, and every object of the API groups its reader role lists. A value that an application keeps in a ConfigMap, or sets inline in a pod's environment, is readable by the keeper.
+- **The keeper's endpoints have no sign-in.** Anything that reaches port 8080 of the keeper's Service can read its state and start a run of any workload, which spends that team's share and model tokens. That is any pod in the cluster, since no network policy closes the port, and anyone who may port-forward into `tenir-system`. `/status` passes through the secret filter, but `/runs/<team>/<name>` and `/workloads/<team>/<name>` serve each recent run's result with the end of its log as the agent wrote it.
+- **Tenir's own image by tag.** When `tenir install` is given no `--image`, the keeper's Deployment names Tenir's image by its release tag, and whoever can push that tag decides what runs as the keeper. Pass `--image` with a digest to avoid it. When Tenir moves itself to a newer release, it names the image by digest.
+
+### AX and Agent Substrate
+
+- **AX checks no caller.** Its API has no authentication or authorisation. Its only guard is the network policy that admits pods labelled `tenir.dev/ax-client` in namespaces labelled `app.kubernetes.io/managed-by: tenir`, so anyone who can create such a pod in such a namespace reaches it. The keeper and the run drivers are trusted for every team's tasks: teams are kept apart by Tenir's code, not by AX.
+- **AX reads every Secret of the namespaces it is given**: its own and each team's runs namespace, where the teams' credentials are. Since it checks no caller, anything that reaches AX may use what AX can read. AX is also a global owner of Agent Substrate.
+- **Commands in scenario tasks.** Every identity on the router's list, AX's server and the keeper, can run commands in every task that has `debug: true`. Tenir sets it only on scenario runs.
+- **A run's result comes from its log.** AX's runner writes its exit record into the same log stream as the agent's own output. An agent can print a line that looks like the record, so a run's result is only as trustworthy as the agent that produced it.
+- **Teams share one worker pool.** A run driver reads its task's lines from the worker pool's log, which takes `get` on `pods/log` in the whole worker namespace, and that log holds every team's runs. Nothing gives people access to the runs namespaces or the worker namespace, and nothing forbids ops from giving it either.
+- **Agent Substrate's privileges.** Its node agent runs as root with host paths, and its workers as root with `SYS_ADMIN` and `NET_ADMIN`. gVisor alone separates the agent from the worker. Tenir does not protect against a sandbox escape.
+- **The installer's cluster-wide binding stays.** `tenir-agent-substrate-installer` binds `cluster-admin` to `agent-substrate-installer` in `tenir-install` for good, not for the length of one Job, because Agent Substrate's upgrades run under it again. A pod under that account has `cluster-admin`; only a change merged under `system/`, or someone who can create pods in `tenir-install`, starts one. `tenir-install` enforces no Pod Security level. Uninstalling Tenir leaves the binding in place: [uninstalling](guides/uninstalling.md) says how to delete it.
+
+### Reach, secrets and the network
+
+- **Reach is by host name.** A workload that may reach a host may reach every path and API on it. Every request it sends to its credential's host carries the credential: the agent cannot read the key, but it can use it for anything the key allows there. A repository's host is reachable as a whole.
+- **Trials reach what the declaration names.** A trial runs a declared image once, under the draft allocation and with no credential, with HTTPS reach to the hosts its declaration names, before the gate has judged them. A member of a team can have an image run with reach the charter does not give the team.
+- **Network policies need a network plugin that enforces them.** AX's only guard and the engine pods' limits are Kubernetes network policies, which do nothing where the cluster's network plugin does not enforce them. On kind, whose default plugin does not apply them to traffic to a node's own address, an engine pod can reach the Kubernetes API server's port. It holds no token, and its account has no rights.
+- **The secret filter matches patterns.** It finds what gitleaks' and Stakpak's rules know, not every secret. And not all text passes through it: the changelog's evidence can quote a line of a failing run's log, a card can show the log of a trial that wrote no result, and the keeper's run endpoints serve the end of each run's log, all unfiltered.
+- **Token spend is not capped.** A run has a time limit, and the model provider's own limits on the team's key apply. Nothing in Tenir or the platform meters tokens.
+- **Images are not judged.** Tenir pins every image by digest and checks that a wrapped image is the original plus exactly AX's runner layer. It does not scan images, or judge what an agent does inside its reach.
+
+### Drafts and the model
+
+- **A draft can be steered by its image.** A draft rests on what the image says about itself in its labels and, with a model key, on a model's reading of text that the image's author controls. The engine cannot act, its output is typed and validated, and the gate judges the result against the charter. But within the team's own limits, what the person accepts is what runs. Read the card before you accept.
+
+### Availability
+
+- **One waiting change stops the rest.** While one of Tenir's changes waits for its gate or an approval, the keeper places, proves and repairs nothing else. It still drafts declarations, checks runs and tells crews. A slow approval delays every repair.
+- **A hold stops Tenir, not the work.** Scheduled runs go on while the charter is held, and Argo CD puts back a CronJob that someone suspends by hand. A workload's runs stop when its team retires it, or when a decision about it is answered with `pause`.
+
+### Not yet proven
+
+- Tenir has been run on kind only, on one arm64 node: not on a cluster with more than one node, on amd64 nodes, or on a production cluster.
+- The full set of end-to-end scenarios has not yet been run in one go on released images and a fresh cluster.
+- The engine has been run against a stand-in model, not against real models.

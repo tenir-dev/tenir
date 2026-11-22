@@ -1,0 +1,12 @@
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: ops
+cause: reach/claims/triage/hosts.example.com
+about: claims/triage
+question: triage calls hosts.example.com, which claims' reach does not list.
+options:
+  - { id: allow-host, summary: Add the host to claims' reach., cost: Every claims workload may reach it. }
+  - { id: refuse, summary: Keep the reach as it is., cost: The call keeps failing. }
+fallback: Calls to hosts.example.com are refused.
+openedAt: 2026-11-21T08:00:00Z

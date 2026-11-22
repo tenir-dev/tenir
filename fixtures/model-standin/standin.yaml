@@ -1,0 +1,74 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# The model stand-in in the suite's cluster, at
+# https://model-standin.tenir-standin.svc. Its certificate comes from Agent
+# Substrate's service-DNS signer, which the egress gateway trusts, as for
+# AX's own echo server. The suite replaces __IMAGE__ with the image it built
+# from this directory.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tenir-standin
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-standin
+  namespace: tenir-standin
+  labels:
+    app.kubernetes.io/name: model-standin
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: model-standin
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: model-standin
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: standin
+          image: __IMAGE__
+          env:
+            - { name: STANDIN_KEY, valueFrom: { secretKeyRef: { name: model-standin, key: token } } }
+          ports:
+            - { name: https, containerPort: 8443 }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8443, scheme: HTTPS }
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 64Mi }
+          volumeMounts:
+            - { name: servicedns, mountPath: /run/servicedns.podcert.ate.dev, readOnly: true }
+      volumes:
+        - name: servicedns
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: model-standin
+  namespace: tenir-standin
+spec:
+  selector:
+    app.kubernetes.io/name: model-standin
+  ports:
+    - { name: https, port: 443, targetPort: 8443 }

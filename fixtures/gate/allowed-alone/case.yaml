@@ -1,0 +1,10 @@
+# Tenir raises the installer's rollout timeout, a patch the charter lets it make alone.
+# The generated file is what its sources render to, which the gate checks.
+base: lab
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "component lab/agent-substrate reconfigured: rolloutTimeout", outcome: allowed, class: platform-patch, why: authority.platform-patch is alone }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml changed, outcome: allowed, why: what its sources render to }
+  - { change: changelog lab/20261121t030000-patch added, outcome: allowed }

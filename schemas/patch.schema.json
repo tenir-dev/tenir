@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LocalPatch",
+  "type": "object",
+  "properties": {
+    "patch": {
+      "description": "JSON Patch operations, applied in order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PatchOp"
+      }
+    },
+    "reason": {
+      "description": "Why ops approved it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "target": {
+      "description": "The component and the object: `<component>/<name>` or `<component>/<kind>/<name>`.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "target",
+    "patch"
+  ],
+  "$defs": {
+    "Op": {
+      "type": "string",
+      "enum": [
+        "add",
+        "remove",
+        "replace"
+      ]
+    },
+    "PatchOp": {
+      "description": "One JSON Patch operation (RFC 6902) on a JSON pointer (RFC 6901).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "$ref": "#/$defs/Op"
+        },
+        "path": {
+          "type": "string"
+        },
+        "value": true
+      },
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "path"
+      ]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+# A scenario has exactly one check.
+# expect: check | expected map with a single key
+kind: Scenario
+version: v1alpha1
+goal: Say hello
+check: { exitCode: 0, output: hello }

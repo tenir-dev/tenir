@@ -1,0 +1,12 @@
+#!/bin/sh
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# A pod has no Docker engine. On kind, ate-setup checks `docker info` before
+# it deploys: answer that, and refuse everything else, so that a step that
+# needs the engine fails and says why.
+if [ "${1:-}" = "info" ]; then
+  echo "Tenir's installer image has no Docker engine; it answers docker info only."
+  exit 0
+fi
+echo "docker $*: Tenir's installer image has no Docker engine" >&2
+exit 1

@@ -1,0 +1,34 @@
+# Growth's allocation, reach and the one credential its workloads have injected.
+kind: Charter
+version: v1alpha1
+cluster: lab
+state: active
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams:
+    growth: [alice, bob]
+mayRun:
+  - { type: task, sandbox: gvisor }
+allocations:
+  growth: { cpu: "4", memory: 8Gi, atOnce: 3 }
+  draft: { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h }
+reach:
+  growth:
+    credentials: [growth-openai]
+    hosts: [github.com, api.github.com]
+credentials:
+  growth-openai: { host: api.openai.com, env: OPENAI_API_KEY }
+mustReuse:
+  gitops: argo-cd
+  registry: ghcr.io/acme/mirror
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

@@ -1,0 +1,192 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Decisions: one owner each, opened once for the same cause, with the
+//! fallback that applies meanwhile, and both forms in one list.
+
+use std::path::PathBuf;
+
+use tenir_githost::{ChangeRef, ChangeStatus, Gate, State};
+use tenir_keeper::checks::run::{RunCheck, judge};
+use tenir_keeper::decisions::{Item, for_run, is_open, list};
+use tenir_keeper::run::RunResult;
+use tenir_record::decision::Crew;
+use tenir_record::platform::{Placed, Platform};
+use tenir_record::values::Timestamp;
+use tenir_record::workload::WhileOpen;
+use tenir_record::{Name, Snapshot};
+
+fn lab() -> Name {
+    Name::new("lab").unwrap()
+}
+
+fn record() -> Snapshot {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/lab");
+    let (record, errors) = Snapshot::from_dir(&root).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
+fn placed(memory: &str) -> Placed {
+    tenir_record::parse::from_yaml::<Platform>(&format!(
+        "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.3.0\ncomponents: []\nworkloads:\n  - workload: growth/notes\n    image: ghcr.io/acme/agents/notes:wrap-1-2@sha256:{d}\n    original: ghcr.io/acme/notes@sha256:{d}\n    command: [/agent]\n    finishWithin: 5m\n    allocation: {{ cpu: 250m, memory: {memory}, atOnce: 1 }}\n    reach: {{ hosts: [api.github.com] }}\n",
+        d = "d".repeat(64)
+    ))
+    .unwrap()
+    .workloads
+    .remove(0)
+}
+
+fn check(placed: &Placed, code: i32, peak_mib: u64, refused: &[&str]) -> RunCheck {
+    let result: RunResult = serde_json::from_value(serde_json::json!({
+        "workload": "growth/notes", "run": "20261120t070003-7f3a", "outcome": "exited",
+        "exitCode": code, "exitCodeFrom": "the log", "readyAfterSeconds": 1.0,
+        "ranForSeconds": 2.0, "cpuSeconds": 0.1, "peakMemoryBytes": peak_mib << 20,
+        "usageComplete": true, "refusedHosts": refused, "scenario": null, "logTail": "",
+    }))
+    .unwrap();
+    RunCheck {
+        workload: placed.workload.clone(),
+        job: "notes-29420580".into(),
+        findings: judge(&result, placed),
+        result,
+        started: None,
+        last_good: None,
+        diagnosis: None,
+        before: Vec::new(),
+    }
+}
+
+#[test]
+fn each_decision_has_one_owner_a_cause_and_a_fallback() {
+    let record = record();
+    let charter = &record.charters[&lab()];
+    let at = Timestamp::parse("2026-11-20T07:00:03Z").unwrap();
+    let p = placed("6Gi");
+    let decide = |c: &RunCheck, attempts| {
+        for_run(
+            c,
+            &p,
+            std::slice::from_ref(&p),
+            WhileOpen::KeepLastVersion,
+            charter,
+            &lab(),
+            attempts,
+            at,
+        )
+    };
+
+    let (stem, reach) = decide(&check(&p, 0, 100, &["example.com"]), 0).unwrap();
+    assert_eq!(stem, "growth-notes-reach");
+    assert_eq!(reach.owner, Crew::Ops, "the reach is ops'");
+    // One cause for the reach, whichever host: a new host asks nothing new.
+    assert_eq!(reach.cause, "reach/growth/notes");
+    // Adding the host is ops' own change to the charter, which Tenir never
+    // makes, so it is said, not offered.
+    assert_eq!(
+        reach.question,
+        "notes calls example.com, which growth's reach does not list. Ops can add it to the reach in the charter."
+    );
+    assert_eq!(
+        reach.fallback,
+        "Runs continue, and calls to example.com are refused."
+    );
+
+    let (_, memory) = decide(&check(&p, 137, 6144, &[]), 0).unwrap();
+    assert_eq!(memory.owner, Crew::Team(Name::new("growth").unwrap()));
+    assert_eq!(memory.cause, "allocation/growth/notes/memory");
+    assert_eq!(memory.fallback, "Runs continue at 6144Mi.");
+    assert!(
+        memory.question.contains("needs 9216Mi per run"),
+        "{}",
+        memory.question
+    );
+
+    // A failing run is tried again first, and only then asked about.
+    let failing = check(&p, 3, 100, &[]);
+    assert!(decide(&failing, 1).is_none());
+    let (_, failed) = decide(&failing, 2).unwrap();
+    assert_eq!(failed.owner, Crew::Team(Name::new("growth").unwrap()));
+    assert_eq!(failed.fallback, "notes keeps running as it is.");
+    let (_, paused) = for_run(
+        &failing,
+        &p,
+        std::slice::from_ref(&p),
+        WhileOpen::Pause,
+        charter,
+        &lab(),
+        2,
+        at,
+    )
+    .unwrap();
+    assert_eq!(
+        paused.fallback,
+        "notes runs no more until this is answered."
+    );
+    // Each option offered is one the keeper carries out.
+    let ids = |d: &tenir_record::decision::Decision| {
+        d.options
+            .iter()
+            .map(|o| o.id.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&reach), ["refuse", "pause"]);
+    assert_eq!(ids(&memory), ["keep-limit", "pause"]);
+    assert_eq!(ids(&failed), ["keep", "pause"]);
+    for d in [&reach, &memory, &failed] {
+        assert!(d.options.len() >= 2, "a choice has options: {d:?}");
+        assert!(
+            d.options.iter().all(|o| !o.cost.is_empty()),
+            "with their cost"
+        );
+        assert_eq!(
+            d.about.as_ref().map(ToString::to_string).as_deref(),
+            Some("growth/notes")
+        );
+    }
+    assert!(
+        decide(&check(&p, 0, 100, &[]), 2).is_none(),
+        "nothing to decide"
+    );
+}
+
+#[test]
+fn a_cause_is_asked_once_and_both_forms_are_one_list() {
+    let mut record = record();
+    // The lab record's open decision is growth's memory question.
+    let cause = record.decisions.values().next().unwrap().cause.clone();
+    assert!(is_open(&record, &lab(), &cause));
+    assert!(!is_open(&record, &lab(), "reach/growth/notes"));
+    assert!(!is_open(&record, &Name::new("prod").unwrap(), &cause));
+
+    let waiting = ChangeStatus {
+        change: ChangeRef {
+            number: 16,
+            branch: "tenir/place/growth/digest-1".into(),
+        },
+        title: "Place growth/digest on lab".into(),
+        state: State::Open,
+        gate: Gate::Pending,
+        head: tenir_githost::Revision("abc".into()),
+        paths: vec!["platform/lab/platform.yaml".into()],
+        author: "tenir[bot]".into(),
+        approvals: Vec::new(),
+    };
+    let items = list(&record, &lab(), std::slice::from_ref(&waiting));
+    assert_eq!(items.len(), 2);
+    assert!(matches!(&items[0], Item::Change { change: 16, .. }));
+    assert!(
+        matches!(&items[1], Item::Choice { owner, fallback, .. } if owner == "team growth" && !fallback.is_empty())
+    );
+
+    // Once answered, it is not open.
+    for d in record.decisions.values_mut() {
+        d.answer = Some(tenir_record::decision::Answer {
+            option: Name::new("keep-limit").unwrap(),
+            by: tenir_record::values::Login::parse("alice").unwrap(),
+            at: Timestamp::parse("2026-11-20T09:00:00Z").unwrap(),
+        });
+    }
+    assert!(!is_open(&record, &lab(), &cause));
+    assert_eq!(list(&record, &lab(), &[]).len(), 0);
+}

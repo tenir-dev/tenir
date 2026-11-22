@@ -1,0 +1,9 @@
+base: lab
+remove:
+  - docs/notes.md
+expect:
+  - gate .github/workflows/tenir-verify.yml changed
+  - gate CODEOWNERS changed
+  - readme changed
+  - outside .github/workflows/forged.yml added
+  - outside docs/notes.md removed

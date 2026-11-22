@@ -1,0 +1,418 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use tenir_keeper::checks::platform::{
+    JobState, LiveObject, PlatformChecks, PoolState, Probe, Workload,
+};
+use tenir_keeper::execute::Checker;
+use tenir_keeper::plan::{Inputs, plan};
+use tenir_packs::Index;
+use tenir_packs::model::WorkloadKind;
+use tenir_packs::render::{ArgoCd, render};
+use tenir_record::changelog::{CheckRecord, CheckResult};
+use tenir_record::{Name, Snapshot};
+
+fn lab() -> Name {
+    Name::new("lab").unwrap()
+}
+
+/// The lab record after the build: Agent Substrate, the worker pool and AX,
+/// with their generated tree.
+fn built(packs: &Index) -> Snapshot {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/lab");
+    let (mut record, errors) = Snapshot::from_dir(&root).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let inputs = Inputs {
+        keeper_image: "ghcr.io/tenir-dev/tenir:0.3.0".into(),
+        keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
+        record_repository: "https://github.com/acme/record.git".into(),
+        kind_cluster: None,
+        default_storage_class: Some("standard".into()),
+        gitops_present: true,
+        today: None,
+        also: Vec::new(),
+    };
+    let planned = plan(&record, &lab(), packs, &inputs);
+    let platform = record.platforms.get_mut(&lab()).unwrap();
+    for p in planned.components {
+        platform.components.push(p.component);
+    }
+    let tree = render(&record, &lab(), packs, &ArgoCd).unwrap();
+    for (path, bytes) in tree.files {
+        record.files.insert(path.to_string(), bytes);
+    }
+    record
+}
+
+/// A cluster where everything the build makes is there and ready, with
+/// the images the packs pin, unless a test changes it.
+struct Fake {
+    images: BTreeMap<(String, String), Vec<String>>,
+    missing: BTreeSet<(String, String)>,
+    extra: Vec<(String, LiveObject)>,
+    unreachable: bool,
+    canary_fails: bool,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Fake {
+    fn healthy(packs: &Index) -> Self {
+        let pinned =
+            |pack: &str, image: &str| packs.get(pack).unwrap().images[image].as_str().to_owned();
+        let mut images = BTreeMap::new();
+        for (ns, name, pack, image) in [
+            (
+                "ate-system",
+                "ate-api-server",
+                "agent-substrate",
+                "apiServer",
+            ),
+            (
+                "ate-system",
+                "ate-controller",
+                "agent-substrate",
+                "controller",
+            ),
+            (
+                "ate-system",
+                "ate-idp-server",
+                "agent-substrate",
+                "idpServer",
+            ),
+            ("ate-system", "atenet-router", "agent-substrate", "atenet"),
+            (
+                "ate-system",
+                "atenet-egress",
+                "agent-substrate",
+                "envoyDataplane",
+            ),
+            (
+                "ate-system",
+                "k8s-credential-provider",
+                "agent-substrate",
+                "credentialProvider",
+            ),
+            ("ate-system", "rustfs", "agent-substrate", "snapshotStore"),
+            ("ate-system", "postgres", "agent-substrate", "database"),
+            ("ate-system", "atelet", "agent-substrate", "atelet"),
+            ("ax-system", "ax-postgres", "ax", "postgres"),
+            ("ax-system", "ax-server", "ax", "server"),
+            ("tenir-workers", "tenir-workers", "worker-pool", "worker"),
+        ] {
+            images.insert((ns.to_owned(), name.to_owned()), vec![pinned(pack, image)]);
+        }
+        Fake {
+            images,
+            missing: BTreeSet::new(),
+            extra: Vec::new(),
+            unreachable: false,
+            canary_fails: false,
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Probe for Fake {
+    async fn workload(
+        &self,
+        _: WorkloadKind,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<Workload>, String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(format!("{namespace}/{name}"));
+        if self.unreachable {
+            return Err("the API server did not answer".into());
+        }
+        let key = (namespace.to_owned(), name.to_owned());
+        if self.missing.contains(&key) {
+            return Ok(None);
+        }
+        Ok(Some(Workload {
+            wanted: 1,
+            ready: 1,
+            images: self.images.get(&key).cloned().unwrap_or_default(),
+        }))
+    }
+    async fn missing_crds(&self, _: &[String]) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    async fn trust_bundles(&self, _: &str) -> Result<usize, String> {
+        Ok(1)
+    }
+    async fn http(
+        &self,
+        namespace: &str,
+        service: &str,
+        _: u16,
+        _: &str,
+    ) -> Result<Result<u16, String>, String> {
+        let key = (namespace.to_owned(), service.to_owned());
+        Ok(if self.missing.contains(&key) {
+            Err("connection refused".into())
+        } else {
+            Ok(200)
+        })
+    }
+    async fn job(&self, _: &str, _: &str) -> Result<Option<JobState>, String> {
+        Ok(Some(JobState::Complete))
+    }
+    async fn canary(&self) -> Result<Result<String, String>, String> {
+        Ok(if self.canary_fails {
+            Err("the canary task did not start within 180s: Queued".into())
+        } else {
+            Ok("task default/tenir-canary-1 started in a sandbox as actor a-1 after 4s".into())
+        })
+    }
+    async fn objects(&self, namespace: &str) -> Result<Vec<LiveObject>, String> {
+        let object = |kind: &str, name: &str, owned: bool| LiveObject {
+            kind: kind.into(),
+            name: name.into(),
+            owned,
+            labels: BTreeMap::new(),
+        };
+        let mut out = vec![
+            object("ServiceAccount", "default", false),
+            object("ConfigMap", "kube-root-ca.crt", false),
+            object("Pod", &format!("{namespace}-abc12"), true),
+        ];
+        if namespace == "tenir-workers" {
+            out.push(object("ServiceAccount", "ateworker", false));
+        }
+        if namespace == "ax-system" {
+            out.push(object("StatefulSet", "ax-postgres", false));
+            out.push(object("Deployment", "ax-server", false));
+            out.push(object("PersistentVolumeClaim", "data-ax-postgres-0", false));
+            out.push(LiveObject {
+                kind: "Job".into(),
+                name: "tenir-wrap-1".into(),
+                owned: false,
+                labels: BTreeMap::from([("app.kubernetes.io/managed-by".into(), "tenir".into())]),
+            });
+        }
+        out.extend(
+            self.extra
+                .iter()
+                .filter(|(ns, _)| ns == namespace)
+                .map(|(_, o)| o.clone()),
+        );
+        Ok(out)
+    }
+    async fn pools(&self, namespace: &str) -> Result<Vec<PoolState>, String> {
+        Ok(vec![PoolState {
+            name: namespace.to_owned(),
+            wanted: 2,
+            ready: 2,
+            unresolved: Vec::new(),
+        }])
+    }
+}
+
+fn checks(probe: Fake) -> PlatformChecks<Fake> {
+    let mut checks = PlatformChecks::new(probe);
+    checks.attempts = 2;
+    checks.pause = Duration::ZERO;
+    checks
+}
+
+fn failing(records: &[CheckRecord]) -> Vec<(String, String)> {
+    records
+        .iter()
+        .filter(|r| r.result != CheckResult::Passed)
+        .map(|r| (r.name.clone(), r.evidence.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn every_platform_check_passes_after_the_build() {
+    let packs = Index::builtin().unwrap();
+    let record = built(&packs);
+    let checks = checks(Fake::healthy(&packs));
+    let row = checks.platform(&record, &lab(), &packs).await;
+    assert_eq!(failing(&row), Vec::<(String, String)>::new());
+    let names: Vec<&str> = row.iter().map(|r| r.name.as_str()).collect();
+    for expected in [
+        "agent-substrate/api-server",
+        "agent-substrate/snapshot-store",
+        "agent-substrate/trust-bundles",
+        "agent-substrate/versions",
+        "tenir-workers/workers",
+        "tenir-workers/free-workers",
+        "ax/server",
+        "ax/healthz",
+        "ax/versions",
+        "canary-task",
+        "unexplained-objects",
+    ] {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.ends_with("/installed") || n.ends_with("/password")),
+        "Jobs prove only their step"
+    );
+}
+
+#[tokio::test]
+async fn deleting_the_ax_server_fails_the_right_checks() {
+    let packs = Index::builtin().unwrap();
+    let record = built(&packs);
+    let mut fake = Fake::healthy(&packs);
+    fake.missing
+        .insert(("ax-system".into(), "ax-server".into()));
+    fake.canary_fails = true;
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let failed: Vec<String> = failing(&row).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(
+        failed,
+        ["ax/server", "ax/healthz", "canary-task"].map(String::from)
+    );
+    let server = row.iter().find(|r| r.name == "ax/server").unwrap();
+    assert_eq!(
+        server.evidence,
+        "Deployment ax-system/ax-server does not exist"
+    );
+}
+
+#[tokio::test]
+async fn an_object_the_record_does_not_explain_fails_and_is_named() {
+    let packs = Index::builtin().unwrap();
+    let record = built(&packs);
+    let mut fake = Fake::healthy(&packs);
+    fake.extra.push((
+        "tenir-workers".into(),
+        LiveObject {
+            kind: "ConfigMap".into(),
+            name: "left-behind".into(),
+            owned: false,
+            labels: BTreeMap::new(),
+        },
+    ));
+    let found = checks(fake).unexplained(&record, &lab()).await;
+    assert_eq!(found.result, CheckResult::Failed);
+    assert_eq!(
+        found.evidence,
+        "not in the record: ConfigMap tenir-workers/left-behind"
+    );
+}
+
+#[tokio::test]
+async fn an_image_no_pack_pins_fails_the_versions_check() {
+    let packs = Index::builtin().unwrap();
+    let record = built(&packs);
+    let mut fake = Fake::healthy(&packs);
+    fake.images.insert(
+        ("ate-system".into(), "rustfs".into()),
+        vec!["rustfs/rustfs:1.0.4@sha256:0000000000000000000000000000000000000000000000000000000000000000".into()],
+    );
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let versions = row
+        .iter()
+        .find(|r| r.name == "agent-substrate/versions")
+        .unwrap();
+    assert_eq!(versions.result, CheckResult::Failed);
+    assert!(
+        versions
+            .evidence
+            .contains("ate-system/rustfs runs rustfs/rustfs:1.0.4@sha256:0000"),
+        "{}",
+        versions.evidence
+    );
+}
+
+#[tokio::test]
+async fn a_step_runs_the_checks_it_names_and_an_unreachable_cluster_is_unknown() {
+    let packs = Index::builtin().unwrap();
+    let record = built(&packs);
+    let ax = record.platforms[&lab()].component("ax").unwrap().clone();
+    let pack = packs.get("ax").unwrap();
+    let server = pack
+        .steps
+        .install
+        .iter()
+        .find(|s| s.id.as_str() == "server")
+        .unwrap();
+    let healthy = checks(Fake::healthy(&packs));
+    let found = healthy.check(&lab(), &ax, pack, server).await;
+    let names: Vec<&str> = found.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["server", "healthz", "canary-task"]);
+    assert!(
+        found.iter().all(|r| r.result == CheckResult::Passed),
+        "{found:#?}"
+    );
+    let mut fake = Fake::healthy(&packs);
+    fake.unreachable = true;
+    let cut_off = checks(fake);
+    let found = cut_off.check(&lab(), &ax, pack, server).await;
+    assert_eq!(found[0].result, CheckResult::Unknown);
+    assert_eq!(
+        cut_off.probe.asked.lock().unwrap().len(),
+        2,
+        "looked at again before giving up"
+    );
+}
+
+#[tokio::test]
+async fn the_survey_adopts_substrate_at_the_pinned_release_and_refuses_the_rest() {
+    use tenir_keeper::adopt::Found;
+    let packs = Index::builtin().unwrap();
+    let record = built(&packs);
+    let platform = &record.platforms[&lab()];
+    let substrate = platform.component("agent-substrate").unwrap();
+    let ax = platform.component("ax").unwrap();
+    let healthy = checks(Fake::healthy(&packs));
+    let Found::Adoptable { evidence } = healthy
+        .survey(&lab(), substrate, packs.get("agent-substrate").unwrap())
+        .await
+    else {
+        panic!("Agent Substrate v1.0.0 is adoptable");
+    };
+    assert!(
+        evidence
+            .iter()
+            .any(|c| c.name == "api-server" && c.result == CheckResult::Passed)
+    );
+    assert!(
+        evidence.iter().all(|c| c.name != "installed"),
+        "the installer Job is not Tenir's yet"
+    );
+    assert!(matches!(
+        healthy.survey(&lab(), ax, packs.get("ax").unwrap()).await,
+        Found::Foreign { difference } if difference.starts_with("an AX that Tenir did not build runs in ax-system")
+    ));
+
+    let mut without_ax = Fake::healthy(&packs);
+    without_ax
+        .missing
+        .insert(("ax-system".into(), "ax-server".into()));
+    assert_eq!(
+        checks(without_ax)
+            .survey(&lab(), ax, packs.get("ax").unwrap())
+            .await,
+        Found::Nothing
+    );
+
+    let mut other = Fake::healthy(&packs);
+    other.images.insert(
+        ("ate-system".into(), "ate-api-server".into()),
+        vec!["ghcr.io/agent-substrate/substrate/ateapi:v1.0.1@sha256:1111111111111111111111111111111111111111111111111111111111111111".into()],
+    );
+    assert_eq!(
+        checks(other)
+            .survey(&lab(), substrate, packs.get("agent-substrate").unwrap())
+            .await,
+        Found::Foreign {
+            difference:
+                "Agent Substrate v1.0.1 runs in ate-system, and this release's pack pins v1.0.0"
+                    .into()
+        }
+    );
+}

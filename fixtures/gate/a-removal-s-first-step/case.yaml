@@ -1,0 +1,12 @@
+# Tenir opens the removal of Agent Substrate at its first step, the uninstall
+# Job, which cannot be undone. The step is judged by its own class: the
+# charter asks ops for a removal, and a step without an undo goes to ops.
+base: built
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: component lab/agent-substrate at step uninstall of its removal, outcome: needs, from: [ops], class: platform-remove }
+  - { change: generated platform/lab/REBUILD.md changed, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/uninstall.yaml added, outcome: allowed }
+  - { change: changelog lab/20261121t050000-remove added, outcome: allowed }

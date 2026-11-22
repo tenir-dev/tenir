@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Scenario",
+  "type": "object",
+  "properties": {
+    "check": {
+      "$ref": "#/$defs/Check"
+    },
+    "goal": {
+      "description": "What the agent is asked to achieve.",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/ScenarioKind"
+    },
+    "runs": {
+      "description": "How many times the scenario runs. Without it, the workload's pass\nrule gives the number.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "settings": {
+      "description": "Environment variables for the run.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "version": {
+      "$ref": "#/$defs/Version"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "version",
+    "goal",
+    "check"
+  ],
+  "$defs": {
+    "Check": {
+      "description": "How a run of the scenario is judged. Exactly one.",
+      "oneOf": [
+        {
+          "description": "The agent's exit code.",
+          "type": "object",
+          "properties": {
+            "exitCode": {
+              "type": "integer",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "exitCode"
+          ]
+        },
+        {
+          "description": "A regular expression that the agent's output must match.",
+          "type": "object",
+          "properties": {
+            "output": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "output"
+          ]
+        },
+        {
+          "description": "A command that runs inside the sandbox when the run ends and must\nexit with 0.",
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command"
+          ]
+        }
+      ]
+    },
+    "ScenarioKind": {
+      "type": "string",
+      "enum": [
+        "Scenario"
+      ]
+    },
+    "Version": {
+      "description": "The version of every record file. A change to the shape of a file after\nthe first tagged release comes with a new version and a migration note.",
+      "type": "string",
+      "enum": [
+        "v1alpha1"
+      ]
+    }
+  }
+}

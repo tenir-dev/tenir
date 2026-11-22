@@ -1,0 +1,12 @@
+# expect: outcome | only when every step has a result
+kind: ChangelogEntry
+version: v1alpha1
+summary: Install AX
+reason: The platform needs AX.
+class: platform-install
+undo: revert
+rule: { field: authority.platform-install, authority: ask }
+openedAt: 2026-11-20T07:00:03Z
+steps:
+  - { id: server, summary: AX server, startedAt: 2026-11-20T07:00:03Z }
+outcome: done

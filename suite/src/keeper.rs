@@ -1,0 +1,331 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The keeper as the suite runs it: in this process, with the local Git
+//! host, Argo CD as the GitOps engine, and the platform checks. Their HTTP
+//! checks and the canary go through port-forwards, because the cluster's
+//! service names do not resolve outside it. The suite approves what the
+//! charter sends to ops, and publishes the record after every merge.
+
+use std::time::{Duration, Instant};
+
+use anyhow::bail;
+use tenir_cluster::gitops::GitOpsEngine;
+use tenir_githost::local::LocalHost;
+use tenir_githost::{ChangeRef, Gate};
+use tenir_keeper::checks::platform::{JobState, LiveObject, PoolState, Probe, Workload};
+use tenir_keeper::checks::probe::{Canary, KubeProbe};
+use tenir_keeper::execute::Checker;
+use tenir_keeper::{GitDir, Keeper, Status};
+use tenir_packs::model::WorkloadKind;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::cluster::Cluster;
+use crate::record::publish;
+
+pub struct SuiteProbe<'c> {
+    pub kube: KubeProbe,
+    pub cluster: &'c Cluster,
+}
+
+impl Probe for SuiteProbe<'_> {
+    async fn workload(
+        &self,
+        kind: WorkloadKind,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<Workload>, String> {
+        self.kube.workload(kind, namespace, name).await
+    }
+    async fn missing_crds(&self, names: &[String]) -> Result<Vec<String>, String> {
+        self.kube.missing_crds(names).await
+    }
+    async fn trust_bundles(&self, signer: &str) -> Result<usize, String> {
+        self.kube.trust_bundles(signer).await
+    }
+    async fn http(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+        path: &str,
+    ) -> Result<Result<u16, String>, String> {
+        let forward = match self
+            .cluster
+            .port_forward(namespace, &format!("svc/{service}"), port)
+        {
+            Ok(forward) => forward,
+            Err(e) => return Ok(Err(format!("{e:#}"))),
+        };
+        let ask = async {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", forward.port))
+                .await
+                .map_err(|e| e.to_string())?;
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: {service}\r\nConnection: close\r\n\r\n");
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut head = [0u8; 64];
+            let read = stream.read(&mut head).await.map_err(|e| e.to_string())?;
+            let line = String::from_utf8_lossy(&head[..read]).into_owned();
+            line.split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse::<u16>().ok())
+                .ok_or_else(|| format!("not an HTTP answer: {line:?}"))
+        };
+        Ok(tokio::time::timeout(Duration::from_secs(10), ask)
+            .await
+            .unwrap_or_else(|_| Err("no answer within 10 seconds".into())))
+    }
+    async fn job(&self, namespace: &str, name: &str) -> Result<Option<JobState>, String> {
+        self.kube.job(namespace, name).await
+    }
+    async fn canary(&self) -> Result<Result<String, String>, String> {
+        let forward = match self
+            .cluster
+            .port_forward("ax-system", "svc/ax-server", 8080)
+        {
+            Ok(forward) => forward,
+            Err(e) => return Ok(Err(format!("{e:#}"))),
+        };
+        let probe = KubeProbe {
+            reader: self.kube.reader.clone(),
+            canary: Canary::new(format!("http://127.0.0.1:{}", forward.port)),
+        };
+        probe.canary().await
+    }
+    async fn objects(&self, namespace: &str) -> Result<Vec<LiveObject>, String> {
+        self.kube.objects(namespace).await
+    }
+    async fn pools(&self, namespace: &str) -> Result<Vec<PoolState>, String> {
+        self.kube.pools(namespace).await
+    }
+}
+
+/// Asks Argo CD to read the record again now, instead of at its next poll.
+fn refresh(cluster: &Cluster) {
+    let _ = cluster.kubectl(&[
+        "-n",
+        "argocd",
+        "annotate",
+        "applications.argoproj.io",
+        "--all",
+        "argocd.argoproj.io/refresh=normal",
+        "--overwrite",
+    ]);
+}
+
+/// The titles of the changes the keeper opened, and of those the suite
+/// approved as ops, since a scenario last checked them.
+static SEEN: std::sync::Mutex<(Vec<String>, Vec<String>)> =
+    std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+fn seen() -> std::sync::MutexGuard<'static, (Vec<String>, Vec<String>)> {
+    SEEN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Forgets what was opened and approved, as a scenario starts.
+pub fn forget() {
+    *seen() = (Vec::new(), Vec::new());
+}
+
+/// Whether the changes that waited for ops are the ones the scenario says,
+/// by `needs`: each change it opened that `needs` names was approved as ops,
+/// and none other was.
+pub fn waited_for_ops(needs: &dyn Fn(&str) -> bool) -> anyhow::Result<()> {
+    let (opened, approved) = std::mem::take(&mut *seen());
+    compare(&opened, &approved, needs)?;
+    println!("  waited for ops, as the scenario says: {approved:?}");
+    Ok(())
+}
+
+fn compare(
+    opened: &[String],
+    approved: &[String],
+    needs: &dyn Fn(&str) -> bool,
+) -> anyhow::Result<()> {
+    let unasked: Vec<&String> = opened
+        .iter()
+        .filter(|t| needs(t) && !approved.contains(t))
+        .collect();
+    let unexpected: Vec<&String> = approved.iter().filter(|t| !needs(t)).collect();
+    anyhow::ensure!(
+        unasked.is_empty() && unexpected.is_empty(),
+        "which changes waited for ops is not what the scenario says: these did not wait {unasked:?}, these waited and should not {unexpected:?}"
+    );
+    Ok(())
+}
+
+/// What a failed step's change says, while the cluster still shows it: the
+/// questions of the decisions it opens, which carry the checks' evidence,
+/// and the pods that are not running. Its undo, once merged, takes the
+/// step's objects away, and the scenario's record ends with it.
+async fn why_a_step_failed<G, C>(
+    keeper: &Keeper<LocalHost, GitDir, G, C>,
+    cluster: &Cluster,
+    change: u64,
+) where
+    G: GitOpsEngine + Sync,
+    C: Checker + Sync,
+{
+    use tenir_githost::GitHost;
+    let reference = ChangeRef {
+        number: change,
+        branch: String::new(),
+    };
+    if let Ok(status) = keeper.host.change(&reference).await
+        && let Ok((record, _)) =
+            tenir_record::Snapshot::from_git(keeper.host.repository(), &status.head.0)
+    {
+        for decision in record.decisions.values().filter(|d| d.is_open()) {
+            println!("    the decision: {}", decision.question);
+        }
+    }
+    if let Ok(pods) = cluster.kubectl(&[
+        "get",
+        "pods",
+        "-A",
+        "--field-selector=status.phase!=Running,status.phase!=Succeeded",
+    ]) {
+        println!(
+            "    pods not running:\n      {}",
+            pods.trim().replace('\n', "\n      ")
+        );
+    }
+}
+
+/// One tick and the suite's answer to it: a change that waits for ops is
+/// approved as `ops`, and a merge is published to the cluster's Git server.
+/// Gives the status and whether the keeper now waits on something outside
+/// the record, so that the next tick can wait a little.
+pub async fn tick_once<G, C>(
+    keeper: &Keeper<LocalHost, GitDir, G, C>,
+    cluster: &Cluster,
+    ops: &str,
+) -> anyhow::Result<(Status, bool)>
+where
+    G: GitOpsEngine + Sync,
+    C: Checker + Sync,
+{
+    let status = keeper.tick().await;
+    let pause = match &status {
+        Status::Idle { .. } => false,
+        Status::Opened { change, title } => {
+            println!("  opened #{change}: {title}");
+            seen().0.push(title.clone());
+            if title.ends_with("failed its checks") {
+                why_a_step_failed(keeper, cluster, *change).await;
+            }
+            false
+        }
+        Status::Waiting {
+            change,
+            title,
+            gate: Gate::Pending,
+        } => {
+            keeper.host.approve(
+                &ChangeRef {
+                    number: *change,
+                    branch: String::new(),
+                },
+                ops,
+            )?;
+            let mut seen = seen();
+            if !seen.1.contains(title) {
+                seen.1.push(title.clone());
+            }
+            println!("  approved #{change} as {ops}: {title}");
+            false
+        }
+        Status::Waiting {
+            gate: Gate::Passed, ..
+        } => false,
+        Status::Waiting {
+            title,
+            gate: Gate::Failed { summary },
+            ..
+        } => bail!("the gate failed \"{title}\":\n{summary}"),
+        Status::Merged { change, revision } => {
+            publish(keeper.host.repository(), cluster)?;
+            refresh(cluster);
+            println!("  merged #{change} at {revision} and published it");
+            false
+        }
+        Status::Applying { .. } | Status::Checking { .. } | Status::Materialising { .. } => true,
+        Status::Failed { .. } => true,
+        Status::HeldBack { component } => bail!("{component} is held back by a decision"),
+        Status::Declined { title } => bail!("\"{title}\" was declined"),
+        other => bail!("unexpected: {other:?}"),
+    };
+    Ok((status, pause))
+}
+
+/// Ticks the keeper until it has nothing left to do. Changes that wait for
+/// ops are approved as `ops`; every merge is published to the cluster's Git
+/// server. Returns the titles of the pull requests the keeper opened.
+pub async fn drive<G, C>(
+    keeper: &Keeper<LocalHost, GitDir, G, C>,
+    cluster: &Cluster,
+    ops: &str,
+    timeout: Duration,
+) -> anyhow::Result<Vec<String>>
+where
+    G: GitOpsEngine + Sync,
+    C: Checker + Sync,
+{
+    let started = Instant::now();
+    let mut opened = Vec::new();
+    let mut failures = 0;
+    let mut last = String::new();
+    loop {
+        let (status, pause) = tick_once(keeper, cluster, ops).await?;
+        let shown = format!("{status:?}");
+        match &status {
+            Status::Idle { .. } => return Ok(opened),
+            Status::Opened { title, .. } => opened.push(title.clone()),
+            Status::Failed { error } => {
+                failures += 1;
+                if failures > 5 {
+                    bail!("the keeper failed five times; last: {error}");
+                }
+            }
+            _ => {}
+        }
+        if shown != last && pause {
+            println!("  {shown}");
+        }
+        last = shown;
+        if started.elapsed() > timeout {
+            bail!(
+                "the keeper did not finish within {}s; last: {last}",
+                timeout.as_secs()
+            );
+        }
+        if pause {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare;
+
+    #[test]
+    fn a_scenario_says_which_changes_wait_for_ops() {
+        let opened = [
+            "Install ax: the server step".to_owned(),
+            "Install ax: done".to_owned(),
+        ];
+        let approved = ["Install ax: the server step".to_owned()];
+        let steps = |t: &str| t.starts_with("Install ") && !t.ends_with(": done");
+        assert!(compare(&opened, &approved, &steps).is_ok());
+        // One that should have waited, and did not.
+        assert!(compare(&opened, &[], &steps).is_err());
+        // One that waited, and should not have.
+        assert!(compare(&opened, &approved, &|_| false).is_err());
+    }
+}

@@ -1,0 +1,4 @@
+base: lab
+expect:
+  - decision 20261120-growth-memory answered
+  - decision 20261121-claims-host opened

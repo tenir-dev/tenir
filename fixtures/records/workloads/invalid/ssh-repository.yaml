@@ -1,0 +1,8 @@
+# expect: reach.repositories[0] | must be an https:// address
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agent:1.0
+reach:
+  repositories: ["git@github.com:acme/app.git"]

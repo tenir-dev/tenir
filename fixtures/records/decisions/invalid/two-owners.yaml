@@ -1,0 +1,13 @@
+# A decision has exactly one owner.
+# expect: owner | expected map with a single key
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: { team: growth, ops: true }
+cause: allocation/growth/x/memory
+question: x needs more memory.
+options:
+  - { id: raise, summary: Ask for more., cost: 1Gi of the cluster. }
+  - { id: keep, summary: Keep it., cost: Runs may fail. }
+fallback: The last version keeps running.
+openedAt: 2026-11-20T07:00:03Z

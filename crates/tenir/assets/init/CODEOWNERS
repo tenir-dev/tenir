@@ -1,0 +1,4 @@
+# Ops own the charter, the gate's workflow and this file.
+/charter/ __OPS_HANDLES__
+/.github/ __OPS_HANDLES__
+/CODEOWNERS __OPS_HANDLES__

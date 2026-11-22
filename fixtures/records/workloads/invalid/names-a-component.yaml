@@ -1,0 +1,8 @@
+# A workload names no components.
+# expect: runsOn | unknown field `runsOn`
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agent:1.0
+runsOn: { ax: 68877621f9e2 }

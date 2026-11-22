@@ -1,0 +1,7 @@
+name: tenir/verify
+on: pull_request
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "tenir/verify passed"

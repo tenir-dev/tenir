@@ -1,0 +1,36 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "tenir-cluster"
+description = "Read-only access to the cluster, the collectors, the GitOps adapter and Jobs in Tenir's namespaces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+rustls.workspace = true
+futures.workspace = true
+http.workspace = true
+jiff.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tenir-record.workspace = true
+thiserror.workspace = true
+tower.workspace = true
+
+[dev-dependencies]
+insta = { workspace = true, features = ["json"] }
+tempfile.workspace = true
+tokio.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

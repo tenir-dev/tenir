@@ -1,0 +1,9 @@
+# Tenir changes a workload's task template without its source: the command is not
+# the one that platform.yaml materialised. The gate renders apps/ from the platform
+# file, finds that the template differs, and the change fails, whoever approves it.
+base: materialised
+author: tenir[bot]
+approvals: [avery]
+passes: false
+expect:
+  - { change: generated platform/lab/apps/growth/release-notes.yaml changed, outcome: allowed }

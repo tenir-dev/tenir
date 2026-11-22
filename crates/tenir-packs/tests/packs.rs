@@ -1,0 +1,604 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The packs this release carries, rendered: golden tests of their steps.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use tenir_packs::Index;
+use tenir_packs::render::{ArgoCd, Generated, render};
+use tenir_record::{Name, RecordPath, Snapshot};
+use tenir_substrate::Settings;
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packs")
+}
+
+fn everything(case: &str) -> Generated {
+    let (record, errors) = Snapshot::from_dir(&fixtures().join(case)).expect("readable");
+    assert!(errors.is_empty(), "{case}: {errors:#?}");
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd)
+        .unwrap_or_else(|e| panic!("{case}: {e:#?}"))
+}
+
+/// The tree under `system/`, without the rebuild notes.
+fn rendered(case: &str) -> Generated {
+    let mut tree = everything(case);
+    tree.files
+        .retain(|path, _| !matches!(path, RecordPath::Rebuild { .. }));
+    tree
+}
+
+fn paths(tree: &Generated) -> Vec<String> {
+    tree.files.keys().map(ToString::to_string).collect()
+}
+
+/// The objects of one generated file.
+fn objects(tree: &Generated, file: &str) -> Vec<Value> {
+    let (_, bytes) = tree
+        .files
+        .iter()
+        .find(|(path, _)| path.to_string() == file)
+        .unwrap_or_else(|| panic!("{file} is not generated"));
+    serde_saphyr::from_multiple(std::str::from_utf8(bytes).unwrap()).unwrap()
+}
+
+fn settings(tree: &Generated) -> (Settings, String) {
+    let install = objects(tree, "platform/lab/system/agent-substrate/install.yaml");
+    let document = install[0]["data"]["substrate-install.yaml"]
+        .as_str()
+        .unwrap();
+    let hash =
+        install[1]["spec"]["template"]["metadata"]["annotations"]["tenir.dev/settings-sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    (
+        Settings::parse(document).expect("the installer reads it"),
+        hash,
+    )
+}
+
+#[test]
+fn agent_substrate_on_kind() {
+    insta::assert_snapshot!(rendered("agent-substrate/kind").to_text());
+}
+
+#[test]
+fn agent_substrate_with_gcs_snapshots() {
+    let tree = rendered("agent-substrate/gcs");
+    let (settings, _) = settings(&tree);
+    assert_eq!(
+        settings.get("storage.bucketName").as_deref(),
+        Some("acme-ate-snapshots")
+    );
+    assert_eq!(settings.get("kindCluster.enabled"), None);
+    insta::assert_snapshot!(tree.to_text());
+}
+
+#[test]
+fn an_install_renders_its_steps_in_order() {
+    assert_eq!(
+        paths(&rendered("agent-substrate/installing")),
+        [
+            "platform/lab/system/agent-substrate/install.yaml",
+            "platform/lab/system/agent-substrate/installer-access.yaml",
+        ]
+    );
+    let built = rendered("agent-substrate/kind");
+    let wave = |file: &str| {
+        objects(&built, file)[0]["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        [
+            wave("platform/lab/system/agent-substrate/installer-access.yaml"),
+            wave("platform/lab/system/agent-substrate/install.yaml"),
+            wave("platform/lab/system/agent-substrate/access-policy.yaml"),
+        ],
+        ["0", "1", "2"]
+    );
+}
+
+#[test]
+fn the_settings_follow_the_installer_and_tenir_rules() {
+    for case in ["agent-substrate/kind", "agent-substrate/gcs"] {
+        let (settings, _) = settings(&rendered(case));
+        assert!(
+            settings.problems().is_empty(),
+            "{case}: {:?}",
+            settings.problems()
+        );
+        assert_eq!(
+            settings.list("ateapi.authz.bootstrapOwners"),
+            ["system:serviceaccount:tenir-install:agent-substrate-installer"]
+        );
+        assert_eq!(settings.list("ingressAllowedSPIFFEIDs").len(), 2, "{case}");
+    }
+}
+
+#[test]
+fn a_worker_pool_for_each_sizing_case() {
+    for (case, replicas, cpu, memory) in [
+        ("worker-pool/none", 1, "500m", "512Mi"),
+        ("worker-pool/one", 4, "1", "2Gi"),
+        ("worker-pool/several", 5, "2", "4Gi"),
+    ] {
+        let tree = rendered(case);
+        let pool = &objects(&tree, "platform/lab/system/tenir-workers/workerpool.yaml")[0];
+        assert_eq!(pool["spec"]["replicas"], replicas, "{case}");
+        let resources = &pool["spec"]["template"]["resources"];
+        for side in ["requests", "limits"] {
+            assert_eq!(resources[side]["cpu"], cpu, "{case} {side}");
+            assert_eq!(resources[side]["memory"], memory, "{case} {side}");
+        }
+        assert!(
+            pool["spec"]["workerImage"]
+                .as_str()
+                .unwrap()
+                .contains("@sha256:"),
+            "{case}: the worker image is pinned by digest"
+        );
+    }
+    insta::assert_snapshot!(rendered("worker-pool/several").to_text());
+}
+
+#[test]
+fn ax_from_the_charter_s_registry() {
+    let tree = rendered("ax/built");
+    insta::assert_snapshot!(tree.to_text());
+    let server = &objects(&tree, "platform/lab/system/ax/server.yaml")[1];
+    let container = &server["spec"]["template"]["spec"]["containers"][0];
+    assert!(
+        container["image"]
+            .as_str()
+            .unwrap()
+            .starts_with("localhost:5001/tenir/ax-server:28c414720e32@sha256:"),
+        "{container}"
+    );
+    let runner = container["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "AX_DEFAULT_TASK_IMAGE")
+        .unwrap();
+    assert!(
+        runner["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("localhost:5001/tenir/ax-task-runner:")
+    );
+}
+
+#[test]
+fn only_labelled_clients_in_tenir_s_namespaces_reach_ax() {
+    let policy = &objects(
+        &rendered("ax/built"),
+        "platform/lab/system/ax/network-policy.yaml",
+    )[0];
+    assert_eq!(
+        policy["spec"]["ingress"],
+        serde_json::json!([{ "from": [{
+            "namespaceSelector": { "matchLabels": { "app.kubernetes.io/managed-by": "tenir" } },
+            "podSelector": { "matchLabels": { "tenir.dev/ax-client": "true" } },
+        }] }])
+    );
+}
+
+#[test]
+fn the_copies_list_every_pack_image_once() {
+    let (record, _) = Snapshot::from_dir(&fixtures().join("ax/built")).unwrap();
+    let packs = Index::builtin().unwrap();
+    let lab = Name::new("lab").unwrap();
+    let registry = record.charters[&lab].must_reuse.registry.clone().unwrap();
+    let copies = tenir_packs::mirror::copies(&packs, &record.platforms[&lab], &registry);
+    let targets: Vec<&str> = copies
+        .iter()
+        .map(|c| c.to.split('@').next().unwrap())
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            "localhost:5001/tenir/ax-cli:28c414720e32",
+            "localhost:5001/tenir/postgres:17-alpine",
+            "localhost:5001/tenir/ax-task-runner:28c414720e32",
+            "localhost:5001/tenir/ax-runner-layer:28c414720e32",
+            "localhost:5001/tenir/ax-server:28c414720e32",
+        ]
+    );
+}
+
+#[test]
+fn argo_cd_from_upstream_with_its_images_pinned_and_its_namespace_set() {
+    let tree = rendered("argo-cd/built");
+    let install = objects(&tree, "platform/lab/system/argo-cd/install.yaml");
+    assert_eq!(install.len(), 60, "every object of upstream's manifest");
+    for object in &install {
+        let kind = object["kind"].as_str().unwrap();
+        let namespace = &object["metadata"]["namespace"];
+        if [
+            "CustomResourceDefinition",
+            "ClusterRole",
+            "ClusterRoleBinding",
+        ]
+        .contains(&kind)
+        {
+            assert!(namespace.is_null(), "{kind} is cluster-wide");
+        } else {
+            assert_eq!(namespace, "argocd", "{kind} {}", object["metadata"]["name"]);
+        }
+    }
+    let text = String::from_utf8(
+        tree.files
+            .iter()
+            .find(|(p, _)| p.to_string().ends_with("argo-cd/install.yaml"))
+            .unwrap()
+            .1
+            .clone(),
+    )
+    .unwrap();
+    let images: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("image: "))
+        .collect();
+    assert_eq!(images.len(), 10);
+    assert!(images.iter().all(|i| i.contains("@sha256:")), "{images:?}");
+}
+
+#[test]
+fn argo_cd_s_projects_and_applications() {
+    let tree = rendered("argo-cd/built");
+    let projects = objects(&tree, "platform/lab/system/argo-cd/projects.yaml");
+    let apps = &projects[1]["spec"];
+    assert_eq!(apps["destinations"][0]["namespace"], "tenir-runs-*");
+    assert_eq!(apps["clusterResourceWhitelist"], serde_json::json!([]));
+    // tenir-apps admits the kinds the renderer writes under apps/, and no
+    // other.
+    let admitted: std::collections::BTreeSet<(String, String)> = apps["namespaceResourceWhitelist"]
+        .as_array()
+        .expect("tenir-apps lists the kinds it admits")
+        .iter()
+        .map(|k| {
+            (
+                k["group"].as_str().unwrap_or_default().to_owned(),
+                k["kind"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let workloads = workload_files(&everything("workloads"));
+    let written: std::collections::BTreeSet<(String, String)> = workloads
+        .files
+        .iter()
+        .filter(|(path, _)| path.to_string().starts_with("platform/lab/apps/"))
+        .flat_map(|(_, bytes)| {
+            serde_saphyr::from_multiple::<Value>(std::str::from_utf8(bytes).unwrap()).unwrap()
+        })
+        .map(|o| {
+            let api = o["apiVersion"].as_str().unwrap_or_default();
+            let group = api.rsplit_once('/').map_or("", |(g, _)| g).to_owned();
+            (group, o["kind"].as_str().unwrap_or_default().to_owned())
+        })
+        .collect();
+    assert!(!written.is_empty(), "the full build writes under apps/");
+    assert_eq!(
+        admitted, written,
+        "what tenir-apps admits is what apps/ holds"
+    );
+    let mut both = Generated::default();
+    for (path, bytes) in &tree.files {
+        if !path.to_string().ends_with("install.yaml") {
+            both.files.insert(path.clone(), bytes.clone());
+        }
+    }
+    insta::assert_snapshot!(both.to_text());
+}
+
+#[test]
+fn the_install_job_changes_when_its_settings_do() {
+    let (kind, kind_hash) = settings(&rendered("agent-substrate/kind"));
+    let (gcs, gcs_hash) = settings(&rendered("agent-substrate/gcs"));
+    assert_ne!(kind, gcs);
+    assert_ne!(kind_hash, gcs_hash);
+}
+
+#[test]
+fn the_rebuild_notes_of_a_full_build() {
+    let tree = everything("full");
+    let notes = &tree.files[&RecordPath::Rebuild {
+        cluster: Name::new("lab").unwrap(),
+    }];
+    insta::assert_snapshot!(String::from_utf8_lossy(notes));
+}
+
+/// The files the platform file's workloads render, without the platform's own.
+fn workload_files(tree: &Generated) -> Generated {
+    Generated {
+        files: tree
+            .files
+            .iter()
+            .filter(|(path, _)| {
+                let path = path.to_string();
+                path.starts_with("platform/lab/apps/")
+                    || path.starts_with("platform/lab/ax/")
+                    || path.starts_with("platform/lab/system/tenir-runs-")
+                    || path.starts_with("platform/lab/system/tenir-credentials/")
+            })
+            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect(),
+    }
+}
+
+#[test]
+fn a_scheduled_workload_and_one_on_demand() {
+    let tree = everything("workloads");
+    insta::assert_snapshot!(workload_files(&tree).to_text());
+
+    let scheduled = objects(&tree, "platform/lab/apps/growth/release-notes.yaml");
+    let on_demand = objects(&tree, "platform/lab/apps/growth/triage.yaml");
+    assert_eq!(scheduled[1]["spec"]["schedule"], "0 7 * * 1-5");
+    assert_eq!(scheduled[1]["spec"]["suspend"], false);
+    assert_eq!(
+        on_demand[1]["spec"]["suspend"], true,
+        "an on-demand workload's CronJob is suspended"
+    );
+    for cronjob in [&scheduled[1], &on_demand[1]] {
+        assert_eq!(
+            cronjob["spec"]["concurrencyPolicy"], "Forbid",
+            "runs of a workload never overlap"
+        );
+    }
+
+    let template: tenir_packs::render::TaskTemplate =
+        serde_json::from_str(scheduled[0]["data"]["task.json"].as_str().unwrap())
+            .expect("the run driver reads the template");
+    assert_eq!(
+        template.command,
+        ["/agent", "--goal", "write the release notes"]
+    );
+    assert_eq!(template.env["OPENAI_API_KEY"], "placeholder");
+    let config = scheduled[0]["metadata"]["name"].as_str().unwrap();
+    assert!(
+        config.starts_with("release-notes-") && config.len() == "release-notes-".len() + 10,
+        "{config}"
+    );
+    assert_eq!(scheduled[0]["immutable"], true);
+    assert_eq!(
+        scheduled[1]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["volumes"][0]["configMap"]
+            ["name"],
+        config
+    );
+
+    let gateway = objects(&tree, "platform/lab/ax/gateways/growth-release-notes.yaml");
+    let injected = &gateway[0]["spec"]["egress"][0]["https"];
+    assert_eq!(injected["hostnames"], serde_json::json!(["api.openai.com"]));
+    assert_eq!(
+        injected["effects"]["replaceHeaders"][0]["credentialUri"],
+        "ate-secret://k8s.io/default/tenir-runs-growth/growth-openai/token"
+    );
+    assert_eq!(
+        gateway[0]["spec"]["egress"][1]["https"]["hostnames"],
+        serde_json::json!(["api.github.com", "github.com"]),
+        "the named hosts and the repositories' hosts"
+    );
+    let workspace = objects(
+        &tree,
+        "platform/lab/ax/workspaces/growth-release-notes.yaml",
+    );
+    assert_eq!(
+        template.workspace.as_deref(),
+        workspace[0]["metadata"]["name"].as_str()
+    );
+
+    let policy = objects(&tree, "platform/lab/system/tenir-credentials/policy.yaml");
+    assert_eq!(policy[0]["metadata"]["namespace"], "ate-system");
+    let document = policy[0]["data"]["namespace-policy.yaml"].as_str().unwrap();
+    assert!(
+        document.contains("allowedNamespaces:\n  - tenir-runs-growth"),
+        "{document}"
+    );
+    let restart = objects(&tree, "platform/lab/system/tenir-credentials/restart.yaml");
+    let job = restart.iter().find(|o| o["kind"] == "Job").unwrap();
+    assert!(
+        job["spec"]["template"]["metadata"]["annotations"]["tenir.dev/policy-sha256"]
+            .as_str()
+            .is_some_and(|h| h.len() == 10),
+        "a changed policy is a changed Job, which restarts the provider"
+    );
+
+    let notes = String::from_utf8_lossy(
+        &tree.files[&RecordPath::Rebuild {
+            cluster: Name::new("lab").unwrap(),
+        }],
+    )
+    .into_owned();
+    assert!(notes.contains("## Workloads"), "{notes}");
+    assert!(
+        notes.contains("kubectl -n tenir-runs-growth create secret generic growth-openai --from-literal=token=<the credential>"),
+        "{notes}"
+    );
+}
+
+#[test]
+fn a_workload_whose_credential_the_charter_does_not_define() {
+    let (mut record, errors) = Snapshot::from_dir(&fixtures().join("workloads")).expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+        .charters
+        .get_mut(&Name::new("lab").unwrap())
+        .unwrap()
+        .credentials
+        .clear();
+    let packs = Index::builtin().unwrap();
+    let errors =
+        render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).expect_err("undefined");
+    assert!(
+        errors.iter().any(|e| e
+            .message
+            .contains("growth-openai, which the charter's credentials do not define")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn the_verdict_takes_a_new_ax_commit_for_a_platform_upgrade_that_a_revert_undoes() {
+    use tenir_charter::PackIndex;
+    use tenir_record::{ChangeClass, UndoKind};
+    let packs = Index::builtin().unwrap();
+    let ax = packs.get("ax").unwrap().pin.version().to_owned();
+    assert_eq!(
+        packs.movement("ax", "68877621f9e2", &ax),
+        (ChangeClass::PlatformUpgrade, UndoKind::Revert)
+    );
+    let classified = tenir_charter::classify::classify(
+        &[tenir_charter::change::Change::ComponentMoved {
+            cluster: Name::new("lab").unwrap(),
+            component: Name::new("ax").unwrap(),
+            pack: Name::new("ax").unwrap(),
+            from: "68877621f9e2".into(),
+            to: ax,
+        }],
+        &packs,
+    );
+    assert_eq!(classified[0].class, Some(ChangeClass::PlatformUpgrade));
+    assert_eq!(classified[0].undo, Some(UndoKind::Revert));
+}
+
+/// The keeper reads the crews' webhook Secrets the charter names, and no
+/// other: its Role names them, and holds no Secret at all without them.
+#[test]
+fn the_keeper_reads_only_the_webhook_secrets_the_charter_names() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let tenir = packs.get("tenir").expect("the tenir pack");
+    let charter = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/charters/valid/lab.yaml"),
+    )
+    .unwrap();
+    let platform = format!(
+        "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.4.0\ncomponents:\n  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git }}\n    reason: Tenir keeps this cluster.\n",
+        tenir.pin.version()
+    );
+    let role = |charter: Vec<u8>| {
+        let (record, errors) = Snapshot::from_files(
+            [
+                ("charter/lab.yaml".to_owned(), charter),
+                (
+                    "platform/lab/platform.yaml".to_owned(),
+                    platform.clone().into_bytes(),
+                ),
+            ]
+            .into(),
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+        let tree = render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap();
+        objects(&tree, "platform/lab/system/tenir/rbac.yaml")
+            .into_iter()
+            .find(|o| o["kind"] == "Role" && o["metadata"]["name"] == "tenir-keeper")
+            .expect("the keeper's Role")
+    };
+    let secrets = |role: &Value| -> Vec<Value> {
+        role["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r["resources"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&Value::from("secrets"))
+            })
+            .cloned()
+            .collect()
+    };
+    let named = role(charter.clone());
+    let rules = secrets(&named);
+    assert_eq!(rules.len(), 1, "{rules:#?}");
+    assert_eq!(
+        rules[0]["resourceNames"],
+        serde_json::json!(["tenir-notify-growth", "tenir-notify-ops"])
+    );
+    assert_eq!(rules[0]["verbs"], serde_json::json!(["get"]));
+    let without = String::from_utf8(charter).unwrap();
+    let without = without[..without.find("notify:").unwrap()].to_owned();
+    assert!(secrets(&role(without.into_bytes())).is_empty());
+}
+
+/// The keeper may create a run's Job in each team's runs namespace, and
+/// nothing else there: `tenir run` under its own account.
+#[test]
+fn the_keeper_creates_run_jobs_in_the_runs_namespaces_and_nothing_else() {
+    let tree = everything("workloads");
+    let runs = tree
+        .files
+        .keys()
+        .map(ToString::to_string)
+        .find(|p| p.starts_with("platform/lab/system/tenir-runs-") && p.ends_with("/runs.yaml"))
+        .expect("a team's runs namespace");
+    let objects = objects(&tree, &runs);
+    let role = objects
+        .iter()
+        .find(|o| o["kind"] == "Role" && o["metadata"]["name"] == "tenir-keeper-runs")
+        .expect("the keeper's Role there");
+    assert_eq!(
+        role["rules"],
+        serde_json::json!([{ "apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create"] }])
+    );
+    let binding = objects
+        .iter()
+        .find(|o| o["kind"] == "RoleBinding" && o["metadata"]["name"] == "tenir-keeper-runs")
+        .expect("its binding");
+    assert_eq!(
+        binding["subjects"],
+        serde_json::json!([{ "kind": "ServiceAccount", "name": "tenir-keeper", "namespace": "tenir-system" }])
+    );
+}
+
+/// AX reads Secrets in its own namespace and in each team's runs
+/// namespace, where the credentials are, and nowhere else: no cluster role.
+#[test]
+fn ax_reads_the_secrets_of_its_namespace_and_of_the_runs_namespaces_only() {
+    let tree = everything("workloads");
+    let all: Vec<Value> = tree
+        .files
+        .iter()
+        .filter(|(path, _)| path.to_string().ends_with(".yaml"))
+        .flat_map(|(_, bytes)| {
+            serde_saphyr::from_multiple::<Value>(std::str::from_utf8(bytes).unwrap()).unwrap()
+        })
+        .collect();
+    assert!(
+        !all.iter()
+            .any(|o| o["kind"] == "ClusterRole" && o["metadata"]["name"] == "ax-server"),
+        "AX has no cluster role"
+    );
+    let bound: Vec<String> = all
+        .iter()
+        .filter(|o| {
+            o["kind"] == "RoleBinding"
+                && o["subjects"]
+                    .as_array()
+                    .is_some_and(|s| s.iter().any(|s| s["name"] == "ax-server"))
+        })
+        .map(|o| {
+            o["metadata"]["namespace"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert!(bound.contains(&"ax-system".to_owned()), "{bound:?}");
+    assert!(
+        bound.iter().any(|n| n.starts_with("tenir-runs-")),
+        "{bound:?}"
+    );
+    assert!(
+        bound
+            .iter()
+            .all(|n| n == "ax-system" || n.starts_with("tenir-runs-")),
+        "{bound:?}"
+    );
+}

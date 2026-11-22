@@ -1,0 +1,237 @@
+# Upgrading Tenir and the platform
+
+This guide explains how Tenir moves itself, and the components it keeps, to newer versions: what a release pins, how each upgrade runs as steps with checks and an undo, what ops approve along the way, and how to pin a component or hold the whole cluster. It is for ops.
+
+## In short
+
+- A Tenir release carries one set of pins: the version of every component it can install, and the digest of every image. The packs that hold them are built into the `tenir` binary and the keeper's image.
+- To get newer components, a cluster moves to a newer Tenir release. The keeper finds the new release, moves itself to it, and the new keeper then moves each component to the version it pins.
+- Every move is a series of pull requests to the record, one per step. Each step is applied by Argo CD, checked, and recorded with its evidence in the changelog before the next one opens. A step that fails its checks is undone where its pack says a revert undoes it, and goes to ops as a decision.
+- With the charter that `tenir init` writes, ops approve every upgrade step.
+- `tenir pin` keeps a component where it is. `tenir hold` stops every change Tenir makes.
+
+## What a release pins
+
+Each pack under `packs/` names the version it installs in `pin`. Tenir 0.4.0 pins:
+
+| Component | Pack | Pinned at | Needs |
+| --- | --- | --- | --- |
+| Tenir itself | `tenir` | release `v0.4.0` | |
+| Argo CD, when the cluster has no GitOps engine | `argo-cd` | release `v3.6.1` | |
+| Agent Substrate | `agent-substrate` | release `v1.0.0` | |
+| The worker pool, `tenir-workers` | `worker-pool` | release `v1.0.0` | Agent Substrate `v1.0.x` |
+| AX | `ax` | commit `28c414720e32` | Agent Substrate `v1.0.x` |
+
+The keeper knows only the pins of the release it runs, and moves a component only to the version its release pins. The record's `platform/<cluster>/platform.yaml` says which version each component is at, which Tenir release the record follows (`release`), and any change under way.
+
+## How Tenir moves itself
+
+The keeper carries Tenir as one more component, `tenir`. From the first platform build on, `platform.yaml` lists it beside the others, and the keeper's own Deployment is one more file under `platform/<cluster>/system/tenir/`.
+
+### When it moves
+
+The keeper looks for a newer release only when it has nothing else to do: no change of its own open, no component to install or move, no change under way. It then lists the tags of the registry repository its own image comes from, `ghcr.io/tenir-dev/tenir` for a released image. A tag counts as a release when it is a version of the form `0.5.0`; the keeper takes the newest one newer than its own release, with the image that tag points at, pinned by digest.
+
+It does not move when:
+
+- the charter has any pin for `tenir`, whatever version or end date the pin names;
+- a decision about `tenir` is open, such as one about a move that failed;
+- ops declined the same move before, by closing its first pull request without merging it;
+- it cannot list the tags. The keeper logs why and tries again on a later tick.
+
+`tenir keeper --releases` names another repository to look in, and `--releases-auth` a Docker configuration file whose credential lists a private repository's tags. The Deployment that `tenir install` prints and the record renders sets neither, so a keeper looks where its own image comes from.
+
+### The two steps
+
+A release can render only its own templates, so Tenir moves itself in two steps, each one a pull request:
+
+1. **`image`**, rendered by the release that runs now. It changes only the keeper's image, in `platform/<cluster>/system/tenir/keeper.yaml`. Once it merges, Argo CD rolls the keeper's Deployment with one pod more and none fewer: the running keeper stays up until the new one is ready, and the lease `tenir-keeper` lets only one of them act. The step's check is that the Deployment `tenir-keeper` is ready. Once it passes, the old keeper leaves the rest to the new one: the next step is the new release's to render.
+2. **`keeper`**, rendered by the new release. The new keeper reads where the move stands from its changelog entry, renders the rest of its own pack (its namespace, its roles, the keeper and the engine's objects), and moves the platform file's `release` to its own. A last pull request, `Move tenir v0.5.0: done`, moves the component's version.
+
+From the `keeper` step on, the gate judges with the new release too: its workflow takes the newest release among the one it names and those the platform files of the base and the head name.
+
+### When the new release does not start
+
+If the new keeper never becomes ready, the old one is still running. Each step has 30 minutes from its start for Argo CD to report it synced and healthy. Past that, the image step fails its checks, and the old keeper undoes its own move: a pull request, rendered by the old release, puts the old image back and opens one decision for ops. The keeper does not try to move itself again until ops have answered it, and then tries again whichever option they took; a pin of `tenir` stops it.
+
+Tenir's keeper tests run both cases against a local Git host. Tenir moving itself has not yet been run end to end on a cluster.
+
+## How a component upgrade runs
+
+### Planning
+
+On each tick with nothing of Tenir's open, the keeper compares the version of each component in `platform.yaml` with the version its pack pins. A component at another version, with no change under way, gets an upgrade: the pack's upgrade steps, in the pack's order. Argo CD comes first; otherwise a component that needs others comes after them. Only one component changes at a time, and while one change waits for an approval, the keeper opens no other change.
+
+A move within one minor release, such as `v1.0.0` to `v1.0.1`, leaves out the steps a pack marks `minorOnly`. Any other move takes them all. A component pinned by commit, as AX is, always takes every step.
+
+### Steps
+
+Each step is one pull request, titled `Move <component> <version>: the <step> step`. It carries the files the step renders, the updated `platform.yaml` and the move's changelog entry, `changelog/<cluster>/upgrade-<component>-<version>.yaml` with the version's dots written as dashes, such as `changelog/lab/upgrade-agent-substrate-v1-0-1.yaml`. Its branch is the entry's name with the step's: `tenir/upgrade-agent-substrate-v1-0-1-certificates`.
+
+Once the step has merged, the keeper:
+
+1. waits until Argo CD reports the revision applied to `platform/<cluster>/system/`, synced and healthy. The step has 30 minutes from its start for this; past that, it fails its checks;
+2. carries out the step's action, if the pack names one, such as waiting for running runs or wrapping images;
+3. runs the step's checks from the pack, such as a Deployment being ready or a Job having completed;
+4. writes each check's result and evidence into the changelog entry, and opens the next step.
+
+When every step has passed, a last pull request, `Move <component> <version>: done`, moves the component's version in `platform.yaml`. Until a step renders a file, that file stays as it was committed: an upgrade moves each file at the step that renders it.
+
+`tenir status` shows a change under way on the component's line, with the step it is at and its changelog entry.
+
+### Undo
+
+Every step names how it is undone:
+
+| Undo | Meaning |
+| --- | --- |
+| `revert` | Reverting the commit restores the previous state. |
+| `restore` | The previous state needs a backup that an earlier step took. |
+| `none` | The step cannot be undone, so Tenir never takes it alone: it goes to ops. |
+
+When a step fails its checks, the keeper opens a pull request titled `Move <component> <version>: the <step> step failed its checks`, with the evidence. It carries a decision for ops, `decisions/<entry>-<step>-check.yaml`, with two options: `retry`, "Try the step again", and `leave`, "Keep the component at its version for now". What else the pull request does depends on the step's undo:
+
+- **A `revert` step in an upgrade whose steps are all `revert`**, as AX's are: the whole upgrade goes back. The cluster's tree under `platform/<cluster>/` returns to the commit where the change began, as it was committed there, and the gate accepts it by comparing it with that commit.
+- **Tenir's own `image` step**: the `tenir` component goes back to what it was where the move began.
+- **A `restore` step**: Tenir does not restore by itself. The change stays at the failed step and waits for ops.
+
+Until ops answer, Tenir makes no further change to that component. While its change is still under way, as after a failed `restore` step, Tenir makes no change to the platform at all; it still runs proofs and repairs that change no platform file. Answer with [`tenir decide`](../reference/cli.md#tenir-decide):
+
+```bash
+tenir decide upgrade-ax-28c414720e32-prove-check leave
+```
+
+When the change was undone, `leave` keeps the component where it is: Tenir does not plan the move to that version again, and a later release that pins another version plans a new move. Tenir's own move is the exception: once the decision is answered, either way, the keeper tries the move again. To stop it, [pin `tenir`](#pin-a-component).
+
+## What each pack's upgrade does
+
+### AX
+
+Everything AX stores for Tenir can be made again from the record, so every step of AX's upgrade is undone by a revert, and a failed step reverts the whole upgrade. The schedules stay paused from the first step until the workloads switch.
+
+| Step | What happens |
+| --- | --- |
+| `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. |
+| `server` | AX's server, its roles and its network policy move to the new commit. Checks: the server is ready, `/healthz` answers, and a canary task runs. |
+| `wrap` | The keeper wraps every placed workload's original image again, with the new commit's runner layer. |
+| `objects` | AX's objects are applied again. |
+| `prove` | The keeper runs every workload's scenarios against its newly wrapped image. A scenario whose runs fall short of its pass rule fails the step. |
+| `switch` | The workloads move to their new images, and the schedules resume. |
+| `clean` | What the old commit left is removed. |
+
+AX's server and its runner have to come from the same commit, so an AX upgrade cannot be tried beside the running one on the same cluster. The workloads' proof comes after the server has moved, and a failed proof rolls the whole upgrade back.
+
+### Agent Substrate
+
+The steps follow upstream's upgrade runbook. The steps that move a part of Agent Substrate run its installer as a Job in `tenir-install`, such as `agent-substrate-upgrade-node-agent`, under the installer's cluster-admin account. Every step but `pause` is undone by `restore`, so a failed step stops the upgrade there and goes to ops.
+
+| Step | What happens |
+| --- | --- |
+| `certificates` | The certificates move. Checks: the Job completed, and the trust bundles are there. |
+| `node-agent` | The node agent, `atelet`, moves. |
+| `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. The schedules resume when the move is done. |
+| `worker-pools` | The worker pool rolls onto the new release's worker image. |
+| `backup` | Only on a move to a new minor release: `pg_dump` of Agent Substrate's database, copied onto the volume `agent-substrate-backup` in `ate-system`. Tenir takes the backup, and does not restore from it by itself. |
+| `api-server` | The API server moves. |
+| `controller` | The controller moves. |
+| `network` | The router and the egress gateway move. |
+| `sandbox-config` | The sandbox configuration moves. |
+| `rest` | Everything else moves: the identity server, the credential provider, the snapshot store, the database and the resource definitions. |
+
+### Worker pool, Argo CD and Tenir
+
+- **Worker pool**: one step, `pool`, which renders the pool at the new release, undone by `restore`. Agent Substrate's `worker-pools` step also rolls the pool, since the pool's template names the release.
+- **Argo CD**: one step, `argo-cd`, which applies upstream's manifests at the new release, undone by `restore`.
+- **Tenir**: the two steps above, `image` and `keeper`.
+
+## What ops approve
+
+The gate judges each step by the class and the undo its pack gives it, and the move of the component's version by the pack's `moves`: a move within one minor release by `moves.patch`, any other by `moves.other`. The charter's `authority` then says whether Tenir may go alone or must ask. The charter that `tenir init` writes says:
+
+```yaml
+authority:
+  platform-patch: alone
+  platform-upgrade: ask
+```
+
+Every upgrade step in this release's packs is of the class `platform-upgrade`. So with that charter, ops approve every step of every upgrade, Tenir's own included. The `done` pull request of a move within one minor release is a `platform-patch`, which Tenir merges alone; that of any other move is a `platform-upgrade`, which ops approve.
+
+To approve, someone in the charter's `people.ops` approves the pull request on GitHub. An approval starts no run of the gate, so run it again, or wait up to six hours for its schedule:
+
+```bash
+gh workflow run tenir-verify.yml --repo acme/record -f pr=<number>
+```
+
+Once `tenir/verify` has passed, the keeper merges the pull request on its next tick. `tenir status` lists the pull requests that wait for approvals, and from whom.
+
+To let Tenir upgrade without asking, ops set `platform-upgrade: alone` in the charter, through a pull request of their own. A step whose undo is `none` still goes to ops.
+
+## Pinning and holding
+
+### Pin a component
+
+```bash
+tenir pin ax 28c414720e32 --cluster lab --until 2027-01-31 --reason "Stay on the commit our scenarios passed on"
+```
+
+`tenir pin` opens a pull request, in your name, that adds the pin to the charter's `pins`. It is ops' change to the charter, so it passes the gate as theirs: merge it once `tenir/verify` has passed. The component is named by its pack: `agent-substrate`, `argo-cd`, `ax`, `tenir` or `worker-pool`.
+
+While the pin holds:
+
+- when the pin names another version than the release carries, the component stays where it is, and `tenir status` lists it under "Held by the charter's pins", with the pin's reason and end date;
+- a component that is not installed yet stays out, unless the pin names the version the release carries;
+- a pin at the version the release carries lets the move go ahead;
+- a pin of `tenir`, whatever its version or end date, stops the keeper from moving itself.
+
+A pin holds a component back; it never moves it to the pin's version. With `--until`, a pin of any other component stops holding after that day, and the next tick plans the move. To remove a pin before then, ops delete it from the charter in a pull request.
+
+### Hold the cluster
+
+```bash
+tenir hold --cluster lab
+```
+
+`tenir hold` opens a pull request that sets the charter's `state` to `held`. Once it has merged, the keeper makes no change at all, and the gate fails every pull request from Tenir, approved or not. The merge runs the gate again for every open pull request. Scheduled runs go on. A change under way stays at the step it had reached.
+
+```bash
+tenir release --cluster lab
+```
+
+`tenir release` sets the state back to `active`. Once that has merged, the keeper goes on from where it stopped: the change under way is in `platform.yaml`.
+
+### Decline a move
+
+Closing the first pull request of a move without merging it declines the move. Tenir records that in the changelog and does not open the same move again.
+
+## The gate's workflow
+
+The gate's workflow, `.github/workflows/tenir-verify.yml`, belongs to ops, and Tenir never changes it. It follows Tenir's upgrades by itself: it judges with the newest release among the one it names and those the record's platform files name.
+
+When a release changes the workflow itself, a record made with an earlier release keeps its own copy until ops replace it. Write the new release's copy with `tenir init` in a scratch directory, with any arguments, and take only that file into the record through a pull request in an ops member's name:
+
+```bash
+tenir init --repo /tmp/gate --cluster lab --ops "$(gh api user --jq .login)"
+gh repo clone acme/record record-gate && cd record-gate
+git switch -c gate-workflow
+cp /tmp/gate/.github/workflows/tenir-verify.yml .github/workflows/tenir-verify.yml
+git commit -am "The gate's workflow of Tenir $(tenir --version | cut -d' ' -f2)" && git push -u origin gate-workflow
+gh pr create --fill
+cd .. && rm -rf record-gate /tmp/gate
+```
+
+A change under `.github/` needs ops; opened by someone in ops, it passes as theirs.
+
+## How Tenir tests upgrades
+
+- **AX.** An end-to-end scenario builds the platform with the previous release's AX commit and keeps two sample workloads on it. The keeper then runs with this release's packs and moves AX through all seven steps, and both workloads must end kept and running on the new commit, with every step and its evidence in the changelog entry.
+- **Agent Substrate.** Upstream has no release after `v1.0.0` yet. The scenario writes `v0.9.0` into the record and lets the keeper move it to `v1.0.0`: every step's Job runs, the pool rolls and the database is backed up, but no version really changes.
+- **Tenir itself.** Covered by the keeper's tests against a local Git host, not yet end to end on a cluster.
+
+See [Testing](../contributing/testing.md) for how to run them.
+
+## Related
+
+- [Setting up the gate](gate-setup.md)
+- [`tenir pin`, `hold` and `release`](../reference/cli.md#tenir-pin) in the CLI reference
+- [The record repository](../reference/record.md), for `platform.yaml`, the changelog and the charter's `pins` and `authority`
+- [Packs](../reference/packs.md), for `moves`, `steps` and `checks`

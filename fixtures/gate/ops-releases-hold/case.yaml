@@ -1,0 +1,7 @@
+# Ops releases the hold by setting the charter back to active.
+base: held
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: state", outcome: allowed, why: "ops: avery is the author" }

@@ -1,0 +1,46 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: tenir-system
+  namespace: {{ params.namespace }}
+  annotations:
+    # Argo CD applies the record with these, so it never prunes them, nor
+    # counts them out of sync, while it applies a revision without them.
+    argocd.argoproj.io/sync-options: Prune=false
+    argocd.argoproj.io/compare-options: IgnoreExtraneous
+spec:
+  description: Shared components, applied with cluster-wide rights, from platform/{{ cluster }}/system/.
+  sourceRepos:
+    - {{ params.recordRepository | tojson }}
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: "*"
+  clusterResourceWhitelist:
+    - group: "*"
+      kind: "*"
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: tenir-apps
+  namespace: {{ params.namespace }}
+  annotations:
+    # Argo CD applies the record with these, so it never prunes them, nor
+    # counts them out of sync, while it applies a revision without them.
+    argocd.argoproj.io/sync-options: Prune=false
+    argocd.argoproj.io/compare-options: IgnoreExtraneous
+spec:
+  description: Per-workload objects from platform/{{ cluster }}/apps/, namespaced only, in the teams' runs namespaces.
+  sourceRepos:
+    - {{ params.recordRepository | tojson }}
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: tenir-runs-*
+  clusterResourceWhitelist: []
+  # The kinds the renderer writes under apps/, and no other: a change that
+  # slips another kind into apps/ is refused by Argo CD too.
+  namespaceResourceWhitelist:
+    - { group: "", kind: ConfigMap }
+    - { group: batch, kind: CronJob }

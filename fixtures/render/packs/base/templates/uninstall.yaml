@@ -1,0 +1,14 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ component.name }}-uninstall
+  namespace: {{ params.namespace }}
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ component.name }}-installer
+      containers:
+        - name: uninstall
+          image: {{ images.controller }}
+          args: [uninstall]

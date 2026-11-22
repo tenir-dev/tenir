@@ -1,0 +1,238 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `tenir install`: the bootstrap manifests, the only objects a person
+//! applies by hand. They are the `tenir` pack's, and for a cluster without a
+//! GitOps engine the `argo-cd` pack's, rendered by the renderer that renders
+//! the record, so that the record holds the same objects under `system/`
+//! afterwards. Then placeholders for the credentials, which no record holds.
+
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+
+use anyhow::Context;
+use serde_json::Value;
+use tenir_packs::render::{ArgoCd, render};
+use tenir_record::platform::{Component, Parameter, Platform, PlatformKind};
+use tenir_record::{Name, RecordPath, Snapshot, Version};
+
+const SECRETS: &str = include_str!("../../assets/install/secrets.yaml");
+const ARGO_CD_REPOSITORY: &str = include_str!("../../assets/install/argo-cd-repository.yaml");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Gitops {
+    /// Argo CD is already on the cluster.
+    ArgoCd,
+    /// The cluster has no GitOps engine: install Argo CD.
+    None,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct Install {
+    /// The cluster's name in the record.
+    #[arg(long)]
+    pub cluster: String,
+    /// The record repository, as the GitOps engine clones it.
+    #[arg(long, required_unless_present = "uninstall")]
+    pub repository: Option<String>,
+    /// The GitOps engine already on the cluster.
+    #[arg(long, value_enum, default_value_t = Gitops::None)]
+    pub gitops: Gitops,
+    /// The keeper's image. By default, this release's.
+    #[arg(long)]
+    pub image: Option<String>,
+    /// Print what to delete, in order, to remove Tenir, and what stays.
+    #[arg(long)]
+    pub uninstall: bool,
+}
+
+pub fn run(args: &Install) -> anyhow::Result<ExitCode> {
+    if args.uninstall {
+        print!("{}", uninstall(args)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    print!("{}", manifests(args)?);
+    if args.gitops == Gitops::None {
+        eprintln!(
+            "Apply this twice: the first pass creates Argo CD's resource definitions, which its projects and applications need."
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A pack's namespace, as its parameter's default names it.
+fn namespace(packs: &tenir_packs::Index, pack: &str) -> String {
+    packs
+        .get(pack)
+        .and_then(|p| p.parameters.iter().find(|x| x.name == "namespace"))
+        .and_then(|x| x.default.clone())
+        .unwrap_or_default()
+}
+
+/// What to delete, in order, to remove Tenir from a cluster, and what stays.
+/// Removing Tenir stops the keeping, not the work.
+pub fn uninstall(args: &Install) -> anyhow::Result<String> {
+    let cluster =
+        Name::new(args.cluster.as_str()).map_err(|e| anyhow::anyhow!("--cluster: {e}"))?;
+    let packs = super::packs()?;
+    let argo = namespace(&packs, "argo-cd");
+    let tenir = namespace(&packs, "tenir");
+    let argo_stays = match args.gitops {
+        Gitops::ArgoCd => format!(
+            "# - Argo CD, in {argo}, as it was before Tenir. It no longer applies the record."
+        ),
+        Gitops::None => format!(
+            "# - Argo CD, in {argo}, which Tenir installed because the cluster had none. It no\n#   longer applies the record; remove it as Argo CD's own guide says if nothing\n#   else uses it."
+        ),
+    };
+    Ok(format!(
+        "# Removing Tenir from cluster {cluster}. Tenir keeps the platform; it does not\n\
+         # run the work. These commands stop the keeping and leave the work running.\n\
+         # Run them in order, with kubectl pointed at the cluster.\n\
+         \n\
+         # 1. Argo CD stops applying the record. Its applications carry no finalizer,\n\
+         #    so the objects they applied stay as they are.\n\
+         kubectl -n {argo} delete application tenir-system tenir-apps --ignore-not-found\n\
+         kubectl -n {argo} delete appproject tenir-system tenir-apps --ignore-not-found\n\
+         \n\
+         # 2. The keeper, its settings, its Secrets and its accounts.\n\
+         kubectl delete namespace {tenir} --ignore-not-found\n\
+         kubectl delete clusterrolebinding,clusterrole tenir-reader --ignore-not-found\n\
+         \n\
+         # What stays, and keeps working:\n\
+         # - The scheduled runs: each workload's CronJob in its team's runs namespace,\n\
+         #   tenir-runs-<team>, with the run driver's account and its access to AX. A run\n\
+         #   by hand: kubectl -n tenir-runs-<team> create job <name>-now --from=cronjob/<name>\n\
+         # - Agent Substrate, AX, the worker pool and the credential provider's policy,\n\
+         #   as the record last rendered them, with one cluster-wide grant:\n\
+         #   tenir-agent-substrate-installer, which binds cluster-admin to\n\
+         #   tenir-install's agent-substrate-installer for Agent Substrate's install\n\
+         #   and upgrade Jobs. Delete it, and the tenir-install namespace, once\n\
+         #   nothing will install or upgrade Agent Substrate again.\n\
+         {argo_stays}\n\
+         # - The grants the platform gave the keeper's account, tenir-keeper-egress-log\n\
+         #   and the trial access in the worker pool's namespace. They name an account\n\
+         #   that is gone.\n\
+         # - The record repository. Its platform/{cluster}/REBUILD.md rebuilds the\n\
+         #   platform on an empty cluster without Tenir.\n\
+         #\n\
+         # What stops: proofs, repairs, decisions, notifications, drafts and their\n\
+         # retirement, and runs on demand with `tenir run`.\n"
+    ))
+}
+
+pub fn manifests(args: &Install) -> anyhow::Result<String> {
+    let cluster =
+        Name::new(args.cluster.as_str()).map_err(|e| anyhow::anyhow!("--cluster: {e}"))?;
+    let repository = args
+        .repository
+        .as_deref()
+        .context("--repository names the record repository")?;
+    let packs = super::packs()?;
+    let text = |s: &str| Parameter::Text(s.to_owned());
+    let mut tenir = BTreeMap::from([("recordRepository".to_owned(), text(repository))]);
+    if let Some(image) = &args.image {
+        tenir.insert("image".to_owned(), text(image));
+    }
+    let mut components = vec![component(
+        "tenir",
+        &packs,
+        tenir,
+        "Tenir keeps this cluster.",
+    )?];
+    // Argo CD's projects and applications reach the cluster either way: on
+    // a cluster that has its own Argo CD, they are all of the pack that is
+    // applied, and Argo CD itself is left as it is.
+    let argo = BTreeMap::from([("recordRepository".to_owned(), text(repository))]);
+    components.push(component(
+        "argo-cd",
+        &packs,
+        argo,
+        "The cluster had no GitOps engine.",
+    )?);
+    let mut record = Snapshot::default();
+    record.platforms.insert(
+        cluster.clone(),
+        Platform {
+            kind: PlatformKind::Platform,
+            version: Version::V1alpha1,
+            cluster: cluster.clone(),
+            release: env!("CARGO_PKG_VERSION").to_owned(),
+            components,
+            workloads: Vec::new(),
+        },
+    );
+    let tree = render(&record, &cluster, &packs, &ArgoCd).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        anyhow::anyhow!("rendering the bootstrap manifests: {}", lines.join("; "))
+    })?;
+    let mut objects: Vec<Value> = Vec::new();
+    for (path, bytes) in &tree.files {
+        if !matches!(path, RecordPath::Generated { .. }) {
+            continue;
+        }
+        let own_argo = path.to_string().contains("/system/argo-cd/")
+            && !path.to_string().ends_with("/projects.yaml")
+            && !path.to_string().ends_with("/applications.yaml");
+        if args.gitops == Gitops::ArgoCd && own_argo {
+            continue;
+        }
+        let text = std::str::from_utf8(bytes).with_context(|| format!("{path}"))?;
+        let documents: Vec<Value> =
+            serde_saphyr::from_multiple(text).with_context(|| format!("reading {path}"))?;
+        objects.extend(documents.into_iter().filter(|d| !d.is_null()));
+    }
+    objects.sort_by_key(|o| priority(o["kind"].as_str().unwrap_or_default()));
+    let mut out = format!(
+        "# Tenir {}'s bootstrap manifests for cluster {cluster}. Apply them once.\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    for object in &objects {
+        out.push_str("---\n");
+        out.push_str(&serde_saphyr::to_string(object).context("writing YAML")?);
+    }
+    out.push_str("---\n");
+    out.push_str(&SECRETS.replace("__NAMESPACE__", &namespace(&packs, "tenir")));
+    out.push_str("---\n");
+    out.push_str(
+        &ARGO_CD_REPOSITORY
+            .replace("__ARGOCD_NAMESPACE__", &namespace(&packs, "argo-cd"))
+            .replace("__REPOSITORY__", repository),
+    );
+    Ok(out)
+}
+
+fn component(
+    pack: &str,
+    packs: &tenir_packs::Index,
+    parameters: BTreeMap<String, Parameter>,
+    reason: &str,
+) -> anyhow::Result<Component> {
+    let found = packs
+        .get(pack)
+        .with_context(|| format!("this release carries no {pack} pack"))?;
+    Ok(Component {
+        name: found.name.clone(),
+        pack: found.name.clone(),
+        version: found.pin.version().to_owned(),
+        parameters,
+        reason: reason.to_owned(),
+        workloads: Vec::new(),
+        pin: None,
+        change: None,
+    })
+}
+
+/// The order of a first apply: namespaces, then resource definitions, then
+/// what uses them, and Argo CD's own resources last.
+fn priority(kind: &str) -> u8 {
+    match kind {
+        "Namespace" => 0,
+        "CustomResourceDefinition" => 1,
+        "ServiceAccount" | "ClusterRole" | "Role" => 2,
+        "ClusterRoleBinding" | "RoleBinding" => 3,
+        "AppProject" => 5,
+        "Application" => 6,
+        _ => 4,
+    }
+}

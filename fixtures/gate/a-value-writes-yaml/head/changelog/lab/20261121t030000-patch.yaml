@@ -1,0 +1,11 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Raise Agent Substrate's installer rollout timeout to 10m
+reason: The installer's rollouts took longer than 5m on this cluster.
+class: platform-patch
+undo: revert
+rule: { field: authority.platform-patch, authority: alone }
+workloads: [growth/release-notes]
+openedAt: 2026-11-21T03:00:00Z
+steps:
+  - { id: agent-substrate, summary: The installer with a 10m rollout timeout, startedAt: 2026-11-21T03:00:00Z }

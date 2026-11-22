@@ -1,0 +1,7 @@
+# Tenir raises a run's memory inside growth's allocation: the charter lets it do that alone.
+base: lab
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/release-notes changed: allocation", outcome: allowed, class: workload-same-version }

@@ -1,0 +1,48 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.3.0
+components:
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.0
+    parameters:
+      kindCluster: lab
+      routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
+      globalOwners: system:serviceaccount:ax-system:ax-server
+    reason: Tasks run in gVisor sandboxes on Agent Substrate.
+    workloads: [growth/release-notes, growth/triage]
+  - name: tenir-workers
+    pack: worker-pool
+    version: v1.0.0
+    parameters: { size: 2, workerCpu: "1", workerMemory: 2Gi }
+    reason: The accepted workloads' runs, and AX's canary task.
+    workloads: [growth/release-notes, growth/triage]
+  - name: ax
+    pack: ax
+    version: 28c414720e32
+    parameters:
+      storageClass: standard
+      tenirImage: ghcr.io/tenir-dev/tenir:0.4.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    reason: Tasks are AX tasks.
+    workloads: [growth/release-notes, growth/triage]
+workloads:
+  - workload: growth/release-notes
+    image: ghcr.io/acme/agents/release-notes-agent:wrap-9f2c9f2c9f2c9f2c-8a9764c86e3131b2@sha256:2222222222222222222222222222222222222222222222222222222222222222
+    original: ghcr.io/acme/release-notes-agent@sha256:6666666666666666666666666666666666666666666666666666666666666666
+    command: [/agent, --goal, write the release notes]
+    schedule: "0 7 * * 1-5"
+    finishWithin: 10m
+    allocation: { cpu: "1", memory: 2Gi, atOnce: 1 }
+    reach:
+      model: growth-openai
+      hosts: [api.github.com]
+      repositories: [https://github.com/acme/app.git]
+  - workload: growth/triage
+    image: ghcr.io/acme/agents/triage-agent:wrap-3333333333333333-8a9764c86e3131b2@sha256:4444444444444444444444444444444444444444444444444444444444444444
+    original: ghcr.io/acme/triage-agent@sha256:3333333333333333333333333333333333333333333333333333333333333333
+    command: [python3, /agent.py]
+    finishWithin: 5m
+    allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+    reach:
+      hosts: [api.github.com]

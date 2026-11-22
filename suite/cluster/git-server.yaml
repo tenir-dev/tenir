@@ -1,0 +1,48 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# The Git server that Argo CD reads in the suite: soft-serve, which serves
+# every repository read-only to anyone over HTTP, and takes pushes over SSH
+# from the suite's admin key. Its repositories live only as long as its pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: git-server
+  namespace: tenir-suite
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: git-server }
+  template:
+    metadata:
+      labels: { app: git-server }
+    spec:
+      containers:
+        - name: soft-serve
+          image: ghcr.io/charmbracelet/soft-serve:v0.12.4@sha256:740a313b3075ddbf4a24765cda8cfa1560c3fcad96e71d355dc365aeab351db6
+          env:
+            - name: SOFT_SERVE_INITIAL_ADMIN_KEYS
+              valueFrom:
+                secretKeyRef: { name: git-server-admin, key: authorized_key }
+            - name: SOFT_SERVE_HTTP_PUBLIC_URL
+              value: http://git-server.tenir-suite.svc.cluster.local:23232
+          ports:
+            - { name: ssh, containerPort: 23231 }
+            - { name: http, containerPort: 23232 }
+          readinessProbe:
+            tcpSocket: { port: http }
+          volumeMounts:
+            - { name: data, mountPath: /soft-serve }
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: git-server
+  namespace: tenir-suite
+spec:
+  selector: { app: git-server }
+  ports:
+    - { name: ssh, port: 23231, targetPort: ssh }
+    - { name: http, port: 23232, targetPort: http }

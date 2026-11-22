@@ -1,0 +1,11 @@
+# A workload that fits growth's share alone, but not next to release-notes,
+# which holds 2Gi of growth's 8Gi: it goes to ops.
+base: lab
+author: alice
+approvals: []
+passes: false
+expect:
+  - change: workload growth/digest declared
+    outcome: needs
+    from: [ops]
+    why: "with growth's other workloads it takes 2000m CPU, 9216Mi and 2 runs at once, beyond growth's allocation of 4 CPU, 8Gi and 3 runs at once"

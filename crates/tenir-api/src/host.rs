@@ -1,0 +1,133 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where a person's change goes: the record on GitHub, opened with their
+//! own token, or Tenir's local Git host, as the suite keeps it, where the
+//! change merges once its gate has passed.
+
+use anyhow::{Context, bail};
+use tenir_githost::local::LocalHost;
+use tenir_githost::{Gate, GitHost, NewChange};
+use tenir_record::Snapshot;
+
+/// A change opened in a person's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    pub number: u64,
+    /// Where to see it, on GitHub.
+    pub url: Option<String>,
+    /// Whether it merged, on the local host.
+    pub merged: bool,
+}
+
+/// The record at the head of the local host's main branch.
+pub async fn local_record(host: &LocalHost) -> anyhow::Result<Snapshot> {
+    let head = host.head().await?;
+    let (record, _) = Snapshot::from_git(host.repository(), &head.0)?;
+    Ok(record)
+}
+
+/// Opens the change on the local host in the person's name, and merges it
+/// once the gate has passed.
+pub async fn open_local(
+    host: &LocalHost,
+    login: &str,
+    change: NewChange,
+) -> anyhow::Result<Opened> {
+    let opened = host.open_change_as(change, login)?;
+    let status = host.change(&opened).await?;
+    if status.gate != Gate::Passed {
+        bail!(
+            "pull request #{} waits on the gate: {:?}",
+            opened.number,
+            status.gate
+        );
+    }
+    host.merge(&opened).await?;
+    Ok(Opened {
+        number: opened.number,
+        url: None,
+        merged: true,
+    })
+}
+
+/// The record repository on GitHub, and the person's own token.
+#[derive(Debug, Clone)]
+pub struct GitHub {
+    pub api: String,
+    pub owner: String,
+    pub repo: String,
+    pub token: String,
+}
+
+impl GitHub {
+    /// `owner/name`, with the token.
+    pub fn new(api: &str, repository: &str, token: &str) -> anyhow::Result<Self> {
+        let (owner, repo) = repository
+            .split_once('/')
+            .with_context(|| format!("{repository:?} is not owner/name"))?;
+        Ok(Self {
+            api: api.to_owned(),
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            token: token.to_owned(),
+        })
+    }
+
+    /// A file on the main branch, read with the person's token.
+    pub async fn read(&self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(tenir_githost::github::read_as_person(
+            &self.api,
+            &self.owner,
+            &self.repo,
+            &self.token,
+            path,
+        )
+        .await?)
+    }
+
+    /// The files under a directory on the main branch.
+    pub async fn list(&self, dir: &str) -> anyhow::Result<Vec<String>> {
+        Ok(tenir_githost::github::list_as_person(
+            &self.api,
+            &self.owner,
+            &self.repo,
+            &self.token,
+            dir,
+        )
+        .await?)
+    }
+
+    /// The parts of the record an action reads: the charter, the decisions
+    /// and the workloads' files.
+    pub async fn record(&self) -> anyhow::Result<Snapshot> {
+        let mut files = std::collections::BTreeMap::new();
+        for dir in ["charter/", "decisions/", "workloads/"] {
+            for path in self.list(dir).await? {
+                if let Some(bytes) = self.read(&path).await? {
+                    files.insert(path, bytes);
+                }
+            }
+        }
+        let (record, _) = Snapshot::from_files(files);
+        Ok(record)
+    }
+
+    /// Opens the change in the person's name. It waits for the gate, and the
+    /// person merges it then: Tenir merges only its own pull requests.
+    pub async fn open(&self, change: &NewChange) -> anyhow::Result<Opened> {
+        let (opened, url) = tenir_githost::github::open_as_person(
+            &self.api,
+            &self.owner,
+            &self.repo,
+            &self.token,
+            change,
+        )
+        .await?;
+        Ok(Opened {
+            number: opened.number,
+            url: Some(url),
+            merged: false,
+        })
+    }
+}

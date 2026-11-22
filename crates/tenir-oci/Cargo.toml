@@ -1,0 +1,32 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "tenir-oci"
+description = "Registries and images: the probe, inspection and the wrap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+docker_credential.workspace = true
+http.workspace = true
+oci-client.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+oci-spec.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

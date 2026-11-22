@@ -1,0 +1,14 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.0
+    parameters:
+      routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
+      globalOwners: system:serviceaccount:ax-system:ax-server
+      rolloutTimeout: 10m
+    reason: Tasks run in gVisor sandboxes on Agent Substrate.
+    workloads: [growth/release-notes]

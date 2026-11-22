@@ -1,0 +1,120 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+kind: Pack
+name: ax
+pin:
+  commit: 28c414720e32
+  needs:
+    agent-substrate: v1.0.x
+images:
+  server: ghcr.io/tenir-dev/tenir-packs/ax-server:28c414720e32@sha256:72c1442f497ddf1d1f6ebccc44996706337d5555ee402d46a99b8be3fee25c53
+  runner: ghcr.io/tenir-dev/tenir-packs/ax-task-runner:28c414720e32@sha256:34b626563b775aedbb01f95407bcea8eb89f410fece22d6194734f5206a211f9
+  runnerLayer: ghcr.io/tenir-dev/tenir-packs/ax-runner-layer:28c414720e32@sha256:7c1a1c0f94a92c130e7ea37af9f4c9f4e5e6be4b569f2e512d9255af02a5c2ec
+  cli: ghcr.io/tenir-dev/tenir-packs/ax-cli:28c414720e32@sha256:b089961479d27641466b7d40f13326dc8c5b68d8cc521677f0d30e4882e4370b
+  postgres: postgres:17-alpine@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7
+requires:
+  - id: default-storage-class
+    source: "AX 28c414720e32, docs/installation.md, Prerequisites: a default StorageClass for PostgreSQL's 10 GiB ReadWriteOnce volume"
+    check: defaultStorageClass
+  - id: registry
+    source: "AX 28c414720e32, docs/installation.md, Prerequisites: a registry the cluster can pull from. Tenir, docs/reference/upstream.md, Private images on kind"
+    check: registry
+  - id: node-architecture
+    source: "Tenir builds AX's images for linux/amd64 and linux/arm64 (.github/workflows/pack-ax.yml)"
+    check:
+      nodeArchitecture: [amd64, arm64]
+# AX checks no credential at all, so its network policy is its only guard:
+# only pods labelled tenir.dev/ax-client=true, in namespaces labelled
+# app.kubernetes.io/managed-by=tenir, reach the server. Upstream's policy
+# shuts out only the worker pods and the egress gateway.
+#
+# The PostgreSQL password is a Secret that a one-time Job creates when it is
+# missing, as upstream's Makefile does, with Tenir's own image: the keeper's,
+# which every cluster that runs Tenir can pull.
+parameters:
+  - name: namespace
+    default: ax-system
+    change: { class: platform-upgrade, undo: restore }
+  # Empty for the cluster's default StorageClass.
+  - name: storageClass
+    from: cluster.defaultStorageClass
+    default: ""
+    change: { class: platform-upgrade, undo: restore }
+  - name: databaseSize
+    default: 10Gi
+    change: { class: platform-upgrade, undo: restore }
+  - name: tenirImage
+    from: keeper.image
+    change: { class: platform-upgrade, undo: revert }
+# AX's own store holds nothing Tenir cannot make again from the record.
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: revert }
+steps:
+  install:
+    - id: database
+      class: platform-install
+      undo: revert
+      renders: [namespace.yaml, postgres.yaml]
+      checks: [password, database]
+    - id: server
+      class: platform-install
+      undo: revert
+      renders: [rbac.yaml, server.yaml, network-policy.yaml]
+      checks: [server, healthz, canary-task]
+  # Everything AX stores for Tenir can be made again from the record, so
+  # each step is undone by a revert. The schedules stay paused from the
+  # first step until the workloads switch to their new templates.
+  upgrade:
+    - id: pause
+      class: platform-upgrade
+      undo: revert
+      action: pause-runs
+    - id: server
+      class: platform-upgrade
+      undo: revert
+      renders: [rbac.yaml, server.yaml, network-policy.yaml]
+      checks: [server, healthz, canary-task]
+    - id: wrap
+      class: platform-upgrade
+      undo: revert
+      action: wrap-images
+    - id: objects
+      class: platform-upgrade
+      undo: revert
+      action: apply-objects
+    - id: prove
+      class: platform-upgrade
+      undo: revert
+      action: prove-workloads
+    - id: switch
+      class: platform-upgrade
+      undo: revert
+      action: switch-templates
+    - id: clean
+      class: platform-upgrade
+      undo: revert
+      action: remove-old
+  remove:
+    - id: remove
+      class: platform-remove
+      undo: none
+checks:
+  - id: password
+    check:
+      jobComplete: { namespace: "{{ params.namespace }}", name: ax-postgres-password }
+  - id: database
+    check:
+      ready: { kind: StatefulSet, namespace: "{{ params.namespace }}", name: ax-postgres }
+  - id: server
+    check:
+      ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: ax-server }
+  - id: healthz
+    check:
+      http: { namespace: "{{ params.namespace }}", service: ax-server, port: 8080, path: /healthz }
+  - id: canary-task
+    check: canaryTask
+exitRecord:
+  started: started task command
+  succeeded: task command completed successfully
+  failed: task command exited with error

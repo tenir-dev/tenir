@@ -1,0 +1,54 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: clock
+
+# The workspace's tests with their clock a year ahead, every Monday, so that a
+# test whose result depends on the day it runs fails a year before that day
+# comes. A manual run takes the moment as an input. suite/clock.sh says how
+# the clock is moved.
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      at:
+        description: Where the tests' clock starts, as GNU date reads it, such as 2030-01-01
+        required: false
+        default: 1 year
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clock-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ahead:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      registry:
+        image: registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+        ports:
+          - 5000:5000
+    env:
+      TENIR_TEST_REGISTRY: localhost:5000
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      AT: ${{ inputs.at || '1 year' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: libfaketime
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libfaketime
+      - name: The tests, with their clock moved
+        run: suite/clock.sh "${AT}"

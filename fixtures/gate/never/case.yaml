@@ -1,0 +1,10 @@
+# The same patch as allowed-alone, under a charter that says never.
+base: strict
+head: allowed-alone
+author: tenir[bot]
+approvals: [avery]
+passes: false
+expect:
+  - { change: "component lab/agent-substrate reconfigured: rolloutTimeout", outcome: refused, why: authority.platform-patch is never }
+  - { change: changelog lab/20261121t030000-patch added, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml changed, outcome: allowed }

@@ -1,0 +1,6 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agents/bad:1.0
+gpu: 1

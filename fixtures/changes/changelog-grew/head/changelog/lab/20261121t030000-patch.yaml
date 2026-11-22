@@ -1,0 +1,10 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Move the worker image to the patch release
+reason: The pack carries a patch release of the worker image.
+class: platform-patch
+undo: revert
+rule: { field: authority.platform-patch, authority: alone }
+openedAt: 2026-11-21T03:00:00Z
+steps:
+  - { id: worker-image, summary: Pin the new worker image, change: acme/record#20, startedAt: 2026-11-21T03:00:00Z }

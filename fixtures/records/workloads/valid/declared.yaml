@@ -1,0 +1,6 @@
+# What `tenir declare` writes: an image, which may carry a tag, and a team.
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/release-notes-agent:1.4.0

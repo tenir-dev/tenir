@@ -1,0 +1,38 @@
+---
+source: crates/tenir/tests/install.rs
+expression: text
+---
+# Removing Tenir from cluster lab. Tenir keeps the platform; it does not
+# run the work. These commands stop the keeping and leave the work running.
+# Run them in order, with kubectl pointed at the cluster.
+
+# 1. Argo CD stops applying the record. Its applications carry no finalizer,
+#    so the objects they applied stay as they are.
+kubectl -n argocd delete application tenir-system tenir-apps --ignore-not-found
+kubectl -n argocd delete appproject tenir-system tenir-apps --ignore-not-found
+
+# 2. The keeper, its settings, its Secrets and its accounts.
+kubectl delete namespace tenir-system --ignore-not-found
+kubectl delete clusterrolebinding,clusterrole tenir-reader --ignore-not-found
+
+# What stays, and keeps working:
+# - The scheduled runs: each workload's CronJob in its team's runs namespace,
+#   tenir-runs-<team>, with the run driver's account and its access to AX. A run
+#   by hand: kubectl -n tenir-runs-<team> create job <name>-now --from=cronjob/<name>
+# - Agent Substrate, AX, the worker pool and the credential provider's policy,
+#   as the record last rendered them, with one cluster-wide grant:
+#   tenir-agent-substrate-installer, which binds cluster-admin to
+#   tenir-install's agent-substrate-installer for Agent Substrate's install
+#   and upgrade Jobs. Delete it, and the tenir-install namespace, once
+#   nothing will install or upgrade Agent Substrate again.
+# - Argo CD, in argocd, which Tenir installed because the cluster had none. It no
+#   longer applies the record; remove it as Argo CD's own guide says if nothing
+#   else uses it.
+# - The grants the platform gave the keeper's account, tenir-keeper-egress-log
+#   and the trial access in the worker pool's namespace. They name an account
+#   that is gone.
+# - The record repository. Its platform/lab/REBUILD.md rebuilds the
+#   platform on an empty cluster without Tenir.
+#
+# What stops: proofs, repairs, decisions, notifications, drafts and their
+# retirement, and runs on demand with `tenir run`.

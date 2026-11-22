@@ -1,0 +1,34 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: Pack proposal
+description: Propose a pack, so Tenir can install and keep one more component.
+labels: [pack, triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A pack changes what Tenir installs on other people's clusters. Agreeing on its requirements and its upgrade path before it is written saves everyone time. See docs/reference/packs.md.
+  - type: input
+    id: component
+    attributes:
+      label: Component
+      description: The project, its repository and the release you would pin.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why Tenir should keep it
+      description: What workloads need it, and what it replaces or adds to the platform.
+    validations:
+      required: true
+  - type: textarea
+    id: requirements
+    attributes:
+      label: What it needs from the cluster
+      description: Cluster-wide objects, storage, network, images, and the rights its installer needs.
+  - type: textarea
+    id: lifecycle
+    attributes:
+      label: How it is checked, upgraded and removed
+      description: How Tenir can tell it works, how upstream upgrades it, and what an undo looks like.

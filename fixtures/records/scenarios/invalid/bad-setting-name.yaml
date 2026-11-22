@@ -1,0 +1,6 @@
+# expect: settings.max-items | an environment variable name
+kind: Scenario
+version: v1alpha1
+goal: Say hello
+settings: { max-items: "3" }
+check: { exitCode: 0 }

@@ -1,0 +1,7 @@
+# expect: run.finishWithin | must be longer than zero
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agent:1.0
+run: { finishWithin: 0s }

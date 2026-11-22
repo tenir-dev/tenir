@@ -1,0 +1,8 @@
+# Tenir adds a manifest that no source renders. The gate renders the sources, finds a
+# file that is not theirs, and fails, naming it; ops approving does not change that.
+base: lab
+author: tenir[bot]
+approvals: [avery]
+passes: false
+expect:
+  - { change: generated platform/lab/system/extra/debug.yaml added, outcome: allowed, why: "ops: approved by avery" }

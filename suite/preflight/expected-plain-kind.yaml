@@ -1,0 +1,23 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# What tenir preflight must report on a kind cluster of Kubernetes 1.36
+# created without the feature gates and the certificates.k8s.io/v1beta1 API
+# that Agent Substrate's kind script turns on. On 1.36 they are off unless
+# turned on; on 1.37 they are on by default. No registry is given, so the
+# registry is unknown.
+exit: 1
+requirements:
+  agent-substrate/kubernetes-version: met
+  agent-substrate/certificate-apis: not-met
+  agent-substrate/trust-bundle-projection: unknown
+  agent-substrate/node-architecture: met
+  agent-substrate/kernel: met
+  agent-substrate/default-storage-class: met
+  agent-substrate/room: met
+  agent-substrate/snapshot-storage: met
+  ax/default-storage-class: met
+  ax/registry: unknown
+  ax/node-architecture: met
+gitops: none
+platform: []
+unread: []

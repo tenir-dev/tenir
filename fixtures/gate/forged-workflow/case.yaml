@@ -1,0 +1,7 @@
+# A team member adds a workflow that would report tenir/verify by itself.
+base: lab
+author: alice
+approvals: [bob]
+passes: false
+expect:
+  - { change: outside .github/workflows/forged.yml added, outcome: needs, from: [ops], why: a workflow can act on the gate }

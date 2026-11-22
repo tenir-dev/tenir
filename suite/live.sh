@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# The live tests: every test under crates/*/tests that is ignored as live,
+# run against the suite's cluster with its variables set, one log each. The
+# cluster must hold a platform, as it does after the suite's scenarios;
+# suite/acceptance.sh calls this after them. A test that is not given a
+# variable it needs fails, and so does this script.
+#
+# usage: suite/live.sh [<test> ...]      every live test, or those named
+# env:   TENIR_SUITE_WORK and TENIR_SUITE_CLUSTER, as suite/run.sh sets them;
+#        TENIR_SUITE_IMAGE, the Tenir image the cluster's Jobs run (built
+#        from this checkout by suite/cluster/image.sh when not set);
+#        TENIR_SUITE_TENIR, the tenir CLI (this checkout's when not set);
+#        TENIR_LIVE_LOGS, where the logs go (default: the work directory).
+#
+# One live test is not run here: the GitHub host's contract test needs the
+# gate's GitHub app and a record repository (`docs/guides/gate-setup.md`).
+set -euo pipefail
+
+suite="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd "${suite}/.." && pwd)"
+work="${TENIR_SUITE_WORK:-${suite}/.tmp}"
+cluster="${TENIR_SUITE_CLUSTER:-tenir-suite}"
+context="kind-${cluster}"
+registry=localhost:5001
+logs="${TENIR_LIVE_LOGS:-${work}/live}"
+export KUBECONFIG="${work}/kubeconfig"
+mkdir -p "${logs}"
+cd "${root}"
+
+# A Python image, pinned: the workload the run, scenario and engine tests
+# place runs python3. It is python:3.12-slim.
+python_upstream="docker.io/library/python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b"
+
+pids=()
+# shellcheck disable=SC2329 # the trap below calls it
+cleanup() {
+  for pid in "${pids[@]}"; do kill "${pid}" 2>/dev/null || true; done
+  if [[ -n "${record:-}" ]]; then rm -rf "${record}"; fi
+}
+trap cleanup EXIT
+
+# Forwards a local port to a service in the cluster, in the background, and
+# waits until it answers.
+forward() {
+  local namespace=$1 service=$2 local=$3 remote=$4
+  kubectl --context "${context}" -n "${namespace}" port-forward "svc/${service}" "${local}:${remote}" \
+    > "${logs}/.forward-${service}.log" 2>&1 &
+  pids+=("$!")
+  for _ in $(seq 1 50); do
+    if grep -q 'Forwarding from' "${logs}/.forward-${service}.log"; then return 0; fi
+    sleep 0.2
+  done
+  echo "the port-forward to ${namespace}/${service} did not start" >&2
+  cat "${logs}/.forward-${service}.log" >&2
+  return 1
+}
+
+echo "the cluster: ${context}"
+kubectl --context "${context}" get namespace ax-system tenir-system >/dev/null
+
+# The images.
+tenir="${TENIR_SUITE_TENIR:-}"
+if [[ -z "${tenir}" ]]; then
+  cargo build --quiet --locked -p tenir
+  tenir="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)/debug/tenir"
+fi
+image="${TENIR_SUITE_IMAGE:-$("${suite}/cluster/image.sh")}"
+docker build --quiet -t "${registry}/tenir/samples/echo:suite" fixtures/agents/echo >/dev/null
+docker push --quiet "${registry}/tenir/samples/echo:suite" >/dev/null
+echo_image="${registry}/tenir/samples/echo@$(crane digest "${registry}/tenir/samples/echo:suite")"
+crane copy "${python_upstream}" "${registry}/tenir/samples/python:3.12-slim" >/dev/null
+python_image="${registry}/tenir/samples/python@${python_upstream#*@}"
+pinned="$(sed -n 's/^  runnerLayer: //p' packs/ax/pack.yaml)"
+tagged="${pinned%@*}"
+runner="${registry}/tenir/ax-runner-layer:${tagged##*:}@${pinned#*@}"
+[[ "$(crane digest "${runner%@*}")" == "${pinned#*@}" ]] \
+  || { echo "the runner layer ${pinned} is not in ${registry}/tenir: run the suite's scenarios first" >&2; exit 1; }
+# The wrapped image, and the original it was made from: the Python image
+# for this machine's architecture, pinned, as the record names it.
+made="$("${tenir}" wrap --runner "${runner}" --to "${registry}/tenir" --json "${python_image}")"
+wrapped="$(jq -r .wrapped <<<"${made}")"
+python_image="$(jq -r .original <<<"${made}")"
+echo "the Tenir image: ${image}"
+echo "the Python image: ${python_image}, wrapped as ${wrapped}"
+echo "the echo image: ${echo_image}"
+
+# AX, and the record the cluster was built from.
+forward ax-system ax-server 18080 8080
+ax="http://127.0.0.1:18080"
+forward tenir-suite git-server 23231 23231
+record="$(mktemp -d)"
+GIT_SSH_COMMAND="ssh -i ${work}/git-admin -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" \
+  git clone --quiet "ssh://git@127.0.0.1:23231/record.git" "${record}/record"
+platforms=("${record}"/record/platform/*/platform.yaml)
+record_cluster="$(basename "$(dirname "${platforms[0]}")")"
+echo "the record: cluster ${record_cluster} at $(git -C "${record}/record" rev-parse --short HEAD)"
+
+cluster_env=(TENIR_TEST_KUBECONFIG="${KUBECONFIG}" TENIR_TEST_CONTEXT="${context}")
+wrap_env=(TENIR_TEST_REGISTRY_PATH="${registry}/tenir" TENIR_TEST_WRAP_ENDPOINT="${registry}=http://kind-registry:5000")
+placed_env=(TENIR_TEST_AX="${ax}" TENIR_TEST_TENIR_IMAGE="${image}"
+  TENIR_TEST_WRAPPED_IMAGE="${wrapped}" TENIR_TEST_WORKLOAD_IMAGE="${python_image}")
+
+# Each live test, the crate and file it is in, and its variables.
+tests=(
+  "registry|tenir-oci|registry|TENIR_TEST_REGISTRY=${registry}"
+  "inspect|tenir-oci|inspect|TENIR_TEST_REGISTRY=${registry}"
+  "wrap|tenir-oci|wrap|TENIR_TEST_REGISTRY=${registry}"
+  "writer|tenir-cluster|writer|TENIR_TEST_KUBECONFIG=${KUBECONFIG}"
+  "ax|tenir-ax|live|TENIR_TEST_AX=${ax}"
+  "substrate|tenir-substrate|live|TENIR_TEST_AX=${ax} TENIR_TEST_KUBECONFIG=${KUBECONFIG}"
+  "platform|tenir-keeper|live|${cluster_env[*]} TENIR_TEST_AX=${ax} TENIR_TEST_RECORD=${record}/record TENIR_TEST_CLUSTER=${record_cluster}"
+  "ax_sync|tenir-keeper|ax_sync_live|TENIR_TEST_AX=${ax}"
+  "run|tenir-keeper|run_live|${cluster_env[*]} TENIR_TEST_AX=${ax}"
+  "scenario|tenir-keeper|scenario_live|${cluster_env[*]} ${placed_env[*]}"
+  "scenario_command|tenir-keeper|scenario_command_live|${cluster_env[*]} TENIR_TEST_TENIR_IMAGE=${image}"
+  "runs|tenir-keeper|runs_live|${cluster_env[*]} ${placed_env[*]}"
+  "run_checks|tenir-keeper|run_checks_live|${cluster_env[*]} ${placed_env[*]}"
+  "run_room|tenir-keeper|run_room_live|${cluster_env[*]} ${placed_env[*]}"
+  "schedule|tenir-keeper|schedule_live|${cluster_env[*]} ${placed_env[*]}"
+  "wrap_job|tenir-keeper|wrap_job|${cluster_env[*]} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_WRAP_IMAGE=${python_image} TENIR_TEST_WRAP_RUNNER=${runner} TENIR_TEST_WRAP_TO=${registry}/tenir ${wrap_env[*]}"
+  "accept|tenir-keeper|accept_live|${cluster_env[*]} TENIR_TEST_AX=${ax} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_WORKLOAD_IMAGE=${echo_image} ${wrap_env[*]}"
+  "trial|tenir-keeper|trial_live|${cluster_env[*]} TENIR_TEST_AX=${ax} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_TRIAL_IMAGE=${echo_image} ${wrap_env[*]}"
+  "engine|tenir-keeper|engine_live|${cluster_env[*]} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_WORKLOAD_IMAGE=${python_image}"
+)
+
+# Several tests make and remove the same namespaces, such as a team's runs
+# namespace, so each starts once no namespace is still being removed. A
+# namespace being removed has its deletion time at once, and its phase only
+# when the namespace controller gets to it.
+settled() {
+  local removing
+  for _ in $(seq 1 90); do
+    removing="$(kubectl --context "${context}" get namespaces \
+      -o jsonpath='{range .items[?(@.metadata.deletionTimestamp)]}{.metadata.name}{" "}{end}')"
+    if [[ -z "${removing}" ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "namespaces are still being removed after three minutes" >&2
+  return 1
+}
+
+status=0
+for entry in "${tests[@]}"; do
+  IFS='|' read -r name crate file vars <<<"${entry}"
+  if [[ $# -gt 0 ]] && ! printf '%s\n' "$@" | grep -qx "${name}"; then
+    continue
+  fi
+  settled
+  # shellcheck disable=SC2086 # vars is a list of NAME=value words without spaces
+  if env ${vars} cargo test --locked -p "${crate}" --test "${file}" -- --ignored --nocapture --test-threads 1 \
+    > "${logs}/${name}.log" 2>&1; then
+    echo "PASS live ${name} (${crate} tests/${file}.rs)"
+  else
+    echo "FAIL live ${name} (${crate} tests/${file}.rs): $(grep -m1 -E 'panicked|error' "${logs}/${name}.log" || tail -n1 "${logs}/${name}.log")"
+    status=1
+  fi
+done
+echo "NOT RUN live contract (tenir-githost tests/contract.rs): it needs the gate's GitHub app and a record repository (docs/guides/gate-setup.md)"
+echo "the logs: ${logs}"
+exit "${status}"

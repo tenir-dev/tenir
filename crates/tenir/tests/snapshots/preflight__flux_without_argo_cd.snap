@@ -1,0 +1,6 @@
+---
+source: crates/tenir/tests/preflight.rs
+expression: gitops
+---
+GitOps engine: flux v1.6.2 in flux-system (1 of 1 workloads ready)
+  Tenir drives Argo CD only for now. Options: install Argo CD next to Flux for the paths Tenir writes, or wait for a Flux adapter.

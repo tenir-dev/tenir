@@ -1,0 +1,399 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Each action, from the record and the person: the charter decides first
+//! whether the person may take it, so that a refused action opens no pull
+//! request, and then the change is the one the CLI's command makes.
+
+use anyhow::{Context, anyhow, bail};
+use tenir_githost::NewChange;
+use tenir_record::charter::Charter;
+use tenir_record::decision::{Answer, Crew, Decision};
+use tenir_record::parse::from_yaml;
+use tenir_record::values::{Login, Timestamp, WorkloadRef};
+use tenir_record::workload::{Completeness, Workload};
+use tenir_record::{Name, Snapshot};
+
+use crate::Refused;
+
+/// The longest workload name a declaration takes from an image.
+const MAX_NAME: usize = 40;
+
+/// The record's one charter.
+pub fn charter(record: &Snapshot) -> anyhow::Result<&Charter> {
+    let mut charters = record.charters.values();
+    match (charters.next(), charters.next()) {
+        (Some(charter), None) => Ok(charter),
+        _ => bail!(
+            "the record holds {} charters, and an action needs one",
+            record.charters.len()
+        ),
+    }
+}
+
+/// Whether the charter names the person in the crew.
+pub fn member(charter: &Charter, crew: &Crew, login: &Login) -> bool {
+    match crew {
+        Crew::Ops => charter.people.ops.iter().any(|l| l == login),
+        Crew::Team(team) => charter
+            .people
+            .teams
+            .get(team)
+            .is_some_and(|members| members.iter().any(|l| l == login)),
+    }
+}
+
+fn may(charter: &Charter, crew: &Crew, login: &Login, what: &str) -> Result<(), Refused> {
+    if member(charter, crew, login) {
+        Ok(())
+    } else {
+        Err(Refused {
+            login: login.to_string(),
+            what: what.to_owned(),
+            crew: crew.to_string(),
+        })
+    }
+}
+
+/// The workload's name from the image's: its last path segment, without the
+/// tag or digest, as a name.
+pub fn name_of(image: &str) -> anyhow::Result<Name> {
+    let repository = image.split('@').next().unwrap_or(image);
+    let last = repository.rsplit('/').next().unwrap_or(repository);
+    let last = last.split(':').next().unwrap_or(last);
+    let mut name: String = last
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() { c } else { '-' }
+        })
+        .collect();
+    name.truncate(MAX_NAME);
+    let name = name.trim_matches('-').to_owned();
+    Name::new(name.clone()).map_err(|e| anyhow!("{name:?} from {image}: {e}; give --name"))
+}
+
+/// Declare: what the owner points at, and nothing Tenir drafts.
+pub fn declare(
+    record: &Snapshot,
+    login: &Login,
+    image: &str,
+    team: &Name,
+    name: &Name,
+) -> anyhow::Result<NewChange> {
+    may(
+        charter(record)?,
+        &Crew::Team(team.clone()),
+        login,
+        &format!("declare {team}/{name}"),
+    )?;
+    declaration(image, team, name)
+}
+
+/// The declaration itself, as `tenir declare --dry-run` shows it.
+pub fn declaration(image: &str, team: &Name, name: &Name) -> anyhow::Result<NewChange> {
+    let text = format!(
+        "# Declared with tenir declare. Tenir drafts the rest of this file in this pull request.\nkind: Workload\nversion: v1alpha1\ntype: task\nteam: {team}\nimage: {image}\n"
+    );
+    let workload: Workload = from_yaml(&text).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        anyhow!("the workload file would not read: {}", lines.join("; "))
+    })?;
+    debug_assert_eq!(workload.completeness(0), Completeness::Declared);
+    Ok(NewChange {
+        branch: format!("declare/{team}/{name}"),
+        title: format!("Declare {team}/{name}"),
+        body: format!(
+            "Declared with `tenir declare` from `{image}`. Tenir inspects the image, wraps it, runs it once and pushes the completed workload file here."
+        ),
+        files: [(
+            format!("workloads/{team}/{name}/workload.yaml"),
+            Some(text.into_bytes()),
+        )]
+        .into(),
+    })
+}
+
+/// Accept: whether the person may accept a declaration of the workload. The
+/// acceptance itself is merging the declaration's pull request.
+pub fn accept(record: &Snapshot, login: &Login, workload: &WorkloadRef) -> anyhow::Result<()> {
+    may(
+        charter(record)?,
+        &Crew::Team(workload.team.clone()),
+        login,
+        &format!("accept {workload}"),
+    )?;
+    Ok(())
+}
+
+/// Decide: the decision with the answer, for the crew that owns it.
+pub fn decide(
+    record: &Snapshot,
+    login: &Login,
+    id: &str,
+    option: &str,
+    at: Timestamp,
+) -> anyhow::Result<NewChange> {
+    let path = format!("decisions/{id}.yaml");
+    let text = record
+        .files
+        .get(&path)
+        .with_context(|| format!("{path} is not on main"))?;
+    let mut decision: Decision = from_yaml(&String::from_utf8_lossy(text)).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        anyhow!("{path} does not read: {}", lines.join("; "))
+    })?;
+    may(
+        charter(record)?,
+        &decision.owner,
+        login,
+        &format!("answer {id}"),
+    )?;
+    if let Some(answer) = &decision.answer {
+        bail!(
+            "{id} is answered already: {} by {}",
+            answer.option,
+            answer.by
+        );
+    }
+    let Some(chosen) = decision.options.iter().find(|o| o.id.as_str() == option) else {
+        let options: Vec<&str> = decision.options.iter().map(|o| o.id.as_str()).collect();
+        bail!("{id} has no option {option}; it has {}", options.join(", "));
+    };
+    let summary = chosen.summary.clone();
+    decision.answer = Some(Answer {
+        option: Name::new(option).map_err(|e| anyhow!("{e}"))?,
+        by: login.clone(),
+        at,
+    });
+    let yaml = serde_saphyr::to_string(&decision).context("writing the answer")?;
+    Ok(NewChange {
+        branch: format!("decide/{id}/{login}"),
+        title: format!("Decide {id}: {option}"),
+        body: format!(
+            "{login} answers \"{}\": {option}, {summary}",
+            decision.question
+        ),
+        files: [(path, Some(yaml.into_bytes()))].into(),
+    })
+}
+
+/// What a pin keeps.
+#[derive(Debug, Clone)]
+pub struct PinTo {
+    pub component: String,
+    pub version: String,
+    pub until: Option<String>,
+    pub reason: Option<String>,
+}
+
+fn parsed(text: &str) -> anyhow::Result<Charter> {
+    from_yaml(text).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        anyhow!("the charter would not read: {}", lines.join("; "))
+    })
+}
+
+/// The charter's text with its state set.
+pub fn with_state(text: &str, state: &str) -> anyhow::Result<String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if let Some(line) = lines.iter_mut().find(|l| l.starts_with("state:")) {
+        *line = format!("state: {state}");
+    } else {
+        let after = lines
+            .iter()
+            .position(|l| l.starts_with("cluster:"))
+            .context("the charter names no cluster")?;
+        lines.insert(after + 1, format!("state: {state}"));
+    }
+    Ok(lines.join("\n") + "\n")
+}
+
+/// The charter's text with a pin for the component added.
+pub fn with_pin(text: &str, pin: &PinTo) -> anyhow::Result<String> {
+    let charter: Charter = parsed(text)?;
+    if charter
+        .pins
+        .iter()
+        .any(|p| p.component.as_str() == pin.component)
+    {
+        bail!(
+            "{} is pinned already; release that pin in the charter first",
+            pin.component
+        );
+    }
+    let mut fields = vec![
+        format!("component: {}", pin.component),
+        format!("version: {}", serde_json::to_string(&pin.version)?),
+    ];
+    if let Some(until) = &pin.until {
+        fields.push(format!("until: {until}"));
+    }
+    if let Some(reason) = &pin.reason {
+        fields.push(format!("reason: {}", serde_json::to_string(reason)?));
+    }
+    let entry = format!("  - {{ {} }}", fields.join(", "));
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    match lines.iter().position(|l| l.trim_end() == "pins:") {
+        Some(at) => lines.insert(at + 1, entry),
+        None => {
+            lines.push("pins:".into());
+            lines.push(entry);
+        }
+    }
+    Ok(lines.join("\n") + "\n")
+}
+
+/// A branch of its own for each change a person opens: the same kind of
+/// action again, while the first waits or after it merged, is a pull
+/// request of its own.
+fn own_branch(kind: &str) -> String {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{kind}/{:x}{:08x}", at.as_secs(), at.subsec_nanos())
+}
+
+/// A change to the cluster's charter, which only ops make.
+fn charter_change(
+    record: &Snapshot,
+    login: &Login,
+    branch: &str,
+    title: String,
+    edit: &dyn Fn(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<NewChange> {
+    let charter = charter(record)?;
+    may(charter, &Crew::Ops, login, &title.to_lowercase())?;
+    let path = format!("charter/{}.yaml", charter.cluster);
+    let text = record
+        .files
+        .get(&path)
+        .with_context(|| format!("{path} is not on main"))?;
+    let changed = edit(&String::from_utf8_lossy(text))?;
+    parsed(&changed)?;
+    Ok(NewChange {
+        branch: own_branch(&format!("{branch}/{login}")),
+        title: title.clone(),
+        body: format!(
+            "{login} changes the charter of {}: {title}.",
+            charter.cluster
+        ),
+        files: [(path, Some(changed.into_bytes()))].into(),
+    })
+}
+
+/// Pin a component at a version.
+pub fn pin(record: &Snapshot, login: &Login, pin: &PinTo) -> anyhow::Result<NewChange> {
+    let until = pin
+        .until
+        .as_ref()
+        .map(|u| format!(" until {u}"))
+        .unwrap_or_default();
+    charter_change(
+        record,
+        login,
+        &format!("pin/{}", pin.component),
+        format!("Pin {} at {}{until}", pin.component, pin.version),
+        &|text| with_pin(text, pin),
+    )
+}
+
+/// Hold the cluster: Tenir makes no change until it is released.
+pub fn hold(record: &Snapshot, login: &Login) -> anyhow::Result<NewChange> {
+    let cluster = charter(record)?.cluster.clone();
+    charter_change(record, login, "hold", format!("Hold {cluster}"), &|text| {
+        with_state(text, "held")
+    })
+}
+
+/// Release a held cluster.
+pub fn release(record: &Snapshot, login: &Login) -> anyhow::Result<NewChange> {
+    let cluster = charter(record)?.cluster.clone();
+    charter_change(
+        record,
+        login,
+        "release",
+        format!("Release {cluster}"),
+        &|text| with_state(text, "active"),
+    )
+}
+
+/// Retire a workload: its files go, in its team member's name.
+pub fn retire(
+    record: &Snapshot,
+    login: &Login,
+    workload: &WorkloadRef,
+) -> anyhow::Result<NewChange> {
+    may(
+        charter(record)?,
+        &Crew::Team(workload.team.clone()),
+        login,
+        &format!("retire {workload}"),
+    )?;
+    let dir = format!("workloads/{}/{}/", workload.team, workload.name);
+    let paths: Vec<String> = record
+        .files
+        .keys()
+        .filter(|p| p.starts_with(&dir))
+        .cloned()
+        .collect();
+    if paths.is_empty() {
+        bail!("{workload} has no files on main");
+    }
+    Ok(NewChange {
+        branch: format!("retire/{}/{}/{login}", workload.team, workload.name),
+        title: format!("Retire {workload}"),
+        body: format!(
+            "{login} retires {workload}: Tenir takes it off the platform once this merges."
+        ),
+        files: paths.into_iter().map(|p| (p, None)).collect(),
+    })
+}
+
+/// A new version of a kept workload: its image, in its team member's name.
+/// Tenir proves it beside the running version before it runs.
+pub fn new_version(
+    record: &Snapshot,
+    login: &Login,
+    workload: &WorkloadRef,
+    image: &str,
+) -> anyhow::Result<NewChange> {
+    may(
+        charter(record)?,
+        &Crew::Team(workload.team.clone()),
+        login,
+        &format!("change {workload}"),
+    )?;
+    let path = format!(
+        "workloads/{}/{}/workload.yaml",
+        workload.team, workload.name
+    );
+    let text = record
+        .files
+        .get(&path)
+        .with_context(|| format!("{path} is not on main"))?;
+    // The owner's file stays as they wrote it, but for its image.
+    let text = String::from_utf8_lossy(text);
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let line = lines
+        .iter_mut()
+        .find(|l| l.starts_with("image:"))
+        .with_context(|| format!("{path} names no image"))?;
+    *line = format!("image: {image}");
+    let changed = lines.join("\n") + "\n";
+    let _: Workload = from_yaml(&changed).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        anyhow!("the workload file would not read: {}", lines.join("; "))
+    })?;
+    Ok(NewChange {
+        branch: own_branch(&format!(
+            "version/{}/{}/{login}",
+            workload.team, workload.name
+        )),
+        title: format!("A new version of {workload}"),
+        body: format!(
+            "{login} moves {workload} to `{image}`. Tenir proves it beside the running version first."
+        ),
+        files: [(path, Some(changed.into_bytes()))].into(),
+    })
+}

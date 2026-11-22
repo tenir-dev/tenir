@@ -1,0 +1,150 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The Git host, as the keeper uses it: the record's head, pull requests,
+//! the gate's result and the approvals on them, merging, comments. Two
+//! hosts: GitHub, and a local one for the suite.
+
+pub mod github;
+pub mod local;
+pub mod repo;
+
+use std::collections::BTreeMap;
+use std::future::Future;
+
+use serde::{Deserialize, Serialize};
+use tenir_record::RecordPath;
+
+/// A commit of the record repository, in full.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Revision(pub String);
+
+/// The files a change writes, by path; `None` deletes the file.
+pub type Files = BTreeMap<String, Option<Vec<u8>>>;
+
+/// A change to open: a branch from the main branch, one commit, a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewChange {
+    pub branch: String,
+    pub title: String,
+    pub body: String,
+    pub files: Files,
+}
+
+/// A comment on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    /// The login of who wrote it.
+    pub author: String,
+    pub body: String,
+}
+
+/// An open or closed pull request.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ChangeRef {
+    pub number: u64,
+    pub branch: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Open,
+    Merged,
+    /// Closed without a merge: declined.
+    Closed,
+}
+
+/// The gate's result on a change's head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", tag = "result")]
+pub enum Gate {
+    Pending,
+    Passed,
+    Failed { summary: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeStatus {
+    pub change: ChangeRef,
+    pub title: String,
+    /// The login that opened it.
+    pub author: String,
+    pub state: State,
+    pub head: Revision,
+    pub gate: Gate,
+    /// The logins that approved the change's head.
+    pub approvals: Vec<String>,
+    /// The paths the change touches.
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// `args` is the git subcommand alone, never its arguments.
+    #[error("git {args}: {message}")]
+    Git { args: String, message: String },
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("pull request #{0} does not exist")]
+    NoSuchChange(u64),
+    #[error("pull request #{number} cannot be merged: {why}")]
+    NotMergeable { number: u64, why: String },
+    #[error("{0}")]
+    Host(String),
+}
+
+pub trait GitHost {
+    /// The main branch's head.
+    fn head(&self) -> impl Future<Output = Result<Revision, Error>> + Send;
+    /// Opens a pull request from a new branch with one commit.
+    fn open_change(
+        &self,
+        change: NewChange,
+    ) -> impl Future<Output = Result<ChangeRef, Error>> + Send;
+    /// Adds a commit to a pull request's branch.
+    fn push_to_change(
+        &self,
+        change: &ChangeRef,
+        files: Files,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+    fn change(
+        &self,
+        change: &ChangeRef,
+    ) -> impl Future<Output = Result<ChangeStatus, Error>> + Send;
+    /// The latest pull request from `branch`, open, merged or closed.
+    fn find_change(
+        &self,
+        branch: &str,
+    ) -> impl Future<Output = Result<Option<ChangeStatus>, Error>> + Send;
+    /// Whether the host has `branch`, with a pull request or without.
+    fn has_branch(&self, branch: &str) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Deletes `branch` on the host.
+    fn delete_branch(&self, branch: &str) -> impl Future<Output = Result<(), Error>> + Send;
+    /// The open pull requests that touch a path under `under`.
+    fn open_changes(
+        &self,
+        under: &RecordPath,
+    ) -> impl Future<Output = Result<Vec<ChangeStatus>, Error>> + Send;
+    /// Every open pull request.
+    fn all_open_changes(&self) -> impl Future<Output = Result<Vec<ChangeStatus>, Error>> + Send;
+    /// The comments on a pull request, oldest first, each with who wrote it.
+    fn comments(
+        &self,
+        change: &ChangeRef,
+    ) -> impl Future<Output = Result<Vec<Comment>, Error>> + Send;
+    /// Merges a pull request whose gate has passed.
+    fn merge(&self, change: &ChangeRef) -> impl Future<Output = Result<Revision, Error>> + Send;
+    fn comment(
+        &self,
+        change: &ChangeRef,
+        body: &str,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
+/// Whether `path` lies under the record path `under`: a file itself, or
+/// anything under a directory.
+pub fn is_under(path: &str, under: &RecordPath) -> bool {
+    let prefix = under.to_string();
+    path == prefix || path.starts_with(&format!("{}/", prefix.trim_end_matches('/')))
+}

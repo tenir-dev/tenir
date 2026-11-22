@@ -1,0 +1,32 @@
+# The platform after a full build.
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.1.0
+components:
+  - name: argo-cd
+    pack: argo-cd
+    version: v3.2.1
+    reason: The cluster had no GitOps engine.
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.0
+    parameters:
+      storageClass: standard
+      snapshotBucket: ate-snapshots
+      credentialProvider: true
+    reason: Tasks run in gVisor sandboxes on Agent Substrate.
+    workloads: [growth/release-notes]
+  - name: worker-pool
+    pack: worker-pool
+    version: v1.0.0
+    parameters: { replicas: 4 }
+    reason: Up to three growth runs at once, plus one for trials and checks.
+    workloads: [growth/release-notes]
+  - name: ax
+    pack: ax
+    version: 68877621f9e2
+    parameters: { storageClass: standard }
+    reason: Tasks are AX tasks.
+    workloads: [growth/release-notes]
+    pin: { version: 68877621f9e2, until: 2027-01-31 }

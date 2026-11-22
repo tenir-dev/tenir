@@ -1,0 +1,19 @@
+# Tenir places release-notes with an image its accepted file does not name.
+# Tenir may place what was accepted alone, so this is an error, whoever approves.
+base: built
+author: tenir[bot]
+approvals: [avery]
+passes: false
+expect:
+  - { change: "workload growth/release-notes placed on lab, with its new team", outcome: allowed, class: team, why: "ops: approved by avery" }
+  - { change: "workload growth/triage placed on lab, with its new team", outcome: allowed, class: team, why: "ops: approved by avery" }
+  - { change: generated platform/lab/REBUILD.md changed, outcome: allowed }
+  - { change: generated platform/lab/apps/growth/release-notes.yaml added, outcome: allowed }
+  - { change: generated platform/lab/apps/growth/triage.yaml added, outcome: allowed }
+  - { change: generated platform/lab/ax/gateways/growth-release-notes.yaml added, outcome: allowed }
+  - { change: generated platform/lab/ax/gateways/growth-triage.yaml added, outcome: allowed }
+  - { change: generated platform/lab/ax/workspaces/growth-release-notes.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-credentials/policy.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-credentials/restart.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-runs-growth/runs.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-runs-growth/workers.yaml added, outcome: allowed }

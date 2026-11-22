@@ -1,0 +1,22 @@
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams:
+    growth: [alice, bob]
+mayRun:
+  - { type: task, sandbox: gvisor }
+allocations:
+  growth: { cpu: "4", memory: 8Gi, atOnce: 3 }
+authority:
+  workload-same-version: never
+  platform-patch: never
+  platform-upgrade: never
+  platform-install: never
+  platform-swap: never
+  platform-remove: never
+  reach: never
+  allocation: never
+  team: never

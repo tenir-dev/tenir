@@ -1,0 +1,7 @@
+# This release runs tasks only.
+# expect: type | unknown variant `service`
+kind: Workload
+version: v1alpha1
+type: service
+team: growth
+image: ghcr.io/acme/agent:1.0

@@ -1,0 +1,10 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/tenir-dev/tenir/security/advisories/new
+    about: Report a vulnerability privately. Never in a public issue.
+  - name: Documentation
+    url: https://github.com/tenir-dev/tenir/tree/main/docs
+    about: The quickstart, concepts, guides and references.

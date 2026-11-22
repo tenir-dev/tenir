@@ -1,0 +1,11 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Install AX
+reason: growth/release-notes runs as an AX task.
+class: platform-install
+undo: revert
+rule: { field: authority.platform-install, authority: ask }
+workloads: [growth/release-notes]
+openedAt: 2026-11-21T09:00:00Z
+steps:
+  - { id: ax, summary: "AX: PostgreSQL, the server and its network policy", startedAt: 2026-11-21T09:00:00Z }

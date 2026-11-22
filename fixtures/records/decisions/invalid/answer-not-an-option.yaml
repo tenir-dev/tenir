@@ -1,0 +1,13 @@
+# expect: answer.option | maybe is not one of the options
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: ops
+cause: reach/growth/x/hosts.example.com
+question: Allow hosts.example.com?
+options:
+  - { id: allow-host, summary: Allow it., cost: Every growth workload may reach it. }
+  - { id: refuse, summary: Refuse it., cost: The run keeps failing. }
+fallback: Calls are refused.
+openedAt: 2026-11-20T07:00:03Z
+answer: { option: maybe, by: avery, at: 2026-11-20T09:12:00Z }

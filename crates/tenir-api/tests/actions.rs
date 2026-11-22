@@ -1,0 +1,290 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Every action asks the charter first: one by someone the charter does not
+//! name is refused before any pull request is opened. Each makes the pull
+//! request that the CLI's command makes.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use tempfile::TempDir;
+use tenir_api::actions::{self, PinTo};
+use tenir_api::{Refused, host};
+use tenir_githost::local::LocalHost;
+use tenir_githost::repo::Identity;
+use tenir_githost::{Gate, GitHost};
+use tenir_record::values::{Login, Timestamp, WorkloadRef};
+use tenir_record::{Name, Snapshot};
+
+fn files() -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(relative, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/lab");
+    let mut files = BTreeMap::new();
+    walk(&root, &root, &mut files);
+    files
+}
+
+fn record() -> Snapshot {
+    let (record, errors) = Snapshot::from_files(files());
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
+fn login(name: &str) -> Login {
+    Login::parse(name).unwrap()
+}
+
+#[test]
+fn an_action_the_charter_does_not_allow_is_refused_first() {
+    let record = record();
+    let carol = login("carol");
+    let alice = login("alice");
+    let notes = WorkloadRef::parse("growth/release-notes").unwrap();
+    let growth = Name::new("growth").unwrap();
+    let at = Timestamp::parse("2026-11-20T08:00:00Z").unwrap();
+    let pin = PinTo {
+        component: "ax".into(),
+        version: "68877621f9e2".into(),
+        until: None,
+        reason: None,
+    };
+    let refusals: Vec<(&str, anyhow::Result<()>)> = vec![
+        (
+            "declare",
+            actions::declare(
+                &record,
+                &carol,
+                "ghcr.io/acme/notes:1",
+                &growth,
+                &Name::new("notes").unwrap(),
+            )
+            .map(drop),
+        ),
+        ("accept", actions::accept(&record, &carol, &notes)),
+        (
+            "decide",
+            actions::decide(
+                &record,
+                &carol,
+                "20261120-growth-memory",
+                "raise-allocation",
+                at,
+            )
+            .map(drop),
+        ),
+        ("pin", actions::pin(&record, &alice, &pin).map(drop)),
+        ("hold", actions::hold(&record, &alice).map(drop)),
+        ("release", actions::release(&record, &carol).map(drop)),
+        ("retire", actions::retire(&record, &carol, &notes).map(drop)),
+        (
+            "a new version",
+            actions::new_version(&record, &carol, &notes, "ghcr.io/acme/notes@sha256:aaaa")
+                .map(drop),
+        ),
+    ];
+    for (what, found) in refusals {
+        let error = found.expect_err(what);
+        assert!(
+            error.downcast_ref::<Refused>().is_some(),
+            "{what}: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn each_action_makes_the_pull_request_the_cli_made() {
+    let record = record();
+    let alice = login("alice");
+    let ops = login("avery");
+    let notes = WorkloadRef::parse("growth/release-notes").unwrap();
+    let growth = Name::new("growth").unwrap();
+    let declared = actions::declare(
+        &record,
+        &alice,
+        "ghcr.io/acme/notes:1",
+        &growth,
+        &actions::name_of("ghcr.io/acme/notes:1").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(declared.branch, "declare/growth/notes");
+    assert_eq!(declared.title, "Declare growth/notes");
+    assert!(
+        declared
+            .files
+            .contains_key("workloads/growth/notes/workload.yaml")
+    );
+    let decided = actions::decide(
+        &record,
+        &alice,
+        "20261120-growth-memory",
+        "raise-allocation",
+        Timestamp::parse("2026-11-20T08:00:00Z").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decided.branch, "decide/20261120-growth-memory/alice");
+    assert_eq!(
+        decided.title,
+        "Decide 20261120-growth-memory: raise-allocation"
+    );
+    let held = actions::hold(&record, &ops).unwrap();
+    // A branch of its own: the kind, the person, then when.
+    assert!(held.branch.starts_with("hold/avery/"), "{}", held.branch);
+    assert_eq!(held.title, "Hold lab");
+    let text = String::from_utf8(held.files["charter/lab.yaml"].clone().unwrap()).unwrap();
+    assert!(text.contains("state: held"));
+    let pinned = actions::pin(
+        &record,
+        &ops,
+        &PinTo {
+            component: "ax".into(),
+            version: "68877621f9e2".into(),
+            until: Some("2027-01-31".into()),
+            reason: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(pinned.title, "Pin ax at 68877621f9e2 until 2027-01-31");
+    let retired = actions::retire(&record, &alice, &notes).unwrap();
+    assert_eq!(retired.branch, "retire/growth/release-notes/alice");
+    assert!(
+        retired.files.values().all(Option::is_none),
+        "a retirement deletes"
+    );
+    let version = actions::new_version(&record, &alice, &notes, "ghcr.io/acme/notes@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+    let text = String::from_utf8(
+        version.files["workloads/growth/release-notes/workload.yaml"]
+            .clone()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        text.contains("image: ghcr.io/acme/notes@sha256:bbbb"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_action_opens_nothing_and_an_allowed_one_merges_on_the_local_host() {
+    let dir = TempDir::new().unwrap();
+    let files = files().into_iter().map(|(k, v)| (k, Some(v))).collect();
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let record = host::local_record(&host).await.unwrap();
+    let notes = WorkloadRef::parse("growth/release-notes").unwrap();
+    assert!(actions::retire(&record, &login("carol"), &notes).is_err());
+    assert!(
+        host.all_open_changes().await.unwrap().is_empty(),
+        "nothing opened"
+    );
+    let change = actions::retire(&record, &login("alice"), &notes).unwrap();
+    let opened = host::open_local(&host, "alice", change).await.unwrap();
+    assert!(opened.merged);
+    let after = host::local_record(&host).await.unwrap();
+    assert!(after.workload("growth", "release-notes").is_none());
+}
+
+/// A person's second action of a kind opens a pull request of its own: ops
+/// hold the cluster, release it, and hold it again.
+#[tokio::test]
+async fn a_second_action_of_the_same_kind_opens_its_own_pull_request() {
+    let dir = TempDir::new().unwrap();
+    let files = files().into_iter().map(|(k, v)| (k, Some(v))).collect();
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let ops = login("avery");
+    for step in ["hold", "release", "hold again"] {
+        let record = host::local_record(&host).await.unwrap();
+        let change = if step == "release" {
+            actions::release(&record, &ops)
+        } else {
+            actions::hold(&record, &ops)
+        }
+        .unwrap();
+        let opened = host::open_local(&host, "avery", change).await;
+        assert!(
+            opened.as_ref().is_ok_and(|o| o.merged),
+            "{step}: {opened:?}"
+        );
+    }
+    let after = host::local_record(&host).await.unwrap();
+    assert!(after.charters[&Name::new("lab").unwrap()].is_held());
+}
+
+/// Two actions of one kind by one person, the first still waiting for its
+/// gate, are two pull requests: the second does not rewrite the first.
+#[tokio::test]
+async fn a_second_action_leaves_the_first_pull_request_as_it_was() {
+    let dir = TempDir::new().unwrap();
+    let files = files().into_iter().map(|(k, v)| (k, Some(v))).collect();
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Pending),
+    )
+    .unwrap();
+    let ops = login("avery");
+    let record = host::local_record(&host).await.unwrap();
+    let pin = |version: &str| PinTo {
+        component: "ax".into(),
+        version: version.into(),
+        until: None,
+        reason: None,
+    };
+    let first = host
+        .open_change_as(
+            actions::pin(&record, &ops, &pin("68877621f9e2")).unwrap(),
+            "avery",
+        )
+        .unwrap();
+    let head = host.change(&first).await.unwrap().head;
+    let second = host
+        .open_change_as(
+            actions::pin(&record, &ops, &pin("1a2b3c4d5e6f")).unwrap(),
+            "avery",
+        )
+        .unwrap();
+    assert_ne!(first.branch, second.branch, "each has its own branch");
+    assert_eq!(
+        host.change(&first).await.unwrap().head,
+        head,
+        "the first is as its reviewers saw it"
+    );
+}

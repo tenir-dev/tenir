@@ -1,0 +1,831 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whether a cluster meets a pack's requirements.
+//!
+//! Every requirement is met, not met or unknown, and the reason says why. A
+//! fact that could not be read makes its requirements unknown, never met.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::Serialize;
+use tenir_record::name::Name;
+
+use crate::model::{Architecture, Check, KernelVersion, MinorVersion, Pack};
+
+/// What preflight saw. `None` means the fact could not be read.
+#[derive(Debug, Clone, Default)]
+pub struct Observations {
+    /// The API server's version, as `/version` gives it.
+    pub kubernetes: Option<ServerVersion>,
+    /// The resources the API server serves, by API group, in any version.
+    pub api_resources: Option<BTreeMap<String, BTreeSet<String>>>,
+    pub nodes: Option<Vec<Node>>,
+    pub storage_classes: Option<Vec<StorageClass>>,
+    /// The nodes' allocatable CPU and memory, and what pods already request.
+    pub capacity: Option<Capacity>,
+    pub provider: Option<Provider>,
+    /// The registry probe's result for the charter's registry.
+    pub registry: Option<RegistryAccess>,
+    /// Where the installer's settings say snapshots go.
+    pub snapshot_storage: SnapshotStore,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerVersion {
+    pub major: u32,
+    pub minor: u32,
+    /// `gitVersion`, such as `v1.37.0`, for the reason.
+    pub git_version: String,
+}
+
+impl ServerVersion {
+    /// From `/version`'s `major` and `minor`, which some providers suffix with `+`.
+    pub fn parse(major: &str, minor: &str, git_version: &str) -> Option<Self> {
+        let number = |text: &str| text.trim_end_matches('+').parse().ok();
+        Some(Self {
+            major: number(major)?,
+            minor: number(minor)?,
+            git_version: git_version.to_owned(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub name: String,
+    /// The node's `status.nodeInfo.architecture`, such as `arm64`.
+    pub architecture: String,
+    /// The node's `status.nodeInfo.kernelVersion`.
+    pub kernel: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StorageClass {
+    pub name: String,
+    pub default: bool,
+}
+
+/// CPU in millicores and memory in bytes, summed over the schedulable nodes.
+#[derive(Debug, Clone, Copy)]
+pub struct Capacity {
+    pub allocatable_cpu_millis: u128,
+    pub allocatable_memory_bytes: u128,
+    pub requested_cpu_millis: u128,
+    pub requested_memory_bytes: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Provider {
+    Kind,
+    Gke,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegistryAccess {
+    pub registry: String,
+    /// Whether a pull without credentials worked.
+    pub anonymous_pull: bool,
+}
+
+/// Where the installer's settings put snapshots.
+#[derive(Debug, Clone, Default)]
+pub enum SnapshotStore {
+    #[default]
+    NotSet,
+    /// GCS, with whichever of the installer's three storage settings are given.
+    Gcs {
+        bucket: Option<String>,
+        location: Option<String>,
+        transfer_account: Option<String>,
+    },
+    /// An S3-compatible store.
+    S3 { endpoint: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Status {
+    Met,
+    NotMet,
+    Unknown,
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Status::Met => "met",
+            Status::NotMet => "not met",
+            Status::Unknown => "unknown",
+        })
+    }
+}
+
+/// One requirement of one pack, judged.
+#[derive(Debug, Clone, Serialize)]
+pub struct Finding {
+    pub pack: Name,
+    pub id: Name,
+    pub source: String,
+    pub status: Status,
+    pub reason: String,
+}
+
+/// Judges every requirement of `pack` against what was observed.
+pub fn evaluate(pack: &Pack, observed: &Observations) -> Vec<Finding> {
+    pack.requires
+        .iter()
+        .map(|requirement| {
+            let (status, reason) = judge(&requirement.check, observed);
+            Finding {
+                pack: pack.name.clone(),
+                id: requirement.id.clone(),
+                source: requirement.source.clone(),
+                status,
+                reason,
+            }
+        })
+        .collect()
+}
+
+fn judge(check: &Check, observed: &Observations) -> (Status, String) {
+    match check {
+        Check::Kubernetes { min, max } => kubernetes(*min, *max, observed),
+        Check::ApiResources { group, resources } => api_resources(group, resources, observed),
+        Check::FeatureGates(gates) => (
+            Status::Unknown,
+            format!(
+                "the API does not show feature gates: check that {} {} on",
+                gates.join(" and "),
+                if gates.len() == 1 { "is" } else { "are" }
+            ),
+        ),
+        Check::NodeArchitecture(allowed) => node_architecture(allowed, observed),
+        Check::Kernel { min, backports } => kernel(min, backports, observed),
+        Check::DefaultStorageClass => default_storage_class(observed),
+        Check::Room { cpu, memory } => room(cpu.millis(), memory.millis() / 1000, observed),
+        Check::Registry => registry(observed),
+        Check::SnapshotStorage => snapshot_storage(observed),
+    }
+}
+
+const UNREAD: &str = "could not be read";
+
+fn kubernetes(min: MinorVersion, max: MinorVersion, observed: &Observations) -> (Status, String) {
+    let Some(server) = &observed.kubernetes else {
+        return (Status::Unknown, format!("the server's version {UNREAD}"));
+    };
+    let found = MinorVersion {
+        major: server.major,
+        minor: server.minor,
+    };
+    let range = format!("{min} to {max}");
+    if found < min {
+        (
+            Status::NotMet,
+            format!("Kubernetes {} is older than {range}", server.git_version),
+        )
+    } else if found > max {
+        (
+            Status::Unknown,
+            format!(
+                "Kubernetes {} is newer than {range}, which this pack was proven on",
+                server.git_version
+            ),
+        )
+    } else {
+        (
+            Status::Met,
+            format!("Kubernetes {} is within {range}", server.git_version),
+        )
+    }
+}
+
+fn api_resources(group: &str, resources: &[String], observed: &Observations) -> (Status, String) {
+    let Some(served) = &observed.api_resources else {
+        return (Status::Unknown, format!("the API's resources {UNREAD}"));
+    };
+    let in_group = served.get(group);
+    let missing: Vec<&str> = resources
+        .iter()
+        .filter(|r| !in_group.is_some_and(|s| s.contains(r.as_str())))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        (
+            Status::Met,
+            format!("{group} serves {}", resources.join(" and ")),
+        )
+    } else {
+        (
+            Status::NotMet,
+            format!("{group} does not serve {}", missing.join(" or ")),
+        )
+    }
+}
+
+fn node_architecture(allowed: &[Architecture], observed: &Observations) -> (Status, String) {
+    let Some(nodes) = &observed.nodes else {
+        return (Status::Unknown, format!("the nodes {UNREAD}"));
+    };
+    let found: BTreeSet<&str> = nodes.iter().map(|n| n.architecture.as_str()).collect();
+    let allowed_list = allowed
+        .iter()
+        .map(|a| a.as_str())
+        .collect::<Vec<_>>()
+        .join(" or ");
+    match found.len() {
+        0 => (Status::NotMet, "the cluster has no nodes".to_owned()),
+        1 => {
+            let architecture = found.iter().next().copied().unwrap_or_default();
+            if allowed.iter().any(|a| a.as_str() == architecture) {
+                (Status::Met, format!("every node is {architecture}"))
+            } else {
+                (
+                    Status::NotMet,
+                    format!("the nodes are {architecture}, not {allowed_list}"),
+                )
+            }
+        }
+        _ => (
+            Status::NotMet,
+            format!(
+                "the nodes mix {}: this release runs on one architecture",
+                found.into_iter().collect::<Vec<_>>().join(" and ")
+            ),
+        ),
+    }
+}
+
+fn kernel(
+    min: &KernelVersion,
+    backports: &[KernelVersion],
+    observed: &Observations,
+) -> (Status, String) {
+    let Some(nodes) = &observed.nodes else {
+        return (Status::Unknown, format!("the nodes {UNREAD}"));
+    };
+    if nodes.is_empty() {
+        return (Status::NotMet, "the cluster has no nodes".to_owned());
+    }
+    let series = |b: &KernelVersion| format!("{} in the {}.{} series", b, b.numbers.0, b.numbers.1);
+    let mut wanted = format!("{}.{}", min.numbers.0, min.numbers.1);
+    if !backports.is_empty() {
+        let older: Vec<String> = backports.iter().map(series).collect();
+        wanted = format!("{wanted} (or {})", older.join(", or "));
+    }
+    let mut old = Vec::new();
+    let mut vendor = Vec::new();
+    let mut unreadable = Vec::new();
+    for node in nodes {
+        match KernelVersion::parse(&node.kernel) {
+            Err(_) => unreadable.push(format!("{} ({:?})", node.name, node.kernel)),
+            Ok(found) if new_enough(&found, min, backports) => {}
+            Ok(found) if !found.suffix.is_empty() => {
+                vendor.push(format!("{} ({found})", node.name))
+            }
+            Ok(found) => old.push(format!("{} ({found})", node.name)),
+        }
+    }
+    if !old.is_empty() {
+        (
+            Status::NotMet,
+            format!("kernel older than {wanted} on {}", old.join(", ")),
+        )
+    } else if !vendor.is_empty() {
+        (
+            Status::Unknown,
+            format!(
+                "vendor kernel older than {wanted} on {}: it may carry the backport, which the API does not show",
+                vendor.join(", ")
+            ),
+        )
+    } else if !unreadable.is_empty() {
+        (
+            Status::Unknown,
+            format!("kernel release not understood on {}", unreadable.join(", ")),
+        )
+    } else {
+        (
+            Status::Met,
+            format!("every node's kernel is at least {wanted}"),
+        )
+    }
+}
+
+fn new_enough(found: &KernelVersion, min: &KernelVersion, backports: &[KernelVersion]) -> bool {
+    found.numbers >= min.numbers
+        || backports.iter().any(|b| {
+            (found.numbers.0, found.numbers.1) == (b.numbers.0, b.numbers.1)
+                && found.numbers.2 >= b.numbers.2
+        })
+}
+
+fn default_storage_class(observed: &Observations) -> (Status, String) {
+    let Some(classes) = &observed.storage_classes else {
+        return (Status::Unknown, format!("the storage classes {UNREAD}"));
+    };
+    let defaults: Vec<&str> = classes
+        .iter()
+        .filter(|c| c.default)
+        .map(|c| c.name.as_str())
+        .collect();
+    if defaults.is_empty() {
+        (
+            Status::NotMet,
+            "no StorageClass is marked as the default".to_owned(),
+        )
+    } else {
+        (
+            Status::Met,
+            format!("{} is the default StorageClass", defaults.join(" and ")),
+        )
+    }
+}
+
+fn room(cpu_millis: u128, memory_bytes: u128, observed: &Observations) -> (Status, String) {
+    let Some(capacity) = observed.capacity else {
+        return (
+            Status::Unknown,
+            format!("the nodes' capacity or the pods' requests {UNREAD}"),
+        );
+    };
+    let free_cpu = capacity
+        .allocatable_cpu_millis
+        .saturating_sub(capacity.requested_cpu_millis);
+    let free_memory = capacity
+        .allocatable_memory_bytes
+        .saturating_sub(capacity.requested_memory_bytes);
+    let needs = format!("needs {} and {}", cpu(cpu_millis), memory(memory_bytes));
+    let free = format!("{} and {} are free", cpu(free_cpu), memory(free_memory));
+    if free_cpu >= cpu_millis && free_memory >= memory_bytes {
+        (Status::Met, format!("{free}, it {needs}"))
+    } else {
+        (Status::NotMet, format!("only {free}, it {needs}"))
+    }
+}
+
+fn cpu(millis: u128) -> String {
+    if millis.is_multiple_of(1000) {
+        format!("{} CPU", millis / 1000)
+    } else {
+        format!("{millis}m CPU")
+    }
+}
+
+fn memory(bytes: u128) -> String {
+    const MIB: u128 = 1 << 20;
+    const GIB: u128 = 1 << 30;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else {
+        format!("{} MiB", bytes / MIB)
+    }
+}
+
+fn registry(observed: &Observations) -> (Status, String) {
+    let Some(access) = &observed.registry else {
+        return (Status::Unknown, "the registry was not probed".to_owned());
+    };
+    if access.anonymous_pull {
+        return (
+            Status::Met,
+            format!("{} allows pulls without credentials", access.registry),
+        );
+    }
+    match observed.provider {
+        Some(Provider::Kind) => (
+            Status::NotMet,
+            format!(
+                "{} needs credentials, and kind nodes have no image credential plugin",
+                access.registry
+            ),
+        ),
+        _ => (
+            Status::Unknown,
+            format!(
+                "{} needs credentials: whether the nodes' image credential plugin covers it does not show in the API",
+                access.registry
+            ),
+        ),
+    }
+}
+
+fn snapshot_storage(observed: &Observations) -> (Status, String) {
+    match observed.provider {
+        None => return (Status::Unknown, format!("the cluster's provider {UNREAD}")),
+        Some(Provider::Kind) => {
+            return (
+                Status::Met,
+                "on kind the installer brings RustFS".to_owned(),
+            );
+        }
+        Some(_) => {}
+    }
+    match &observed.snapshot_storage {
+        SnapshotStore::NotSet => (
+            Status::NotMet,
+            "no snapshot storage is set: give the installer's three GCS storage settings"
+                .to_owned(),
+        ),
+        SnapshotStore::Gcs {
+            bucket,
+            location,
+            transfer_account,
+        } => {
+            let missing: Vec<&str> = [
+                ("storage.bucketName", bucket),
+                ("storage.snapshotLocation", location),
+                ("storage.transferGSAName", transfer_account),
+            ]
+            .into_iter()
+            .filter(|(_, value)| value.as_deref().is_none_or(|v| v.trim().is_empty()))
+            .map(|(setting, _)| setting)
+            .collect();
+            if missing.is_empty() {
+                (
+                    Status::Met,
+                    "GCS, with the installer's three storage settings".to_owned(),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!("GCS without {}", missing.join(" or ")),
+                )
+            }
+        }
+        SnapshotStore::S3 { endpoint } => (
+            Status::NotMet,
+            format!(
+                "{endpoint} is S3-compatible, which needs a patch to the installer image that this release does not have"
+            ),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tenir_record::values::Quantity;
+
+    use super::*;
+
+    fn quantity(text: &str) -> Quantity {
+        Quantity::parse(text).expect(text)
+    }
+
+    fn version(text: &str) -> MinorVersion {
+        MinorVersion::parse(text).expect(text)
+    }
+
+    fn kernel_version(text: &str) -> KernelVersion {
+        KernelVersion::parse(text).expect(text)
+    }
+
+    fn node(name: &str, architecture: &str, kernel: &str) -> Node {
+        Node {
+            name: name.to_owned(),
+            architecture: architecture.to_owned(),
+            kernel: kernel.to_owned(),
+        }
+    }
+
+    fn status(check: Check, observed: &Observations) -> (Status, String) {
+        judge(&check, observed)
+    }
+
+    fn server(minor: u32) -> Option<ServerVersion> {
+        Some(ServerVersion {
+            major: 1,
+            minor,
+            git_version: format!("v1.{minor}.0"),
+        })
+    }
+
+    #[test]
+    fn kubernetes_within_older_newer_and_unread() {
+        let check = || Check::Kubernetes {
+            min: version("1.36"),
+            max: version("1.37"),
+        };
+        let at = |minor| Observations {
+            kubernetes: server(minor),
+            ..Observations::default()
+        };
+        assert_eq!(status(check(), &at(37)).0, Status::Met);
+        assert_eq!(
+            status(check(), &at(35)),
+            (
+                Status::NotMet,
+                "Kubernetes v1.35.0 is older than 1.36 to 1.37".to_owned()
+            )
+        );
+        assert_eq!(status(check(), &at(38)).0, Status::Unknown);
+        assert_eq!(status(check(), &Observations::default()).0, Status::Unknown);
+    }
+
+    #[test]
+    fn server_version_takes_a_provider_suffix() {
+        let parsed = ServerVersion::parse("1", "36+", "v1.36.4-gke.1").expect("parsed");
+        assert_eq!((parsed.major, parsed.minor), (1, 36));
+        assert!(ServerVersion::parse("1", "x", "").is_none());
+    }
+
+    #[test]
+    fn api_resources_served_missing_and_unread() {
+        let check = || Check::ApiResources {
+            group: "certificates.k8s.io".to_owned(),
+            resources: vec![
+                "clustertrustbundles".to_owned(),
+                "podcertificaterequests".to_owned(),
+            ],
+        };
+        let serving = |resources: &[&str]| Observations {
+            api_resources: Some(BTreeMap::from([(
+                "certificates.k8s.io".to_owned(),
+                resources.iter().map(|r| (*r).to_owned()).collect(),
+            )])),
+            ..Observations::default()
+        };
+        assert_eq!(
+            status(
+                check(),
+                &serving(&[
+                    "certificatesigningrequests",
+                    "clustertrustbundles",
+                    "podcertificaterequests"
+                ])
+            )
+            .0,
+            Status::Met
+        );
+        assert_eq!(
+            status(check(), &serving(&["certificatesigningrequests"])),
+            (
+                Status::NotMet,
+                "certificates.k8s.io does not serve clustertrustbundles or podcertificaterequests"
+                    .to_owned()
+            )
+        );
+        assert_eq!(status(check(), &Observations::default()).0, Status::Unknown);
+    }
+
+    #[test]
+    fn a_feature_gate_is_always_unknown() {
+        let found = status(
+            Check::FeatureGates(vec!["ClusterTrustBundleProjection".to_owned()]),
+            &Observations::default(),
+        );
+        assert_eq!(
+            found,
+            (
+                Status::Unknown,
+                "the API does not show feature gates: check that ClusterTrustBundleProjection is on".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn node_architecture_one_allowed_mixed_and_other() {
+        let check = || Check::NodeArchitecture(vec![Architecture::Amd64, Architecture::Arm64]);
+        let with = |nodes: Vec<Node>| Observations {
+            nodes: Some(nodes),
+            ..Observations::default()
+        };
+        assert_eq!(
+            status(
+                check(),
+                &with(vec![
+                    node("a", "arm64", "7.0.12"),
+                    node("b", "arm64", "7.0.12")
+                ])
+            ),
+            (Status::Met, "every node is arm64".to_owned())
+        );
+        assert_eq!(
+            status(
+                check(),
+                &with(vec![node("a", "amd64", "6.8"), node("b", "arm64", "6.8")])
+            ),
+            (
+                Status::NotMet,
+                "the nodes mix amd64 and arm64: this release runs on one architecture".to_owned()
+            )
+        );
+        assert_eq!(
+            status(check(), &with(vec![node("a", "s390x", "6.8")])).0,
+            Status::NotMet
+        );
+        assert_eq!(status(check(), &Observations::default()).0, Status::Unknown);
+    }
+
+    #[test]
+    fn kernel_new_enough_backported_old_vendor_and_unreadable() {
+        let check = || Check::Kernel {
+            min: kernel_version("6.7"),
+            backports: vec![kernel_version("6.6.23")],
+        };
+        let with = |kernels: &[&str]| Observations {
+            nodes: Some(
+                kernels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| node(&format!("n{i}"), "arm64", k))
+                    .collect(),
+            ),
+            ..Observations::default()
+        };
+        assert_eq!(
+            status(check(), &with(&["7.0.12-linuxkit", "6.7.1"])).0,
+            Status::Met
+        );
+        assert_eq!(
+            status(check(), &with(&["6.6.23"])).0,
+            Status::Met,
+            "the 6.6 backport"
+        );
+        assert_eq!(
+            status(check(), &with(&["6.6.22"])),
+            (
+                Status::NotMet,
+                "kernel older than 6.7 (or 6.6.23 in the 6.6 series) on n0 (6.6.22)".to_owned()
+            )
+        );
+        assert_eq!(
+            status(check(), &with(&["5.15.0-1050-gke"])),
+            (
+                Status::Unknown,
+                "vendor kernel older than 6.7 (or 6.6.23 in the 6.6 series) on n0 (5.15.0-1050-gke): it may carry the backport, which the API does not show"
+                    .to_owned()
+            )
+        );
+        assert_eq!(status(check(), &with(&["linux"])).0, Status::Unknown);
+        assert_eq!(
+            status(check(), &with(&["6.1.0", "6.1.112+"])).0,
+            Status::NotMet,
+            "a mainline node decides"
+        );
+        assert_eq!(status(check(), &Observations::default()).0, Status::Unknown);
+    }
+
+    #[test]
+    fn default_storage_class_present_absent_and_unread() {
+        let with = |classes: &[(&str, bool)]| Observations {
+            storage_classes: Some(
+                classes
+                    .iter()
+                    .map(|(name, default)| StorageClass {
+                        name: (*name).to_owned(),
+                        default: *default,
+                    })
+                    .collect(),
+            ),
+            ..Observations::default()
+        };
+        assert_eq!(
+            status(
+                Check::DefaultStorageClass,
+                &with(&[("standard", true), ("fast", false)])
+            ),
+            (
+                Status::Met,
+                "standard is the default StorageClass".to_owned()
+            )
+        );
+        assert_eq!(
+            status(Check::DefaultStorageClass, &with(&[("fast", false)])).0,
+            Status::NotMet
+        );
+        assert_eq!(
+            status(Check::DefaultStorageClass, &Observations::default()).0,
+            Status::Unknown
+        );
+    }
+
+    #[test]
+    fn room_enough_short_and_unread() {
+        let check = || Check::Room {
+            cpu: quantity("1810m"),
+            memory: quantity("2626Mi"),
+        };
+        let with = |cpu_free: u128, memory_free_mib: u128| Observations {
+            capacity: Some(Capacity {
+                allocatable_cpu_millis: 12_000,
+                allocatable_memory_bytes: 8 << 30,
+                requested_cpu_millis: 12_000 - cpu_free,
+                requested_memory_bytes: (8 << 30) - (memory_free_mib << 20),
+            }),
+            ..Observations::default()
+        };
+        assert_eq!(
+            status(check(), &with(10_190, 5_000)),
+            (
+                Status::Met,
+                "10190m CPU and 4.9 GiB are free, it needs 1810m CPU and 2.6 GiB".to_owned()
+            )
+        );
+        assert_eq!(
+            status(check(), &with(1_000, 5_000)).0,
+            Status::NotMet,
+            "too little CPU"
+        );
+        assert_eq!(
+            status(check(), &with(4_000, 1_024)).0,
+            Status::NotMet,
+            "too little memory"
+        );
+        assert_eq!(status(check(), &Observations::default()).0, Status::Unknown);
+    }
+
+    #[test]
+    fn registry_anonymous_kind_other_and_unprobed() {
+        let with = |anonymous_pull: bool, provider: Provider| Observations {
+            registry: Some(RegistryAccess {
+                registry: "ghcr.io/acme".to_owned(),
+                anonymous_pull,
+            }),
+            provider: Some(provider),
+            ..Observations::default()
+        };
+        assert_eq!(
+            status(Check::Registry, &with(true, Provider::Kind)).0,
+            Status::Met
+        );
+        assert_eq!(
+            status(Check::Registry, &with(false, Provider::Kind)),
+            (
+                Status::NotMet,
+                "ghcr.io/acme needs credentials, and kind nodes have no image credential plugin"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            status(Check::Registry, &with(false, Provider::Gke)).0,
+            Status::Unknown
+        );
+        assert_eq!(
+            status(Check::Registry, &Observations::default()).0,
+            Status::Unknown
+        );
+    }
+
+    #[test]
+    fn snapshot_storage_kind_gcs_s3_and_unset() {
+        let on = |provider: Provider, store: SnapshotStore| Observations {
+            provider: Some(provider),
+            snapshot_storage: store,
+            ..Observations::default()
+        };
+        let gcs = |bucket: Option<&str>| SnapshotStore::Gcs {
+            bucket: bucket.map(str::to_owned),
+            location: Some("gs://snapshots/".to_owned()),
+            transfer_account: Some("transfer@project.iam".to_owned()),
+        };
+        assert_eq!(
+            status(
+                Check::SnapshotStorage,
+                &on(Provider::Kind, SnapshotStore::NotSet)
+            )
+            .0,
+            Status::Met
+        );
+        assert_eq!(
+            status(
+                Check::SnapshotStorage,
+                &on(Provider::Gke, gcs(Some("snapshots")))
+            )
+            .0,
+            Status::Met
+        );
+        assert_eq!(
+            status(Check::SnapshotStorage, &on(Provider::Gke, gcs(None))),
+            (Status::NotMet, "GCS without storage.bucketName".to_owned())
+        );
+        assert_eq!(
+            status(
+                Check::SnapshotStorage,
+                &on(
+                    Provider::Other,
+                    SnapshotStore::S3 {
+                        endpoint: "https://s3.example.net".to_owned()
+                    }
+                )
+            )
+            .0,
+            Status::NotMet
+        );
+        assert_eq!(
+            status(
+                Check::SnapshotStorage,
+                &on(Provider::Gke, SnapshotStore::NotSet)
+            )
+            .0,
+            Status::NotMet
+        );
+        assert_eq!(
+            status(Check::SnapshotStorage, &Observations::default()).0,
+            Status::Unknown
+        );
+    }
+}

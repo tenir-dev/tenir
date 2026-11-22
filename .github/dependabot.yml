@@ -1,0 +1,25 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# Keeps the Rust dependencies, the pinned actions and the Dockerfiles' base
+# images current. Each update is a pull request that CI checks like any other.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule: { interval: weekly }
+    open-pull-requests-limit: 5
+    groups:
+      cargo:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /.github/pack-ax
+      - /packs/agent-substrate/installer
+    schedule: { interval: weekly }

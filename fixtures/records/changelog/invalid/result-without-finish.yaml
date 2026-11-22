@@ -1,0 +1,12 @@
+# expect: steps[0].result | a finished step has a result, and only a finished one
+# expect: rule.field | must name a charter field
+kind: ChangelogEntry
+version: v1alpha1
+summary: Install AX
+reason: The platform needs AX.
+class: platform-install
+undo: revert
+rule: { field: because, authority: alone }
+openedAt: 2026-11-20T07:00:03Z
+steps:
+  - { id: server, summary: AX server, startedAt: 2026-11-20T07:00:03Z, result: passed }

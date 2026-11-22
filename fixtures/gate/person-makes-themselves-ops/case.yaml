@@ -1,0 +1,7 @@
+# A team member adds themselves to ops. Only the base charter's ops may change it.
+base: lab
+author: alice
+approvals: [bob]
+passes: false
+expect:
+  - { change: "charter lab changed: people", outcome: needs, from: [ops], why: only ops change the charter }

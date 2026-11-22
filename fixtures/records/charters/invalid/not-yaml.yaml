@@ -1,0 +1,5 @@
+# expect: . | not valid YAML
+kind: Charter
+people:
+  ops: [avery
+mayRun: {

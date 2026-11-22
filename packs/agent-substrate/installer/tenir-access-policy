@@ -1,0 +1,40 @@
+#!/bin/sh
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# Makes one of Agent Substrate's access policies hold the bindings in a file:
+#   tenir-access-policy <file> --global
+#   tenir-access-policy <file> -a <atespace>
+# kubectl-ate's update replaces the whole policy and needs its current uid
+# and version, so the policy as it is gives the metadata and the file gives
+# the bindings. The caller is a bootstrap owner, with a projected token for
+# the API's audience.
+set -eu
+[ "$#" -ge 2 ] || { echo "usage: tenir-access-policy <file> (--global | -a <atespace>)" >&2; exit 2; }
+file="$1"
+shift
+
+ate() {
+  kubectl-ate --endpoint "${ATE_API_ENDPOINT:-api.ate-system.svc:443}" \
+    --token-file "${ATE_TOKEN_FILE:-/var/run/secrets/ateapi/token}" "$@"
+}
+
+work="$(mktemp -d)"
+if ! ate get access-policy "$@" -o yaml > "${work}/current.yaml" 2> "${work}/get.err"; then
+  cat "${work}/get.err" >&2
+  exit 1
+fi
+# A missing policy is not an error to kubectl-ate: it says so and exits 0.
+if grep -q '^  uid: ' "${work}/current.yaml"; then
+  awk '/^metadata:/ { inside = 1; print; next } /^[^ ]/ { inside = 0 } inside' \
+    "${work}/current.yaml" > "${work}/metadata.yaml"
+  awk '/^metadata:/ { inside = 1; next } /^[^ ]/ { inside = 0 } !inside' \
+    "${file}" > "${work}/bindings.yaml"
+  cat "${work}/bindings.yaml" "${work}/metadata.yaml" > "${work}/desired.yaml"
+  ate update access-policy "$@" -f "${work}/desired.yaml"
+elif grep -q "has no access policy" "${work}/current.yaml" "${work}/get.err"; then
+  ate create access-policy "$@" -f "${file}"
+else
+  echo "tenir-access-policy: kubectl-ate get access-policy printed neither a policy nor its absence:" >&2
+  cat "${work}/current.yaml" "${work}/get.err" >&2
+  exit 1
+fi

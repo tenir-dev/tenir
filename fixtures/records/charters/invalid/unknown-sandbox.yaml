@@ -1,0 +1,18 @@
+# expect: mayRun[0].sandbox | unknown variant `microvm`
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+mayRun: [{ type: task, sandbox: microvm }]
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

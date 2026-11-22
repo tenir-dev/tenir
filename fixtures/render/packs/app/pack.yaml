@@ -1,0 +1,16 @@
+kind: Pack
+name: app
+pin:
+  release: v0.3.0
+  needs:
+    base: v1.2.x
+parameters:
+  - name: namespace
+    default: app-system
+    change: { class: platform-upgrade, undo: restore }
+steps:
+  install:
+    - id: app
+      class: platform-install
+      undo: revert
+      renders: [app.yaml]

@@ -1,0 +1,13 @@
+# Parameters are flat values; a pack's templates take structure from the pack.
+# expect: components[0].parameters.storage | did not match any variant
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.1.0
+components:
+  - name: ax
+    pack: ax
+    version: 68877621f9e2
+    reason: Tasks are AX tasks.
+    parameters:
+      storage: { class: standard }

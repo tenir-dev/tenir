@@ -1,0 +1,10 @@
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: ops
+cause: install/ax
+question: May Tenir install AX?
+options:
+  - { id: install, summary: Install it., cost: 1 CPU. }
+fallback: Nothing is installed.
+openedAt: 2026-11-20T07:00:03Z

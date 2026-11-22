@@ -1,0 +1,47 @@
+#!/bin/sh
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# Tenir's sample agent with a model. It asks an OpenAI-compatible chat
+# endpoint to achieve the goal that Tenir gives a run in TENIR_GOAL, writes
+# the answer into the workspace when it has one, prints it and exits.
+#
+# The key in OPENAI_API_KEY is a placeholder that Tenir's rendering sets:
+# the egress gateway replaces the Authorization header with the credential
+# that the charter names for the endpoint's host. The endpoint and the model
+# come from OPENAI_BASE_URL and OPENAI_MODEL, or from what the image was
+# built with.
+set -eu
+
+goal="${TENIR_GOAL:-Say hello in one short sentence.}"
+url="${OPENAI_BASE_URL:-$(cat /etc/chat-agent/url)}"
+model="${OPENAI_MODEL:-$(cat /etc/chat-agent/model)}"
+
+body=$(jq -n --arg model "${model}" --arg goal "${goal}" '{
+  model: $model,
+  messages: [
+    { role: "system", content: "You are a careful agent. Answer in a few sentences." },
+    { role: "user", content: $goal }
+  ]
+}')
+
+if ! answer=$(curl -sS --fail-with-body --max-time 120 \
+  -H "Authorization: Bearer ${OPENAI_API_KEY:-placeholder}" \
+  -H "Content-Type: application/json" \
+  --data "${body}" "${url%/}/chat/completions" 2>&1); then
+  echo "chat-agent: ${url} refused the request: ${answer}" >&2
+  exit 1
+fi
+if ! content=$(printf '%s' "${answer}" | jq -er '.choices[0].message.content'); then
+  echo "chat-agent: ${url} gave no answer: ${answer}" >&2
+  exit 1
+fi
+
+result="# Result
+
+${content}
+"
+dir="${RESULT_DIR:-/workspace}"
+if [ -d "${dir}" ] && [ -w "${dir}" ]; then
+  printf '%s' "${result}" > "${dir}/RESULT.md"
+fi
+printf '%s' "${result}"

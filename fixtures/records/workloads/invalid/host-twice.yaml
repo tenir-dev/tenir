@@ -1,0 +1,8 @@
+# expect: reach.hosts[1] | appears more than once
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agent:1.0
+reach:
+  hosts: [api.github.com, api.github.com]

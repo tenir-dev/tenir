@@ -1,0 +1,29 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "tenir-api"
+description = "What a person may do with Tenir, done in their name through the Git host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+tenir-githost.workspace = true
+tenir-record.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

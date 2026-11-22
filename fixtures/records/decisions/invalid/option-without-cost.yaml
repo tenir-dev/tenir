@@ -1,0 +1,13 @@
+# expect: options[1].cost | must say what the option costs
+# expect: fallback | must not be empty
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: { team: growth }
+cause: allocation/growth/x/memory
+question: x needs more memory.
+options:
+  - { id: raise, summary: Ask for more., cost: 1Gi of the cluster. }
+  - { id: keep, summary: Keep it., cost: "" }
+fallback: " "
+openedAt: 2026-11-20T07:00:03Z

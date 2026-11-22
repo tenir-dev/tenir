@@ -1,0 +1,7 @@
+# A member of growth accepts a complete workload that fits growth's part of the charter.
+base: lab
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: workload growth/summarizer declared, outcome: allowed, why: "team growth: alice is the author" }

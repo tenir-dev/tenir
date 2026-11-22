@@ -1,0 +1,11 @@
+# expect: components[0].change.target | an upgrade names the version it moves to
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: ax
+    pack: ax
+    version: 68877621f9e2
+    reason: Tasks are AX tasks.
+    change: { phase: upgrade, step: server, entry: 20261201t090000-upgrade-ax }

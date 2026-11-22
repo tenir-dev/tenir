@@ -1,0 +1,706 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The GitHub host against a fake GitHub API and a local bare repository.
+
+use std::collections::BTreeMap;
+
+use serde_json::json;
+use tempfile::TempDir;
+use tenir_githost::github::{App, Config, GitHub};
+use tenir_githost::repo::{Identity, Workdir, run};
+use tenir_githost::{ChangeRef, Error, Gate, GitHost, NewChange, State};
+use wiremock::matchers::{body_partial_json, header, header_regex, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const REPO: &str = "/repos/acme/record";
+
+fn test_key() -> Option<String> {
+    let out = std::process::Command::new("openssl")
+        .args(["genrsa", "2048"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn identity() -> Identity {
+    Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    }
+}
+
+/// A bare repository with a main branch, as the remote.
+fn remote(dir: &TempDir) -> String {
+    let bare = dir.path().join("record.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    run(&bare, &["init", "-q", "--bare", "--initial-branch", "main"]).unwrap();
+    let seed = dir.path().join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    run(&seed, &["init", "-q", "--initial-branch", "main"]).unwrap();
+    let files = BTreeMap::from([(
+        "charter/lab.yaml".to_owned(),
+        Some(b"kind: Charter\n".to_vec()),
+    )]);
+    Workdir::open(&seed, identity())
+        .commit(&files, "The record")
+        .unwrap();
+    run(&seed, &["push", "-q", &bare.display().to_string(), "main"]).unwrap();
+    bare.display().to_string()
+}
+
+async fn github(server: &MockServer, dir: &TempDir) -> Option<GitHub> {
+    let pem = test_key()?;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/7/access_tokens"))
+        .and(header_regex(
+            "authorization",
+            r"^Bearer [\w-]+\.[\w-]+\.[\w-]+$",
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "token": "ghs_test", "expires_at": "2099-01-01T00:00:00Z",
+        })))
+        .mount(server)
+        .await;
+    Some(GitHub::new(Config {
+        api: server.uri(),
+        remote: remote(dir),
+        owner: "acme".into(),
+        repo: "record".into(),
+        app: App {
+            id: "123456".into(),
+            installation: 7,
+            private_key_pem: pem,
+        },
+        workdir: dir.path().join("work"),
+        identity: identity(),
+        check: "tenir/verify".into(),
+        check_app: 424242,
+        workflow: "tenir-verify.yml".into(),
+    }))
+}
+
+async fn pull_request(server: &MockServer, conclusion: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/3")))
+        .and(header("authorization", "Bearer ghs_test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 3, "state": "open", "merged": false, "title": "Install AX",
+            "head": { "sha": "abc123", "ref": "tenir/ax" },
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/commits/abc123/check-runs")))
+        .and(query_param("check_name", "tenir/verify"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "check_runs": [{ "status": "completed", "conclusion": conclusion,
+                "app": { "id": 424242, "slug": "tenir-verify" },
+                "output": { "title": "1 of 2 changes are not allowed yet" } }],
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/3/reviews")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "user": { "login": "avery" }, "state": "APPROVED" },
+        ])))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/3/files")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "filename": "platform/lab/platform.yaml" },
+        ])))
+        .mount(server)
+        .await;
+}
+
+fn three() -> ChangeRef {
+    ChangeRef {
+        number: 3,
+        branch: "tenir/ax".into(),
+    }
+}
+
+#[tokio::test]
+async fn reads_a_change_with_its_gate_and_approvals() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let Some(host) = github(&server, &dir).await else {
+        return;
+    };
+    pull_request(&server, "failure").await;
+    let status = host.change(&three()).await.unwrap();
+    assert_eq!(status.state, State::Open);
+    assert_eq!(status.head.0, "abc123");
+    assert_eq!(status.approvals, ["avery"]);
+    assert_eq!(status.paths, ["platform/lab/platform.yaml"]);
+    assert_eq!(
+        status.gate,
+        Gate::Failed {
+            summary: "1 of 2 changes are not allowed yet".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn merges_only_when_the_gate_passed() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let Some(host) = github(&server, &dir).await else {
+        return;
+    };
+    pull_request(&server, "failure").await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{REPO}/pulls/3/merge")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "sha": "def456", "merged": true })),
+        )
+        .expect(0)
+        .mount(&server)
+        .await;
+    let error = host.merge(&three()).await.unwrap_err();
+    assert!(
+        matches!(error, Error::NotMergeable { number: 3, .. }),
+        "{error}"
+    );
+
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir).await.unwrap();
+    pull_request(&server, "success").await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{REPO}/pulls/3/merge")))
+        .and(body_partial_json(
+            json!({ "sha": "abc123", "merge_method": "merge" }),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "sha": "def456", "merged": true })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(host.merge(&three()).await.unwrap().0, "def456");
+}
+
+#[tokio::test]
+async fn opens_a_change_from_a_pushed_branch_comments_and_runs_the_gate() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let Some(host) = github(&server, &dir).await else {
+        return;
+    };
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/pulls")))
+        .and(body_partial_json(
+            json!({ "head": "tenir/ax", "base": "main", "title": "Install AX" }),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "number": 3 })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/issues/3/comments")))
+        .and(body_partial_json(json!({ "body": "Waiting for ops." })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 1 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "{REPO}/actions/workflows/tenir-verify.yml/dispatches"
+        )))
+        .and(body_partial_json(
+            json!({ "ref": "main", "inputs": { "pr": "3" } }),
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let opened = host
+        .open_change(NewChange {
+            branch: "tenir/ax".into(),
+            title: "Install AX".into(),
+            body: "The build's AX step.".into(),
+            files: BTreeMap::from([(
+                "platform/lab/system/ax/server.yaml".to_owned(),
+                Some(b"generated\n".to_vec()),
+            )]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(opened, three());
+    let pushed = run(
+        &dir.path().join("record.git"),
+        &["show", "tenir/ax:platform/lab/system/ax/server.yaml"],
+    )
+    .unwrap();
+    assert_eq!(pushed, "generated\n");
+    host.comment(&opened, "Waiting for ops.").await.unwrap();
+    host.run_gate(&opened).await.unwrap();
+}
+
+#[tokio::test]
+async fn opens_a_pull_request_in_a_person_s_name_with_their_token() {
+    let server = MockServer::start().await;
+    let token = || header("authorization", "Bearer person-token-dummy");
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/git/ref/heads/main")))
+        .and(token())
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "object": { "sha": "abc123" } })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/git/refs")))
+        .and(token())
+        .and(body_partial_json(
+            json!({ "ref": "refs/heads/declare/growth/notes", "sha": "abc123" }),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let file = "kind: Workload\n";
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "{REPO}/contents/workloads/growth/notes/workload.yaml"
+        )))
+        .and(token())
+        .and(body_partial_json(json!({
+            "branch": "declare/growth/notes",
+            "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, file),
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/pulls")))
+        .and(token())
+        .and(body_partial_json(
+            json!({ "head": "declare/growth/notes", "base": "main" }),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "number": 7, "html_url": "https://github.com/acme/record/pull/7" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let change = NewChange {
+        branch: "declare/growth/notes".into(),
+        title: "Declare growth/notes".into(),
+        body: "Declared with tenir declare.".into(),
+        files: BTreeMap::from([(
+            "workloads/growth/notes/workload.yaml".to_owned(),
+            Some(file.as_bytes().to_vec()),
+        )]),
+    };
+    let (opened, url) = tenir_githost::github::open_as_person(
+        &server.uri(),
+        "acme",
+        "record",
+        "person-token-dummy",
+        &change,
+    )
+    .await
+    .expect("the pull request");
+    assert_eq!(opened.number, 7);
+    assert_eq!(url, "https://github.com/acme/record/pull/7");
+}
+
+#[tokio::test]
+async fn a_person_s_change_updates_and_deletes_files_by_their_sha() {
+    let server = MockServer::start().await;
+    let token = || header("authorization", "Bearer person-token-dummy");
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/git/ref/heads/main")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "object": { "sha": "abc123" } })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/git/refs")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    for (file, sha) in [
+        ("charter/lab.yaml", "sha-charter"),
+        ("workloads/growth/notes/workload.yaml", "sha-notes"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/contents/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "sha": sha })))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("PUT"))
+        .and(path(format!("{REPO}/contents/charter/lab.yaml")))
+        .and(token())
+        .and(body_partial_json(
+            json!({ "branch": "hold/avery", "sha": "sha-charter" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!(
+            "{REPO}/contents/workloads/growth/notes/workload.yaml"
+        )))
+        .and(token())
+        .and(body_partial_json(
+            json!({ "branch": "hold/avery", "sha": "sha-notes" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/pulls")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "number": 8, "html_url": "https://github.com/acme/record/pull/8" })))
+        .mount(&server)
+        .await;
+    let change = tenir_githost::NewChange {
+        branch: "hold/avery".into(),
+        title: "Hold lab".into(),
+        body: String::new(),
+        files: [
+            (
+                "charter/lab.yaml".to_owned(),
+                Some(b"state: held\n".to_vec()),
+            ),
+            ("workloads/growth/notes/workload.yaml".to_owned(), None),
+        ]
+        .into(),
+    };
+    let (opened, _) = tenir_githost::github::open_as_person(
+        &server.uri(),
+        "acme",
+        "record",
+        "person-token-dummy",
+        &change,
+    )
+    .await
+    .unwrap();
+    assert_eq!(opened.number, 8);
+}
+
+/// A check named `tenir/verify` that another app posted, such as a workflow
+/// job of that name in a pushed branch, is not the gate's.
+#[tokio::test]
+async fn a_check_of_the_gate_s_name_from_another_app_leaves_the_gate_pending() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/3")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 3, "state": "open", "merged": false, "title": "Install AX",
+            "user": { "login": "tenir[bot]" },
+            "head": { "sha": "abc123", "ref": "tenir/ax" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/commits/abc123/check-runs")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "check_runs": [{ "status": "completed", "conclusion": "success",
+                "app": { "id": 15368, "slug": "github-actions" },
+                "output": { "title": "every change is allowed" } }],
+        })))
+        .mount(&server)
+        .await;
+    for (route, body) in [("reviews", json!([])), ("files", json!([]))] {
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/pulls/3/{route}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    assert_eq!(host.change(&three()).await.unwrap().gate, Gate::Pending);
+}
+
+/// The declaration's pull request on the fake GitHub: number 7, from
+/// `declare/growth/notes`, opened by alice, holding the workload's file,
+/// with the gate's check as given. Number 6, someone else's pull request on
+/// the same file, is listed first.
+async fn declarations(server: &MockServer, check_runs: serde_json::Value) {
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls")))
+        .and(header("authorization", "Bearer person-token-dummy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "number": 6, "state": "open", "head": { "sha": "sneaky6", "ref": "notes-by-mallory" },
+              "user": { "login": "mallory" } },
+            { "number": 7, "state": "open", "head": { "sha": "draft123", "ref": "declare/growth/notes" },
+              "user": { "login": "alice" } },
+        ])))
+        .mount(server)
+        .await;
+    for number in [6, 7] {
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/pulls/{number}/files")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "filename": "workloads/growth/notes/workload.yaml" }])))
+            .mount(server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/commits/draft123/check-runs")))
+        .and(query_param("check_name", "tenir/verify"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": check_runs })))
+        .mount(server)
+        .await;
+    // alice approves her own pull request: GitHub refuses, which is fine.
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/pulls/7/reviews")))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "message": "Unprocessable Entity",
+            "errors": ["Can not approve your own pull request"] })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/pulls/6/reviews")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .named("approving pull request #6")
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{REPO}/pulls/6/merge")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "merged": true })))
+        .expect(0)
+        .named("merging pull request #6")
+        .mount(server)
+        .await;
+}
+
+fn notes(check_app: Option<u64>) -> tenir_githost::github::Acceptance<'static> {
+    static ALICE: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| vec!["alice".to_owned(), "bob".to_owned()]);
+    tenir_githost::github::Acceptance {
+        path: "workloads/growth/notes/workload.yaml",
+        branch: "declare/growth/notes",
+        number: None,
+        authors: &ALICE,
+        check: "tenir/verify",
+        check_app,
+    }
+}
+
+async fn accept(
+    server: &MockServer,
+    acceptance: &tenir_githost::github::Acceptance<'_>,
+) -> Result<u64, Error> {
+    tenir_githost::github::accept_as_person(
+        &server.uri(),
+        "acme",
+        "record",
+        "person-token-dummy",
+        acceptance,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn accepts_a_person_s_own_declaration_once_the_gate_passed() {
+    let server = MockServer::start().await;
+    declarations(
+        &server,
+        json!([{ "status": "completed", "conclusion": "success",
+            "app": { "id": 424242, "slug": "tenir-verify" } }]),
+    )
+    .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{REPO}/pulls/7/merge")))
+        .and(header("authorization", "Bearer person-token-dummy"))
+        .and(body_partial_json(json!({ "sha": "draft123" })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "sha": "merged1", "merged": true })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(accept(&server, &notes(Some(424242))).await.unwrap(), 7);
+}
+
+/// `tenir accept` merges the declaration's own pull request and nothing
+/// else, and only once the gate's app has passed it.
+#[tokio::test]
+async fn accept_leaves_another_pull_request_on_the_file_and_a_failed_gate() {
+    let server = MockServer::start().await;
+    declarations(
+        &server,
+        json!([
+            { "status": "completed", "conclusion": "success",
+              "app": { "id": 15368, "slug": "github-actions" } },
+            { "status": "completed", "conclusion": "failure",
+              "app": { "id": 424242, "slug": "tenir-verify" },
+              "output": { "title": "reach is beyond the team's share" } }]),
+    )
+    .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{REPO}/pulls/7/merge")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "merged": true })))
+        .expect(0)
+        .named("merging pull request #7")
+        .mount(&server)
+        .await;
+    let error = accept(&server, &notes(Some(424242))).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::NotMergeable { number: 7, why } if why.contains("beyond the team's share")),
+        "{error}"
+    );
+}
+
+/// With no check from the gate's app, nothing merges. The app's id comes
+/// from the record repository's variable when the person does not name it.
+#[tokio::test]
+async fn accept_waits_while_the_gate_s_check_is_missing() {
+    let server = MockServer::start().await;
+    declarations(&server, json!([])).await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "{REPO}/actions/variables/TENIR_VERIFY_APP_ID"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "TENIR_VERIFY_APP_ID", "value": "424242" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{REPO}/pulls/7/merge")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "merged": true })))
+        .expect(0)
+        .named("merging pull request #7")
+        .mount(&server)
+        .await;
+    let error = accept(&server, &notes(None)).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::NotMergeable { number: 7, why } if why.contains("waits on the gate")),
+        "{error}"
+    );
+}
+
+/// A pull request on the declaration's branch that someone outside the
+/// team opened is not accepted.
+#[tokio::test]
+async fn accept_refuses_a_declaration_branch_opened_outside_the_team() {
+    let server = MockServer::start().await;
+    declarations(&server, json!([])).await;
+    let mut acceptance = notes(Some(424242));
+    acceptance.authors = &[];
+    let error = accept(&server, &acceptance).await.unwrap_err();
+    assert!(
+        error.to_string().contains("not on the workload's team"),
+        "{error}"
+    );
+}
+
+/// Every page of reviews counts: an approval past the first hundred is read.
+#[tokio::test]
+async fn an_approval_on_the_second_page_of_reviews_counts() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    pull_request(&server, "success").await;
+    let comments: Vec<_> = (0..100)
+        .map(|n| json!({ "user": { "login": format!("reader-{n}") }, "state": "COMMENTED" }))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/3/reviews")))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "user": { "login": "ops-two" }, "state": "APPROVED" },
+        ])))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/3/reviews")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(comments)))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let status = host.change(&three()).await.unwrap();
+    assert!(
+        status.approvals.iter().any(|a| a == "ops-two"),
+        "{:?}",
+        status.approvals
+    );
+}
+
+/// A comment comes with the login that wrote it.
+#[tokio::test]
+async fn comments_say_who_wrote_them() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/issues/3/comments")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "user": { "login": "mallory" }, "body": "<!-- tenir:declaration drafting -->" },
+            { "user": { "login": "tenir-dev[bot]" }, "body": "Tenir is drafting." },
+        ])))
+        .mount(&server)
+        .await;
+    let comments = host.comments(&three()).await.unwrap();
+    let authors: Vec<&str> = comments.iter().map(|c| c.author.as_str()).collect();
+    assert_eq!(authors, ["mallory", "tenir-dev[bot]"]);
+    assert_eq!(comments[1].body, "Tenir is drafting.");
+}
+
+/// A TCP server that accepts and never says a word.
+async fn silent() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            if let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        }
+    });
+    format!("http://{address}")
+}
+
+/// A GitHub that never answers ends in an error, within the limit.
+#[tokio::test]
+async fn a_silent_github_ends_in_an_error() {
+    let Some(pem) = test_key() else {
+        eprintln!("skipped: no openssl to make the app's key");
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let host = GitHub::new(Config {
+        api: silent().await,
+        remote: remote(&dir),
+        owner: "acme".into(),
+        repo: "record".into(),
+        app: App {
+            id: "123456".into(),
+            installation: 7,
+            private_key_pem: pem,
+        },
+        workdir: dir.path().join("work"),
+        identity: identity(),
+        check: "tenir/verify".into(),
+        check_app: 424242,
+        workflow: "tenir-verify.yml".into(),
+    })
+    .within(std::time::Duration::from_secs(2));
+    let ended =
+        tokio::time::timeout(std::time::Duration::from_secs(20), host.change(&three())).await;
+    assert!(
+        matches!(ended, Ok(Err(_))),
+        "the call ends in an error before 20s: {:?}",
+        ended.map(|r| r.map(drop))
+    );
+}

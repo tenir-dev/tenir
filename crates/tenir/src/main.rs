@@ -1,0 +1,135 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The `tenir` command line.
+
+// The commands' help is written in doc comments, where `<team>/<name>` is a
+// placeholder the user fills in, not HTML.
+#![allow(rustdoc::invalid_html_tags)]
+
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+mod cmd;
+
+/// Tenir builds, runs and keeps an open platform for AI agents on Kubernetes.
+#[derive(Debug, Parser)]
+#[command(name = "tenir", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Accept a drafted workload: approve and merge its pull request in your name.
+    Accept(cmd::accept::Accept),
+    /// Answer a decision in your name, in a pull request of yours.
+    Decide(cmd::decide::Decide),
+    /// Declare an image as a team's workload, in a pull request in your name.
+    Declare(cmd::declare::Declare),
+    /// The release the gate judges a change with: the newest of the one
+    /// given and those the record's platform files name at each revision.
+    Follows(cmd::follows::Follows),
+    /// The commit each change under way began from, at a revision.
+    Starts(cmd::starts::Starts),
+    /// Write the starting files of a record repository.
+    Init(cmd::init::Init),
+    /// Print the bootstrap manifests that start Tenir on a cluster.
+    Install(cmd::install::Install),
+    /// Stop every change Tenir makes to a cluster, in your name; ops only.
+    Hold(cmd::pin::Hold),
+    /// Run the keeper, inside the cluster.
+    Keeper(cmd::keeper::Keeper),
+    /// Keep a component at a version, in your name; ops only.
+    Pin(cmd::pin::Pin),
+    /// Read what a cluster offers and judge it against what every pack needs.
+    Preflight(cmd::preflight::Preflight),
+    /// Let Tenir change a held cluster again, in your name; ops only.
+    Release(cmd::pin::Hold),
+    /// Render a cluster's generated tree from a record.
+    Render(cmd::render::Render),
+    /// Retire a workload, in your name; Tenir takes it off the platform.
+    Retire(cmd::retire::Retire),
+    /// Sign in through the `tenir` GitHub App's device flow.
+    Login(cmd::login::Login),
+    /// Sign out: remove the sign-in this machine keeps.
+    Logout,
+    /// Who this machine is signed in as.
+    Whoami,
+    /// Start a run of a workload, through the keeper.
+    Run(cmd::run::Run),
+    /// List a workload's recent runs and their results, through the keeper.
+    Runs(cmd::run::Runs),
+    /// Show the platform, or one workload's card, state, runs and decisions,
+    /// through the keeper.
+    Status(cmd::status::Status),
+    /// Check a change to a record repository against its charter.
+    Verify(cmd::verify::Verify),
+    /// Append the runner layer to an owner's image and push the result.
+    Wrap(cmd::wrap::Wrap),
+    /// Check that a wrapped image is its original plus exactly the runner layer.
+    CheckWrap(cmd::wrap::CheckWrap),
+    /// Create a Secret with a random value when it is missing; run by a
+    /// pack's Job.
+    #[command(hide = true)]
+    EnsureSecret(cmd::ensure_secret::EnsureSecret),
+    /// Run a workload's task once; run by the workload's Job.
+    #[command(hide = true)]
+    RunDriver(cmd::run_driver::RunDriver),
+    /// Restart a Deployment for a reason; run by the Job that follows a
+    /// change of the credential provider's policy.
+    #[command(hide = true)]
+    RestartDeployment(cmd::restart::RestartDeployment),
+    /// Run one engine job, in its pod: the keeper starts it.
+    #[command(hide = true)]
+    EngineJob(cmd::engine_job::EngineJob),
+}
+
+fn main() -> ExitCode {
+    // reqwest is built without a crypto provider of its own; ring is the
+    // workspace's only one.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cli = Cli::parse();
+    let result = match cli.command {
+        None => {
+            println!("tenir {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Accept(args)) => cmd::accept::run(&args),
+        Some(Command::Decide(args)) => cmd::decide::run(&args),
+        Some(Command::Declare(args)) => cmd::declare::run(&args),
+        Some(Command::Init(args)) => cmd::init::run(&args),
+        Some(Command::Install(args)) => cmd::install::run(&args),
+        Some(Command::Hold(args)) => cmd::pin::hold(&args),
+        Some(Command::Keeper(args)) => cmd::keeper::run(&args),
+        Some(Command::Pin(args)) => cmd::pin::pin(&args),
+        Some(Command::Release(args)) => cmd::pin::release(&args),
+        Some(Command::Preflight(args)) => cmd::preflight::run(&args),
+        Some(Command::Render(args)) => cmd::render::run(&args),
+        Some(Command::Retire(args)) => cmd::retire::run(&args),
+        Some(Command::Login(args)) => cmd::login::run(&args),
+        Some(Command::Logout) => cmd::login::logout(),
+        Some(Command::Whoami) => cmd::login::whoami(),
+        Some(Command::Run(args)) => cmd::run::run(&args),
+        Some(Command::Runs(args)) => cmd::run::runs(&args),
+        Some(Command::Status(args)) => cmd::status::run(&args),
+        Some(Command::Verify(args)) => cmd::verify::run(&args),
+        Some(Command::Follows(args)) => cmd::follows::run(&args),
+        Some(Command::Starts(args)) => cmd::starts::run(&args),
+        Some(Command::Wrap(args)) => cmd::wrap::run(&args),
+        Some(Command::CheckWrap(args)) => cmd::wrap::run_check(&args),
+        Some(Command::EnsureSecret(args)) => cmd::ensure_secret::run(&args),
+        Some(Command::RunDriver(args)) => cmd::run_driver::run(&args),
+        Some(Command::RestartDeployment(args)) => cmd::restart::run(&args),
+        Some(Command::EngineJob(args)) => cmd::engine_job::run(&args),
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("tenir: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}

@@ -1,0 +1,15 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: base
+    pack: base
+    version: v1.2.0
+    parameters: { mode: "on", replicas: 2 }
+    reason: The app runs on base.
+  - name: app
+    pack: app
+    version: v0.3.0
+    reason: growth/release-notes needs the app.
+    workloads: [growth/release-notes]

@@ -1,0 +1,135 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+const REPOSITORY: &str = "https://github.com/acme/record.git";
+
+fn install(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tenir"))
+        .args(["install", "--cluster", "lab", "--repository", REPOSITORY])
+        .args(args)
+        .output()
+        .expect("tenir runs")
+}
+
+fn objects(output: &Output) -> Vec<Value> {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    serde_saphyr::from_multiple::<Value>(&text)
+        .unwrap()
+        .into_iter()
+        .filter(|o| !o.is_null())
+        .collect()
+}
+
+#[test]
+fn on_a_cluster_with_argo_cd() {
+    let output = install(&["--gitops", "argo-cd"]);
+    insta::assert_snapshot!(String::from_utf8(output.stdout.clone()).unwrap());
+    let objects = objects(&output);
+    let kinds: Vec<String> = objects
+        .iter()
+        .map(|o| o["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds.first().map(String::as_str), Some("Namespace"));
+    // The cluster's own Argo CD gets Tenir's two projects and two
+    // applications, and nothing of Argo CD itself.
+    let count = |kind: &str| kinds.iter().filter(|k| *k == kind).count();
+    assert_eq!(count("AppProject"), 2, "{kinds:?}");
+    assert_eq!(count("Application"), 2, "{kinds:?}");
+    assert_eq!(count("CustomResourceDefinition"), 0, "{kinds:?}");
+    assert!(
+        !objects.iter().any(|o| o["metadata"]["name"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("argocd-"))),
+        "Argo CD's own objects stay out"
+    );
+}
+
+#[test]
+fn on_a_cluster_without_a_gitops_engine() {
+    let output = install(&[]);
+    let objects = objects(&output);
+    let count = |kind: &str| objects.iter().filter(|o| o["kind"] == kind).count();
+    assert_eq!(count("CustomResourceDefinition"), 3);
+    assert_eq!(count("AppProject"), 2);
+    assert_eq!(count("Application"), 2);
+    let last_two: Vec<&str> = objects[objects.len() - 4..objects.len() - 2]
+        .iter()
+        .map(|o| o["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        last_two,
+        ["Application", "Application"],
+        "applications come last, before the placeholders"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Apply this twice"));
+}
+
+#[test]
+fn credentials_are_placeholders() {
+    let output = install(&[]);
+    for secret in objects(&output).iter().filter(|o| o["kind"] == "Secret") {
+        let name = secret["metadata"]["name"].as_str().unwrap();
+        if !name.starts_with("tenir") {
+            continue;
+        }
+        for (key, value) in secret["stringData"].as_object().unwrap() {
+            if ["type", "url"].contains(&key.as_str()) {
+                continue;
+            }
+            assert!(
+                value.as_str().unwrap().starts_with("REPLACE-ME"),
+                "{name}.{key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_keeper_runs_this_release() {
+    let output = install(&["--gitops", "argo-cd"]);
+    let keeper = objects(&output)
+        .into_iter()
+        .find(|o| o["kind"] == "Deployment" && o["metadata"]["name"] == "tenir-keeper")
+        .expect("the keeper");
+    let container = &keeper["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(
+        container["image"],
+        format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(container["args"], serde_json::json!(["keeper"]));
+    assert_eq!(
+        keeper["spec"]["template"]["metadata"]["labels"]["tenir.dev/ax-client"],
+        "true"
+    );
+}
+
+#[test]
+fn uninstalling_says_what_to_delete_in_order_and_what_stays() {
+    let output = Command::new(env!("CARGO_BIN_EXE_tenir"))
+        .args(["install", "--cluster", "lab", "--uninstall"])
+        .output()
+        .expect("tenir runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    insta::assert_snapshot!(text);
+    let commands: Vec<&str> = text.lines().filter(|l| l.starts_with("kubectl")).collect();
+    assert_eq!(commands.len(), 4, "{commands:#?}");
+    assert!(
+        commands[0].contains("delete application"),
+        "Argo CD stops applying the record before the keeper goes"
+    );
+    assert!(commands[2].contains("delete namespace tenir-system"));
+}

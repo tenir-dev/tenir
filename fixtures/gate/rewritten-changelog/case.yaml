@@ -1,0 +1,7 @@
+# Tenir rewrites a step that is already recorded.
+base: lab
+author: tenir[bot]
+approvals: [avery]
+passes: false
+expect:
+  - { change: "changelog lab/20261120t070003-build rewritten: steps[0].checks, steps[0].result", outcome: refused, why: the changelog only grows }

@@ -1,0 +1,235 @@
+# Setting up the gate on GitHub
+
+This guide sets up the gate on a record repository of your own on GitHub: the two GitHub apps, where each key and variable goes, the protected environment, the ruleset, and naming Tenir's bot in the charter. It is for ops, before Tenir is installed on a cluster. The examples use `acme/record` as the record repository; replace it with yours.
+
+## What the gate promises
+
+A pull request on the record repository merges only when the check `tenir/verify` has passed on it, and only the `tenir-verify` GitHub app can post that check. The check runs [`tenir verify`](../reference/cli.md#tenir-verify), which judges the change against the charter of the base revision and names who still has to approve it.
+
+A workflow that someone adds to the repository can report a check of its own called `tenir/verify`, but that report comes from GitHub Actions, not from the app. The ruleset accepts the check from the app alone, and so does the keeper, so such a report moves nothing.
+
+## Two apps, two identities
+
+| App | What it is | Who holds its key |
+| --- | --- | --- |
+| `tenir-verify` | The gate's identity. It posts `tenir/verify`, and does nothing else. | The record repository's protected environment `tenir-verify`, which only the default branch may use. |
+| `tenir` | Tenir's identity. Tenir's pull requests, comments and merges come from it, Argo CD reads the record through it, and people sign in to the CLI through its device flow. | The cluster: two Secrets that you create when you install Tenir. Never a repository. |
+
+The keeper never holds the `tenir-verify` key, so a keeper that is wrong or taken over cannot pass its own changes. Tenir's own key stays out of the record repository: there, anyone who can push a branch could read an ordinary repository secret from a workflow in a pull request, and then act as Tenir.
+
+## What you need
+
+- The [`gh` CLI](https://cli.github.com/), signed in as an owner of the organisation (or the account) that owns the record repository, and `jq`.
+- A browser. GitHub has no API for two steps: registering an app, and installing it.
+- On a private repository, environments and rulesets need GitHub Pro on a personal account, or GitHub Team on an organisation.
+- `tenir`, for the record's starting files. See the [quickstart](../quickstart.md#1-get-tenir).
+
+## What goes where
+
+| Name | Kind | Where | Read by |
+| --- | --- | --- | --- |
+| `TENIR_VERIFY_APP_ID` | Repository variable | `acme/record` | You, when you create the ruleset; and `tenir accept`, unless `--verify-app` or the environment variable `TENIR_VERIFY_APP_ID` gives the ID |
+| `TENIR_VERIFY_CLIENT_ID` | Repository variable | `acme/record` | The gate's workflow, to sign in as the `tenir-verify` app |
+| `TENIR_VERIFY_PRIVATE_KEY` | Secret of the environment `tenir-verify` | `acme/record` | The gate's workflow, which runs only from the default branch |
+| `tenir-github-app`: `app-id`, `installation-id`, `private-key.pem`, `verify-app-id` | Kubernetes Secret | Namespace `tenir-system` on the cluster | The keeper. `verify-app-id` is the `tenir-verify` app's ID: the keeper counts a `tenir/verify` check only when that app posted it. |
+| `tenir-record-repository`: `githubAppID`, `githubAppInstallationID`, `githubAppPrivateKey` | Kubernetes Secret | Namespace `argocd` on the cluster | Argo CD, to read the record |
+| The `tenir` app's Client ID | Environment variable `TENIR_GITHUB_CLIENT_ID` | The machine of each person who uses the CLI | `tenir login`. It is not secret. |
+
+The two Kubernetes Secrets are created when you [install Tenir](../quickstart.md#6-install-tenir-on-the-cluster). This guide gets you the values.
+
+## 0. Before you start
+
+```bash
+gh auth status        # signed in as an owner of acme
+REPO=acme/record      # the record repository
+```
+
+## 1. The record repository
+
+Skip this step if the record repository exists and holds the starting files. Otherwise create it and write them. `--ops` names someone in the ops crew; repeat it for each. The [quickstart](../quickstart.md#4-write-the-record) does the same with what `tenir preflight` found on the cluster.
+
+```bash
+gh repo create "$REPO" --private
+gh repo clone "$REPO" record && cd record
+tenir init --cluster lab --ops "$(gh api user --jq .login)"
+git add -A && git commit -m "The charter of lab" && git push origin HEAD:main
+cd ..
+```
+
+## 2. The `tenir-verify` app: the gate's check
+
+1. Register it in the browser, with the form filled in: checks read and write, pull requests and contents read-only, no webhook. For a record repository that belongs to an organisation, open:
+
+   ```text
+   https://github.com/organizations/acme/settings/apps/new?name=tenir-verify&description=Posts+the+tenir%2Fverify+check&url=https%3A%2F%2Fgithub.com%2Ftenir-dev%2Ftenir&public=false&webhook_active=false&checks=write&pull_requests=read&contents=read&metadata=read
+   ```
+
+   For one that belongs to a personal account, open the same query string on `https://github.com/settings/apps/new`. Check that the form asks for nothing else, keep **Only on this account**, and choose **Create GitHub App**. If the name is taken, choose another: everything below uses the slug that GitHub shows for the app.
+
+2. On the app's page, choose **Generate a private key**. The browser downloads a `.pem` file.
+
+3. Record the app's IDs, from the top of the app's page, as variables of the record repository:
+
+   ```bash
+   VERIFY_SLUG=tenir-verify              # the slug GitHub shows for the app
+   gh variable set TENIR_VERIFY_APP_ID    --repo "$REPO" --body "<App ID>"
+   gh variable set TENIR_VERIFY_CLIENT_ID --repo "$REPO" --body "<Client ID>"
+   ```
+
+   Keep the App ID at hand: it is also `verify-app-id` in the keeper's Secret.
+
+## 3. The environment that holds the check's key
+
+The key goes into an environment that only a workflow run from the default branch may use. The gate's workflow runs on `pull_request_target`, which always runs the default branch's copy of the workflow, never the pull request's, so a pull request cannot change what runs with the key.
+
+```bash
+gh api -X PUT "repos/$REPO/environments/tenir-verify" --input - <<'EOF'
+{ "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true } }
+EOF
+gh api -X POST "repos/$REPO/environments/tenir-verify/deployment-branch-policies" -f name=main -f type=branch
+
+gh secret set TENIR_VERIFY_PRIVATE_KEY --repo "$REPO" --env tenir-verify < ~/Downloads/"$VERIFY_SLUG".*.private-key.pem
+rm ~/Downloads/"$VERIFY_SLUG".*.private-key.pem
+```
+
+Then install the app on the record repository only. In the browser, choose **Only select repositories** and the record repository:
+
+```text
+https://github.com/apps/tenir-verify/installations/new
+```
+
+Use your app's slug in place of `tenir-verify` if GitHub gave it another.
+
+## 4. The `tenir` app: Tenir's identity
+
+Tenir's pull requests, comments and merges come from this app. It must never be able to change a workflow file, so the form leaves the workflows permission at **No access**.
+
+1. Register it, with contents and pull requests read and write, checks read-only, and actions read and write, so that it can ask the gate to run again. For an organisation, open:
+
+   ```text
+   https://github.com/organizations/acme/settings/apps/new?name=tenir&description=Tenir%27s+identity&url=https%3A%2F%2Fgithub.com%2Ftenir-dev%2Ftenir&public=false&webhook_active=false&contents=write&pull_requests=write&checks=read&actions=write&metadata=read
+   ```
+
+   For a personal account, use the same query string on `https://github.com/settings/apps/new`. The name `tenir` is taken on GitHub, so it is likely to be refused: choose another, such as `tenir-acme`. Keep **Only on this account**.
+
+2. On the app's page, under **Identifying and authorizing users**, select **Enable Device Flow** and save. `tenir login` signs people in through it.
+
+3. Generate its private key on the app's page, as for the first app. Keep the `.pem` file somewhere only you can read: it goes into the cluster when you install Tenir, and into no repository.
+
+4. Install it on the record repository only:
+
+   ```text
+   https://github.com/apps/tenir-acme/installations/new
+   ```
+
+   After the installation, the page's address ends in `/installations/<number>`: that number is the installation ID.
+
+5. Write down what the install step needs: the App ID, the Client ID, the installation ID and the path of the `.pem` file. The app's bot, the login its pull requests come from, is the slug followed by `[bot]`: `tenir-acme[bot]` for the slug `tenir-acme`.
+
+## 5. Name Tenir's bot in the charter
+
+The charter's `bot` says which login Tenir's changes come from. The gate treats pull requests from that login as Tenir's, and the keeper merges only pull requests that it opened. `tenir init` writes `tenir[bot]`; if your app's slug is not `tenir`, change it. Do this before step 7, while you can still push to the default branch:
+
+```bash
+BOT='tenir-acme[bot]'                 # your app's slug, followed by [bot]
+gh repo clone "$REPO" record-bot && cd record-bot
+sed -i.bak "s/^bot: .*/bot: ${BOT}/" charter/*.yaml && rm charter/*.yaml.bak
+git commit -am "Name Tenir's bot in the charter" && git push origin HEAD:main
+cd .. && rm -rf record-bot
+```
+
+A new record can take the bot from the start instead: `tenir init --bot 'tenir-acme[bot]'`.
+
+## 6. Actions
+
+Give workflows a read-only token, and do not let them approve pull requests:
+
+```bash
+gh api -X PUT "repos/$REPO/actions/permissions/workflow" \
+  -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false
+```
+
+The gate's workflow pulls Tenir's image, `ghcr.io/tenir-dev/tenir`, at the release that `tenir init` wrote into it. If you run the gate with an image from a private package instead, give the record repository read access to it: in the package's settings, choose **Add Repository** under **Manage Actions access**, pick the record repository and give it the role **Read**.
+
+## 7. The ruleset
+
+A pull request is required, with no approvals, because the check decides who has to approve, from the charter. `tenir/verify` is required from the `tenir-verify` app only. Nobody may bypass it, force-push to the default branch or delete it.
+
+```bash
+app_id=$(gh variable get TENIR_VERIFY_APP_ID --repo "$REPO")
+jq -n --argjson app "$app_id" '{
+  name: "tenir-gate", target: "branch", enforcement: "active",
+  conditions: { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } },
+  bypass_actors: [],
+  rules: [
+    { type: "deletion" },
+    { type: "non_fast_forward" },
+    { type: "pull_request", parameters: {
+        required_approving_review_count: 0, dismiss_stale_reviews_on_push: false,
+        require_code_owner_review: false, require_last_push_approval: false,
+        required_review_thread_resolution: false } },
+    { type: "required_status_checks", parameters: {
+        strict_required_status_checks_policy: false,
+        required_status_checks: [ { context: "tenir/verify", integration_id: $app } ] } }
+  ] }' | gh api -X POST "repos/$REPO/rulesets" --input - --jq '"ruleset " + .name + ": " + .enforcement'
+```
+
+From now on, every change to the default branch, the charter included, goes through a pull request and the gate.
+
+## 8. Check that it works
+
+List what is set, then open a pull request that changes only the README:
+
+```bash
+gh variable list --repo "$REPO"
+gh secret list --repo "$REPO" --env tenir-verify
+gh api "repos/$REPO/rulesets" --jq '.[] | .name'
+
+gh repo clone "$REPO" record-check && cd record-check
+git switch -c try-the-gate && echo "A first change." >> README.md
+git commit -am "Try the gate" && git push -u origin try-the-gate
+gh pr create --repo "$REPO" --fill
+sleep 60
+gh pr checks --repo "$REPO"          # tenir/verify passes: the README is free text
+gh api "repos/$REPO/commits/$(git rev-parse HEAD)/check-runs" \
+  --jq '.check_runs[] | select(.name == "tenir/verify") | {app: .app.slug, conclusion}'
+```
+
+The last command must name your `tenir-verify` app, not `github-actions`. Close the pull request afterwards:
+
+```bash
+gh pr close --repo "$REPO" try-the-gate --delete-branch
+cd .. && rm -rf record-check
+```
+
+## Running the gate again after an approval
+
+An approval starts no workflow run. After someone approves a pull request, ask the gate to look again, or wait up to six hours for its scheduled run:
+
+```bash
+gh workflow run tenir-verify.yml --repo "$REPO" -f pr=<number>
+```
+
+Without `-f pr`, it checks every open pull request. A merge into the default branch also runs it for every open pull request, so a hold that ops merge reaches them all.
+
+## Keeping the gate's workflow current
+
+The workflow is ops' file, and Tenir never changes it. It judges each pull request with the newest Tenir release among the one it names and the ones the record's platform files name, so it follows Tenir's own upgrades without an edit. When a release changes the workflow itself, ops replace their copy through a pull request: [Upgrading](upgrading.md#the-gates-workflow) says how.
+
+## For Tenir's own end-to-end tests
+
+Tenir's GitHub host has a contract test that runs against real GitHub: it opens a pull request on a throwaway record repository set up as above, reads it, comments on it, checks that it cannot merge before the gate has passed, and leaves it for you to close. It is ignored unless asked for, and reads these variables:
+
+| Variable | Value |
+| --- | --- |
+| `TENIR_CONTRACT_REPOSITORY` | The throwaway record repository, as `owner/name` |
+| `TENIR_CONTRACT_APP_ID` | The `tenir` app's App ID |
+| `TENIR_CONTRACT_INSTALLATION` | The `tenir` app's installation ID on that repository |
+| `TENIR_CONTRACT_KEY_FILE` | The path of the `tenir` app's private key |
+| `TENIR_CONTRACT_VERIFY_APP_ID` | The `tenir-verify` app's App ID |
+
+From a checkout of `tenir-dev/tenir`:
+
+```bash
+cargo test -p tenir-githost --test contract -- --ignored
+```

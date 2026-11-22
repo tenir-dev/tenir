@@ -1,0 +1,644 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The rules of the gate (`docs/security-model.md`), applied to each change with the charter of the base
+//! revision, the change's author and its approvals.
+
+use std::collections::BTreeSet;
+
+use tenir_record::charter::{Authority, Charter, Sandbox, WorkloadType};
+use tenir_record::decision::Crew;
+use tenir_record::snapshot::{RecordError, Snapshot};
+use tenir_record::values::{Login, WorkloadRef};
+use tenir_record::workload::{Completeness, Workload};
+use tenir_record::{ChangeClass, Id, Name, UndoKind};
+
+use crate::change::{Change, changes};
+use crate::classify::{Classified, PackIndex, Subject, classify};
+use crate::report::{Outcome, Report, Requirement, RevisionError, Verdict};
+
+/// Who made a change and who approved it, as the Git host reports them,
+/// whether the head's generated files are exactly what its sources render to
+/// (`tenir_packs::render::check`), and the moment the change is judged at.
+/// The verdict reads no clock: whoever asks for it says what time it is.
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    pub actor: &'a str,
+    pub approvals: &'a [String],
+    pub rendered: bool,
+    pub now: tenir_record::values::Timestamp,
+}
+
+/// One loaded revision of the record and its errors.
+#[derive(Debug, Clone, Copy)]
+pub struct Revision<'a> {
+    pub snapshot: &'a Snapshot,
+    pub errors: &'a [RecordError],
+}
+
+/// The verdict on the change from `base` to `head`.
+pub fn verdict(
+    base: Revision<'_>,
+    head: Revision<'_>,
+    request: Request<'_>,
+    packs: &dyn PackIndex,
+) -> Report {
+    let judge = Judge {
+        base: base.snapshot,
+        head: head.snapshot,
+        request,
+    };
+    let verdicts: Vec<Verdict> = classify(&changes(base.snapshot, head.snapshot), packs)
+        .iter()
+        .map(|c| Verdict {
+            change: c.change.to_string(),
+            class: c.class,
+            undo: c.undo,
+            outcome: judge.judge(c),
+        })
+        .collect();
+    let errors: Vec<RevisionError> = [("base", base.errors), ("head", head.errors)]
+        .into_iter()
+        .flat_map(|(revision, errors)| {
+            errors.iter().map(move |e| RevisionError {
+                revision,
+                path: e.path.clone(),
+                field: e.field.clone(),
+                message: e.message.clone(),
+            })
+        })
+        .collect();
+    Report {
+        passed: errors.is_empty() && verdicts.iter().all(Verdict::allowed),
+        actor: request.actor.to_owned(),
+        approvals: request.approvals.to_vec(),
+        errors,
+        verdicts,
+    }
+}
+
+/// An approval a change needs: from one crew, as the base charter names it.
+struct Need {
+    crew: Crew,
+    members: Vec<Login>,
+    why: String,
+}
+
+struct Judge<'a> {
+    base: &'a Snapshot,
+    head: &'a Snapshot,
+    request: Request<'a>,
+}
+
+impl Judge<'_> {
+    fn judge(&self, c: &Classified) -> Outcome {
+        if self.actor_is_bot()
+            && let Some(cluster) = self.held_cluster(&c.subject)
+        {
+            return refused(format!(
+                "the charter of {cluster} is held: Tenir makes no change until ops releases it"
+            ));
+        }
+        match &c.subject {
+            Subject::Charter { cluster } => self.charter(c, cluster),
+            Subject::Workload { workload } => self.workload(c, workload),
+            Subject::Decision { id } => self.decision(c, id),
+            Subject::Changelog { .. } => match c.change {
+                Change::ChangelogAdded { .. } | Change::ChangelogGrew { .. }
+                    if self.actor_is_bot() =>
+                {
+                    allowed("Tenir writes the changelog")
+                }
+                Change::ChangelogAdded { .. } | Change::ChangelogGrew { .. } => {
+                    refused("only Tenir writes the changelog")
+                }
+                _ => refused("the changelog only grows: an entry is never rewritten or removed"),
+            },
+            Subject::PlatformNote { .. } if self.actor_is_bot() => {
+                allowed("Tenir's own notes in platform.yaml")
+            }
+            Subject::Platform { .. } | Subject::PlatformNote { .. } if !self.actor_is_bot() => {
+                refused("Tenir writes platform.yaml; people pin components in the charter instead")
+            }
+            Subject::Platform { cluster } => {
+                let Some(charter) = self.base.charters.get(cluster) else {
+                    return no_charter(cluster);
+                };
+                let (Some(class), Some(undo)) = (c.class, c.undo) else {
+                    return refused("the change has no class");
+                };
+                self.by_authority(charter, class, undo, None)
+            }
+            Subject::PlatformNote { .. } => unreachable!("handled above for both authors"),
+            Subject::Generated { .. } if !self.actor_is_bot() => refused(
+                "a generated file changes only through its sources, never by hand: pin the component in the charter instead",
+            ),
+            Subject::Generated { .. } if self.request.rendered => {
+                allowed("it is what its sources render to, which the gate checked")
+            }
+            Subject::Generated { cluster } => match self.base.charters.get(cluster) {
+                None => no_charter(cluster),
+                Some(charter) => self.decide(
+                    vec![self.need(
+                        Crew::Ops,
+                        charter,
+                        "the gate could not check that it is what its sources render to",
+                    )],
+                    "",
+                ),
+            },
+            Subject::Patch { cluster } => match self.base.charters.get(cluster) {
+                None => no_charter(cluster),
+                Some(charter) => self.decide(
+                    vec![self.need(Crew::Ops, charter, "a local patch always goes to ops")],
+                    "",
+                ),
+            },
+            Subject::Gate if self.actor_is_bot() => {
+                refused("Tenir never changes the gate's workflow or the owners file")
+            }
+            Subject::Gate => self.decide(vec![self.ops_of_all("only ops change the gate")], ""),
+            Subject::Readme => allowed("the README is free text"),
+            Subject::Outside { .. } if self.actor_is_bot() => {
+                refused("Tenir writes only the record")
+            }
+            Subject::Outside { workflow: true } => self.decide(
+                vec![self.ops_of_all(
+                    "a workflow can act on the gate, so ops approve changes under .github/",
+                )],
+                "",
+            ),
+            Subject::Outside { workflow: false } => allowed("outside the record"),
+        }
+    }
+
+    fn charter(&self, c: &Classified, cluster: &Name) -> Outcome {
+        if self.actor_is_bot() {
+            return refused(
+                "Tenir never changes a charter: pins and holds are made in a person's name",
+            );
+        }
+        if let Change::CharterAdded { .. } = c.change {
+            if self.base.charters.is_empty() {
+                return refused(
+                    "the first charter is committed to the default branch before the gate is required (see tenir init)",
+                );
+            }
+            return self.decide(vec![self.ops_of_all("only ops add a charter")], "");
+        }
+        match self.base.charters.get(cluster) {
+            None => no_charter(cluster),
+            Some(charter) => self.decide(
+                vec![self.need(Crew::Ops, charter, "only ops change the charter")],
+                "",
+            ),
+        }
+    }
+
+    /// Whether the base has `w` as a draft, placed, whose charter's draft
+    /// period is over by the gate's clock.
+    fn draft_ended(&self, charter: &Charter, w: &WorkloadRef) -> bool {
+        let Some(dir) = self.base.workloads.get(w) else {
+            return false;
+        };
+        if dir.workload.completeness(dir.scenarios.len()) != Completeness::Draft {
+            return false;
+        }
+        let period = charter
+            .allocations
+            .get(&Name::new(tenir_record::charter::DRAFT).expect("a valid name"))
+            .and_then(|a| a.expires_after.as_ref())
+            .map(|d| i64::try_from(d.seconds()).unwrap_or(i64::MAX));
+        let placed = self
+            .base
+            .platforms
+            .get(&charter.cluster)
+            .and_then(|p| p.workloads.iter().find(|p| &p.workload == w))
+            .and_then(|p| p.placed_at);
+        match (period, placed) {
+            (Some(period), Some(at)) => {
+                at.as_jiff().as_second().saturating_add(period)
+                    <= self.request.now.as_jiff().as_second()
+            }
+            _ => false,
+        }
+    }
+
+    fn workload(&self, c: &Classified, w: &WorkloadRef) -> Outcome {
+        let Some(charter) = self.single_charter() else {
+            return refused(
+                "a workload needs exactly one charter in the record: this release keeps one cluster",
+            );
+        };
+        let team = Crew::Team(w.team.clone());
+        if let Change::WorkloadRemoved { .. } = c.change {
+            if self.actor_is_bot() && self.draft_ended(charter, w) {
+                return allowed("its draft period ended, so Tenir retires it");
+            }
+            return self.decide(
+                vec![self.need(team, charter, "only its team retires a workload")],
+                "",
+            );
+        }
+        let Some(dir) = self.head.workloads.get(w) else {
+            return refused("the workload is not in the head revision");
+        };
+        let workload = &dir.workload;
+        if !charter.allows(WorkloadType::Task, Sandbox::Gvisor) {
+            return refused(format!(
+                "the charter of {} does not allow tasks in gVisor sandboxes",
+                charter.cluster
+            ));
+        }
+        let missing = workload.missing(dir.scenarios.len());
+        if !missing.is_empty() {
+            return refused(format!(
+                "not ready to accept: it still needs {}",
+                missing.join(", ")
+            ));
+        }
+        if matches!(c.change, Change::WorkloadDeclared { .. }) && charter.is_held() {
+            return refused(format!(
+                "the charter of {} is held: no workload is accepted until ops releases it",
+                charter.cluster
+            ));
+        }
+
+        let mut needs = Vec::new();
+        if !self.actor_is_bot() {
+            needs.push(self.need(team.clone(), charter, "only its team changes a workload"));
+        } else if c.class == Some(ChangeClass::WorkloadSameVersion) {
+            if let Some(outcome) = self.authority_need(
+                charter,
+                ChangeClass::WorkloadSameVersion,
+                UndoKind::Revert,
+                Some(&team),
+                &mut needs,
+            ) {
+                return outcome;
+            }
+        } else {
+            needs.push(self.need(
+                team.clone(),
+                charter,
+                "a new version of a workload is its owner's to accept",
+            ));
+        }
+        let others: Vec<&Workload> = self
+            .head
+            .workloads
+            .iter()
+            .filter(|(other, dir)| {
+                other.team == w.team
+                    && *other != w
+                    && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+            })
+            .map(|(_, dir)| &dir.workload)
+            .collect();
+        for (class, why) in beyond_charter(charter, &w.team, workload, &others) {
+            let before = needs.len();
+            if let Some(Outcome::Refused { why: rule }) =
+                self.authority_need(charter, class, UndoKind::Revert, None, &mut needs)
+            {
+                return refused(format!("{why}, and {rule}"));
+            }
+            if let Some(need) = needs.get_mut(before) {
+                need.why = format!("{why}; {}", need.why);
+            }
+        }
+        let alone = format!("the charter lets Tenir resize {w} inside its allocation alone");
+        self.decide(needs, &alone)
+    }
+
+    fn decision(&self, c: &Classified, id: &Id) -> Outcome {
+        match c.change {
+            Change::DecisionOpened { .. } if self.actor_is_bot() => {
+                allowed("Tenir opens decisions")
+            }
+            Change::DecisionOpened { .. } => refused("only Tenir opens decisions"),
+            Change::DecisionAnswered { .. } => {
+                if self.actor_is_bot() {
+                    return refused("Tenir does not answer decisions: the crew that owns one does");
+                }
+                let Some(decision) = self.head.decisions.get(id) else {
+                    return refused("the decision is not in the head revision");
+                };
+                let Some(charter) = self.base.charters.get(&decision.cluster) else {
+                    return no_charter(&decision.cluster);
+                };
+                let Some(answer) = &decision.answer else {
+                    return refused("the decision has no answer");
+                };
+                let crew = self.need(
+                    decision.owner.clone(),
+                    charter,
+                    "a decision is answered by the crew that owns it",
+                );
+                if !crew.members.contains(&answer.by) {
+                    return refused(format!(
+                        "answered in the name of {}, who is not in {}",
+                        answer.by, decision.owner
+                    ));
+                }
+                let signer = Need {
+                    crew: decision.owner.clone(),
+                    members: vec![answer.by.clone()],
+                    why: format!("the answer carries {}'s name", answer.by),
+                };
+                self.decide(vec![crew, signer], "")
+            }
+            _ => refused("a decision can only be answered, and only once"),
+        }
+    }
+
+    /// The outcome for a change that Tenir makes under the charter's
+    /// authority table. `owner` is the crew to ask for workload classes.
+    fn by_authority(
+        &self,
+        charter: &Charter,
+        class: ChangeClass,
+        undo: UndoKind,
+        owner: Option<&Crew>,
+    ) -> Outcome {
+        let mut needs = Vec::new();
+        if let Some(outcome) = self.authority_need(charter, class, undo, owner, &mut needs) {
+            return outcome;
+        }
+        let alone = match class.authority_class() {
+            Some(ac) => format!("authority.{ac} is alone"),
+            None => "allowed".to_owned(),
+        };
+        self.decide(needs, &alone)
+    }
+
+    /// Adds the approval that the authority table asks for. Returns the
+    /// outcome when the table refuses the change.
+    fn authority_need(
+        &self,
+        charter: &Charter,
+        class: ChangeClass,
+        undo: UndoKind,
+        owner: Option<&Crew>,
+        needs: &mut Vec<Need>,
+    ) -> Option<Outcome> {
+        let Some(ac) = class.authority_class() else {
+            if let Some(owner) = owner {
+                needs.push(self.need(
+                    owner.clone(),
+                    charter,
+                    "a new version of a workload is its owner's to accept",
+                ));
+            }
+            return None;
+        };
+        let asked = match (class, owner) {
+            (ChangeClass::WorkloadSameVersion | ChangeClass::WorkloadNewVersion, Some(owner)) => {
+                owner.clone()
+            }
+            _ => Crew::Ops,
+        };
+        match charter.authority(ac) {
+            Authority::Never => Some(refused(format!("authority.{ac} is never"))),
+            Authority::Alone if undo == UndoKind::None => {
+                needs.push(self.need(
+                    Crew::Ops,
+                    charter,
+                    "it cannot be undone, so it always goes to ops",
+                ));
+                None
+            }
+            Authority::Alone => None,
+            Authority::Ask => {
+                needs.push(self.need(asked, charter, &format!("authority.{ac} is ask")));
+                None
+            }
+        }
+    }
+
+    fn need(&self, crew: Crew, charter: &Charter, why: &str) -> Need {
+        let members = match &crew {
+            Crew::Ops => charter.people.ops.clone(),
+            Crew::Team(team) => charter.people.teams.get(team).cloned().unwrap_or_default(),
+        };
+        Need {
+            crew,
+            members,
+            why: why.to_owned(),
+        }
+    }
+
+    fn ops_of_all(&self, why: &str) -> Need {
+        let members: BTreeSet<Login> = self
+            .base
+            .charters
+            .values()
+            .flat_map(|c| c.people.ops.iter().cloned())
+            .collect();
+        Need {
+            crew: Crew::Ops,
+            members: members.into_iter().collect(),
+            why: why.to_owned(),
+        }
+    }
+
+    /// Allowed when every need is met by the author or by an approval.
+    fn decide(&self, needs: Vec<Need>, alone: &str) -> Outcome {
+        let mut met = Vec::new();
+        let mut unmet = Vec::new();
+        for need in needs {
+            match self.met_by(&need.members) {
+                Some(by) => met.push(format!("{}: {by}", need.crew)),
+                None => unmet.push(Requirement {
+                    crew: need.crew.to_string(),
+                    members: need.members.iter().map(|m| m.as_str().to_owned()).collect(),
+                    why: need.why,
+                }),
+            }
+        }
+        if !unmet.is_empty() {
+            return Outcome::Needs { from: unmet };
+        }
+        let why = if met.is_empty() {
+            alone.to_owned()
+        } else {
+            met.join("; ")
+        };
+        Outcome::Allowed { why }
+    }
+
+    /// Whether the author, or an approval from someone other than the author
+    /// and the bot, comes from one of `members`.
+    fn met_by(&self, members: &[Login]) -> Option<String> {
+        let actor = self.request.actor;
+        if !self.actor_is_bot() && members.iter().any(|m| m.matches(actor)) {
+            return Some(format!("{actor} is the author"));
+        }
+        self.request
+            .approvals
+            .iter()
+            .filter(|a| !a.eq_ignore_ascii_case(actor) && !self.is_bot(a))
+            .find(|a| members.iter().any(|m| m.matches(a)))
+            .map(|a| format!("approved by {a}"))
+    }
+
+    fn actor_is_bot(&self) -> bool {
+        self.is_bot(self.request.actor)
+    }
+
+    fn is_bot(&self, login: &str) -> bool {
+        self.base.charters.values().any(|c| c.is_bot(login))
+    }
+
+    fn single_charter(&self) -> Option<&Charter> {
+        let mut charters = self.base.charters.values();
+        match (charters.next(), charters.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// The held cluster whose hold stops a change by Tenir to `subject`.
+    fn held_cluster(&self, subject: &Subject) -> Option<Name> {
+        let held = |cluster: &Name| {
+            self.base
+                .charters
+                .get(cluster)
+                .is_some_and(Charter::is_held)
+        };
+        let any_held = || {
+            self.base
+                .charters
+                .values()
+                .find(|c| c.is_held())
+                .map(|c| c.cluster.clone())
+        };
+        match subject {
+            Subject::Charter { cluster }
+            | Subject::Changelog { cluster }
+            | Subject::Platform { cluster }
+            | Subject::PlatformNote { cluster }
+            | Subject::Generated { cluster }
+            | Subject::Patch { cluster } => held(cluster).then(|| cluster.clone()),
+            Subject::Decision { id } => {
+                let decision = self
+                    .head
+                    .decisions
+                    .get(id)
+                    .or_else(|| self.base.decisions.get(id))?;
+                held(&decision.cluster).then(|| decision.cluster.clone())
+            }
+            Subject::Workload { .. }
+            | Subject::Gate
+            | Subject::Readme
+            | Subject::Outside { .. } => any_held(),
+        }
+    }
+}
+
+/// What a workload asks for beyond its team's part of the charter, by class.
+fn beyond_charter(
+    charter: &Charter,
+    team: &Name,
+    workload: &Workload,
+    others: &[&Workload],
+) -> Vec<(ChangeClass, String)> {
+    let mut out = Vec::new();
+    if !charter.people.teams.contains_key(team) {
+        out.push((
+            ChangeClass::Team,
+            format!("{team} is not a team in the charter"),
+        ));
+    }
+    let reach = charter.reach.get(team);
+    let mut beyond = Vec::new();
+    if let Some(model) = &workload.reach.model
+        && !reach.is_some_and(|r| r.credentials.contains(model))
+    {
+        beyond.push(format!("credential {model}"));
+    }
+    for host in &workload.reach.hosts {
+        if !reach.is_some_and(|r| r.hosts.contains(host)) {
+            beyond.push(format!("host {host}"));
+        }
+    }
+    for repo in &workload.reach.repositories {
+        if !reach.is_some_and(|r| r.hosts.iter().any(|h| h.as_str() == repo.host())) {
+            beyond.push(format!("repository {repo}"));
+        }
+    }
+    if !beyond.is_empty() {
+        out.push((
+            ChangeClass::Reach,
+            format!("beyond {team}'s reach: {}", beyond.join(", ")),
+        ));
+    }
+    if let Some(a) = &workload.allocation {
+        match charter.team_allocation(team) {
+            None => out.push((ChangeClass::Allocation, format!("{team} has no allocation"))),
+            Some(share) => {
+                let runs = u128::from(a.at_once);
+                if a.cpu.millis() * runs > share.cpu.millis()
+                    || a.memory.millis() * runs > share.memory.millis()
+                    || a.at_once > share.at_once
+                {
+                    out.push((
+                        ChangeClass::Allocation,
+                        format!(
+                            "{} runs of {} CPU and {} exceed {team}'s allocation of {} CPU, {} and {} runs at once",
+                            a.at_once, a.cpu, a.memory, share.cpu, share.memory, share.at_once
+                        ),
+                    ));
+                } else {
+                    // Next to the team's other workloads, at their runs at once.
+                    let held = |f: fn(&tenir_record::workload::WorkloadAllocation) -> u128| {
+                        others
+                            .iter()
+                            .filter_map(|o| o.allocation.as_ref())
+                            .map(|o| f(o) * u128::from(o.at_once))
+                            .sum::<u128>()
+                    };
+                    let cpu = held(|o| o.cpu.millis()) + a.cpu.millis() * runs;
+                    let memory = held(|o| o.memory.millis()) + a.memory.millis() * runs;
+                    let at_once: u32 = others
+                        .iter()
+                        .filter_map(|o| o.allocation.as_ref())
+                        .map(|o| o.at_once)
+                        .sum::<u32>()
+                        + a.at_once;
+                    if cpu > share.cpu.millis()
+                        || memory > share.memory.millis()
+                        || at_once > share.at_once
+                    {
+                        let mib = |m: u128| m / 1000 / (1 << 20);
+                        out.push((
+                            ChangeClass::Allocation,
+                            format!(
+                                "with {team}'s other workloads it takes {}m CPU, {}Mi and {at_once} runs at once, beyond {team}'s allocation of {} CPU, {} and {} runs at once",
+                                cpu,
+                                mib(memory),
+                                share.cpu,
+                                share.memory,
+                                share.at_once
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn allowed(why: impl Into<String>) -> Outcome {
+    Outcome::Allowed { why: why.into() }
+}
+
+fn refused(why: impl Into<String>) -> Outcome {
+    Outcome::Refused { why: why.into() }
+}
+
+fn no_charter(cluster: &Name) -> Outcome {
+    refused(format!(
+        "the base revision has no charter for cluster {cluster}"
+    ))
+}

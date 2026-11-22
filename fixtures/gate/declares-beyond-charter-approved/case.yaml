@@ -1,0 +1,8 @@
+# The same workload, with ops' approval.
+base: lab
+head: declares-beyond-charter
+author: alice
+approvals: [avery]
+passes: true
+expect:
+  - { change: workload growth/crawler declared, outcome: allowed, why: "ops: approved by avery" }

@@ -1,0 +1,60 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: suite
+
+# The suite on a hosted Linux runner: a kind cluster made with Agent
+# Substrate's own script, and the scenarios named, or all of them. It runs
+# only when someone starts it: a few scenarios take an hour, all of them several.
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: The scenarios to run, separated by spaces. Empty runs them all.
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: suite
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: crane, which copies the pack images into the kind registry
+        run: |
+          curl -fsSL -o crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tar.gz" | sha256sum -c -
+          tar -xzf crane.tar.gz crane && sudo mv crane /usr/local/bin/crane
+      - name: crane reads the pack images
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: crane auth login ghcr.io -u "${ACTOR}" --password-stdin <<< "${TOKEN}"
+      # Go builds the kind that Agent Substrate's script pins; GOTOOLCHAIN
+      # fetches the Go release its tools ask for.
+      - name: The suite
+        env:
+          GOTOOLCHAIN: auto
+          SCENARIOS: ${{ inputs.scenarios }}
+        run: |
+          read -r -a chosen <<< "${SCENARIOS}"
+          suite/run.sh "${chosen[@]}"
+      - name: The cluster, when the suite failed
+        if: failure()
+        run: |
+          kubeconfig=suite/.tmp/kubeconfig
+          [[ -f "${kubeconfig}" ]] || exit 0
+          kubectl --kubeconfig "${kubeconfig}" get pods -A -o wide || true
+          kubectl --kubeconfig "${kubeconfig}" get events -A --sort-by=.lastTimestamp | tail -n 100 || true
+          kubectl --kubeconfig "${kubeconfig}" -n argocd get applications -o yaml || true

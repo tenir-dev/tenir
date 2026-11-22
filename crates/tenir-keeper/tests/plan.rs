@@ -1,0 +1,455 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::path::PathBuf;
+
+use tenir_keeper::plan::{Inputs, plan};
+use tenir_packs::Index;
+use tenir_record::platform::{Parameter, Phase, Platform};
+use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
+
+fn lab() -> Name {
+    Name::new("lab").unwrap()
+}
+
+fn record() -> Snapshot {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/lab");
+    let (snapshot, errors) = Snapshot::from_dir(&root).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    snapshot
+}
+
+fn inputs(gitops_present: bool) -> Inputs {
+    Inputs {
+        keeper_image: "ghcr.io/tenir-dev/tenir:0.3.0".into(),
+        keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
+        record_repository: "https://github.com/acme/record.git".into(),
+        kind_cluster: Some("lab".into()),
+        default_storage_class: Some("standard".into()),
+        gitops_present,
+        today: None,
+        also: Vec::new(),
+    }
+}
+
+fn with_platform(
+    mut record: Snapshot,
+    components: Vec<tenir_record::platform::Component>,
+) -> Snapshot {
+    let mut platform: Platform = record.platforms[&lab()].clone();
+    platform.components = components;
+    record.platforms.insert(lab(), platform);
+    record
+}
+
+fn steps(plan: &tenir_keeper::plan::Plan) -> Vec<(String, Vec<String>)> {
+    plan.components
+        .iter()
+        .map(|c| {
+            (
+                c.component.name.to_string(),
+                c.steps.iter().map(|s| s.id.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_empty_platform_with_a_task_workload_gives_the_build() {
+    let packs = Index::builtin().unwrap();
+    let plan = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    assert_eq!(
+        steps(&plan),
+        [
+            (
+                "agent-substrate".to_owned(),
+                vec![
+                    "installer-access".into(),
+                    "install".into(),
+                    "access-policy".into()
+                ]
+            ),
+            ("tenir-workers".to_owned(), vec!["pool".into()]),
+            ("ax".to_owned(), vec!["database".into(), "server".into()]),
+        ]
+    );
+    assert!(plan.components.iter().all(|c| c.phase == Phase::Install));
+    let substrate = &plan.components[0].component;
+    assert_eq!(
+        substrate.parameters["routerIdentities"],
+        Parameter::Text(
+            "spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper"
+                .into()
+        )
+    );
+    assert_eq!(
+        substrate.parameters["kindCluster"],
+        Parameter::Text("lab".into())
+    );
+    let ax = &plan.components[2].component;
+    assert_eq!(
+        ax.parameters["storageClass"],
+        Parameter::Text("standard".into())
+    );
+    assert!(
+        plan.summary.iter().any(|l| l.contains("cluster-admin")),
+        "{:#?}",
+        plan.summary
+    );
+    assert!(
+        plan.summary.iter().any(|l| l.contains("footprint")),
+        "{:#?}",
+        plan.summary
+    );
+    assert!(
+        plan.copies
+            .iter()
+            .all(|c| c.to.starts_with("ghcr.io/acme/agents/")),
+        "the lab charter's registry: {:#?}",
+        plan.copies
+    );
+}
+
+#[test]
+fn without_a_gitops_engine_argo_cd_comes_first() {
+    let packs = Index::builtin().unwrap();
+    let plan = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(false),
+    );
+    assert_eq!(plan.components[0].component.name.as_str(), "argo-cd");
+}
+
+#[test]
+fn a_platform_that_fits_gives_an_empty_plan() {
+    let packs = Index::builtin().unwrap();
+    let full = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let built: Vec<_> = full
+        .components
+        .iter()
+        .map(|c| c.component.clone())
+        .collect();
+    let again = plan(
+        &with_platform(record(), built),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    assert!(again.is_empty(), "{:#?}", again.components);
+}
+
+#[test]
+fn an_older_ax_is_an_upgrade() {
+    let packs = Index::builtin().unwrap();
+    let full = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let mut built: Vec<_> = full
+        .components
+        .iter()
+        .map(|c| c.component.clone())
+        .collect();
+    built[2].version = "68877621f9e2".into();
+    let again = plan(
+        &with_platform(record(), built),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    assert_eq!(again.components.len(), 1);
+    assert_eq!(again.components[0].phase, Phase::Upgrade);
+    // The upgrade's order, each step a platform upgrade that a revert undoes.
+    let planned: Vec<(String, ChangeClass, UndoKind)> = again.components[0]
+        .steps
+        .iter()
+        .map(|s| (s.id.clone(), s.class, s.undo))
+        .collect();
+    let expected: Vec<(String, ChangeClass, UndoKind)> = [
+        "pause", "server", "wrap", "objects", "prove", "switch", "clean",
+    ]
+    .iter()
+    .map(|id| {
+        (
+            id.to_string(),
+            ChangeClass::PlatformUpgrade,
+            UndoKind::Revert,
+        )
+    })
+    .collect();
+    assert_eq!(planned, expected);
+}
+
+#[test]
+fn an_older_substrate_moves_in_upstream_s_order() {
+    let packs = Index::builtin().unwrap();
+    let full = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let mut built: Vec<_> = full
+        .components
+        .iter()
+        .map(|c| c.component.clone())
+        .collect();
+    let substrate = built
+        .iter_mut()
+        .find(|c| c.name.as_str() == "agent-substrate")
+        .unwrap();
+    substrate.version = "v0.9.3".into();
+    let minor = plan(
+        &with_platform(record(), built.clone()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let ids = |plan: &tenir_keeper::plan::Plan| {
+        plan.components
+            .iter()
+            .find(|c| c.component.name.as_str() == "agent-substrate")
+            .map(|c| {
+                c.steps
+                    .iter()
+                    .map(|s| (s.id.clone(), s.undo))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+    };
+    let restore = UndoKind::Restore;
+    let revert = UndoKind::Revert;
+    let upstream = |with_backup: bool| {
+        let mut steps = vec![
+            ("certificates".to_owned(), restore),
+            ("node-agent".to_owned(), restore),
+            ("pause".to_owned(), revert),
+            ("worker-pools".to_owned(), restore),
+        ];
+        if with_backup {
+            steps.push(("backup".to_owned(), restore));
+        }
+        steps.extend([
+            ("api-server".to_owned(), restore),
+            ("controller".to_owned(), restore),
+            ("network".to_owned(), restore),
+            ("sandbox-config".to_owned(), restore),
+            ("rest".to_owned(), restore),
+        ]);
+        steps
+    };
+    assert_eq!(
+        ids(&minor),
+        upstream(true),
+        "a new minor release backs the database up"
+    );
+
+    // A patch release, from a pack pinned one patch later, takes no backup.
+    let pack = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packs/agent-substrate/pack.yaml"),
+    )
+    .unwrap()
+    .replace("  release: v1.0.0", "  release: v1.0.1");
+    let patched = Index::builtin_with([("agent-substrate/pack.yaml".to_owned(), pack)]).unwrap();
+    substrate_at(&mut built, "v1.0.0");
+    let patch = plan(
+        &with_platform(record(), built),
+        &lab(),
+        &patched,
+        &inputs(true),
+    );
+    assert_eq!(ids(&patch), upstream(false));
+}
+
+fn substrate_at(built: &mut [tenir_record::platform::Component], version: &str) {
+    if let Some(c) = built
+        .iter_mut()
+        .find(|c| c.name.as_str() == "agent-substrate")
+    {
+        c.version = version.into();
+    }
+}
+
+#[test]
+fn argo_cd_comes_first_unless_the_charter_reuses_an_engine() {
+    let packs = Index::builtin().unwrap();
+    let empty = with_platform(record(), Vec::new());
+    let first = plan(&empty, &lab(), &packs, &inputs(false));
+    assert_eq!(first.components[0].component.name.as_str(), "argo-cd");
+    let mut reusing = empty.clone();
+    reusing.charters.get_mut(&lab()).unwrap().must_reuse.gitops =
+        Some(tenir_record::charter::GitOps::ArgoCd);
+    let reused = plan(&reusing, &lab(), &packs, &inputs(false));
+    assert!(
+        reused
+            .components
+            .iter()
+            .all(|c| c.component.name.as_str() != "argo-cd"),
+        "{:?}",
+        steps(&reused)
+    );
+}
+
+#[test]
+fn the_first_accepted_task_builds_the_platform_and_a_charter_alone_does_not() {
+    let packs = Index::builtin().unwrap();
+    let mut empty = with_platform(record(), Vec::new());
+    empty.workloads.clear();
+    assert!(plan(&empty, &lab(), &packs, &inputs(true)).is_empty());
+    let accepted = with_platform(record(), Vec::new());
+    assert!(!plan(&accepted, &lab(), &packs, &inputs(true)).is_empty());
+}
+
+#[test]
+fn a_pin_holds_a_component_until_it_expires() {
+    use tenir_record::charter::Pin;
+    use tenir_record::values::Date;
+    let packs = Index::builtin().unwrap();
+    let full = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let mut built: Vec<_> = full
+        .components
+        .iter()
+        .map(|c| c.component.clone())
+        .collect();
+    let ax = built.iter().position(|c| c.name.as_str() == "ax").unwrap();
+    built[ax].version = "68877621f9e2".into();
+    let pinned = |version: &str, until: &str| {
+        let mut record = with_platform(record(), built.clone());
+        record.charters.get_mut(&lab()).unwrap().pins = vec![Pin {
+            component: Name::new("ax").unwrap(),
+            version: version.into(),
+            until: Some(Date::parse(until).unwrap()),
+            reason: Some("stay on the commit the suite proved".into()),
+        }];
+        record
+    };
+    let today = Inputs {
+        today: Some("2026-11-20".into()),
+        ..inputs(true)
+    };
+
+    // Held at the older commit: no upgrade, and the plan says why.
+    let held = plan(
+        &pinned("68877621f9e2", "2027-01-31"),
+        &lab(),
+        &packs,
+        &today,
+    );
+    assert!(held.components.is_empty(), "{:#?}", held.components);
+    assert_eq!(
+        held.blocked,
+        [
+            "ax stays at 68877621f9e2 by the charter's pin at 68877621f9e2 until 2027-01-31: stay on the commit the suite proved; this release carries 28c414720e32"
+        ]
+    );
+    // The pin has run out: the upgrade goes ahead.
+    let expired = plan(
+        &pinned("68877621f9e2", "2026-11-01"),
+        &lab(),
+        &packs,
+        &today,
+    );
+    assert_eq!(expired.components.len(), 1);
+    assert_eq!(expired.components[0].phase, Phase::Upgrade);
+    assert!(expired.blocked.is_empty());
+    // A pin at this release's version lets it move, and is noted.
+    let at_release = plan(
+        &pinned("28c414720e32", "2027-01-31"),
+        &lab(),
+        &packs,
+        &today,
+    );
+    assert_eq!(at_release.components.len(), 1);
+    let note = at_release.components[0].component.pin.as_ref().unwrap();
+    assert_eq!(note.version, "28c414720e32");
+}
+
+#[test]
+fn when_the_last_workload_is_gone_the_platform_s_components_are_proposed_for_removal() {
+    let packs = Index::builtin().unwrap();
+    let built: Vec<_> = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(false),
+    )
+    .components
+    .iter()
+    .map(|c| c.component.clone())
+    .collect();
+    let mut gone = with_platform(record(), built);
+    gone.workloads.clear();
+    let removal = plan(&gone, &lab(), &packs, &inputs(false));
+    let names: Vec<(String, Phase)> = removal
+        .components
+        .iter()
+        .map(|c| (c.component.name.to_string(), c.phase))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("ax".to_owned(), Phase::Remove),
+            ("tenir-workers".to_owned(), Phase::Remove),
+            ("agent-substrate".to_owned(), Phase::Remove),
+        ],
+        "Argo CD stays: it applies the record"
+    );
+    assert!(
+        removal.components.iter().all(|c| c
+            .steps
+            .iter()
+            .all(|s| s.class == tenir_record::ChangeClass::PlatformRemove)),
+        "under the charter's rule for removals"
+    );
+}
+
+#[test]
+fn a_pack_ops_set_the_keeper_up_to_carry_is_planned_with_the_others() {
+    let packs = Index::builtin_with([
+        (
+            "extra/pack.yaml".to_owned(),
+            "kind: Pack\nname: extra\npin: { release: v0.0.1 }\nsteps:\n  install:\n    - { id: thing, class: platform-install, undo: revert, renders: [thing.yaml] }\n".to_owned(),
+        ),
+        (
+            "extra/templates/thing.yaml".to_owned(),
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: { name: thing, namespace: tenir-system }\n".to_owned(),
+        ),
+    ])
+    .unwrap();
+    let mut wanted = inputs(true);
+    wanted.also = vec!["extra".into()];
+    let without = plan(&record(), &lab(), &packs, &inputs(true));
+    let with = plan(&record(), &lab(), &packs, &wanted);
+    let mut expected = steps(&without);
+    expected.push(("extra".to_owned(), vec!["thing".to_owned()]));
+    let mut planned = steps(&with);
+    expected.sort();
+    planned.sort();
+    assert_eq!(planned, expected);
+    let extra = with
+        .components
+        .iter()
+        .find(|c| c.component.name.as_str() == "extra")
+        .unwrap();
+    assert_eq!(extra.phase, Phase::Install);
+    assert_eq!(extra.component.reason, "Ops set the keeper up to carry it.");
+}

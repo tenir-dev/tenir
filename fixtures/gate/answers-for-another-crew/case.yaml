@@ -1,0 +1,7 @@
+# A member of claims answers growth's decision.
+base: lab
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: decision 20261120-growth-memory answered, outcome: refused, why: "answered in the name of carol, who is not in team growth" }

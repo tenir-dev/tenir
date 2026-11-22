@@ -1,0 +1,57 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: tenir-system
+  namespace: {{ params.namespace }}
+  annotations:
+    # Argo CD applies the record with these, so it never prunes them, nor
+    # counts them out of sync, while it applies a revision without them.
+    argocd.argoproj.io/sync-options: Prune=false
+    argocd.argoproj.io/compare-options: IgnoreExtraneous
+spec:
+  project: tenir-system
+  source:
+    repoURL: {{ params.recordRepository | tojson }}
+    targetRevision: {{ params.revision | tojson }}
+    path: platform/{{ cluster }}/system
+    directory:
+      recurse: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ params.namespace }}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ApplyOutOfSyncOnly=true
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: tenir-apps
+  namespace: {{ params.namespace }}
+  annotations:
+    # Argo CD applies the record with these, so it never prunes them, nor
+    # counts them out of sync, while it applies a revision without them.
+    argocd.argoproj.io/sync-options: Prune=false
+    argocd.argoproj.io/compare-options: IgnoreExtraneous
+spec:
+  project: tenir-apps
+  source:
+    repoURL: {{ params.recordRepository | tojson }}
+    targetRevision: {{ params.revision | tojson }}
+    path: platform/{{ cluster }}/apps
+    directory:
+      recurse: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: tenir-runs-default
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ApplyOutOfSyncOnly=true

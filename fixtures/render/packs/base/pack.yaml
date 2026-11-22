@@ -1,0 +1,35 @@
+kind: Pack
+name: base
+pin:
+  release: v1.2.0
+images:
+  controller: example.test/base/controller:v1.2.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+parameters:
+  - name: namespace
+    default: base-system
+    change: { class: platform-upgrade, undo: restore }
+  - name: replicas
+    default: "1"
+    change: { class: platform-patch, undo: revert }
+  - name: mode
+    change: { class: platform-patch, undo: revert }
+steps:
+  install:
+    - id: access
+      class: platform-install
+      undo: revert
+      renders: [access.yaml]
+    - id: install
+      class: platform-install
+      undo: revert
+      renders: [controller.yaml, upstream/crds.yaml]
+  upgrade:
+    - id: install
+      class: platform-upgrade
+      undo: restore
+      renders: [controller.yaml]
+  remove:
+    - id: uninstall
+      class: platform-remove
+      undo: none
+      renders: [uninstall.yaml]

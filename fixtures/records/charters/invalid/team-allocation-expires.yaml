@@ -1,0 +1,21 @@
+# expect: allocations.growth.expiresAfter | only the draft allocation expires
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { growth: [alice] }
+mayRun: [{ type: task, sandbox: gvisor }]
+allocations:
+  growth: { cpu: "4", memory: 8Gi, atOnce: 3, expiresAfter: 72h }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

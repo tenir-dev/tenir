@@ -1,0 +1,5 @@
+base: lab
+remove:
+  - workloads/claims/triage/workload.yaml
+expect:
+  - workload claims/triage removed

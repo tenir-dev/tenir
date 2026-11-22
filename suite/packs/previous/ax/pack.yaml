@@ -1,0 +1,123 @@
+# The AX pack as release v0.3.0 shipped it, for the upgrade scenario: the
+# platform is built with this older AX and then moved to the current one.
+# It differs from v0.3.0 in two ways: tenirImage names the class of changing
+# it, which every parameter must since then, and its requirements cite the
+# same sources as the current pack.
+kind: Pack
+name: ax
+pin:
+  commit: c6299c34b8fc
+  needs:
+    agent-substrate: v1.0.x
+images:
+  server: ghcr.io/tenir-dev/tenir-packs/ax-server:c6299c34b8fc@sha256:c30a131e65dd0bdaed3f232c247379c16ed6681874df2388651a0c35f4a6e4b0
+  runner: ghcr.io/tenir-dev/tenir-packs/ax-task-runner:c6299c34b8fc@sha256:45833dd42cbaea9849634d9cf3cd76cbab9f091c26e4601e228aa39640839640
+  runnerLayer: ghcr.io/tenir-dev/tenir-packs/ax-runner-layer:c6299c34b8fc@sha256:b87622c1f18133290d91f35033042d1a7a50d78bdacf4c27d61028769c85d2a5
+  cli: ghcr.io/tenir-dev/tenir-packs/ax-cli:c6299c34b8fc@sha256:fdb0111faea48ca2007063e8963d33cdb61b68e3a6202ff179079473a6226566
+  postgres: postgres:17-alpine@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7
+requires:
+  - id: default-storage-class
+    source: "AX c6299c34b8fc, docs/installation.md, Prerequisites: a default StorageClass for PostgreSQL's 10 GiB ReadWriteOnce volume"
+    check: defaultStorageClass
+  - id: registry
+    source: "AX c6299c34b8fc, docs/installation.md, Prerequisites: a registry the cluster can pull from. Tenir, docs/reference/upstream.md, Private images on kind"
+    check: registry
+  - id: node-architecture
+    source: "Tenir builds AX's images for linux/amd64 and linux/arm64 (.github/workflows/pack-ax.yml)"
+    check:
+      nodeArchitecture: [amd64, arm64]
+# AX checks no credential at all, so its network policy is its only guard:
+# only pods labelled tenir.dev/ax-client=true, in namespaces labelled
+# app.kubernetes.io/managed-by=tenir, reach the server. Upstream's policy
+# shuts out only the worker pods and the egress gateway.
+#
+# The PostgreSQL password is a Secret that a one-time Job creates when it is
+# missing, as upstream's Makefile does, with Tenir's own image: the keeper's,
+# which every cluster that runs Tenir can pull.
+parameters:
+  - name: namespace
+    default: ax-system
+    change: { class: platform-upgrade, undo: restore }
+  # Empty for the cluster's default StorageClass.
+  - name: storageClass
+    from: cluster.defaultStorageClass
+    default: ""
+    change: { class: platform-upgrade, undo: restore }
+  - name: databaseSize
+    default: 10Gi
+    change: { class: platform-upgrade, undo: restore }
+  - name: tenirImage
+    from: keeper.image
+    change: { class: platform-upgrade, undo: revert }
+# AX's own store holds nothing Tenir cannot make again from the record.
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: revert }
+steps:
+  install:
+    - id: database
+      class: platform-install
+      undo: revert
+      renders: [namespace.yaml, postgres.yaml]
+      checks: [password, database]
+    - id: server
+      class: platform-install
+      undo: revert
+      renders: [rbac.yaml, server.yaml, network-policy.yaml]
+      checks: [server, healthz, canary-task]
+  # Everything AX stores for Tenir can be made again from the record, so
+  # each step is undone by a revert. The schedules stay paused from the
+  # first step until the workloads switch to their new templates.
+  upgrade:
+    - id: pause
+      class: platform-upgrade
+      undo: revert
+      action: pause-runs
+    - id: server
+      class: platform-upgrade
+      undo: revert
+      renders: [rbac.yaml, server.yaml, network-policy.yaml]
+      checks: [server, healthz, canary-task]
+    - id: wrap
+      class: platform-upgrade
+      undo: revert
+      action: wrap-images
+    - id: objects
+      class: platform-upgrade
+      undo: revert
+      action: apply-objects
+    - id: prove
+      class: platform-upgrade
+      undo: revert
+      action: prove-workloads
+    - id: switch
+      class: platform-upgrade
+      undo: revert
+      action: switch-templates
+    - id: clean
+      class: platform-upgrade
+      undo: revert
+      action: remove-old
+  remove:
+    - id: remove
+      class: platform-remove
+      undo: none
+checks:
+  - id: password
+    check:
+      jobComplete: { namespace: "{{ params.namespace }}", name: ax-postgres-password }
+  - id: database
+    check:
+      ready: { kind: StatefulSet, namespace: "{{ params.namespace }}", name: ax-postgres }
+  - id: server
+    check:
+      ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: ax-server }
+  - id: healthz
+    check:
+      http: { namespace: "{{ params.namespace }}", service: ax-server, port: 8080, path: /healthz }
+  - id: canary-task
+    check: canaryTask
+exitRecord:
+  started: started task command
+  succeeded: task command completed successfully
+  failed: task command exited with error

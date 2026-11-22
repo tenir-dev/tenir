@@ -1,0 +1,26 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Build the sandbox platform
+reason: growth/release-notes is accepted and the cluster has no sandbox platform.
+class: platform-install
+undo: revert
+rule: { field: authority.platform-install, authority: ask }
+workloads: [growth/release-notes]
+openedAt: 2026-11-20T07:00:03Z
+steps:
+  - id: namespaces
+    summary: Namespaces, quotas and network policies
+    change: acme/record#12
+    revision: 3f9c2e1d
+    startedAt: 2026-11-20T07:00:03Z
+    finishedAt: 2026-11-20T07:02:10Z
+    result: passed
+    checks:
+      - { name: synced-and-healthy, result: passed, at: 2026-11-20T07:02:09Z, evidence: tenir-system synced and healthy }
+  - id: agent-substrate
+    summary: Agent Substrate v1.0.0 through its installer
+    change: acme/record#13
+    startedAt: 2026-11-20T07:02:11Z
+approvals:
+  - { by: avery, at: 2026-11-20T07:01:10Z, change: acme/record#12 }
+  - { by: avery, at: 2026-11-20T07:02:30Z, change: acme/record#13 }

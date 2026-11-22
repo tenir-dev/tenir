@@ -1,0 +1,22 @@
+# expect: allocations.growth.atOnce | must be at least 1
+# expect: allocations.growth.cpu | must be more than zero
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { growth: [alice] }
+mayRun: [{ type: task, sandbox: gvisor }]
+allocations:
+  growth: { cpu: "0", memory: 8Gi, atOnce: 0 }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

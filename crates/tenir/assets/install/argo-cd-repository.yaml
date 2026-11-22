@@ -1,0 +1,18 @@
+# Placeholder for Argo CD's read access to the record repository, as a
+# GitHub App. Replace every REPLACE-ME value on the cluster, never in the
+# record repository.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tenir-record-repository
+  namespace: __ARGOCD_NAMESPACE__
+  labels:
+    app.kubernetes.io/managed-by: tenir
+    argocd.argoproj.io/secret-type: repository
+type: Opaque
+stringData:
+  type: git
+  url: __REPOSITORY__
+  githubAppID: REPLACE-ME-the-GitHub-App-ID
+  githubAppInstallationID: REPLACE-ME-the-GitHub-App-installation-ID
+  githubAppPrivateKey: REPLACE-ME-the-GitHub-App-private-key-PEM

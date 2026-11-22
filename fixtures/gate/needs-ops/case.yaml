@@ -1,0 +1,15 @@
+# Tenir installs AX. The charter says ask for a first install, and nobody has approved.
+# Its generated files are what their sources render to, so they need nobody.
+base: lab
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: component lab/ax installed at 28c414720e32, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: changelog lab/20261121t090000-ax added, outcome: allowed }
+  - { change: generated platform/lab/REBUILD.md changed, outcome: allowed }
+  - { change: generated platform/lab/system/ax/namespace.yaml added, outcome: allowed, why: what its sources render to }
+  - { change: generated platform/lab/system/ax/network-policy.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/ax/postgres.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/ax/rbac.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/ax/server.yaml added, outcome: allowed }

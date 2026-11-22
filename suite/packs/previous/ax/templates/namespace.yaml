@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+    ate.dev/api-access: "true"

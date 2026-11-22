@@ -1,0 +1,31 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "tenir-githost"
+description = "The Git host: pull requests, the gate's result and approvals, and repository work through git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+base64.workspace = true
+octocrab.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tenir-record.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

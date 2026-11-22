@@ -1,0 +1,3 @@
+target: base/Deployment/missing
+patch:
+  - { op: replace, path: /spec/replicas, value: 2 }

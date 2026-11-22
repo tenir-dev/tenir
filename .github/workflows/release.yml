@@ -1,0 +1,232 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: release
+
+# A version tag builds and publishes a release and its image. A manual run
+# builds everything and publishes nothing.
+#
+# Nothing is published unless ci.yml, the four commands among it, passes on
+# the tagged commit: the image and the release wait for it. A tag whose
+# release failed stays where it is, because a pushed tag is never moved. That
+# version is never published, and the next patch release replaces it, with
+# notes that say so.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  IMAGE: ghcr.io/tenir-dev/tenir
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        name: The version, which a tag must agree with
+        run: |
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            test "${GITHUB_REF_NAME#v}" = "${crate}" || { echo "tag ${GITHUB_REF_NAME} does not match version ${crate}"; exit 1; }
+            echo "publish=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "publish=false" >> "${GITHUB_OUTPUT}"
+          fi
+          echo "version=${crate}" >> "${GITHUB_OUTPUT}"
+
+  # The tagged commit passes CI before anything is published.
+  checks:
+    needs: version
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/ci.yml
+
+  # Each Linux target builds in a job of its own, with its dependencies
+  # cached. A cache made on main serves a tag, so a manual run on main before
+  # a release keeps the release's build short.
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            platform: linux-amd64
+          - target: aarch64-unknown-linux-musl
+            platform: linux-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain and target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install
+          rustup target add "${TARGET}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-zigbuild@0.24.1
+      - name: A static Linux binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo zigbuild --release --locked -p tenir --target "${TARGET}"
+      - name: Package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir -p "dist/${PLATFORM}"
+          cp "target/${TARGET}/release/tenir" "dist/${PLATFORM}/tenir"
+          cp LICENSE NOTICE THIRD-PARTY-NOTICES.md "dist/${PLATFORM}/"
+          file "dist/${PLATFORM}/tenir"
+          tar -C "dist/${PLATFORM}" -czf "tenir-${VERSION}-${PLATFORM}.tar.gz" tenir LICENSE NOTICE THIRD-PARTY-NOTICES.md
+          if [[ "${PLATFORM}" == linux-amd64 ]]; then "./dist/${PLATFORM}/tenir" --version; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            dist/
+            tenir-*.tar.gz
+          if-no-files-found: error
+
+  # The macOS binary links Apple's Security framework through the TLS
+  # certificate verifier, which zig cannot cross-link, so it builds on a Mac.
+  # Only for a release tag: a macOS runner costs ten times the minutes.
+  macos:
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install
+      - name: The macOS arm64 binary
+        run: cargo build --release --locked -p tenir --target aarch64-apple-darwin
+      - name: Package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir -p dist/darwin-arm64
+          cp target/aarch64-apple-darwin/release/tenir dist/darwin-arm64/tenir
+          cp LICENSE NOTICE THIRD-PARTY-NOTICES.md dist/darwin-arm64/
+          file dist/darwin-arm64/tenir
+          ./dist/darwin-arm64/tenir --version
+          tar -C dist/darwin-arm64 -czf "tenir-${VERSION}-darwin-arm64.tar.gz" tenir LICENSE NOTICE THIRD-PARTY-NOTICES.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: tenir-*.tar.gz
+          if-no-files-found: error
+
+  image:
+    needs: [version, checks, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          merge-multiple: true
+      - run: chmod +x dist/*/tenir
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: needs.version.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.version.outputs.publish == 'true' }}
+          tags: ${{ env.IMAGE }}:${{ needs.version.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.url=https://tenir.dev
+      # The image is as visible as the repository: private while the
+      # repository is private, and pulled by anyone once it is public.
+      - name: The image runs, and only those it should reach can pull it
+        if: needs.version.outputs.publish == 'true'
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          docker run --rm "${REF}" --version
+          docker run --rm --entrypoint git "${REF}" --version
+          docker logout ghcr.io
+          if docker pull "${REF}" 2> anonymous.txt; then
+            if [[ "${PRIVATE}" == "true" ]]; then echo "the image of a private repository can be pulled without signing in"; exit 1; fi
+          else
+            cat anonymous.txt
+            if [[ "${PRIVATE}" != "true" ]]; then echo "the image of a public repository cannot be pulled without signing in"; exit 1; fi
+          fi
+
+  release:
+    needs: [version, checks, linux, macos, image]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos
+      - name: Publish the release with checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          sha256sum tenir-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --verify-tag \
+            --title "Tenir ${VERSION}" \
+            --notes "Binaries for linux/amd64, linux/arm64 and macOS arm64, with SHA256SUMS. Image: ${IMAGE}:${VERSION} (${DIGEST})." \
+            tenir-*.tar.gz SHA256SUMS

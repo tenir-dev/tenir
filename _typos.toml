@@ -1,0 +1,23 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# Spelling checks. Tenir's prose is in British English, but code names what
+# its APIs name (Serialize, Authorization) and AX is a product, so any English
+# spelling passes. Files copied from other projects, and data that is meant to
+# look random, are left alone.
+[files]
+extend-exclude = [
+  "packs/*/upstream/",
+  "packs/*/proto/",
+  "suite/packs/previous/",
+  "crates/tenir-secrets/src/gitleaks.rs",
+  "crates/tenir-secrets/src/*.toml",
+  "fixtures/secrets/",
+  "schemas/",
+  "*.snap",
+  "Cargo.lock",
+]
+
+[default]
+locale = "en"
+# Digests, keys and identifiers.
+extend-ignore-re = ["sha256:[0-9a-f]{64}", "[0-9a-f]{12,}"]

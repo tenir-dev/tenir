@@ -1,0 +1,23 @@
+# Ops has held Tenir. One person is both ops and on a team.
+kind: Charter
+version: v1alpha1
+cluster: held
+state: held
+bot: tenir[bot]
+people:
+  ops: [Avery]
+  teams:
+    growth: [avery]
+mayRun: [{ type: task, sandbox: gvisor }]
+allocations:
+  growth: { cpu: 500m, memory: 512Mi, atOnce: 1 }
+authority:
+  workload-same-version: alone
+  platform-patch: ask
+  platform-upgrade: never
+  platform-install: ask
+  platform-swap: never
+  platform-remove: ask
+  reach: ask
+  allocation: never
+  team: ask

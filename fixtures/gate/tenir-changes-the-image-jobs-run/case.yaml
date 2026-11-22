@@ -1,0 +1,10 @@
+# Tenir alone moves the image that AX's password Job runs. What decides what
+# the cluster runs asks ops: tenirImage is a platform upgrade.
+base: built
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "component lab/ax reconfigured: tenirImage", outcome: needs, from: [ops], class: platform-upgrade, why: authority.platform-upgrade is ask }
+  - { change: generated platform/lab/system/ax/postgres.yaml changed, outcome: allowed, why: what its sources render to }
+  - { change: changelog lab/20261121t040000-image added, outcome: allowed }

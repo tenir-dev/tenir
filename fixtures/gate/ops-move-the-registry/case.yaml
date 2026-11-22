@@ -1,0 +1,10 @@
+# Ops move the registry the platform's images are pulled from. The generated
+# files render from it, and only Tenir writes them: the change is judged with
+# the files as the base's charter renders them, and Tenir renders them again
+# in a change of its own once this one has merged.
+base: built
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: mustReuse", outcome: allowed, why: "ops: avery is the author" }

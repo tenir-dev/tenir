@@ -1,0 +1,75 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+# The engine's jobs: each one a pod labelled tenir.dev/engine-job, with the
+# model key and no cluster rights. Inside the cluster a job reaches the
+# keeper and nothing else; outside it, the model's endpoint over HTTPS.
+apiVersion: v1
+kind: Service
+metadata:
+  name: tenir-keeper
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+spec:
+  selector:
+    app.kubernetes.io/name: tenir-keeper
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+    # The engine jobs' endpoints alone, which is all an engine Job may
+    # reach of the keeper.
+    - { name: engine, port: 8081, targetPort: engine }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tenir-engine
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+automountServiceAccountToken: false
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tenir-engine
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: tenir.dev/engine-job, operator: Exists }
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tenir-keeper
+      ports:
+        - { protocol: TCP, port: 8081 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # The internet, without the cluster's own addresses or any other
+    # private range: the API server and AX stay out of reach.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8]
+      ports:
+        - { protocol: TCP, port: 443 }
+{%- for cidr in params.engineModelCidrs | split(",") %}{% if cidr %}
+    - to:
+        - ipBlock: { cidr: "{{ cidr }}" }
+      ports:
+{%- for port in params.engineModelPorts | split(",") %}{% if port %}
+        - { protocol: TCP, port: {{ port }} }
+{%- endif %}{% endfor %}
+{%- endif %}{% endfor %}

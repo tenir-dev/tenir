@@ -1,0 +1,214 @@
+---
+source: crates/tenir/tests/init.rs
+expression: render(&files)
+---
+==> .github/workflows/tenir-verify.yml
+# The gate. On every pull request, tenir verify checks the change against the
+# charter of the base revision, and the tenir-verify app posts the result as
+# the check tenir/verify, the only source of that check the ruleset accepts.
+# The pull request is read as data; none of it runs. Ops own this file.
+#
+# It needs the variable TENIR_VERIFY_CLIENT_ID and the secret
+# TENIR_VERIFY_PRIVATE_KEY of the environment tenir-verify, which only the
+# default branch may use. Tenir's guide sets them up:
+# https://github.com/tenir-dev/tenir/blob/main/docs/guides/gate-setup.md
+name: tenir-verify
+
+on:
+  # edited: a pull request whose base changes is judged again.
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  # The default branch moving, by a merge or a hold, judges every open pull
+  # request again against it. A push elsewhere runs nothing.
+  push:
+  # An approval starts no run: run this by hand, or wait for the schedule.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: The number of the pull request to check, or empty for every open one
+        required: false
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: read
+  pull-requests: read
+  packages: read
+
+concurrency:
+  group: tenir-verify-${{ github.event.pull_request.number || inputs.pr || 'all' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+
+jobs:
+  verify:
+    # Until the app is set up nothing posts tenir/verify, so nothing merges.
+    if: >-
+      vars.TENIR_VERIFY_CLIENT_ID != '' && (github.event_name != 'push'
+      || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: tenir-verify
+    env:
+      TENIR_IMAGE: ghcr.io/tenir-dev/tenir:0.4.0
+      GH_TOKEN: ${{ github.token }}
+      ONLY: ${{ github.event.pull_request.number || inputs.pr }}
+    steps:
+      - name: A token of the tenir-verify app, for checks only
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.TENIR_VERIFY_CLIENT_ID }}
+          private-key: ${{ secrets.TENIR_VERIFY_PRIVATE_KEY }}
+          permission-checks: write
+      - name: The Tenir image
+        run: |
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker pull -q "${TENIR_IMAGE}"
+      - name: Check each pull request and post tenir/verify
+        env:
+          CHECKS_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ONLY}" ]; then
+            [[ "${ONLY}" =~ ^[0-9]+$ ]] || { echo "pr must be a pull request number"; exit 1; }
+            prs="${ONLY}"
+          else
+            prs=$(gh pr list --repo "${GITHUB_REPOSITORY}" --state open --limit 1000 --json number --jq '.[].number')
+          fi
+          for pr in ${prs}; do
+            pull=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}")
+            [ "$(jq -r .state <<< "${pull}")" = open ] || continue
+            base=$(jq -r .base.sha <<< "${pull}")
+            head=$(jq -r .head.sha <<< "${pull}")
+            author=$(jq -r .user.login <<< "${pull}")
+            # tenir verify fails a pull request into any other branch.
+            into=$(jq -r .base.ref <<< "${pull}")
+            default=$(jq -r .base.repo.default_branch <<< "${pull}")
+
+            rm -rf record && git init -q record
+            git -C record fetch -q --no-tags --depth=1 \
+              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+              "${base}:refs/tenir/base" "+refs/pull/${pr}/head:refs/tenir/head"
+            if [ "$(git -C record rev-parse refs/tenir/head)" != "${head}" ]; then
+              echo "#${pr} moved while it was read; the run for its new head checks it"
+              continue
+            fi
+            record=(-v "${PWD}/record:/record"
+              -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/record)
+            # A revert is judged by being the tree of the commit its change
+            # began from: fetch each of those too, one commit deep.
+            for start in $(docker run --rm "${record[@]}" "${TENIR_IMAGE}" starts --repo /record refs/tenir/base); do
+              git -C record fetch -q --no-tags --depth=1 \
+                "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${start}" \
+                || echo "the commit ${start}, where a change began, cannot be fetched"
+            done
+
+            # The gate judges with the release the record follows: the newest
+            # of this file's, the base's and the head's, as tenir follows reads
+            # them from the record's platform files, so a pull request can move
+            # the gate forward but not back. No record file is read here.
+            set +e
+            judge=$(docker run --rm "${record[@]}" "${TENIR_IMAGE}" follows --repo /record \
+              --at-least "0.4.0" refs/tenir/base refs/tenir/head 2> follows.txt)
+            found=$?
+            set -e
+            image="ghcr.io/tenir-dev/tenir:${judge}"
+            if [ "${found}" -eq 0 ]; then
+              docker pull -q "${image}" > /dev/null
+            fi
+
+            # Only approvals of the head commit count, each reviewer's latest.
+            approvals=()
+            while IFS= read -r login; do
+              [ -n "${login}" ] && approvals+=(--approved-by "${login}")
+            done < <(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${pr}/reviews" \
+              --jq ".[] | select(.commit_id == \"${head}\" and .state != \"COMMENTED\") | [.user.login, .state] | @tsv" \
+              | awk -F'\t' '{ last[$1] = $2 } END { for (u in last) if (last[u] == "APPROVED") print u }' | sort)
+
+            set +e
+            if [ "${found}" -eq 0 ]; then
+              # The registry sign-in of the step above, so that the gate can
+              # read the images it checks: a wrap it cannot check fails.
+              docker run --rm "${record[@]}" \
+                -v "${HOME}/.docker/config.json:/docker/config.json:ro" -e DOCKER_CONFIG=/docker \
+                "${image}" verify --repo /record --base refs/tenir/base --head refs/tenir/head \
+                --base-branch "${into}" --default-branch "${default}" \
+                --actor "${author}" "${approvals[@]}" > report.txt 2>&1
+              code=$?
+            else
+              { echo "The release to judge with cannot be read:"; cat follows.txt; } > report.txt
+              code=2
+            fi
+            set -e
+            case ${code} in
+              0) conclusion=success title="Every change is allowed" ;;
+              1) conclusion=failure title="Not every change is allowed yet" ;;
+              *) conclusion=failure title="tenir verify could not read the pull request" ;;
+            esac
+            cat report.txt
+
+            jq -n --arg sha "${head}" --arg conclusion "${conclusion}" --arg title "${title}" \
+              --rawfile report report.txt \
+              '{name: "tenir/verify", head_sha: $sha, status: "completed", conclusion: $conclusion,
+                output: {title: $title, summary: ("```\n" + ($report | .[0:60000]) + "\n```")}}' > check.json
+            GH_TOKEN="${CHECKS_TOKEN}" gh api -X POST "repos/${GITHUB_REPOSITORY}/check-runs" \
+              --input check.json --jq '"posted tenir/verify on #'"${pr}"': " + .conclusion'
+          done
+==> CODEOWNERS
+# Ops own the charter, the gate's workflow and this file.
+/charter/ @avery @alice
+/.github/ @avery @alice
+/CODEOWNERS @avery @alice
+==> README.md
+# The record of cluster lab
+
+Tenir builds, runs and keeps the AI platform of this cluster. This repository is its record: everything Tenir knows and everything it has done is here, and nothing else holds state.
+
+| Path | What it holds | Written by |
+| --- | --- | --- |
+| `charter/lab.yaml` | What may run, each team's share, and what Tenir may do alone | Ops |
+| `workloads/<team>/<name>/` | A workload and its scenarios | The AI crew, drafted by Tenir |
+| `decisions/` | Questions for one crew, with their options | Tenir opens them, the owning crew answers |
+| `changelog/lab/` | Every change Tenir made, with its evidence | Tenir |
+| `platform/lab/` | What Tenir assembled, and how to rebuild it without Tenir | Tenir |
+
+Every change is a pull request. The `tenir/verify` check, which only the `tenir-verify` app posts, passes it when the charter lets it merge as it is, and otherwise names who has to approve it. After an approval, run the `tenir-verify` workflow for the pull request, or wait for its next scheduled run. Nobody edits `platform/` by hand: pin a component in the charter instead.
+==> charter/lab.yaml
+# The charter of cluster lab: what may run there, each team's share,
+# and what Tenir may change alone, must ask about, or must never change.
+# Ops write it. tenir verify reads it from the base of every pull request, so
+# a change to it applies once it has merged.
+kind: Charter
+version: v1alpha1
+cluster: lab
+state: active
+bot: tenir[bot]
+people:
+  ops: [avery, alice]
+  # Each team of the AI crew, with the logins of its members:
+  # teams:
+  #   growth: [alice, bob]
+  teams: {}
+mayRun:
+  - { type: task, sandbox: gvisor }
+allocations:
+  # Each team's share of the cluster, for example:
+  # growth: { cpu: "4", memory: 8Gi, atOnce: 3 }
+  draft: { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h }
+# What each team's workloads may reach: credentials by name, and hosts.
+reach: {}
+# What Tenir must reuse, for example { gitops: argo-cd, registry: ghcr.io/acme/agents }.
+mustReuse: {}
+# What Tenir may do alone, must ask about, or must never do.
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+pins: []
+notify: {}

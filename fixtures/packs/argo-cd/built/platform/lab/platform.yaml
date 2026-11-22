@@ -1,0 +1,11 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: argo-cd
+    pack: argo-cd
+    version: v3.6.1
+    parameters:
+      recordRepository: https://github.com/acme/record.git
+    reason: The cluster has no GitOps engine.

@@ -1,0 +1,8 @@
+# A member of claims changes a workload of growth.
+base: lab
+head: resize-alone
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/release-notes changed: allocation", outcome: needs, from: [team growth], why: only its team changes a workload }

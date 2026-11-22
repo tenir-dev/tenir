@@ -1,0 +1,676 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `system/`: each component's pack rendered with its parameters, with the
+//! local patches applied and the engine's marks added.
+
+use std::collections::BTreeSet;
+
+use minijinja::value::Serde;
+use minijinja::{AutoEscape, Environment, UndefinedBehavior};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use tenir_record::Name;
+use tenir_record::layout::{RecordPath, RelPath, Tree};
+use tenir_record::patch::LocalPatch;
+use tenir_record::platform::{Component, Parameter, Phase, Platform};
+
+use tenir_record::values::RegistryPath;
+
+use super::{Generated, Marks, RenderError, patch, yaml};
+use crate::model::{Action, Pack, PlatformCheck, Step};
+use crate::{Index, mirror};
+
+/// The waves of one level of needs: a pack's needs apply before it.
+const WAVES_PER_LEVEL: u32 = 100;
+
+/// One rendered file before patches and marks.
+struct File {
+    path: RecordPath,
+    header: String,
+    source: String,
+    wave: u32,
+    objects: Vec<Map<String, Value>>,
+    /// A file an upgrade has not reached yet: its committed bytes, kept as
+    /// they are. Its objects are read only to match patches.
+    kept: Option<Vec<u8>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render(
+    cluster: &Name,
+    platform: &Platform,
+    patches: &[(&RelPath, &LocalPatch)],
+    registry: Option<&RegistryPath>,
+    webhooks: &[String],
+    packs: &Index,
+    marks: &dyn Marks,
+    committed: &dyn Fn(&RecordPath) -> Option<Vec<u8>>,
+) -> Result<Generated, Vec<RenderError>> {
+    let env = environment();
+    let mut errors = Vec::new();
+    let mut matched = BTreeSet::new();
+    let mut generated = Generated::default();
+    for component in &platform.components {
+        let at = format!(
+            "platform/{cluster}/platform.yaml: components.{}",
+            component.name
+        );
+        let Some(pack) = packs.get(component.pack.as_str()) else {
+            errors.push(RenderError::new(
+                at,
+                format!(
+                    "names pack {}, which this release does not carry",
+                    component.pack
+                ),
+            ));
+            continue;
+        };
+        let mut files = match component_files(
+            &env, cluster, component, pack, registry, webhooks, packs, committed,
+        ) {
+            Ok(files) => files,
+            Err(found) => {
+                errors.extend(found.into_iter().map(|e| RenderError {
+                    at: if e.at.is_empty() { at.clone() } else { e.at },
+                    message: e.message,
+                }));
+                continue;
+            }
+        };
+        if let Some(other) = &pack.rolls_with
+            && let Some(release) = rolled_for(platform, packs, other)
+        {
+            for object in files
+                .iter_mut()
+                .filter(|f| f.kept.is_none())
+                .flat_map(|f| f.objects.iter_mut())
+            {
+                mark_rolled(object, &format!("{other} {release}"));
+            }
+        }
+        for (i, (file, local)) in patches.iter().enumerate() {
+            let Some(target) = local.target() else {
+                continue;
+            };
+            if target.component != component.name.as_str() {
+                continue;
+            }
+            let at = format!("platform/{cluster}/patches/{file}");
+            let targets = |o: &Map<String, Value>| {
+                name_of(o) == Some(target.name)
+                    && target.kind.is_none_or(|kind| kind_of(o) == Some(kind))
+            };
+            // A patch in a file the upgrade keeps is in its committed bytes.
+            if files
+                .iter()
+                .filter(|f| f.kept.is_some())
+                .flat_map(|f| f.objects.iter())
+                .any(targets)
+            {
+                matched.insert(i);
+                continue;
+            }
+            let mut hits: Vec<&mut Map<String, Value>> = files
+                .iter_mut()
+                .filter(|f| f.kept.is_none())
+                .flat_map(|f| f.objects.iter_mut())
+                .filter(|o| {
+                    name_of(o) == Some(target.name)
+                        && target.kind.is_none_or(|kind| kind_of(o) == Some(kind))
+                })
+                .collect();
+            match hits.as_mut_slice() {
+                [] => {}
+                [object] => {
+                    matched.insert(i);
+                    if let Err(message) = patch::apply(object, &local.patch) {
+                        errors.push(RenderError::new(at, message));
+                    }
+                }
+                more => {
+                    matched.insert(i);
+                    let kinds: BTreeSet<&str> = more.iter().filter_map(|o| kind_of(o)).collect();
+                    errors.push(RenderError::new(
+                        at,
+                        format!(
+                            "target {} matches {} objects ({}): name the kind, as {}/<kind>/{}",
+                            local.target,
+                            more.len(),
+                            kinds.into_iter().collect::<Vec<_>>().join(", "),
+                            target.component,
+                            target.name
+                        ),
+                    ));
+                }
+            }
+        }
+        for mut file in files {
+            if let Some(bytes) = file.kept.take() {
+                generated.files.insert(file.path, bytes);
+                continue;
+            }
+            for object in &mut file.objects {
+                marks.mark(object, file.wave);
+            }
+            match yaml::emit(&file.header, &file.objects) {
+                Ok(bytes) => {
+                    generated.files.insert(file.path, bytes);
+                }
+                Err(message) => errors.push(RenderError::new(file.source, message)),
+            }
+        }
+    }
+    for (i, (file, local)) in patches.iter().enumerate() {
+        if !matched.contains(&i) {
+            errors.push(RenderError::new(
+                format!("platform/{cluster}/patches/{file}"),
+                format!("target {} matches no generated object", local.target),
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(generated)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Renders the files of one component's steps. An error with an empty `at`
+/// is about the component's entry in the platform file.
+#[allow(clippy::too_many_arguments)]
+fn component_files(
+    env: &Environment<'_>,
+    cluster: &Name,
+    component: &Component,
+    pack: &Pack,
+    registry: Option<&RegistryPath>,
+    webhooks: &[String],
+    packs: &Index,
+    committed: &dyn Fn(&RecordPath) -> Option<Vec<u8>>,
+) -> Result<Vec<File>, Vec<RenderError>> {
+    let version = rendering_version(component, pack);
+    if version != pack.pin.version() {
+        return Err(vec![RenderError::new(
+            "",
+            format!(
+                "is at {version}, and this release's {} pack pins {}",
+                pack.name,
+                pack.pin.version()
+            ),
+        )]);
+    }
+    let (steps, keep) =
+        steps(component, pack).map_err(|message| vec![RenderError::new("", message)])?;
+    let context = minijinja::Value::from(Serde(context(
+        cluster, component, pack, version, registry, webhooks,
+    )?));
+    let level = level(pack, packs, 0);
+    let header = format!(
+        "# Generated by Tenir from the {} pack at {version}. Change platform.yaml, or add a patch, instead of this file.\n",
+        pack.name
+    );
+    let mut errors = Vec::new();
+    let mut files: Vec<File> = Vec::new();
+    for (position, step) in steps {
+        for entry in &step.renders {
+            let (source, name) = match entry.strip_prefix("upstream/") {
+                Some(name) => (entry.clone(), name),
+                None => (format!("templates/{entry}"), entry.as_str()),
+            };
+            let source_path = format!("packs/{}/{source}", pack.name);
+            let path = match RelPath::new(format!("{}/{name}", component.name)) {
+                Ok(file) => RecordPath::Generated {
+                    cluster: cluster.clone(),
+                    tree: Tree::System,
+                    file,
+                },
+                Err(reason) => {
+                    errors.push(RenderError::new(source_path, reason));
+                    continue;
+                }
+            };
+            if files.iter().any(|f| f.path == path) {
+                continue;
+            }
+            if keep.contains(name) {
+                if let Some(bytes) = committed(&path) {
+                    let objects =
+                        yaml::documents(&String::from_utf8_lossy(&bytes)).unwrap_or_default();
+                    files.push(File {
+                        path,
+                        header: String::new(),
+                        source: source_path,
+                        wave: 0,
+                        objects,
+                        kept: Some(bytes),
+                    });
+                }
+                continue;
+            }
+            let Some(text) = packs.file(pack.name.as_str(), &source) else {
+                errors.push(RenderError::new(source_path, "is missing"));
+                continue;
+            };
+            let text = if source.starts_with("upstream/") {
+                text.to_owned()
+            } else {
+                match env.render_named_str(&source_path, text, context.clone()) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        errors.push(RenderError::new(source_path, e.to_string()));
+                        continue;
+                    }
+                }
+            };
+            let mut objects = match yaml::documents(&text) {
+                Ok(objects) => objects,
+                Err(message) => {
+                    errors.push(RenderError::new(source_path, message));
+                    continue;
+                }
+            };
+            if let Some(namespace) = &step.namespace {
+                match env.render_str(namespace, context.clone()) {
+                    Ok(namespace) => default_namespace(&mut objects, &namespace),
+                    Err(e) => {
+                        errors.push(RenderError::new(
+                            format!("packs/{}/pack.yaml: steps", pack.name),
+                            format!("{}.namespace: {e}", step.id),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            for object in &mut objects {
+                pin_images(object, pack, registry);
+            }
+            files.push(File {
+                path,
+                header: header.clone(),
+                source: source_path,
+                wave: level * WAVES_PER_LEVEL + position,
+                objects,
+                kept: None,
+            });
+        }
+    }
+    if errors.is_empty() {
+        Ok(files)
+    } else {
+        Err(errors)
+    }
+}
+
+/// The version a component renders at: an upgrade's target, except at a
+/// step that the release it moves from renders.
+pub(crate) fn rendering_version<'c>(component: &'c Component, pack: &Pack) -> &'c str {
+    match &component.change {
+        Some(change) if change.phase == Phase::Upgrade => {
+            let by_current = pack
+                .upgrade_steps(&component.version)
+                .iter()
+                .any(|s| s.id == change.step && s.by_current);
+            if by_current {
+                component.version.as_str()
+            } else {
+                change.target.as_deref().unwrap_or(&component.version)
+            }
+        }
+        _ => component.version.as_str(),
+    }
+}
+
+/// The release that `other`'s upgrades last rolled pods for: the version it
+/// is at, or, while an upgrade has not reached its step that rolls pools,
+/// the version it moves from.
+fn rolled_for(platform: &Platform, packs: &Index, other: &str) -> Option<String> {
+    let component = platform
+        .components
+        .iter()
+        .find(|c| c.pack.as_str() == other)?;
+    let Some(change) = component
+        .change
+        .as_ref()
+        .filter(|c| c.phase == Phase::Upgrade)
+    else {
+        return Some(component.version.clone());
+    };
+    let target = change
+        .target
+        .clone()
+        .unwrap_or_else(|| component.version.clone());
+    let Some(pack) = packs.get(other) else {
+        return Some(target);
+    };
+    let steps = pack.upgrade_steps(&component.version);
+    let at = steps.iter().position(|s| s.id == change.step);
+    let rolls = steps
+        .iter()
+        .position(|s| s.action == Some(Action::RollPools));
+    Some(match (at, rolls) {
+        (Some(at), Some(rolls)) if at < rolls => component.version.clone(),
+        _ => target,
+    })
+}
+
+/// Puts the release on a pod template's annotations, so that a new one
+/// rolls the pods.
+fn mark_rolled(object: &mut Map<String, Value>, release: &str) {
+    let Some(Value::Object(spec)) = object.get_mut("spec") else {
+        return;
+    };
+    let Some(Value::Object(template)) = spec.get_mut("template") else {
+        return;
+    };
+    if let Value::Object(annotations) = template.entry("annotations").or_insert_with(|| json!({})) {
+        annotations.insert("tenir.dev/rolled-for".into(), json!(release));
+    }
+}
+
+/// Kinds that no namespace holds. A step's namespace goes on the others.
+const CLUSTER_KINDS: &[&str] = &[
+    "APIService",
+    "CertificateSigningRequest",
+    "ClusterRole",
+    "ClusterRoleBinding",
+    "ClusterTrustBundle",
+    "CSIDriver",
+    "CustomResourceDefinition",
+    "FlowSchema",
+    "IngressClass",
+    "MutatingWebhookConfiguration",
+    "Namespace",
+    "PersistentVolume",
+    "PriorityClass",
+    "PriorityLevelConfiguration",
+    "RuntimeClass",
+    "StorageClass",
+    "ValidatingAdmissionPolicy",
+    "ValidatingAdmissionPolicyBinding",
+    "ValidatingWebhookConfiguration",
+];
+
+fn default_namespace(objects: &mut [Map<String, Value>], namespace: &str) {
+    for object in objects {
+        if kind_of(object).is_some_and(|kind| CLUSTER_KINDS.contains(&kind)) {
+            continue;
+        }
+        if let Some(Value::Object(metadata)) = object.get_mut("metadata") {
+            metadata
+                .entry("namespace")
+                .or_insert_with(|| Value::String(namespace.to_owned()));
+        }
+    }
+}
+
+/// Points every `image` that names a pack image by its tag alone, as upstream
+/// manifests do, at the pinned image, or at its copy in the charter's registry.
+fn pin_images(value: &mut Map<String, Value>, pack: &Pack, registry: Option<&RegistryPath>) {
+    for (key, inner) in value.iter_mut() {
+        match inner {
+            Value::String(image) if key == "image" => {
+                if let Some(pinned) = pack.images.values().find(|i| {
+                    let tagged = match i.tag() {
+                        Some(tag) => format!("{}:{tag}", i.name()),
+                        None => i.name().to_owned(),
+                    };
+                    *image == tagged || *image == i.to_string()
+                }) {
+                    *image = mirror::pulled(pinned, registry);
+                }
+            }
+            Value::Object(map) => pin_images(map, pack, registry),
+            Value::Array(items) => {
+                for item in items {
+                    if let Value::Object(map) = item {
+                        pin_images(map, pack, registry);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The steps whose files exist, with each step's position in the build.
+/// Without a change, every install step. During an install, the install
+/// steps up to the one under way. During an upgrade, every install step: the
+/// pack knows only its own version, so every file is at the target. During
+/// a removal, the install steps and the removal's steps up to the one under
+/// way, so that a removal Job still has its account.
+/// The steps whose templates a component renders, numbered for their sync
+/// waves, and the templates an upgrade keeps as committed.
+type StepsAndKept<'p> = (Vec<(u32, &'p Step)>, BTreeSet<String>);
+
+fn steps<'p>(component: &Component, pack: &'p Pack) -> Result<StepsAndKept<'p>, String> {
+    let numbered = |steps: &[&'p Step], from: usize| -> Vec<(u32, &'p Step)> {
+        steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (u32::try_from(from + i).unwrap_or(u32::MAX), *s))
+            .collect()
+    };
+    let install_steps: Vec<&'p Step> = pack.steps.install.iter().collect();
+    let install = numbered(&install_steps, 0);
+    let Some(change) = &component.change else {
+        return Ok((install, BTreeSet::new()));
+    };
+    let (phase, steps): (&str, Vec<&'p Step>) = match change.phase {
+        Phase::Install => ("install", install_steps.clone()),
+        Phase::Upgrade => ("upgrade", pack.upgrade_steps(&component.version)),
+        Phase::Remove => ("remove", pack.steps.remove.iter().collect()),
+    };
+    let Some(end) = steps.iter().position(|s| s.id == change.step) else {
+        return Err(format!(
+            "change.step: {} is not one of the {} pack's {phase} steps",
+            change.step, pack.name
+        ));
+    };
+    Ok(match change.phase {
+        Phase::Install => (numbered(&steps[..=end], 0), BTreeSet::new()),
+        // An upgrade moves each file at the step that renders it. Until
+        // then the file stays as it was committed, since a release renders
+        // only its own versions. A file no upgrade step names moves at the
+        // first, and an upgrade step's own files join at that step.
+        Phase::Upgrade => {
+            let reached = |template: &str| {
+                steps
+                    .iter()
+                    .position(|s| s.renders.iter().any(|r| r == template))
+                    .is_none_or(|at| at <= end)
+            };
+            let keep = install_steps
+                .iter()
+                .flat_map(|s| s.renders.iter())
+                .filter(|t| !reached(t))
+                .map(|t| t.strip_prefix("upstream/").unwrap_or(t).to_owned())
+                .collect();
+            let mut all = install;
+            all.extend(numbered(&steps[..=end], pack.steps.install.len()));
+            (all, keep)
+        }
+        Phase::Remove => {
+            let mut all = install;
+            all.extend(numbered(&steps[..=end], pack.steps.install.len()));
+            (all, BTreeSet::new())
+        }
+    })
+}
+
+/// What a template sees: the cluster, the component, the pack's images,
+/// pulled from the charter's registry when it names one, and the
+/// parameters, the pack's defaults overlaid with the platform file's values.
+/// `webhooks` are the Secrets that hold the crews' webhook addresses, as the
+/// charter names them: the only Secrets the keeper reads.
+fn context(
+    cluster: &Name,
+    component: &Component,
+    pack: &Pack,
+    version: &str,
+    registry: Option<&RegistryPath>,
+    webhooks: &[String],
+) -> Result<Value, Vec<RenderError>> {
+    let mut params = Map::new();
+    for parameter in &pack.parameters {
+        if let Some(default) = &parameter.default {
+            params.insert(parameter.name.clone(), Value::String(default.clone()));
+        }
+    }
+    let mut errors = Vec::new();
+    for (name, value) in &component.parameters {
+        if !pack.parameters.iter().any(|p| &p.name == name) {
+            errors.push(RenderError::new(
+                "",
+                format!(
+                    "parameters.{name}: is not one of the {} pack's parameters",
+                    pack.name
+                ),
+            ));
+            continue;
+        }
+        let value = match value {
+            Parameter::Flag(flag) => json!(flag),
+            Parameter::Number(number) => json!(number),
+            // No value writes YAML: a line break would let it write lines of
+            // its own, and YAML's own characters would let it be more than
+            // the value a template writes it as.
+            Parameter::Text(text) if !plain(text) => {
+                errors.push(RenderError::new(
+                    "",
+                    format!(
+                        "parameters.{name}: holds a line break or a character YAML reads as its own, which a parameter may not"
+                    ),
+                ));
+                continue;
+            }
+            Parameter::Text(text) => json!(text),
+        };
+        params.insert(name.clone(), value);
+    }
+    for parameter in &pack.parameters {
+        if !params.contains_key(&parameter.name) {
+            errors.push(RenderError::new(
+                "",
+                format!(
+                    "parameters.{}: has no value, and the {} pack gives it no default",
+                    parameter.name, pack.name
+                ),
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let images: Map<String, Value> = pack
+        .images
+        .iter()
+        .map(|(name, image)| (name.clone(), Value::String(mirror::pulled(image, registry))))
+        .collect();
+    Ok(json!({
+        "cluster": cluster.as_str(),
+        "component": {
+            "name": component.name.as_str(),
+            "pack": pack.name.as_str(),
+            "version": version,
+        },
+        "images": images,
+        "params": params,
+        "webhooks": webhooks,
+    }))
+}
+
+/// A component's pack checks, filled in as its templates are.
+pub(super) fn checks(
+    cluster: &Name,
+    component: &Component,
+    pack: &Pack,
+    registry: Option<&RegistryPath>,
+) -> Result<Vec<PlatformCheck>, Vec<RenderError>> {
+    let context = minijinja::Value::from(Serde(context(
+        cluster,
+        component,
+        pack,
+        pack.pin.version(),
+        registry,
+        &[],
+    )?));
+    let env = environment();
+    let invalid = |e: serde_json::Error| vec![RenderError::new("checks", e.to_string())];
+    let mut value = serde_json::to_value(&pack.checks).map_err(invalid)?;
+    let mut errors = Vec::new();
+    fill(&env, &context, &mut value, &mut errors);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    serde_json::from_value(value).map_err(invalid)
+}
+
+fn fill(
+    env: &Environment<'_>,
+    context: &minijinja::Value,
+    value: &mut Value,
+    errors: &mut Vec<RenderError>,
+) {
+    match value {
+        Value::String(text) if text.contains("{{") => match env.render_str(text, context) {
+            Ok(filled) => *text = filled,
+            Err(e) => errors.push(RenderError::new("checks", format!("{text}: {e}"))),
+        },
+        Value::Array(items) => items.iter_mut().for_each(|v| fill(env, context, v, errors)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|v| fill(env, context, v, errors)),
+        _ => {}
+    }
+}
+
+/// How many levels of needs are below a pack.
+pub(super) fn level(pack: &Pack, packs: &Index, depth: u32) -> u32 {
+    if depth > 16 {
+        return depth;
+    }
+    pack.pin
+        .needs
+        .keys()
+        .filter_map(|needed| packs.get(needed.as_str()))
+        .map(|needed| 1 + level(needed, packs, depth + 1))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The templates' environment. Besides minijinja's built-in filters,
+/// `sha256` gives a text's hex digest, so that an object can change when
+/// something it reads changes, such as a Job when its settings do.
+fn environment() -> Environment<'static> {
+    let mut env = Environment::new();
+    env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_auto_escape_callback(|_| AutoEscape::None);
+    env.add_filter("sha256", |text: String| -> String {
+        Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    });
+    env
+}
+
+/// Whether a parameter's value can stand in YAML as it is, as a value and
+/// nothing more: no line break, no quote, no comment, no flow collection's
+/// brackets, no anchor, alias, tag or block indicator, and no ": " that
+/// would start a mapping. A comma stays allowed, as a list's separator.
+fn plain(text: &str) -> bool {
+    !text.contains(": ")
+        && !text.ends_with(':')
+        && !text.contains([
+            '\n', '\r', '"', '\'', '#', '{', '}', '[', ']', '&', '*', '!', '|', '>', '%', '`',
+        ])
+}
+
+fn name_of(object: &Map<String, Value>) -> Option<&str> {
+    object.get("metadata")?.get("name")?.as_str()
+}
+
+fn kind_of(object: &Map<String, Value>) -> Option<&str> {
+    object.get("kind")?.as_str()
+}

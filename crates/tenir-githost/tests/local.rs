@@ -1,0 +1,174 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeMap;
+
+use tempfile::TempDir;
+use tenir_githost::local::LocalHost;
+use tenir_githost::repo::{Identity, run};
+use tenir_githost::{Error, Files, Gate, GitHost, NewChange, State};
+use tenir_record::RecordPath;
+
+fn identity() -> Identity {
+    Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    }
+}
+
+/// A gate that fails a change that touches a file named `refused`, and
+/// otherwise passes once someone has approved, as a charter that asks would.
+fn host(dir: &TempDir) -> LocalHost {
+    let files: Files = BTreeMap::from([(
+        "charter/lab.yaml".to_owned(),
+        Some(b"kind: Charter\n".to_vec()),
+    )]);
+    LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        identity(),
+        Box::new(|input| {
+            if input.paths.iter().any(|p| p.ends_with("refused")) {
+                Gate::Failed {
+                    summary: "a refused file".into(),
+                }
+            } else if input.approvals.is_empty() {
+                Gate::Failed {
+                    summary: "waiting for ops".into(),
+                }
+            } else {
+                Gate::Passed
+            }
+        }),
+    )
+    .expect("a local host")
+}
+
+fn change(branch: &str, path: &str) -> NewChange {
+    NewChange {
+        branch: branch.into(),
+        title: format!("Write {path}"),
+        body: String::new(),
+        files: BTreeMap::from([(path.to_owned(), Some(b"generated\n".to_vec()))]),
+    }
+}
+
+fn file_on_main(host: &LocalHost, path: &str) -> Option<String> {
+    run(host.repository(), &["show", &format!("main:{path}")]).ok()
+}
+
+#[tokio::test]
+async fn opens_approves_and_merges() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let before = host.head().await.unwrap();
+    let opened = host
+        .open_change(change("tenir/ax", "platform/lab/system/ax/server.yaml"))
+        .await
+        .unwrap();
+    let status = host.change(&opened).await.unwrap();
+    assert_eq!(status.state, State::Open);
+    assert_eq!(status.paths, ["platform/lab/system/ax/server.yaml"]);
+    assert_eq!(
+        status.gate,
+        Gate::Failed {
+            summary: "waiting for ops".into()
+        }
+    );
+
+    host.approve(&opened, "avery").unwrap();
+    let status = host.change(&opened).await.unwrap();
+    assert_eq!(status.approvals, ["avery"]);
+    assert_eq!(status.gate, Gate::Passed);
+
+    let merged = host.merge(&opened).await.unwrap();
+    assert_ne!(merged, before);
+    assert_eq!(host.head().await.unwrap(), merged);
+    assert_eq!(host.change(&opened).await.unwrap().state, State::Merged);
+    assert_eq!(
+        file_on_main(&host, "platform/lab/system/ax/server.yaml").as_deref(),
+        Some("generated\n")
+    );
+}
+
+#[tokio::test]
+async fn refuses_to_merge_what_the_gate_fails() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let opened = host
+        .open_change(change("tenir/bad", "platform/lab/refused"))
+        .await
+        .unwrap();
+    host.approve(&opened, "avery").unwrap();
+    let error = host.merge(&opened).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::NotMergeable { why, .. } if why == "the gate failed: a refused file"),
+        "{error}"
+    );
+    assert_eq!(host.change(&opened).await.unwrap().state, State::Open);
+    assert_eq!(file_on_main(&host, "platform/lab/refused"), None);
+}
+
+#[tokio::test]
+async fn a_closed_change_is_declined_and_never_merges() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let opened = host
+        .open_change(change("tenir/x", "platform/lab/x.yaml"))
+        .await
+        .unwrap();
+    host.approve(&opened, "avery").unwrap();
+    host.close(&opened).unwrap();
+    assert_eq!(host.change(&opened).await.unwrap().state, State::Closed);
+    assert!(host.merge(&opened).await.is_err());
+}
+
+#[tokio::test]
+async fn pushes_to_a_change_lists_open_changes_and_takes_comments() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let system = host
+        .open_change(change("tenir/system", "platform/lab/system/a.yaml"))
+        .await
+        .unwrap();
+    let workload = host
+        .open_change(change(
+            "tenir/workload",
+            "workloads/growth/notes/workload.yaml",
+        ))
+        .await
+        .unwrap();
+    host.push_to_change(
+        &system,
+        BTreeMap::from([(
+            "platform/lab/system/b.yaml".to_owned(),
+            Some(b"b\n".to_vec()),
+        )]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        host.change(&system).await.unwrap().paths,
+        ["platform/lab/system/a.yaml", "platform/lab/system/b.yaml"]
+    );
+    let under = RecordPath::parse("platform/lab/platform.yaml").unwrap();
+    assert!(host.open_changes(&under).await.unwrap().is_empty());
+    let charter = RecordPath::parse("workloads/growth/notes/workload.yaml").unwrap();
+    let open = host.open_changes(&charter).await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].change, workload);
+
+    host.comment(&system, "Waiting for ops.").await.unwrap();
+    host.comment_as(&system, "alice", "Why?").unwrap();
+    let comments = host.comments(&system).await.unwrap();
+    let said: Vec<(&str, &str)> = comments
+        .iter()
+        .map(|c| (c.author.as_str(), c.body.as_str()))
+        .collect();
+    assert_eq!(
+        said,
+        [("tenir[bot]", "Waiting for ops."), ("alice", "Why?")],
+        "each comment with who wrote it"
+    );
+}

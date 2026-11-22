@@ -1,0 +1,11 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Run AX's Jobs with another Tenir image
+reason: The image the password Job runs moved.
+class: platform-upgrade
+undo: revert
+rule: { field: authority.platform-upgrade, authority: ask }
+workloads: [growth/release-notes, growth/triage]
+openedAt: 2026-11-21T04:00:00Z
+steps:
+  - { id: ax, summary: AX's Jobs with the new image, startedAt: 2026-11-21T04:00:00Z }

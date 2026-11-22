@@ -1,0 +1,380 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Decisions, in two forms shown as one list. A change that needs a crew is
+//! a pull request that waits for that crew. A choice between options is a
+//! file under `decisions/` that the crew answers. Each decision has one
+//! owner, is opened once for the same cause, and names the fallback that
+//! applies meanwhile.
+
+use serde::{Deserialize, Serialize};
+use tenir_githost::{ChangeStatus, Gate};
+use tenir_record::charter::Charter;
+use tenir_record::decision::{Crew, Decision, DecisionKind, DecisionOption};
+use tenir_record::platform::Placed;
+use tenir_record::values::Timestamp;
+use tenir_record::workload::WhileOpen;
+use tenir_record::{Name, Snapshot, Version};
+
+use crate::checks::run::{Cause, RunCheck};
+
+/// One item of the list: a change that waits for a crew, or a choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "form")]
+pub enum Item {
+    Change {
+        change: u64,
+        title: String,
+        /// Who it waits for, as the gate says.
+        waits_for: String,
+    },
+    Choice {
+        id: String,
+        owner: String,
+        question: String,
+        options: Vec<String>,
+        fallback: String,
+        opened_at: String,
+    },
+}
+
+/// Every open decision for `cluster`: Tenir's changes that wait for a crew,
+/// and the unanswered choices.
+pub fn list(record: &Snapshot, cluster: &Name, changes: &[ChangeStatus]) -> Vec<Item> {
+    let mut items: Vec<Item> = changes
+        .iter()
+        .filter_map(|c| match &c.gate {
+            Gate::Pending => Some(Item::Change {
+                change: c.change.number,
+                title: c.title.clone(),
+                waits_for: "approvals the charter asks for".into(),
+            }),
+            Gate::Failed { summary } if summary.contains("approval from") => Some(Item::Change {
+                change: c.change.number,
+                title: c.title.clone(),
+                waits_for: summary
+                    .lines()
+                    .filter(|l| l.contains("approval from"))
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            }),
+            _ => None,
+        })
+        .collect();
+    items.extend(
+        record
+            .decisions
+            .iter()
+            .filter(|(_, d)| &d.cluster == cluster && d.answer.is_none())
+            .map(|(id, d)| Item::Choice {
+                id: id.to_string(),
+                owner: d.owner.to_string(),
+                question: d.question.clone(),
+                options: d
+                    .options
+                    .iter()
+                    .map(|o| format!("{}: {} ({})", o.id, o.summary, o.cost))
+                    .collect(),
+                fallback: d.fallback.clone(),
+                opened_at: d.opened_at.to_string(),
+            }),
+    );
+    items
+}
+
+/// Whether a decision for `cause` is open on `cluster`.
+pub fn is_open(record: &Snapshot, cluster: &Name, cause: &str) -> bool {
+    record
+        .decisions
+        .values()
+        .any(|d| &d.cluster == cluster && d.cause == cause && d.answer.is_none())
+}
+
+/// Whether a decision settles `cause` on `cluster`: one is open, or one
+/// was answered after `since`, when the workload it is about was placed as
+/// it is now. An answer settles its cause; a new version asks afresh.
+pub fn settled(record: &Snapshot, cluster: &Name, cause: &str, since: Option<Timestamp>) -> bool {
+    record.decisions.values().any(|d| {
+        &d.cluster == cluster
+            && d.cause == cause
+            && (d.answer.is_none() || since.is_none_or(|at| d.opened_at >= at))
+    })
+}
+
+/// Whether a placed workload is to be paused: its crew answered the last
+/// decision about it since it was placed with `pause`, or one is open and
+/// its `whileOpen` is `pause`.
+pub fn pausing(record: &Snapshot, cluster: &Name, placed: &Placed, while_open: WhileOpen) -> bool {
+    let mut about: Vec<&Decision> = record
+        .decisions
+        .values()
+        .filter(|d| {
+            &d.cluster == cluster
+                && d.about.as_ref() == Some(&placed.workload)
+                && placed.placed_at.is_none_or(|at| d.opened_at >= at)
+        })
+        .collect();
+    about.sort_by_key(|d| d.opened_at);
+    let open = about.iter().any(|d| d.answer.is_none());
+    let answered_pause = about
+        .iter()
+        .rev()
+        .find_map(|d| d.answer.as_ref())
+        .is_some_and(|a| a.option.as_str() == PAUSE);
+    answered_pause || (open && while_open == WhileOpen::Pause)
+}
+
+/// The option that pauses the workload a decision is about.
+pub const PAUSE: &str = "pause";
+
+/// The option to pause `name` until its team changes it.
+fn pause(name: &str) -> DecisionOption {
+    option(
+        PAUSE,
+        format!("Pause {name}'s schedule until its team changes it."),
+        "It does not run until a new version is placed.".into(),
+    )
+}
+
+/// What applies while a decision about `name` is open: `otherwise`, unless
+/// its `whileOpen` pauses it.
+fn meanwhile(name: &str, while_open: WhileOpen, otherwise: String) -> String {
+    match while_open {
+        WhileOpen::KeepLastVersion => otherwise,
+        WhileOpen::Pause => format!("{name} runs no more until this is answered."),
+    }
+}
+
+/// The option chosen in the answered decision for a cause.
+pub fn answer(record: &Snapshot, cluster: &Name, cause: &str) -> Option<String> {
+    record
+        .decisions
+        .values()
+        .filter(|d| &d.cluster == cluster && d.cause == cause)
+        .find_map(|d| d.answer.as_ref().map(|a| a.option.to_string()))
+}
+
+/// The decision a new version that fails its scenarios needs, with the stem
+/// of its id: the team's, while the running version keeps running.
+pub fn for_version(
+    running: &Placed,
+    candidate: &Placed,
+    failed: &[String],
+    cluster: &Name,
+    at: Timestamp,
+) -> (String, Decision) {
+    let w = &running.workload;
+    let old = crate::checks::scenario::short(&running.image);
+    let new = crate::checks::scenario::short(&candidate.image);
+    (
+        format!("{}-{}-version", w.team, w.name),
+        Decision {
+            kind: DecisionKind::Decision,
+            version: Version::V1alpha1,
+            cluster: cluster.clone(),
+            owner: Crew::Team(w.team.clone()),
+            cause: version_cause(candidate),
+            about: Some(w.clone()),
+            question: format!(
+                "The new version of {} ({new}) fails its scenarios: {}.",
+                w.name,
+                failed.join("; ")
+            ),
+            options: vec![
+                option(
+                    "keep-last-version",
+                    format!("Keep running {old}."),
+                    "The new version waits until the workload changes again.".into(),
+                ),
+                option(
+                    "use-new-version",
+                    format!("Switch to {new} anyway."),
+                    "Runs may fail as its scenarios did.".into(),
+                ),
+            ],
+            fallback: format!("{} keeps running {old}.", w.name),
+            opened_at: at,
+            answer: None,
+        },
+    )
+}
+
+/// What a decision about a new version is about.
+pub fn version_cause(candidate: &Placed) -> String {
+    let w = &candidate.workload;
+    format!(
+        "version/{}/{}/{}",
+        w.team,
+        w.name,
+        crate::checks::scenario::short(&candidate.image)
+    )
+}
+
+fn option(id: &str, summary: String, cost: String) -> DecisionOption {
+    DecisionOption {
+        id: Name::new(id).unwrap_or_else(|e| unreachable!("{e}")),
+        summary,
+        cost,
+    }
+}
+
+const MIB: u64 = 1 << 20;
+
+fn mebibytes(q: &tenir_record::values::Quantity) -> u64 {
+    u64::try_from(q.millis() / 1000).unwrap_or(u64::MAX) / MIB
+}
+
+/// The decision a failing run needs when Tenir may not repair it, with the
+/// stem of its id: a refused host is ops' reach; more memory than the team
+/// has left is the team's; runs that keep failing after the retries are the
+/// team's.
+#[allow(clippy::too_many_arguments)]
+pub fn for_run(
+    check: &RunCheck,
+    placed: &Placed,
+    platform: &[Placed],
+    while_open: WhileOpen,
+    charter: &Charter,
+    cluster: &Name,
+    attempts: u32,
+    at: Timestamp,
+) -> Option<(String, Decision)> {
+    let w = &check.workload;
+    let causes = check.causes();
+    if causes.is_empty() {
+        return None;
+    }
+    let decision = |owner, cause: String, question: String, options, fallback: String| Decision {
+        kind: DecisionKind::Decision,
+        version: Version::V1alpha1,
+        cluster: cluster.clone(),
+        owner,
+        cause,
+        about: Some(w.clone()),
+        question,
+        options,
+        fallback,
+        opened_at: at,
+        answer: None,
+    };
+    // The hosts the gateway refused, or else the one the sandbox did not
+    // resolve because the reach does not name it.
+    let unnamed: Vec<String> = if check.result.refused_hosts.is_empty() {
+        match check.diagnosis.as_ref().map(|d| &d.origin) {
+            Some(crate::diagnose::Origin::Reach { host }) if !host.is_empty() => vec![host.clone()],
+            _ => Vec::new(),
+        }
+    } else {
+        check.result.refused_hosts.clone()
+    };
+    if !unnamed.is_empty() {
+        let hosts = unnamed.join(", ");
+        return Some((
+            format!("{}-{}-reach", w.team, w.name),
+            decision(
+                Crew::Ops,
+                // One cause for the workload's reach, whichever host a run
+                // was refused: a new host on each run asks nothing new.
+                format!("reach/{}/{}", w.team, w.name),
+                // Tenir never changes a charter: adding a host to the
+                // reach is ops' own change, not an option Tenir carries out.
+                format!(
+                    "{} calls {hosts}, which {}'s reach does not list. Ops can add it to the reach in the charter.",
+                    w.name, w.team
+                ),
+                vec![
+                    option(
+                        "refuse",
+                        "Keep the reach as it is.".into(),
+                        "The run keeps failing at the refused call.".into(),
+                    ),
+                    pause(w.name.as_str()),
+                ],
+                meanwhile(
+                    w.name.as_str(),
+                    while_open,
+                    format!("Runs continue, and calls to {hosts} are refused."),
+                ),
+            ),
+        ));
+    }
+    if causes.contains(&Cause::Memory) {
+        let limit = mebibytes(&placed.allocation.memory);
+        let wanted =
+            (crate::checks::run::used_mebibytes(&check.result, placed) as f64 * 1.5).ceil() as u64;
+        let share = charter
+            .allocations
+            .get(&w.team)
+            .map_or(0, |a| mebibytes(&a.memory));
+        let taken: u64 = platform
+            .iter()
+            .filter(|p| p.workload.team == w.team)
+            .map(|p| mebibytes(&p.allocation.memory) * u64::from(p.allocation.at_once))
+            .sum();
+        let left = share.saturating_sub(taken);
+        return Some((
+            format!("{}-{}-memory", w.team, w.name),
+            decision(
+                Crew::Team(w.team.clone()),
+                format!("allocation/{}/{}/memory", w.team, w.name),
+                format!(
+                    "{} needs {wanted}Mi per run, and {} has {left}Mi of its {share}Mi left. Ops can raise {}'s allocation by {}Mi in the charter.",
+                    w.name,
+                    w.team,
+                    w.team,
+                    wanted.saturating_sub(limit + left)
+                ),
+                vec![
+                    option(
+                        "keep-limit",
+                        format!("Keep {limit}Mi per run."),
+                        "Runs end at the limit and may fail.".into(),
+                    ),
+                    pause(w.name.as_str()),
+                ],
+                meanwhile(
+                    w.name.as_str(),
+                    while_open,
+                    format!("Runs continue at {limit}Mi."),
+                ),
+            ),
+        ));
+    }
+    if attempts >= crate::repair::RUNS_AGAIN {
+        let found: Vec<&str> = check.findings.iter().map(|f| f.evidence.as_str()).collect();
+        let started = check
+            .diagnosis
+            .as_ref()
+            .map(|d| format!(" Where it started: {}.", d.because))
+            .unwrap_or_default();
+        let fallback = meanwhile(
+            w.name.as_str(),
+            while_open,
+            format!("{} keeps running as it is.", w.name),
+        );
+        return Some((
+            format!("{}-{}-failing", w.team, w.name),
+            decision(
+                Crew::Team(w.team.clone()),
+                format!("run/{}/{}/failing", w.team, w.name),
+                format!(
+                    "The runs of {} keep failing after {} more tries: {}.{started}",
+                    w.name,
+                    crate::repair::RUNS_AGAIN,
+                    found.join("; ")
+                ),
+                vec![
+                    option(
+                        "keep",
+                        "Keep it as it is.".into(),
+                        "Its runs may keep failing.".into(),
+                    ),
+                    pause(w.name.as_str()),
+                ],
+                fallback,
+            ),
+        ));
+    }
+    None
+}

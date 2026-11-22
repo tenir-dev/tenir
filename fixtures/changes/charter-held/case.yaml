@@ -1,0 +1,3 @@
+base: lab
+expect:
+  - "charter lab changed: pins, state"

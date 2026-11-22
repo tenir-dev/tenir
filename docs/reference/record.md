@@ -1,0 +1,679 @@
+# The record
+
+Generated from the schemas under `schemas/` by `cargo test -p tenir-record schema` with `TENIR_UPDATE_SCHEMAS=1`. Do not edit it by hand.
+
+## `charter/<cluster>.yaml`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `allocations` | object | no | Each team's share of the cluster, and the `draft` allocation. |
+| `authority` | map of `Authority` | yes | For every class of change, whether Tenir may make it alone, must ask the owning crew, or must never make it. |
+| `bot` | `Login` | yes | The login that Tenir's pull requests come from. |
+| `cluster` | `Name` | yes | The cluster this charter governs. It names the file: `charter/<cluster>.yaml`. |
+| `credentials` | object | no | What each credential named under `reach` is, by name. |
+| `kind` | `CharterKind` | yes |  |
+| `mayRun` | list of `MayRun` | yes | The kinds of workload that may run on the cluster. |
+| `mustReuse` | `MustReuse` | no | What Tenir must reuse instead of installing its own. |
+| `notify` | `Notify` | no | The secrets that hold each crew's webhook address. |
+| `people` | `People` | yes |  |
+| `pins` | list of `Pin` | no | Components that must stay where they are. |
+| `reach` | object | no | What each team's workloads may reach. |
+| `state` | `CharterState` | no | `held` stops every change from Tenir until ops sets `active` again. |
+| `version` | `Version` | yes |  |
+
+### `Allocation`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `atOnce` | integer | yes | How many runs may exist at once. |
+| `cpu` | `Quantity` | yes |  |
+| `expiresAfter` | `Duration` | no | How long a draft workload lives. Only the `draft` allocation has it. |
+| `memory` | `Quantity` | yes |  |
+
+### `Authority`
+
+One of: `alone` or `ask` or `never`.
+
+### `CharterKind`
+
+One of: `Charter`.
+
+### `CharterState`
+
+One of: `active` or `held`.
+
+### `Credential`
+
+A credential: a Secret of its name in each team's runs namespace, `tenir-runs-<team>`, labelled `ax.io/credential: "true"`, which ops create. The egress gateway puts its value into one header of the requests to one host, so the task never holds it.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `env` | string | no | The environment variable that the agent reads its key from. It gets a placeholder, so that the agent sends the header at all. |
+| `header` | string | no | The header it replaces. |
+| `host` | `Host` | yes | The host whose requests get it, named without a wildcard. |
+| `key` | string | no | The Secret's key that holds the value. |
+| `prefix` | string | no | What goes before the value, such as `Bearer` and a space for `Authorization`. |
+
+### `Date`
+
+A date written as YYYY-MM-DD.
+
+One of: string.
+
+### `Duration`
+
+A length of time such as 90s, 10m, 72h or 1h30m.
+
+One of: string.
+
+### `GitOps`
+
+One of: `argo-cd`.
+
+### `Host`
+
+A host name such as api.github.com.
+
+One of: string.
+
+### `Login`
+
+A GitHub login, or an app's bot such as tenir[bot].
+
+One of: string.
+
+### `MayRun`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `sandbox` | `Sandbox` | yes |  |
+| `type` | `WorkloadType` | yes |  |
+
+### `MustReuse`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `gitops` | `GitOps` | no | The GitOps engine already on the cluster. Without it, Tenir installs Argo CD. |
+| `registry` | `RegistryPath` | no | Where Tenir pushes the images it wraps. |
+
+### `Name`
+
+Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.
+
+One of: string.
+
+### `Notify`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `ops` | `Name` | no | The secret that holds the ops crew's webhook address. |
+| `teams` | object | no | For each team, the secret that holds its webhook address. |
+
+### `People`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `ops` | list of `Login` | yes | The ops crew. At least one person. |
+| `teams` | object | no | The AI crew, by team. |
+
+### `Pin`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `component` | `Name` | yes | The component, by the name of its pack. |
+| `reason` | string | no |  |
+| `until` | `Date` | no |  |
+| `version` | string | yes | The version or commit it stays at. |
+
+### `Quantity`
+
+A Kubernetes quantity such as 4, 500m or 8Gi.
+
+One of: string or number.
+
+### `Reach`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `credentials` | list of `Name` | no | Credentials the team's workloads may have injected, by name. |
+| `hosts` | list of `Host` | no | Hosts the team's workloads may call. |
+
+### `RegistryPath`
+
+A registry path such as ghcr.io/acme/agents.
+
+One of: string.
+
+### `Sandbox`
+
+The sandboxes a workload may run in. This release uses gVisor only.
+
+One of: `gvisor`.
+
+### `Version`
+
+The version of every record file. A change to the shape of a file after the first tagged release comes with a new version and a migration note.
+
+One of: `v1alpha1`.
+
+### `WorkloadType`
+
+The kinds of workload. This release runs tasks only.
+
+One of: `task`.
+
+## `workloads/<team>/<name>/workload.yaml`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `allocation` | `WorkloadAllocation` | no | What one run may use, out of the team's allocation. |
+| `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. |
+| `image` | `ImageRef` | yes | The image. A declaration may name a tag; an accepted workload is pinned by digest. |
+| `kind` | `WorkloadKind` | yes |  |
+| `pass` | `PassRule` | no | How many runs of each scenario must pass, out of how many. |
+| `reach` | `WorkloadReach` | no |  |
+| `run` | `Run` | no |  |
+| `team` | `Name` | yes | The team that owns the workload. It names the directory: `workloads/<team>/<name>/`. |
+| `type` | `WorkloadType` | yes |  |
+| `version` | `Version` | yes |  |
+| `whileOpen` | `WhileOpen` | no | What runs while a decision about the workload is open. |
+
+### `AskFirst`
+
+One of: `image` or `model` or `tools` or `hosts` or `repositories`.
+
+### `Duration`
+
+A length of time such as 90s, 10m, 72h or 1h30m.
+
+One of: string.
+
+### `GitUrl`
+
+An https:// Git address with no credentials in it.
+
+One of: string.
+
+### `Host`
+
+A host name such as api.github.com.
+
+One of: string.
+
+### `ImageRef`
+
+A container image, pinned by digest once accepted: registry/repository@sha256:…
+
+One of: string.
+
+### `Name`
+
+Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.
+
+One of: string.
+
+### `PassRule`
+
+How many runs must pass, out of how many, such as "4 of 5".
+
+One of: string.
+
+### `Quantity`
+
+A Kubernetes quantity such as 4, 500m or 8Gi.
+
+One of: string or number.
+
+### `Run`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `finishWithin` | `Duration` | no | The deadline of one run. |
+| `schedule` | `Schedule` | no | A five-field cron schedule. Without one, the workload runs on demand. |
+
+### `Schedule`
+
+A five-field cron schedule, or @hourly, @daily, @weekly, @monthly or @yearly, in UTC.
+
+One of: string.
+
+### `Version`
+
+The version of every record file. A change to the shape of a file after the first tagged release comes with a new version and a migration note.
+
+One of: `v1alpha1`.
+
+### `WhileOpen`
+
+One of: `keep-last-version` or `pause`.
+
+### `WorkloadAllocation`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `atOnce` | integer | yes | How many runs may exist at once. |
+| `cpu` | `Quantity` | yes | CPU for one run. |
+| `memory` | `Quantity` | yes | Memory for one run. |
+
+### `WorkloadKind`
+
+One of: `Workload`.
+
+### `WorkloadReach`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `hosts` | list of `Host` | no |  |
+| `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
+| `repositories` | list of `GitUrl` | no |  |
+
+### `WorkloadType`
+
+The kinds of workload. This release runs tasks only.
+
+One of: `task`.
+
+## `workloads/<team>/<name>/scenarios/<scenario>/scenario.yaml`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `check` | `Check` | yes |  |
+| `goal` | string | yes | What the agent is asked to achieve. |
+| `kind` | `ScenarioKind` | yes |  |
+| `runs` | integer | no | How many times the scenario runs. Without it, the workload's pass rule gives the number. |
+| `settings` | map of string | no | Environment variables for the run. |
+| `version` | `Version` | yes |  |
+
+### `Check`
+
+How a run of the scenario is judged. Exactly one.
+
+One of: object or object or object.
+
+### `ScenarioKind`
+
+One of: `Scenario`.
+
+### `Version`
+
+The version of every record file. A change to the shape of a file after the first tagged release comes with a new version and a migration note.
+
+One of: `v1alpha1`.
+
+## `decisions/<id>.yaml`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `about` | `WorkloadRef` | no | The workload it concerns, if any. |
+| `answer` | `Answer` | no |  |
+| `cause` | string | yes | What the decision is about, as a stable key, so that the same question is opened once. |
+| `cluster` | `Name` | yes |  |
+| `fallback` | string | yes | What applies while the decision is open. |
+| `kind` | `DecisionKind` | yes |  |
+| `openedAt` | `Timestamp` | yes |  |
+| `options` | list of `DecisionOption` | yes |  |
+| `owner` | `Crew` | yes | The one crew that answers. |
+| `question` | string | yes |  |
+| `version` | `Version` | yes |  |
+
+### `Answer`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `at` | `Timestamp` | yes |  |
+| `by` | `Login` | yes |  |
+| `option` | `Name` | yes | The id of the chosen option. |
+
+### `Crew`
+
+A crew: ops, or one team of the AI crew.
+
+One of: `ops` or object.
+
+### `DecisionKind`
+
+One of: `Decision`.
+
+### `DecisionOption`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `cost` | string | yes | What choosing it costs, in the owner's terms. |
+| `id` | `Name` | yes |  |
+| `summary` | string | yes |  |
+
+### `Login`
+
+A GitHub login, or an app's bot such as tenir[bot].
+
+One of: string.
+
+### `Name`
+
+Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.
+
+One of: string.
+
+### `Timestamp`
+
+An RFC 3339 time such as 2026-11-20T07:00:03Z.
+
+One of: string.
+
+### `Version`
+
+The version of every record file. A change to the shape of a file after the first tagged release comes with a new version and a migration note.
+
+One of: `v1alpha1`.
+
+### `WorkloadRef`
+
+A workload by team and name, such as growth/release-notes.
+
+One of: string.
+
+## `changelog/<cluster>/<id>.yaml`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `approvals` | list of `Approval` | no |  |
+| `class` | `ChangeClass` | yes |  |
+| `kind` | `ChangelogKind` | yes |  |
+| `openedAt` | `Timestamp` | yes |  |
+| `outcome` | `Outcome` | no |  |
+| `reason` | string | yes | Why Tenir made the change, in the terms of the workloads it serves. |
+| `rule` | `Rule` | yes | The charter rule that allowed the change. |
+| `steps` | list of `Step` | no |  |
+| `summary` | string | yes |  |
+| `undo` | `UndoKind` | yes |  |
+| `version` | `Version` | yes |  |
+| `workloads` | list of `WorkloadRef` | no | The workloads the change touches. |
+
+### `Approval`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `at` | `Timestamp` | yes |  |
+| `by` | `Login` | yes |  |
+| `change` | string | no | The pull request the approval was given on. |
+
+### `Authority`
+
+One of: `alone` or `ask` or `never`.
+
+### `ChangeClass`
+
+What kind of change a change is. Every class but `workload-new-version` has a row in the charter's authority table; a new version of a workload is always the owner's to accept.
+
+One of: `workload-same-version` or `workload-new-version` or `platform-patch` or `platform-upgrade` or `platform-install` or `platform-swap` or `platform-remove` or `reach` or `allocation` or `team`.
+
+### `ChangelogKind`
+
+One of: `ChangelogEntry`.
+
+### `CheckRecord`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `at` | `Timestamp` | yes |  |
+| `evidence` | string | yes | What the check saw, filtered for secrets and cut to size. |
+| `name` | string | yes |  |
+| `result` | `CheckResult` | yes |  |
+
+### `CheckResult`
+
+One of: `passed` or `failed` or `unknown`.
+
+### `Login`
+
+A GitHub login, or an app's bot such as tenir[bot].
+
+One of: string.
+
+### `Name`
+
+Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.
+
+One of: string.
+
+### `Outcome`
+
+One of: `done` or `undone` or `declined` or `failed`.
+
+### `Rule`
+
+A rule of the charter, by its field, and what it said at the base of the change.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `authority` | `Authority` | yes |  |
+| `field` | string | yes | The charter field, such as `authority.platform-install`. |
+
+### `Step`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `change` | string | no | The pull request that carried the step, such as `acme/record#12`. |
+| `checks` | list of `CheckRecord` | no |  |
+| `finishedAt` | `Timestamp` | no |  |
+| `id` | `Name` | yes |  |
+| `result` | `StepResult` | no |  |
+| `revision` | string | no | The commit the step merged as. |
+| `startedAt` | `Timestamp` | yes |  |
+| `summary` | string | yes |  |
+
+### `StepResult`
+
+One of: `passed` or `failed` or `undone` or `declined`.
+
+### `Timestamp`
+
+An RFC 3339 time such as 2026-11-20T07:00:03Z.
+
+One of: string.
+
+### `UndoKind`
+
+How a change is undone, and so who may let Tenir make it alone.
+
+One of: `revert` or `restore` or `none`.
+
+### `Version`
+
+The version of every record file. A change to the shape of a file after the first tagged release comes with a new version and a migration note.
+
+One of: `v1alpha1`.
+
+### `WorkloadRef`
+
+A workload by team and name, such as growth/release-notes.
+
+One of: string.
+
+## `platform/<cluster>/platform.yaml`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `cluster` | `Name` | yes |  |
+| `components` | list of `Component` | no |  |
+| `kind` | `PlatformKind` | yes |  |
+| `release` | string | yes | The Tenir release whose packs the platform follows. |
+| `version` | `Version` | yes |  |
+| `workloads` | list of `Placed` | no | The workloads whose objects are on the platform, each as it was last accepted: a change to a workload file reaches the cluster only when Tenir materialises it here. |
+
+### `Component`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `change` | `InChange` | no | Set while a change moves the component. |
+| `name` | `Name` | yes |  |
+| `pack` | `Name` | yes | The pack that knows how to install, check, upgrade and remove it. |
+| `parameters` | map of `Parameter` | no |  |
+| `pin` | `PinNote` | no | The charter's pin that holds the component, when one does. |
+| `reason` | string | yes | Why the component is there. |
+| `version` | string | yes | The component's version or commit, as the pack pins it. |
+| `workloads` | list of `WorkloadRef` | no | The workloads that need it. |
+
+### `Date`
+
+A date written as YYYY-MM-DD.
+
+One of: string.
+
+### `Duration`
+
+A length of time such as 90s, 10m, 72h or 1h30m.
+
+One of: string.
+
+### `GitUrl`
+
+An https:// Git address with no credentials in it.
+
+One of: string.
+
+### `Host`
+
+A host name such as api.github.com.
+
+One of: string.
+
+### `Id`
+
+Lowercase letters, digits and inner hyphens, up to 128 characters.
+
+One of: string.
+
+### `ImageRef`
+
+A container image, pinned by digest once accepted: registry/repository@sha256:…
+
+One of: string.
+
+### `InChange`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `entry` | `Id` | yes | The changelog entry of the change. |
+| `from` | string | no | The record's revision when the change began. An undo that reverts the whole change brings the cluster's tree back to it, as it was committed there, since a release renders only its own versions. |
+| `paused` | boolean | no | While true, the workloads' schedules are paused: the step that pauses runs sets it, and the change's end or its undo clears it. |
+| `phase` | `Phase` | yes |  |
+| `step` | `Name` | yes | The step of the change that is under way: the steps before it are done. |
+| `switched` | boolean | no | Whether the workloads' templates run the wrapped images: from the step that switches them, until the change ends and they become the placements' own, or its undo drops them. |
+| `target` | string | no | The version an upgrade moves the component to. An install or a removal has none. |
+| `wrapped` | map of `ImageRef` | no | The workloads' images wrapped with the runner the change moves to, by `<team>/<name>`. |
+
+### `Name`
+
+Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.
+
+One of: string.
+
+### `Parameter`
+
+A parameter's value: text, a whole number or a flag.
+
+One of: boolean or integer or string.
+
+### `Phase`
+
+Which of its pack's steps a change goes through.
+
+One of: `install` or `upgrade` or `remove`.
+
+### `PinNote`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `until` | `Date` | no |  |
+| `version` | string | yes |  |
+
+### `Placed`
+
+A workload as it was materialised. Its objects under `system/`, `apps/` and `ax/` are rendered from this entry and the charter.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `allocation` | `WorkloadAllocation` | yes |  |
+| `command` | list of string | yes | The command the task runs: the workload's own, or else the image's entrypoint followed by its command. |
+| `finishWithin` | `Duration` | yes |  |
+| `image` | `ImageRef` | yes | The wrapped image, in the charter's registry, pinned by digest. |
+| `next` | `Placed` | no | The accepted new version, proven beside this one. Nothing renders from it: this one keeps running until its scenarios pass, or its team decides to switch anyway. |
+| `original` | `ImageRef` | yes | The owner's image it was made from, pinned by digest. |
+| `paused` | boolean | no | While true, its schedule is suspended and Tenir starts none of its runs: its crew answered a decision about it with `pause`, or one is open and its `whileOpen` is `pause`. A new version is placed without it. |
+| `placedAt` | `Timestamp` | no | When Tenir placed it: a draft's period runs from here. |
+| `reach` | `WorkloadReach` | no |  |
+| `schedule` | `Schedule` | no | Without a schedule, the workload runs on demand only. |
+| `workload` | `WorkloadRef` | yes |  |
+
+### `PlatformKind`
+
+One of: `Platform`.
+
+### `Quantity`
+
+A Kubernetes quantity such as 4, 500m or 8Gi.
+
+One of: string or number.
+
+### `Schedule`
+
+A five-field cron schedule, or @hourly, @daily, @weekly, @monthly or @yearly, in UTC.
+
+One of: string.
+
+### `Timestamp`
+
+An RFC 3339 time such as 2026-11-20T07:00:03Z.
+
+One of: string.
+
+### `Version`
+
+The version of every record file. A change to the shape of a file after the first tagged release comes with a new version and a migration note.
+
+One of: `v1alpha1`.
+
+### `WorkloadAllocation`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `atOnce` | integer | yes | How many runs may exist at once. |
+| `cpu` | `Quantity` | yes | CPU for one run. |
+| `memory` | `Quantity` | yes | Memory for one run. |
+
+### `WorkloadReach`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `hosts` | list of `Host` | no |  |
+| `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
+| `repositories` | list of `GitUrl` | no |  |
+
+### `WorkloadRef`
+
+A workload by team and name, such as growth/release-notes.
+
+One of: string.
+
+## `platform/<cluster>/patches/<file>.yaml`
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `patch` | list of `PatchOp` | yes | JSON Patch operations, applied in order. |
+| `reason` | string | no | Why ops approved it. |
+| `target` | string | yes | The component and the object: `<component>/<name>` or `<component>/<kind>/<name>`. |
+
+### `Op`
+
+One of: `add` or `remove` or `replace`.
+
+### `PatchOp`
+
+One JSON Patch operation (RFC 6902) on a JSON pointer (RFC 6901).
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `op` | `Op` | yes |  |
+| `path` | string | yes |  |
+| `value` | any | no |  |

@@ -1,0 +1,87 @@
+# How the upstream projects behave
+
+Tenir builds on [Agent Substrate](https://github.com/agent-substrate/substrate) and [AX](https://github.com/google/ax). Some of what Tenir relies on is not written in their documentation, so Tenir measured it on a running cluster before depending on it. This page records those measurements. Packs and code cite its sections by name.
+
+Unless a section says otherwise, the measurements were taken with Agent Substrate v1.0.0 (commit `b34fbee74290`) and AX at commit `68877621f9e2`, on one kind node (`kindest/node:v1.37.0`, Kubernetes 1.37.0, containerd 2.3.4, arm64) with 12 CPUs and 7.75 GiB of memory given to Docker.
+
+## Resources on one kind node
+
+AX's own kind setup (`make e2e-setup`) brings gVisor, Agent Substrate and AX up on one kind node without changes, and AX's end-to-end suite passes there with its default four workers.
+
+| What | Measured |
+| --- | --- |
+| Requests on the node | 1810m CPU and 2626 MiB of memory. Limits add up to 4 CPU and 5716 MiB. |
+| Memory in use | 3.0 to 3.2 GiB. |
+| CPU in use | 0.3 to 0.5 of a core while idle. |
+| Disk | 18 GB of Docker's disk: 11.75 GB of images, of which 10 GB are build images that can be reclaimed, and 5.6 GB of volumes. |
+| Pods | 32: 12 in `ate-system`, 8 in `ax-system`, 8 in `kube-system`, 3 in `otel-system`, 1 in `podcertificate-controller-system` and 1 in `local-path-storage`. |
+
+AX's workers carry no CPU or memory requests in AX's own `WorkerPool`; only `atelet` (50m, 128 MiB), the two PostgreSQL servers and `ax-server` request anything. Agent Substrate's kind setup also installs an observability stack in `otel-system` (Jaeger, the OpenTelemetry collector and Prometheus), which is part of the figures above.
+
+The Agent Substrate pack's `room` requirement asks for the requests above to be free on the cluster.
+
+## The exit record
+
+When a task's command ends, AX's runner writes one exit record to the task's log stream, and the task stays up: AX still reports it `Working` and ready, and Agent Substrate reports the actor running. The log is the only place to learn that the command ended.
+
+The runner first logs `msg="started task command" pid=<pid> command="[…]"`. Then:
+
+- exit 0 gives `level=INFO msg="task command completed successfully" pid=<pid>`, with no exit code;
+- any other exit gives `level=ERROR msg="task command exited with error" pid=<pid> exitCode=<code> error="<text>"`;
+- from AX's code, and not run: a command killed by a signal reports `exitCode=-1`, and a task with no command logs `no task command specified` and never writes an exit record.
+
+The command's own output goes into the same stream, so an agent can print a line that looks like the record. Tenir's run driver accepts only a line in the runner's exact format whose `pid` equals the one in `started task command`, takes the first such line, and maps `completed successfully` to exit code 0. A run's result is therefore only as trustworthy as the agent that reports it. The [security model](../security-model.md) lists this.
+
+The lines are also in the worker pod's own log, labelled with the actor (`ate.actor.name`, `ate.actor.uid`, `ate.atespace`). One worker's log mixes every actor that ran on it. Reading it needs `get` on `pods/log` in the worker namespace, which reaches every actor's output on that worker pool, whichever team it belongs to. Today every team's runs share one worker pool, so the run driver of one team could read another team's runs; the [security model](../security-model.md) lists this.
+
+## Usage records
+
+The worker, not Agent Substrate's API server, writes one `Actor usage sampled` record per actor to its own log:
+
+- an `initial` record right after resume;
+- a `periodic` record on the worker's timer, every minute by default;
+- a `final` record when the worker tears the activation down, which deleting the task does. It appeared within a second of the delete.
+
+How to read them, which agrees with Agent Substrate's `docs/guides/observability.md`:
+
+- **CPU seconds** are the highest `ate.stats.cpu.time` of the run's epoch. The counter restarts at zero with each `ate.actor.epoch`, so a run that was suspended and resumed sums the highest value of each epoch.
+- **Peak memory** is the highest `ate.stats.memory.peak`. A program that held 64 MiB peaked at about 107 MB, so the sandbox and the runner add about 40 MB.
+- **A short run** gets only an `initial` and a `final` record when it starts and ends within one tick of the timer. Tenir's run driver therefore deletes the task right after the exit record and waits for the `final` record before it writes the run's result.
+- `kubectl ate logs actor` does not show these records. They are lines of the worker pod's log, with the actor's identity as top-level keys.
+
+## Private images on kind
+
+Kubernetes does not pull an actor's image. `atelet`, Agent Substrate's node agent, pulls it into its own cache, and takes credentials only from kubelet image credential provider plugins, never from `imagePullSecrets`. Agent Substrate's kind overlay removes the credential provider flags and mounts because kind nodes ship no plugin, so on kind every pull is anonymous. A task whose image is private fails on resume with `UNAUTHORIZED: authentication required`.
+
+So on kind, the charter's registry must be one that a worker can read without signing in, such as the local kind registry. Elsewhere, the registry must be reachable over TLS (`atelet` allows plain HTTP only for loopback registries), and the nodes' credential provider must cover it when it needs credentials. Owners' images may stay private, because Tenir copies every image it runs into the charter's registry.
+
+## The installer's settings
+
+Agent Substrate v1.0.0 publishes no installer binary or image, so Tenir builds one around `ate-setup` and runs it as a Kubernetes Job. It reads its settings from a `SubstrateInstall` document mounted from a ConfigMap. The installer refuses a document that breaks its rules:
+
+- a setting that holds a list is one comma-separated string; a YAML list is refused;
+- a setting that holds JSON is a quoted string; a nested map is read as more keys;
+- an unknown key is refused.
+
+On kind, inside a pod, the installer first checks `docker info`. Tenir's installer image carries a `docker` stand-in that answers `info` and refuses anything else, and an entrypoint that writes a kubeconfig for the pod's own service account. The setting `sandboxClasses: gvisor` skips the one kind step that needs the real Docker engine.
+
+Run again over a working install, the installer converges in about half a minute without making new key material. The installer creates CRDs, cluster roles and their bindings, namespaces and trust bundles, which is why its service account is cluster-admin. Its default bootstrap owners include `ate-system:ate-client`, which the installer itself warns makes anyone who can mint that account's token a global owner; Tenir names the bootstrap owners itself and leaves that account out.
+
+## Snapshot storage
+
+The installer's three storage settings (`storage.bucketName`, `storage.snapshotLocation` and `storage.transferGSAName`) name the bucket and the location, but not the backend. The backend is chosen by environment variables of the object-store plugin, a sidecar beside `atelet` and beside `ate-api-server`; `ATE_STORAGE_BACKEND=s3` selects S3, and anything else selects GCS with ambient credentials. No setting reaches the sidecars, and the installer applies its manifests with forced server-side apply, so a patch applied afterwards does not last.
+
+- **On kind,** the installer brings RustFS and sets both sidecars to it. The kind profile uses the bucket `ate-snapshots` and the location `gs://ate-snapshots/`; the location's scheme is never read.
+- **With GCS,** the three settings are enough.
+- **An S3-compatible store outside kind** needs the installer image to carry patched base manifests, and every node's sidecar then holds the bucket-wide key. Tenir does not support it yet.
+
+## Commands inside a task
+
+Tenir's scenario checks run a command inside a task the way `ax ssh` does: through Agent Substrate's router, `atenet-router` in `ate-system`, with the metadata `ate-target-actor: <atespace>/<actor>`, calling the guest services `ProcessService` and `FileSystemService` from `github.com/agent-substrate/env`. A pod needs:
+
+1. its identity among the router's allowed identities (the installer setting `ingressAllowedSPIFFEIDs`);
+2. a certificate for its own service account, from a projected `podCertificate` volume with the signer `podidentity.podcert.ate.dev/identity`;
+3. the router's certificate authority, from a projected `clusterTrustBundle` with the signer `servicedns.podcert.ate.dev/identity`;
+4. a task with `debug: true`; without it the task serves no process service.
+
+It needs no Kubernetes role. A pod whose identity is not allowed is refused at the TLS handshake. Every allowed identity can run commands in every task that has `debug: true`, so Tenir sets `debug: true` only on the tasks it checks, and keeps the list to AX and the keeper.

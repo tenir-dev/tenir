@@ -1,0 +1,55 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{%- set policy -%}
+metadata:
+  name: default
+bindings:
+- role: owner
+  members:
+{%- for owner in params.globalOwners | split(",") %}
+  - user:{{ owner | trim }}
+{%- endfor %}
+{% endset -%}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-substrate-access-policy
+  namespace: tenir-install
+data:
+  global.yaml: {{ policy | tojson }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: agent-substrate-access-policy
+  namespace: tenir-install
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      annotations:
+        tenir.dev/policy-sha256: {{ policy | sha256 }}
+    spec:
+      serviceAccountName: agent-substrate-installer
+      restartPolicy: Never
+      containers:
+        - name: access-policy
+          image: {{ images.installer }}
+          command: [tenir-access-policy, /policy/global.yaml, --global]
+          env:
+            - name: ATE_API_ENDPOINT
+              value: api.{{ params.namespace }}.svc:443
+          volumeMounts:
+            - { name: policy, mountPath: /policy, readOnly: true }
+            - { name: ateapi-token, mountPath: /var/run/secrets/ateapi, readOnly: true }
+      volumes:
+        - name: policy
+          configMap:
+            name: agent-substrate-access-policy
+        - name: ateapi-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: api.{{ params.namespace }}.svc
+                  expirationSeconds: 3600
+                  path: token

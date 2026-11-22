@@ -1,0 +1,395 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! AX's objects follow the record. After a merge, the gateways and workspaces
+//! under `platform/<cluster>/ax/` that AX lacks are created, a gateway whose
+//! egress changed is brought to the record, and the gateways and workspaces
+//! that no merged workload refers to are deleted. Only the atespaces of the
+//! charter's teams are cleaned: people cannot reach AX, so everything there
+//! is Tenir's.
+//!
+//! A workspace cannot change in place; a changed one comes under a new
+//! name, and the old one goes once nothing refers to it. AX may refuse to
+//! delete one that a task still uses, and the next sync tries again.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+
+use serde_json::Value;
+use tenir_ax::{AxApi, Gateway, Injection, Repository, TaskRef, Workspace};
+use tenir_record::layout::{RecordPath, Tree};
+use tenir_record::values::WorkloadRef;
+use tenir_record::{Name, Snapshot};
+
+/// What the record's `ax/` holds for a cluster.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Desired {
+    pub gateways: Vec<Gateway>,
+    pub workspaces: Vec<Workspace>,
+}
+
+/// What one sync did, and what it could not do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Synced {
+    /// Gateways and workspaces created or brought to the record, as
+    /// `<kind> <atespace>/<name>`.
+    pub ensured: Vec<String>,
+    pub deleted: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+impl Synced {
+    pub fn is_empty(&self) -> bool {
+        self.ensured.is_empty() && self.deleted.is_empty() && self.failed.is_empty()
+    }
+}
+
+fn text<'a>(value: &'a Value, pointer: &str) -> &'a str {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// The objects under `platform/<cluster>/ax/`, read from AX's manifest
+/// format, and what could not be read.
+pub fn desired(record: &Snapshot, cluster: &Name) -> (Desired, Vec<String>) {
+    let mut desired = Desired::default();
+    let mut errors = Vec::new();
+    for (path, bytes) in &record.files {
+        let Ok(RecordPath::Generated {
+            cluster: c,
+            tree: Tree::Ax,
+            ..
+        }) = RecordPath::parse(path)
+        else {
+            continue;
+        };
+        if &c != cluster {
+            continue;
+        }
+        let documents: Vec<Value> = match std::str::from_utf8(bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_saphyr::from_multiple(t).map_err(|e| e.to_string()))
+        {
+            Ok(documents) => documents,
+            Err(e) => {
+                errors.push(format!("{path}: {e}"));
+                continue;
+            }
+        };
+        for document in documents.into_iter().filter(|d| !d.is_null()) {
+            let atespace = text(&document, "/metadata/atespace").to_owned();
+            let name = text(&document, "/metadata/name").to_owned();
+            if atespace.is_empty() || name.is_empty() {
+                errors.push(format!("{path}: an object without an atespace and a name"));
+                continue;
+            }
+            match text(&document, "/kind") {
+                "Gateway" => desired.gateways.push(gateway(atespace, name, &document)),
+                "Workspace" => desired
+                    .workspaces
+                    .push(workspace(atespace, name, &document)),
+                other => errors.push(format!(
+                    "{path}: {other:?} is not an object Tenir puts into AX"
+                )),
+            }
+        }
+    }
+    (desired, errors)
+}
+
+fn gateway(atespace: String, name: String, document: &Value) -> Gateway {
+    let mut gateway = Gateway {
+        atespace,
+        name,
+        https_hosts: Vec::new(),
+        injected: Vec::new(),
+    };
+    let rules = document.pointer("/spec/egress").and_then(Value::as_array);
+    for rule in rules.into_iter().flatten() {
+        let Some(https) = rule.get("https") else {
+            continue;
+        };
+        let hosts: Vec<String> = https
+            .get("hostnames")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let headers = https
+            .pointer("/effects/replaceHeaders")
+            .and_then(Value::as_array);
+        match headers {
+            Some(headers) if !headers.is_empty() => {
+                for host in &hosts {
+                    for header in headers {
+                        gateway.injected.push(Injection {
+                            host: host.clone(),
+                            header: text(header, "/header").to_owned(),
+                            prefix: text(header, "/prefix").to_owned(),
+                            credential_uri: text(header, "/credentialUri").to_owned(),
+                        });
+                    }
+                }
+            }
+            _ => gateway.https_hosts.extend(hosts),
+        }
+    }
+    gateway
+}
+
+fn workspace(atespace: String, name: String, document: &Value) -> Workspace {
+    let git = document
+        .pointer("/spec/setup/git")
+        .and_then(Value::as_array);
+    Workspace {
+        atespace,
+        name,
+        repositories: git
+            .into_iter()
+            .flatten()
+            .map(|g| Repository {
+                url: text(g, "/repo").to_owned(),
+                reference: text(g, "/ref").to_owned(),
+                dir: text(g, "/dir").to_owned(),
+            })
+            .collect(),
+        files: document
+            .pointer("/spec/setup/files")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|f| (text(f, "/path").to_owned(), text(f, "/content").to_owned()))
+            .collect(),
+    }
+}
+
+/// Brings AX to the record's `ax/` for `cluster`.
+pub async fn sync(ax: &impl AxApi, record: &Snapshot, cluster: &Name) -> Synced {
+    let (desired, errors) = desired(record, cluster);
+    let mut synced = Synced {
+        failed: errors,
+        ..Synced::default()
+    };
+    for gateway in &desired.gateways {
+        let what = format!("gateway {}/{}", gateway.atespace, gateway.name);
+        match ax.gateway(&gateway.atespace, &gateway.name).await {
+            Ok(Some(found)) if found == *gateway => continue,
+            Ok(_) => {}
+            Err(e) => {
+                synced.failed.push(format!("{what}: {e}"));
+                continue;
+            }
+        }
+        match ax.ensure_gateway(gateway).await {
+            Ok(()) => synced.ensured.push(what),
+            Err(e) => synced.failed.push(format!("{what}: {e}")),
+        }
+    }
+    let mut atespaces: BTreeSet<String> = record
+        .charters
+        .get(cluster)
+        .map(|c| c.people.teams.keys().map(ToString::to_string).collect())
+        .unwrap_or_default();
+    atespaces.extend(desired.gateways.iter().map(|g| g.atespace.clone()));
+    atespaces.extend(desired.workspaces.iter().map(|w| w.atespace.clone()));
+    for workspace in &desired.workspaces {
+        let what = format!("workspace {}/{}", workspace.atespace, workspace.name);
+        match ax.list_workspaces(&workspace.atespace).await {
+            Ok(names) if names.contains(&workspace.name) => continue,
+            Ok(_) => {}
+            Err(e) => {
+                synced.failed.push(format!("{what}: {e}"));
+                continue;
+            }
+        }
+        match ax.ensure_workspace(workspace).await {
+            Ok(()) => synced.ensured.push(what),
+            Err(e) => synced.failed.push(format!("{what}: {e}")),
+        }
+    }
+    let gateways: BTreeSet<(&str, &str)> = desired
+        .gateways
+        .iter()
+        .map(|g| (g.atespace.as_str(), g.name.as_str()))
+        .collect();
+    let workspaces: BTreeSet<(&str, &str)> = desired
+        .workspaces
+        .iter()
+        .map(|w| (w.atespace.as_str(), w.name.as_str()))
+        .collect();
+    for atespace in &atespaces {
+        match ax.list_gateways(atespace).await {
+            Ok(names) => {
+                for name in names {
+                    if gateways.contains(&(atespace.as_str(), name.as_str())) {
+                        continue;
+                    }
+                    let what = format!("gateway {atespace}/{name}");
+                    match ax.delete_gateway(atespace, &name).await {
+                        Ok(()) => synced.deleted.push(what),
+                        Err(e) => synced.failed.push(format!("{what}: {e}")),
+                    }
+                }
+            }
+            Err(e) => synced.failed.push(format!("gateways in {atespace}: {e}")),
+        }
+        match ax.list_workspaces(atespace).await {
+            Ok(names) => {
+                for name in names {
+                    if workspaces.contains(&(atespace.as_str(), name.as_str())) {
+                        continue;
+                    }
+                    let what = format!("workspace {atespace}/{name}");
+                    match ax.delete_workspace(atespace, &name).await {
+                        Ok(()) => synced.deleted.push(what),
+                        Err(e) => synced.failed.push(format!("{what}: {e}")),
+                    }
+                }
+            }
+            Err(e) => synced.failed.push(format!("workspaces in {atespace}: {e}")),
+        }
+    }
+    synced
+}
+
+/// Deletes the tasks of runs whose drivers are gone: every run task of the
+/// `idle` workloads, which have no run Job that lives. A driver deletes its
+/// own task as it ends, so a task left behind is one whose driver was
+/// killed, and it would keep its reach.
+pub async fn sweep(ax: &impl AxApi, idle: &[WorkloadRef]) -> Synced {
+    let mut synced = Synced::default();
+    for w in idle {
+        match ax.list_tasks(w.team.as_str()).await {
+            Ok(names) => {
+                for name in names
+                    .into_iter()
+                    .filter(|n| crate::run::is_run_task(w.name.as_str(), n))
+                {
+                    let what = format!("task {}/{name}", w.team);
+                    let task = TaskRef {
+                        atespace: w.team.to_string(),
+                        name,
+                    };
+                    match ax.delete_task(&task).await {
+                        Ok(()) => synced.deleted.push(what),
+                        Err(e) => synced.failed.push(format!("{what}: {e}")),
+                    }
+                }
+            }
+            Err(e) => synced.failed.push(format!("tasks in {}: {e}", w.team)),
+        }
+    }
+    synced
+}
+
+/// What the keeper holds to sync AX, as an object it can keep without
+/// knowing the adapter's type.
+pub trait AxSync: Send + Sync {
+    fn sync<'a>(
+        &'a self,
+        record: &'a Snapshot,
+        cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Synced> + Send + 'a>>;
+
+    /// Deletes the tasks the `idle` workloads' killed runs left: see
+    /// [`sweep`].
+    fn sweep<'a>(
+        &'a self,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+        _idle: &'a [WorkloadRef],
+    ) -> Pin<Box<dyn Future<Output = Synced> + Send + 'a>> {
+        Box::pin(async { Synced::default() })
+    }
+}
+
+/// AX at an address, reached on each sync once the platform has AX, so a
+/// keeper on a cluster still being built does not keep failing to reach it.
+pub struct AxAt(pub String);
+
+impl AxSync for AxAt {
+    fn sync<'a>(
+        &'a self,
+        record: &'a Snapshot,
+        cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Synced> + Send + 'a>> {
+        Box::pin(async move {
+            let has_ax = record.platforms.get(cluster).is_some_and(|p| {
+                p.components
+                    .iter()
+                    .any(|c| c.pack.as_str() == "ax" && c.change.is_none())
+            });
+            if !has_ax {
+                return Synced::default();
+            }
+            match tenir_ax::Ax::connect(&self.0).await {
+                Ok(ax) => sync(&ax, record, cluster).await,
+                Err(e) => Synced {
+                    failed: vec![format!("reaching AX at {}: {e}", self.0)],
+                    ..Synced::default()
+                },
+            }
+        })
+    }
+
+    fn sweep<'a>(
+        &'a self,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+        idle: &'a [WorkloadRef],
+    ) -> Pin<Box<dyn Future<Output = Synced> + Send + 'a>> {
+        Box::pin(async move {
+            if idle.is_empty() {
+                return Synced::default();
+            }
+            match tenir_ax::Ax::connect(&self.0).await {
+                Ok(ax) => sweep(&ax, idle).await,
+                Err(e) => Synced {
+                    failed: vec![format!("reaching AX at {}: {e}", self.0)],
+                    ..Synced::default()
+                },
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_rendered_gateway_and_workspace() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/materialised");
+        let (record, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let (desired, errors) = desired(&record, &Name::new("lab").unwrap());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(desired.gateways.len(), 2);
+        let notes = desired
+            .gateways
+            .iter()
+            .find(|g| g.name == "release-notes")
+            .unwrap();
+        assert_eq!(notes.atespace, "growth");
+        assert_eq!(notes.https_hosts, ["api.github.com", "github.com"]);
+        assert_eq!(notes.injected.len(), 1);
+        assert_eq!(notes.injected[0].host, "api.openai.com");
+        assert_eq!(notes.injected[0].prefix, "Bearer ");
+        assert_eq!(
+            notes.injected[0].credential_uri,
+            "ate-secret://k8s.io/default/tenir-runs-growth/growth-openai/token"
+        );
+        assert_eq!(desired.workspaces.len(), 1);
+        assert_eq!(
+            desired.workspaces[0].repositories[0].url,
+            "https://github.com/acme/app.git"
+        );
+        assert_eq!(desired.workspaces[0].repositories[0].dir, "app");
+    }
+}

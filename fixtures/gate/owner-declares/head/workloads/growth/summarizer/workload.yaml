@@ -1,0 +1,10 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agents/summarizer@sha256:1111111111111111111111111111111111111111111111111111111111111111
+run: { finishWithin: 5m }
+reach:
+  model: growth-openai
+  hosts: [api.github.com]
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 2 }

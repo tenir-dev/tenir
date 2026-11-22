@@ -1,0 +1,365 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `tenir keeper`: the keeper, in the cluster. It reads its settings from
+//! the environment the tenir pack gives it, signs in to GitHub as Tenir's
+//! app with the key mounted from its Secret, holds the keeper's lease, ticks,
+//! and serves `/healthz`, `/metrics` and `/status`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, bail};
+use k8s_openapi::api::storage::v1::StorageClass;
+use tenir_cluster::gitops::argo::ArgoCd;
+use tenir_cluster::lease::{LeaseConfig, Taken};
+use tenir_cluster::{Reader, Scope, Writer};
+use tenir_githost::github::{App, Config, GitHub};
+use tenir_githost::repo::Identity;
+use tenir_keeper::checks::platform::PlatformChecks;
+use tenir_keeper::checks::probe::{Canary, KubeProbe};
+use tenir_keeper::checks::run::ClusterRunChecks;
+use tenir_keeper::checks::scenario::{ClusterScenarios, Router};
+use tenir_keeper::r#loop::{run as run_loop, serve_with};
+use tenir_keeper::plan::Inputs;
+use tenir_keeper::run::PoolLogs;
+use tenir_keeper::trial::{ClusterTrials, TrialSettings};
+use tenir_keeper::{Keeper as Core, Shared};
+use tenir_record::Name;
+
+#[derive(Debug, clap::Args)]
+pub struct Keeper {
+    /// How often the keeper looks at the record, in seconds.
+    #[arg(long, env = "TENIR_TICK_SECONDS", default_value_t = 30)]
+    pub tick: u64,
+    /// Where the endpoints listen.
+    #[arg(long, env = "TENIR_LISTEN", default_value = "0.0.0.0:8080")]
+    pub listen: SocketAddr,
+    /// Where the engine jobs' endpoints listen, apart from the others: an
+    /// engine Job's pod may reach this port of the keeper and no other.
+    #[arg(long, env = "TENIR_ENGINE_LISTEN", default_value = "0.0.0.0:8081")]
+    pub engine_listen: SocketAddr,
+    /// Where the keeper keeps its working copy of the record.
+    #[arg(long, env = "TENIR_WORKDIR", default_value = "/var/lib/tenir/record")]
+    pub workdir: PathBuf,
+    /// The namespace of the Argo CD that applies the record.
+    #[arg(long, env = "TENIR_ARGOCD_NAMESPACE", default_value = "argocd")]
+    pub argocd_namespace: String,
+    /// AX's address, for the canary task and for AX's objects under ax/.
+    #[arg(
+        long,
+        env = "TENIR_AX_ENDPOINT",
+        default_value = "http://ax-server.ax-system.svc:8080"
+    )]
+    pub ax_endpoint: String,
+    /// The kind cluster's name, when the cluster is a kind cluster.
+    #[arg(long, env = "TENIR_KIND_CLUSTER")]
+    pub kind_cluster: Option<String>,
+    /// The Secret in Tenir's namespace, of type kubernetes.io/dockerconfigjson,
+    /// that the wrap Job pushes to the charter's registry with. Ops create it.
+    #[arg(
+        long,
+        env = "TENIR_REGISTRY_SECRET",
+        default_value = "tenir-registry-push"
+    )]
+    pub registry_secret: String,
+    /// Where pods reach a registry elsewhere than at its name, such as
+    /// localhost:5001=http://kind-registry:5000 in kind.
+    #[arg(long, env = "TENIR_REGISTRY_ENDPOINTS", value_delimiter = ',')]
+    pub registry_endpoint: Vec<tenir_oci::wrap::Endpoint>,
+    /// The worker pool whose log holds scenario runs' lines, as the
+    /// worker-pool pack names it.
+    #[arg(long, default_value = "tenir-workers")]
+    pub pool_namespace: String,
+    #[arg(long, default_value = "tenir-workers")]
+    pub pool: String,
+    /// Agent Substrate's namespace, where its router runs.
+    #[arg(long, default_value = "ate-system")]
+    pub substrate_namespace: String,
+    /// The Secret in the keeper's namespace with the engine's model: its
+    /// `key`, its OpenAI-compatible `url` and its `model`. Without it the
+    /// keeper runs no engine, and does all it does without one.
+    #[arg(long, env = "TENIR_ENGINE_MODEL_SECRET")]
+    pub engine_model_secret: Option<String>,
+    /// The keeper as the engine's jobs reach it.
+    #[arg(
+        long,
+        env = "TENIR_ENGINE_KEEPER",
+        default_value = "http://tenir-keeper.tenir-system.svc:8081"
+    )]
+    pub engine_keeper: String,
+    /// Where the keeper looks for newer releases of Tenir, as a registry
+    /// repository. Without it, the one its own image comes from.
+    #[arg(long, env = "TENIR_RELEASES")]
+    pub releases: Option<String>,
+    /// A Docker configuration file whose credential lists that repository's
+    /// tags, when it is private.
+    #[arg(long, env = "TENIR_RELEASES_AUTH")]
+    pub releases_auth: Option<PathBuf>,
+}
+
+/// The storage class the cluster marks as its default.
+async fn default_storage_class(reader: &Reader) -> anyhow::Result<Option<String>> {
+    let classes = reader
+        .list::<StorageClass>(&Default::default())
+        .await
+        .context("listing storage classes")?;
+    Ok(classes.items.into_iter().find_map(|class| {
+        let annotations = class.metadata.annotations.unwrap_or_default();
+        (annotations
+            .get("storageclass.kubernetes.io/is-default-class")
+            .map(String::as_str)
+            == Some("true"))
+        .then_some(class.metadata.name)
+        .flatten()
+    }))
+}
+
+fn var(name: &str) -> anyhow::Result<String> {
+    std::env::var(name).with_context(|| format!("{name} is not set"))
+}
+
+/// `owner/name` from `https://github.com/owner/name(.git)`.
+pub fn repository(url: &str) -> anyhow::Result<(String, String)> {
+    let path = url
+        .strip_prefix("https://github.com/")
+        .with_context(|| format!("{url} is not a GitHub repository URL"))?;
+    let path = path.trim_end_matches('/').trim_end_matches(".git");
+    match path.split_once('/') {
+        Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
+            Ok((owner.to_owned(), name.to_owned()))
+        }
+        _ => bail!("{url} is not a GitHub repository URL"),
+    }
+}
+
+pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
+    let cluster =
+        Name::new(var("TENIR_CLUSTER")?).map_err(|e| anyhow::anyhow!("TENIR_CLUSTER: {e}"))?;
+    let url = var("TENIR_REPOSITORY")?;
+    let host = var("TENIR_GIT_HOST").unwrap_or_else(|_| "github".into());
+    if host != "github" {
+        bail!("TENIR_GIT_HOST={host}: this release works with GitHub");
+    }
+    let (owner, repo) = repository(&url)?;
+    let app_dir = PathBuf::from(var("TENIR_GITHUB_APP_DIR")?);
+    let read = |file: &str| {
+        std::fs::read_to_string(app_dir.join(file))
+            .map(|s| s.trim().to_owned())
+            .with_context(|| format!("reading the GitHub App's {file} from {}", app_dir.display()))
+    };
+    let app = App {
+        id: read("app-id")?,
+        installation: read("installation-id")?
+            .parse()
+            .context("the GitHub App's installation-id is not a number")?,
+        private_key_pem: read("private-key.pem")?,
+    };
+    let github = GitHub::new(Config {
+        api: "https://api.github.com".into(),
+        remote: format!("https://github.com/{owner}/{repo}.git"),
+        owner,
+        repo,
+        app,
+        workdir: args.workdir.clone(),
+        identity: Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir[bot]@users.noreply.github.com".into(),
+        },
+        check: "tenir/verify".into(),
+        check_app: read("verify-app-id")?
+            .parse()
+            .context("the tenir-verify app's verify-app-id is not a number")?,
+        workflow: "tenir-verify.yml".into(),
+    });
+    let holder = std::env::var("POD_NAME").unwrap_or_else(|_| "tenir-keeper".into());
+    let lease = LeaseConfig {
+        namespace: std::env::var("POD_NAMESPACE").unwrap_or_else(|_| "tenir-system".into()),
+        name: "tenir-keeper".into(),
+        holder,
+        duration: Duration::from_secs(args.tick.saturating_mul(3).max(30)),
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    runtime.block_on(async {
+        let writer = Writer::in_cluster(Scope::tenir())
+            .await
+            .context("the cluster, from inside")?;
+        let shared = Shared::new(cluster.as_str());
+        let packs = super::packs()?;
+        let source = GitHub::new(Config {
+            workdir: args.workdir.with_extension("read"),
+            ..github_config_for_reading(&github)
+        });
+        let reader = Reader::in_cluster().context("the cluster, from inside")?;
+        let inputs = Inputs {
+            keeper_image: std::env::var("TENIR_KEEPER_IMAGE").unwrap_or_else(|_| {
+                format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION"))
+            }),
+            keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
+            record_repository: url.clone(),
+            kind_cluster: args.kind_cluster.clone(),
+            default_storage_class: default_storage_class(&reader).await?,
+            gitops_present: false,
+            today: Some(jiff::Timestamp::now().strftime("%Y-%m-%d").to_string()),
+            // The keeper carries Tenir itself, as one more component.
+            also: vec!["tenir".into()],
+        };
+        let checks = PlatformChecks::new(KubeProbe {
+            reader: reader.clone(),
+            canary: Canary::new(args.ax_endpoint.clone()),
+        });
+        let mut trial = TrialSettings::new(inputs.keeper_image.clone(), args.ax_endpoint.clone());
+        trial.namespace = lease.namespace.clone();
+        trial.registry_secret = args.registry_secret.clone();
+        trial.endpoints = args.registry_endpoint.clone();
+        let trials = ClusterTrials {
+            reader: reader.clone(),
+            writer: writer.clone(),
+            settings: trial,
+        };
+        let router = Router::in_cluster(&args.substrate_namespace);
+        let scenarios = ClusterScenarios {
+            ax: args.ax_endpoint.clone(),
+            logs: PoolLogs {
+                client: reader.read_only_client(),
+                namespace: args.pool_namespace.clone(),
+                pool: args.pool.clone(),
+            },
+            exit: packs
+                .get("ax")
+                .and_then(|pack| pack.exit_record.clone())
+                .context("the AX pack names no exit record")?,
+            router: router.identity.exists().then_some(router),
+            now: jiff::Timestamp::now,
+        };
+        let mut keeper = Core::new(cluster, github, source, packs)
+            .with(ArgoCd::new(&reader), checks, inputs)
+            .with_ax(std::sync::Arc::new(tenir_keeper::ax_sync::AxAt(
+                args.ax_endpoint.clone(),
+            )))
+            .with_trials(std::sync::Arc::new(trials))
+            .with_scenarios(std::sync::Arc::new(scenarios))
+            .with_run_checks(std::sync::Arc::new(ClusterRunChecks {
+                reader: reader.clone(),
+                substrate_namespace: args.substrate_namespace.clone(),
+            }));
+        keeper.app.namespace = args.argocd_namespace.clone();
+        keeper.apps.namespace = args.argocd_namespace.clone();
+        let releases = args.releases.clone().unwrap_or_else(|| {
+            tenir_keeper::self_update::repository_of(&keeper.inputs.keeper_image)
+        });
+        let via = args
+            .registry_endpoint
+            .iter()
+            .find(|e| releases.starts_with(&format!("{}/", e.registry)))
+            .map(|e| e.host.clone());
+        keeper.releases = Some(std::sync::Arc::new(
+            tenir_keeper::self_update::RegistryReleases {
+                repository: releases,
+                source: match &args.releases_auth {
+                    Some(file) => tenir_oci::registry::CredentialSource::File(file.clone()),
+                    None => tenir_oci::registry::CredentialSource::None,
+                },
+                via,
+            },
+        ));
+        let runs: std::sync::Arc<dyn tenir_keeper::runs::Runs> =
+            std::sync::Arc::new(tenir_keeper::runs::ClusterRuns {
+                reader: reader.clone(),
+                writer: writer.clone(),
+            });
+        keeper.runs = Some(runs.clone());
+        keeper.notifier = Some(std::sync::Arc::new(tenir_keeper::notify::Notifier {
+            webhooks: Box::new(tenir_keeper::notify::SecretWebhooks {
+                client: reader.read_only_client(),
+                namespace: lease.namespace.clone(),
+            }),
+            // A webhook that never answers ends in an error.
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .context("the webhooks' client")?,
+            record_url: url.trim_end_matches(".git").to_owned(),
+        }));
+        let engine = args.engine_model_secret.as_ref().map(|secret| {
+            let pending = tenir_keeper::engine_jobs::Pending::default();
+            keeper.engine = std::sync::Arc::new(tenir_keeper::engine_jobs::ClusterEngine {
+                writer: writer.clone(),
+                pending: pending.clone(),
+                namespace: lease.namespace.clone(),
+                image: keeper.inputs.keeper_image.clone(),
+                keeper: args.engine_keeper.clone(),
+                model_secret: secret.clone(),
+            });
+            pending
+        });
+        let server = tokio::spawn(serve_with(args.listen, shared.clone(), Some(runs), async {
+            let _ = tokio::signal::ctrl_c().await;
+        }));
+        if let Some(pending) = engine {
+            let listen = args.engine_listen;
+            tokio::spawn(async move {
+                if let Err(e) = tenir_keeper::r#loop::serve_engine(listen, pending, async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+                {
+                    eprintln!("tenir keeper: the engine's endpoints on {listen}: {e}");
+                }
+            });
+        }
+        eprintln!(
+            "tenir keeper {} ticks every {}s",
+            env!("CARGO_PKG_VERSION"),
+            args.tick
+        );
+        run_loop(
+            &keeper,
+            Duration::from_secs(args.tick),
+            tenir_keeper::r#loop::TICK_LIMIT,
+            &shared,
+            || async {
+                match writer.take_lease(&lease, SystemTime::now()).await {
+                    Ok(Taken::Held) => Ok(None),
+                    Ok(Taken::ByOther { holder }) => Ok(Some(holder)),
+                    Err(e) => Err(format!("the keeper's lease: {e}")),
+                }
+            },
+            async {
+                let _ = tokio::signal::ctrl_c().await;
+            },
+        )
+        .await;
+        let _ = writer.release_lease(&lease).await;
+        server.abort();
+        anyhow::Ok(())
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A second client for reading the record, with its own working copy, so
+/// that reading never races the commits the host makes in its own.
+fn github_config_for_reading(github: &GitHub) -> Config {
+    github.config().clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_owner_and_name_from_the_url() {
+        assert_eq!(
+            repository("https://github.com/acme/record.git").unwrap(),
+            ("acme".to_owned(), "record".to_owned())
+        );
+        assert!(repository("https://gitlab.com/a/b.git").is_err());
+        assert!(repository("https://github.com/a").is_err());
+    }
+}

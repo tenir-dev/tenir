@@ -1,0 +1,31 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+# The keeper reads the egress gateway's log for the hosts it refused each
+# run, by the run's actor. That is all it may read in Agent Substrate's
+# namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tenir-keeper-egress-log
+  namespace: {{ params.namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, get]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tenir-keeper-egress-log
+  namespace: {{ params.namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tenir-keeper-egress-log
+subjects:
+  - kind: ServiceAccount
+    name: tenir-keeper
+    namespace: tenir-system

@@ -1,0 +1,8 @@
+# expect: allocation.memory | must be more than zero
+# expect: allocation.atOnce | must be at least 1
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agent:1.0
+allocation: { cpu: "1", memory: "0", atOnce: 0 }

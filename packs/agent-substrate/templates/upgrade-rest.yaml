@@ -1,0 +1,31 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+# Upstream's upgrade runbook moves one part at a time, with the settings
+# of the release it moves to: this Job moves ate-system.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: agent-substrate-upgrade-rest
+  namespace: tenir-install
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      annotations:
+        tenir.dev/release: {{ component.version }}
+    spec:
+      serviceAccountName: agent-substrate-installer
+      restartPolicy: Never
+      containers:
+        - name: ate-setup
+          image: {{ images.installer }}
+          args: [--no-dev-env, deploy, ate-system, --config, /settings/substrate-install.yaml, --setup-csi=none]
+          env:
+            - name: KIND_CLUSTER_NAME
+              value: {{ params.kindCluster | tojson }}
+          volumeMounts:
+            - { name: settings, mountPath: /settings, readOnly: true }
+      volumes:
+        - name: settings
+          configMap:
+            name: agent-substrate-settings

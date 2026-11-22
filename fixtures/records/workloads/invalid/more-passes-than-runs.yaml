@@ -1,0 +1,7 @@
+# expect: pass | passes must be at least 1 and at most the runs
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agent:1.0
+pass: 5 of 4

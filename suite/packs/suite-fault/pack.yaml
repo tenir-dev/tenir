@@ -1,0 +1,23 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+kind: Pack
+name: suite-fault
+# A pack that exists only in the suite: its one step applies a ConfigMap,
+# and its check waits for a Deployment that never comes.
+pin:
+  release: v0.0.1
+steps:
+  install:
+    - id: fault
+      class: platform-install
+      undo: revert
+      renders: [fault.yaml]
+      checks: [never-ready]
+  remove:
+    - id: fault
+      class: platform-remove
+      undo: none
+checks:
+  - id: never-ready
+    check:
+      ready: { kind: Deployment, namespace: tenir-system, name: suite-fault-never-there }

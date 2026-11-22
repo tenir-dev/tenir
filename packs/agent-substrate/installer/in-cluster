@@ -1,0 +1,31 @@
+#!/bin/sh
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# Starts ate-setup in a pod. On kind, with KIND_CLUSTER_NAME set, it first
+# writes a kubeconfig for the pod's own service account whose current context
+# is kind-<name>, which ate-setup's kind check expects.
+set -eu
+if [ -n "${KIND_CLUSTER_NAME:-}" ]; then
+  sa=/var/run/secrets/kubernetes.io/serviceaccount
+  context="kind-${KIND_CLUSTER_NAME}"
+  mkdir -p "${HOME}/.kube"
+  cat > "${HOME}/.kube/config" <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+  - name: in-cluster
+    cluster:
+      server: https://kubernetes.default.svc
+      certificate-authority: ${sa}/ca.crt
+users:
+  - name: installer
+    user:
+      tokenFile: ${sa}/token
+contexts:
+  - name: ${context}
+    context: { cluster: in-cluster, user: installer }
+current-context: ${context}
+EOF
+  export KUBECONFIG="${HOME}/.kube/config"
+fi
+exec /usr/local/bin/ate-setup "$@"

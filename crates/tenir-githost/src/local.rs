@@ -1,0 +1,357 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The local host, for the suite: a bare repository on disk, pull requests
+//! as branches with their metadata beside it, the gate run in this process,
+//! and approvals that the test gives.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use tenir_record::RecordPath;
+
+use crate::repo::{Identity, Workdir, run};
+use crate::{
+    ChangeRef, ChangeStatus, Comment, Error, Files, Gate, GitHost, NewChange, Revision, State,
+    is_under,
+};
+
+const MAIN: &str = "main";
+
+/// What the gate sees of a change.
+pub struct GateInput<'a> {
+    /// The bare repository.
+    pub repository: &'a Path,
+    pub base: &'a Revision,
+    pub head: &'a Revision,
+    pub actor: &'a str,
+    pub approvals: &'a [String],
+    pub paths: &'a [String],
+}
+
+pub type GateFn = dyn Fn(&GateInput<'_>) -> Gate + Send + Sync;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Pull {
+    number: u64,
+    branch: String,
+    title: String,
+    body: String,
+    state: State,
+    approvals: Vec<String>,
+    comments: Vec<Comment>,
+    /// Who opened it; the host's actor when empty.
+    #[serde(default)]
+    author: String,
+}
+
+pub struct LocalHost {
+    bare: PathBuf,
+    pulls: PathBuf,
+    work: Workdir,
+    actor: String,
+    gate: Box<GateFn>,
+    lock: Mutex<()>,
+}
+
+impl LocalHost {
+    /// Creates a host under `root`: a bare repository, `record.git`, whose
+    /// main branch holds `files`, a working copy and the pull requests' metadata.
+    pub fn create(
+        root: &Path,
+        files: &Files,
+        actor: &str,
+        identity: Identity,
+        gate: Box<GateFn>,
+    ) -> Result<Self, Error> {
+        let bare = root.join("record.git");
+        std::fs::create_dir_all(&bare)?;
+        run(&bare, &["init", "-q", "--bare", "--initial-branch", MAIN])?;
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed)?;
+        run(&seed, &["init", "-q", "--initial-branch", MAIN])?;
+        let seeded = Workdir::open(&seed, identity.clone());
+        seeded.commit(files, "The record")?;
+        run(&seed, &["push", "-q", &bare.display().to_string(), MAIN])?;
+        std::fs::remove_dir_all(&seed)?;
+        std::fs::create_dir_all(root.join("pulls"))?;
+        Self::open(root, actor, identity, gate)
+    }
+
+    /// Opens a host that `create` made.
+    pub fn open(
+        root: &Path,
+        actor: &str,
+        identity: Identity,
+        gate: Box<GateFn>,
+    ) -> Result<Self, Error> {
+        let bare = root.join("record.git");
+        let work_dir = root.join("work");
+        let work = if work_dir.exists() {
+            Workdir::open(&work_dir, identity)
+        } else {
+            Workdir::clone(&bare.display().to_string(), &work_dir, identity)?
+        };
+        Ok(Self {
+            bare,
+            pulls: root.join("pulls"),
+            work,
+            actor: actor.to_owned(),
+            gate,
+            lock: Mutex::new(()),
+        })
+    }
+
+    /// Where clients, such as the GitOps engine, clone the record from.
+    pub fn repository(&self) -> &Path {
+        &self.bare
+    }
+
+    /// Approves a pull request as `login`.
+    pub fn approve(&self, change: &ChangeRef, login: &str) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        if !pull.approvals.iter().any(|a| a == login) {
+            pull.approvals.push(login.to_owned());
+        }
+        self.save(&pull)
+    }
+
+    /// Closes a pull request without merging it.
+    pub fn close(&self, change: &ChangeRef) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        pull.state = State::Closed;
+        self.save(&pull)
+    }
+
+    /// Opens a pull request as `author`, as a person does on GitHub.
+    pub fn open_change_as(&self, change: NewChange, author: &str) -> Result<ChangeRef, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        self.work.fetch()?;
+        self.work.branch_from(&change.branch, MAIN)?;
+        self.work.commit(&change.files, &change.title)?;
+        self.work.push(&change.branch)?;
+        let number = self.numbers()?.last().copied().unwrap_or(0) + 1;
+        let pull = Pull {
+            number,
+            branch: change.branch.clone(),
+            title: change.title,
+            body: change.body,
+            state: State::Open,
+            approvals: Vec::new(),
+            comments: Vec::new(),
+            author: author.to_owned(),
+        };
+        self.save(&pull)?;
+        Ok(ChangeRef {
+            number,
+            branch: change.branch,
+        })
+    }
+
+    /// Comments on a pull request as `author`, as a person would on the
+    /// host.
+    pub fn comment_as(&self, change: &ChangeRef, author: &str, body: &str) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        pull.comments.push(Comment {
+            author: author.to_owned(),
+            body: body.to_owned(),
+        });
+        self.save(&pull)
+    }
+
+    fn path(&self, number: u64) -> PathBuf {
+        self.pulls.join(format!("{number}.json"))
+    }
+
+    fn load(&self, number: u64) -> Result<Pull, Error> {
+        let text =
+            std::fs::read_to_string(self.path(number)).map_err(|_| Error::NoSuchChange(number))?;
+        serde_json::from_str(&text).map_err(|e| Error::Host(format!("pull request #{number}: {e}")))
+    }
+
+    fn save(&self, pull: &Pull) -> Result<(), Error> {
+        let text = serde_json::to_string_pretty(pull).map_err(|e| Error::Host(e.to_string()))?;
+        std::fs::write(self.path(pull.number), text)?;
+        Ok(())
+    }
+
+    fn numbers(&self) -> Result<Vec<u64>, Error> {
+        let mut numbers: Vec<u64> = std::fs::read_dir(&self.pulls)?
+            .filter_map(|e| e.ok()?.path().file_stem()?.to_str()?.parse().ok())
+            .collect();
+        numbers.sort_unstable();
+        Ok(numbers)
+    }
+
+    fn revision(&self, branch: &str) -> Result<Revision, Error> {
+        let out = run(&self.bare, &["rev-parse", &format!("refs/heads/{branch}")])?;
+        Ok(Revision(out.trim().to_owned()))
+    }
+
+    fn status(&self, pull: &Pull) -> Result<ChangeStatus, Error> {
+        let base = self.revision(MAIN)?;
+        let head = self.revision(&pull.branch)?;
+        let diff = run(
+            &self.bare,
+            &["diff", "--name-only", &format!("{}...{}", base.0, head.0)],
+        )?;
+        let paths: Vec<String> = diff.lines().map(str::to_owned).collect();
+        let author = if pull.author.is_empty() {
+            self.actor.clone()
+        } else {
+            pull.author.clone()
+        };
+        let gate = match pull.state {
+            State::Open => (self.gate)(&GateInput {
+                repository: &self.bare,
+                base: &base,
+                head: &head,
+                actor: &author,
+                approvals: &pull.approvals,
+                paths: &paths,
+            }),
+            State::Merged | State::Closed => Gate::Pending,
+        };
+        Ok(ChangeStatus {
+            change: ChangeRef {
+                number: pull.number,
+                branch: pull.branch.clone(),
+            },
+            title: pull.title.clone(),
+            author,
+            state: pull.state,
+            head,
+            gate,
+            approvals: pull.approvals.clone(),
+            paths,
+        })
+    }
+}
+
+impl GitHost for LocalHost {
+    async fn head(&self) -> Result<Revision, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        self.revision(MAIN)
+    }
+
+    async fn open_change(&self, change: NewChange) -> Result<ChangeRef, Error> {
+        let actor = self.actor.clone();
+        self.open_change_as(change, &actor)
+    }
+
+    async fn push_to_change(&self, change: &ChangeRef, files: Files) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let pull = self.load(change.number)?;
+        self.work.fetch()?;
+        self.work.checkout(&pull.branch)?;
+        self.work
+            .commit(&files, &format!("{} (more)", pull.title))?;
+        self.work.push(&pull.branch)
+    }
+
+    async fn change(&self, change: &ChangeRef) -> Result<ChangeStatus, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let pull = self.load(change.number)?;
+        self.status(&pull)
+    }
+
+    async fn find_change(&self, branch: &str) -> Result<Option<ChangeStatus>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut found = None;
+        for number in self.numbers()? {
+            let pull = self.load(number)?;
+            if pull.branch == branch {
+                found = Some(pull);
+            }
+        }
+        found.map(|pull| self.status(&pull)).transpose()
+    }
+
+    async fn has_branch(&self, branch: &str) -> Result<bool, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        self.work.remote_has(branch)
+    }
+
+    async fn delete_branch(&self, branch: &str) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        self.work.delete_remote(branch)
+    }
+
+    async fn open_changes(&self, under: &RecordPath) -> Result<Vec<ChangeStatus>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut open = Vec::new();
+        for number in self.numbers()? {
+            let pull = self.load(number)?;
+            if pull.state != State::Open {
+                continue;
+            }
+            let status = self.status(&pull)?;
+            if status.paths.iter().any(|p| is_under(p, under)) {
+                open.push(status);
+            }
+        }
+        Ok(open)
+    }
+
+    async fn all_open_changes(&self) -> Result<Vec<ChangeStatus>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut open = Vec::new();
+        for number in self.numbers()? {
+            let pull = self.load(number)?;
+            if pull.state == State::Open {
+                open.push(self.status(&pull)?);
+            }
+        }
+        Ok(open)
+    }
+
+    async fn comments(&self, change: &ChangeRef) -> Result<Vec<Comment>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        Ok(self.load(change.number)?.comments)
+    }
+
+    async fn merge(&self, change: &ChangeRef) -> Result<Revision, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        let status = self.status(&pull)?;
+        let refuse = |why: String| Error::NotMergeable {
+            number: change.number,
+            why,
+        };
+        match (&status.state, &status.gate) {
+            (State::Open, Gate::Passed) => {}
+            (State::Open, Gate::Failed { summary }) => {
+                return Err(refuse(format!("the gate failed: {summary}")));
+            }
+            (State::Open, Gate::Pending) => return Err(refuse("the gate has not run".into())),
+            (state, _) => return Err(refuse(format!("it is {state:?}").to_lowercase())),
+        }
+        self.work.fetch()?;
+        self.work.checkout(MAIN)?;
+        let merged = self.work.merge(
+            &pull.branch,
+            &format!(
+                "Merge pull request #{} from {}\n\n{}",
+                pull.number, pull.branch, pull.title
+            ),
+        )?;
+        self.work.push(MAIN)?;
+        pull.state = State::Merged;
+        self.save(&pull)?;
+        Ok(merged)
+    }
+
+    async fn comment(&self, change: &ChangeRef, body: &str) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        pull.comments.push(Comment {
+            author: self.actor.clone(),
+            body: body.to_owned(),
+        });
+        self.save(&pull)
+    }
+}

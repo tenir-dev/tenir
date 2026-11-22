@@ -1,0 +1,11 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Remove Agent Substrate
+reason: No workload needs it any more.
+class: platform-remove
+undo: none
+rule: { field: authority.platform-remove, authority: ask }
+workloads: [growth/release-notes, growth/triage]
+openedAt: 2026-11-21T05:00:00Z
+steps:
+  - { id: uninstall, summary: Agent Substrate's uninstall Job, startedAt: 2026-11-21T05:00:00Z }

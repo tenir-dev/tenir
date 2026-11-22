@@ -1,0 +1,11 @@
+# expect: components[0].change.target | only an upgrade has a target
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: ax
+    pack: ax
+    version: 68877621f9e2
+    reason: Tasks are AX tasks.
+    change: { phase: install, target: 1a2b3c4d5e6f, step: database, entry: 20261201t090000-install-ax }

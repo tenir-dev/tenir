@@ -1,0 +1,78 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+[workspace]
+resolver = "3"
+members = ["crates/*", "suite"]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+authors = ["The Tenir Authors"]
+license = "Apache-2.0"
+homepage = "https://tenir.dev"
+readme = "README.md"
+repository = "https://github.com/tenir-dev/tenir"
+
+[workspace.dependencies]
+adk-rust = { version = "2.3.0", default-features = false, features = ["agents", "models", "runner", "sessions", "openai", "tools"] }
+anyhow = "1.0.104"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22.1"
+clap = { version = "4.6", features = ["derive", "env"] }
+croner = "4.0.3"
+docker_credential = "1.4.0"
+futures = "0.3.34"
+http = "1.5.0"
+insta = "1.49.0"
+jiff = { version = "1.0.0", features = ["serde"] }
+k8s-openapi = { version = "0.29.0", features = ["v1_36"] }
+kube = { version = "5.1.0", default-features = false, features = ["client", "rustls-tls", "ring"] }
+minijinja = { version = "3.1.0", default-features = false, features = ["builtins", "json", "serde", "std_collections"] }
+oci-client = { version = "0.18.0", default-features = false, features = ["rustls-tls-no-provider"] }
+oci-spec = { version = "0.10.0", default-features = false, features = ["image"] }
+prost = "0.14.6"
+prost-types = "0.14.6"
+protox = "0.10.0"
+tonic = { version = "0.14.9", default-features = false, features = ["channel", "codegen"] }
+tonic-prost = "0.14.9"
+tonic-prost-build = "0.14.9"
+octocrab = { version = "0.54", default-features = false, features = ["default-client", "follow-redirect", "retry", "rustls", "rustls-ring", "timeout"] }
+regex = "1.13.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+ring = "0.17"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+schemars = "1.2.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde-saphyr = "2.1.1"
+serde_json = "1.0.154"
+serde_path_to_error = "0.1.20"
+sha2 = "0.11.1"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+toml = "1.2.1"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tower = "0.5.3"
+wiremock = "0.6.5"
+
+tenir-api = { path = "crates/tenir-api" }
+tenir-ax = { path = "crates/tenir-ax" }
+tenir-charter = { path = "crates/tenir-charter" }
+tenir-cluster = { path = "crates/tenir-cluster" }
+tenir-engine = { path = "crates/tenir-engine" }
+tenir-githost = { path = "crates/tenir-githost" }
+tenir-keeper = { path = "crates/tenir-keeper" }
+tenir-oci = { path = "crates/tenir-oci" }
+tenir-packs = { path = "crates/tenir-packs" }
+tenir-record = { path = "crates/tenir-record" }
+tenir-secrets = { path = "crates/tenir-secrets" }
+tenir-substrate = { path = "crates/tenir-substrate" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

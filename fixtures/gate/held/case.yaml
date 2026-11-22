@@ -1,0 +1,10 @@
+# The same patch while ops holds Tenir: every change from Tenir fails, approved or not.
+base: held
+head: allowed-alone
+author: tenir[bot]
+approvals: [avery]
+passes: false
+expect:
+  - { change: "component lab/agent-substrate reconfigured: rolloutTimeout", outcome: refused, why: is held }
+  - { change: changelog lab/20261121t030000-patch added, outcome: refused, why: is held }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml changed, outcome: refused, why: is held }

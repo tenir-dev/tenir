@@ -1,0 +1,14 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# Markdown style for the documentation. Prose is wrapped by the editor, not
+# by hand, and the README opens with the logo in HTML.
+config:
+  default: true
+  MD013: false # line length
+  MD033: { allowed_elements: [p, picture, source, img, a, br, h3] }
+  MD041: false # the README starts with the logo, not a heading
+  MD024: { siblings_only: true }
+  MD060: false # table column style; the record reference is generated
+ignores:
+  - "**/upstream/**"
+  - target/**

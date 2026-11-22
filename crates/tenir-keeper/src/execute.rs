@@ -1,0 +1,421 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The change executor: one pull request per step. After a step merges, it
+//! waits until the GitOps engine reports the revision applied and healthy,
+//! runs the step's checks and records their evidence, then opens the next
+//! step, or the pull request that closes the change. A failed check undoes
+//! the step by its undo kind and opens a decision for ops. A pull request
+//! closed without a merge is a declined change, and the same change is not
+//! opened again.
+//!
+//! Every transition is a new record: the platform file, the changelog
+//! entry, a decision when one is needed, and the generated tree rendered
+//! from them; the pull request carries the files that differ.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+
+use tenir_githost::{Files, NewChange};
+use tenir_packs::model::Step;
+use tenir_packs::render::{ArgoCd, render};
+use tenir_packs::{Index, Pack};
+use tenir_record::changelog::CheckRecord;
+use tenir_record::decision::{Crew, DecisionKind, DecisionOption};
+use tenir_record::platform::{Component, Phase, Platform};
+use tenir_record::values::Timestamp;
+use tenir_record::{ChangelogEntry, Decision, Id, Name, RecordPath, Snapshot, Version};
+
+/// Runs a step's platform checks, and looks at what the cluster
+/// runs already before a component's install.
+pub trait Checker {
+    fn check(
+        &self,
+        cluster: &Name,
+        component: &Component,
+        pack: &Pack,
+        step: &Step,
+    ) -> impl Future<Output = Vec<CheckRecord>> + Send;
+
+    fn survey(
+        &self,
+        _cluster: &Name,
+        _component: &Component,
+        _pack: &Pack,
+    ) -> impl Future<Output = crate::adopt::Found> + Send {
+        async { crate::adopt::Found::Nothing }
+    }
+}
+
+/// The next record and the pull request that brings it.
+pub struct Transition {
+    pub platform: Platform,
+    pub entry: (Id, ChangelogEntry),
+    pub decision: Option<(Id, Decision)>,
+    pub branch: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// The files a transition changes, against the record at the head.
+pub fn files(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    t: &Transition,
+) -> Result<Files, String> {
+    let mut next = record.clone();
+    next.platforms.insert(cluster.clone(), t.platform.clone());
+    next.changelog
+        .insert((cluster.clone(), t.entry.0.clone()), t.entry.1.clone());
+    let mut files: Files = BTreeMap::new();
+    let yaml = |value: &dyn erased::Yaml| value.yaml();
+    if record.platforms.get(cluster) != Some(&t.platform) {
+        files.insert(
+            RecordPath::Platform {
+                cluster: cluster.clone(),
+            }
+            .to_string(),
+            Some(yaml(&t.platform).into_bytes()),
+        );
+    }
+    files.insert(
+        RecordPath::ChangelogEntry {
+            cluster: cluster.clone(),
+            entry: t.entry.0.clone(),
+        }
+        .to_string(),
+        Some(yaml(&t.entry.1).into_bytes()),
+    );
+    if let Some((id, decision)) = &t.decision {
+        next.decisions.insert(id.clone(), decision.clone());
+        files.insert(
+            RecordPath::Decision { id: id.clone() }.to_string(),
+            Some(yaml(decision).into_bytes()),
+        );
+    }
+    rendered(record, &next, cluster, packs, files)
+}
+
+/// The files of a change that brings only a new platform file, such as a
+/// workload placed on the platform, against the record at the head.
+pub fn platform_files(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    platform: &Platform,
+) -> Result<Files, String> {
+    let mut next = record.clone();
+    next.platforms.insert(cluster.clone(), platform.clone());
+    let mut files: Files = BTreeMap::new();
+    files.insert(
+        RecordPath::Platform {
+            cluster: cluster.clone(),
+        }
+        .to_string(),
+        Some(erased::Yaml::yaml(platform).into_bytes()),
+    );
+    rendered(record, &next, cluster, packs, files)
+}
+
+/// `files` with the generated tree of `next`, and what differs from `record`.
+fn rendered(
+    record: &Snapshot,
+    next: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    mut files: Files,
+) -> Result<Files, String> {
+    let tree = render(next, cluster, packs, &ArgoCd).map_err(|errors| {
+        errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })?;
+    for (path, bytes) in &tree.files {
+        let path = path.to_string();
+        if record.files.get(&path) != Some(bytes) {
+            files.insert(path, Some(bytes.clone()));
+        }
+    }
+    for path in record.files.keys() {
+        if let Ok(parsed @ RecordPath::Generated { .. }) = RecordPath::parse(path)
+            && parsed.cluster() == Some(cluster)
+            && !tree.files.contains_key(&parsed)
+        {
+            files.insert(path.clone(), None);
+        }
+    }
+    files.retain(|path, bytes| record.files.get(path) != bytes.as_ref());
+    Ok(files)
+}
+
+/// Whether the record holds a declined change with this stem.
+pub fn declined(record: &Snapshot, cluster: &Name, stem: &str) -> bool {
+    record.changelog.iter().any(|((c, id), entry)| {
+        c == cluster
+            && entry.outcome == Some(tenir_record::changelog::Outcome::Declined)
+            && (id.as_str() == stem
+                || id
+                    .as_str()
+                    .strip_prefix(stem)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit())))
+    })
+}
+
+/// The stem of a planned change's changelog entry ids.
+pub fn stem(planned: &crate::plan::Planned) -> String {
+    let verb = match planned.phase {
+        Phase::Install => "install",
+        Phase::Upgrade => "upgrade",
+        Phase::Remove => "remove",
+    };
+    format!(
+        "{verb}-{}-{}",
+        planned.component.name,
+        planned.component.version.to_lowercase().replace('.', "-")
+    )
+}
+
+/// The files of a transition that reverts the cluster's tree to `to`, the
+/// record at the revision where the change under way began: every file
+/// under `platform/<cluster>/` as it was committed there, with the
+/// transition's changelog entry and decision. Nothing renders, since a
+/// release renders only its own versions.
+pub fn reverted_files(record: &Snapshot, cluster: &Name, to: &Snapshot, t: &Transition) -> Files {
+    let prefix = format!("platform/{cluster}/");
+    let mut files: Files = BTreeMap::new();
+    for (path, bytes) in &to.files {
+        if path.starts_with(&prefix) && record.files.get(path) != Some(bytes) {
+            files.insert(path.clone(), Some(bytes.clone()));
+        }
+    }
+    for path in record.files.keys() {
+        if path.starts_with(&prefix) && !to.files.contains_key(path) {
+            files.insert(path.clone(), None);
+        }
+    }
+    files.insert(
+        RecordPath::ChangelogEntry {
+            cluster: cluster.clone(),
+            entry: t.entry.0.clone(),
+        }
+        .to_string(),
+        Some(erased::Yaml::yaml(&t.entry.1).into_bytes()),
+    );
+    if let Some((id, decision)) = &t.decision {
+        files.insert(
+            RecordPath::Decision { id: id.clone() }.to_string(),
+            Some(erased::Yaml::yaml(decision).into_bytes()),
+        );
+    }
+    files
+}
+
+pub fn new_change(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    t: &Transition,
+) -> Result<NewChange, String> {
+    Ok(NewChange {
+        branch: t.branch.clone(),
+        title: t.title.clone(),
+        body: t.body.clone(),
+        files: files(record, cluster, packs, t)?,
+    })
+}
+
+/// The steps of a component's change, in order.
+/// A phase's steps; an upgrade's from the version it moves from.
+pub fn phase_steps<'p>(pack: &'p Pack, phase: Phase, from: &str) -> Vec<&'p Step> {
+    match phase {
+        Phase::Install => pack.steps.install.iter().collect(),
+        Phase::Upgrade => pack.upgrade_steps(from),
+        Phase::Remove => pack.steps.remove.iter().collect(),
+    }
+}
+
+/// A decision for ops about a step whose checks failed.
+pub fn failed_decision(
+    cluster: &Name,
+    component: &Component,
+    phase: Phase,
+    step: &str,
+    evidence: &str,
+    now: Timestamp,
+) -> Decision {
+    let (leave, cost, fallback) = match phase {
+        Phase::Install => (
+            format!("Leave {} out for now.", component.name),
+            "The workloads that need it do not run.".to_owned(),
+            format!("{} stays out of the platform.", component.name),
+        ),
+        Phase::Upgrade => (
+            format!("Keep {} at {} for now.", component.name, component.version),
+            "It goes without what the new version brings.".to_owned(),
+            format!("{} stays at {}.", component.name, component.version),
+        ),
+        Phase::Remove => (
+            format!("Keep {} for now.", component.name),
+            "It goes on taking the cluster's resources.".to_owned(),
+            format!("{} stays as it is.", component.name),
+        ),
+    };
+    Decision {
+        kind: DecisionKind::Decision,
+        version: Version::V1alpha1,
+        cluster: cluster.clone(),
+        owner: Crew::Ops,
+        cause: format!(
+            "check/{}/{}/{step}",
+            component.name,
+            moving_to(component, phase)
+        ),
+        about: None,
+        question: format!(
+            "The {step} step of {} {} failed its checks: {evidence}",
+            component.name, component.version
+        ),
+        options: vec![
+            DecisionOption {
+                id: Name::new("retry").expect("a name"),
+                summary: "Try the step again.".into(),
+                cost: "None, if the cause has gone.".into(),
+            },
+            DecisionOption {
+                id: Name::new("leave").expect("a name"),
+                summary: leave,
+                cost,
+            },
+        ],
+        fallback,
+        opened_at: now,
+        answer: None,
+    }
+}
+
+/// The version a change moves a component to: an upgrade's target, or the
+/// version it installs or removes.
+fn moving_to(component: &Component, phase: Phase) -> &str {
+    match (
+        phase,
+        component.change.as_ref().and_then(|c| c.target.as_ref()),
+    ) {
+        (Phase::Upgrade, Some(target)) => target,
+        _ => &component.version,
+    }
+}
+
+/// Whether ops left a component out at `version`: they answered a
+/// decision about a failed step of its change to that version with
+/// `leave`. A change to another version is planned again.
+pub fn left(record: &Snapshot, cluster: &Name, component: &str, version: &str) -> bool {
+    let cause = format!("check/{component}/{version}/");
+    record.decisions.values().any(|d| {
+        &d.cluster == cluster
+            && d.cause.starts_with(&cause)
+            && d.answer
+                .as_ref()
+                .is_some_and(|a| a.option.as_str() == "leave")
+    })
+}
+
+/// Whether an unanswered decision holds back a component.
+pub fn held_back(record: &Snapshot, cluster: &Name, component: &str) -> bool {
+    let cause = format!("check/{component}/");
+    record
+        .decisions
+        .values()
+        .any(|d| &d.cluster == cluster && d.answer.is_none() && d.cause.starts_with(&cause))
+}
+
+/// A changelog entry id that the record does not use yet, from a stem.
+pub fn entry_id(record: &Snapshot, cluster: &Name, stem: &str) -> Id {
+    let taken = |id: &str| {
+        record
+            .changelog
+            .keys()
+            .any(|(c, e)| c == cluster && e.as_str() == id)
+    };
+    let mut candidate = stem.to_owned();
+    let mut n = 2;
+    while taken(&candidate) {
+        candidate = format!("{stem}-{n}");
+        n += 1;
+    }
+    Id::new(candidate).expect("a valid id")
+}
+
+/// YAML for the record's files, in the record's own field order.
+mod erased {
+    pub trait Yaml {
+        fn yaml(&self) -> String;
+    }
+    impl<T: serde::Serialize> Yaml for T {
+        fn yaml(&self) -> String {
+            serde_saphyr::to_string(self).expect("record files serialise")
+        }
+    }
+}
+
+/// The platform that reverts Tenir's change `entry`. A change that moved
+/// a component names, in its marker, the commit it began from: the
+/// component goes back to what it was there, and the rest of the
+/// platform stays as it is now. A change without a marker goes back to
+/// the parent of the revision its first step was checked at.
+pub async fn reverting<S: crate::RecordSource + Sync>(
+    source: &S,
+    record: &Snapshot,
+    cluster: &Name,
+    entry: &str,
+) -> Result<Option<Platform>, crate::Error> {
+    let Some((_, found)) = record
+        .changelog
+        .iter()
+        .find(|((c, id), _)| c == cluster && id.as_str() == entry)
+    else {
+        return Ok(None);
+    };
+    let Some(revision) = found.steps.iter().find_map(|s| s.revision.clone()) else {
+        return Ok(None);
+    };
+    let (checked, _) = source
+        .record(&tenir_githost::Revision(revision.clone()))
+        .await?;
+    let moved = checked.platforms.get(cluster).and_then(|p| {
+        p.components.iter().find_map(|c| {
+            let change = c.change.as_ref()?;
+            (change.entry.as_str() == entry)
+                .then(|| (c.name.clone(), change.from.clone()))
+                .and_then(|(name, from)| Some((name, from?)))
+        })
+    });
+    if let Some((name, from)) = moved {
+        let (began, _) = source.record(&tenir_githost::Revision(from)).await?;
+        let Some(now) = record.platforms.get(cluster) else {
+            return Ok(None);
+        };
+        let was = began
+            .platforms
+            .get(cluster)
+            .and_then(|p| p.component(name.as_str()))
+            .cloned();
+        let mut next = now.clone();
+        match (was, next.components.iter().position(|c| c.name == name)) {
+            (Some(was), Some(at)) => next.components[at] = was,
+            (Some(was), None) => next.components.push(was),
+            (None, Some(at)) => {
+                next.components.remove(at);
+            }
+            (None, None) => {}
+        }
+        return Ok(Some(next));
+    }
+    let (before, _) = source
+        .record(&tenir_githost::Revision(format!("{revision}^")))
+        .await?;
+    Ok(before.platforms.get(cluster).cloned())
+}

@@ -1,0 +1,21 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# What tenir preflight must report on a cluster built by AX's make e2e-setup
+# (Agent Substrate v1.0.0, AX at its pin, Kubernetes 1.37 on kind), with the
+# kind registry as the charter's registry.
+exit: 0
+requirements:
+  agent-substrate/kubernetes-version: met
+  agent-substrate/certificate-apis: met
+  agent-substrate/trust-bundle-projection: unknown
+  agent-substrate/node-architecture: met
+  agent-substrate/kernel: met
+  agent-substrate/default-storage-class: met
+  agent-substrate/room: met
+  agent-substrate/snapshot-storage: met
+  ax/default-storage-class: met
+  ax/registry: met
+  ax/node-architecture: met
+gitops: none
+platform: [agent-substrate, ax]
+unread: []

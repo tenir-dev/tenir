@@ -1,0 +1,1079 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The run driver: one run of a workload, as a Job in the team's runs
+//! namespace. It creates the AX task from the workload's template under a
+//! name of its own, resumes it, waits until it is ready, and follows the
+//! worker pool's log to the runner's exit record. Then it deletes the task,
+//! waits for the actor's `final` usage record, and gives the result that it writes onto its own Job.
+//!
+//! The exit code comes from the task's own log, which the agent can also
+//! write to, and the result says so. The task is always deleted, and a run
+//! stops at its deadline. Tasks that earlier runs of the same workload left
+//! behind are deleted first, so runs of one workload must not overlap.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::Pod;
+use kube::api::{Api, ListParams, LogParams};
+use serde::{Deserialize, Serialize};
+use tenir_ax::{AxApi, Task, TaskRef, TaskState};
+use tenir_packs::model::ExitRecord;
+pub use tenir_substrate::guest::Ran;
+use tenir_substrate::{ActorRef, ExitLines, ExitSpec, LogLine, actor_lines, exit_lines, usage};
+use tokio::time::Instant;
+
+/// Where a run's exit code comes from.
+pub const EXIT_CODE_FROM: &str = "the task's own log, which the agent can also write to";
+/// How much of the end of the task's log a result keeps.
+const TAIL_LINES: usize = 20;
+const TAIL_BYTES: usize = 4096;
+
+pub use tenir_packs::render::TaskTemplate;
+
+/// A run's task, from the template: its name is the template's and the run's id.
+pub fn task(template: &TaskTemplate, run: &str) -> Task {
+    Task {
+        atespace: template.atespace.clone(),
+        name: format!("{}-{run}", template.name),
+        image: template.image.clone(),
+        commands: template.command.clone(),
+        env: template
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .chain(
+                template
+                    .goal
+                    .iter()
+                    .map(|g| (GOAL_ENV.to_owned(), g.clone())),
+            )
+            .collect(),
+        workspace: template.workspace.clone(),
+        gateway: template.gateway.clone(),
+        debug: template.debug,
+        goal: template.goal.clone(),
+        cpu: template.cpu.clone(),
+        memory: template.memory.clone(),
+    }
+}
+
+/// Where a task's command finds its goal, besides AX's `spec.goal`, which
+/// reaches only the runner.
+pub const GOAL_ENV: &str = "TENIR_GOAL";
+
+/// Whether `name` is the task of another run from the template.
+fn is_other_run(template: &TaskTemplate, name: &str, run: &str) -> bool {
+    is_run_task(&template.name, name) && !name.ends_with(&format!("-{run}"))
+}
+
+/// Whether `name` is the task of a run from the template named `template`.
+pub fn is_run_task(template: &str, name: &str) -> bool {
+    name.strip_prefix(template)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(is_run_id)
+}
+
+/// Whether a name's end is a run's id, so that another template whose name
+/// starts with this one's, such as a scenario's, is not taken for an
+/// earlier run.
+fn is_run_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 20
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b't'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && b[15] == b'-'
+        && b[16..]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+/// A run's id: its start time and four hexadecimal digits, as
+/// `20261120t070003-7f3a`, which is also valid in a task's name.
+pub fn run_id(now: jiff::Timestamp, salt: u32) -> String {
+    let time = now.strftime("%Y%m%dt%H%M%S");
+    format!(
+        "{time}-{:04x}",
+        (now.subsec_nanosecond().unsigned_abs() ^ salt) & 0xffff
+    )
+}
+
+/// The worker pool's log: every worker's lines since a time.
+pub trait WorkerLogs {
+    fn read(&self, since: Duration) -> impl Future<Output = Result<String, String>> + Send;
+}
+
+/// The logs of a worker pool's pods, read with `list pods` and `get pods/log`.
+#[derive(Clone)]
+pub struct PoolLogs {
+    pub client: kube::Client,
+    pub namespace: String,
+    pub pool: String,
+}
+
+impl WorkerLogs for PoolLogs {
+    async fn read(&self, since: Duration) -> Result<String, String> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let selector = ListParams::default().labels(&format!("ate.dev/worker-pool={}", self.pool));
+        let params = LogParams {
+            since_seconds: Some(i64::try_from(since.as_secs()).unwrap_or(i64::MAX).max(1)),
+            ..LogParams::default()
+        };
+        // A worker whose log cannot be read is skipped: one bad pod does not
+        // lose every run's log. Only when none can be read is it an error.
+        let mut text = String::new();
+        let mut failed = None;
+        let mut read = 0;
+        for pod in pods.list(&selector).await.map_err(|e| e.to_string())?.items {
+            let Some(name) = pod.metadata.name else {
+                continue;
+            };
+            match pods.logs(&name, &params).await {
+                Ok(log) => {
+                    read += 1;
+                    text.push_str(&log);
+                    text.push('\n');
+                }
+                Err(e) => failed = Some(format!("{name}: {e}")),
+            }
+        }
+        match failed {
+            Some(e) if read == 0 => Err(e),
+            _ => Ok(text),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Run {
+    /// The workload, as `<team>/<name>`.
+    pub workload: String,
+    pub id: String,
+    pub template: TaskTemplate,
+    /// The AX pack's exit record at this release's pin.
+    pub exit: ExitRecord,
+    /// The workload's time limit.
+    pub deadline: Duration,
+    pub poll: Duration,
+    /// How long to wait for the `final` usage record after the delete.
+    pub settle: Duration,
+    /// How many failed reads of the log in a row mean that it is lost.
+    pub lost_after: u32,
+    /// The scenario this run is for, when it is one.
+    pub scenario: Option<String>,
+    /// The time of day, against which the worker's log lines are measured.
+    pub now: fn() -> jiff::Timestamp,
+}
+
+impl Run {
+    pub fn new(
+        workload: &str,
+        id: &str,
+        template: TaskTemplate,
+        exit: ExitRecord,
+        deadline: Duration,
+    ) -> Self {
+        Self {
+            workload: workload.to_owned(),
+            id: id.to_owned(),
+            template,
+            exit,
+            deadline,
+            poll: Duration::from_secs(2),
+            settle: Duration::from_secs(30),
+            lost_after: 10,
+            scenario: None,
+            now: jiff::Timestamp::now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Outcome {
+    /// The runner's exit record was read.
+    Exited,
+    /// The deadline came first.
+    Deadline,
+    /// The worker pool's log could not be read.
+    LogLost,
+    /// AX ended the task before the command's exit was read.
+    Ended,
+    /// The task was not created or not resumed.
+    NotStarted,
+    /// The run's Job finished without a result that can be read: its run
+    /// driver stopped before it wrote one, or was killed.
+    NoResult,
+}
+
+/// The result of a run, which the run driver writes onto its Job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunResult {
+    pub workload: String,
+    pub run: String,
+    pub outcome: Outcome,
+    pub exit_code: Option<i32>,
+    /// Where the exit code comes from: [`EXIT_CODE_FROM`].
+    pub exit_code_from: String,
+    /// From the resume to the command's start in its sandbox.
+    pub ready_after_seconds: Option<f64>,
+    /// From the command's start to its exit, by the runner's lines.
+    pub ran_for_seconds: Option<f64>,
+    pub cpu_seconds: f64,
+    pub peak_memory_bytes: u64,
+    /// Whether the actor's `final` usage record was read, so that the
+    /// figures are complete.
+    pub usage_complete: bool,
+    /// Hosts the egress gateway refused. The run driver cannot read the
+    /// gateway's log, so it leaves this empty for the run checks.
+    pub refused_hosts: Vec<String>,
+    pub scenario: Option<String>,
+    pub log_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The memory limit the run's task had, as its template gave it. A
+    /// result written before it was kept has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit: Option<String>,
+    /// Every line the agent wrote between the runner's start and exit
+    /// lines, and none of the runner's: what a scenario's output check
+    /// reads. Only the run's own driver has it; a result written onto a Job
+    /// keeps the tail alone.
+    #[serde(skip)]
+    pub output: String,
+}
+
+impl RunResult {
+    /// The result of a run whose Job finished without one: `job` names the
+    /// Job, and `why` says how it ended.
+    pub fn missing(workload: &str, job: &str, why: String) -> Self {
+        Self {
+            workload: workload.to_owned(),
+            run: job.to_owned(),
+            outcome: Outcome::NoResult,
+            exit_code: None,
+            exit_code_from: EXIT_CODE_FROM.to_owned(),
+            ready_after_seconds: None,
+            ran_for_seconds: None,
+            cpu_seconds: 0.0,
+            peak_memory_bytes: 0,
+            usage_complete: false,
+            refused_hosts: Vec::new(),
+            scenario: None,
+            log_tail: String::new(),
+            detail: Some(why),
+            memory_limit: None,
+            output: String::new(),
+        }
+    }
+
+    /// The result of a run whose driver could not drive it at all, such as
+    /// one that did not reach AX: `why` says what failed.
+    pub fn not_started(run: &Run, why: String) -> Self {
+        let mut result = Self::new(run);
+        result.note(why);
+        result
+    }
+
+    fn new(run: &Run) -> Self {
+        Self {
+            workload: run.workload.clone(),
+            run: run.id.clone(),
+            outcome: Outcome::NotStarted,
+            exit_code: None,
+            exit_code_from: EXIT_CODE_FROM.to_owned(),
+            ready_after_seconds: None,
+            ran_for_seconds: None,
+            cpu_seconds: 0.0,
+            peak_memory_bytes: 0,
+            usage_complete: false,
+            refused_hosts: Vec::new(),
+            scenario: run.scenario.clone(),
+            log_tail: String::new(),
+            detail: None,
+            memory_limit: run.template.memory.clone(),
+            output: String::new(),
+        }
+    }
+
+    fn note(&mut self, text: String) {
+        self.detail = Some(match self.detail.take() {
+            Some(earlier) => format!("{earlier}; {text}"),
+            None => text,
+        });
+    }
+}
+
+/// What runs in a task after its command exits and before the task is
+/// deleted: a scenario's command check.
+pub trait AfterExit: Send + Sync {
+    fn run<'a>(
+        &'a self,
+        atespace: &'a str,
+        actor: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Ran, String>> + Send + 'a>>;
+}
+
+/// Runs the workload's task once.
+pub async fn drive(ax: &impl AxApi, logs: &impl WorkerLogs, run: &Run) -> RunResult {
+    drive_with(ax, logs, run, None).await.0
+}
+
+/// Runs the workload's task once, and `after` in it once its command has
+/// exited.
+pub async fn drive_with(
+    ax: &impl AxApi,
+    logs: &impl WorkerLogs,
+    run: &Run,
+    after: Option<&dyn AfterExit>,
+) -> (RunResult, Option<Result<Ran, String>>) {
+    let began = Instant::now();
+    let mut result = RunResult::new(run);
+    let atespace = &run.template.atespace;
+    match ax.list_tasks(atespace).await {
+        Ok(names) => {
+            for name in names
+                .into_iter()
+                .filter(|n| is_other_run(&run.template, n, &run.id))
+            {
+                if let Err(e) = ax
+                    .delete_task(&TaskRef {
+                        atespace: atespace.clone(),
+                        name: name.clone(),
+                    })
+                    .await
+                {
+                    result.note(format!("deleting {name}, left by an earlier run: {e}"));
+                }
+            }
+        }
+        Err(e) => result.note(format!("listing the tasks earlier runs left: {e}")),
+    }
+
+    let task = match ax.create_task(&task(&run.template, &run.id)).await {
+        Ok(task) => task,
+        Err(e) => {
+            result.note(format!("creating the task: {e}"));
+            return (result, None);
+        }
+    };
+    let actor = follow(ax, logs, run, &task, began, &mut result).await;
+    let mut checked = None;
+    if let Some(after) = after
+        && result.outcome == Outcome::Exited
+    {
+        checked = Some(match ax.task(&task).await {
+            Ok(status) => after.run(&task.atespace, &status.actor).await,
+            Err(e) => Err(format!("reading the task: {e}")),
+        });
+    }
+    if let Err(e) = ax.delete_task(&task).await {
+        result.note(format!("deleting the task: {e}"));
+    }
+    if let Some(actor) = actor {
+        let settle = Instant::now();
+        loop {
+            if let Ok(text) = logs.read(began.elapsed() + Duration::from_secs(60)).await {
+                let used = usage(&text, &actor);
+                result.cpu_seconds = used.cpu_seconds;
+                result.peak_memory_bytes = used.peak_memory_bytes;
+                result.usage_complete = used.complete;
+                if used.complete {
+                    break;
+                }
+            }
+            if settle.elapsed() >= run.settle {
+                break;
+            }
+            tokio::time::sleep(run.poll).await;
+        }
+    }
+    (result, checked)
+}
+
+/// Resumes the task and follows it to its exit, its end or the deadline,
+/// and gives its actor once it was ready.
+async fn follow(
+    ax: &impl AxApi,
+    logs: &impl WorkerLogs,
+    run: &Run,
+    task: &TaskRef,
+    began: Instant,
+    result: &mut RunResult,
+) -> Option<ActorRef> {
+    if let Err(e) = ax.resume_task(task).await {
+        result.note(format!("resuming the task: {e}"));
+        return None;
+    }
+    let resumed = (run.now)();
+    let spec = ExitSpec {
+        started: &run.exit.started,
+        succeeded: &run.exit.succeeded,
+        failed: &run.exit.failed,
+    };
+    let mut actor: Option<ActorRef> = None;
+    let mut lost = 0;
+    // Every line read so far: a log that rotates between reads keeps the
+    // runner's start record, and the agent's output, here.
+    let mut kept: Vec<LogLine> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(String, String, String)> =
+        std::collections::BTreeSet::new();
+    loop {
+        if began.elapsed() >= run.deadline {
+            result.outcome = Outcome::Deadline;
+            result.note(format!(
+                "the deadline of {}s came first",
+                run.deadline.as_secs()
+            ));
+            return actor;
+        }
+        match ax.task(task).await {
+            Ok(status) if status.state.is_final() => {
+                result.outcome = Outcome::Ended;
+                result.note(format!("AX ended the task: {}", ended(&status.state)));
+                return actor;
+            }
+            Ok(status)
+                if actor.is_none()
+                    && status.state == TaskState::Working
+                    && !status.template.is_empty() =>
+            {
+                actor = Some(ActorRef {
+                    atespace: task.atespace.clone(),
+                    template: status.template,
+                    uid: status.actor_uid,
+                });
+            }
+            Ok(_) => {}
+            Err(e) => result.note(format!("reading the task: {e}")),
+        }
+        if let Some(actor) = &actor {
+            match logs.read(began.elapsed() + Duration::from_secs(60)).await {
+                Ok(text) => {
+                    lost = 0;
+                    for line in actor_lines(&text, actor) {
+                        let key = (line.time.clone(), line.actor.clone(), line.message.clone());
+                        if seen.insert(key) {
+                            kept.push(line);
+                        }
+                    }
+                    kept.sort_by(|a, b| a.time.cmp(&b.time));
+                    let lines = &kept;
+                    let start = lines
+                        .iter()
+                        .position(|l| l.message.contains(&format!("msg=\"{}\"", spec.started)));
+                    if let Some(start) = start {
+                        result.ready_after_seconds = since(resumed, &lines[start]);
+                    }
+                    result.log_tail = tail(&lines[start.unwrap_or(0)..]);
+                    if let Some((own, found)) = first_exit(lines, &spec) {
+                        result.outcome = Outcome::Exited;
+                        result.exit_code = Some(found.exit.code);
+                        result.ready_after_seconds = since(resumed, &own[found.started]);
+                        result.ran_for_seconds = between(&own[found.started], &own[found.ended]);
+                        result.log_tail = tail(&own[found.started..=found.ended]);
+                        result.output = own[found.started + 1..found.ended]
+                            .iter()
+                            .map(|l| l.message.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        return Some(actor.clone());
+                    }
+                }
+                Err(e) => {
+                    lost += 1;
+                    if lost >= run.lost_after {
+                        result.outcome = Outcome::LogLost;
+                        result.note(format!(
+                            "the worker pool's log could not be read {lost} times in a row: {e}"
+                        ));
+                        return Some(actor.clone());
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(run.poll).await;
+    }
+}
+
+/// The exit that one of the template's actors recorded first, with that
+/// actor's lines. AX can run a task's command in the actor it suspends when
+/// it creates the task, and start it again in the actor it resumes, so each
+/// actor's lines are read on their own.
+fn first_exit(lines: &[LogLine], spec: &ExitSpec<'_>) -> Option<(Vec<LogLine>, ExitLines)> {
+    let mut actors: Vec<&str> = lines.iter().map(|l| l.actor.as_str()).collect();
+    actors.sort_unstable();
+    actors.dedup();
+    let mut first: Option<(Vec<LogLine>, ExitLines)> = None;
+    for actor in actors {
+        let own: Vec<LogLine> = lines.iter().filter(|l| l.actor == actor).cloned().collect();
+        let Some(found) = exit_lines(&own, spec) else {
+            continue;
+        };
+        let earlier = first
+            .as_ref()
+            .is_none_or(|(group, best)| own[found.ended].time < group[best.ended].time);
+        if earlier {
+            first = Some((own, found));
+        }
+    }
+    first
+}
+
+fn ended(state: &TaskState) -> String {
+    match state {
+        TaskState::Succeeded { exit_code, .. } => format!("succeeded with {exit_code}"),
+        TaskState::Failed { exit_code, detail } => format!("failed with {exit_code}: {detail}"),
+        TaskState::Cancelled => "cancelled".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Seconds between two lines of the worker's log, by their times.
+fn between(from: &LogLine, to: &LogLine) -> Option<f64> {
+    let from: jiff::Timestamp = from.time.parse().ok()?;
+    let to: jiff::Timestamp = to.time.parse().ok()?;
+    Some(to.duration_since(from).as_secs_f64())
+}
+
+/// Seconds from `then` to a line of the worker's log, never negative.
+fn since(then: jiff::Timestamp, to: &LogLine) -> Option<f64> {
+    let to: jiff::Timestamp = to.time.parse().ok()?;
+    Some(to.duration_since(then).as_secs_f64().max(0.0))
+}
+
+/// The last lines of the task's log, at most [`TAIL_BYTES`].
+fn tail(lines: &[LogLine]) -> String {
+    let start = lines.len().saturating_sub(TAIL_LINES);
+    let text = lines[start..]
+        .iter()
+        .map(|l| l.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.len() <= TAIL_BYTES {
+        return text;
+    }
+    let mut cut = text.len() - TAIL_BYTES;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text[cut..].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::Mutex;
+
+    use tenir_ax::{Error, Gateway, TaskStatus, Workspace};
+
+    use super::*;
+
+    const UID: &str = "37f96da5-1835-4c8e-9651-f7f728941ae0";
+    const TEMPLATE: &str = "release-notes-1a2b-20261120t070003-7f3a-tmpl-0a312e49";
+
+    fn template() -> TaskTemplate {
+        TaskTemplate {
+            atespace: "growth".into(),
+            name: "release-notes-1a2b".into(),
+            image: "ghcr.io/acme/tenir/agent:wrap-1-2@sha256:3".into(),
+            command: vec!["/agent".into()],
+            env: BTreeMap::new(),
+            workspace: None,
+            gateway: Some("release-notes-1a2b".into()),
+            debug: false,
+            goal: None,
+            cpu: Some("1".into()),
+            memory: Some("1Gi".into()),
+        }
+    }
+
+    fn exit() -> ExitRecord {
+        ExitRecord {
+            started: "started task command".into(),
+            succeeded: "task command completed successfully".into(),
+            failed: "task command exited with error".into(),
+        }
+    }
+
+    fn run(deadline: u64) -> Run {
+        let mut run = Run::new(
+            "growth/release-notes",
+            "20261120t070003-7f3a",
+            template(),
+            exit(),
+            Duration::from_secs(deadline),
+        );
+        run.now = || "2026-11-20T07:00:09Z".parse().unwrap();
+        run
+    }
+
+    fn line(message: &str, time: &str) -> String {
+        serde_json::json!({
+            "labels": { "ate.actor.uid": UID, "ate.atespace": "growth", "ate.template.name": TEMPLATE },
+            "message": message, "time": time,
+        })
+        .to_string()
+    }
+
+    fn usage_record(kind: &str, cpu: f64, peak: u64) -> String {
+        serde_json::json!({
+            "time": "2026-11-20T07:03:30Z", "level": "INFO", "msg": "Actor usage sampled",
+            "ate.atespace": "growth", "ate.actor.uid": UID, "ate.template.name": TEMPLATE,
+            "ate.stats.kind": kind, "ate.actor.epoch": 1, "ate.stats.cpu.time": cpu,
+            "ate.stats.memory.peak": peak,
+        })
+        .to_string()
+    }
+
+    fn started() -> String {
+        line(
+            r#"time=2026-11-20T07:00:10.000Z level=INFO msg="started task command" pid=9 command="[/agent]""#,
+            "2026-11-20T07:00:10.000000000Z",
+        )
+    }
+
+    struct FakeAx {
+        tasks: Mutex<Vec<String>>,
+        /// The states `task` gives, one per call; the last repeats.
+        states: Mutex<VecDeque<TaskState>>,
+        deleted: Mutex<Vec<String>>,
+    }
+
+    impl FakeAx {
+        fn new(existing: &[&str], states: Vec<TaskState>) -> Self {
+            Self {
+                tasks: Mutex::new(existing.iter().map(|s| (*s).to_owned()).collect()),
+                states: Mutex::new(states.into()),
+                deleted: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AxApi for FakeAx {
+        async fn ensure_gateway(&self, _: &Gateway) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn ensure_workspace(&self, _: &Workspace) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn gateway(&self, _: &str, _: &str) -> Result<Option<Gateway>, Error> {
+            Ok(None)
+        }
+        async fn list_gateways(&self, _: &str) -> Result<Vec<String>, Error> {
+            Ok(Vec::new())
+        }
+        async fn list_workspaces(&self, _: &str) -> Result<Vec<String>, Error> {
+            Ok(Vec::new())
+        }
+        async fn create_task(&self, task: &Task) -> Result<TaskRef, Error> {
+            self.tasks.lock().unwrap().push(task.name.clone());
+            Ok(TaskRef {
+                atespace: task.atespace.clone(),
+                name: task.name.clone(),
+            })
+        }
+        async fn resume_task(&self, _: &TaskRef) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn task(&self, _: &TaskRef) -> Result<TaskStatus, Error> {
+            let mut states = self.states.lock().unwrap();
+            let state = if states.len() > 1 {
+                states.pop_front().unwrap()
+            } else {
+                states.front().cloned().unwrap()
+            };
+            let ready = state == TaskState::Working;
+            Ok(TaskStatus {
+                state,
+                actor: "actor".into(),
+                actor_uid: if ready { UID.into() } else { String::new() },
+                template: if ready {
+                    TEMPLATE.into()
+                } else {
+                    String::new()
+                },
+                attempt: 1,
+            })
+        }
+        async fn list_tasks(&self, _: &str) -> Result<Vec<String>, Error> {
+            Ok(self.tasks.lock().unwrap().clone())
+        }
+        async fn delete_task(&self, task: &TaskRef) -> Result<(), Error> {
+            self.tasks.lock().unwrap().retain(|t| t != &task.name);
+            self.deleted.lock().unwrap().push(task.name.clone());
+            Ok(())
+        }
+        async fn delete_workspace(&self, _: &str, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn delete_gateway(&self, _: &str, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    /// The log grows by one script entry per read; the last repeats. An
+    /// entry of `None` is a failed read.
+    struct FakeLogs {
+        script: Mutex<VecDeque<Option<Vec<String>>>>,
+        log: Mutex<Vec<String>>,
+    }
+
+    impl FakeLogs {
+        fn new(script: Vec<Option<Vec<String>>>) -> Self {
+            Self {
+                script: Mutex::new(script.into()),
+                log: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl WorkerLogs for FakeLogs {
+        async fn read(&self, _: Duration) -> Result<String, String> {
+            let next = {
+                let mut script = self.script.lock().unwrap();
+                if script.len() > 1 {
+                    script.pop_front().unwrap()
+                } else {
+                    script.front().cloned().unwrap_or(Some(Vec::new()))
+                }
+            };
+            let mut log = self.log.lock().unwrap();
+            match next {
+                Some(lines) => {
+                    log.extend(lines);
+                    Ok(log.join("\n"))
+                }
+                None => Err("the worker pod is gone".into()),
+            }
+        }
+    }
+
+    /// Gives each read only its own entry of the script, as a log that
+    /// rotated between reads; the last repeats.
+    struct RotatingLogs(Mutex<VecDeque<Vec<String>>>);
+
+    impl WorkerLogs for RotatingLogs {
+        async fn read(&self, _: Duration) -> Result<String, String> {
+            let mut script = self.0.lock().unwrap();
+            let lines = if script.len() > 1 {
+                script.pop_front().unwrap()
+            } else {
+                script.front().cloned().unwrap_or_default()
+            };
+            Ok(lines.join("\n"))
+        }
+    }
+
+    /// The runner's start line, once read, is kept: a log that rotated
+    /// before the exit record still gives the run's exit.
+    #[tokio::test(start_paused = true)]
+    async fn a_rotated_log_keeps_the_start_record() {
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let logs = RotatingLogs(Mutex::new(
+            vec![
+                vec![started(), line("writing the notes", "2026-11-20T07:00:11Z")],
+                vec![
+                    line("still writing", "2026-11-20T07:02:00Z"),
+                    line(
+                        r#"time=2026-11-20T07:03:22.500Z level=INFO msg="task command completed successfully" pid=9"#,
+                        "2026-11-20T07:03:22.500000000Z",
+                    ),
+                ],
+                vec![usage_record("final", 1.0, 1)],
+            ]
+            .into(),
+        ));
+        let result = drive(&ax, &logs, &run(1800)).await;
+        assert_eq!(result.outcome, Outcome::Exited, "{result:?}");
+        assert_eq!(result.exit_code, Some(0));
+        assert!(
+            result.output.contains("writing the notes"),
+            "{}",
+            result.output
+        );
+        assert!(result.output.contains("still writing"), "{}", result.output);
+    }
+
+    /// A scenario's output check reads every line the agent wrote between
+    /// the runner's start and exit lines, and none of the runner's own.
+    #[tokio::test(start_paused = true)]
+    async fn an_output_check_reads_the_agent_s_whole_output() {
+        use crate::checks::scenario::judge;
+        use tenir_record::scenario::Check;
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let mut lines = vec![started()];
+        lines.extend((1..=100).map(|n| {
+            line(
+                &format!("line {n} of the notes"),
+                &format!("2026-11-20T07:01:{:02}Z", n % 60),
+            )
+        }));
+        lines.push(line(
+            r#"time=2026-11-20T07:03:22.500Z level=INFO msg="task command completed successfully" pid=9"#,
+            "2026-11-20T07:03:22.500000000Z",
+        ));
+        let logs = FakeLogs::new(vec![Some(lines), Some(vec![usage_record("final", 1.0, 1)])]);
+        let result = drive(&ax, &logs, &run(1800)).await;
+        assert_eq!(result.outcome, Outcome::Exited, "{result:?}");
+        let check = |pattern: &str| judge(&Check::Output(pattern.into()), &result, None);
+        let (first, evidence) = check("^line 1 of the notes$");
+        assert!(first, "a match on line 1 of 100 passes: {evidence}");
+        assert!(check("^line 100 of the notes$").0);
+        let (runner, evidence) = check("task command completed");
+        assert!(!runner, "only the runner's own line holds it: {evidence}");
+        assert!(!check("started task command").0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_succeeds() {
+        let ax = FakeAx::new(
+            &[
+                "release-notes-1a2b-20261119t070003-0001",
+                "other-workload-20261119t070003-0002",
+            ],
+            vec![TaskState::Queued, TaskState::Working],
+        );
+        let logs = FakeLogs::new(vec![
+            Some(vec![
+                started(),
+                line("writing the release notes", "2026-11-20T07:00:11Z"),
+                usage_record("initial", 0.1, 30_000_000),
+            ]),
+            Some(vec![line(
+                r#"time=2026-11-20T07:03:22.500Z level=INFO msg="task command completed successfully" pid=9"#,
+                "2026-11-20T07:03:22.500000000Z",
+            )]),
+            Some(vec![usage_record("final", 41.8, 612_368_384)]),
+        ]);
+        let result = drive(&ax, &logs, &run(1800)).await;
+        assert_eq!(result.outcome, Outcome::Exited, "{result:?}");
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.exit_code_from, EXIT_CODE_FROM);
+        assert_eq!(result.ran_for_seconds, Some(192.5));
+        assert_eq!(
+            result.ready_after_seconds,
+            Some(1.0),
+            "from the resume to the command's start"
+        );
+        assert!(result.usage_complete);
+        assert_eq!(
+            (result.cpu_seconds, result.peak_memory_bytes),
+            (41.8, 612_368_384)
+        );
+        assert_eq!(
+            result.memory_limit.as_deref(),
+            Some("1Gi"),
+            "the limit the task ran with"
+        );
+        assert!(
+            result
+                .log_tail
+                .ends_with(r#"msg="task command completed successfully" pid=9"#),
+            "{}",
+            result.log_tail
+        );
+        assert!(result.log_tail.contains("writing the release notes"));
+        assert_eq!(
+            *ax.deleted.lock().unwrap(),
+            [
+                "release-notes-1a2b-20261119t070003-0001",
+                "release-notes-1a2b-20261120t070003-7f3a"
+            ],
+            "the earlier run's task, then this run's; never another workload's"
+        );
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["exitCode"], 0);
+        assert_eq!(json["refusedHosts"], serde_json::json!([]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_exit_code() {
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let logs = FakeLogs::new(vec![
+            Some(vec![
+                started(),
+                line(
+                    r#"time=x level=INFO msg="task command completed successfully" pid=9"#,
+                    "2026-11-20T07:00:11Z",
+                )
+                .replace(r#"time=x level=INFO "#, ""),
+                line(
+                    r#"time=2026-11-20T07:00:13.000Z level=ERROR msg="task command exited with error" pid=9 exitCode=3 error="exit status 3""#,
+                    "2026-11-20T07:00:13.000000000Z",
+                ),
+            ]),
+            Some(vec![usage_record("final", 0.4, 40_000_000)]),
+        ]);
+        let result = drive(&ax, &logs, &run(1800)).await;
+        assert_eq!(
+            (result.outcome, result.exit_code),
+            (Outcome::Exited, Some(3)),
+            "{result:?}"
+        );
+        assert_eq!(result.ran_for_seconds, Some(3.0));
+        assert_eq!(ax.deleted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_exit_of_whichever_actor_ran_the_command() {
+        // As the suite saw it: the actor AX suspends while it creates the task
+        // runs the command to its end; the resumed one starts it again and is
+        // checkpointed. Its worker's log comes first.
+        let other = |message: &str, time: &str| {
+            line(message, time).replace(UID, "a-second-actor-of-the-template")
+        };
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let logs = FakeLogs::new(vec![
+            Some(vec![
+                other(
+                    r#"time=2026-11-20T07:00:12.150Z level=INFO msg="started task command" pid=10 command="[/agent]""#,
+                    "2026-11-20T07:00:12.150000000Z",
+                ),
+                started(),
+                line(
+                    r#"time=2026-11-20T07:00:10.100Z level=INFO msg="task command completed successfully" pid=9"#,
+                    "2026-11-20T07:00:10.100000000Z",
+                ),
+            ]),
+            Some(vec![usage_record("final", 0.1, 30_000_000)]),
+        ]);
+        let result = drive(&ax, &logs, &run(1800)).await;
+        assert_eq!(
+            (result.outcome, result.exit_code),
+            (Outcome::Exited, Some(0)),
+            "{result:?}"
+        );
+        assert_eq!(result.ran_for_seconds, Some(0.1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline() {
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let logs = FakeLogs::new(vec![Some(vec![
+            started(),
+            line("still thinking", "2026-11-20T07:00:11Z"),
+        ])]);
+        let result = drive(&ax, &logs, &run(60)).await;
+        assert_eq!(
+            (result.outcome, result.exit_code),
+            (Outcome::Deadline, None),
+            "{result:?}"
+        );
+        assert_eq!(
+            ax.deleted.lock().unwrap().len(),
+            1,
+            "the task is deleted at the deadline"
+        );
+        assert!(!result.usage_complete);
+        assert!(result.log_tail.contains("still thinking"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_log_stream() {
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let logs = FakeLogs::new(vec![Some(vec![started()]), None]);
+        let result = drive(&ax, &logs, &run(1800)).await;
+        assert_eq!(
+            (result.outcome, result.exit_code),
+            (Outcome::LogLost, None),
+            "{result:?}"
+        );
+        assert!(
+            result
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("the worker pod is gone")
+        );
+        assert_eq!(
+            ax.deleted.lock().unwrap().len(),
+            1,
+            "the task is deleted when the log is lost"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ax_ends_the_task_before_it_starts() {
+        let ax = FakeAx::new(
+            &[],
+            vec![
+                TaskState::Queued,
+                TaskState::Failed {
+                    exit_code: -1,
+                    detail: "image pull failed".into(),
+                },
+            ],
+        );
+        let logs = FakeLogs::new(vec![Some(Vec::new())]);
+        let result = drive(&ax, &logs, &run(1800)).await;
+        assert_eq!(result.outcome, Outcome::Ended);
+        assert!(
+            result
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("image pull failed"),
+            "{result:?}"
+        );
+        assert_eq!(result.ready_after_seconds, None);
+        assert_eq!(ax.deleted.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_run_id_is_its_time_and_four_digits() {
+        let now: jiff::Timestamp = "2026-11-20T07:00:03.123456789Z".parse().unwrap();
+        let id = run_id(now, 7);
+        assert!(id.starts_with("20261120t070003-"), "{id}");
+        assert_eq!(id.len(), "20261120t070003-7f3a".len());
+        assert!(is_run_id(&id), "{id}");
+    }
+
+    #[test]
+    fn an_earlier_run_is_this_template_s_name_and_a_run_id() {
+        let t = template();
+        assert!(is_other_run(
+            &t,
+            "release-notes-1a2b-20261120t070003-7f3a",
+            "20261120t090000-0001"
+        ));
+        assert!(!is_other_run(
+            &t,
+            "release-notes-1a2b-20261120t090000-0001",
+            "20261120t090000-0001"
+        ));
+        // A scenario's tasks and another workload's whose name starts the
+        // same are not this workload's runs.
+        assert!(!is_other_run(
+            &t,
+            "release-notes-1a2b-s1f2e3d-20261120t070003-7f3a",
+            "x"
+        ));
+        assert!(!is_other_run(
+            &t,
+            "release-notes-1a2b-weekly-20261120t070003-7f3a",
+            "x"
+        ));
+    }
+
+    #[test]
+    fn the_template_reads_as_the_rendering_writes_it() {
+        let text = r#"{"atespace":"growth","name":"release-notes-1a2b","image":"ghcr.io/acme/tenir/agent@sha256:3",
+            "command":["/agent","--goal","notes"],"env":{"LANG":"C.UTF-8"},"gateway":"release-notes-1a2b","cpu":"1","memory":"1Gi"}"#;
+        let template: TaskTemplate = serde_json::from_str(text).unwrap();
+        let task = task(&template, "20261120t070003-7f3a");
+        assert_eq!(task.name, "release-notes-1a2b-20261120t070003-7f3a");
+        assert_eq!(task.commands, ["/agent", "--goal", "notes"]);
+        assert_eq!(task.env, [("LANG".to_owned(), "C.UTF-8".to_owned())]);
+        assert!(
+            serde_json::from_str::<TaskTemplate>(
+                r#"{"atespace":"a","name":"b","image":"c","command":[],"extra":1}"#
+            )
+            .is_err()
+        );
+    }
+}

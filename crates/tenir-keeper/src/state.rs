@@ -1,0 +1,680 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the keeper reports: the outcome of its last tick, which its status
+//! endpoint serves read only. Nothing here survives a restart, and nothing
+//! needs to.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tenir_githost::Gate;
+use tokio::sync::RwLock;
+
+/// The outcome of one tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+pub enum Status {
+    Starting,
+    /// The record has errors at the head; nothing moves until they are fixed.
+    Invalid {
+        revision: String,
+        errors: Vec<String>,
+    },
+    NoCharter {
+        cluster: String,
+    },
+    /// Ops hold Tenir: every change stops.
+    Held {
+        cluster: String,
+    },
+    /// Another keeper holds the lease; this one waits to take over.
+    Standby {
+        holder: String,
+    },
+    /// Nothing to do.
+    Idle {
+        revision: String,
+    },
+    /// A change of Tenir's is open and waits, on the gate, an approval, a sync or a check.
+    Waiting {
+        change: u64,
+        title: String,
+        gate: Gate,
+    },
+    /// The tick opened a pull request.
+    Opened {
+        change: u64,
+        title: String,
+    },
+    /// A step is merged and the GitOps engine has not applied it, or it is not healthy.
+    Applying {
+        revision: String,
+        why: String,
+    },
+    /// A step's checks could not be looked at; they are looked at again on the next tick.
+    Checking {
+        component: String,
+        step: String,
+        why: String,
+    },
+    /// The change's pull request was closed without a merge, so it is not opened again.
+    Declined {
+        title: String,
+    },
+    /// A decision about the component's checks is open.
+    HeldBack {
+        component: String,
+    },
+    /// The cluster runs something Tenir may not take over; Tenir stops.
+    Foreign {
+        component: String,
+        difference: String,
+    },
+    /// The tick merged a pull request.
+    Merged {
+        change: u64,
+        revision: String,
+    },
+    /// An accepted workload is on its way onto the platform.
+    Materialising {
+        workload: String,
+        why: String,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    /// When the keeper started, for its health before its first tick ends.
+    #[serde(skip)]
+    pub started: std::time::Instant,
+    /// When the last tick ended.
+    #[serde(skip)]
+    pub ended: Option<std::time::Instant>,
+    /// How long the keeper is healthy without a tick that ends.
+    #[serde(skip)]
+    pub stale_after: std::time::Duration,
+    pub version: &'static str,
+    pub cluster: String,
+    pub ticks: u64,
+    pub last: Status,
+    /// When the last tick ended, as RFC 3339.
+    pub at: Option<String>,
+    /// What the last sync of AX's objects did, when it did anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ax: Option<crate::ax_sync::Synced>,
+    /// The declarations picked up last, as `#<number> <workload>: drafting`
+    /// or `refused`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub declarations: Vec<String>,
+    /// The platform's components, with their reasons.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentView>,
+    /// Every workload of the cluster's teams, with its state.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workloads: Vec<WorkloadView>,
+    /// The latest moves between kept and unmet, as `<workload> is unmet: …`
+    /// or `<workload> is kept again: …`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<String>,
+    /// The open decisions: Tenir's changes that wait for a crew, and the
+    /// choices under `decisions/`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<crate::decisions::Item>,
+    /// What the charter's pins hold back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<String>,
+    /// The open pull requests.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<ChangeLine>,
+    /// The latest changelog entries, the latest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changelog: Vec<ChangelogLine>,
+}
+
+/// What a tick saw of the workloads and the platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Views {
+    pub workloads: Vec<WorkloadView>,
+    pub components: Vec<ComponentView>,
+    /// Workloads that moved between kept and unmet in this tick, once for
+    /// each cause.
+    pub moves: Vec<String>,
+    /// The open decisions, both forms in one list.
+    pub decisions: Vec<crate::decisions::Item>,
+    /// What the charter's pins hold back, and why.
+    pub blocked: Vec<String>,
+    /// The open pull requests.
+    pub changes: Vec<ChangeLine>,
+    /// The cluster's latest changelog entries, the latest first.
+    pub changelog: Vec<ChangelogLine>,
+}
+
+/// An open pull request, as the read endpoints give it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeLine {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    /// `passed`, `pending` or why it failed.
+    pub gate: String,
+}
+
+/// A changelog entry, as the read endpoints give it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangelogLine {
+    pub id: String,
+    pub summary: String,
+    pub opened_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
+/// How many changelog entries the read endpoints give.
+pub const CHANGELOG_KEPT: usize = 50;
+
+/// How many moves the report keeps, the latest last.
+const MOVES_KEPT: usize = 50;
+
+/// The report the loop writes and the endpoints read.
+#[derive(Debug, Clone)]
+pub struct Shared(pub Arc<RwLock<Report>>);
+
+impl Shared {
+    pub fn new(cluster: &str) -> Self {
+        Self(Arc::new(RwLock::new(Report {
+            started: std::time::Instant::now(),
+            ended: None,
+            stale_after: crate::r#loop::TICK_LIMIT * 2,
+            version: env!("CARGO_PKG_VERSION"),
+            cluster: cluster.to_owned(),
+            ticks: 0,
+            last: Status::Starting,
+            at: None,
+            ax: None,
+            declarations: Vec::new(),
+            components: Vec::new(),
+            workloads: Vec::new(),
+            moves: Vec::new(),
+            decisions: Vec::new(),
+            blocked: Vec::new(),
+            changes: Vec::new(),
+            changelog: Vec::new(),
+        })))
+    }
+
+    /// Keeps what the last tick saw of the workloads and the platform.
+    pub async fn record_views(&self, views: Views) {
+        let mut report = self.0.write().await;
+        report.components = views.components;
+        report.workloads = views.workloads;
+        report.decisions = views.decisions;
+        report.blocked = views.blocked;
+        report.changes = views.changes;
+        report.changelog = views.changelog;
+        report.moves.extend(views.moves);
+        let excess = report.moves.len().saturating_sub(MOVES_KEPT);
+        report.moves.drain(..excess);
+    }
+
+    /// Keeps the declarations a tick picked up, when it picked up any.
+    pub async fn record_declarations(&self, picked: &[crate::declare::PickedUp]) {
+        if picked.is_empty() {
+            return;
+        }
+        self.0.write().await.declarations = picked
+            .iter()
+            .map(|p| match p {
+                crate::declare::PickedUp::Draft(d) => {
+                    format!("#{} {}: drafting", d.change.number, d.workload)
+                }
+                crate::declare::PickedUp::Refused {
+                    change, workload, ..
+                } => format!("#{} {workload}: refused", change.number),
+            })
+            .collect();
+    }
+
+    /// Keeps what a sync of AX's objects did, when it did something.
+    pub async fn record_ax(&self, synced: crate::ax_sync::Synced) {
+        if !synced.is_empty() {
+            self.0.write().await.ax = Some(synced);
+        }
+    }
+
+    pub async fn record(&self, status: Status) {
+        let mut report = self.0.write().await;
+        report.ticks += 1;
+        report.last = status;
+        report.at = Some(jiff::Timestamp::now().to_string());
+        report.ended = Some(std::time::Instant::now());
+    }
+
+    /// How long the keeper stays healthy without a tick that ends.
+    pub async fn stale_after(&self, after: std::time::Duration) {
+        self.0.write().await.stale_after = after;
+    }
+
+    /// Whether the keeper's ticks still end: unhealthy, with why, when the
+    /// last ended, or the keeper started, longer ago than its ticks may
+    /// take.
+    pub async fn health(&self) -> Result<(), String> {
+        let report = self.0.read().await;
+        let since = report.ended.unwrap_or(report.started).elapsed();
+        if since > report.stale_after {
+            return Err(match report.ended {
+                Some(_) => format!("the last tick ended {}s ago", since.as_secs()),
+                None => format!("no tick has ended in {}s", since.as_secs()),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn report(&self) -> Report {
+        self.0.read().await.clone()
+    }
+}
+
+/// A workload's state, as `docs/concepts.md` names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkloadState {
+    /// Tenir has drafted it, or is drafting it. Nobody has accepted it.
+    Proposed,
+    /// Accepted without scenarios: it runs on best effort and expires.
+    Draft,
+    /// Accepted with scenarios, and every check passes.
+    Kept,
+    /// A check fails, or has not passed yet, or a decision is open.
+    Unmet,
+    /// Its owner has ended it.
+    Retired,
+}
+
+/// A workload as `tenir status` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadView {
+    pub workload: String,
+    pub state: WorkloadState,
+    /// Why, in its owner's terms.
+    pub because: String,
+    /// What Tenir keeps true and what the workload may use, from its file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub card: Vec<CardLine>,
+    /// The pull request about it that is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<DecisionView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardLine {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionView {
+    pub id: String,
+    pub owner: String,
+    pub question: String,
+    /// What applies until it is answered.
+    pub fallback: String,
+    pub opened_at: String,
+}
+
+/// A component of the platform, with the reason it is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentView {
+    pub name: String,
+    pub version: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workloads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    /// The change it is in, when one is under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changing: Option<String>,
+}
+
+/// An open pull request that brings a workload's file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenWorkload {
+    pub workload: tenir_record::values::WorkloadRef,
+    pub change: u64,
+    /// Whether Tenir has posted the draft's card on it.
+    pub drafted: bool,
+}
+
+fn text<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn joined<T: Serialize>(values: &[T]) -> String {
+    values.iter().map(text).collect::<Vec<_>>().join(", ")
+}
+
+fn short(image: &tenir_record::values::ImageRef) -> String {
+    let digest = image.digest().unwrap_or_default();
+    let hex = digest.split_once(':').map_or(digest, |(_, h)| h);
+    hex[..hex.len().min(12)].to_owned()
+}
+
+/// The card of a workload's file, with what its placement adds.
+pub fn card(
+    workload: &tenir_record::workload::Workload,
+    scenarios: &[&tenir_record::Name],
+    placed: Option<&tenir_record::platform::Placed>,
+) -> Vec<CardLine> {
+    let mut lines = Vec::new();
+    let mut line = |label: &str, value: String| {
+        if !value.is_empty() {
+            lines.push(CardLine {
+                label: label.to_owned(),
+                value,
+            });
+        }
+    };
+    line("image", workload.image.to_string());
+    if let Some(placed) = placed {
+        line("wrapped", placed.image.to_string());
+        line("command", placed.command.join(" "));
+    }
+    let when = workload
+        .run
+        .schedule
+        .as_ref()
+        .map_or("on demand".to_owned(), |s| format!("on {}", text(s)));
+    let within = workload
+        .run
+        .finish_within
+        .as_ref()
+        .map(|d| format!(", within {}", text(d)))
+        .unwrap_or_default();
+    line("runs", format!("{when}{within}"));
+    if let Some(model) = &workload.reach.model {
+        line("model", model.to_string());
+    }
+    line("hosts", joined(&workload.reach.hosts));
+    line("repositories", joined(&workload.reach.repositories));
+    if let Some(a) = &workload.allocation {
+        line(
+            "allocation",
+            format!(
+                "{} CPU, {} memory, {} at once",
+                a.cpu.as_str(),
+                a.memory.as_str(),
+                a.at_once
+            ),
+        );
+    }
+    line(
+        "pass",
+        workload
+            .pass
+            .map_or("every run".to_owned(), |p| p.to_string()),
+    );
+    line(
+        "scenarios",
+        if scenarios.is_empty() {
+            "none, so it runs as a draft".to_owned()
+        } else {
+            scenarios
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    );
+    line("ask first", joined(&workload.ask_first));
+    line("while open", text(&workload.while_open));
+    lines
+}
+
+/// Every workload of `cluster`'s teams, with its state: from the record on
+/// the main branch, the open pull requests that bring a workload's file,
+/// and the latest checks, which are the proofs in the changelog.
+pub fn workload_views(
+    record: &tenir_record::Snapshot,
+    cluster: &tenir_record::Name,
+    open: &[OpenWorkload],
+    runs: &[crate::checks::run::RunCheck],
+) -> Vec<WorkloadView> {
+    use std::collections::BTreeMap;
+    use tenir_record::changelog::Outcome;
+    use tenir_record::values::WorkloadRef;
+    use tenir_record::workload::Completeness;
+
+    let Some(charter) = record.charters.get(cluster) else {
+        return Vec::new();
+    };
+    let ours = |w: &WorkloadRef| charter.people.teams.contains_key(&w.team);
+    let platform = record.platforms.get(cluster);
+    let placed = |w: &WorkloadRef| {
+        platform.and_then(|p| p.workloads.iter().find(|placed| &placed.workload == w))
+    };
+    let decisions = |w: &WorkloadRef| -> Vec<DecisionView> {
+        record
+            .decisions
+            .iter()
+            .filter(|(_, d)| {
+                &d.cluster == cluster && d.answer.is_none() && d.about.as_ref() == Some(w)
+            })
+            .map(|(id, d)| DecisionView {
+                id: id.to_string(),
+                owner: d.owner.to_string(),
+                question: d.question.clone(),
+                fallback: d.fallback.clone(),
+                opened_at: d.opened_at.to_string(),
+            })
+            .collect()
+    };
+    let mut views: BTreeMap<WorkloadRef, WorkloadView> = BTreeMap::new();
+    for (w, dir) in record.workloads.iter().filter(|(w, _)| ours(w)) {
+        let names: Vec<&tenir_record::Name> = dir.scenarios.keys().collect();
+        let on = placed(w);
+        let open_decisions = decisions(w);
+        let (state, because) = match dir.workload.completeness(dir.scenarios.len()) {
+            Completeness::Declared => (
+                WorkloadState::Proposed,
+                format!(
+                    "its file still misses {}",
+                    dir.workload.missing(dir.scenarios.len()).join(", ")
+                ),
+            ),
+            Completeness::Draft => (
+                WorkloadState::Draft,
+                "accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios".to_owned(),
+            ),
+            Completeness::Complete => match on {
+                Some(p) if crate::materialise::placed_as_accepted(p, &dir.workload) => {
+                    let stem = crate::checks::scenario::stem(p);
+                    let proof = record
+                        .changelog
+                        .iter()
+                        .filter(|((c, id), _)| {
+                            c == cluster
+                                && id
+                                    .as_str()
+                                    .strip_prefix(&stem)
+                                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+                        })
+                        .map(|(_, entry)| entry)
+                        .max_by_key(|entry| entry.opened_at);
+                    let steps = |entry: &tenir_record::ChangelogEntry| {
+                        entry
+                            .steps
+                            .iter()
+                            .map(|s| s.summary.clone())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    };
+                    match proof {
+                        Some(entry) if entry.outcome == Some(Outcome::Done) => (
+                            WorkloadState::Kept,
+                            format!("its scenarios passed at {}: {}", short(&p.image), steps(entry)),
+                        ),
+                        Some(entry) => (
+                            WorkloadState::Unmet,
+                            format!("its scenarios failed at {}: {}", short(&p.image), steps(entry)),
+                        ),
+                        None => (
+                            WorkloadState::Unmet,
+                            format!("its scenarios have not run at {} yet", short(&p.image)),
+                        ),
+                    }
+                }
+                Some(_) => (
+                    WorkloadState::Unmet,
+                    format!("accepted as changed: Tenir is placing the new version on {cluster}"),
+                ),
+                None => (
+                    WorkloadState::Unmet,
+                    format!("accepted: Tenir is placing it on {cluster}"),
+                ),
+            },
+        };
+        let last_run = runs.iter().find(|r| &r.workload == w);
+        let (state, because) = match (open_decisions.first(), last_run) {
+            (Some(d), _) if state == WorkloadState::Kept => (
+                WorkloadState::Unmet,
+                format!("a decision is open: {}", d.question),
+            ),
+            (None, Some(run)) if state == WorkloadState::Kept && !run.findings.is_empty() => {
+                let found: Vec<&str> = run.findings.iter().map(|f| f.evidence.as_str()).collect();
+                let started = run.diagnosis.as_ref().map_or(String::new(), |d| {
+                    let origin = match &d.origin {
+                        crate::diagnose::Origin::TenirChange { .. } => "Tenir's own change",
+                        crate::diagnose::Origin::Platform => "the platform",
+                        crate::diagnose::Origin::Workload => "the workload",
+                        crate::diagnose::Origin::Reach { .. } => "the workload's reach",
+                        crate::diagnose::Origin::Outside { .. } => "something outside",
+                    };
+                    format!(". It started in {origin}: {}", d.because)
+                });
+                (
+                    WorkloadState::Unmet,
+                    format!("its last run, {}: {}{started}", run.job, found.join("; ")),
+                )
+            }
+            _ => (state, because),
+        };
+        views.insert(
+            w.clone(),
+            WorkloadView {
+                workload: w.to_string(),
+                state,
+                because,
+                card: card(&dir.workload, &names, on),
+                change: open.iter().find(|o| &o.workload == w).map(|o| o.change),
+                decisions: open_decisions,
+            },
+        );
+    }
+    for o in open.iter().filter(|o| ours(&o.workload)) {
+        if views.contains_key(&o.workload) {
+            continue;
+        }
+        views.insert(
+            o.workload.clone(),
+            WorkloadView {
+                workload: o.workload.to_string(),
+                state: WorkloadState::Proposed,
+                because: if o.drafted {
+                    format!("Tenir drafted it in #{}; nobody has accepted it", o.change)
+                } else {
+                    format!("Tenir is drafting it in #{}", o.change)
+                },
+                card: Vec::new(),
+                change: Some(o.change),
+                decisions: decisions(&o.workload),
+            },
+        );
+    }
+    let mut gone: Vec<WorkloadRef> = record
+        .changelog
+        .iter()
+        .filter(|((c, _), _)| c == cluster)
+        .flat_map(|(_, entry)| entry.workloads.iter().cloned())
+        .chain(
+            platform
+                .into_iter()
+                .flat_map(|p| p.workloads.iter().map(|w| w.workload.clone())),
+        )
+        .filter(|w| ours(w) && !views.contains_key(w))
+        .collect();
+    gone.sort();
+    gone.dedup();
+    for w in gone {
+        let because = if placed(&w).is_some() {
+            format!("its file is gone from the record: Tenir is taking it off {cluster}")
+        } else {
+            "its file is gone from the record".to_owned()
+        };
+        views.insert(
+            w.clone(),
+            WorkloadView {
+                workload: w.to_string(),
+                state: WorkloadState::Retired,
+                because,
+                card: Vec::new(),
+                change: None,
+                decisions: decisions(&w),
+            },
+        );
+    }
+    views.into_values().collect()
+}
+
+/// The platform's components, with the reasons they are there.
+pub fn component_views(
+    record: &tenir_record::Snapshot,
+    cluster: &tenir_record::Name,
+) -> Vec<ComponentView> {
+    record
+        .platforms
+        .get(cluster)
+        .map(|p| {
+            p.components
+                .iter()
+                .map(|c| ComponentView {
+                    name: c.name.to_string(),
+                    version: c.version.clone(),
+                    reason: c.reason.clone(),
+                    workloads: c.workloads.iter().map(ToString::to_string).collect(),
+                    pin: c.pin.as_ref().map(|pin| match &pin.until {
+                        Some(until) => format!("{} until {}", pin.version, text(until)),
+                        None => pin.version.clone(),
+                    }),
+                    changing: c.change.as_ref().map(|change| {
+                        let target = change
+                            .target
+                            .as_ref()
+                            .map(|t| format!(" to {t}"))
+                            .unwrap_or_default();
+                        format!(
+                            "{}{target}, at its step {} ({})",
+                            text(&change.phase),
+                            change.step,
+                            change.entry
+                        )
+                    }),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}

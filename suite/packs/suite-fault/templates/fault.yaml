@@ -1,0 +1,9 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: suite-fault
+  namespace: tenir-system
+data:
+  why: "The suite's fault: this step's check never passes."

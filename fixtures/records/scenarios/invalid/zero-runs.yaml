@@ -1,0 +1,6 @@
+# expect: runs | must be between 1 and 100
+kind: Scenario
+version: v1alpha1
+goal: Say hello
+runs: 0
+check: { exitCode: 0 }

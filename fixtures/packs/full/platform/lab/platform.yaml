@@ -1,0 +1,34 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: argo-cd
+    pack: argo-cd
+    version: v3.6.1
+    parameters:
+      recordRepository: https://github.com/acme/record.git
+    reason: The cluster has no GitOps engine.
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.0
+    parameters:
+      kindCluster: lab
+      routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
+      globalOwners: system:serviceaccount:ax-system:ax-server
+    reason: growth/release-notes runs as a task in a gVisor sandbox.
+    workloads: [growth/release-notes]
+  - name: tenir-workers
+    pack: worker-pool
+    version: v1.0.0
+    parameters: { size: 4, workerCpu: "1", workerMemory: 2Gi }
+    reason: growth/release-notes runs three at once.
+    workloads: [growth/release-notes]
+  - name: ax
+    pack: ax
+    version: 28c414720e32
+    parameters:
+      storageClass: standard
+      tenirImage: ghcr.io/tenir-dev/tenir:0.3.0
+    reason: Tasks are AX tasks.
+    workloads: [growth/release-notes]

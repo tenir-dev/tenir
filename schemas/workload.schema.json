@@ -1,0 +1,257 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Workload",
+  "type": "object",
+  "properties": {
+    "allocation": {
+      "description": "What one run may use, out of the team's allocation.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkloadAllocation"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "askFirst": {
+      "description": "What Tenir must ask the owner before changing.",
+      "type": "array",
+      "default": [
+        "image",
+        "model",
+        "tools",
+        "hosts",
+        "repositories"
+      ],
+      "items": {
+        "$ref": "#/$defs/AskFirst"
+      }
+    },
+    "image": {
+      "description": "The image. A declaration may name a tag; an accepted workload is\npinned by digest.",
+      "$ref": "#/$defs/ImageRef"
+    },
+    "kind": {
+      "$ref": "#/$defs/WorkloadKind"
+    },
+    "pass": {
+      "description": "How many runs of each scenario must pass, out of how many.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PassRule"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "reach": {
+      "$ref": "#/$defs/WorkloadReach",
+      "default": {}
+    },
+    "run": {
+      "$ref": "#/$defs/Run",
+      "default": {}
+    },
+    "team": {
+      "description": "The team that owns the workload. It names the directory:\n`workloads/<team>/<name>/`.",
+      "$ref": "#/$defs/Name"
+    },
+    "type": {
+      "$ref": "#/$defs/WorkloadType"
+    },
+    "version": {
+      "$ref": "#/$defs/Version"
+    },
+    "whileOpen": {
+      "description": "What runs while a decision about the workload is open.",
+      "$ref": "#/$defs/WhileOpen",
+      "default": "keep-last-version"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "version",
+    "type",
+    "team",
+    "image"
+  ],
+  "$defs": {
+    "AskFirst": {
+      "type": "string",
+      "enum": [
+        "image",
+        "model",
+        "tools",
+        "hosts",
+        "repositories"
+      ]
+    },
+    "Duration": {
+      "description": "A length of time such as 90s, 10m, 72h or 1h30m.",
+      "type": "string",
+      "pattern": "^([0-9]+[smhd])+$"
+    },
+    "GitUrl": {
+      "description": "An https:// Git address with no credentials in it.",
+      "type": "string",
+      "pattern": "^https://[^@/]+/.+$"
+    },
+    "Host": {
+      "description": "A host name such as api.github.com.",
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "ImageRef": {
+      "description": "A container image, pinned by digest once accepted: registry/repository@sha256:…",
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9._:/-]*[a-z0-9])?(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$"
+    },
+    "Name": {
+      "description": "Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.",
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "PassRule": {
+      "description": "How many runs must pass, out of how many, such as \"4 of 5\".",
+      "type": "string",
+      "pattern": "^[0-9]+ of [0-9]+$"
+    },
+    "Quantity": {
+      "description": "A Kubernetes quantity such as 4, 500m or 8Gi.",
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9]*\\.?[0-9]+(m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?$"
+        },
+        {
+          "type": "number",
+          "minimum": 0
+        }
+      ]
+    },
+    "Run": {
+      "type": "object",
+      "properties": {
+        "finishWithin": {
+          "description": "The deadline of one run.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "schedule": {
+          "description": "A five-field cron schedule. Without one, the workload runs on demand.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Schedule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Schedule": {
+      "description": "A five-field cron schedule, or @hourly, @daily, @weekly, @monthly or @yearly, in UTC.",
+      "type": "string"
+    },
+    "Version": {
+      "description": "The version of every record file. A change to the shape of a file after\nthe first tagged release comes with a new version and a migration note.",
+      "type": "string",
+      "enum": [
+        "v1alpha1"
+      ]
+    },
+    "WhileOpen": {
+      "oneOf": [
+        {
+          "description": "Keep the last accepted version running.",
+          "type": "string",
+          "const": "keep-last-version"
+        },
+        {
+          "description": "Run nothing until the decision is answered.",
+          "type": "string",
+          "const": "pause"
+        }
+      ]
+    },
+    "WorkloadAllocation": {
+      "type": "object",
+      "properties": {
+        "atOnce": {
+          "description": "How many runs may exist at once.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "cpu": {
+          "description": "CPU for one run.",
+          "$ref": "#/$defs/Quantity"
+        },
+        "memory": {
+          "description": "Memory for one run.",
+          "$ref": "#/$defs/Quantity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cpu",
+        "memory",
+        "atOnce"
+      ]
+    },
+    "WorkloadKind": {
+      "type": "string",
+      "enum": [
+        "Workload"
+      ]
+    },
+    "WorkloadReach": {
+      "type": "object",
+      "properties": {
+        "hosts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Host"
+          }
+        },
+        "model": {
+          "description": "The model credential, by name, out of those the charter gives the team.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GitUrl"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "WorkloadType": {
+      "description": "The kinds of workload. This release runs tasks only.",
+      "type": "string",
+      "enum": [
+        "task"
+      ]
+    }
+  }
+}

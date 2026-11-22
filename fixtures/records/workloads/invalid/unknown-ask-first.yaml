@@ -1,0 +1,7 @@
+# expect: askFirst[1] | unknown variant `colour`
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agent:1.0
+askFirst: [image, colour]

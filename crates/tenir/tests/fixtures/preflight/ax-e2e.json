@@ -1,0 +1,545 @@
+{
+  "collection": {
+    "server": {
+      "source": "GET /version",
+      "at": "2026-11-17T00:11:58.228358Z",
+      "value": {
+        "major": "1",
+        "minor": "37",
+        "gitVersion": "v1.37.0",
+        "platform": "linux/arm64"
+      }
+    },
+    "apiGroups": {
+      "source": "GET /apis",
+      "at": "2026-11-17T00:11:58.231328Z",
+      "value": [
+        {
+          "name": "apiregistration.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "apps",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "events.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "authentication.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "authorization.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "autoscaling",
+          "versions": [
+            "v2",
+            "v1"
+          ],
+          "preferred": "v2"
+        },
+        {
+          "name": "batch",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "certificates.k8s.io",
+          "versions": [
+            "v1",
+            "v1beta1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "networking.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "policy",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "rbac.authorization.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "storage.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "admissionregistration.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "apiextensions.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "scheduling.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "coordination.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "node.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "discovery.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "resource.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "flowcontrol.apiserver.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "storagemigration.k8s.io",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        },
+        {
+          "name": "ate.dev",
+          "versions": [
+            "v1"
+          ],
+          "preferred": "v1"
+        }
+      ]
+    },
+    "apiResources": [
+      {
+        "source": "GET /apis/certificates.k8s.io/v1",
+        "at": "2026-11-17T00:11:58.23325Z",
+        "value": {
+          "group": "certificates.k8s.io",
+          "version": "v1",
+          "resources": [
+            "certificatesigningrequests",
+            "clustertrustbundles",
+            "podcertificaterequests"
+          ]
+        }
+      },
+      {
+        "source": "GET /apis/certificates.k8s.io/v1beta1",
+        "at": "2026-11-17T00:11:58.234916Z",
+        "value": {
+          "group": "certificates.k8s.io",
+          "version": "v1beta1",
+          "resources": [
+            "clustertrustbundles",
+            "podcertificaterequests"
+          ]
+        }
+      }
+    ],
+    "nodes": {
+      "source": "GET /api/v1/nodes",
+      "at": "2026-11-17T00:11:58.241481Z",
+      "value": [
+        {
+          "name": "ax-e2e-control-plane",
+          "architecture": "arm64",
+          "kernel": "7.0.12-linuxkit",
+          "osImage": "Debian GNU/Linux 13 (trixie)",
+          "kubelet": "v1.37.0",
+          "containerRuntime": "containerd://2.3.4",
+          "providerId": "kind://docker/ax-e2e/ax-e2e-control-plane",
+          "roles": [
+            "control-plane"
+          ],
+          "schedulable": true,
+          "allocatableCpuMillis": 12000,
+          "allocatableMemoryBytes": 8319238144
+        }
+      ]
+    },
+    "podRequests": {
+      "source": "GET /api/v1/pods?fieldSelector=status.phase!=Succeeded,status.phase!=Failed",
+      "at": "2026-11-17T00:11:58.261626Z",
+      "value": {
+        "pods": 31,
+        "cpuMillis": 1750,
+        "memoryBytes": 2585788416
+      }
+    },
+    "storageClasses": {
+      "source": "GET /apis/storage.k8s.io/v1/storageclasses",
+      "at": "2026-11-17T00:11:58.265231Z",
+      "value": [
+        {
+          "name": "standard",
+          "provisioner": "rancher.io/local-path",
+          "default": true
+        }
+      ]
+    },
+    "namespaces": {
+      "source": "GET /api/v1/namespaces",
+      "at": "2026-11-17T00:11:58.268067Z",
+      "value": [
+        {
+          "name": "ate-system"
+        },
+        {
+          "name": "ax-system"
+        },
+        {
+          "name": "default"
+        },
+        {
+          "name": "kube-node-lease"
+        },
+        {
+          "name": "kube-public"
+        },
+        {
+          "name": "kube-system"
+        },
+        {
+          "name": "local-path-storage"
+        },
+        {
+          "name": "otel-system"
+        },
+        {
+          "name": "podcertificate-controller-system"
+        }
+      ]
+    },
+    "crds": {
+      "source": "GET /apis/apiextensions.k8s.io/v1/customresourcedefinitions (metadata only)",
+      "at": "2026-11-17T00:11:58.270371Z",
+      "value": [
+        "csidriverconfigs.ate.dev",
+        "sandboxconfigs.ate.dev",
+        "workerpools.ate.dev"
+      ]
+    },
+    "installed": [
+      {
+        "source": "GET /apis/apps/v1/namespaces/ate-system/{deployments,statefulsets,daemonsets}",
+        "at": "2026-11-17T00:11:58.280942Z",
+        "value": {
+          "namespace": "ate-system",
+          "exists": true,
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "ate-api-server",
+              "desired": 2,
+              "ready": 2,
+              "images": [
+                {
+                  "container": "objectstore-plugin",
+                  "reference": "ghcr.io/agent-substrate/substrate/objectstore-plugin:v1.0.0@sha256:485cf92b31fed761c53f478d17ed69bf552a2cd8e8cf3b24b98a3e06789ee274",
+                  "version": "v1.0.0"
+                },
+                {
+                  "container": "ate-api-server",
+                  "reference": "ghcr.io/agent-substrate/substrate/ateapi:v1.0.0@sha256:2f1ee444b126b6e3620045b61d2a87507fb0f889da0249656c474ab59dc2beaf",
+                  "version": "v1.0.0"
+                }
+              ]
+            },
+            {
+              "kind": "Deployment",
+              "name": "ate-controller",
+              "desired": 1,
+              "ready": 1,
+              "images": [
+                {
+                  "container": "ate-controller",
+                  "reference": "ghcr.io/agent-substrate/substrate/atecontroller:v1.0.0@sha256:44b3a127048e1da8c15dff35f65defe73f4e54ebb985bc020aa9bb0e6eb029b2",
+                  "version": "v1.0.0"
+                }
+              ]
+            },
+            {
+              "kind": "Deployment",
+              "name": "ate-idp-server",
+              "desired": 2,
+              "ready": 2,
+              "images": [
+                {
+                  "container": "ate-idp-server",
+                  "reference": "ghcr.io/agent-substrate/substrate/ate-idp-server:v1.0.0@sha256:9553c0e60a8ad8bbb1c54c59e59cf0d33a338bf4f883b6f806610dc407f49f7c",
+                  "version": "v1.0.0"
+                }
+              ]
+            },
+            {
+              "kind": "Deployment",
+              "name": "atenet-egress",
+              "desired": 1,
+              "ready": 1,
+              "images": [
+                {
+                  "container": "e2e-egress-upstream-roots",
+                  "reference": "ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.0@sha256:fc8e4c3ee9060a01153e4d4af571f3db294e60d536422e8a8c2996fa4a72bf8b",
+                  "version": "v1.0.0"
+                },
+                {
+                  "container": "sdsmint",
+                  "reference": "ghcr.io/agent-substrate/substrate/atenet:v1.0.0@sha256:04f7d93dc3fb3deda688137077226c12ce2da41cd4753adff708e3737dc59e20",
+                  "version": "v1.0.0"
+                },
+                {
+                  "container": "envoy",
+                  "reference": "ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.0@sha256:fc8e4c3ee9060a01153e4d4af571f3db294e60d536422e8a8c2996fa4a72bf8b",
+                  "version": "v1.0.0"
+                },
+                {
+                  "container": "ext-proc",
+                  "reference": "ghcr.io/agent-substrate/substrate/atenet:v1.0.0@sha256:04f7d93dc3fb3deda688137077226c12ce2da41cd4753adff708e3737dc59e20",
+                  "version": "v1.0.0"
+                }
+              ]
+            },
+            {
+              "kind": "Deployment",
+              "name": "atenet-router",
+              "desired": 1,
+              "ready": 1,
+              "images": [
+                {
+                  "container": "atenet-router",
+                  "reference": "ghcr.io/agent-substrate/substrate/atenet:v1.0.0@sha256:04f7d93dc3fb3deda688137077226c12ce2da41cd4753adff708e3737dc59e20",
+                  "version": "v1.0.0"
+                },
+                {
+                  "container": "envoy",
+                  "reference": "ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.0@sha256:fc8e4c3ee9060a01153e4d4af571f3db294e60d536422e8a8c2996fa4a72bf8b",
+                  "version": "v1.0.0"
+                }
+              ]
+            },
+            {
+              "kind": "Deployment",
+              "name": "k8s-credential-provider",
+              "desired": 1,
+              "ready": 1,
+              "images": [
+                {
+                  "container": "k8s-credential-provider",
+                  "reference": "ghcr.io/agent-substrate/substrate/kubernetes-secrets:v1.0.0@sha256:21d494e2461d920bb03a66a0cdf574835c7d2e019b7941acef675ecff5702344",
+                  "version": "v1.0.0"
+                }
+              ]
+            },
+            {
+              "kind": "Deployment",
+              "name": "rustfs",
+              "desired": 1,
+              "ready": 1,
+              "images": [
+                {
+                  "container": "rustfs",
+                  "reference": "rustfs/rustfs:1.0.3@sha256:9ca9559533b537d10482fe923288b676ad08f92a7069d9a17327fbae3cab688b",
+                  "version": "1.0.3"
+                }
+              ]
+            },
+            {
+              "kind": "StatefulSet",
+              "name": "postgres",
+              "desired": 1,
+              "ready": 1,
+              "images": [
+                {
+                  "container": "tls-reloader",
+                  "reference": "postgres:18-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15",
+                  "version": "18-alpine"
+                },
+                {
+                  "container": "postgres",
+                  "reference": "postgres:18-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15",
+                  "version": "18-alpine"
+                }
+              ]
+            },
+            {
+              "kind": "DaemonSet",
+              "name": "atelet",
+              "desired": 1,
+              "ready": 1,
+              "images": [
+                {
+                  "container": "objectstore-plugin",
+                  "reference": "ghcr.io/agent-substrate/substrate/objectstore-plugin:v1.0.0@sha256:485cf92b31fed761c53f478d17ed69bf552a2cd8e8cf3b24b98a3e06789ee274",
+                  "version": "v1.0.0"
+                },
+                {
+                  "container": "atelet",
+                  "reference": "ghcr.io/agent-substrate/substrate/atelet:v1.0.0@sha256:79abc69f982392adbcbc3332cd8191cf74ac3cd1f4a43c44e9c8a3ce16488b6e",
+                  "version": "v1.0.0"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "source": "GET /apis/apps/v1/namespaces/ax-system/{deployments,statefulsets,daemonsets}",
+        "at": "2026-11-17T00:11:58.288177Z",
+        "value": {
+          "namespace": "ax-system",
+          "exists": true,
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "ax-echo",
+              "desired": 1,
+              "ready": 1,
+              "images": [
+                {
+                  "container": "echo",
+                  "reference": "localhost:5001/ax-task-runner@sha256:68956f4f95d9570225f57ba03162d02fc0cb21863e6b50b6ba931568390c4140",
+                  "version": "sha256:68956f4f95d9570225f57ba03162d02fc0cb21863e6b50b6ba931568390c4140"
+                }
+              ]
+            },
+            {
+              "kind": "Deployment",
+              "name": "ax-server",
+              "desired": 1,
+              "ready": 1,
+              "images": [
+                {
+                  "container": "ax-server",
+                  "reference": "localhost:5001/ax-server@sha256:f5a9f2d3c83001954a5c63ccd96c8bfba7ff7713d742f1ba45fc98168fb23c67",
+                  "version": "sha256:f5a9f2d3c83001954a5c63ccd96c8bfba7ff7713d742f1ba45fc98168fb23c67"
+                }
+              ]
+            },
+            {
+              "kind": "Deployment",
+              "name": "ax-workers",
+              "desired": 4,
+              "ready": 4,
+              "images": [
+                {
+                  "container": "worker",
+                  "reference": "ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.0@sha256:f8987236c6256f58c4b2625e543b43f4ae4bdded6ee6821c03d966effb7c0f17",
+                  "version": "v1.0.0"
+                }
+              ]
+            },
+            {
+              "kind": "StatefulSet",
+              "name": "ax-postgres",
+              "desired": 1,
+              "ready": 1,
+              "images": [
+                {
+                  "container": "postgres",
+                  "reference": "postgres:17-alpine",
+                  "version": "17-alpine"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "source": "GET /apis/apps/v1/namespaces/argocd/{deployments,statefulsets,daemonsets}",
+        "at": "2026-11-17T00:11:58.29193Z",
+        "value": {
+          "namespace": "argocd",
+          "exists": false,
+          "workloads": []
+        }
+      },
+      {
+        "source": "GET /apis/apps/v1/namespaces/flux-system/{deployments,statefulsets,daemonsets}",
+        "at": "2026-11-17T00:11:58.29525Z",
+        "value": {
+          "namespace": "flux-system",
+          "exists": false,
+          "workloads": []
+        }
+      }
+    ]
+  },
+  "registry": {
+    "repository": "localhost:5001/tenir",
+    "image": "localhost:5001/tenir/tenir-probe:probe",
+    "credentials": {
+      "found": "none"
+    },
+    "anonymousPull": {
+      "outcome": "allowed",
+      "digest": "sha256:841b00e25b0835ce3c8f4e4022395e10452d5262b9b5222e1740fc4f67e58809"
+    },
+    "push": {
+      "outcome": "allowed",
+      "digest": "sha256:841b00e25b0835ce3c8f4e4022395e10452d5262b9b5222e1740fc4f67e58809"
+    }
+  }
+}

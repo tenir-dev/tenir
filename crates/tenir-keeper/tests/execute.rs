@@ -1,0 +1,1014 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use tempfile::TempDir;
+use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
+use tenir_githost::local::{GateFn, LocalHost};
+use tenir_githost::repo::Identity;
+use tenir_githost::{Files, Gate, GitHost};
+use tenir_keeper::execute::Checker;
+use tenir_keeper::plan::Inputs;
+use tenir_keeper::{GitDir, Keeper, Status, now};
+use tenir_packs::model::Step;
+use tenir_packs::{Index, Pack};
+use tenir_record::changelog::{CheckRecord, CheckResult, Outcome, StepResult};
+use tenir_record::platform::Component;
+use tenir_record::{Name, Snapshot};
+
+struct Applies;
+
+impl GitOpsEngine for Applies {
+    async fn applied(&self, _: &AppRef, revision: &str) -> Result<Applied, tenir_cluster::Error> {
+        Ok(Applied {
+            revision: Some(revision.to_owned()),
+            synced: true,
+            healthy: true,
+            message: None,
+        })
+    }
+}
+
+/// Passes every check but the one step named, as `component/step`.
+struct Checks(Option<&'static str>);
+
+impl Checker for Checks {
+    async fn check(
+        &self,
+        _: &Name,
+        component: &Component,
+        _: &Pack,
+        step: &Step,
+    ) -> Vec<CheckRecord> {
+        let failing = self.0 == Some(format!("{}/{}", component.name, step.id).as_str());
+        vec![CheckRecord {
+            name: format!("{}-ready", step.id),
+            result: if failing {
+                CheckResult::Failed
+            } else {
+                CheckResult::Passed
+            },
+            at: now(),
+            evidence: if failing {
+                "the pods are not ready".into()
+            } else {
+                "ready".into()
+            },
+        }]
+    }
+}
+
+fn tree() -> Files {
+    fn walk(root: &Path, dir: &Path, out: &mut Files) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(relative, Some(std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/lab");
+    let mut files = BTreeMap::new();
+    walk(&root, &root, &mut files);
+    files
+}
+
+fn identity() -> Identity {
+    Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    }
+}
+
+fn inputs() -> Inputs {
+    Inputs {
+        keeper_image: "ghcr.io/tenir-dev/tenir:0.3.0".into(),
+        keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
+        record_repository: "https://github.com/acme/record.git".into(),
+        kind_cluster: None,
+        default_storage_class: Some("standard".into()),
+        gitops_present: true,
+        today: None,
+        also: Vec::new(),
+    }
+}
+
+fn gate(passes: bool) -> Box<GateFn> {
+    Box::new(move |_| if passes { Gate::Passed } else { Gate::Pending })
+}
+
+fn keeper(
+    host: LocalHost,
+    failing: Option<&'static str>,
+) -> Keeper<LocalHost, GitDir, Applies, Checks> {
+    let source = GitDir(host.repository().to_owned());
+    Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with(Applies, Checks(failing), inputs())
+}
+
+async fn main_record(host: &LocalHost) -> Snapshot {
+    let head = host.head().await.unwrap();
+    let (snapshot, errors) = Snapshot::from_git(host.repository(), &head.0).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    snapshot
+}
+
+/// Ticks until the keeper has nothing to do, and returns every status.
+async fn until_settled<H, S, G, C>(keeper: &Keeper<H, S, G, C>) -> Vec<Status>
+where
+    H: GitHost + Sync,
+    S: tenir_keeper::RecordSource + Sync,
+    G: GitOpsEngine + Sync,
+    C: Checker + Sync,
+{
+    let mut seen = Vec::new();
+    for _ in 0..30 {
+        let status = keeper.tick().await;
+        let done = matches!(
+            status,
+            Status::Idle { .. } | Status::HeldBack { .. } | Status::Failed { .. }
+        );
+        seen.push(status);
+        if done {
+            return seen;
+        }
+    }
+    panic!("the keeper did not settle: {seen:#?}");
+}
+
+#[tokio::test]
+async fn builds_the_worker_pool_and_ax_step_by_step() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let keeper = keeper(host, None);
+    let seen = until_settled(&keeper).await;
+    assert!(
+        matches!(seen.last(), Some(Status::Idle { .. })),
+        "{seen:#?}"
+    );
+    let opened: Vec<String> = seen
+        .iter()
+        .filter_map(|s| match s {
+            Status::Opened { title, .. } => Some(title.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        opened,
+        [
+            "Install tenir-workers v1.0.0: the pool step",
+            "Install tenir-workers v1.0.0: done",
+            "Install ax 28c414720e32: the database step",
+            "Install ax 28c414720e32: the server step",
+            "Install ax 28c414720e32: done",
+        ]
+    );
+    let record = main_record(&keeper.host).await;
+    let lab = Name::new("lab").unwrap();
+    let platform = &record.platforms[&lab];
+    for name in ["agent-substrate", "tenir-workers", "ax"] {
+        let component = platform.component(name).unwrap_or_else(|| panic!("{name}"));
+        assert!(component.change.is_none(), "{name} is done");
+    }
+    let ax = record
+        .changelog
+        .iter()
+        .find(|((_, id), _)| id.as_str().starts_with("install-ax"))
+        .map(|(_, e)| e)
+        .unwrap();
+    assert_eq!(ax.outcome, Some(Outcome::Done));
+    assert!(
+        ax.steps
+            .iter()
+            .all(|s| s.result == Some(StepResult::Passed) && !s.checks.is_empty())
+    );
+    assert!(
+        record
+            .files
+            .contains_key("platform/lab/system/ax/server.yaml")
+    );
+    let mismatches = tenir_packs::render::check(
+        &record,
+        &Index::builtin().unwrap(),
+        &tenir_packs::render::ArgoCd,
+    );
+    assert!(
+        mismatches.is_empty(),
+        "the gate's render check holds: {mismatches:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_check_undoes_the_install_and_asks_ops() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let keeper = keeper(host, Some("ax/database"));
+    let seen = until_settled(&keeper).await;
+    assert!(
+        seen.iter().any(|s| matches!(s, Status::Opened { title, .. } if title.ends_with("the database step failed its checks"))),
+        "{seen:#?}"
+    );
+    let record = main_record(&keeper.host).await;
+    let lab = Name::new("lab").unwrap();
+    assert!(
+        record.platforms[&lab].component("ax").is_none(),
+        "AX is undone"
+    );
+    assert!(
+        !record
+            .files
+            .keys()
+            .any(|p| p.starts_with("platform/lab/system/ax/"))
+    );
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.cause == "check/ax/28c414720e32/database")
+        .expect("a decision for ops");
+    assert!(
+        decision.question.contains("the pods are not ready"),
+        "{}",
+        decision.question
+    );
+    let again = keeper.tick().await;
+    assert!(
+        matches!(again, Status::Idle { .. }),
+        "AX waits for the decision: {again:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_declined_change_is_not_opened_again() {
+    let dir = TempDir::new().unwrap();
+    let changelog_only: Box<GateFn> = Box::new(|input| {
+        if input.paths.iter().all(|p| p.starts_with("changelog/")) {
+            Gate::Passed
+        } else {
+            Gate::Pending
+        }
+    });
+    let host = LocalHost::create(
+        dir.path(),
+        &tree(),
+        "tenir[bot]",
+        identity(),
+        changelog_only,
+    )
+    .unwrap();
+    let keeper = keeper(host, None);
+    let Status::Opened { change, .. } = keeper.tick().await else {
+        panic!("the first step opens");
+    };
+    let opened = keeper
+        .host
+        .find_change("tenir/install-tenir-workers-v1-0-0-pool")
+        .await
+        .unwrap()
+        .expect("the change");
+    assert_eq!(opened.change.number, change);
+    keeper.host.close(&opened.change).unwrap();
+    assert!(matches!(keeper.tick().await, Status::Declined { .. }));
+    let merged = keeper.tick().await;
+    assert!(matches!(merged, Status::Merged { .. }), "{merged:?}");
+    let record = main_record(&keeper.host).await;
+    let lab = Name::new("lab").unwrap();
+    let entry = &record.changelog[&(
+        lab.clone(),
+        tenir_record::Id::new("install-tenir-workers-v1-0-0").unwrap(),
+    )];
+    assert_eq!(entry.outcome, Some(Outcome::Declined));
+    assert_eq!(entry.steps[0].result, Some(StepResult::Declined));
+    assert!(record.platforms[&lab].component("tenir-workers").is_none());
+    let next = keeper.tick().await;
+    assert!(
+        matches!(&next, Status::Opened { title, .. } if title.starts_with("Install ax")),
+        "the planner moves past the declined change: {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_between_two_steps_carries_on() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let first = keeper(host, None);
+    assert!(matches!(first.tick().await, Status::Opened { .. }));
+    assert!(matches!(first.tick().await, Status::Merged { .. }));
+    drop(first);
+    let again = LocalHost::open(dir.path(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let restarted = keeper(again, None);
+    let seen = until_settled(&restarted).await;
+    assert!(
+        matches!(seen.last(), Some(Status::Idle { .. })),
+        "{seen:#?}"
+    );
+    let record = main_record(&restarted.host).await;
+    assert!(
+        record.platforms[&Name::new("lab").unwrap()]
+            .component("ax")
+            .is_some()
+    );
+}
+
+/// Passes every check, and finds `found` where Agent Substrate would go.
+struct Surveys(tenir_keeper::adopt::Found);
+
+impl Checker for Surveys {
+    async fn check(&self, _: &Name, _: &Component, _: &Pack, step: &Step) -> Vec<CheckRecord> {
+        vec![CheckRecord {
+            name: format!("{}-ready", step.id),
+            result: CheckResult::Passed,
+            at: now(),
+            evidence: "ready".into(),
+        }]
+    }
+    async fn survey(
+        &self,
+        _: &Name,
+        component: &Component,
+        _: &Pack,
+    ) -> tenir_keeper::adopt::Found {
+        if component.pack.as_str() == "agent-substrate" {
+            self.0.clone()
+        } else {
+            tenir_keeper::adopt::Found::Nothing
+        }
+    }
+}
+
+/// The lab tree before anything is installed.
+fn empty_platform() -> Files {
+    let mut files = tree();
+    let path = "platform/lab/platform.yaml".to_owned();
+    let text = String::from_utf8(files[&path].clone().unwrap()).unwrap();
+    let head = text.split("components:").next().unwrap();
+    files.insert(path, Some(format!("{head}components: []\n").into_bytes()));
+    files
+}
+
+#[tokio::test]
+async fn a_substrate_at_the_pinned_release_is_adopted_not_installed() {
+    let dir = TempDir::new().unwrap();
+    let host = LocalHost::create(
+        dir.path(),
+        &empty_platform(),
+        "tenir[bot]",
+        identity(),
+        gate(true),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let evidence = vec![CheckRecord {
+        name: "api-server".into(),
+        result: CheckResult::Passed,
+        at: now(),
+        evidence: "Deployment ate-system/ate-api-server: 2 of 2 ready".into(),
+    }];
+    let keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with(
+        Applies,
+        Surveys(tenir_keeper::adopt::Found::Adoptable { evidence }),
+        inputs(),
+    );
+    let seen = until_settled(&keeper).await;
+    let opened: Vec<String> = seen
+        .iter()
+        .filter_map(|s| match s {
+            Status::Opened { title, .. } => Some(title.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened[0], "Adopt agent-substrate v1.0.0: found at adoption");
+    assert!(
+        !opened
+            .iter()
+            .any(|t| t.starts_with("Install agent-substrate")),
+        "{opened:#?}"
+    );
+    assert!(
+        opened.iter().any(|t| t == "Install ax 28c414720e32: done"),
+        "{opened:#?}"
+    );
+    let record = main_record(&keeper.host).await;
+    let lab = Name::new("lab").unwrap();
+    let substrate = record.platforms[&lab].component("agent-substrate").unwrap();
+    assert_eq!(substrate.reason, "found at adoption");
+    let entry = record
+        .changelog
+        .iter()
+        .find(|((_, id), _)| id.as_str().starts_with("adopt-agent-substrate"))
+        .map(|(_, e)| e)
+        .unwrap();
+    assert_eq!(entry.outcome, Some(Outcome::Done));
+    assert_eq!(entry.steps[0].checks[0].name, "api-server");
+}
+
+#[tokio::test]
+async fn anything_else_found_is_reported_and_tenir_stops() {
+    let dir = TempDir::new().unwrap();
+    let host = LocalHost::create(
+        dir.path(),
+        &empty_platform(),
+        "tenir[bot]",
+        identity(),
+        gate(true),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let difference =
+        "Agent Substrate v1.0.1 runs in ate-system, and this release's pack pins v1.0.0".to_owned();
+    let keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with(
+        Applies,
+        Surveys(tenir_keeper::adopt::Found::Foreign {
+            difference: difference.clone(),
+        }),
+        inputs(),
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            keeper.tick().await,
+            Status::Foreign {
+                component: "agent-substrate".into(),
+                difference: difference.clone()
+            }
+        );
+    }
+    assert!(
+        keeper
+            .host
+            .find_change("tenir/install-agent-substrate-v1-0-0-installer-access")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// An engine that proposes one patch to AX's PostgreSQL, which renders
+/// when it is `true`.
+struct Patcher(bool);
+
+impl tenir_engine::Engine for Patcher {
+    fn run<'a>(
+        &'a self,
+        job: &'a tenir_engine::Job,
+        _limits: tenir_engine::Limits,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<tenir_engine::Output>, tenir_engine::Error>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        use tenir_engine::jobs::{PatchOperation, PatchProposal};
+        Box::pin(async move {
+            Ok(match job {
+                tenir_engine::Job::ProposePatch(_) => {
+                    Some(tenir_engine::Output::ProposePatch(PatchProposal {
+                        target: "ax/StatefulSet/ax-postgres".into(),
+                        reason: "the database needs more time to start on this cluster".into(),
+                        patch: vec![PatchOperation {
+                            op: "add".into(),
+                            path: if self.0 {
+                                "/metadata/annotations".into()
+                            } else {
+                                "/metadata/nowhere/at-all".into()
+                            },
+                            value: Some("{\"tenir.dev/patched\": \"slow-start\"}".into()),
+                        }],
+                    }))
+                }
+                _ => None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_failed_step_brings_the_engine_s_patch_for_ops_to_review() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let mut keeper = keeper(host, Some("ax/database"));
+    keeper.engine = std::sync::Arc::new(Patcher(true));
+    let seen = until_settled(&keeper).await;
+    let proposed: Vec<String> = keeper
+        .host
+        .all_open_changes()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.title)
+        .collect();
+    assert_eq!(
+        proposed,
+        ["A patch for ops to review: ax's database step"],
+        "it waits for ops: {seen:#?}"
+    );
+    let change = keeper
+        .host
+        .find_change("tenir/propose/ax-database")
+        .await
+        .unwrap()
+        .expect("the proposal");
+    assert_eq!(
+        change.state,
+        tenir_githost::State::Open,
+        "Tenir does not merge it"
+    );
+    let record = main_record(&keeper.host).await;
+    assert!(
+        !record
+            .files
+            .contains_key("platform/lab/patches/ax-database.yaml"),
+        "main has no patch until ops merge it"
+    );
+}
+
+#[tokio::test]
+async fn a_patch_that_does_not_render_is_dropped_and_the_keeper_goes_on() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let mut keeper = keeper(host, Some("ax/database"));
+    keeper.engine = std::sync::Arc::new(Patcher(false));
+    let seen = until_settled(&keeper).await;
+    assert!(
+        matches!(seen.last(), Some(Status::Idle { .. })),
+        "{seen:#?}"
+    );
+    assert!(
+        seen.iter().any(|s| matches!(s, Status::Opened { title, .. } if title.ends_with("the database step failed its checks"))),
+        "{seen:#?}"
+    );
+    assert!(keeper.host.all_open_changes().await.unwrap().is_empty());
+}
+
+/// Pushes `branch` to the bare repository with one commit on main and no
+/// pull request, as a keeper stopped between the push and the pull request
+/// leaves it.
+fn orphan(bare: &Path, branch: &str) {
+    let work = TempDir::new().unwrap();
+    let run = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=tenir",
+                "-c",
+                "user.email=tenir@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(work.path(), &["clone", "-q", bare.to_str().unwrap(), "w"]);
+    let w = work.path().join("w");
+    std::fs::write(w.join("left-behind.txt"), "a push cut short\n").unwrap();
+    run(&w, &["add", "-A"]);
+    run(&w, &["commit", "-qm", "cut short"]);
+    run(
+        &w,
+        &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+    );
+}
+
+/// A branch that a stop between the push and the pull request left is
+/// removed, and the change opens.
+#[tokio::test]
+async fn a_branch_left_without_a_pull_request_does_not_stop_the_change() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate(false)).unwrap();
+    orphan(host.repository(), "tenir/install-tenir-workers-v1-0-0-pool");
+    let keeper = keeper(host, None);
+    let opened = keeper.tick().await;
+    assert!(
+        matches!(&opened, Status::Opened { title, .. } if title == "Install tenir-workers v1.0.0: the pool step"),
+        "{opened:?}"
+    );
+    let change = keeper
+        .host
+        .find_change("tenir/install-tenir-workers-v1-0-0-pool")
+        .await
+        .unwrap()
+        .expect("its pull request");
+    assert_eq!(
+        change
+            .paths
+            .iter()
+            .filter(|p| *p == "left-behind.txt")
+            .count(),
+        0,
+        "the change holds its own files: {:?}",
+        change.paths
+    );
+}
+
+/// A later step that a person closed without a merge stays closed: Tenir
+/// does not push it again.
+#[tokio::test]
+async fn a_later_step_a_person_closed_stays_closed() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = TempDir::new().unwrap();
+    let passes = Arc::new(AtomicBool::new(true));
+    let gate: Box<GateFn> = {
+        let passes = passes.clone();
+        Box::new(move |_| {
+            if passes.load(Ordering::SeqCst) {
+                Gate::Passed
+            } else {
+                Gate::Pending
+            }
+        })
+    };
+    let host = LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate).unwrap();
+    let keeper = keeper(host, None);
+    assert!(matches!(keeper.tick().await, Status::Opened { .. }));
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    passes.store(false, Ordering::SeqCst);
+    let next = keeper.tick().await;
+    assert!(
+        matches!(&next, Status::Opened { title, .. } if title == "Install tenir-workers v1.0.0: done"),
+        "{next:?}"
+    );
+    let done = keeper
+        .host
+        .find_change("tenir/install-tenir-workers-v1-0-0-done")
+        .await
+        .unwrap()
+        .expect("the later step");
+    keeper.host.close(&done.change).unwrap();
+    for _ in 0..3 {
+        let status = keeper.tick().await;
+        assert!(
+            matches!(&status, Status::Declined { title } if title == "Install tenir-workers v1.0.0: done"),
+            "{status:?}"
+        );
+    }
+    let again = keeper
+        .host
+        .find_change("tenir/install-tenir-workers-v1-0-0-done")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.change.number, done.change.number, "not opened again");
+}
+
+/// Writes ops' answer into the decision about `cause` on main.
+async fn answer(host: &LocalHost, cause: &str, option: &str) {
+    let record = main_record(host).await;
+    let (id, _) = record
+        .decisions
+        .iter()
+        .find(|(_, d)| d.cause == cause)
+        .unwrap_or_else(|| panic!("a decision about {cause}"));
+    let path = format!("decisions/{id}.yaml");
+    let text = String::from_utf8(record.files[&path].clone()).unwrap();
+    let work = TempDir::new().unwrap();
+    let run = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=ops", "-c", "user.email=ops@example.test"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(
+        work.path(),
+        &["clone", "-q", host.repository().to_str().unwrap(), "w"],
+    );
+    let w = work.path().join("w");
+    std::fs::write(
+        w.join(&path),
+        format!(
+            "{text}answer: {{ option: {option}, by: avery, at: {} }}\n",
+            now()
+        ),
+    )
+    .unwrap();
+    run(&w, &["commit", "-qam", "ops answer"]);
+    run(&w, &["push", "-q", "origin", "HEAD:main"]);
+}
+
+/// Ops who leave a failed install out for now see it left out; ops who
+/// ask for a retry see the install again.
+#[tokio::test]
+async fn ops_leave_a_failed_install_out_or_retry_it() {
+    for (option, again) in [("leave", false), ("retry", true)] {
+        let dir = TempDir::new().unwrap();
+        let host =
+            LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate(true)).unwrap();
+        let keeper = keeper(host, Some("ax/database"));
+        until_settled(&keeper).await;
+        let cause = main_record(&keeper.host)
+            .await
+            .decisions
+            .values()
+            .find(|d| d.cause.starts_with("check/ax/"))
+            .expect("a decision for ops")
+            .cause
+            .clone();
+        answer(&keeper.host, &cause, option).await;
+        let mut installs = Vec::new();
+        for _ in 0..3 {
+            if let Status::Opened { title, .. } = keeper.tick().await {
+                installs.push(title);
+            }
+        }
+        assert_eq!(
+            installs.iter().any(|t| t.starts_with("Install ax")),
+            again,
+            "{option}: {installs:?}"
+        );
+    }
+}
+
+/// The built tree, with no workload left: its components are removed.
+fn built_without_workloads() -> Files {
+    fn walk(root: &Path, dir: &Path, out: &mut Files) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(relative, Some(std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/built");
+    let mut files = BTreeMap::new();
+    walk(&root, &root, &mut files);
+    files.retain(|path, _| !path.starts_with("workloads/"));
+    files
+}
+
+/// Fails the step named, as `component/step`, the first `times` it is
+/// checked, and passes it after.
+struct FailsAtFirst {
+    step: &'static str,
+    times: std::sync::Mutex<u32>,
+}
+
+impl Checker for FailsAtFirst {
+    async fn check(
+        &self,
+        _: &Name,
+        component: &Component,
+        _: &Pack,
+        step: &Step,
+    ) -> Vec<CheckRecord> {
+        let mut left = self.times.lock().unwrap();
+        let failing = self.step == format!("{}/{}", component.name, step.id) && *left > 0;
+        if failing {
+            *left -= 1;
+        }
+        vec![CheckRecord {
+            name: format!("{}-ready", step.id),
+            result: if failing {
+                CheckResult::Failed
+            } else {
+                CheckResult::Passed
+            },
+            at: now(),
+            evidence: if failing {
+                "the pods are not gone".into()
+            } else {
+                "gone".into()
+            },
+        }]
+    }
+}
+
+/// A failed step whose undo leaves platform.yaml as it is still reaches
+/// ops: its change merges before the change goes on, even when the step
+/// would pass when checked again.
+#[tokio::test]
+async fn a_failed_step_that_leaves_the_platform_as_it_is_reaches_ops() {
+    let dir = TempDir::new().unwrap();
+    let host = LocalHost::create(
+        dir.path(),
+        &built_without_workloads(),
+        "tenir[bot]",
+        identity(),
+        gate(true),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with(
+        Applies,
+        FailsAtFirst {
+            step: "ax/remove",
+            times: std::sync::Mutex::new(1),
+        },
+        inputs(),
+    );
+    let seen = until_settled(&keeper).await;
+    let titles: Vec<&str> = seen
+        .iter()
+        .filter_map(|s| match s {
+            Status::Opened { title, .. } => Some(title.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        titles
+            .iter()
+            .any(|t| t.ends_with("the remove step failed its checks")),
+        "{seen:#?}"
+    );
+    assert!(
+        !titles
+            .iter()
+            .any(|t| t.starts_with("Remove ax") && t.ends_with(": done")),
+        "the removal does not go on past its failure: {seen:#?}"
+    );
+    assert!(
+        keeper.host.all_open_changes().await.unwrap().is_empty(),
+        "nothing is left open: {seen:#?}"
+    );
+    let record = main_record(&keeper.host).await;
+    assert!(
+        record
+            .decisions
+            .values()
+            .any(|d| d.cause.starts_with("check/ax/") && d.is_open()),
+        "ops have the decision"
+    );
+}
+
+/// The engine never reports the head applied and healthy.
+struct NeverHealthy;
+
+impl GitOpsEngine for NeverHealthy {
+    async fn applied(&self, _: &AppRef, revision: &str) -> Result<Applied, tenir_cluster::Error> {
+        Ok(Applied {
+            revision: Some(revision.to_owned()),
+            synced: true,
+            healthy: false,
+            message: Some("Deployment tenir-workers is Progressing".into()),
+        })
+    }
+}
+
+/// A step whose objects never become healthy fails its checks once its
+/// time is up, and is undone, with a decision for ops.
+#[tokio::test]
+async fn a_step_whose_objects_stay_unhealthy_fails_when_its_time_is_up() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let mut keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with(NeverHealthy, Checks(None), inputs());
+    // Within its time, it waits.
+    assert!(matches!(keeper.tick().await, Status::Opened { .. }));
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    let waiting = keeper.tick().await;
+    assert!(
+        matches!(&waiting, Status::Applying { why, .. } if why.contains("Progressing")),
+        "{waiting:?}"
+    );
+    // Its time is up.
+    keeper.apply_within = std::time::Duration::ZERO;
+    let failed = keeper.tick().await;
+    assert!(
+        matches!(&failed, Status::Opened { title, .. } if title == "Install tenir-workers v1.0.0: the pool step failed its checks"),
+        "{failed:?}"
+    );
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    let record = main_record(&keeper.host).await;
+    let lab = Name::new("lab").unwrap();
+    assert!(
+        record.platforms[&lab].component("tenir-workers").is_none(),
+        "the install is undone"
+    );
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.cause.starts_with("check/tenir-workers/"))
+        .expect("a decision for ops");
+    assert!(
+        decision.question.contains("did not report")
+            && decision.question.contains("synced and healthy within 0m"),
+        "{}",
+        decision.question
+    );
+}
+
+/// A revert goes back to where the change began, though something else
+/// landed on main before its step was checked, and reverts only what the
+/// change moved.
+#[tokio::test]
+async fn a_revert_goes_back_to_where_the_change_began() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let keeper = keeper(host, None);
+    assert!(matches!(keeper.tick().await, Status::Opened { .. }));
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    // Something else lands on main before the step is checked.
+    let work = TempDir::new().unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=ops", "-c", "user.email=ops@example.test"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            keeper.host.repository().to_str().unwrap(),
+            "w",
+        ],
+    );
+    let w = work.path().join("w");
+    std::fs::write(w.join("README.md"), "the lab\n").unwrap();
+    git(&w, &["add", "-A"]);
+    git(&w, &["commit", "-qm", "a note"]);
+    git(&w, &["push", "-q", "origin", "HEAD:main"]);
+    until_settled(&keeper).await;
+    let record = main_record(&keeper.host).await;
+    let lab = Name::new("lab").unwrap();
+    assert!(record.platforms[&lab].component("ax").is_some());
+    let source = GitDir(keeper.host.repository().to_owned());
+    let reverted =
+        tenir_keeper::execute::reverting(&source, &record, &lab, "install-tenir-workers-v1-0-0")
+            .await
+            .unwrap()
+            .expect("a revert");
+    assert!(
+        reverted.component("tenir-workers").is_none(),
+        "the install's revert takes the component out: {reverted:#?}"
+    );
+    assert!(
+        reverted.component("ax").is_some(),
+        "and leaves what came after it"
+    );
+}

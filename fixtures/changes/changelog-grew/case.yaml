@@ -1,0 +1,4 @@
+base: lab
+expect:
+  - changelog lab/20261120t070003-build grew
+  - changelog lab/20261121t030000-patch added

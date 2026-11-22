@@ -1,0 +1,3 @@
+base: lab
+expect:
+  - "changelog lab/20261120t070003-build rewritten: steps[0].checks, steps[0].result"

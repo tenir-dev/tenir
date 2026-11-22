@@ -1,0 +1,20 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.3.0
+components:
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.1
+    parameters:
+      routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
+      globalOwners: system:serviceaccount:ax-system:ax-server
+      snapshotBucket: ate-snapshots-2
+    reason: Tasks run in gVisor sandboxes on Agent Substrate.
+    workloads: [growth/release-notes]
+    change: { phase: upgrade, target: v1.0.2, step: api-server, entry: 20261201t090000-upgrade-substrate }
+  - name: ax
+    pack: ax
+    version: 68877621f9e2
+    reason: Tasks are AX tasks.
+    workloads: [growth/release-notes]

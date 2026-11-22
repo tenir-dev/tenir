@@ -1,0 +1,3 @@
+base: lab
+expect:
+  - workload growth/summarizer declared

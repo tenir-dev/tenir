@@ -1,0 +1,11 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: tenir-workers
+    pack: worker-pool
+    version: v1.0.0
+    parameters: { size: 4, workerCpu: "1", workerMemory: 2Gi }
+    reason: growth/release-notes runs three at once.
+    workloads: [growth/release-notes]

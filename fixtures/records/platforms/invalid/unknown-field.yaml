@@ -1,0 +1,11 @@
+# expect: components[0].image | unknown field `image`
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.1.0
+components:
+  - name: ax
+    pack: ax
+    version: 68877621f9e2
+    reason: Tasks are AX tasks.
+    image: ghcr.io/tenir-dev/tenir-packs/ax-server:latest

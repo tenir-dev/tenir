@@ -1,0 +1,5 @@
+# expect: check.exitCode | 300
+kind: Scenario
+version: v1alpha1
+goal: Say hello
+check: { exitCode: 300 }

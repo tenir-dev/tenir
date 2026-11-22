@@ -1,0 +1,652 @@
+# The `tenir` command line
+
+This page lists every `tenir` command, in the order `tenir --help` gives them, with its purpose, its usage line, its flags and one example. It is for anyone who runs Tenir by hand: ops setting up a cluster, a team declaring a workload, or someone reading what the gate runs.
+
+The text here follows `tenir <command> --help` for Tenir 0.4.0. When the two differ, `--help` is right for the binary you have.
+
+## Overview
+
+| Command | What it does | Who may use it | Where it acts |
+| --- | --- | --- | --- |
+| [`accept`](#tenir-accept) | Approves and merges a drafted workload's pull request | The workload's team | GitHub, in your name |
+| [`decide`](#tenir-decide) | Answers a decision | The crew that owns the decision | GitHub, in your name |
+| [`declare`](#tenir-declare) | Declares an image as a team's workload | The team | GitHub, in your name |
+| [`follows`](#tenir-follows) | Prints the release the gate judges a change with | Anyone; the gate's workflow runs it | A local clone of the record |
+| [`starts`](#tenir-starts) | Prints the commit each change under way began from | Anyone; the gate's workflow runs it | A local clone of the record |
+| [`init`](#tenir-init) | Writes the starting files of a record repository | Ops | A local directory |
+| [`install`](#tenir-install) | Prints the bootstrap manifests, or how to remove Tenir | Ops | Prints only |
+| [`hold`](#tenir-hold) | Stops every change Tenir makes to a cluster | Ops only | GitHub, in your name |
+| [`keeper`](#tenir-keeper) | Runs the keeper | The keeper's Deployment | Inside the cluster |
+| [`pin`](#tenir-pin) | Keeps a component at a version | Ops only | GitHub, in your name |
+| [`preflight`](#tenir-preflight) | Judges what a cluster offers against what every pack needs | Ops | Reads the cluster |
+| [`release`](#tenir-release) | Lets Tenir change a held cluster again | Ops only | GitHub, in your name |
+| [`render`](#tenir-render) | Renders a cluster's generated tree from a record | Anyone | A local clone of the record |
+| [`retire`](#tenir-retire) | Retires a workload | The workload's team | GitHub, in your name |
+| [`login`](#tenir-login) | Signs you in through the `tenir` GitHub App | Anyone | GitHub |
+| [`logout`](#tenir-logout) | Removes the sign-in this machine keeps | Anyone | This machine |
+| [`whoami`](#tenir-whoami) | Says who this machine is signed in as | Anyone | This machine |
+| [`run`](#tenir-run) | Starts a run of a workload | Whoever can port-forward to the keeper | Through the keeper |
+| [`runs`](#tenir-runs) | Lists a workload's recent runs | Whoever can port-forward to the keeper | Through the keeper |
+| [`status`](#tenir-status) | Shows the platform, or one workload | Whoever can port-forward to the keeper | Through the keeper |
+| [`verify`](#tenir-verify) | Checks a change against the charter: the gate | Anyone; the gate's workflow runs it | A local clone of the record |
+| [`wrap`](#tenir-wrap) | Appends the runner layer to an image and pushes it | The keeper's wrap Job | A registry |
+| [`check-wrap`](#tenir-check-wrap) | Checks a wrapped image against its original | Anyone | A registry |
+| [`help`](#tenir-help) | Prints help | Anyone | Prints only |
+
+For the commands that act in your name, "Who may use it" is what the charter allows: the CLI asks the charter before it opens anything, and the gate checks the same rules again on the pull request, so a command run by someone the charter does not name is refused. For the others, the column says who they are for; the charter does not govern them.
+
+`tenir` with no command prints its version, as `tenir --version` does:
+
+```console
+$ tenir --version
+tenir 0.4.0
+```
+
+A command that fails prints `tenir: <why>` and exits with status 2. Some commands also use status 1, as their sections say.
+
+## Acting in your name
+
+`accept`, `decide`, `declare`, `hold`, `pin`, `release` and `retire` change the record. Each one opens a pull request in your name on the record repository, through GitHub's API, and the gate judges it like any other. Tenir merges only its own pull requests, so you merge yours once the gate has passed; `accept` is the one that merges for you.
+
+They share these flags:
+
+| Flag | Meaning |
+| --- | --- |
+| `--repo <REPO>` | The record repository on GitHub, as `owner/name`. Env: `TENIR_RECORD_REPOSITORY`. |
+| `--as <LOGIN>` | Who you are, on a record on this machine, or with a token set on purpose for automation. Otherwise, the person `tenir login` signed in. |
+| `--token <TOKEN>` | A GitHub token set on purpose, for automation, with `--as`. Env: `TENIR_GITHUB_TOKEN`. |
+| `--api <API>` | GitHub's API. Default: `https://api.github.com`. |
+| `--local <DIR>` | A record repository on this machine, as Tenir's local Git host keeps it for the test suite, instead of one on GitHub. It cannot be combined with `--repo`. |
+
+Without `--token`, these commands use the sign-in that [`tenir login`](#tenir-login) keeps. Set the repository once for a shell:
+
+```bash
+export TENIR_RECORD_REPOSITORY=acme/record
+```
+
+## Through the keeper
+
+`run`, `runs` and `status` talk to the keeper's HTTP endpoints, which listen on port 8080 inside the cluster. Reach them with a port-forward, and leave it running while you use the commands:
+
+```bash
+kubectl --context kind-lab -n tenir-system port-forward svc/tenir-keeper 8080:8080
+```
+
+They share one flag:
+
+| Flag | Meaning |
+| --- | --- |
+| `--keeper <KEEPER>` | The keeper, through a port-forward. Env: `TENIR_KEEPER`. Default: `http://127.0.0.1:8080`. |
+
+The keeper does not sign people in yet. Whoever may port-forward to it may use these three commands, so who may do that is decided by who may port-forward into `tenir-system`.
+
+---
+
+## `tenir accept`
+
+Accept a drafted workload: approve and merge its pull request in your name.
+
+```text
+tenir accept [OPTIONS] <WORKLOAD>
+```
+
+It approves the declaration's own pull request: the open one from the branch `declare/<team>/<name>`, or the one `--pull` names. That pull request must have been opened by a member of the workload's team and must hold the workload's file. It then reads the gate's check, `tenir/verify`, as the `tenir-verify` app posted it on the pull request's head, and merges only once it has passed. If the gate has not passed yet, the pull request stays approved and open: run `tenir accept` again once it has. Approving your own pull request is skipped, since GitHub does not allow it. Another pull request that touches the same file is left alone.
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<WORKLOAD>` | The workload, as `<team>/<name>`. |
+| `--pull <NUMBER>` | The declaration's pull request, by its number. Without it, the open pull request from `declare/<team>/<name>`. |
+| `--verify-app <ID>` | The ID of the `tenir-verify` app, whose check is the gate's. Without it, the record repository's variable `TENIR_VERIFY_APP_ID`. Env: `TENIR_VERIFY_APP_ID`. |
+| `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
+
+Who may use it: a member of the workload's team.
+
+```bash
+tenir accept growth/notes-agent
+```
+
+## `tenir decide`
+
+Answer a decision in your name, in a pull request of yours.
+
+```text
+tenir decide [OPTIONS] <ID> <OPTION>
+```
+
+A decision is a file under `decisions/` that Tenir opens when it needs a crew to choose, with its options and what happens until someone answers. Only the crew that owns the decision may answer it, once.
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<ID>` | The decision, as its file's name under `decisions/`, without `.yaml`. |
+| `<OPTION>` | The option to take. |
+| `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
+
+Who may use it: the crew that owns the decision, as its `owner` names it.
+
+```bash
+tenir decide upgrade-ax-28c414720e32-prove-check retry
+```
+
+## `tenir declare`
+
+Declare an image as a team's workload, in a pull request in your name.
+
+```text
+tenir declare [OPTIONS] --team <TEAM> <IMAGE>
+```
+
+It opens a pull request from `declare/<team>/<name>` that adds a minimal `workloads/<team>/<name>/workload.yaml`. The keeper picks it up and drafts the rest of the file in the same pull request. When it is drafted, [`tenir accept`](#tenir-accept) accepts it.
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<IMAGE>` | The image, such as `ghcr.io/acme/agent:1.4`. |
+| `--team <TEAM>` | The team that owns the workload. |
+| `--name <NAME>` | The workload's name. Without it, the image's last name: `notes-agent` for `ghcr.io/acme/notes-agent:1.0`. At most 42 characters. |
+| `--dry-run` | Print the file instead of opening the pull request. It needs no sign-in. |
+| `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
+
+Who may use it: a member of the team.
+
+```console
+$ tenir declare ghcr.io/acme/notes-agent:1.0 --team growth --dry-run
+Declare growth/notes-agent on a branch declare/growth/notes-agent
+=== workloads/growth/notes-agent/workload.yaml
+# Declared with tenir declare. Tenir drafts the rest of this file in this pull request.
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/notes-agent:1.0
+```
+
+## `tenir follows`
+
+The release the gate judges a change with: the newest of the one given and those the record's platform files name at each revision.
+
+```text
+tenir follows [OPTIONS] --at-least <VERSION> <REVISIONS>...
+```
+
+It reads `release` from `platform/<cluster>/platform.yaml` at each revision and prints the newest of those and `--at-least`. The gate's workflow uses it to choose which Tenir image runs [`tenir verify`](#tenir-verify), so a pull request can move the gate to a newer release but never back to an older one.
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<REVISIONS>...` | The revisions whose platform files count, such as the base and the head. |
+| `--at-least <VERSION>` | The release the gate's workflow names. The answer is never older. |
+| `--repo <REPO>` | The record repository, as a local directory. Default: `.`. |
+
+```console
+$ tenir follows --at-least 0.4.0 main HEAD
+0.4.0
+```
+
+## `tenir starts`
+
+The commit each change under way began from, at a revision.
+
+```text
+tenir starts [OPTIONS] <REVISION>
+```
+
+It prints one commit per line, read from the changes under way in the record's platform files. The gate judges a revert by comparing it with the commit its change began from, so the gate's workflow fetches these commits as well as the base and the head. It prints nothing when no change is under way.
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<REVISION>` | The revision whose changes under way to read, such as the base. |
+| `--repo <REPO>` | The record repository, as a local directory. Default: `.`. |
+
+```bash
+tenir starts main
+```
+
+## `tenir init`
+
+Write the starting files of a record repository.
+
+```text
+tenir init [OPTIONS] --cluster <CLUSTER> --ops <LOGIN>
+```
+
+It writes four files: `charter/<cluster>.yaml`, the gate's workflow `.github/workflows/tenir-verify.yml`, `CODEOWNERS` and `README.md`. It never overwrites a file, so running it again changes nothing. With `--from-preflight`, the charter's `mustReuse` is filled in from what preflight found: the GitOps engine and the registry.
+
+| Flag | Meaning |
+| --- | --- |
+| `--cluster <CLUSTER>` | The cluster the charter is for. |
+| `--ops <LOGIN>` | The login of someone in the ops crew. Repeat it for each. A bot cannot be ops. |
+| `--bot <BOT>` | The login that Tenir's pull requests come from: the `tenir` GitHub App's bot. Default: `tenir[bot]`. |
+| `--from-preflight <FILE>` | A report of `tenir preflight --json`, to fill in what the charter must reuse. |
+| `--repo <REPO>` | The record repository to write into, as a local directory. Default: `.`. |
+
+```console
+$ tenir init --cluster lab --ops avery --from-preflight ../preflight.json
+wrote   charter/lab.yaml
+wrote   .github/workflows/tenir-verify.yml
+wrote   CODEOWNERS
+wrote   README.md
+```
+
+## `tenir install`
+
+Print the bootstrap manifests that start Tenir on a cluster.
+
+```text
+tenir install [OPTIONS] --cluster <CLUSTER>
+```
+
+It prints, and applies nothing. The manifests are Tenir's namespace `tenir-system`, the keeper's accounts and roles, the keeper itself, and Argo CD's projects and applications for the record. On a cluster without a GitOps engine they also hold Argo CD. They end with placeholders for two Secrets: `tenir-github-app` in `tenir-system`, the keeper's GitHub credentials, and `tenir-record-repository` in `argocd`, Argo CD's read access to the record. Replace every `REPLACE-ME` value on the cluster, never in the record repository. These are the only objects a person applies by hand; afterwards the record holds the same objects, and Argo CD applies them.
+
+With `--gitops none`, it also says on standard error that the manifests must be applied twice: the first pass creates Argo CD's resource definitions, which its projects and applications need.
+
+With `--uninstall`, it prints the commands that remove Tenir instead, in order, and what stays. See [Uninstalling](../guides/uninstalling.md).
+
+| Flag | Meaning |
+| --- | --- |
+| `--cluster <CLUSTER>` | The cluster's name in the record. |
+| `--repository <REPOSITORY>` | The record repository, as the GitOps engine clones it, such as `https://github.com/acme/record.git`. Needed unless `--uninstall` is given. |
+| `--gitops <GITOPS>` | The GitOps engine already on the cluster: `argo-cd` when Argo CD is already there, `none` when there is none and the manifests should install Argo CD. Default: `none`. |
+| `--image <IMAGE>` | The keeper's image. By default, this release's. |
+| `--uninstall` | Print what to delete, in order, to remove Tenir, and what stays. |
+
+```bash
+tenir install --cluster lab --repository https://github.com/acme/record.git > install.yaml
+```
+
+## `tenir hold`
+
+Stop every change Tenir makes to a cluster, in your name; ops only.
+
+```text
+tenir hold [OPTIONS] --cluster <CLUSTER>
+```
+
+It opens a pull request that sets the charter's `state` to `held`. Once it has merged, the keeper opens and merges nothing, and the gate fails every pull request from Tenir. Runs go on. [`tenir release`](#tenir-release) undoes it.
+
+| Flag | Meaning |
+| --- | --- |
+| `--cluster <CLUSTER>` | The cluster whose charter changes. It must be the cluster the record's charter is for. |
+| `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
+
+Who may use it: ops only.
+
+```bash
+tenir hold --cluster lab
+```
+
+## `tenir keeper`
+
+Run the keeper, inside the cluster.
+
+```text
+tenir keeper [OPTIONS]
+```
+
+This is the mode the keeper's Deployment runs (`args: [keeper]`); people do not run it by hand. Each tick is one look at the record and the cluster, and at most one step, such as opening or merging one of Tenir's own pull requests. It holds the lease `tenir-keeper` in its namespace, so only one keeper acts at a time. It serves `/healthz`, `/metrics` and `/status` on `--listen`, and the runs endpoints that [`tenir run`](#tenir-run) and [`tenir runs`](#tenir-runs) use.
+
+Besides its flags, it reads these from its environment, which the manifests of `tenir install` and the record set:
+
+| Variable | Meaning |
+| --- | --- |
+| `TENIR_CLUSTER` | The cluster's name in the record. |
+| `TENIR_REPOSITORY` | The record repository's URL on GitHub. |
+| `TENIR_GIT_HOST` | The Git host. This release works with `github` only. |
+| `TENIR_GITHUB_APP_DIR` | A directory with the files `app-id`, `installation-id`, `private-key.pem` and `verify-app-id`, mounted from the Secret `tenir-github-app`. |
+| `TENIR_KEEPER_IMAGE` | The keeper's own image, which its Jobs also run. Without it, this release's image. |
+| `POD_NAME`, `POD_NAMESPACE` | The lease's holder and namespace. |
+
+| Flag | Meaning |
+| --- | --- |
+| `--tick <TICK>` | How often the keeper looks at the record, in seconds. Env: `TENIR_TICK_SECONDS`. Default: `30`. |
+| `--listen <LISTEN>` | Where the endpoints listen. Env: `TENIR_LISTEN`. Default: `0.0.0.0:8080`. |
+| `--engine-listen <ENGINE_LISTEN>` | Where the engine jobs' endpoints listen, apart from the others: an engine Job's pod may reach this port of the keeper and no other. Env: `TENIR_ENGINE_LISTEN`. Default: `0.0.0.0:8081`. |
+| `--workdir <WORKDIR>` | Where the keeper keeps its working copy of the record. Env: `TENIR_WORKDIR`. Default: `/var/lib/tenir/record`. |
+| `--argocd-namespace <ARGOCD_NAMESPACE>` | The namespace of the Argo CD that applies the record. Env: `TENIR_ARGOCD_NAMESPACE`. Default: `argocd`. |
+| `--ax-endpoint <AX_ENDPOINT>` | AX's address, for the canary task and for AX's objects under `ax/`. Env: `TENIR_AX_ENDPOINT`. Default: `http://ax-server.ax-system.svc:8080`. |
+| `--kind-cluster <KIND_CLUSTER>` | The kind cluster's name, when the cluster is a kind cluster. Env: `TENIR_KIND_CLUSTER`. |
+| `--registry-secret <REGISTRY_SECRET>` | The Secret in Tenir's namespace, of type `kubernetes.io/dockerconfigjson`, that the wrap Job pushes to the charter's registry with. Ops create it. Env: `TENIR_REGISTRY_SECRET`. Default: `tenir-registry-push`. |
+| `--registry-endpoint <REGISTRY_ENDPOINT>` | Where pods reach a registry elsewhere than at its name, such as `localhost:5001=http://kind-registry:5000` in kind. Env: `TENIR_REGISTRY_ENDPOINTS`, comma-separated. |
+| `--pool-namespace <POOL_NAMESPACE>` | The worker pool whose log holds scenario runs' lines, as the worker-pool pack names it. Default: `tenir-workers`. |
+| `--pool <POOL>` | The worker pool's name. Default: `tenir-workers`. |
+| `--substrate-namespace <SUBSTRATE_NAMESPACE>` | Agent Substrate's namespace, where its router runs. Default: `ate-system`. |
+| `--engine-model-secret <ENGINE_MODEL_SECRET>` | The Secret in the keeper's namespace with the engine's model: its `key`, its OpenAI-compatible `url` and its `model`. Without it the keeper runs no engine, and does all it does without one. Env: `TENIR_ENGINE_MODEL_SECRET`. |
+| `--engine-keeper <ENGINE_KEEPER>` | The keeper as the engine's jobs reach it. Env: `TENIR_ENGINE_KEEPER`. Default: `http://tenir-keeper.tenir-system.svc:8081`. |
+| `--releases <RELEASES>` | Where the keeper looks for newer releases of Tenir, as a registry repository. Without it, the one its own image comes from. Env: `TENIR_RELEASES`. |
+| `--releases-auth <RELEASES_AUTH>` | A Docker configuration file whose credential lists that repository's tags, when it is private. Env: `TENIR_RELEASES_AUTH`. |
+
+The Deployment that `tenir install` prints and the record renders sets none of these flags, so the keeper runs with the defaults above. See [Upgrading](../guides/upgrading.md) for what `--releases` does.
+
+```yaml
+containers:
+  - name: keeper
+    image: ghcr.io/tenir-dev/tenir:0.4.0
+    args: [keeper]
+```
+
+## `tenir pin`
+
+Keep a component at a version, in your name; ops only.
+
+```text
+tenir pin [OPTIONS] --cluster <CLUSTER> <COMPONENT> <VERSION>
+```
+
+It opens a pull request that adds the pin to the charter's `pins`, editing the charter's text in place. While the pin holds, Tenir does not move the component to a version other than the pin's. A pin holds a component back; it does not move it to the pinned version. See [Pinning and holding](../guides/upgrading.md#pinning-and-holding).
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<COMPONENT>` | The component, by its pack's name: `agent-substrate`, `argo-cd`, `ax`, `tenir` or `worker-pool`. |
+| `<VERSION>` | The version or commit it stays at. |
+| `--until <UNTIL>` | The last day it stays there, as `YYYY-MM-DD`. |
+| `--reason <REASON>` | Why. |
+| `--cluster <CLUSTER>` | The cluster whose charter changes. |
+| `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
+
+Who may use it: ops only.
+
+```bash
+tenir pin ax 28c414720e32 --cluster lab --until 2027-01-31 --reason "Stay on the commit our scenarios passed on"
+```
+
+## `tenir preflight`
+
+Read what a cluster offers and judge it against what every pack needs.
+
+```text
+tenir preflight [OPTIONS]
+```
+
+It only reads. For each requirement of each pack in this release, it reports `met`, `not met` or `unknown`, with the source upstream gives for the requirement. It also reports the GitOps engine it found and any part of the platform already on the cluster. It exits with status 1 when a requirement is not met, and 0 otherwise. A requirement it cannot read, such as a feature gate that the API does not show, is `unknown`.
+
+| Flag | Meaning |
+| --- | --- |
+| `--kubeconfig <KUBECONFIG>` | The kubeconfig to read the cluster through. Without it, the one `kubectl` would use. |
+| `--context <CONTEXT>` | The context in the kubeconfig. Without it, its current context. |
+| `--registry <REGISTRY>` | The charter's registry path to probe, such as `ghcr.io/acme/agents`. |
+| `--push` | Also push a small probe image to the registry path. Needs `--registry`. |
+| `--snapshot-bucket <SNAPSHOT_BUCKET>` | The GCS bucket for snapshots, the installer's `storage.bucketName`. |
+| `--snapshot-location <SNAPSHOT_LOCATION>` | The snapshot location, the installer's `storage.snapshotLocation`, such as `gs://bucket/`. |
+| `--snapshot-transfer-account <SNAPSHOT_TRANSFER_ACCOUNT>` | The Google service account for snapshot transfers, the installer's `storage.transferGSAName`. |
+| `--snapshot-s3 <SNAPSHOT_S3>` | An S3-compatible endpoint for snapshots, which this release cannot use yet. It cannot be combined with the three GCS flags above. |
+| `--observations <FILE>` | Judge observations saved from an earlier run instead of reading the cluster. It cannot be combined with `--kubeconfig`, `--context` or `--registry`. |
+| `--json` | Print the report as JSON. [`tenir init --from-preflight`](#tenir-init) reads this form. |
+
+```bash
+tenir preflight --context kind-lab --registry localhost:5001/acme
+```
+
+## `tenir release`
+
+Let Tenir change a held cluster again, in your name; ops only.
+
+```text
+tenir release [OPTIONS] --cluster <CLUSTER>
+```
+
+It opens a pull request that sets the charter's `state` back to `active`. Once it has merged, the keeper goes on from where it stopped.
+
+| Flag | Meaning |
+| --- | --- |
+| `--cluster <CLUSTER>` | The cluster whose charter changes. |
+| `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
+
+Who may use it: ops only.
+
+```bash
+tenir release --cluster lab
+```
+
+## `tenir render`
+
+Render a cluster's generated tree from a record.
+
+```text
+tenir render [OPTIONS] --cluster <CLUSTER>
+```
+
+It renders `platform/<cluster>/` from the record's sources, with the same renderer the keeper and the gate use. Without `--out`, it writes into the record and removes generated files that no longer render. It exits with status 0 when the tree is written, 1 when it cannot be rendered, and 2 when the record cannot be read.
+
+| Flag | Meaning |
+| --- | --- |
+| `--cluster <CLUSTER>` | The cluster whose tree to render. |
+| `--repo <REPO>` | The record repository, as a local directory. Default: `.`. |
+| `--out <OUT>` | Write the tree under this directory instead of into the record, where it replaces the generated files that are there. |
+| `--copies` | Print the images to copy into the charter's registry, `from to` on each line, instead of rendering. It lists the images of the components that the record's platform file names. |
+
+```bash
+tenir render --cluster lab --out /tmp/lab-tree
+```
+
+## `tenir retire`
+
+Retire a workload, in your name; Tenir takes it off the platform.
+
+```text
+tenir retire [OPTIONS] <WORKLOAD>
+```
+
+It opens a pull request that deletes the workload's files. Once it merges, the keeper takes the workload off the platform: its AX objects and its CronJob go.
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<WORKLOAD>` | The workload, as `<team>/<name>`. |
+| `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
+
+Who may use it: a member of the workload's team.
+
+```bash
+tenir retire growth/notes-agent
+```
+
+## `tenir login`
+
+Sign in through the `tenir` GitHub App's device flow.
+
+```text
+tenir login [OPTIONS] --client-id <CLIENT_ID>
+```
+
+It prints a page and a code to enter there, and waits until you have signed in on GitHub. The sign-in is kept in `~/.config/tenir/login.json`, readable by you alone, and renewed with its refresh token when it expires. You act as yourself: what you may do comes from the charter's `people`, by the login GitHub gives. The `tenir` app must have its device flow turned on; [setting up the gate](../guides/gate-setup.md) does that.
+
+| Flag | Meaning |
+| --- | --- |
+| `--client-id <CLIENT_ID>` | The Client ID of the `tenir` GitHub App. Env: `TENIR_GITHUB_CLIENT_ID`. |
+| `--github <GITHUB>` | GitHub, where the device flow runs. Default: `https://github.com`. |
+| `--api <API>` | GitHub's API, which names the person. Default: `https://api.github.com`. |
+
+```bash
+export TENIR_GITHUB_CLIENT_ID=<the tenir app's Client ID>
+tenir login
+```
+
+## `tenir logout`
+
+Sign out: remove the sign-in this machine keeps.
+
+```text
+tenir logout
+```
+
+It deletes `~/.config/tenir/login.json` and says `Signed out.`, or `You were not signed in.`
+
+```bash
+tenir logout
+```
+
+## `tenir whoami`
+
+Who this machine is signed in as.
+
+```text
+tenir whoami
+```
+
+It prints `Signed in as <login>.`, or fails with `you are not signed in: run tenir login`.
+
+```bash
+tenir whoami
+```
+
+## `tenir run`
+
+Start a run of a workload, through the keeper.
+
+```text
+tenir run [OPTIONS] <WORKLOAD>
+```
+
+It asks the keeper to start a run from the workload's CronJob, as a Job in the team's runs namespace.
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<WORKLOAD>` | The workload, as `<team>/<name>`. |
+| `--keeper <KEEPER>` | See [Through the keeper](#through-the-keeper). |
+
+```bash
+tenir run growth/notes-agent
+```
+
+## `tenir runs`
+
+List a workload's recent runs and their results, through the keeper.
+
+```text
+tenir runs [OPTIONS] <WORKLOAD>
+```
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<WORKLOAD>` | The workload, as `<team>/<name>`. |
+| `--keeper <KEEPER>` | See [Through the keeper](#through-the-keeper). |
+| `--json` | Print the runs as JSON. |
+
+```bash
+tenir runs growth/notes-agent
+```
+
+## `tenir status`
+
+Show the platform, or one workload's card, state, runs and decisions, through the keeper.
+
+```text
+tenir status [OPTIONS] [WORKLOAD]
+```
+
+Without a workload, it shows the platform as the keeper last saw it: its last tick, each component with its version and why it is there, what the charter's pins hold back, the open decisions, and every workload's state. With one, it shows that workload's card, its state and why, its recent runs and its open decisions.
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `[WORKLOAD]` | The workload, as `<team>/<name>`. Without it, the platform. |
+| `--keeper <KEEPER>` | See [Through the keeper](#through-the-keeper). |
+| `--json` | Print the keeper's answer as JSON. |
+
+```bash
+tenir status growth/notes-agent
+```
+
+## `tenir verify`
+
+Check a change to a record repository against its charter.
+
+```text
+tenir verify [OPTIONS] --base <BASE> --head <HEAD> --actor <ACTOR>
+```
+
+This is the gate. It lists every change between the two revisions, judges each one against the charter of the base revision, and says which are allowed, which need an approval and from whom, and which are refused. It exits with status 0 when every change is allowed, 1 when one is not, and 2 when the revisions cannot be read. The record's workflow `tenir-verify.yml` runs it on every pull request and posts the result as the check `tenir/verify`; see [Setting up the gate](../guides/gate-setup.md).
+
+| Flag | Meaning |
+| --- | --- |
+| `--repo <REPO>` | The record repository, as a local directory. Default: `.`. |
+| `--base <BASE>` | The revision the change merges into. Its charter decides. |
+| `--head <HEAD>` | The revision with the change. |
+| `--actor <ACTOR>` | The login of the change's author. |
+| `--base-branch <BASE_BRANCH>` | The branch the pull request merges into, as the Git host names it. With `--default-branch`, a change to any other branch fails: a verdict belongs to the default branch, and a pass against a side branch must not count once the pull request points at it. |
+| `--default-branch <DEFAULT_BRANCH>` | The record repository's default branch. |
+| `--approved-by <LOGIN>` | A login that approved the change. Repeat it for every approval. |
+| `--json` | Print the report as JSON. |
+| `--offline` | Do not read the registry, where a newly materialised workload's wrapped image is checked. |
+
+```console
+$ tenir verify --base main --head HEAD --actor avery --offline
+tenir verify: passed
+author: avery; approvals: none
+
+changes:
+  allowed  readme changed: the README is free text
+```
+
+## `tenir wrap`
+
+Append the runner layer to an owner's image and push the result.
+
+```text
+tenir wrap [OPTIONS] --runner <RUNNER> --to <TO> <IMAGE>
+```
+
+AX runs a task only from an image that holds its runner. `tenir wrap` appends the AX pack's runner layer to the owner's image, without a build, and pushes the result to the charter's registry. The keeper runs it as a Job that holds the push credential; you can run it by hand to see what the keeper would make.
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<IMAGE>` | The owner's image, such as `ghcr.io/acme/agent:1.4`. |
+| `--runner <RUNNER>` | The runner layer's artifact: the AX pack's `runnerLayer` image, or its copy in the charter's registry. |
+| `--to <TO>` | The charter's registry path to push to, such as `ghcr.io/acme/tenir`. |
+| `--arch <ARCH>` | The cluster's node architecture, such as `arm64`. Without it, this machine's. |
+| `--registry-config <FILE>` | A Docker configuration file with the registries' credentials. Without it, `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`. |
+| `--endpoint <REGISTRY=URL>` | Reach a registry elsewhere than at its name, as the nodes' containerd does, such as `localhost:5001=http://kind-registry:5000` in kind. |
+| `--json` | Print the result as JSON. |
+
+The runner layer's reference is the `runnerLayer` entry under `images` in `packs/ax/pack.yaml` of the release you run.
+
+```bash
+tenir wrap ghcr.io/acme/notes-agent:1.0 --runner "$RUNNER_LAYER" --to ghcr.io/acme/tenir --arch arm64
+```
+
+## `tenir check-wrap`
+
+Check that a wrapped image is its original plus exactly the runner layer.
+
+```text
+tenir check-wrap [OPTIONS] --original <ORIGINAL> --runner <RUNNER> <WRAPPED>
+```
+
+It reads only manifests and configs, and exits with status 1 when the wrapped image is anything other than the original with the runner layer on top. The gate makes the same check when a workload is placed.
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<WRAPPED>` | The wrapped image. |
+| `--original <ORIGINAL>` | The owner's image it was made from. |
+| `--runner <RUNNER>` | The runner layer's artifact it was made with. |
+| `--arch <ARCH>` | The cluster's node architecture, such as `arm64`. Without it, this machine's. |
+| `--registry-config <FILE>` | A Docker configuration file with the registries' credentials. Without it, `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`. |
+| `--endpoint <REGISTRY=URL>` | Reach a registry elsewhere than at its name, such as `localhost:5001=http://kind-registry:5000` in kind. |
+| `--json` | Print the result as JSON. |
+
+```bash
+tenir check-wrap ghcr.io/acme/tenir/notes-agent@sha256:<digest> \
+  --original ghcr.io/acme/notes-agent:1.0 --runner "$RUNNER_LAYER" --arch arm64
+```
+
+## `tenir help`
+
+Print this message or the help of the given subcommand(s).
+
+```text
+tenir help [COMMAND]...
+```
+
+`tenir help <command>` prints the same as `tenir <command> --help`. Every command also takes `-h` for a shorter summary.
+
+```bash
+tenir help install
+```
+
+## Commands Tenir runs itself
+
+Four more commands are hidden from `tenir --help`. Tenir's own Jobs and pods run them; people do not.
+
+| Command | What runs it | What it does |
+| --- | --- | --- |
+| `tenir ensure-secret --namespace <NAMESPACE> --name <NAME> --key <KEY>` | A pack's Job, such as the AX pack's password Job | Creates a Secret with a random value under `<KEY>` when it is missing. |
+| `tenir run-driver --workload <WORKLOAD> --deadline <DEADLINE> [OPTIONS]` | A workload's run Job | Runs the workload's task once through AX, reads the runner's exit record from the task's log, writes the result onto the Job and deletes the task. |
+| `tenir restart-deployment --namespace <NAMESPACE> --name <NAME> --reason <REASON>` | The Job that follows a change of the credential provider's policy | Restarts a Deployment, stamping the reason on its pod template. |
+| `tenir engine-job --keeper <KEEPER> --job <JOB> --token <TOKEN> --key <KEY> --url <URL> --model <MODEL> [OPTIONS]` | A pod the keeper starts | Runs one engine job against an OpenAI-compatible model and hands its answer back to the keeper. |
+
+Their flags are in `tenir <command> --help`.

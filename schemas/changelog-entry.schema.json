@@ -1,0 +1,355 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ChangelogEntry",
+  "type": "object",
+  "properties": {
+    "approvals": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Approval"
+      }
+    },
+    "class": {
+      "$ref": "#/$defs/ChangeClass"
+    },
+    "kind": {
+      "$ref": "#/$defs/ChangelogKind"
+    },
+    "openedAt": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "outcome": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Outcome"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "reason": {
+      "description": "Why Tenir made the change, in the terms of the workloads it serves.",
+      "type": "string"
+    },
+    "rule": {
+      "description": "The charter rule that allowed the change.",
+      "$ref": "#/$defs/Rule"
+    },
+    "steps": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Step"
+      }
+    },
+    "summary": {
+      "type": "string"
+    },
+    "undo": {
+      "$ref": "#/$defs/UndoKind"
+    },
+    "version": {
+      "$ref": "#/$defs/Version"
+    },
+    "workloads": {
+      "description": "The workloads the change touches.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/WorkloadRef"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "version",
+    "summary",
+    "reason",
+    "class",
+    "undo",
+    "rule",
+    "openedAt"
+  ],
+  "$defs": {
+    "Approval": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "by": {
+          "$ref": "#/$defs/Login"
+        },
+        "change": {
+          "description": "The pull request the approval was given on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "by",
+        "at"
+      ]
+    },
+    "Authority": {
+      "oneOf": [
+        {
+          "description": "Tenir may make the change alone, once its checks pass.",
+          "type": "string",
+          "const": "alone"
+        },
+        {
+          "description": "Tenir must ask the crew that owns the change.",
+          "type": "string",
+          "const": "ask"
+        },
+        {
+          "description": "Tenir must never make the change.",
+          "type": "string",
+          "const": "never"
+        }
+      ]
+    },
+    "ChangeClass": {
+      "description": "What kind of change a change is. Every class but `workload-new-version`\nhas a row in the charter's authority table; a new version of a workload\nis always the owner's to accept.",
+      "type": "string",
+      "enum": [
+        "workload-same-version",
+        "workload-new-version",
+        "platform-patch",
+        "platform-upgrade",
+        "platform-install",
+        "platform-swap",
+        "platform-remove",
+        "reach",
+        "allocation",
+        "team"
+      ]
+    },
+    "ChangelogKind": {
+      "type": "string",
+      "enum": [
+        "ChangelogEntry"
+      ]
+    },
+    "CheckRecord": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "evidence": {
+          "description": "What the check saw, filtered for secrets and cut to size.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/CheckResult"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "result",
+        "at",
+        "evidence"
+      ]
+    },
+    "CheckResult": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "passed",
+            "failed"
+          ]
+        },
+        {
+          "description": "The check could not be run, with the reason in the evidence.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "Login": {
+      "description": "A GitHub login, or an app's bot such as tenir[bot].",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9-]{1,39}(\\[bot\\])?$"
+    },
+    "Name": {
+      "description": "Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.",
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "Outcome": {
+      "oneOf": [
+        {
+          "description": "Every step passed.",
+          "type": "string",
+          "const": "done"
+        },
+        {
+          "description": "A step failed and the change was undone.",
+          "type": "string",
+          "const": "undone"
+        },
+        {
+          "description": "A crew declined a step.",
+          "type": "string",
+          "const": "declined"
+        },
+        {
+          "description": "A step failed and could not be undone. A decision is open.",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    },
+    "Rule": {
+      "description": "A rule of the charter, by its field, and what it said at the base of the\nchange.",
+      "type": "object",
+      "properties": {
+        "authority": {
+          "$ref": "#/$defs/Authority"
+        },
+        "field": {
+          "description": "The charter field, such as `authority.platform-install`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "field",
+        "authority"
+      ]
+    },
+    "Step": {
+      "type": "object",
+      "properties": {
+        "change": {
+          "description": "The pull request that carried the step, such as `acme/record#12`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CheckRecord"
+          }
+        },
+        "finishedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/Name"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StepResult"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "description": "The commit the step merged as.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "startedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "summary",
+        "startedAt"
+      ]
+    },
+    "StepResult": {
+      "oneOf": [
+        {
+          "description": "The step merged, applied and its checks passed.",
+          "type": "string",
+          "const": "passed"
+        },
+        {
+          "description": "A check failed.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "The step was undone after a failed check.",
+          "type": "string",
+          "const": "undone"
+        },
+        {
+          "description": "The crew closed the step's pull request without merging it.",
+          "type": "string",
+          "const": "declined"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "An RFC 3339 time such as 2026-11-20T07:00:03Z.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "UndoKind": {
+      "description": "How a change is undone, and so who may let Tenir make it alone.",
+      "oneOf": [
+        {
+          "description": "Reverting the commit restores the previous state.",
+          "type": "string",
+          "const": "revert"
+        },
+        {
+          "description": "The previous state needs a backup, taken as an earlier step.",
+          "type": "string",
+          "const": "restore"
+        },
+        {
+          "description": "The change cannot be undone. It always goes to ops.",
+          "type": "string",
+          "const": "none"
+        }
+      ]
+    },
+    "Version": {
+      "description": "The version of every record file. A change to the shape of a file after\nthe first tagged release comes with a new version and a migration note.",
+      "type": "string",
+      "enum": [
+        "v1alpha1"
+      ]
+    },
+    "WorkloadRef": {
+      "description": "A workload by team and name, such as growth/release-notes.",
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    }
+  }
+}

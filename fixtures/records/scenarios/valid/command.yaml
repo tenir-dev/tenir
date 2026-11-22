@@ -1,0 +1,7 @@
+# A command check runs inside the sandbox when the run ends.
+kind: Scenario
+version: v1alpha1
+goal: Write the notes to NOTES.md in the workspace
+runs: 3
+check:
+  command: [test, -s, /workspace/NOTES.md]

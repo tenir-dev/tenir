@@ -1,0 +1,75 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+kind: Pack
+name: tenir
+pin:
+  release: v0.4.0
+# Tenir itself: the keeper and its rights, the same objects whether `tenir
+# install` prints them for the first apply or the record holds them under
+# system/tenir/ afterwards. The keeper reads the cluster but not secret values,
+# writes only in its own namespace, and reaches AX and Agent Substrate as a
+# labelled client with its own identity. Its credentials, such as the GitHub
+# App's key, reach it as mounted Secrets that ops creates; no Secret is
+# rendered here, so a sync never overwrites one.
+parameters:
+  - name: namespace
+    default: tenir-system
+    change: { class: platform-upgrade, undo: restore }
+  # Empty for this release's image, ghcr.io/tenir-dev/tenir:<version>.
+  - name: image
+    from: keeper.image
+    default: ""
+    change: { class: platform-upgrade, undo: revert }
+  - name: recordRepository
+    from: keeper.recordRepository
+    change: { class: reach, undo: revert }
+  - name: gitHost
+    default: github
+    change: { class: platform-swap, undo: revert }
+  # Addresses besides the internet's that the engine's jobs may reach, such
+  # as a model endpoint on a private network, as CIDRs separated by commas.
+  - name: engineModelCidrs
+    default: ""
+    change: { class: reach, undo: revert }
+  # The ports the engine's jobs may reach at those addresses, separated by
+  # commas.
+  - name: engineModelPorts
+    default: "443"
+    change: { class: reach, undo: revert }
+  - name: gitopsEngine
+    default: argo-cd
+    change: { class: platform-swap, undo: revert }
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: restore }
+steps:
+  install:
+    - id: keeper
+      class: platform-install
+      undo: revert
+      renders: [namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml]
+      checks: [keeper]
+  # Tenir moves itself in two steps. The release it runs renders the first,
+  # which changes only the keeper's image; the keeper restarts on the new
+  # release, which continues from the changelog entry and renders the rest of
+  # its own pack.
+  upgrade:
+    - id: image
+      class: platform-upgrade
+      undo: revert
+      byCurrent: true
+      renders: [keeper.yaml]
+      checks: [keeper]
+    - id: keeper
+      class: platform-upgrade
+      undo: restore
+      renders: [namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml]
+      checks: [keeper]
+  remove:
+    - id: keeper
+      class: platform-remove
+      undo: none
+checks:
+  - id: keeper
+    check:
+      ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: tenir-keeper }

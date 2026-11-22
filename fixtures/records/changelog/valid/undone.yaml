@@ -1,0 +1,21 @@
+# A patch whose check failed and which Tenir reverted (test 3).
+kind: ChangelogEntry
+version: v1alpha1
+summary: Move the worker pool image to the patch release
+reason: The pack carries a patch release of the worker image.
+class: platform-patch
+undo: revert
+rule: { field: authority.platform-patch, authority: alone }
+openedAt: 2026-11-21T03:00:00Z
+steps:
+  - id: worker-image
+    summary: Pin the new worker image
+    change: acme/record#20
+    revision: 9a8b7c6d
+    startedAt: 2026-11-21T03:00:00Z
+    finishedAt: 2026-11-21T03:04:30Z
+    result: undone
+    checks:
+      - { name: workers-ready, result: failed, at: 2026-11-21T03:04:00Z, evidence: "0 of 2 workers ready after 4m" }
+      - { name: reverted, result: passed, at: 2026-11-21T03:04:30Z, evidence: "acme/record#21 merged; 2 of 2 workers ready" }
+outcome: undone

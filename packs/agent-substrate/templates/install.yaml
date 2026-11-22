@@ -1,0 +1,67 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{%- set settings -%}
+apiVersion: install.ate.dev/v1alpha1
+kind: SubstrateInstall
+namespace: {{ params.namespace }}
+images:
+  repo: ghcr.io/agent-substrate/substrate
+  tag: {{ component.version }}
+sandboxClasses: gvisor
+atenet:
+  egress:
+    credentialProvider: '{"name":"k8s.io"}'
+ateapi:
+  authz:
+    bootstrapOwners: system:serviceaccount:tenir-install:agent-substrate-installer
+ingressAllowedSPIFFEIDs: {{ params.routerIdentities }}
+{%- if params.snapshotBucket %}
+storage:
+  bucketName: {{ params.snapshotBucket }}
+  snapshotLocation: {{ params.snapshotLocation }}
+{%- if params.snapshotTransferAccount %}
+  transferGSAName: {{ params.snapshotTransferAccount }}
+{%- endif %}
+{%- endif %}
+{%- if params.kindCluster %}
+kindCluster:
+  enabled: true
+  name: {{ params.kindCluster }}
+{%- endif %}
+rolloutTimeout: {{ params.rolloutTimeout }}
+{% endset -%}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-substrate-settings
+  namespace: tenir-install
+data:
+  substrate-install.yaml: {{ settings | tojson }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: agent-substrate-install
+  namespace: tenir-install
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      annotations:
+        tenir.dev/settings-sha256: {{ settings | sha256 }}
+    spec:
+      serviceAccountName: agent-substrate-installer
+      restartPolicy: Never
+      containers:
+        - name: ate-setup
+          image: {{ images.installer }}
+          args: [--no-dev-env, deploy, ate-system, --config, /settings/substrate-install.yaml]
+          env:
+            - name: KIND_CLUSTER_NAME
+              value: {{ params.kindCluster | tojson }}
+          volumeMounts:
+            - { name: settings, mountPath: /settings, readOnly: true }
+      volumes:
+        - name: settings
+          configMap:
+            name: agent-substrate-settings

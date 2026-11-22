@@ -1,0 +1,432 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Charter",
+  "type": "object",
+  "properties": {
+    "allocations": {
+      "description": "Each team's share of the cluster, and the `draft` allocation.",
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$": {
+          "$ref": "#/$defs/Allocation"
+        }
+      }
+    },
+    "authority": {
+      "description": "For every class of change, whether Tenir may make it alone, must ask\nthe owning crew, or must never make it.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Authority"
+      }
+    },
+    "bot": {
+      "description": "The login that Tenir's pull requests come from.",
+      "$ref": "#/$defs/Login"
+    },
+    "cluster": {
+      "description": "The cluster this charter governs. It names the file:\n`charter/<cluster>.yaml`.",
+      "$ref": "#/$defs/Name"
+    },
+    "credentials": {
+      "description": "What each credential named under `reach` is, by name.",
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$": {
+          "$ref": "#/$defs/Credential"
+        }
+      }
+    },
+    "kind": {
+      "$ref": "#/$defs/CharterKind"
+    },
+    "mayRun": {
+      "description": "The kinds of workload that may run on the cluster.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MayRun"
+      }
+    },
+    "mustReuse": {
+      "description": "What Tenir must reuse instead of installing its own.",
+      "$ref": "#/$defs/MustReuse",
+      "default": {}
+    },
+    "notify": {
+      "description": "The secrets that hold each crew's webhook address.",
+      "$ref": "#/$defs/Notify",
+      "default": {}
+    },
+    "people": {
+      "$ref": "#/$defs/People"
+    },
+    "pins": {
+      "description": "Components that must stay where they are.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Pin"
+      }
+    },
+    "reach": {
+      "description": "What each team's workloads may reach.",
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$": {
+          "$ref": "#/$defs/Reach"
+        }
+      }
+    },
+    "state": {
+      "description": "`held` stops every change from Tenir until ops sets `active` again.",
+      "$ref": "#/$defs/CharterState",
+      "default": "active"
+    },
+    "version": {
+      "$ref": "#/$defs/Version"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "version",
+    "cluster",
+    "bot",
+    "people",
+    "mayRun",
+    "authority"
+  ],
+  "$defs": {
+    "Allocation": {
+      "type": "object",
+      "properties": {
+        "atOnce": {
+          "description": "How many runs may exist at once.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "cpu": {
+          "$ref": "#/$defs/Quantity"
+        },
+        "expiresAfter": {
+          "description": "How long a draft workload lives. Only the `draft` allocation has it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memory": {
+          "$ref": "#/$defs/Quantity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cpu",
+        "memory",
+        "atOnce"
+      ]
+    },
+    "Authority": {
+      "oneOf": [
+        {
+          "description": "Tenir may make the change alone, once its checks pass.",
+          "type": "string",
+          "const": "alone"
+        },
+        {
+          "description": "Tenir must ask the crew that owns the change.",
+          "type": "string",
+          "const": "ask"
+        },
+        {
+          "description": "Tenir must never make the change.",
+          "type": "string",
+          "const": "never"
+        }
+      ]
+    },
+    "CharterKind": {
+      "type": "string",
+      "enum": [
+        "Charter"
+      ]
+    },
+    "CharterState": {
+      "type": "string",
+      "enum": [
+        "active",
+        "held"
+      ]
+    },
+    "Credential": {
+      "description": "A credential: a Secret of its name in each team's runs namespace,\n`tenir-runs-<team>`, labelled `ax.io/credential: \"true\"`, which ops\ncreate. The egress gateway puts its value into one header of the\nrequests to one host, so the task never holds it.",
+      "type": "object",
+      "properties": {
+        "env": {
+          "description": "The environment variable that the agent reads its key from. It gets\na placeholder, so that the agent sends the header at all.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header": {
+          "description": "The header it replaces.",
+          "type": "string",
+          "default": "Authorization"
+        },
+        "host": {
+          "description": "The host whose requests get it, named without a wildcard.",
+          "$ref": "#/$defs/Host"
+        },
+        "key": {
+          "description": "The Secret's key that holds the value.",
+          "type": "string",
+          "default": "token"
+        },
+        "prefix": {
+          "description": "What goes before the value, such as `Bearer` and a space for `Authorization`.",
+          "type": "string",
+          "default": "Bearer "
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "host"
+      ]
+    },
+    "Date": {
+      "description": "A date written as YYYY-MM-DD.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "Duration": {
+      "description": "A length of time such as 90s, 10m, 72h or 1h30m.",
+      "type": "string",
+      "pattern": "^([0-9]+[smhd])+$"
+    },
+    "GitOps": {
+      "type": "string",
+      "enum": [
+        "argo-cd"
+      ]
+    },
+    "Host": {
+      "description": "A host name such as api.github.com.",
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "Login": {
+      "description": "A GitHub login, or an app's bot such as tenir[bot].",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9-]{1,39}(\\[bot\\])?$"
+    },
+    "MayRun": {
+      "type": "object",
+      "properties": {
+        "sandbox": {
+          "$ref": "#/$defs/Sandbox"
+        },
+        "type": {
+          "$ref": "#/$defs/WorkloadType"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "sandbox"
+      ]
+    },
+    "MustReuse": {
+      "type": "object",
+      "properties": {
+        "gitops": {
+          "description": "The GitOps engine already on the cluster. Without it, Tenir installs\nArgo CD.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitOps"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "registry": {
+          "description": "Where Tenir pushes the images it wraps.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegistryPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Name": {
+      "description": "Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.",
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "Notify": {
+      "type": "object",
+      "properties": {
+        "ops": {
+          "description": "The secret that holds the ops crew's webhook address.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "teams": {
+          "description": "For each team, the secret that holds its webhook address.",
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$": {
+              "$ref": "#/$defs/Name"
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "People": {
+      "type": "object",
+      "properties": {
+        "ops": {
+          "description": "The ops crew. At least one person.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Login"
+          }
+        },
+        "teams": {
+          "description": "The AI crew, by team.",
+          "type": "object",
+          "additionalProperties": false,
+          "default": {},
+          "patternProperties": {
+            "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Login"
+              }
+            }
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ops"
+      ]
+    },
+    "Pin": {
+      "type": "object",
+      "properties": {
+        "component": {
+          "description": "The component, by the name of its pack.",
+          "$ref": "#/$defs/Name"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "version": {
+          "description": "The version or commit it stays at.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "component",
+        "version"
+      ]
+    },
+    "Quantity": {
+      "description": "A Kubernetes quantity such as 4, 500m or 8Gi.",
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9]*\\.?[0-9]+(m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?$"
+        },
+        {
+          "type": "number",
+          "minimum": 0
+        }
+      ]
+    },
+    "Reach": {
+      "type": "object",
+      "properties": {
+        "credentials": {
+          "description": "Credentials the team's workloads may have injected, by name.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Name"
+          }
+        },
+        "hosts": {
+          "description": "Hosts the team's workloads may call.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Host"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "RegistryPath": {
+      "description": "A registry path such as ghcr.io/acme/agents.",
+      "type": "string",
+      "pattern": "^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)*$"
+    },
+    "Sandbox": {
+      "description": "The sandboxes a workload may run in. This release uses gVisor only.",
+      "type": "string",
+      "enum": [
+        "gvisor"
+      ]
+    },
+    "Version": {
+      "description": "The version of every record file. A change to the shape of a file after\nthe first tagged release comes with a new version and a migration note.",
+      "type": "string",
+      "enum": [
+        "v1alpha1"
+      ]
+    },
+    "WorkloadType": {
+      "description": "The kinds of workload. This release runs tasks only.",
+      "type": "string",
+      "enum": [
+        "task"
+      ]
+    }
+  }
+}

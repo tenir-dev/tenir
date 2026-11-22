@@ -1,0 +1,738 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The draft: a declaration completed from what its trial measured, pushed
+//! to its pull request, and the card that shows the owner the workload as
+//! Tenir would run it. What the owner wrote stays; the
+//! draft fills in only what is missing.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use tenir_charter::{Outcome, Request, Revision, verdict};
+use tenir_oci::Inspection;
+use tenir_packs::Index;
+use tenir_record::charter::{Allocation, Charter, DRAFT};
+use tenir_record::parse::from_yaml;
+use tenir_record::scenario::Scenario;
+use tenir_record::values::{Duration, Host, ImageRef, Quantity, WorkloadRef};
+use tenir_record::workload::{PassRule, Workload, WorkloadAllocation};
+use tenir_record::{Name, Snapshot};
+
+use crate::run::{Outcome as RunOutcome, RunResult};
+
+/// On Tenir's card, once the draft is pushed.
+pub const DRAFTED: &str = "<!-- tenir:declaration drafted -->";
+
+const MIB: u64 = 1 << 20;
+/// Memory and CPU get half again what the trial used.
+const HEADROOM: f64 = 1.5;
+const MIN_MEMORY: u64 = 256 * MIB;
+const MEMORY_STEP: u64 = 64 * MIB;
+const MIN_CPU_MILLIS: u64 = 250;
+const CPU_STEP_MILLIS: u64 = 100;
+/// A run gets twice what the trial took, in whole minutes, at least five.
+const FINISH_FACTOR: f64 = 2.0;
+const MIN_FINISH_SECONDS: u64 = 300;
+/// Without a measured run time.
+const DEFAULT_FINISH: &str = "30m";
+
+/// What the draft rests on.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Found {
+    pub inspection: Option<Inspection>,
+    /// The wrapped image, when the image was wrapped.
+    pub wrapped: Option<String>,
+    pub result: Option<RunResult>,
+    /// What the owner should know: why there was no trial, or what failed.
+    pub notes: Vec<String>,
+}
+
+/// The image labels that propose a scenario: `dev.tenir.scenario.<name>`,
+/// each holding the scenario's fields in YAML's flow style, such as
+/// `{ goal: Write the notes, check: { output: "^## " } }`.
+pub const SCENARIO_LABEL: &str = "dev.tenir.scenario.";
+/// The image label that names the hosts the image calls, separated by
+/// commas.
+pub const HOSTS_LABEL: &str = "dev.tenir.reach.hosts";
+/// The image label with the share of its scenarios' runs that must pass,
+/// such as `4 of 5`.
+pub const PASS_LABEL: &str = "dev.tenir.pass";
+/// When the image proposes scenarios and no pass rule: every run passes.
+const EVERY_RUN: PassRule = PassRule { passes: 1, runs: 1 };
+
+/// What an image's labels propose for its workload.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Labelled {
+    pub scenarios: BTreeMap<Name, Scenario>,
+    pub pass: Option<PassRule>,
+    pub hosts: Vec<Host>,
+    /// Labels that do not read, for the card.
+    pub notes: Vec<String>,
+}
+
+/// The scenarios and hosts that an image's labels propose.
+pub fn labelled(labels: &BTreeMap<String, String>) -> Labelled {
+    let mut out = Labelled::default();
+    for (key, value) in labels {
+        if let Some(name) = key.strip_prefix(SCENARIO_LABEL) {
+            let name = match Name::new(name) {
+                Ok(name) => name,
+                Err(e) => {
+                    out.notes
+                        .push(format!("the label {key} names no scenario: {e}"));
+                    continue;
+                }
+            };
+            let fields = serde_saphyr::from_str::<serde_json::Value>(value)
+                .ok()
+                .and_then(|v| v.as_object().cloned());
+            let Some(mut fields) = fields else {
+                out.notes.push(format!(
+                    "the label {key} is not a scenario's fields, such as {{ goal: …, check: {{ exitCode: 0 }} }}"
+                ));
+                continue;
+            };
+            fields.insert("kind".into(), "Scenario".into());
+            fields.insert("version".into(), "v1alpha1".into());
+            match from_yaml::<Scenario>(&serde_json::Value::Object(fields).to_string()) {
+                Ok(scenario) => {
+                    out.scenarios.insert(name, scenario);
+                }
+                Err(errors) => {
+                    let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                    out.notes.push(format!(
+                        "the label {key} does not read: {}",
+                        errors.join("; ")
+                    ));
+                }
+            }
+        } else if key == PASS_LABEL {
+            match PassRule::parse(value) {
+                Ok(rule) => out.pass = Some(rule),
+                Err(e) => out.notes.push(format!("the label {key}: {e}")),
+            }
+        } else if key == HOSTS_LABEL {
+            for host in value.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+                match Host::parse(host) {
+                    Ok(host) => out.hosts.push(host),
+                    Err(e) => out.notes.push(format!("the label {key}: {e}")),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The reach from the hosts the image calls, when the owner wrote none: a
+/// host that one of the team's credentials names is the workload's model,
+/// and any other is one of its hosts.
+pub fn reach_from(workload: &mut Workload, hosts: &[Host], charter: &Charter) {
+    let reach = &workload.reach;
+    if reach.model.is_some() || !reach.hosts.is_empty() || !reach.repositories.is_empty() {
+        return;
+    }
+    let credentials = charter
+        .reach
+        .get(&workload.team)
+        .map(|r| r.credentials.clone())
+        .unwrap_or_default();
+    for host in hosts {
+        let credential = credentials.iter().find(|name| {
+            charter
+                .credentials
+                .get(*name)
+                .is_some_and(|c| &c.host == host)
+        });
+        match credential {
+            Some(name) => {
+                if workload.reach.model.is_none() {
+                    workload.reach.model = Some(name.clone());
+                }
+            }
+            None => {
+                if !workload.reach.hosts.contains(host) {
+                    workload.reach.hosts.push(host.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The pass rule a workload needs once it has scenarios, when the owner
+/// wrote none: the image's, or every run.
+pub fn pass_for(workload: &mut Workload, scenarios: usize, labelled: &Labelled) {
+    if scenarios > 0 && workload.pass.is_none() {
+        workload.pass = Some(labelled.pass.unwrap_or(EVERY_RUN));
+    }
+}
+
+/// A scenario file that the draft adds from the image's label.
+pub fn scenario_file(name: &Name, scenario: &Scenario) -> String {
+    let body = serde_saphyr::to_string(scenario).unwrap_or_default();
+    format!("# Drafted by Tenir from the image's label {SCENARIO_LABEL}{name}.\n{body}")
+}
+
+/// What one run may use and how long it may take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sized {
+    pub cpu: Quantity,
+    pub memory: Quantity,
+    pub finish_within: Duration,
+}
+
+fn quantity(text: String) -> Quantity {
+    Quantity::parse(&text).unwrap_or_else(|e| unreachable!("{text}: {e}"))
+}
+
+/// Limits from the trial's peak with headroom, and a finish time from its
+/// run time; the draft allocation where the trial measured nothing.
+pub fn size(result: Option<&RunResult>, draft: &Allocation) -> Sized {
+    let measured = result.filter(|r| r.outcome == RunOutcome::Exited);
+    let memory = match measured.map(|r| r.peak_memory_bytes) {
+        Some(peak) if peak > 0 => {
+            let wanted = (peak as f64 * HEADROOM).ceil() as u64;
+            let rounded = wanted.div_ceil(MEMORY_STEP) * MEMORY_STEP;
+            quantity(format!("{}Mi", rounded.max(MIN_MEMORY) / MIB))
+        }
+        _ => draft.memory.clone(),
+    };
+    let cpu = match measured.and_then(|r| r.ran_for_seconds.map(|s| (r.cpu_seconds, s))) {
+        Some((cpu, seconds)) if cpu > 0.0 && seconds > 0.0 => {
+            let millis = (cpu / seconds * HEADROOM * 1000.0).ceil() as u64;
+            let rounded = millis.div_ceil(CPU_STEP_MILLIS) * CPU_STEP_MILLIS;
+            // The trial ran at most at the draft's CPU, so it shows no need
+            // for more; and the usage counts the sandbox's start, which a
+            // short run's rate is mostly made of.
+            let draft_millis = u64::try_from(draft.cpu.millis()).unwrap_or(u64::MAX);
+            let rounded = rounded
+                .max(MIN_CPU_MILLIS)
+                .min(draft_millis.max(MIN_CPU_MILLIS));
+            if rounded.is_multiple_of(1000) {
+                quantity((rounded / 1000).to_string())
+            } else {
+                quantity(format!("{rounded}m"))
+            }
+        }
+        _ => draft.cpu.clone(),
+    };
+    let finish_within = match measured.and_then(|r| r.ran_for_seconds) {
+        Some(seconds) if seconds > 0.0 => {
+            let wanted = (seconds * FINISH_FACTOR).ceil() as u64;
+            let minutes = wanted.max(MIN_FINISH_SECONDS).div_ceil(60);
+            Duration::parse(&format!("{minutes}m")).unwrap_or_else(|e| unreachable!("{e}"))
+        }
+        _ => Duration::parse(DEFAULT_FINISH).unwrap_or_else(|e| unreachable!("{e}")),
+    };
+    Sized {
+        cpu,
+        memory,
+        finish_within,
+    }
+}
+
+/// The declaration with what is missing filled in: the image pinned to the
+/// digest the trial read, a finish time and an allocation of one run at once.
+pub fn complete(declared: &Workload, found: &Found, sized: &Sized) -> Workload {
+    let mut workload = declared.clone();
+    if workload.image.digest().is_none()
+        && let Some(pinned) = found
+            .inspection
+            .as_ref()
+            .and_then(|i| ImageRef::parse(&i.pinned).ok())
+    {
+        workload.image = pinned;
+    }
+    if workload.run.finish_within.is_none() {
+        workload.run.finish_within = Some(sized.finish_within.clone());
+    }
+    if workload.allocation.is_none() {
+        workload.allocation = Some(WorkloadAllocation {
+            cpu: sized.cpu.clone(),
+            memory: sized.memory.clone(),
+            at_once: 1,
+        });
+    }
+    workload
+}
+
+/// The completed workload file.
+pub fn file(workload: &Workload) -> String {
+    let body = serde_saphyr::to_string(workload).unwrap_or_default();
+    format!(
+        "# Drafted by Tenir from a trial run. Change what you know better; what you write stays.\n{body}"
+    )
+}
+
+/// What a dry run of the gate says about the pull request with the draft:
+/// what would need ops, and what would be refused.
+pub fn dry_run(base: &Snapshot, head: &Snapshot, author: &str, packs: &Index) -> Vec<String> {
+    let report = verdict(
+        Revision {
+            snapshot: base,
+            errors: &[],
+        },
+        Revision {
+            snapshot: head,
+            errors: &[],
+        },
+        Request {
+            actor: author,
+            approvals: &[],
+            rendered: true,
+            now: crate::now(),
+        },
+        packs,
+    );
+    report
+        .verdicts
+        .iter()
+        .filter_map(|v| match &v.outcome {
+            Outcome::Needs { from } => {
+                let ops: Vec<&str> = from
+                    .iter()
+                    .filter(|r| r.crew == "ops")
+                    .map(|r| r.why.as_str())
+                    .collect();
+                (!ops.is_empty()).then(|| format!("{}: {}", v.change, ops.join("; ")))
+            }
+            Outcome::Refused { why } => Some(format!("{}: refused, {why}", v.change)),
+            Outcome::Allowed { .. } => None,
+        })
+        .collect()
+}
+
+/// Everything the card shows.
+pub struct Card<'a> {
+    pub workload: &'a WorkloadRef,
+    pub completed: &'a Workload,
+    pub found: &'a Found,
+    pub charter: &'a Charter,
+    /// From [`dry_run`].
+    pub needs_ops: &'a [String],
+    /// The scenarios the workload has once the draft is pushed.
+    pub scenarios: &'a [Name],
+}
+
+fn seconds(s: f64) -> String {
+    if s < 10.0 {
+        format!("{s:.1} s")
+    } else {
+        format!("{s:.0} s")
+    }
+}
+
+/// The engine's wording of a draft, under its card: the promise and the
+/// questions it leaves open.
+pub fn words(draft: &tenir_engine::jobs::Draft) -> String {
+    let mut out = format!("\n**In Tenir's words:** {}\n", draft.promise);
+    if !draft.questions.is_empty() {
+        out.push_str("\nStill open:\n");
+        for question in &draft.questions {
+            let _ = writeln!(out, "- {question}");
+        }
+    }
+    out
+}
+
+/// The workload's card, as a pull request comment.
+pub fn card(card: &Card<'_>) -> String {
+    let w = card.completed;
+    let mut out = String::new();
+    let _ = writeln!(out, "```text");
+    let _ = writeln!(out, "{} · proposed", card.workload.name);
+    let when = match &w.run.schedule {
+        Some(schedule) => format!("on the schedule `{schedule}`"),
+        None => "on demand".to_owned(),
+    };
+    let _ = writeln!(out, "Runs:            {} as a task, {when}", w.image);
+    let finish = w
+        .run
+        .finish_within
+        .as_ref()
+        .map_or("no finish time yet".to_owned(), |d| {
+            format!("each run finishes within {d}")
+        });
+    let expires = card
+        .charter
+        .allocations
+        .get(&tenir_record::Name::new(DRAFT).unwrap_or_else(|e| unreachable!("{e}")))
+        .and_then(|a| a.expires_after.as_ref())
+        .map_or(String::new(), |d| format!(" for {d}"));
+    if card.scenarios.is_empty() {
+        let _ = writeln!(
+            out,
+            "Keeps true:      {finish} · no scenarios yet, so it runs as a draft{expires} unless you add some"
+        );
+    } else {
+        let names: Vec<&str> = card.scenarios.iter().map(Name::as_str).collect();
+        let rule = w
+            .pass
+            .map_or("every run".to_owned(), |p| format!("{p} runs"));
+        let _ = writeln!(
+            out,
+            "Keeps true:      {finish} · its scenarios pass, {rule}: {}",
+            names.join(", ")
+        );
+    }
+    let mut reach: Vec<String> = Vec::new();
+    if let Some(model) = &w.reach.model {
+        reach.push(format!("its model through {model}"));
+    }
+    reach.extend(w.reach.hosts.iter().map(|h| h.as_str().to_owned()));
+    reach.extend(w.reach.repositories.iter().map(|r| r.as_str().to_owned()));
+    reach.push("nothing else".to_owned());
+    let _ = writeln!(out, "May reach:       {}", reach.join(" · "));
+    if let Some(a) = &w.allocation {
+        let _ = writeln!(
+            out,
+            "May use:         {} CPU, {} per run, {} at once, from the {} allocation",
+            a.cpu, a.memory, a.at_once, w.team
+        );
+    }
+    let _ = writeln!(
+        out,
+        "Asks you first:  a new image, model, tool, host or repository"
+    );
+    let _ = writeln!(
+        out,
+        "While a decision is open: keep the last accepted version running"
+    );
+    let _ = writeln!(
+        out,
+        "Not covered:     what it produces beyond your scenarios · token spend, which is not capped"
+    );
+    let mut prove = vec!["scenarios in the sandbox".to_owned()];
+    match card.found.result.as_ref() {
+        Some(r) if r.outcome == RunOutcome::Exited && r.exit_code == Some(0) => {
+            prove.push("the finish time, measured once".to_owned());
+        }
+        Some(_) => prove.push("a run that exits with 0".to_owned()),
+        None => prove.push("a run in the sandbox".to_owned()),
+    }
+    let _ = writeln!(out, "Still to prove:  {}", prove.join(" · "));
+    if card.needs_ops.is_empty() {
+        let _ = writeln!(out, "Needs ops:       nothing");
+    } else {
+        for (i, need) in card.needs_ops.iter().enumerate() {
+            let label = if i == 0 { "Needs ops:" } else { "" };
+            let _ = writeln!(out, "{label:<17}{need}");
+        }
+    }
+    let _ = writeln!(out, "Runs on:         AX task · Agent Substrate · gVisor");
+    match card.found.result.as_ref() {
+        Some(r) => {
+            let mut measured = Vec::new();
+            if let Some(ready) = r.ready_after_seconds {
+                measured.push(format!("ready after {}", seconds(ready)));
+            }
+            if let Some(ran) = r.ran_for_seconds {
+                measured.push(format!("ran {}", seconds(ran)));
+            }
+            measured.push(format!("{:.1} CPU seconds", r.cpu_seconds));
+            measured.push(format!("peak {} MiB", r.peak_memory_bytes.div_ceil(MIB)));
+            match (r.exit_code, &r.detail) {
+                (Some(code), _) => measured.push(format!("exit code {code}")),
+                (None, Some(detail)) => measured.push(format!("no exit code: {detail}")),
+                (None, None) => measured.push(format!("no exit code: {:?}", r.outcome)),
+            }
+            let _ = writeln!(out, "Measured:        {}", measured.join(", "));
+            let refused = if r.refused_hosts.is_empty() {
+                "none that the egress gateway logged".to_owned()
+            } else {
+                r.refused_hosts.join(", ")
+            };
+            let _ = writeln!(out, "Refused hosts:   {refused}");
+        }
+        None => {
+            let _ = writeln!(out, "Measured:        nothing: the image did not run");
+        }
+    }
+    let _ = writeln!(out, "```");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "A host that no rule names fails to resolve in the sandbox, and nothing records it, so the refused hosts are only those the egress gateway saw."
+    );
+    if !w.reach.repositories.is_empty() {
+        let _ = writeln!(
+            out,
+            "The image needs `git`, to clone the repositories the workload names."
+        );
+    }
+    if let Some(r) = &card.found.result
+        && !r.log_tail.is_empty()
+    {
+        // The agent writes to its log, so what it printed goes into the
+        // pull request through the secret filter.
+        let _ = writeln!(
+            out,
+            "\nThe end of the trial's log, which the agent can also write to:\n\n```text\n{}\n```",
+            tenir_secrets::filter(&r.log_tail).text
+        );
+    }
+    for note in &card.found.notes {
+        let _ = writeln!(out, "\n{note}");
+    }
+    let _ = writeln!(
+        out,
+        "\nAccept it with `tenir accept {}`, change the file in this pull request, or close it.\n\n{DRAFTED}",
+        card.workload
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::EXIT_CODE_FROM;
+
+    fn draft() -> Allocation {
+        Allocation {
+            cpu: Quantity::parse("1").unwrap(),
+            memory: Quantity::parse("2Gi").unwrap(),
+            at_once: 1,
+            expires_after: Some(Duration::parse("72h").unwrap()),
+        }
+    }
+
+    fn result(peak: u64, cpu: f64, ran: f64, code: i32) -> RunResult {
+        RunResult {
+            workload: "growth/notes".into(),
+            run: "20261120t070003-7f3a".into(),
+            outcome: RunOutcome::Exited,
+            exit_code: Some(code),
+            exit_code_from: EXIT_CODE_FROM.into(),
+            ready_after_seconds: Some(1.2),
+            ran_for_seconds: Some(ran),
+            cpu_seconds: cpu,
+            peak_memory_bytes: peak,
+            usage_complete: true,
+            refused_hosts: Vec::new(),
+            scenario: None,
+            log_tail: "started\nwrote the notes".into(),
+            detail: None,
+            memory_limit: None,
+            output: String::new(),
+        }
+    }
+
+    #[test]
+    fn limits_come_from_the_peak_with_headroom() {
+        let sized = size(Some(&result(612_368_384, 41.8, 192.0, 0)), &draft());
+        // 584 MiB, half again is 876, up to the next 64 MiB: 896.
+        assert_eq!(sized.memory.as_str(), "896Mi");
+        // 0.218 cores, half again is 0.327, up to the next 100m: 400m.
+        assert_eq!(sized.cpu.as_str(), "400m");
+        // 192 s, twice is 384 s, at least five minutes, in whole minutes: 7m.
+        assert_eq!(sized.finish_within.to_string(), "7m");
+    }
+
+    #[test]
+    fn small_runs_get_the_floor_and_whole_cores_read_as_cores() {
+        let sized = size(Some(&result(20 * MIB, 0.05, 2.0, 0)), &draft());
+        assert_eq!(sized.memory.as_str(), "256Mi");
+        assert_eq!(sized.cpu.as_str(), "250m");
+        assert_eq!(sized.finish_within.to_string(), "5m");
+        let busy = size(Some(&result(512 * MIB, 200.0, 300.0, 0)), &draft());
+        assert_eq!(
+            busy.cpu.as_str(),
+            "1",
+            "0.667 cores, half again, rounds to one whole core"
+        );
+    }
+
+    #[test]
+    fn the_cpu_stays_within_what_the_trial_ran_under() {
+        // A run of a tenth of a second whose usage is mostly the sandbox's start.
+        let mut small = draft();
+        small.cpu = Quantity::parse("250m").unwrap();
+        let sized = size(Some(&result(45 * MIB, 0.13, 0.1, 0)), &small);
+        assert_eq!(sized.cpu.as_str(), "250m");
+    }
+
+    #[test]
+    fn without_a_measured_run_the_draft_allocation_holds() {
+        let mut lost = result(0, 0.0, 0.0, 0);
+        lost.outcome = RunOutcome::LogLost;
+        for found in [None, Some(&lost)] {
+            let sized = size(found, &draft());
+            assert_eq!((sized.cpu.as_str(), sized.memory.as_str()), ("1", "2Gi"));
+            assert_eq!(sized.finish_within.to_string(), "30m");
+        }
+    }
+
+    #[test]
+    fn the_card() {
+        let charter: Charter = tenir_record::parse::from_yaml(include_str!(
+            "../../../fixtures/records/charters/valid/lab.yaml"
+        ))
+        .unwrap();
+        let completed: Workload = tenir_record::parse::from_yaml(&format!(
+            "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/release-notes-agent@sha256:{}\nrun: {{ schedule: \"0 7 * * 1-5\", finishWithin: 7m }}\nreach: {{ model: growth-openai, hosts: [api.github.com], repositories: [https://github.com/acme/app.git] }}\nallocation: {{ cpu: 400m, memory: 896Mi, atOnce: 1 }}\n",
+            "9f2c".repeat(16)
+        ))
+        .unwrap();
+        let found = Found {
+            result: Some(result(612_368_384, 41.8, 192.0, 0)),
+            notes: vec!["The model credential is not injected in the trial: the team's grant comes with the workload.".into()],
+            ..Found::default()
+        };
+        let workload = WorkloadRef::parse("growth/release-notes").unwrap();
+        let needs = ["workload growth/release-notes added: authority.team is ask".to_owned()];
+        insta::assert_snapshot!(card(&Card {
+            workload: &workload,
+            completed: &completed,
+            found: &found,
+            charter: &charter,
+            scenarios: &[],
+            needs_ops: &needs,
+        }));
+    }
+
+    /// The end of the trial's log, which the agent can write to, goes into
+    /// the pull request through the secret filter.
+    #[test]
+    fn the_card_shows_no_secret_from_the_trial_s_log() {
+        let charter: Charter = tenir_record::parse::from_yaml(include_str!(
+            "../../../fixtures/records/charters/valid/lab.yaml"
+        ))
+        .unwrap();
+        let completed: Workload = tenir_record::parse::from_yaml(&format!(
+            "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/notes@sha256:{}\nrun: {{ finishWithin: 7m }}\nallocation: {{ cpu: 400m, memory: 896Mi, atOnce: 1 }}\n",
+            "9f2c".repeat(16)
+        ))
+        .unwrap();
+        let mut result = result(612_368_384, 41.8, 192.0, 0);
+        // A fake key in Anthropic's format, split so that secret scanners skip it.
+        let key = concat!(
+            "sk-ant-api03-",
+            "Kx9mP2nQ8rT4vW7yZ3cF6hJ1lN5sA9bD2eG5kM8pR1tX4zB7"
+        );
+        result.log_tail = format!("started\nANTHROPIC_API_KEY={key}\ndone");
+        let found = Found {
+            result: Some(result),
+            ..Found::default()
+        };
+        let workload = WorkloadRef::parse("growth/notes").unwrap();
+        let text = card(&Card {
+            workload: &workload,
+            completed: &completed,
+            found: &found,
+            charter: &charter,
+            scenarios: &[],
+            needs_ops: &[],
+        });
+        assert!(!text.contains(key), "{text}");
+        assert!(text.contains("started"), "{text}");
+    }
+
+    #[test]
+    fn an_image_s_labels_propose_scenarios_and_hosts() {
+        let labels: BTreeMap<String, String> = [
+            (
+                "dev.tenir.scenario.says-its-goal",
+                r#"{ goal: Write the notes, settings: { LANGUAGE: en }, check: { output: "^The goal was: " } }"#,
+            ),
+            ("dev.tenir.scenario.exits", "{ goal: Finish, runs: 3, check: { exitCode: 0 } }"),
+            ("dev.tenir.scenario.no-check", "{ goal: Finish }"),
+            ("dev.tenir.scenario.Not_A_Name", "{ goal: Finish, check: { exitCode: 0 } }"),
+            ("dev.tenir.reach.hosts", "api.openai.com, api.github.com,, https://nope"),
+            ("dev.tenir.pass", "2 of 3"),
+            ("org.opencontainers.image.title", "notes"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let found = labelled(&labels);
+        let names: Vec<&str> = found.scenarios.keys().map(Name::as_str).collect();
+        assert_eq!(names, ["exits", "says-its-goal"]);
+        let n = |name: &str| Name::new(name).unwrap();
+        let notes = &found.scenarios[&n("says-its-goal")];
+        assert_eq!(notes.goal, "Write the notes");
+        assert_eq!(notes.settings["LANGUAGE"], "en");
+        assert_eq!(found.scenarios[&n("exits")].runs, Some(3));
+        let hosts: Vec<&str> = found.hosts.iter().map(Host::as_str).collect();
+        assert_eq!(hosts, ["api.openai.com", "api.github.com"]);
+        assert_eq!(found.notes.len(), 3, "{:#?}", found.notes);
+        assert_eq!(found.pass, Some(PassRule { passes: 2, runs: 3 }));
+        let mut every = Workload::clone(&tenir_record::parse::from_yaml(
+            "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/notes:1.0\n",
+        )
+        .unwrap());
+        pass_for(&mut every, 0, &Labelled::default());
+        assert_eq!(every.pass, None, "no scenarios, no pass rule");
+        pass_for(&mut every, 1, &Labelled::default());
+        assert_eq!(every.pass, Some(PassRule { passes: 1, runs: 1 }));
+        pass_for(&mut every, 1, &found);
+        assert_eq!(
+            every.pass,
+            Some(PassRule { passes: 1, runs: 1 }),
+            "what is set stays"
+        );
+        assert!(
+            scenario_file(&n("exits"), &found.scenarios[&n("exits")]).starts_with(
+                "# Drafted by Tenir from the image's label dev.tenir.scenario.exits.\n"
+            )
+        );
+
+        let charter: Charter = tenir_record::parse::from_yaml(include_str!(
+            "../../../fixtures/records/trees/built/charter/lab.yaml"
+        ))
+        .unwrap();
+        let declared: Workload = tenir_record::parse::from_yaml(
+            "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/notes:1.0\n",
+        )
+        .unwrap();
+        // The host of growth's credential is its model; the other is a host.
+        let mut drafted = declared.clone();
+        reach_from(&mut drafted, &found.hosts, &charter);
+        assert_eq!(
+            drafted.reach.model.as_ref().map(Name::as_str),
+            Some("growth-openai")
+        );
+        let hosts: Vec<&str> = drafted.reach.hosts.iter().map(Host::as_str).collect();
+        assert_eq!(hosts, ["api.github.com"]);
+        // A reach the owner wrote stays as it is.
+        let mut owned = declared;
+        owned.reach.hosts = vec![Host::parse("example.com").unwrap()];
+        reach_from(&mut owned, &found.hosts, &charter);
+        assert!(owned.reach.model.is_none());
+        assert_eq!(owned.reach.hosts.len(), 1);
+    }
+
+    #[test]
+    fn what_the_owner_wrote_stays() {
+        let declared: Workload = tenir_record::parse::from_yaml(
+            "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/notes:1.0\nrun: { finishWithin: 20m }\n",
+        )
+        .unwrap();
+        let found = Found {
+            inspection: Some(Inspection {
+                reference: "ghcr.io/acme/notes:1.0".into(),
+                pinned: format!("ghcr.io/acme/notes@sha256:{}", "1".repeat(64)),
+                digest: format!("sha256:{}", "1".repeat(64)),
+                index_digest: None,
+                os: "linux".into(),
+                architecture: "arm64".into(),
+                entrypoint: vec!["/agent".into()],
+                command: Vec::new(),
+                working_dir: None,
+                user: None,
+                env_names: Vec::new(),
+                labels: Default::default(),
+                layers: 1,
+                size: 1,
+            }),
+            ..Found::default()
+        };
+        let sized = size(None, &draft());
+        let completed = complete(&declared, &found, &sized);
+        assert!(completed.image.digest().is_some(), "pinned");
+        assert_eq!(completed.run.finish_within.unwrap().to_string(), "20m");
+        assert_eq!(completed.allocation.unwrap().at_once, 1);
+        let reread: Workload =
+            tenir_record::parse::from_yaml(&file(&complete(&declared, &found, &sized))).unwrap();
+        assert!(reread.missing(0).is_empty(), "{:?}", reread.missing(0));
+    }
+}

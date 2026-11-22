@@ -1,0 +1,11 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: base
+    pack: base
+    version: v1.2.0
+    parameters: { mode: "on" }
+    reason: The app runs on base.
+    change: { phase: install, step: access, entry: 20261117t100000-install-base }

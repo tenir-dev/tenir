@@ -1,0 +1,1688 @@
+{
+ "/api/v1/namespaces": {
+  "apiVersion": "v1",
+  "items": [
+   {
+    "metadata": {
+     "name": "ate-system"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ax-system"
+    }
+   },
+   {
+    "metadata": {
+     "name": "default"
+    }
+   },
+   {
+    "metadata": {
+     "name": "kube-node-lease"
+    }
+   },
+   {
+    "metadata": {
+     "name": "kube-public"
+    }
+   },
+   {
+    "metadata": {
+     "name": "kube-system"
+    }
+   },
+   {
+    "metadata": {
+     "name": "local-path-storage"
+    }
+   },
+   {
+    "metadata": {
+     "name": "otel-system"
+    }
+   },
+   {
+    "metadata": {
+     "name": "podcertificate-controller-system"
+    }
+   }
+  ],
+  "kind": "NamespaceList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/api/v1/nodes": {
+  "apiVersion": "v1",
+  "items": [
+   {
+    "metadata": {
+     "labels": {
+      "node-role.kubernetes.io/control-plane": ""
+     },
+     "name": "ax-e2e-control-plane"
+    },
+    "spec": {
+     "providerID": "kind://docker/ax-e2e/ax-e2e-control-plane"
+    },
+    "status": {
+     "allocatable": {
+      "cpu": "12",
+      "memory": "8124256Ki"
+     },
+     "nodeInfo": {
+      "architecture": "arm64",
+      "containerRuntimeVersion": "containerd://2.3.4",
+      "kernelVersion": "7.0.12-linuxkit",
+      "kubeletVersion": "v1.37.0",
+      "osImage": "Debian GNU/Linux 13 (trixie)"
+     }
+    }
+   }
+  ],
+  "kind": "NodeList",
+  "metadata": {
+   "resourceVersion": "1953"
+  }
+ },
+ "/api/v1/pods?fieldSelector=status.phase!=Succeeded,status.phase!=Failed": {
+  "apiVersion": "v1",
+  "items": [
+   {
+    "metadata": {
+     "name": "ate-api-server-675f7988cd-bnv4m",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "ate-api-server",
+       "resources": {}
+      }
+     ],
+     "initContainers": [
+      {
+       "name": "objectstore-plugin",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ate-api-server-675f7988cd-h7r5j",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "ate-api-server",
+       "resources": {}
+      }
+     ],
+     "initContainers": [
+      {
+       "name": "objectstore-plugin",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ate-controller-7984566f8d-68z2n",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "ate-controller",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ate-idp-server-dcd5f565f-8jbd9",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "ate-idp-server",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ate-idp-server-dcd5f565f-jqdkh",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "ate-idp-server",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "atelet-29mvp",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "atelet",
+       "resources": {
+        "requests": {
+         "cpu": "50m",
+         "memory": "128Mi"
+        }
+       }
+      }
+     ],
+     "initContainers": [
+      {
+       "name": "objectstore-plugin",
+       "resources": {
+        "requests": {
+         "cpu": "50m",
+         "memory": "128Mi"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "atenet-egress-84dfbb6c45-dvk2q",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "envoy",
+       "resources": {}
+      },
+      {
+       "name": "ext-proc",
+       "resources": {}
+      }
+     ],
+     "initContainers": [
+      {
+       "name": "e2e-egress-upstream-roots",
+       "resources": {}
+      },
+      {
+       "name": "sdsmint",
+       "resources": {
+        "requests": {
+         "cpu": "200m",
+         "memory": "512Mi"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "atenet-router-8f8f5667d-xd6mx",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "atenet-router",
+       "resources": {}
+      },
+      {
+       "name": "envoy",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "k8s-credential-provider-5975868478-9f27j",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "k8s-credential-provider",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "postgres-0",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "postgres",
+       "resources": {
+        "requests": {
+         "cpu": "250m",
+         "memory": "1Gi"
+        }
+       }
+      }
+     ],
+     "initContainers": [
+      {
+       "name": "tls-reloader",
+       "resources": {
+        "requests": {
+         "cpu": "10m",
+         "memory": "32Mi"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "rustfs-54c86945fb-w9wc7",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "rustfs",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ax-echo-68ffb6644-td8vf",
+     "namespace": "ax-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "echo",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ax-postgres-0",
+     "namespace": "ax-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "postgres",
+       "resources": {
+        "requests": {
+         "cpu": "100m",
+         "memory": "256Mi"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ax-server-59955dc694-lkv6t",
+     "namespace": "ax-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "ax-server",
+       "resources": {
+        "requests": {
+         "cpu": "100m",
+         "memory": "128Mi"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ax-workers-5785759947-7ll6k",
+     "namespace": "ax-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "worker",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ax-workers-5785759947-9sccq",
+     "namespace": "ax-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "worker",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ax-workers-5785759947-9z6jt",
+     "namespace": "ax-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "worker",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "ax-workers-5785759947-kj7b7",
+     "namespace": "ax-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "worker",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "coredns-559f6c778d-9cm78",
+     "namespace": "kube-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "coredns",
+       "resources": {
+        "requests": {
+         "cpu": "100m",
+         "memory": "70Mi"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "coredns-559f6c778d-9jlf9",
+     "namespace": "kube-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "coredns",
+       "resources": {
+        "requests": {
+         "cpu": "100m",
+         "memory": "70Mi"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "etcd-ax-e2e-control-plane",
+     "namespace": "kube-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "etcd",
+       "resources": {
+        "requests": {
+         "cpu": "100m",
+         "memory": "100Mi"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "kindnet-zlvcb",
+     "namespace": "kube-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "kindnet-cni",
+       "resources": {
+        "requests": {
+         "cpu": "100m",
+         "memory": "50Mi"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "kube-apiserver-ax-e2e-control-plane",
+     "namespace": "kube-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "kube-apiserver",
+       "resources": {
+        "requests": {
+         "cpu": "250m"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "kube-controller-manager-ax-e2e-control-plane",
+     "namespace": "kube-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "kube-controller-manager",
+       "resources": {
+        "requests": {
+         "cpu": "200m"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "kube-proxy-kc4j6",
+     "namespace": "kube-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "kube-proxy",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "kube-scheduler-ax-e2e-control-plane",
+     "namespace": "kube-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "kube-scheduler",
+       "resources": {
+        "requests": {
+         "cpu": "100m"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "local-path-provisioner-75f7fc7dc5-ntc52",
+     "namespace": "local-path-storage"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "local-path-provisioner",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "jaeger-fb9948ddf-lnm8q",
+     "namespace": "otel-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "jaeger",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "opentelemetry-collector-6f5b87f5dd-mhfxz",
+     "namespace": "otel-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "otel-collector",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "prometheus-5b5fb67d57-76gqn",
+     "namespace": "otel-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "prometheus",
+       "resources": {
+        "requests": {
+         "cpu": "100m",
+         "memory": "128Mi"
+        }
+       }
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   },
+   {
+    "metadata": {
+     "name": "podcertificate-controller-57c94fb5b-f4t9z",
+     "namespace": "podcertificate-controller-system"
+    },
+    "spec": {
+     "containers": [
+      {
+       "name": "controller",
+       "resources": {}
+      }
+     ]
+    },
+    "status": {
+     "phase": "Running"
+    }
+   }
+  ],
+  "kind": "PodList",
+  "metadata": {
+   "resourceVersion": "1953"
+  }
+ },
+ "/apis": {
+  "apiVersion": "v1",
+  "groups": [
+   {
+    "name": "apiregistration.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "apiregistration.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "apiregistration.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "apps",
+    "preferredVersion": {
+     "groupVersion": "apps/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "apps/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "events.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "events.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "events.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "authentication.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "authentication.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "authentication.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "authorization.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "authorization.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "authorization.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "autoscaling",
+    "preferredVersion": {
+     "groupVersion": "autoscaling/v2",
+     "version": "v2"
+    },
+    "versions": [
+     {
+      "groupVersion": "autoscaling/v2",
+      "version": "v2"
+     },
+     {
+      "groupVersion": "autoscaling/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "batch",
+    "preferredVersion": {
+     "groupVersion": "batch/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "batch/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "certificates.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "certificates.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "certificates.k8s.io/v1",
+      "version": "v1"
+     },
+     {
+      "groupVersion": "certificates.k8s.io/v1beta1",
+      "version": "v1beta1"
+     }
+    ]
+   },
+   {
+    "name": "networking.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "networking.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "networking.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "policy",
+    "preferredVersion": {
+     "groupVersion": "policy/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "policy/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "rbac.authorization.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "rbac.authorization.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "rbac.authorization.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "storage.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "storage.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "storage.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "admissionregistration.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "admissionregistration.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "admissionregistration.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "apiextensions.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "apiextensions.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "apiextensions.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "scheduling.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "scheduling.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "scheduling.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "coordination.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "coordination.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "coordination.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "node.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "node.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "node.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "discovery.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "discovery.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "discovery.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "resource.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "resource.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "resource.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "flowcontrol.apiserver.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "flowcontrol.apiserver.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "flowcontrol.apiserver.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "storagemigration.k8s.io",
+    "preferredVersion": {
+     "groupVersion": "storagemigration.k8s.io/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "storagemigration.k8s.io/v1",
+      "version": "v1"
+     }
+    ]
+   },
+   {
+    "name": "ate.dev",
+    "preferredVersion": {
+     "groupVersion": "ate.dev/v1",
+     "version": "v1"
+    },
+    "versions": [
+     {
+      "groupVersion": "ate.dev/v1",
+      "version": "v1"
+     }
+    ]
+   }
+  ],
+  "kind": "APIGroupList"
+ },
+ "/apis/apiextensions.k8s.io/v1/customresourcedefinitions": {
+  "apiVersion": "meta.k8s.io/v1",
+  "items": [
+   {
+    "apiVersion": "meta.k8s.io/v1",
+    "kind": "PartialObjectMetadata",
+    "metadata": {
+     "name": "csidriverconfigs.ate.dev"
+    }
+   },
+   {
+    "apiVersion": "meta.k8s.io/v1",
+    "kind": "PartialObjectMetadata",
+    "metadata": {
+     "name": "sandboxconfigs.ate.dev"
+    }
+   },
+   {
+    "apiVersion": "meta.k8s.io/v1",
+    "kind": "PartialObjectMetadata",
+    "metadata": {
+     "name": "workerpools.ate.dev"
+    }
+   }
+  ],
+  "kind": "PartialObjectMetadataList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/argocd/daemonsets": {
+  "apiVersion": "apps/v1",
+  "items": [],
+  "kind": "DaemonSetList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/argocd/deployments": {
+  "apiVersion": "apps/v1",
+  "items": [],
+  "kind": "DeploymentList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/argocd/statefulsets": {
+  "apiVersion": "apps/v1",
+  "items": [],
+  "kind": "StatefulSetList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/ate-system/daemonsets": {
+  "apiVersion": "apps/v1",
+  "items": [
+   {
+    "metadata": {
+     "name": "atelet",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "ghcr.io/agent-substrate/substrate/atelet:v1.0.0@sha256:79abc69f982392adbcbc3332cd8191cf74ac3cd1f4a43c44e9c8a3ce16488b6e",
+         "name": "atelet"
+        }
+       ],
+       "initContainers": [
+        {
+         "image": "ghcr.io/agent-substrate/substrate/objectstore-plugin:v1.0.0@sha256:485cf92b31fed761c53f478d17ed69bf552a2cd8e8cf3b24b98a3e06789ee274",
+         "name": "objectstore-plugin"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "desiredNumberScheduled": 1,
+     "numberReady": 1
+    }
+   }
+  ],
+  "kind": "DaemonSetList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/ate-system/deployments": {
+  "apiVersion": "apps/v1",
+  "items": [
+   {
+    "metadata": {
+     "name": "ate-api-server",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "replicas": 2,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "ghcr.io/agent-substrate/substrate/ateapi:v1.0.0@sha256:2f1ee444b126b6e3620045b61d2a87507fb0f889da0249656c474ab59dc2beaf",
+         "name": "ate-api-server"
+        }
+       ],
+       "initContainers": [
+        {
+         "image": "ghcr.io/agent-substrate/substrate/objectstore-plugin:v1.0.0@sha256:485cf92b31fed761c53f478d17ed69bf552a2cd8e8cf3b24b98a3e06789ee274",
+         "name": "objectstore-plugin"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 2
+    }
+   },
+   {
+    "metadata": {
+     "name": "ate-controller",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "replicas": 1,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "ghcr.io/agent-substrate/substrate/atecontroller:v1.0.0@sha256:44b3a127048e1da8c15dff35f65defe73f4e54ebb985bc020aa9bb0e6eb029b2",
+         "name": "ate-controller"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 1
+    }
+   },
+   {
+    "metadata": {
+     "name": "ate-idp-server",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "replicas": 2,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "ghcr.io/agent-substrate/substrate/ate-idp-server:v1.0.0@sha256:9553c0e60a8ad8bbb1c54c59e59cf0d33a338bf4f883b6f806610dc407f49f7c",
+         "name": "ate-idp-server"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 2
+    }
+   },
+   {
+    "metadata": {
+     "name": "atenet-egress",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "replicas": 1,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.0@sha256:fc8e4c3ee9060a01153e4d4af571f3db294e60d536422e8a8c2996fa4a72bf8b",
+         "name": "envoy"
+        },
+        {
+         "image": "ghcr.io/agent-substrate/substrate/atenet:v1.0.0@sha256:04f7d93dc3fb3deda688137077226c12ce2da41cd4753adff708e3737dc59e20",
+         "name": "ext-proc"
+        }
+       ],
+       "initContainers": [
+        {
+         "image": "ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.0@sha256:fc8e4c3ee9060a01153e4d4af571f3db294e60d536422e8a8c2996fa4a72bf8b",
+         "name": "e2e-egress-upstream-roots"
+        },
+        {
+         "image": "ghcr.io/agent-substrate/substrate/atenet:v1.0.0@sha256:04f7d93dc3fb3deda688137077226c12ce2da41cd4753adff708e3737dc59e20",
+         "name": "sdsmint"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 1
+    }
+   },
+   {
+    "metadata": {
+     "name": "atenet-router",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "replicas": 1,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "ghcr.io/agent-substrate/substrate/atenet:v1.0.0@sha256:04f7d93dc3fb3deda688137077226c12ce2da41cd4753adff708e3737dc59e20",
+         "name": "atenet-router"
+        },
+        {
+         "image": "ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.0@sha256:fc8e4c3ee9060a01153e4d4af571f3db294e60d536422e8a8c2996fa4a72bf8b",
+         "name": "envoy"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 1
+    }
+   },
+   {
+    "metadata": {
+     "name": "k8s-credential-provider",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "replicas": 1,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "ghcr.io/agent-substrate/substrate/kubernetes-secrets:v1.0.0@sha256:21d494e2461d920bb03a66a0cdf574835c7d2e019b7941acef675ecff5702344",
+         "name": "k8s-credential-provider"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 1
+    }
+   },
+   {
+    "metadata": {
+     "name": "rustfs",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "replicas": 1,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "rustfs/rustfs:1.0.3@sha256:9ca9559533b537d10482fe923288b676ad08f92a7069d9a17327fbae3cab688b",
+         "name": "rustfs"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 1
+    }
+   }
+  ],
+  "kind": "DeploymentList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/ate-system/statefulsets": {
+  "apiVersion": "apps/v1",
+  "items": [
+   {
+    "metadata": {
+     "name": "postgres",
+     "namespace": "ate-system"
+    },
+    "spec": {
+     "replicas": 1,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "postgres:18-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15",
+         "name": "postgres"
+        }
+       ],
+       "initContainers": [
+        {
+         "image": "postgres:18-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15",
+         "name": "tls-reloader"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 1
+    }
+   }
+  ],
+  "kind": "StatefulSetList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/ax-system/daemonsets": {
+  "apiVersion": "apps/v1",
+  "items": [],
+  "kind": "DaemonSetList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/ax-system/deployments": {
+  "apiVersion": "apps/v1",
+  "items": [
+   {
+    "metadata": {
+     "name": "ax-echo",
+     "namespace": "ax-system"
+    },
+    "spec": {
+     "replicas": 1,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "localhost:5001/ax-task-runner@sha256:68956f4f95d9570225f57ba03162d02fc0cb21863e6b50b6ba931568390c4140",
+         "name": "echo"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 1
+    }
+   },
+   {
+    "metadata": {
+     "name": "ax-server",
+     "namespace": "ax-system"
+    },
+    "spec": {
+     "replicas": 1,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "localhost:5001/ax-server@sha256:f5a9f2d3c83001954a5c63ccd96c8bfba7ff7713d742f1ba45fc98168fb23c67",
+         "name": "ax-server"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 1
+    }
+   },
+   {
+    "metadata": {
+     "name": "ax-workers",
+     "namespace": "ax-system"
+    },
+    "spec": {
+     "replicas": 4,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.0@sha256:f8987236c6256f58c4b2625e543b43f4ae4bdded6ee6821c03d966effb7c0f17",
+         "name": "worker"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 4
+    }
+   }
+  ],
+  "kind": "DeploymentList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/ax-system/statefulsets": {
+  "apiVersion": "apps/v1",
+  "items": [
+   {
+    "metadata": {
+     "name": "ax-postgres",
+     "namespace": "ax-system"
+    },
+    "spec": {
+     "replicas": 1,
+     "selector": {},
+     "template": {
+      "spec": {
+       "containers": [
+        {
+         "image": "postgres:17-alpine",
+         "name": "postgres"
+        }
+       ]
+      }
+     }
+    },
+    "status": {
+     "readyReplicas": 1
+    }
+   }
+  ],
+  "kind": "StatefulSetList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/flux-system/daemonsets": {
+  "apiVersion": "apps/v1",
+  "items": [],
+  "kind": "DaemonSetList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/flux-system/deployments": {
+  "apiVersion": "apps/v1",
+  "items": [],
+  "kind": "DeploymentList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/apps/v1/namespaces/flux-system/statefulsets": {
+  "apiVersion": "apps/v1",
+  "items": [],
+  "kind": "StatefulSetList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/apis/certificates.k8s.io/v1": {
+  "apiVersion": "v1",
+  "groupVersion": "certificates.k8s.io/v1",
+  "kind": "APIResourceList",
+  "resources": [
+   {
+    "kind": "CertificateSigningRequest",
+    "name": "certificatesigningrequests",
+    "namespaced": false,
+    "shortNames": [
+     "csr"
+    ],
+    "singularName": "certificatesigningrequest",
+    "storageVersionHash": "95fRKMXA+00=",
+    "verbs": [
+     "create",
+     "delete",
+     "deletecollection",
+     "get",
+     "list",
+     "patch",
+     "update",
+     "watch"
+    ]
+   },
+   {
+    "kind": "CertificateSigningRequest",
+    "name": "certificatesigningrequests/approval",
+    "namespaced": false,
+    "singularName": "",
+    "verbs": [
+     "get",
+     "patch",
+     "update"
+    ]
+   },
+   {
+    "kind": "CertificateSigningRequest",
+    "name": "certificatesigningrequests/status",
+    "namespaced": false,
+    "singularName": "",
+    "verbs": [
+     "get",
+     "patch",
+     "update"
+    ]
+   },
+   {
+    "kind": "ClusterTrustBundle",
+    "name": "clustertrustbundles",
+    "namespaced": false,
+    "singularName": "clustertrustbundle",
+    "storageVersionHash": "v5yhuVertL4=",
+    "verbs": [
+     "create",
+     "delete",
+     "deletecollection",
+     "get",
+     "list",
+     "patch",
+     "update",
+     "watch"
+    ]
+   },
+   {
+    "kind": "PodCertificateRequest",
+    "name": "podcertificaterequests",
+    "namespaced": true,
+    "singularName": "podcertificaterequest",
+    "storageVersionHash": "wYA9yXQH8fg=",
+    "verbs": [
+     "create",
+     "delete",
+     "deletecollection",
+     "get",
+     "list",
+     "patch",
+     "update",
+     "watch"
+    ]
+   },
+   {
+    "kind": "PodCertificateRequest",
+    "name": "podcertificaterequests/status",
+    "namespaced": true,
+    "singularName": "",
+    "verbs": [
+     "get",
+     "patch",
+     "update"
+    ]
+   }
+  ]
+ },
+ "/apis/certificates.k8s.io/v1beta1": {
+  "apiVersion": "v1",
+  "groupVersion": "certificates.k8s.io/v1beta1",
+  "kind": "APIResourceList",
+  "resources": [
+   {
+    "kind": "ClusterTrustBundle",
+    "name": "clustertrustbundles",
+    "namespaced": false,
+    "singularName": "clustertrustbundle",
+    "storageVersionHash": "v5yhuVertL4=",
+    "verbs": [
+     "create",
+     "delete",
+     "deletecollection",
+     "get",
+     "list",
+     "patch",
+     "update",
+     "watch"
+    ]
+   },
+   {
+    "kind": "PodCertificateRequest",
+    "name": "podcertificaterequests",
+    "namespaced": true,
+    "singularName": "podcertificaterequest",
+    "storageVersionHash": "wYA9yXQH8fg=",
+    "verbs": [
+     "create",
+     "delete",
+     "deletecollection",
+     "get",
+     "list",
+     "patch",
+     "update",
+     "watch"
+    ]
+   },
+   {
+    "kind": "PodCertificateRequest",
+    "name": "podcertificaterequests/status",
+    "namespaced": true,
+    "singularName": "",
+    "verbs": [
+     "get",
+     "patch",
+     "update"
+    ]
+   }
+  ]
+ },
+ "/apis/storage.k8s.io/v1/storageclasses": {
+  "apiVersion": "storage.k8s.io/v1",
+  "items": [
+   {
+    "metadata": {
+     "annotations": {
+      "storageclass.kubernetes.io/is-default-class": "true"
+     },
+     "name": "standard"
+    },
+    "provisioner": "rancher.io/local-path"
+   }
+  ],
+  "kind": "StorageClassList",
+  "metadata": {
+   "resourceVersion": "1954"
+  }
+ },
+ "/version": {
+  "buildDate": "2026-08-26T10:44:25Z",
+  "compiler": "gc",
+  "emulationMajor": "1",
+  "emulationMinor": "37",
+  "gitCommit": "f54c212e3a2f75d674b717a9b29052b20b60aefc",
+  "gitTreeState": "clean",
+  "gitVersion": "v1.37.0",
+  "goVersion": "go1.26.6",
+  "major": "1",
+  "minCompatibilityMajor": "1",
+  "minCompatibilityMinor": "36",
+  "minor": "37",
+  "platform": "linux/arm64"
+ },
+ "_recorded": {
+  "at": "2026-11-16T23:59:07Z",
+  "note": "A kind cluster built by AX's make e2e-setup at 68877621f9e2, with Agent Substrate v1.0.0, on linux/arm64 Docker Desktop"
+ }
+}

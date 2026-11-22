@@ -1,0 +1,10 @@
+# Tenir sets a rollout timeout that holds a line break, and the line after it
+# becomes a key of the installer's settings. No value writes YAML: it fails.
+base: lab
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "component lab/agent-substrate reconfigured: rolloutTimeout", outcome: allowed, class: platform-patch, why: authority.platform-patch is alone }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml changed, outcome: needs, from: [ops] }
+  - { change: changelog lab/20261121t030000-patch added, outcome: allowed }

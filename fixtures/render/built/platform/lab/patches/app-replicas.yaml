@@ -1,0 +1,4 @@
+target: app/Deployment/app
+reason: two replicas survive a node drain
+patch:
+  - { op: replace, path: /spec/replicas, value: 2 }

@@ -1,0 +1,7 @@
+# Ops edits a generated file by hand. Nobody does: people pin instead.
+base: lab
+author: avery
+approvals: [avery]
+passes: false
+expect:
+  - { change: generated platform/lab/system/agent-substrate/installer-access.yaml changed, outcome: refused, why: never by hand }

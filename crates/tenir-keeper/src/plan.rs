@@ -1,0 +1,418 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The planner: from the charter, the accepted workloads and the packs, the
+//! components the cluster needs, compared with `platform.yaml`, as an
+//! ordered plan of the packs' steps. Pure: the same record, packs and
+//! inputs give the same plan.
+//!
+//! The first accepted workload that runs as a task in a gVisor sandbox needs
+//! Agent Substrate, a worker pool and AX, and Argo CD when the cluster has no
+//! GitOps engine. Components install in the order of their packs' needs and
+//! each pack's steps in its own order.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use tenir_packs::mirror::{self, Copy};
+use tenir_packs::sizing::worker_pool;
+use tenir_packs::{Index, Pack};
+use tenir_record::charter::WorkloadType;
+use tenir_record::platform::{Component, Parameter, Phase};
+use tenir_record::workload::{Completeness, WorkloadAllocation};
+use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
+
+/// What the planner knows about the cluster and Tenir beyond the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inputs {
+    /// The keeper's image, which the AX pack's password Job runs.
+    pub keeper_image: String,
+    /// The keeper's identity for Agent Substrate's router.
+    pub keeper_identity: String,
+    /// The record repository, as the GitOps engine clones it.
+    pub record_repository: String,
+    /// The cluster's name in kind, on kind.
+    pub kind_cluster: Option<String>,
+    /// The cluster's default StorageClass, when it has one.
+    pub default_storage_class: Option<String>,
+    /// Whether a GitOps engine that is not Tenir's is on the cluster. A
+    /// charter that names one in `mustReuse.gitops` says so too.
+    pub gitops_present: bool,
+    /// Today, as `YYYY-MM-DD`, against which pins expire. Without it, every
+    /// pin holds.
+    pub today: Option<String>,
+    /// Packs the platform carries besides those its workloads need, by
+    /// name, as ops set the keeper up.
+    pub also: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedStep {
+    pub id: String,
+    pub class: ChangeClass,
+    pub undo: UndoKind,
+}
+
+/// One component to install or move: its entry in `platform.yaml` once
+/// done, the phase, and the steps in order.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Planned {
+    pub component: Component,
+    pub phase: Phase,
+    pub steps: Vec<PlannedStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Plan {
+    /// Images to copy into the charter's registry before any step.
+    #[serde(skip)]
+    pub copies: Vec<Copy>,
+    pub components: Vec<Planned>,
+    /// For ops: what will be installed, with which privileges, at what cost.
+    pub summary: Vec<String>,
+    /// What the charter's pins hold back, and why.
+    pub blocked: Vec<String>,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.components.is_empty()
+    }
+}
+
+/// The plan for `cluster`.
+pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -> Plan {
+    let Some(charter) = record.charters.get(cluster) else {
+        return Plan::default();
+    };
+    let allocations: Vec<WorkloadAllocation> = record
+        .workloads
+        .values()
+        .filter(|dir| {
+            dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+                && dir.workload.workload_type == WorkloadType::Task
+        })
+        .filter_map(|dir| dir.workload.allocation.clone())
+        .collect();
+    let tasks = record.workloads.values().any(|dir| {
+        dir.workload.workload_type == WorkloadType::Task
+            && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+    });
+    let may_run_tasks = charter.may_run.iter().any(|m| m.kind == WorkloadType::Task);
+    if !tasks || !may_run_tasks {
+        return removals(record, cluster, packs);
+    }
+    // Trials run under the draft allocation, one at a time each.
+    let trials = charter
+        .allocations
+        .get(&Name::new(tenir_record::charter::DRAFT).expect("a valid name"))
+        .map(|draft| WorkloadAllocation {
+            cpu: draft.cpu.clone(),
+            memory: draft.memory.clone(),
+            at_once: draft.at_once,
+        });
+    let size = worker_pool(allocations.iter().chain(trials.as_ref()));
+    let ax_identity = "spiffe://cluster.local/ns/ax-system/sa/ax-server";
+    let mut wanted: Vec<(&str, &str, BTreeMap<String, Parameter>)> = Vec::new();
+    let text = |s: &str| Parameter::Text(s.to_owned());
+    if !inputs.gitops_present && charter.must_reuse.gitops.is_none() {
+        wanted.push((
+            "argo-cd",
+            "The cluster has no GitOps engine.",
+            BTreeMap::from([("recordRepository".into(), text(&inputs.record_repository))]),
+        ));
+    }
+    let mut substrate = BTreeMap::from([
+        (
+            "routerIdentities".to_owned(),
+            text(&format!("{ax_identity},{}", inputs.keeper_identity)),
+        ),
+        (
+            "globalOwners".to_owned(),
+            text("system:serviceaccount:ax-system:ax-server"),
+        ),
+    ]);
+    if let Some(kind) = &inputs.kind_cluster {
+        substrate.insert("kindCluster".into(), text(kind));
+    }
+    wanted.push((
+        "agent-substrate",
+        "Tasks run in gVisor sandboxes on Agent Substrate.",
+        substrate,
+    ));
+    wanted.push((
+        "worker-pool",
+        "The accepted workloads' runs, and AX's canary task.",
+        BTreeMap::from([
+            (
+                "size".to_owned(),
+                Parameter::Number(i64::from(size.replicas)),
+            ),
+            ("workerCpu".to_owned(), text(size.cpu.as_str())),
+            ("workerMemory".to_owned(), text(size.memory.as_str())),
+        ]),
+    ));
+    let mut ax = BTreeMap::from([("tenirImage".to_owned(), text(&inputs.keeper_image))]);
+    if let Some(class) = &inputs.default_storage_class {
+        ax.insert("storageClass".into(), text(class));
+    }
+    wanted.push(("ax", "Tasks are AX tasks.", ax));
+    for name in &inputs.also {
+        // Tenir itself runs with the keeper's own image and record.
+        let parameters = if name == "tenir" {
+            BTreeMap::from([
+                ("image".to_owned(), text(&inputs.keeper_image)),
+                (
+                    "recordRepository".to_owned(),
+                    text(&inputs.record_repository),
+                ),
+            ])
+        } else {
+            BTreeMap::new()
+        };
+        wanted.push((
+            name.as_str(),
+            "Ops set the keeper up to carry it.",
+            parameters,
+        ));
+    }
+
+    let platform = record.platforms.get(cluster);
+    let mut components = Vec::new();
+    let mut blocked = Vec::new();
+    for (pack_name, reason, parameters) in wanted {
+        let Some(pack) = packs.get(pack_name) else {
+            continue;
+        };
+        let name = Name::new(component_name(pack_name)).expect("a valid name");
+        let existing = platform.and_then(|p| p.component(name.as_str()));
+        let version = pack.pin.version().to_owned();
+        let pin = charter.pins.iter().find(|p| {
+            p.component.as_str() == pack_name
+                && inputs.today.as_deref().is_none_or(|today| {
+                    p.until.as_ref().is_none_or(|until| until.as_str() >= today)
+                })
+        });
+        let (phase, steps): (Phase, Vec<&tenir_packs::model::Step>) = match existing {
+            None => (Phase::Install, pack.steps.install.iter().collect()),
+            Some(found) if found.version == version && found.change.is_none() => continue,
+            Some(found) if found.change.is_some() => continue,
+            // The release that plans an upgrade is the one it moves to, so the
+            // steps that the release moved from renders are not its own.
+            Some(found) => (
+                Phase::Upgrade,
+                pack.upgrade_steps(&found.version)
+                    .into_iter()
+                    .filter(|s| !s.by_current)
+                    .collect(),
+            ),
+        };
+        if let Some(pin) = pin
+            && pin.version != version
+        {
+            let until = pin
+                .until
+                .as_ref()
+                .map(|u| format!(" until {}", u.as_str()))
+                .unwrap_or_default();
+            let why = pin
+                .reason
+                .as_ref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default();
+            blocked.push(match existing {
+                Some(found) => format!(
+                    "{name} stays at {} by the charter's pin at {}{until}{why}; this release carries {version}",
+                    found.version, pin.version
+                ),
+                None => format!(
+                    "{name} is not installed: the charter pins it at {}{until}{why}, and this release carries {version}",
+                    pin.version
+                ),
+            });
+            continue;
+        }
+        components.push(Planned {
+            component: Component {
+                name,
+                pack: pack.name.clone(),
+                version,
+                parameters,
+                reason: reason.to_owned(),
+                workloads: record.workloads.keys().cloned().collect(),
+                pin: pin.map(|p| tenir_record::platform::PinNote {
+                    version: p.version.clone(),
+                    until: p.until.clone(),
+                }),
+                change: None,
+            },
+            phase,
+            steps: steps
+                .iter()
+                .map(|s| PlannedStep {
+                    id: s.id.to_string(),
+                    class: s.class,
+                    undo: s.undo,
+                })
+                .collect(),
+        });
+    }
+    order(&mut components, packs);
+    let copies = charter
+        .must_reuse
+        .registry
+        .as_ref()
+        .map(|registry| {
+            let mut target = platform
+                .cloned()
+                .unwrap_or_else(|| empty_platform(cluster, packs));
+            target.components = components.iter().map(|c| c.component.clone()).collect();
+            mirror::copies(packs, &target, registry)
+        })
+        .unwrap_or_default();
+    let summary = summary(&components, packs, &size);
+    Plan {
+        copies,
+        components,
+        summary,
+        blocked,
+    }
+}
+
+/// When the last workload that needs them is gone: the components that
+/// only workloads need, AX, the worker pool and Agent Substrate, removed in
+/// the reverse of their install. Argo CD stays: it applies the record.
+fn removals(record: &Snapshot, cluster: &Name, packs: &Index) -> Plan {
+    let Some(platform) = record.platforms.get(cluster) else {
+        return Plan::default();
+    };
+    let mut components = Vec::new();
+    for name in ["ax", "tenir-workers", "agent-substrate"] {
+        let Some(found) = platform.component(name).filter(|c| c.change.is_none()) else {
+            continue;
+        };
+        let Some(pack) = packs.get(found.pack.as_str()) else {
+            continue;
+        };
+        if pack.steps.remove.is_empty() {
+            continue;
+        }
+        let mut component = found.clone();
+        component.reason = "No workload needs it any more.".into();
+        component.workloads = Vec::new();
+        components.push(Planned {
+            component,
+            phase: Phase::Remove,
+            steps: pack
+                .steps
+                .remove
+                .iter()
+                .map(|s| PlannedStep {
+                    id: s.id.to_string(),
+                    class: s.class,
+                    undo: s.undo,
+                })
+                .collect(),
+        });
+    }
+    Plan {
+        components,
+        ..Plan::default()
+    }
+}
+
+/// The component's name in `platform.yaml`: the worker pool is Tenir's.
+fn component_name(pack: &str) -> &str {
+    match pack {
+        "worker-pool" => "tenir-workers",
+        other => other,
+    }
+}
+
+/// Packs a component needs come first; otherwise the order of the list.
+fn order(components: &mut [Planned], packs: &Index) {
+    let depth = |p: &Planned| -> usize {
+        packs
+            .get(p.component.pack.as_str())
+            .map(|pack| pack.pin.needs.len())
+            .unwrap_or(0)
+    };
+    components.sort_by_key(|p| (p.component.pack.as_str() != "argo-cd", depth(p)));
+}
+
+fn empty_platform(cluster: &Name, packs: &Index) -> tenir_record::Platform {
+    tenir_record::Platform {
+        kind: tenir_record::platform::PlatformKind::Platform,
+        version: tenir_record::Version::V1alpha1,
+        cluster: cluster.clone(),
+        release: crate::self_update::this_release(packs),
+        components: Vec::new(),
+        workloads: Vec::new(),
+    }
+}
+
+fn summary(
+    components: &[Planned],
+    packs: &Index,
+    size: &tenir_packs::sizing::PoolSize,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for planned in components {
+        let verb = match planned.phase {
+            Phase::Install => "Install",
+            Phase::Upgrade => "Move",
+            Phase::Remove => "Remove",
+        };
+        lines.push(format!(
+            "{verb} {} {} in {} steps.",
+            planned.component.name,
+            planned.component.version,
+            planned.steps.len()
+        ));
+        if let Some(pack) = packs.get(planned.component.pack.as_str()) {
+            lines.extend(privileges(pack));
+        }
+    }
+    if components
+        .iter()
+        .any(|c| c.component.pack.as_str() == "worker-pool")
+    {
+        lines.push(format!(
+            "The worker pool holds {} workers of {} CPU and {} memory each.",
+            size.replicas, size.cpu, size.memory
+        ));
+    }
+    if let Some(room) = components.iter().find_map(|c| {
+        packs.get(c.component.pack.as_str()).and_then(|p| {
+            p.requires.iter().find_map(|r| match &r.check {
+                tenir_packs::Check::Room { cpu, memory } => Some((cpu.clone(), memory.clone())),
+                _ => None,
+            })
+        })
+    }) {
+        lines.push(format!(
+            "Measured footprint of the shared components: {} CPU and {} memory requested.",
+            room.0, room.1
+        ));
+    }
+    lines
+}
+
+/// The rights a pack's component brings, in words for ops.
+fn privileges(pack: &Pack) -> Vec<String> {
+    match pack.name.as_str() {
+        "agent-substrate" => vec![
+            "Its installer runs as cluster-admin, only in Jobs in tenir-install.".into(),
+            "Its router lets AX's server and the keeper run commands in tasks that have debug on."
+                .into(),
+        ],
+        "ax" => vec![
+            "AX's server reads Secrets in every namespace, as upstream's manifests ask.".into(),
+        ],
+        "argo-cd" => vec!["Argo CD applies system/ with cluster-wide rights.".into()],
+        _ => Vec::new(),
+    }
+}

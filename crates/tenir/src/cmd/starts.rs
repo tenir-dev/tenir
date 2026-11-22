@@ -1,0 +1,39 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `tenir starts`: the commit each change under way began from, at a
+//! revision, one per line. A revert is judged by being that commit's tree,
+//! so the gate's workflow fetches these as well as the base and the head.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::Context;
+use tenir_record::Snapshot;
+
+#[derive(Debug, clap::Args)]
+pub struct Starts {
+    /// The record repository.
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    /// The revision whose changes under way to read, such as the base.
+    pub revision: String,
+}
+
+pub fn run(args: &Starts) -> anyhow::Result<ExitCode> {
+    let (snapshot, _) = Snapshot::from_git(&args.repo, &args.revision)
+        .with_context(|| format!("reading the revision {}", args.revision))?;
+    let mut starts: Vec<&str> = snapshot
+        .platforms
+        .values()
+        .flat_map(|p| p.components.iter())
+        .filter_map(|c| c.change.as_ref()?.from.as_deref())
+        .filter(|from| tenir_record::platform::is_commit_id(from))
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    for start in starts {
+        println!("{start}");
+    }
+    Ok(ExitCode::SUCCESS)
+}

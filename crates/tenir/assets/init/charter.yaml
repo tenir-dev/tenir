@@ -1,0 +1,38 @@
+# The charter of cluster __CLUSTER__: what may run there, each team's share,
+# and what Tenir may change alone, must ask about, or must never change.
+# Ops write it. tenir verify reads it from the base of every pull request, so
+# a change to it applies once it has merged.
+kind: Charter
+version: v1alpha1
+cluster: __CLUSTER__
+state: active
+bot: __BOT__
+people:
+  ops: [__OPS__]
+  # Each team of the AI crew, with the logins of its members:
+  # teams:
+  #   growth: [alice, bob]
+  teams: {}
+mayRun:
+  - { type: task, sandbox: gvisor }
+allocations:
+  # Each team's share of the cluster, for example:
+  # growth: { cpu: "4", memory: 8Gi, atOnce: 3 }
+  draft: { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h }
+# What each team's workloads may reach: credentials by name, and hosts.
+reach: {}
+# What Tenir must reuse, for example { gitops: argo-cd, registry: ghcr.io/acme/agents }.
+mustReuse: {}
+# What Tenir may do alone, must ask about, or must never do.
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+pins: []
+notify: {}

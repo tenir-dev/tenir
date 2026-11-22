@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: debug
+  namespace: tenir-install
+data:
+  note: added by hand

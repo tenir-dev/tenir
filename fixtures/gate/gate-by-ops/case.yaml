@@ -1,0 +1,7 @@
+# Ops changes the owners file.
+base: lab
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: gate CODEOWNERS changed, outcome: allowed }

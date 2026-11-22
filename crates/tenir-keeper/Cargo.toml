@@ -1,0 +1,50 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "tenir-keeper"
+description = "The keeper: what Tenir does and when"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+axum.workspace = true
+jiff.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tenir-ax.workspace = true
+tenir-charter.workspace = true
+tenir-cluster.workspace = true
+tenir-engine.workspace = true
+tenir-githost.workspace = true
+tenir-oci.workspace = true
+tenir-packs.workspace = true
+tenir-record.workspace = true
+tenir-secrets.workspace = true
+tenir-substrate.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+
+[dev-dependencies]
+insta.workspace = true
+rustls.workspace = true
+wiremock.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

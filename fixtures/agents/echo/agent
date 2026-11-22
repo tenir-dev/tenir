@@ -1,0 +1,19 @@
+#!/bin/sh
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# Tenir's sample agent without a model. It reads the goal that Tenir gives
+# a run in TENIR_GOAL, writes a result into the workspace when it has one,
+# prints the result and exits with 0. It reaches nothing.
+set -eu
+
+goal="${TENIR_GOAL:-nothing in particular}"
+result="# Result
+
+The goal was: ${goal}
+"
+
+dir="${RESULT_DIR:-/workspace}"
+if [ -d "${dir}" ] && [ -w "${dir}" ]; then
+  printf '%s' "${result}" > "${dir}/RESULT.md"
+fi
+printf '%s' "${result}"

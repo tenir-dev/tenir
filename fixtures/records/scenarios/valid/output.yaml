@@ -1,0 +1,9 @@
+kind: Scenario
+version: v1alpha1
+goal: Write release notes for the changes in CHANGES.md
+settings:
+  LANGUAGE: en
+  MAX_ITEMS: "10"
+runs: 5
+check:
+  output: "(?m)^## Release [0-9]+\\.[0-9]+"

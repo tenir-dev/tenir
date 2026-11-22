@@ -1,0 +1,26 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: agent-substrate-uninstall
+  namespace: tenir-install
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      serviceAccountName: agent-substrate-installer
+      restartPolicy: Never
+      containers:
+        - name: ate-setup
+          image: {{ images.installer }}
+          args: [--no-dev-env, delete, ate-system, --config, /settings/substrate-install.yaml]
+          env:
+            - name: KIND_CLUSTER_NAME
+              value: {{ params.kindCluster | tojson }}
+          volumeMounts:
+            - { name: settings, mountPath: /settings, readOnly: true }
+      volumes:
+        - name: settings
+          configMap:
+            name: agent-substrate-settings

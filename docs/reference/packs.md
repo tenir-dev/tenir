@@ -1,0 +1,736 @@
+# Pack format
+
+This page describes the format of a pack: the files it is made of, every field of `pack.yaml`, what its templates can use, and how Tenir renders, checks and undoes its steps. It is for anyone who wants to read the packs Tenir ships, change one, or write a new one.
+
+If you have not met packs before, read [Concepts](../concepts.md) first. [CONTRIBUTING.md](../../CONTRIBUTING.md) says how to propose a pack change.
+
+## What a pack is
+
+A pack is what Tenir knows about one component: what the component needs from a cluster, how to install, check, upgrade and remove it, and at which version. A pack is data. The planner, the renderer, the keeper and the gate are code, and a pack runs none of its own.
+
+A pack differs from a Helm chart in three ways:
+
+- **It has steps, not one apply.** Each step is one pull request to the record repository. The keeper waits for the GitOps engine to apply it and for the step's checks to pass before it opens the next.
+- **Each step says what it costs to take back.** It has a class, which the charter turns into "Tenir may do it alone", "ask" or "never", and an undo kind.
+- **It names its sources.** Every requirement says where upstream states it.
+
+Packs ship inside the Tenir release: the `tenir` binary carries them, and one release carries exactly one version of each component, tested together. [Decision record 0005](../adr/0005-one-release-one-set-of-pins.md) explains why.
+
+## The packs Tenir ships
+
+| Pack | Pins | Installs |
+| --- | --- | --- |
+| `agent-substrate` | release `v1.0.0` | [Agent Substrate](https://github.com/agent-substrate/substrate), through upstream's installer run as a Kubernetes Job. The installer runs as cluster-admin, and only this pack's Jobs run under that account. |
+| `worker-pool` | release `v1.0.0` | A pool of gVisor sandbox workers, sized by the planner from the accepted workloads. |
+| `ax` | commit `28c414720e32` | [AX](https://github.com/google/ax)'s server and its PostgreSQL. Its images are built by Tenir's pipeline at the pinned commit. |
+| `argo-cd` | release `v3.6.1` | Argo CD, for a cluster that has no GitOps engine. Upstream's manifest as it is, with its images pinned. |
+| `tenir` | release `v0.4.0`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
+
+The end-to-end suite keeps two packs of its own under `suite/packs/`: `suite-fault`, whose check never passes, and `previous/ax`, the AX pack of the previous Tenir release, for the upgrade scenario. Neither is part of a release.
+
+## Directory layout
+
+```text
+packs/<name>/
+  pack.yaml      the pack
+  templates/     manifests the renderer fills in
+  upstream/      upstream's own files, taken as they are
+  LICENSE        upstream's licence, when upstream/ holds anything
+  proto/         API definitions that an adapter is generated from, where one exists
+  installer/     the build context of an image Tenir builds for the pack (agent-substrate only)
+```
+
+The binary carries a pack's `pack.yaml`, everything under `templates/` and everything under `upstream/`. The other files are for building and reading: `proto/` is compiled into the AX and Agent Substrate clients (`tenir-ax`, `tenir-substrate`), `installer/` is the Dockerfile of Agent Substrate's installer image, and `LICENSE` keeps upstream's licence next to its files.
+
+A pack's name is its directory's name. A file under `templates/` or `upstream/` in a directory that has no `pack.yaml` stops the packs from loading.
+
+Each file of a pack that is not upstream's starts with the project's licence header: two `#` comment lines in `pack.yaml`, and a template comment (`{#- ... -#}`) in a template, which renders to nothing. Files under `upstream/` keep upstream's own header, and a comment in `pack.yaml` says which file of which version each one is.
+
+## `pack.yaml` at a glance
+
+| Field | Required | What it is |
+| --- | --- | --- |
+| `kind` | Yes | Always `Pack`. |
+| `name` | Yes | The pack's name, the same as its directory's. |
+| `pin` | Yes | The version the pack installs, and the packs it needs. See [`pin`](#pin). |
+| `rollsWith` | No | The pack whose upgrade rolls this pack's pods. See [`rollsWith`](#rollswith). |
+| `images` | No | Each image the pack uses, by a name, pinned by digest. See [`images`](#images). |
+| `requires` | No | What the cluster must offer, each with its source. See [`requires`](#requires). |
+| `parameters` | No | The values the templates use. See [`parameters`](#parameters). |
+| `moves` | No | How a move between two versions is classed. See [`moves`](#moves). |
+| `steps` | No | The `install`, `upgrade` and `remove` steps. A pack without steps installs nothing. See [`steps`](#steps). |
+| `checks` | No | The checks the steps name. See [`checks`](#checks). |
+| `exitRecord` | No | For AX only: the runner's log lines that start and end a task's command. See [`exitRecord`](#exitrecord). |
+
+A field Tenir does not know is refused, with its path. Field names are camelCase; values such as classes, undo kinds and actions are kebab-case.
+
+The smallest complete pack is the suite's fault pack. Its one step applies a ConfigMap, and its check waits for a Deployment that never comes:
+
+```yaml
+kind: Pack
+name: suite-fault
+pin:
+  release: v0.0.1
+steps:
+  install:
+    - id: fault
+      class: platform-install
+      undo: revert
+      renders: [fault.yaml]
+      checks: [never-ready]
+  remove:
+    - id: fault
+      class: platform-remove
+      undo: none
+checks:
+  - id: never-ready
+    check:
+      ready: { kind: Deployment, namespace: tenir-system, name: suite-fault-never-there }
+```
+
+## `pin`
+
+What the pack installs: exactly one of `release`, an upstream release tag, or `commit`, an upstream commit of 7 to 40 hexadecimal digits. `needs` names other packs, with the versions this one works with.
+
+```yaml
+# packs/ax/pack.yaml
+pin:
+  commit: 28c414720e32
+  needs:
+    agent-substrate: v1.0.x
+```
+
+What Tenir does with `needs`:
+
+- Every pack named there must be in the same release. A pack that needs one the release does not carry does not load.
+- A pack cannot need itself.
+- A pack's objects apply after those of the packs it needs: the renderer gives each level of `needs` its own range of sync waves, and the planner installs needed packs first.
+
+The version range itself, such as `v1.0.x`, is read by people. Tenir does not check it, because the packs of one release are tested together.
+
+The `tenir` pack's `release` must equal the Tenir release it ships in. A test fails when the two differ.
+
+## `rollsWith`
+
+The pack whose upgrade rolls this pack's pods. The worker pool's workers must move after Agent Substrate's node agent, at Agent Substrate's own `worker-pools` step:
+
+```yaml
+# packs/worker-pool/pack.yaml
+# Agent Substrate's upgrade rolls the workers at its worker-pools step, after
+# the node agent has moved: the pool's template names the release.
+rollsWith: agent-substrate
+```
+
+With `rollsWith: <pack>`, the renderer writes the annotation `tenir.dev/rolled-for: <pack> <version>` on the pod template of every object in this pack's files. While an upgrade of that pack has not reached its step whose action is `roll-pools`, the version is the one it moves from. From that step on, it is the version it moves to, so the annotation changes and the pods roll at that step.
+
+## `images`
+
+A name for each image the pack uses, with its reference pinned by digest. A reference without a digest is refused when the pack loads.
+
+```yaml
+# packs/ax/pack.yaml
+images:
+  server: ghcr.io/tenir-dev/tenir-packs/ax-server:28c414720e32@sha256:72c1442f497ddf1d1f6ebccc44996706337d5555ee402d46a99b8be3fee25c53
+  runner: ghcr.io/tenir-dev/tenir-packs/ax-task-runner:28c414720e32@sha256:34b626563b775aedbb01f95407bcea8eb89f410fece22d6194734f5206a211f9
+  runnerLayer: ghcr.io/tenir-dev/tenir-packs/ax-runner-layer:28c414720e32@sha256:7c1a1c0f94a92c130e7ea37af9f4c9f4e5e6be4b569f2e512d9255af02a5c2ec
+  cli: ghcr.io/tenir-dev/tenir-packs/ax-cli:28c414720e32@sha256:b089961479d27641466b7d40f13326dc8c5b68d8cc521677f0d30e4882e4370b
+  postgres: postgres:17-alpine@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7
+```
+
+Templates use the names, as `{{ images.server }}`. The [section on images](#how-images-are-pinned-and-mirrored) says where they come from and how they reach a cluster.
+
+A pack may list images that no template names. The Agent Substrate pack lists the images its installer runs, as Agent Substrate `v1.0.0`'s manifests pin them. The keeper's platform checks fail a component when a workload one of its `ready` checks looks at runs an image whose digest no installed pack pins, so the list is what the cluster is allowed to run.
+
+The `tenir` pack has no `images`. The keeper's image is its `image` parameter, or, when that is empty, this release's image by tag, `ghcr.io/tenir-dev/tenir:<version>`.
+
+## `requires`
+
+What the cluster must offer. Each requirement has an `id`, a `source` and a `check`.
+
+```yaml
+# packs/agent-substrate/pack.yaml
+requires:
+  - id: kubernetes-version
+    source: "Agent Substrate v1.0.0, README.md, Supported Kubernetes Releases: the latest stable release and the previous minor"
+    check:
+      kubernetes: { min: "1.36", max: "1.37" }
+  - id: kernel
+    source: "Agent Substrate v1.0.0, internal/imagecache/README.md: minimum supported kernel Linux 6.7, or 6.6.23, for overlayfs's lowerdir+ option"
+    check:
+      kernel: { min: "6.7", backports: ["6.6.23"] }
+  - id: room
+    source: "Tenir, docs/reference/upstream.md, Resources on one kind node"
+    check:
+      room: { cpu: 1810m, memory: 2626Mi }
+```
+
+The `source` is a sentence that says where upstream states the requirement: the project and version, the document and its section. It cannot be empty. When Tenir found a requirement by measuring, the source says so and names the section of [How the upstream projects behave](upstream.md) that records it.
+
+| Check | Met when |
+| --- | --- |
+| `kubernetes: { min, max }` | The API server's minor release lies in the range, both ends included. |
+| `apiResources: { group, resources }` | The API server serves these resources of one group, in any version. |
+| `featureGates: [...]` | These feature gates are on. The API does not show feature gates, so this is always reported as unknown, with a note to check them. |
+| `nodeArchitecture: [...]` | Every node has the same architecture, one of these (`amd64`, `arm64`). |
+| `kernel: { min, backports }` | Every node runs at least `min`, or at least one of the `backports` in that backport's older series. A backport must be older than `min`. A vendor kernel that looks older is unknown, since it may carry the backport. |
+| `defaultStorageClass` | A StorageClass is marked as the default. |
+| `room: { cpu, memory }` | The nodes have this much allocatable CPU and memory left over. Neither may be zero. |
+| `registry` | The workers can pull from the charter's registry. |
+| `snapshotStorage` | The installer has somewhere to keep snapshots. |
+
+`tenir preflight` reads a cluster and judges it against the requirements of every pack in the release, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
+
+## `parameters`
+
+The values the templates use. Each parameter has a `name` and a `change`, and may have a `from` and a `default`.
+
+```yaml
+# packs/ax/pack.yaml
+parameters:
+  - name: namespace
+    default: ax-system
+    change: { class: platform-upgrade, undo: restore }
+  # Empty for the cluster's default StorageClass.
+  - name: storageClass
+    from: cluster.defaultStorageClass
+    default: ""
+    change: { class: platform-upgrade, undo: restore }
+  - name: databaseSize
+    default: 10Gi
+    change: { class: platform-upgrade, undo: restore }
+  - name: tenirImage
+    from: keeper.image
+    change: { class: platform-upgrade, undo: revert }
+```
+
+| Field | Required | What it is |
+| --- | --- | --- |
+| `name` | Yes | The name templates use, as `{{ params.<name> }}`. Unique in the pack. |
+| `change` | Yes | The class and the undo kind of changing the value. The gate judges a change of each parameter by its own class, so a pack with a parameter that has no `change` does not load. In the shipped packs, a parameter that decides what the cluster applies or runs, such as an image or Argo CD's `revision`, is a `platform-upgrade` or a `platform-swap`, which asks ops by default. |
+| `from` | No | Where the value comes from, such as `keeper.image` or `workloads.atOnce`. It documents the source for readers; Tenir does not read it. |
+| `default` | No | The value when nothing else gives one. |
+
+[How parameters get their values](#how-parameters-get-their-values) says what fills each one.
+
+## `moves`
+
+How a move of the component from one version to another is classed, as a class and an undo kind:
+
+```yaml
+# packs/ax/pack.yaml
+# AX's own store holds nothing Tenir cannot make again from the record.
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: revert }
+```
+
+- `patch` applies when both versions are release tags of the form `vX.Y.Z` with the same `X.Y`, such as `v1.0.0` to `v1.0.1`.
+- `other` applies to every other move: a new minor or major release, a pre-release such as `v1.0.1-rc.1`, and every move between commits.
+
+Without `moves`, a patch is `platform-patch` undone by `revert`, and any other move is `platform-upgrade` undone by `restore`. The AX pack overrides `other` because AX's store holds nothing that Tenir cannot create again from the record, so a revert undoes the whole upgrade.
+
+## `steps`
+
+Three lists, `install`, `upgrade` and `remove`, in upstream's own order. Each step is one pull request. Where upstream has an installer, the step runs the installer as a Job rather than copying what it does. Where upstream has an upgrade runbook, the upgrade steps follow it one part at a time.
+
+```yaml
+# packs/argo-cd/pack.yaml
+steps:
+  install:
+    - id: argo-cd
+      class: platform-install
+      undo: revert
+      renders: [namespace.yaml, upstream/install.yaml]
+      namespace: "{{ params.namespace }}"
+      checks: [server, repo-server, application-controller]
+    - id: applications
+      class: platform-install
+      undo: revert
+      renders: [projects.yaml, applications.yaml]
+  upgrade:
+    - id: argo-cd
+      class: platform-upgrade
+      undo: restore
+      renders: [namespace.yaml, upstream/install.yaml]
+      namespace: "{{ params.namespace }}"
+      checks: [server, repo-server, application-controller]
+  remove:
+    - id: argo-cd
+      class: platform-remove
+      undo: none
+```
+
+| Field | Required | What it is |
+| --- | --- | --- |
+| `id` | Yes | The step's name, unique within its list. |
+| `class` | Yes | What kind of change the step is. The charter says, for each class, whether Tenir makes it alone, asks, or never makes it. |
+| `undo` | Yes | How the step is taken back: `revert`, `restore` or `none`. |
+| `renders` | No | The files the step applies: a name under `templates/`, or `upstream/<file>` for a file taken as it is. A path that is empty, absolute or contains `..` is refused. |
+| `namespace` | No | The namespace to give objects that name none and are not cluster-wide, for upstream manifests written for `kubectl apply -n`. Filled in like a template. |
+| `checks` | No | The ids of the pack's checks that prove the step. Each must be one of the pack's [`checks`](#checks). |
+| `action` | No | What the keeper does for this step besides applying what it renders. See [Actions](#actions). |
+| `minorOnly` | No | When `true`, only a move to a new minor release takes the step. A move between commits always counts as one. |
+| `byCurrent` | No | When `true`, the release the component is at renders the step, not the release it moves to. |
+
+A step that only grants access may have no checks, such as Agent Substrate's `installer-access`. Every other install and upgrade step in the shipped packs names the checks that prove it.
+
+### Classes and undo kinds
+
+The classes a pack uses are `platform-install`, `platform-patch`, `platform-upgrade`, `platform-swap`, `platform-remove`, `reach` and `allocation`. The charter's `authority` table maps each to `alone`, `ask` or `never`. In the charter that `tenir init` writes, `platform-patch` is `alone` and the others are `ask`.
+
+| Undo | Meaning | What Tenir does when the step fails its checks |
+| --- | --- | --- |
+| `revert` | Reverting the commit restores the previous state. | Takes the step back, in the pull request that records the failure. |
+| `restore` | The previous state needs a backup, which an earlier step takes. | Leaves the cluster as it is and asks ops. Tenir does not restore a backup itself. |
+| `none` | The step cannot be undone. | Leaves the cluster as it is and asks ops. A step with no undo always goes to ops before it merges, even where the charter says `alone`. |
+
+[How a step is checked and undone](#how-a-step-is-checked-and-undone) gives the details.
+
+### Actions
+
+An action is code in the keeper. A pack can name one and cannot add one. Only upgrade steps use them.
+
+| Action | What it is for | Who does the work |
+| --- | --- | --- |
+| `pause-runs` | Suspends the workloads' schedules and waits for running runs to end. | The step's commit suspends every CronJob, and the keeper waits until no run is running or waiting. |
+| `wrap-images` | Wraps every workload's image again with the new runner. | The keeper. |
+| `apply-objects` | Applies AX's objects again. | The step's commit. |
+| `prove-workloads` | Runs every workload's scenarios on its newly wrapped image. | The keeper. |
+| `switch-templates` | Moves every workload to its wrapped image, and resumes the schedules. | The step's commit. |
+| `remove-old` | Removes what the old version left. | The step's commit. |
+| `roll-pools` | Moves every worker pool to the release's worker image. | The step's commit, through the [`rollsWith`](#rollswith) annotation. |
+| `backup-database` | Backs the database up before its schema can change. | The step's own files: in the Agent Substrate pack, a Job that dumps PostgreSQL onto a volume that outlives the upgrade. |
+
+Where the work is the step's commit, the keeper does nothing of its own: the action counts as done once the GitOps engine has applied that commit, and AX's objects follow the record because the keeper syncs AX to the record's `ax/` tree after every merge.
+
+### `minorOnly` and `byCurrent`
+
+The Agent Substrate pack backs its database up only before a new minor release can change the schema:
+
+```yaml
+# packs/agent-substrate/pack.yaml
+    - id: backup
+      class: platform-upgrade
+      undo: restore
+      action: backup-database
+      minorOnly: true
+      renders: [upgrade-backup.yaml]
+      checks: [backup-done]
+```
+
+The `tenir` pack moves Tenir itself in two steps. The release the keeper runs renders the first, which changes only the keeper's image. The keeper then restarts on the new release, which continues from the changelog entry and renders the rest of its own pack:
+
+```yaml
+# packs/tenir/pack.yaml
+  upgrade:
+    - id: image
+      class: platform-upgrade
+      undo: revert
+      byCurrent: true
+      renders: [keeper.yaml]
+      checks: [keeper]
+    - id: keeper
+      class: platform-upgrade
+      undo: restore
+      renders: [namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml]
+      checks: [keeper]
+```
+
+The release that plans an upgrade leaves out the steps marked `byCurrent`, because the release it moves from renders them. Tenir's move of itself is tested against fakes; it has not yet run on a cluster.
+
+### What a component renders at each moment
+
+A release renders only the versions it pins. Which steps' files exist depends on where the component's change stands in `platform.yaml`:
+
+| The component is | Its files are |
+| --- | --- |
+| installed, with no change under way | every install step's files |
+| being installed | the install steps' files up to the step under way |
+| being upgraded | every install step's files at the target version, and the upgrade steps' files up to the step under way. A file that a later upgrade step renders stays as it was committed until that step. A file no upgrade step names moves at the first step. |
+| being removed | every install step's files, and the removal steps' files up to the step under way, so that a removal Job still has its account |
+
+Once an upgrade ends, the upgrade steps' own files go, and the component renders its install files at the new version. A file that two steps render is written once.
+
+## `checks`
+
+The checks that the steps name, each with an `id` unique in the pack:
+
+```yaml
+# packs/ax/pack.yaml
+checks:
+  - id: password
+    check:
+      jobComplete: { namespace: "{{ params.namespace }}", name: ax-postgres-password }
+  - id: database
+    check:
+      ready: { kind: StatefulSet, namespace: "{{ params.namespace }}", name: ax-postgres }
+  - id: healthz
+    check:
+      http: { namespace: "{{ params.namespace }}", service: ax-server, port: 8080, path: /healthz }
+  - id: canary-task
+    check: canaryTask
+```
+
+| Check | Passes when |
+| --- | --- |
+| `ready: { kind, namespace, name }` | A `Deployment`, `StatefulSet` or `DaemonSet` has all its replicas ready. |
+| `crds: [...]` | These custom resource definitions exist. |
+| `trustBundles: { signer }` | A signer publishes a trust bundle. |
+| `http: { namespace, service, port, path }` | A service answers 200 on a path. |
+| `jobComplete: { namespace, name }` | A Job has completed. |
+| `canaryTask` | A canary task runs a command in a sandbox, through AX. |
+
+A check's text fields are filled in as templates are, so `namespace: "{{ params.namespace }}"` follows the parameter.
+
+Besides proving steps, the keeper runs every installed component's checks as part of its platform checks, except `jobComplete`, which proves a one-time step. A check whose answer could not be read is unknown, not failed.
+
+## `exitRecord`
+
+Only the AX pack has one. It names the messages of AX's runner log lines that start and end a task's command, which Tenir's run driver reads to learn how a run ended:
+
+```yaml
+# packs/ax/pack.yaml
+exitRecord:
+  started: started task command
+  succeeded: task command completed successfully
+  failed: task command exited with error
+```
+
+[How the upstream projects behave](upstream.md#the-exit-record) describes the log lines and why a run's result is only as trustworthy as the agent that produces it.
+
+## Templates and the values they see
+
+Templates are [MiniJinja](https://docs.rs/minijinja) templates that render to YAML. Three settings matter:
+
+- **Undefined values are errors.** A template that names a parameter, an image or a field that does not exist fails to render, and the error names the template.
+- **Nothing is escaped.** Use `tojson` to write a value as a quoted string.
+- **Filters** are MiniJinja's built-in ones, plus `sha256`, which gives a text's hexadecimal digest. The shipped packs use `tojson`, `split`, `trim` and `sha256`.
+
+A template sees these values:
+
+| Name | What it holds |
+| --- | --- |
+| `cluster` | The cluster's name in the record, such as `lab`. |
+| `component.name` | The component's name in `platform.yaml`, such as `tenir-workers` for the worker pool. |
+| `component.pack` | The pack's name. |
+| `component.version` | The version the pack pins, such as `v1.0.0`. A release renders no other. |
+| `images.<name>` | Each of the pack's images, as the cluster pulls it: the pinned reference, or its copy in the charter's registry. |
+| `params.<name>` | Each parameter's value. |
+| `webhooks` | The names of the Secrets that hold the crews' webhook addresses, as the charter's `notify` names them. Only the `tenir` pack uses it, to let the keeper read those Secrets and no other. |
+
+The worker pool's template:
+
+```yaml
+# packs/worker-pool/templates/workerpool.yaml
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: {{ component.name }}
+  namespace: {{ params.namespace }}
+spec:
+  replicas: {{ params.size }}
+  workerImage: {{ images.worker }}
+  sandboxClasses:
+    - name: gvisor
+      configRef:
+        name: gvisor-default
+  template:
+    resources:
+      requests:
+        cpu: {{ params.workerCpu | tojson }}
+        memory: {{ params.workerMemory | tojson }}
+      limits:
+        cpu: {{ params.workerCpu | tojson }}
+        memory: {{ params.workerMemory | tojson }}
+```
+
+`sha256` lets an object change when something it reads changes. Agent Substrate's install Job carries the digest of its settings document, so new settings make a new Job:
+
+```yaml
+# packs/agent-substrate/templates/install.yaml
+  template:
+    metadata:
+      annotations:
+        tenir.dev/settings-sha256: {{ settings | sha256 }}
+```
+
+### What the renderer writes
+
+Each rendered template must be one or more YAML documents, and each document a Kubernetes object with `apiVersion`, `kind` and `metadata.name`. Empty documents are skipped. The renderer then:
+
+- writes the objects to `platform/<cluster>/system/<component>/<file>`, where `<file>` is the template's name, or the upstream file's name without `upstream/`;
+- starts the file with a line that names the pack and version and says to change `platform.yaml`, or add a patch, instead of the file;
+- writes the YAML in one stable form, so that the same record and packs always give the same bytes;
+- gives every object Argo CD's `argocd.argoproj.io/sync-wave`: 100 for each level of `needs` below the pack, plus the step's position in the build, so that a sync on an empty cluster applies the steps in order;
+- gives every Job `argocd.argoproj.io/sync-options: Force=true,Replace=true`, so that a Job is created again when its manifest changes.
+
+The worker pool needs Agent Substrate, so its objects are at wave 100. For a cluster `lab` whose workloads need five workers of 2 CPU and 4 GiB, it renders `platform/lab/system/tenir-workers/workerpool.yaml`:
+
+```yaml
+# Generated by Tenir from the worker-pool pack at v1.0.0. Change platform.yaml, or add a patch, instead of this file.
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "100"
+  name: tenir-workers
+  namespace: tenir-workers
+spec:
+  replicas: 5
+  sandboxClasses:
+  - configRef:
+      name: gvisor-default
+    name: gvisor
+  template:
+    resources:
+      limits:
+        cpu: "2"
+        memory: 4Gi
+      requests:
+        cpu: "2"
+        memory: 4Gi
+  workerImage: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.0@sha256:f8987236c6256f58c4b2625e543b43f4ae4bdded6ee6821c03d966effb7c0f17
+```
+
+`tenir render --cluster <cluster>` writes a record's generated tree, and `--out <dir>` writes it elsewhere, so you can see what a pack change renders. The keeper and the gate use the same renderer.
+
+### Files under `upstream/`
+
+Files under `upstream/` are not templates. The renderer takes them as they are, and changes two things:
+
+- every `image:` that names one of the pack's images by its tag alone, as upstream manifests do, is pointed at the pinned reference, or at its copy in the charter's registry;
+- when the step has a `namespace`, objects that name no namespace and are not of a cluster-wide kind get it.
+
+The Argo CD pack applies upstream's `manifests/install.yaml` this way. Its comment says which file of which version it is:
+
+```yaml
+# packs/argo-cd/pack.yaml
+# upstream/install.yaml is Argo CD v3.6.1's manifests/install.yaml as it is
+# (https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.1/manifests/install.yaml),
+# with upstream's licence in LICENSE. It names its images by tag; the
+# renderer pins them to these digests.
+images:
+  argocd: quay.io/argoproj/argocd:v3.6.1@sha256:296e3d74f449b2ce45265613fcb68c18ed7366488360c8ea32f5f2a93d2e5c54
+  dex: ghcr.io/dexidp/dex:v2.46.0@sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777
+  redis: public.ecr.aws/docker/library/redis:8.10.1-alpine@sha256:ef216d85ec44f4fdf7c0e6df2d1757a4734ed32fbb278cabd3181b5a27353b79
+```
+
+The AX pack also carries upstream's manifests under `upstream/`, for comparison. Its steps render Tenir's own templates, and no step renders those copies.
+
+### Local patches
+
+When a generated object does not fit a cluster and no parameter covers it, a local patch under `platform/<cluster>/patches/` changes it: JSON Patch operations on one generated object, named `<component>/<kind>/<name>`. A patch that matches no object, or more than one, is a render error. The [record reference](record.md) describes the patch file.
+
+## How parameters get their values
+
+A template sees, for each parameter:
+
+1. the value the component's entry in `platform/<cluster>/platform.yaml` gives under `parameters`, if any;
+2. otherwise the parameter's `default`.
+
+A parameter with neither is a render error, and so is a value under `parameters` that names no parameter of the pack.
+
+A value in `platform.yaml` is text, a whole number or a flag. Text may not hold a line break, nor any of `"` `'` `#` `{` `}` `[` `]` `&` `*` `!` `|` `>` `%` `` ` ``, nor a colon followed by a space, nor end with `:`, so that a value can never write YAML of its own. A comma is allowed, as a list's separator.
+
+The keeper's planner writes the component's entry, with the values it knows, when it plans the component's install or upgrade:
+
+```yaml
+# platform/lab/platform.yaml
+components:
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.0
+    parameters:
+      kindCluster: lab
+      routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
+      globalOwners: system:serviceaccount:ax-system:ax-server
+    reason: Tasks run in gVisor sandboxes on Agent Substrate.
+  - name: tenir-workers
+    pack: worker-pool
+    version: v1.0.0
+    parameters: { size: 2, workerCpu: "1", workerMemory: 2Gi }
+    reason: The accepted workloads' runs, and AX's canary task.
+```
+
+Every parameter of the shipped packs, with what fills it:
+
+| Pack | Parameter | `from` | Default | Change | The planner fills it with |
+| --- | --- | --- | --- | --- | --- |
+| `agent-substrate` | `namespace` | | `ate-system` | `platform-upgrade`, `restore` | |
+| | `kindCluster` | `cluster.kindName` | empty | `platform-upgrade`, `revert` | the kind cluster's name, on kind |
+| | `snapshotBucket`, `snapshotLocation`, `snapshotTransferAccount` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | nothing yet; empty means the installer's own snapshot store on kind |
+| | `routerIdentities` | `platform.routerIdentities` | | `reach`, `revert` | AX's server and the keeper, as SPIFFE IDs |
+| | `globalOwners` | `platform.globalOwners` | | `reach`, `revert` | AX's server account |
+| | `rolloutTimeout` | | `5m` | `platform-patch`, `revert` | |
+| `worker-pool` | `namespace` | | `tenir-workers` | `platform-upgrade`, `restore` | |
+| | `size` | `workloads.atOnce` | | `allocation`, `revert` | one worker for each run that may exist at once, trials included, plus one |
+| | `workerCpu`, `workerMemory` | `workloads.largestLimit` | | `allocation`, `revert` | the largest run's allocation, plus room for the sandbox |
+| `ax` | `namespace` | | `ax-system` | `platform-upgrade`, `restore` | |
+| | `storageClass` | `cluster.defaultStorageClass` | empty | `platform-upgrade`, `restore` | the cluster's default StorageClass, when it has one |
+| | `databaseSize` | | `10Gi` | `platform-upgrade`, `restore` | |
+| | `tenirImage` | `keeper.image` | | `platform-upgrade`, `revert` | the keeper's image, which AX's password Job runs |
+| `argo-cd` | `namespace` | | `argocd` | `platform-upgrade`, `restore` | |
+| | `recordRepository` | `keeper.recordRepository` | | `reach`, `revert` | the record repository, as Argo CD clones it |
+| | `revision` | | `main` | `platform-upgrade`, `revert` | |
+| `tenir` | `namespace` | | `tenir-system` | `platform-upgrade`, `restore` | |
+| | `image` | `keeper.image` | empty | `platform-upgrade`, `revert` | the keeper's image |
+| | `recordRepository` | `keeper.recordRepository` | | `reach`, `revert` | the record repository |
+| | `gitHost` | | `github` | `platform-swap`, `revert` | |
+| | `engineModelCidrs` | | empty | `reach`, `revert` | |
+| | `engineModelPorts` | | `443` | `reach`, `revert` | |
+| | `gitopsEngine` | | `argo-cd` | `platform-swap`, `revert` | |
+
+The planner fills values by parameter name, in code; `from` only tells a reader where each value is meant to come from. It does not change the values of a component that is already installed at the release's version: the worker pool keeps the size it was installed with until the component is next installed or upgraded.
+
+A pull request that changes a value in `platform.yaml` is judged by the parameter's `change`. Under the charter `tenir init` writes, Tenir may change `rolloutTimeout`, a `platform-patch`, alone, and a change of `tenirImage`, a `platform-upgrade`, asks ops.
+
+## How images are pinned and mirrored
+
+### Where a pack's images come from
+
+Every image a pack names is pinned by digest. Some are upstream's own published images, pinned as they are. The others Tenir builds from upstream's source, because upstream publishes no image for them:
+
+| Images | Built by | From |
+| --- | --- | --- |
+| AX's server, task runner, CLI and runner layer | the `pack-ax` workflow | one AX commit, for `linux/amd64` and `linux/arm64` |
+| Agent Substrate's installer | the `pack-substrate` workflow, from `packs/agent-substrate/installer/` | one Agent Substrate release tag, for `linux/amd64` and `linux/arm64` |
+
+Each workflow publishes the images under `ghcr.io/tenir-dev/tenir-packs`, then pushes a branch that writes the commit or tag and the new digests into the pack's `pack.yaml`, and opens a pull request where the repository allows it. The AX workflow also copies upstream's manifests, licence and protos from the same commit into the pack. The `pack-export` workflow saves the images that packs pin as OCI layouts in a workflow artifact, for a machine that cannot read the registry.
+
+### Pulling from the charter's registry
+
+When the charter names a registry in `mustReuse.registry`, every pack image is pulled from there instead, under the same digest. A cluster then pulls only from the registry its owners chose, and its nodes need no credentials for Tenir's registry.
+
+The copy keeps the image's last path segment, tag and digest, under the registry's path. With `mustReuse: { registry: ghcr.io/acme/agents }`:
+
+```text
+ghcr.io/tenir-dev/tenir-packs/ax-server:28c414720e32@sha256:72c1442f497ddf1d1f6ebccc44996706337d5555ee402d46a99b8be3fee25c53
+  is pulled as
+ghcr.io/acme/agents/ax-server:28c414720e32@sha256:72c1442f497ddf1d1f6ebccc44996706337d5555ee402d46a99b8be3fee25c53
+```
+
+This applies to `{{ images.<name> }}` in templates and to the images the renderer pins in upstream files.
+
+The images must be in the charter's registry before the components that use them are built. `tenir render --copies` prints the copies a cluster's components need, as `from to` on each line:
+
+```bash
+tenir render --repo . --cluster lab --copies
+```
+
+Tenir does not copy them itself yet. Copy each one with a registry tool, for example `crane copy <from> <to>`, before the build reaches the component. [How the upstream projects behave](upstream.md#private-images-on-kind) says why, on kind, the registry must be one that workers can read without signing in.
+
+## How a step is checked and undone
+
+For each step of a component's change, the keeper:
+
+1. **Opens a pull request** with the step's files, the component's change in `platform.yaml`, and the changelog entry.
+2. **Waits for the gate.** `tenir verify` judges the step by its class and undo kind, against the charter. The keeper merges the pull request once the gate's check passes: at once when the charter lets Tenir act alone, or after the crew it names approves. A step whose undo is `none` always waits for ops.
+3. **Waits for the GitOps engine** to report the merged revision synced and healthy. If it has not within 30 minutes of the step's start, the `applied` check fails.
+4. **Carries out the step's action**, if it has one. An action that is not done yet keeps the step waiting.
+5. **Runs the step's checks.** Each is passed, failed or unknown. While any is unknown and none has failed, the keeper waits and looks again on the next tick.
+6. **Records the evidence** of every check in the changelog entry, and opens the next step, or the pull request that ends the change.
+
+When a check fails, the keeper records the failure, opens a decision for ops with two options, retry the step or leave the component as it is, and undoes the step by its undo kind:
+
+| Undo | Phase | What happens |
+| --- | --- | --- |
+| `revert` | install | The component leaves `platform.yaml`, and its files go. |
+| `revert` | upgrade, every step `revert` | The whole upgrade goes back: every file under `platform/<cluster>/` returns to the commit the change began from, as it was committed there. The gate accepts this pull request by comparing it with that commit, byte for byte. AX's upgrade works this way. |
+| `revert` | upgrade, `byCurrent` step | The component returns to its entry where the move began, which the release it is at renders. |
+| `revert` | remove | The removal stops, and the component stays as it was. |
+| any other case | | The change stays at the failed step in `platform.yaml`, the cluster stays as it is, and ops decide. This covers every `restore` and `none` step. |
+
+When a model is configured, the engine may also propose a local patch for the failed step, which the keeper opens as a separate pull request for ops to review and never merges.
+
+A step that claims `revert` must really be undone by a revert. A step whose undo needs a backup is `restore`, and an earlier step must take that backup, as Agent Substrate's `backup` step does before its API server moves.
+
+## How a pack change is proven
+
+### What stops a pack from loading
+
+The packs are checked whenever Tenir loads them: in the tests, and in every `tenir` command that uses them. Any of these stops them, with the file and the field's path:
+
+- an unknown field, or a value of the wrong type;
+- a `name` that differs from the directory's;
+- a `pin` with both `release` and `commit`, or neither; a commit that is not 7 to 40 hexadecimal digits; an empty release;
+- a `needs` entry that names the pack itself, is empty, or names a pack the release does not carry;
+- a requirement whose `id` is listed twice or whose `source` is empty; a `kubernetes` range whose `min` is above its `max`; an empty `apiResources`, `featureGates` or `nodeArchitecture`; a kernel backport that is not older than `min`; a `room` of zero;
+- an image without a digest;
+- a parameter whose name is empty or listed twice, or that has no `change`;
+- a check `id` listed twice;
+- a step `id` listed twice in one phase, a step that names a check the pack does not have, or a `renders` path that is empty, absolute or contains `..`;
+- a file under `templates/` or `upstream/` in a directory with no `pack.yaml`.
+
+### What stops a pack from rendering
+
+These show only when a record is rendered, and fail the gate:
+
+- a file a step renders that does not exist;
+- a template error, such as an undefined value;
+- a document that is not a Kubernetes object with `apiVersion`, `kind` and `metadata.name`;
+- a parameter with no value and no default, a value for a parameter the pack does not have, or a text value that could write YAML;
+- a component at a version the pack does not pin;
+- a local patch that matches no object, or more than one.
+
+### The tests
+
+The tests in `crates/tenir-packs/tests/` render the shipped packs against fixture records under `fixtures/packs/`, and the renderer against small fixture packs under `fixtures/render/packs/`:
+
+| Test file | What it shows |
+| --- | --- |
+| `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind and with GCS snapshots, the worker pool at three sizes, AX from the charter's registry, and Argo CD's projects. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
+| `classes.rs` | Every parameter of every shipped pack has a `change`, and removing one stops the packs from loading. |
+| `render.rs` | The renderer's rules: an install renders its steps so far, a removal keeps the install's files and adds its own, an upgrade renders at the target, the same input gives the same bytes, every error names its file, and a patch names one object. |
+| `upgrade.rs` | During an upgrade, a file stays as committed until its step and moves there; the gate holds a file the upgrade has not reached; the pools roll at Agent Substrate's `worker-pools` step; a minor move backs the database up at the `backup` step. |
+| `revert.rs` | A revert to where the change began is judged by being that commit's tree, and a revert that differs by one file, or names no commit, is not one. |
+
+The pack index's own tests check that the shipped packs load, that the binary carries every pack file under `packs/`, and that the `tenir` pack's pin is the release's version.
+
+Run them with:
+
+```bash
+cargo test -p tenir-packs
+```
+
+When a change alters what a pack renders, the snapshot tests fail and show the difference. Review it line by line, accept it with `cargo insta review`, and commit the new snapshot with the change.
+
+### The gate's cases
+
+The cases under `fixtures/gate/` show how the gate judges a change, including changes that depend on a pack's classes: a removal's first step that cannot be undone (`a-removal-s-first-step`), Tenir changing the image AX's Jobs run (`tenir-changes-the-image-jobs-run`), and a parameter's value that tries to write YAML (`a-value-writes-yaml`). Add a case when a pack change alters a step's or a parameter's class or undo.
+
+### The end-to-end suite
+
+The suite runs the keeper against a real kind cluster, through pull requests on a local Git host. The scenarios that exercise packs:
+
+| Scenario | What it does with the packs |
+| --- | --- |
+| `build-from-empty` | Builds the platform from an empty cluster through merged pull requests alone, Argo CD, Agent Substrate, the worker pool and AX, and ends in a passing canary task. |
+| `upgrade` | Builds the platform with the AX pack of the previous Tenir release, kept under `suite/packs/previous/ax`, then upgrades AX to this release's commit through every step. |
+| `substrate-upgrade` | Runs every Agent Substrate upgrade step on a record that says the cluster is at an older release. Upstream has no release after `v1.0.0` yet, so no version really changes. |
+| `fault-step` | Installs the suite's fault pack, whose check never passes, and shows the step reverted and one decision for ops. |
+| `remove-tenir` | Removes Tenir and shows the next scheduled run succeed without it. |
+
+```bash
+suite/run.sh build-from-empty
+```
+
+A pull request that changes a pack says which scenarios it ran. [Testing](../contributing/testing.md) describes the suite in full.
+
+## What Tenir does not do yet
+
+- **No pack check command and no schema.** Tenir has no command that checks a pack directory on its own, and no JSON schema for `pack.yaml`. A contributor learns what is wrong from the loader's errors and the tests.
+- **No packs from outside a release.** The keeper and the CLI use only the packs built into the binary. There is no option to load another.
+- **`from` and version ranges are not read.** A parameter's `from`, and the range in `pin.needs`, are for readers.
+- **No image copies by the keeper.** Ops copy pack images into the charter's registry, from `tenir render --copies`.
+- **No restore.** A step whose undo is `restore` names what needs a backup, and the pack takes the backup, but Tenir does not restore it.
+- **No resize after install.** The planner sizes the worker pool when it installs or upgrades it, and not when workloads change later.
+- **A new kind of component needs code.** Which packs a workload needs is decided by the planner, in code, and actions are code in the keeper. A pack for a new kind of component, or a step that needs the keeper to do something new, comes with a change to the code and is discussed in an issue first.
+
+## Related pages
+
+- [Concepts](../concepts.md): packs, components, the record and the gate.
+- [Architecture](../architecture.md): how a change flows from a pack's step to the cluster.
+- [The record repository](record.md): `platform.yaml`, patches and the changelog that steps write.
+- [Upgrading](../guides/upgrading.md): an upgrade as operators see it.
+- [Decision record 0005](../adr/0005-one-release-one-set-of-pins.md): why packs ship inside a release.

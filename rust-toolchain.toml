@@ -1,0 +1,6 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,0 +1,22 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: {{ component.name }}
+  namespace: {{ params.namespace }}
+spec:
+  replicas: {{ params.size }}
+  workerImage: {{ images.worker }}
+  sandboxClasses:
+    - name: gvisor
+      configRef:
+        name: gvisor-default
+  template:
+    resources:
+      requests:
+        cpu: {{ params.workerCpu | tojson }}
+        memory: {{ params.workerMemory | tojson }}
+      limits:
+        cpu: {{ params.workerCpu | tojson }}
+        memory: {{ params.workerMemory | tojson }}

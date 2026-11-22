@@ -1,0 +1,8 @@
+# The same new image, approved by a member of the owning team.
+base: lab
+head: needs-owner
+author: tenir[bot]
+approvals: [bob]
+passes: true
+expect:
+  - { change: "workload growth/release-notes changed: image", outcome: allowed, why: "team growth: approved by bob" }

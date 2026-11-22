@@ -1,0 +1,10 @@
+# A workload that needs a host and more memory than growth has: both go to ops.
+base: lab
+author: alice
+approvals: []
+passes: false
+expect:
+  - change: workload growth/crawler declared
+    outcome: needs
+    from: [ops, ops]
+    why: "beyond growth's reach: host docs.example.com"

@@ -1,0 +1,129 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! From an approved charter and one accepted workload, with Tenir
+//! installed, merged pull requests alone build the platform (Argo CD, Agent
+//! Substrate, the worker pool and AX) and end in a passing canary task, with
+//! every step's evidence in the changelog. Afterwards every platform check
+//! passes, and deleting AX's server fails the check that looks at it, until
+//! Argo CD puts it back.
+
+use std::time::Duration;
+
+use anyhow::{Context, bail, ensure};
+use tenir_packs::render::checks;
+use tenir_record::changelog::{CheckResult, Outcome, StepResult};
+
+use super::common::{self, BUILD, lab};
+use crate::cluster::{Cluster, wait_until};
+use crate::keeper::drive;
+
+pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
+    let (record, inputs) = common::prepare(cluster, true)?;
+    let reader = cluster.keeper_reader().await?;
+    let (keeper, bare, _dir) = common::keeper(cluster, &reader, record, inputs)?;
+    let opened = drive(&keeper, cluster, "avery", Duration::from_secs(3600)).await?;
+    println!("  {} pull requests", opened.len());
+
+    let built = common::head_record(&bare)?;
+    for (id, decision) in &built.decisions {
+        println!("  decision {id}: {}", decision.question);
+    }
+    let platform = &built.platforms[&lab()];
+    for name in BUILD {
+        let component = platform
+            .component(name)
+            .with_context(|| format!("{name} is not in platform.yaml"))?;
+        ensure!(component.change.is_none(), "{name} is still under change");
+    }
+    let entries: Vec<_> = built
+        .changelog
+        .iter()
+        .filter(|((c, _), _)| c == &lab())
+        .collect();
+    ensure!(
+        entries.len() == BUILD.len(),
+        "{} changelog entries",
+        entries.len()
+    );
+    for ((_, id), entry) in &entries {
+        ensure!(
+            entry.outcome == Some(Outcome::Done),
+            "{id}: {:?}",
+            entry.outcome
+        );
+        for step in &entry.steps {
+            ensure!(
+                step.result == Some(StepResult::Passed) && !step.checks.is_empty(),
+                "{id}/{}: {:?} with {} checks",
+                step.id,
+                step.result,
+                step.checks.len()
+            );
+            println!("  {id}/{}: passed", step.id);
+            for check in &step.checks {
+                println!("    {}: {}", check.name, check.evidence);
+            }
+        }
+    }
+
+    // Every platform check, the canary task among them.
+    let packs = common::packs()?;
+    let row = keeper.checker.platform(&built, &lab(), &packs).await;
+    for check in &row {
+        println!("  {}: {:?}: {}", check.name, check.result, check.evidence);
+    }
+    let failing: Vec<&str> = row
+        .iter()
+        .filter(|c| c.result != CheckResult::Passed)
+        .map(|c| c.name.as_str())
+        .collect();
+    ensure!(failing.is_empty(), "failing platform checks: {failing:?}");
+    ensure!(
+        row.iter().any(|c| c.name == "canary-task"),
+        "no canary task"
+    );
+
+    // Deleting AX's server fails the check that looks at it.
+    let ax = platform.component("ax").context("ax")?;
+    let server = checks(&lab(), ax, packs.get("ax").context("the ax pack")?)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .into_iter()
+        .find(|c| c.id.as_str() == "server")
+        .context("the ax pack's server check")?;
+    cluster.kubectl(&[
+        "-n",
+        "ax-system",
+        "delete",
+        "deployment",
+        "ax-server",
+        "--wait=false",
+    ])?;
+    let gone = keeper.checker.look(&server).await;
+    println!(
+        "  after the deletion, ax/server: {:?}: {}",
+        gone.result, gone.evidence
+    );
+    if gone.result != CheckResult::Failed {
+        bail!(
+            "ax/server did not fail after the deletion: {}",
+            gone.evidence
+        );
+    }
+    let back = wait_until(
+        "Argo CD puts AX's server back",
+        Duration::from_secs(600),
+        || async {
+            let found = keeper.checker.look(&server).await;
+            Ok(if found.result == CheckResult::Passed {
+                Ok(found)
+            } else {
+                Err(found.evidence)
+            })
+        },
+    )
+    .await?;
+    println!("  ax/server: {:?}: {}", back.result, back.evidence);
+    // Ops approve each step of the build and nothing else.
+    crate::keeper::waited_for_ops(&super::common::a_build_step_for_ops)
+}

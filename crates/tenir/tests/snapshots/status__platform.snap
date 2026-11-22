@@ -1,0 +1,28 @@
+---
+source: crates/tenir/tests/status.rs
+expression: platform
+---
+lab: Tenir [version], idle at 3f9c2e1; 412 ticks, the last at 2026-11-21T07:00:31Z
+
+Components
+  NAME             VERSION               WHY
+  agent-substrate  v1.0.0                growth/release-notes needs a sandbox platform
+  ax               sha256:c6299c34b8fc…  growth/release-notes runs as AX tasks (pinned at sha256:c6299c34b8fc until 2026-12-31)
+  worker-pool      0.3.0                 growth/release-notes needs workers (changing: upgrade to 0.4.0, at its step resize (upgrade-worker-pool-0-4-0))
+
+Held by the charter's pins
+  ax stays at 68877621f9e2 by the charter's pin at 68877621f9e2 until 2027-01-31: stay on the commit the suite proved; this release carries c6299c34b8fc
+
+Open decisions
+  #16 Place growth/weekly-digest on lab
+    waits for approval from ops (avery): authority.team is ask
+  20261120t070003-release-notes-memory for team growth: release-notes ends close to its memory limit. Raise it?
+    raise: Raise it to 3Gi. (1Gi more of growth's share.)
+    keep: Keep it. (Runs may end out of memory.)
+    Until it is answered: Runs continue at 2Gi.
+
+Workloads
+  NAME                  STATE     WHY
+  growth/release-notes  unmet     a decision is open: release-notes ends close to its memory limit. Raise it?
+  growth/triage         draft     accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios
+  growth/weekly-digest  proposed  Tenir drafted it in #15; nobody has accepted it

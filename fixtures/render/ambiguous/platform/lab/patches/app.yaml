@@ -1,0 +1,3 @@
+target: app/app
+patch:
+  - { op: add, path: /metadata/labels, value: { tier: web } }

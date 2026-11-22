@@ -1,0 +1,193 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! An upgrade moves each file at the step that renders it. Until then the
+//! file stays as it was committed, since a release renders only its own
+//! versions, and the gate holds a change to that.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use tenir_packs::Index;
+use tenir_packs::render::{ArgoCd, check_change, render};
+use tenir_record::{Name, Snapshot};
+
+fn built() -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(relative, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/built");
+    let mut files = BTreeMap::new();
+    walk(&root, &root, &mut files);
+    files
+}
+
+const SERVER: &str = "platform/lab/system/ax/server.yaml";
+const POSTGRES: &str = "platform/lab/system/ax/postgres.yaml";
+
+/// The built tree with a component under upgrade at `step`, from `from` to
+/// the version it is at, and AX's committed server file marked as older.
+fn upgrading(component: &str, at: &str, from: &str, step: &str) -> Snapshot {
+    let mut files = built();
+    let text = String::from_utf8(files["platform/lab/platform.yaml"].clone()).unwrap();
+    let entry = text
+        .find(&format!("  - name: {component}\n"))
+        .expect("the component's entry");
+    let version = format!("    version: {at}\n");
+    let line = entry + text[entry..].find(&version).expect("its version");
+    let platform = format!(
+        "{}    version: {from}\n    change: {{ phase: upgrade, target: {at}, step: {step}, entry: 20261201t090000-upgrade-{component} }}\n{}",
+        &text[..line],
+        &text[line + version.len()..]
+    );
+    files.insert("platform/lab/platform.yaml".into(), platform.into_bytes());
+    files
+        .get_mut(SERVER)
+        .unwrap()
+        .extend_from_slice(b"# the older commit's server\n");
+    let (snapshot, _) = Snapshot::from_files(files);
+    snapshot
+}
+
+fn tree(record: &Snapshot) -> BTreeMap<String, Vec<u8>> {
+    render(
+        record,
+        &Name::new("lab").unwrap(),
+        &Index::builtin().unwrap(),
+        &ArgoCd,
+    )
+    .unwrap()
+    .files
+    .into_iter()
+    .map(|(path, bytes)| (path.to_string(), bytes))
+    .collect()
+}
+
+#[test]
+fn ax_s_server_stays_as_committed_until_its_step_and_moves_there() {
+    let paused = upgrading("ax", "28c414720e32", "0123456789ab", "pause");
+    let files = tree(&paused);
+    assert_eq!(
+        files[SERVER], paused.files[SERVER],
+        "the pause step keeps the server as committed"
+    );
+    assert_eq!(
+        files[POSTGRES],
+        built()[POSTGRES],
+        "a file no upgrade step names moves at the first"
+    );
+
+    let moved = upgrading("ax", "28c414720e32", "0123456789ab", "server");
+    let files = tree(&moved);
+    assert_eq!(
+        files[SERVER],
+        built()[SERVER],
+        "the server step renders the server at the target"
+    );
+}
+
+#[test]
+fn agent_substrate_s_upgrade_jobs_join_at_their_steps() {
+    let record = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "node-agent");
+    let files = tree(&record);
+    let jobs: Vec<&str> = files
+        .keys()
+        .filter_map(|p| p.strip_prefix("platform/lab/system/agent-substrate/upgrade-"))
+        .collect();
+    assert_eq!(jobs, ["certificates.yaml", "node-agent.yaml"], "{jobs:?}");
+
+    let done = Snapshot::from_files(built()).0;
+    assert!(
+        !tree(&done)
+            .keys()
+            .any(|p| p.contains("/agent-substrate/upgrade-")),
+        "once the upgrade is done its Jobs go"
+    );
+}
+
+#[test]
+fn the_gate_holds_a_file_the_upgrade_has_not_reached() {
+    let packs = Index::builtin().unwrap();
+    let base = upgrading("ax", "28c414720e32", "0123456789ab", "pause");
+
+    let mut files = base.files.clone();
+    files
+        .get_mut(SERVER)
+        .unwrap()
+        .extend_from_slice(b"# changed in the pull request\n");
+    let (tampered, _) = Snapshot::from_files(files);
+    let mismatches = check_change(&base, &tampered, &packs, &ArgoCd);
+    assert!(
+        mismatches.iter().any(|m| m.path == SERVER),
+        "{mismatches:#?}"
+    );
+
+    let mismatches = check_change(&base, &base, &packs, &ArgoCd);
+    assert!(
+        !mismatches.iter().any(|m| m.path == SERVER),
+        "{mismatches:#?}"
+    );
+}
+
+const POOL: &str = "platform/lab/system/tenir-workers/workerpool.yaml";
+
+fn rolled_for(record: &Snapshot) -> String {
+    let files = tree(record);
+    let text = String::from_utf8_lossy(&files[POOL]).into_owned();
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("tenir.dev/rolled-for: "))
+        .unwrap_or_else(|| panic!("the pool names the release it rolled for:\n{text}"))
+        .to_owned()
+}
+
+#[test]
+fn the_pools_roll_at_agent_substrate_s_worker_pools_step() {
+    let before = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "pause");
+    assert_eq!(rolled_for(&before), "agent-substrate v0.9.0");
+    let rolling = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "worker-pools");
+    assert_eq!(rolled_for(&rolling), "agent-substrate v1.0.0");
+    let done = Snapshot::from_files(built()).0;
+    assert_eq!(rolled_for(&done), "agent-substrate v1.0.0");
+}
+
+#[test]
+fn a_minor_move_backs_the_database_up_at_its_backup_step() {
+    const BACKUP: &str = "platform/lab/system/agent-substrate/upgrade-backup.yaml";
+    let backup = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "backup");
+    let files = tree(&backup);
+    let text = String::from_utf8_lossy(&files[BACKUP]).into_owned();
+    assert!(text.contains("pg_dump"), "{text}");
+    assert!(
+        text.contains("Prune=false"),
+        "the dump outlives the upgrade"
+    );
+    assert!(
+        text.contains("pods/exec") && text.contains("--username=postgres"),
+        "it dumps through the database's own socket: {text}"
+    );
+
+    let before = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "worker-pools");
+    assert!(!tree(&before).contains_key(BACKUP));
+
+    // Within one minor release there is no backup step to reach.
+    let packs = Index::builtin().unwrap();
+    let pack = packs.get("agent-substrate").unwrap();
+    assert!(
+        !pack
+            .upgrade_steps("v1.0.0-rc.3")
+            .iter()
+            .any(|s| s.id.as_str() == "backup")
+    );
+}

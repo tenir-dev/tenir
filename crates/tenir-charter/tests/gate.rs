@@ -1,0 +1,209 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Deserialize;
+use tenir_charter::{Outcome, Report, Request, Revision, verdict};
+use tenir_packs::Index;
+use tenir_packs::render::ArgoCd;
+use tenir_record::{RecordError, Snapshot};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    base: String,
+    #[serde(default)]
+    head: Option<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+    author: String,
+    #[serde(default)]
+    approvals: Vec<String>,
+    passes: bool,
+    expect: Vec<Expect>,
+    /// The moment the change is judged at. Every case is judged at a fixed
+    /// one, so that no verdict turns with the day the tests run.
+    #[serde(default = "judged_at")]
+    now: String,
+}
+
+fn judged_at() -> String {
+    "2026-11-21T09:00:00Z".into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expect {
+    change: String,
+    outcome: String,
+    #[serde(default)]
+    from: Option<Vec<String>>,
+    #[serde(default)]
+    class: Option<String>,
+    #[serde(default)]
+    why: Option<String>,
+}
+
+fn run(name: &str) -> (Case, Report) {
+    let dir = common::fixtures().join("gate").join(name);
+    let text = std::fs::read_to_string(dir.join("case.yaml")).unwrap();
+    let case: Case =
+        serde_saphyr::from_str(&text).unwrap_or_else(|e| panic!("{name}/case.yaml: {e}"));
+    let base_files = common::read_tree(&common::fixtures().join("records/trees").join(&case.base));
+    let mut head_files = base_files.clone();
+    for path in &case.remove {
+        assert!(
+            head_files.remove(path).is_some(),
+            "{name}: {path} is not in the base"
+        );
+    }
+    let overlay = common::fixtures()
+        .join("gate")
+        .join(case.head.as_deref().unwrap_or(name))
+        .join("head");
+    head_files.extend(common::read_tree(&overlay));
+    let (base, base_errors) = Snapshot::from_files(base_files);
+    let (head, mut head_errors) = Snapshot::from_files(head_files);
+    assert!(base_errors.is_empty(), "{name}: base: {base_errors:#?}");
+    assert!(head_errors.is_empty(), "{name}: head: {head_errors:#?}");
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let mismatches = tenir_packs::render::check_change(&base, &head, &packs, &ArgoCd);
+    let rendered = mismatches.is_empty();
+    head_errors.extend(mismatches.into_iter().map(|m| RecordError {
+        path: m.path,
+        field: String::new(),
+        message: m.message,
+    }));
+    head_errors.extend(tenir_charter::placements(&base, &head));
+    let report = verdict(
+        Revision {
+            snapshot: &base,
+            errors: &base_errors,
+        },
+        Revision {
+            snapshot: &head,
+            errors: &head_errors,
+        },
+        Request {
+            actor: &case.author,
+            approvals: &case.approvals,
+            rendered,
+            now: tenir_record::values::Timestamp::parse(&case.now)
+                .unwrap_or_else(|e| panic!("{name}/case.yaml: now: {e}")),
+        },
+        &packs,
+    );
+    (case, report)
+}
+
+fn cases() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(common::fixtures().join("gate"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.join("case.yaml").exists())
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_gate_matrix_holds() {
+    let names = cases();
+    assert!(names.len() >= 20, "the matrix has {} cases", names.len());
+    for name in names {
+        let (case, report) = run(&name);
+        let text = report.to_text();
+        assert_eq!(report.passed, case.passes, "{name}: passed\n{text}");
+
+        let by_change: BTreeMap<&str, _> = report
+            .verdicts
+            .iter()
+            .map(|v| (v.change.as_str(), v))
+            .collect();
+        let expected: BTreeSet<&str> = case.expect.iter().map(|e| e.change.as_str()).collect();
+        let got: BTreeSet<&str> = by_change.keys().copied().collect();
+        assert_eq!(got, expected, "{name}: the changes\n{text}");
+
+        for e in &case.expect {
+            let v = by_change[e.change.as_str()];
+            let (kind, whys): (&str, Vec<&str>) = match &v.outcome {
+                Outcome::Allowed { why } => ("allowed", vec![why]),
+                Outcome::Needs { from } => ("needs", from.iter().map(|r| r.why.as_str()).collect()),
+                Outcome::Refused { why } => ("refused", vec![why]),
+            };
+            assert_eq!(kind, e.outcome, "{name}: {}\n{text}", e.change);
+            if let Some(crews) = &e.from {
+                let Outcome::Needs { from } = &v.outcome else {
+                    unreachable!()
+                };
+                let got: Vec<&str> = from.iter().map(|r| r.crew.as_str()).collect();
+                assert_eq!(&got, crews, "{name}: {}", e.change);
+            }
+            if let Some(class) = &e.class {
+                let got = serde_json::to_value(v.class).unwrap();
+                assert_eq!(got.as_str(), Some(class.as_str()), "{name}: {}", e.change);
+            }
+            if let Some(why) = &e.why {
+                assert!(
+                    whys.iter().any(|w| w.contains(why.as_str())),
+                    "{name}: {} gave {whys:?}, expected …{why}…",
+                    e.change
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_report_reads_as_text_and_as_json() {
+    let (_, report) = run("needs-ops");
+    assert_eq!(
+        report.to_text(),
+        "tenir verify: failed: 1 of 8 changes are not allowed yet\n\
+         author: tenir[bot]; approvals: none\n\
+         \n\
+         changes:\n  \
+           allowed  changelog lab/20261121t090000-ax added: Tenir writes the changelog\n  \
+           waiting  component lab/ax installed at 28c414720e32 [platform-install, undo revert]:\n             \
+                      approval from ops (avery): authority.platform-install is ask\n  \
+           allowed  generated platform/lab/REBUILD.md changed: it is what its sources render to, which the gate checked\n  \
+           allowed  generated platform/lab/system/ax/namespace.yaml added: it is what its sources render to, which the gate checked\n  \
+           allowed  generated platform/lab/system/ax/network-policy.yaml added: it is what its sources render to, which the gate checked\n  \
+           allowed  generated platform/lab/system/ax/postgres.yaml added: it is what its sources render to, which the gate checked\n  \
+           allowed  generated platform/lab/system/ax/rbac.yaml added: it is what its sources render to, which the gate checked\n  \
+           allowed  generated platform/lab/system/ax/server.yaml added: it is what its sources render to, which the gate checked\n"
+    );
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+    assert_eq!(json["passed"], false);
+    let install = &json["verdicts"][1];
+    assert_eq!(
+        install["change"],
+        "component lab/ax installed at 28c414720e32"
+    );
+    assert_eq!(install["class"], "platform-install");
+    assert_eq!(install["undo"], "revert");
+    assert_eq!(install["outcome"], "needs");
+    assert_eq!(install["from"][0]["crew"], "ops");
+    assert_eq!(install["from"][0]["members"][0], "avery");
+}
+
+#[test]
+fn the_charter_is_read_from_the_base_only() {
+    // The head of charter-authorises-itself says platform-install: alone;
+    // the base says ask, and the base decides.
+    let (_, report) = run("charter-authorises-itself");
+    let install = report
+        .verdicts
+        .iter()
+        .find(|v| v.change.starts_with("component lab/ax installed"))
+        .unwrap();
+    assert!(
+        matches!(install.outcome, Outcome::Needs { .. }),
+        "{}",
+        report.to_text()
+    );
+}

@@ -1,0 +1,30 @@
+---
+source: crates/tenir/tests/status.rs
+expression: "status(&keeper, &[\"growth/release-notes\"]).await"
+---
+growth/release-notes is unmet: a decision is open: release-notes ends close to its memory limit. Raise it?
+A pull request about it is open: #14.
+
+Card
+  image         ghcr.io/acme/release-notes-agent@sha256:9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c
+  wrapped       ghcr.io/acme/agents/release-notes-agent:wrap-9f2c9f2c9f2c9f2c-8a9764c86e3131b2@sha256:d1ddf0cc2913f02cb4492637991924f7363687c3e6caa5d86b54642e1fa0b43c
+  command       /agent --notes
+  runs          on 0 7 * * 1-5, within 10m
+  model         growth-openai
+  hosts         api.github.com
+  repositories  https://github.com/acme/app.git
+  allocation    1 CPU, 2Gi memory, 1 at once
+  pass          4 of 5
+  scenarios     weekly
+  ask first     image, model, tools, hosts, repositories
+  while open    keep-last-version
+
+Recent runs
+  RUN                     STARTED               STATE      EXIT  RAN FOR
+  release-notes-29420580  2026-11-21T07:00:00Z  running    -     -
+  release-notes-29419140  2026-11-20T07:00:00Z  succeeded  0     41.7 s
+
+Open decisions
+  20261120t070003-release-notes-memory for team growth, opened 2026-11-20T07:00:03Z
+    release-notes ends close to its memory limit. Raise it?
+    Until it is answered: Runs continue at 2Gi.
