@@ -740,7 +740,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_the_switch_off_a_click_does_nothing() {
-        let w = world("aymensegni").await;
+        let w = world("alice").await;
         let click = Click::for_tests("C1", "U7", "approve", "16", "1700000000.000100");
         w.people.click(&click, &listing(false)).await;
         assert!(said(&w.slack).await.is_empty());
@@ -749,11 +749,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_approval_is_the_person_s_own_review() {
-        let w = world("aymensegni").await;
+        let w = world("alice").await;
         w.people.lock_sign_ins().insert(
             "U7".into(),
             SignIn {
-                login: "aymensegni".into(),
+                login: "alice".into(),
                 client_id: "Iv1.client".into(),
                 github: w.github.uri(),
                 token: "ghu_known".into(),
