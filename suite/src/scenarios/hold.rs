@@ -3,8 +3,11 @@
 
 //! Ops hold the platform in the middle of the build. The keeper
 //! takes no next step, and Tenir's open pull request fails the gate, even
-//! once ops approve it. When ops release the hold, the change merges.
-//! Nothing is published, so Argo CD keeps applying what it applied before.
+//! once ops approve it. Releasing the hold moves main, so the keeper builds
+//! its change again on main's head; what ops approved while it was held
+//! is not what is open now, so the change waits for them again, and merges
+//! once they approve it. Nothing is published, so Argo CD keeps applying
+//! what it applied before.
 
 use std::collections::BTreeMap;
 
@@ -81,12 +84,37 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         "Ops release the hold",
     )?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut approved_again = false;
     let merged = loop {
         ensure!(
             std::time::Instant::now() < deadline,
             "the keeper merged nothing within 300s of the release"
         );
         match keeper.tick().await {
+            Status::Rebuilt {
+                change: rebuilt,
+                title,
+            } => {
+                ensure!(
+                    rebuilt == change,
+                    "another change was built again: #{rebuilt}"
+                );
+                println!("  released: #{rebuilt} built again on main's head: {title}");
+                let waiting = keeper.tick().await;
+                ensure!(
+                    matches!(
+                        waiting,
+                        Status::Waiting {
+                            gate: Gate::Pending,
+                            ..
+                        }
+                    ),
+                    "the change built again does not wait for ops: {waiting:?}"
+                );
+                keeper.host.approve(&reference, "avery")?;
+                println!("  approved again by ops");
+                approved_again = true;
+            }
             Status::Merged { change, revision } => break (change, revision),
             Status::Waiting {
                 gate: Gate::Failed { summary },
@@ -97,7 +125,11 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
             _ => {}
         }
     };
-    println!("  released: merged #{} at {}", merged.0, merged.1);
+    println!("  merged #{} at {}", merged.0, merged.1);
     ensure!(merged.0 == change, "another change merged: #{}", merged.0);
+    ensure!(
+        approved_again,
+        "the change merged on the approval ops gave while it was held"
+    );
     Ok(())
 }

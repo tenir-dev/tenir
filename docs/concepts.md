@@ -355,7 +355,7 @@ Only Tenir writes the changelog, and the gate refuses any change that rewrites o
 Ops have three commands that change the charter, each in a pull request in their own name.
 
 - **Hold** stops Tenir: `tenir hold --cluster lab` sets the charter's `state` to `held`. Once it merges, the keeper opens and merges nothing, and the gate fails every pull request from Tenir and accepts no new workload. Scheduled runs go on.
-- **Release** lets Tenir go on: `tenir release --cluster lab` sets `state` back to `active`.
+- **Release** lets Tenir go on: `tenir release --cluster lab` sets `state` back to `active`. A pull request of Tenir's that was open during the hold is built again on the default branch's head, and needs its approvals again.
 - **Pin** keeps a component where it is: `tenir pin --cluster lab agent-substrate v1.0.0 --until 2027-01-31 --reason "stay on the release we tested"` adds a pin. Tenir respects it, and `tenir status` says what the pin holds back. After its `until` date, the pin no longer holds.
 
 People pin; they do not hand-edit generated files. Every other change to the charter is a pull request that ops write and the gate judges.

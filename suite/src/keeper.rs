@@ -243,6 +243,10 @@ where
         Status::Waiting {
             gate: Gate::Passed, ..
         } => false,
+        Status::Rebuilt { change, title } => {
+            println!("  built #{change} again on main's head: {title}");
+            false
+        }
         Status::Waiting {
             title,
             gate: Gate::Failed { summary },

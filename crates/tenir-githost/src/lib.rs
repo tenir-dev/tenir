@@ -108,6 +108,20 @@ pub trait GitHost {
         change: &ChangeRef,
         files: Files,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Builds a pull request's branch again as one commit of `change`'s
+    /// files on main's head, in place of what the branch had at `head`, and
+    /// gives the pull request `change`'s title and body. An approval was of
+    /// the head it saw, so none counts for the new one. A branch that is no
+    /// longer at `head` is not replaced.
+    fn rebuild_change(
+        &self,
+        on: &ChangeRef,
+        head: &Revision,
+        change: NewChange,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Whether main has a commit that `head` lacks: main moved past the
+    /// pull request whose branch is at `head`.
+    fn behind(&self, head: &Revision) -> impl Future<Output = Result<bool, Error>> + Send;
     fn change(
         &self,
         change: &ChangeRef,
