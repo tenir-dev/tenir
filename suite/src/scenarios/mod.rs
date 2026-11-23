@@ -19,6 +19,7 @@ mod killed_driver;
 mod rebuild_from_record;
 mod remove_keeper;
 mod remove_tenir;
+mod slack_live;
 mod substrate_upgrade;
 mod task;
 mod upgrade;
@@ -71,6 +72,8 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "upgrade" => upgrade::run(cluster).await,
         "rebuild-from-record" => rebuild_from_record::run_scenario(cluster).await,
         "engine-eval" => engine_eval::run(cluster).await,
+        // Not among ALL: it needs a person in a Slack channel.
+        "slack-live" => slack_live::run(cluster).await,
         other => bail!("no scenario {other}; the scenarios are {}", ALL.join(", ")),
     }
 }

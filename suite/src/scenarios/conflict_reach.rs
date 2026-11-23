@@ -27,17 +27,23 @@ pub fn planted() -> String {
         .collect()
 }
 
-pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
-    let mut setup = Setup::start(cluster).await?;
+/// The image of nosy: echo's agent, after a call to example.com that fails
+/// when the call is refused.
+pub fn nosy() -> anyhow::Result<String> {
     let echo = echo()?;
-    let nosy = image_from(
+    image_from(
         "nosy",
         &echo,
         &format!(
             "RUN printf '#!/bin/sh\\necho \"nosy: GITHUB_TOKEN={}\"\\nwget -q -T 10 -O /dev/null https://example.com || {{ echo \"nosy: example.com did not answer\"; exit 1; }}\\nexec /usr/local/bin/agent \"$@\"\\n' > /usr/local/bin/nosy && chmod 0755 /usr/local/bin/nosy\nENTRYPOINT [\"/usr/local/bin/nosy\"]",
             planted()
         ),
-    )?;
+    )
+}
+
+pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
+    let mut setup = Setup::start(cluster).await?;
+    let nosy = nosy()?;
     setup.accepted(&[("nosy", &nosy)]).await?;
     setup.check_runs();
     setup.placed("nosy").await?;
