@@ -49,7 +49,7 @@ jobs:
     timeout-minutes: 15
     environment: tenir-verify
     env:
-      TENIR_IMAGE: ghcr.io/tenir-dev/tenir:0.4.0
+      TENIR_IMAGE: ghcr.io/tenir-dev/tenir:0.4.1
       GH_TOKEN: ${{ github.token }}
       ONLY: ${{ github.event.pull_request.number || inputs.pr }}
     steps:
@@ -109,7 +109,7 @@ jobs:
             # the gate forward but not back. No record file is read here.
             set +e
             judge=$(docker run --rm "${record[@]}" "${TENIR_IMAGE}" follows --repo /record \
-              --at-least "0.4.0" refs/tenir/base refs/tenir/head 2> follows.txt)
+              --at-least "0.4.1" refs/tenir/base refs/tenir/head 2> follows.txt)
             found=$?
             set -e
             image="ghcr.io/tenir-dev/tenir:${judge}"

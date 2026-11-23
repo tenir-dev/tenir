@@ -3579,7 +3579,7 @@ dependencies = [
 
 [[package]]
 name = "tenir"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3608,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-api"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "serde-saphyr",
@@ -3622,7 +3622,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-ax"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "prost",
  "prost-types",
@@ -3636,7 +3636,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-charter"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde-saphyr",
@@ -3647,7 +3647,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-cluster"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "futures",
  "http",
@@ -3668,7 +3668,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-engine"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "adk-rust",
  "futures",
@@ -3683,7 +3683,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-githost"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "octocrab",
@@ -3699,7 +3699,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-keeper"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "axum",
  "insta",
@@ -3733,7 +3733,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-oci"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "docker_credential",
  "http",
@@ -3750,7 +3750,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-packs"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "insta",
  "minijinja",
@@ -3767,7 +3767,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-record"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "croner",
  "jiff 1.0.0",
@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-secrets"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "regex",
  "serde",
@@ -3793,7 +3793,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-substrate"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "k8s-openapi",
  "kube",
@@ -3812,7 +3812,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-suite"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "axum",

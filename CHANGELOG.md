@@ -4,7 +4,9 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
-The first release from this repository. Tenir was developed privately before; its earlier releases are not part of this repository's history, and version numbers carry on from them.
+## [0.4.1] - 2026-11-23
+
+The first release from this repository. Tenir was developed privately before; its earlier releases are not part of this repository's history, and version numbers carry on from them. Version 0.4.0 was tagged during that time and never published; 0.4.1 replaces it.
 
 ### What Tenir does in this release
 
@@ -15,3 +17,6 @@ The first release from this repository. Tenir was developed privately before; it
 - Takes itself and the platform off a cluster, and rebuilds the platform from the record alone.
 
 See the [security model](docs/security-model.md) for what this release does not protect against.
+
+[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/tenir-dev/tenir/releases/tag/v0.4.1
