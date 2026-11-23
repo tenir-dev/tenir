@@ -7,6 +7,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 ### Fixed
 
 - When the default branch moves while a pull request of Tenir's waits, as releasing a hold does, the keeper builds the pull request again on the branch's head, and it waits for its approvals again. Before, the gate failed it for good: the change named a start that was no longer the default branch's head.
+- A run's output is every line the agent printed before the runner's exit record, whatever order the agent's stream and the runner's reach the worker's log in. Before, it was only the lines between the runner's start and exit records, so an agent whose output reached the log before the start record seemed to print nothing, and a correct run failed its output check.
 
 ## [0.4.2] - 2026-11-23
 

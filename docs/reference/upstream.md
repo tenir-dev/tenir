@@ -32,6 +32,8 @@ The runner first logs `msg="started task command" pid=<pid> command="[…]"`. Th
 
 The command's own output goes into the same stream, so an agent can print a line that looks like the record. Tenir's run driver accepts only a line in the runner's exact format whose `pid` equals the one in `started task command`, takes the first such line, and maps `completed successfully` to exit code 0. A run's result is therefore only as trustworthy as the agent that reports it. The [security model](../security-model.md) lists this.
 
+The command's output and the runner's records reach the log as two streams, read apart, so their order in the log is not always the order in which they were written: on the suite's kind cluster an agent's lines came 44 ms before the runner's `started task command`. Tenir takes as the output every line of the actor's own container before the exit record, without the runner's records (a time, a level and a message, in Go's text format), gVisor's set-up lines (`I1123 16:09:47.343126  53 cli.go:282] …`) and Agent Substrate's own records of the actor, which carry no container. A line an agent prints in either of those formats is not part of its output.
+
 The lines are also in the worker pod's own log, labelled with the actor (`ate.actor.name`, `ate.actor.uid`, `ate.atespace`). One worker's log mixes every actor that ran on it. Reading it needs `get` on `pods/log` in the worker namespace, which reaches every actor's output on that worker pool, whichever team it belongs to. Today every team's runs share one worker pool, so the run driver of one team could read another team's runs; the [security model](../security-model.md) lists this.
 
 ## Usage records
