@@ -129,9 +129,10 @@ async fn show(to: &Channels<'_>, entry: &mut Entry, matter: &Matter) -> Result<(
     if entry.gone {
         return Ok(());
     }
+    // A matter that opens again shows it in its message. The channel heard
+    // of its end once, and is not told of an end a second time.
     if matter.is_open() && entry.ended_at.is_some() {
         entry.ended_at = None;
-        entry.told = false;
     }
     let message = messages::matter(matter, to.act);
     let shown = digest(&message);
@@ -548,7 +549,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_matter_that_opens_again_can_end_and_be_told_again() {
+    async fn a_matter_that_opens_and_ends_again_changes_its_message_and_the_channel_hears_once() {
         let (server, slack) = slack().await;
         let channels = one("C1");
         let to = Channels {
@@ -558,15 +559,19 @@ mod tests {
         };
         let mut ledger = Ledger::default();
         draw(&to, &[unmet()], &mut ledger, now()).await;
-        draw(&to, &[kept_again()], &mut ledger, now()).await;
-        draw(&to, &[unmet()], &mut ledger, now()).await;
+        for _ in 0..3 {
+            draw(&to, &[kept_again()], &mut ledger, now()).await;
+            draw(&to, &[unmet()], &mut ledger, now()).await;
+        }
         draw(&to, &[kept_again()], &mut ledger, now()).await;
         let calls = calls(&server).await;
-        assert_eq!(count(&calls, "chat.update"), 3);
+        assert_eq!(count(&calls, "chat.update"), 7);
         let lines = calls
             .iter()
             .filter(|(m, body)| m == "chat.postMessage" && !body["thread_ts"].is_null())
             .count();
-        assert_eq!(lines, 2);
+        assert_eq!(lines, 1);
+        let entry = ledger.matters.values().next().unwrap();
+        assert_eq!(entry.ended_at.as_deref(), Some(NOW));
     }
 }
