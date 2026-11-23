@@ -8,6 +8,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 - The engine can run on Claude. The Secret of the engine's model takes an optional `provider`: `anthropic` sends the engine's jobs to Anthropic's Messages API, where an empty `url` means Anthropic's own, and `openai`, the default, keeps any endpoint that speaks OpenAI's API, as before.
 
+### Fixed
+
+- A commit or a merge that the `tenir` command line makes in a person's name names them at their private GitHub address, `<id>+<login>@users.noreply.github.com`. Before, GitHub gave such a commit the account's own address unless its owner kept that address private, and the address landed in the record. A token that is no person's, such as a workflow's, keeps GitHub's own choice.
+
 ## [0.4.3] - 2026-11-23
 
 ### Fixed

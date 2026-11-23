@@ -548,6 +548,65 @@ pub async fn list_as_person(
         .collect())
 }
 
+/// GitHub's private address for a person: what their commits carry when
+/// Tenir makes them in their name.
+pub fn noreply(id: u64, login: &str) -> String {
+    format!("{id}+{login}@users.noreply.github.com")
+}
+
+/// Whom a commit names when Tenir makes it in a person's name: the person,
+/// at their private address rather than their own, so that no one's own
+/// address lands in a record their team shares. A token that is no
+/// person's, such as a workflow's, names nobody, and GitHub signs the
+/// commit as it does for that token.
+async fn signature(client: &Octocrab) -> Option<Value> {
+    let me: Value = client.get("/user", None::<&()>).await.ok()?;
+    let (id, login) = (me["id"].as_u64()?, me["login"].as_str()?);
+    let name = me["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(login);
+    Some(json!({ "name": name, "email": noreply(id, login) }))
+}
+
+/// A body for GitHub's contents API, with whom its commit names.
+fn signed(mut body: Value, signature: Option<&Value>) -> Value {
+    if let Some(signature) = signature {
+        body["author"] = signature.clone();
+        body["committer"] = signature.clone();
+    }
+    body
+}
+
+/// The GraphQL call that merges a pull request with the merge commit
+/// naming `authorEmail`, which GitHub's REST call cannot set.
+const MERGE: &str = "mutation($id: ID!, $method: PullRequestMergeMethod!, $email: String, $head: GitObjectID) { mergePullRequest(input: { pullRequestId: $id, mergeMethod: $method, authorEmail: $email, expectedHeadOid: $head }) { pullRequest { number } } }";
+
+/// Merges pull request `id`, a GraphQL node id, in the name of whoever
+/// `signature` names, as `method` (`SQUASH` or `MERGE`), and only while its
+/// head is `head` when one is given.
+async fn merge_signed(
+    client: &Octocrab,
+    id: &str,
+    method: &str,
+    signature: Option<&Value>,
+    head: Option<&str>,
+) -> Result<(), octocrab::Error> {
+    let _: Value = client
+        .graphql(&json!({
+            "query": MERGE,
+            "variables": {
+                "id": id,
+                "method": method,
+                "email": signature.map(|s| s["email"].clone()),
+                "head": head,
+            },
+        }))
+        .await?;
+    Ok(())
+}
+
 pub async fn open_as_person(
     api: &str,
     owner: &str,
@@ -561,6 +620,7 @@ pub async fn open_as_person(
         .personal_token(token.to_owned())
         .build()
         .map_err(host)?;
+    let signature = signature(&client).await;
     let base = format!("/repos/{owner}/{repo}");
     let main: Value = client
         .get(format!("{base}/git/ref/heads/{MAIN}"), None::<&()>)
@@ -588,11 +648,14 @@ pub async fn open_as_person(
             .and_then(|v| v["sha"].as_str().map(str::to_owned));
         match content {
             Some(bytes) => {
-                let mut body = json!({
-                    "message": change.title,
-                    "content": STANDARD.encode(bytes),
-                    "branch": change.branch,
-                });
+                let mut body = signed(
+                    json!({
+                        "message": change.title,
+                        "content": STANDARD.encode(bytes),
+                        "branch": change.branch,
+                    }),
+                    signature.as_ref(),
+                );
                 if let Some(sha) = &sha {
                     body["sha"] = json!(sha);
                 }
@@ -608,7 +671,14 @@ pub async fn open_as_person(
                 let _: Value = client
                     .delete(
                         format!("{base}/contents/{path}"),
-                        Some(&json!({ "message": change.title, "sha": sha, "branch": change.branch })),
+                        Some(&signed(
+                            json!({
+                                "message": change.title,
+                                "sha": sha,
+                                "branch": change.branch,
+                            }),
+                            signature.as_ref(),
+                        )),
                     )
                     .await
                     .map_err(host)?;
@@ -672,6 +742,7 @@ pub async fn accept_as_person(
         .personal_token(token.to_owned())
         .build()
         .map_err(host)?;
+    let signature = signature(&client).await;
     let base = format!("/repos/{owner}/{repo}");
     let pull: Value = match acceptance.number {
         Some(number) => client
@@ -792,11 +863,10 @@ pub async fn accept_as_person(
             });
         }
     }
-    let _: Value = client
-        .put(
-            format!("{base}/pulls/{number}/merge"),
-            Some(&json!({ "sha": head, "merge_method": "merge" })),
-        )
+    let id = pull["node_id"]
+        .as_str()
+        .ok_or_else(|| Error::Host(format!("GitHub gave pull request #{number} no node id")))?;
+    merge_signed(&client, id, "MERGE", signature.as_ref(), Some(&head))
         .await
         .map_err(|e| Error::NotMergeable {
             number,
