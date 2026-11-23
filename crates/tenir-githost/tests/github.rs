@@ -239,6 +239,22 @@ async fn opens_a_change_from_a_pushed_branch_comments_and_runs_the_gate() {
     host.run_gate(&opened).await.unwrap();
 }
 
+/// The person behind the dummy token, as GitHub's `/user` names her.
+async fn whoami(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .and(header("authorization", "Bearer person-token-dummy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 4242, "login": "alice", "name": "Alice Example" })))
+        .mount(server)
+        .await;
+}
+
+/// Whom a commit in alice's name names: her, at her private address.
+fn alice() -> serde_json::Value {
+    json!({ "name": "Alice Example", "email": "4242+alice@users.noreply.github.com" })
+}
+
 #[tokio::test]
 async fn builds_a_change_main_moved_past_again_on_main() {
     let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
@@ -323,6 +339,7 @@ async fn builds_a_change_main_moved_past_again_on_main() {
 #[tokio::test]
 async fn opens_a_pull_request_in_a_person_s_name_with_their_token() {
     let server = MockServer::start().await;
+    whoami(&server).await;
     let token = || header("authorization", "Bearer person-token-dummy");
     Mock::given(method("GET"))
         .and(path(format!("{REPO}/git/ref/heads/main")))
@@ -352,6 +369,8 @@ async fn opens_a_pull_request_in_a_person_s_name_with_their_token() {
         .and(body_partial_json(json!({
             "branch": "declare/growth/notes",
             "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, file),
+            "author": alice(),
+            "committer": alice(),
         })))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
         .expect(1)
@@ -390,9 +409,75 @@ async fn opens_a_pull_request_in_a_person_s_name_with_their_token() {
     assert_eq!(url, "https://github.com/acme/record/pull/7");
 }
 
+/// A token that is no person's, such as a workflow's, names nobody in its
+/// commits: GitHub signs them as it does for that token.
+#[tokio::test]
+async fn a_token_that_is_no_person_s_leaves_its_commit_to_github() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "message": "Resource not accessible by integration" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/git/ref/heads/main")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "object": { "sha": "abc123" } })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/git/refs")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{REPO}/contents/charter/lab.yaml")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/pulls")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "number": 9, "html_url": "https://github.com/acme/record/pull/9" })))
+        .mount(&server)
+        .await;
+    let change = NewChange {
+        branch: "hold/avery".into(),
+        title: "Hold lab".into(),
+        body: String::new(),
+        files: BTreeMap::from([(
+            "charter/lab.yaml".to_owned(),
+            Some(b"state: held\n".to_vec()),
+        )]),
+    };
+    tenir_githost::github::open_as_person(
+        &server.uri(),
+        "acme",
+        "record",
+        "workflow-token",
+        &change,
+    )
+    .await
+    .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let put = requests
+        .iter()
+        .find(|r| r.method.as_str() == "PUT")
+        .expect("the file's commit");
+    let body: serde_json::Value = serde_json::from_slice(&put.body).unwrap();
+    assert!(
+        body.get("author").is_none() && body.get("committer").is_none(),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn a_person_s_change_updates_and_deletes_files_by_their_sha() {
     let server = MockServer::start().await;
+    whoami(&server).await;
     let token = || header("authorization", "Bearer person-token-dummy");
     Mock::given(method("GET"))
         .and(path(format!("{REPO}/git/ref/heads/main")))
@@ -420,7 +505,7 @@ async fn a_person_s_change_updates_and_deletes_files_by_their_sha() {
         .and(path(format!("{REPO}/contents/charter/lab.yaml")))
         .and(token())
         .and(body_partial_json(
-            json!({ "branch": "hold/avery", "sha": "sha-charter" }),
+            json!({ "branch": "hold/avery", "sha": "sha-charter", "author": alice(), "committer": alice() }),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
         .expect(1)
@@ -432,7 +517,7 @@ async fn a_person_s_change_updates_and_deletes_files_by_their_sha() {
         )))
         .and(token())
         .and(body_partial_json(
-            json!({ "branch": "hold/avery", "sha": "sha-notes" }),
+            json!({ "branch": "hold/avery", "sha": "sha-notes", "author": alice(), "committer": alice() }),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
         .expect(1)
@@ -511,14 +596,15 @@ async fn a_check_of_the_gate_s_name_from_another_app_leaves_the_gate_pending() {
 /// with the gate's check as given. Number 6, someone else's pull request on
 /// the same file, is listed first.
 async fn declarations(server: &MockServer, check_runs: serde_json::Value) {
+    whoami(server).await;
     Mock::given(method("GET"))
         .and(path(format!("{REPO}/pulls")))
         .and(header("authorization", "Bearer person-token-dummy"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "number": 6, "state": "open", "head": { "sha": "sneaky6", "ref": "notes-by-mallory" },
-              "user": { "login": "mallory" } },
-            { "number": 7, "state": "open", "head": { "sha": "draft123", "ref": "declare/growth/notes" },
-              "user": { "login": "alice" } },
+            { "number": 6, "node_id": "PR_six", "state": "open",
+              "head": { "sha": "sneaky6", "ref": "notes-by-mallory" }, "user": { "login": "mallory" } },
+            { "number": 7, "node_id": "PR_seven", "state": "open",
+              "head": { "sha": "draft123", "ref": "declare/growth/notes" }, "user": { "login": "alice" } },
         ])))
         .mount(server)
         .await;
@@ -551,11 +637,22 @@ async fn declarations(server: &MockServer, check_runs: serde_json::Value) {
         .named("approving pull request #6")
         .mount(server)
         .await;
-    Mock::given(method("PUT"))
-        .and(path(format!("{REPO}/pulls/6/merge")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "merged": true })))
+    no_merge(server, "PR_six", "merging pull request #6").await;
+}
+
+/// GitHub's GraphQL answer to a merge that went through.
+fn merged(number: u64) -> serde_json::Value {
+    json!({ "data": { "mergePullRequest": { "pullRequest": { "number": number } } } })
+}
+
+/// That pull request `id` is not merged.
+async fn no_merge(server: &MockServer, id: &str, named: &str) {
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_partial_json(json!({ "variables": { "id": id } })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(merged(0)))
         .expect(0)
-        .named("merging pull request #6")
+        .named(named)
         .mount(server)
         .await;
 }
@@ -596,13 +693,15 @@ async fn accepts_a_person_s_own_declaration_once_the_gate_passed() {
             "app": { "id": 424242, "slug": "tenir-verify" } }]),
     )
     .await;
-    Mock::given(method("PUT"))
-        .and(path(format!("{REPO}/pulls/7/merge")))
+    // A merge commit, at alice's private address, of the head the gate
+    // passed and no other.
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
         .and(header("authorization", "Bearer person-token-dummy"))
-        .and(body_partial_json(json!({ "sha": "draft123" })))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({ "sha": "merged1", "merged": true })),
-        )
+        .and(body_partial_json(json!({ "variables": {
+            "id": "PR_seven", "method": "MERGE", "head": "draft123",
+            "email": "4242+alice@users.noreply.github.com" } })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(merged(7)))
         .expect(1)
         .mount(&server)
         .await;
@@ -624,13 +723,7 @@ async fn accept_leaves_another_pull_request_on_the_file_and_a_failed_gate() {
               "output": { "title": "reach is beyond the team's share" } }]),
     )
     .await;
-    Mock::given(method("PUT"))
-        .and(path(format!("{REPO}/pulls/7/merge")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "merged": true })))
-        .expect(0)
-        .named("merging pull request #7")
-        .mount(&server)
-        .await;
+    no_merge(&server, "PR_seven", "merging pull request #7").await;
     let error = accept(&server, &notes(Some(424242))).await.unwrap_err();
     assert!(
         matches!(&error, Error::NotMergeable { number: 7, why } if why.contains("beyond the team's share")),
@@ -653,13 +746,7 @@ async fn accept_waits_while_the_gate_s_check_is_missing() {
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("PUT"))
-        .and(path(format!("{REPO}/pulls/7/merge")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "merged": true })))
-        .expect(0)
-        .named("merging pull request #7")
-        .mount(&server)
-        .await;
+    no_merge(&server, "PR_seven", "merging pull request #7").await;
     let error = accept(&server, &notes(None)).await.unwrap_err();
     assert!(
         matches!(&error, Error::NotMergeable { number: 7, why } if why.contains("waits on the gate")),
@@ -783,5 +870,33 @@ async fn a_silent_github_ends_in_an_error() {
         matches!(ended, Ok(Err(_))),
         "the call ends in an error before 20s: {:?}",
         ended.map(|r| r.map(drop))
+    );
+}
+
+/// A merge that GitHub refuses comes back with GitHub's reason, and the
+/// declaration stays approved and open.
+#[tokio::test]
+async fn accept_says_why_github_refused_the_merge() {
+    let server = MockServer::start().await;
+    declarations(
+        &server,
+        json!([{ "status": "completed", "conclusion": "success",
+            "app": { "id": 424242, "slug": "tenir-verify" } }]),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_partial_json(
+            json!({ "variables": { "id": "PR_seven" } }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "mergePullRequest": null },
+            "errors": [{ "message": "Pull Request is not mergeable" }] })))
+        .mount(&server)
+        .await;
+    let error = accept(&server, &notes(Some(424242))).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::NotMergeable { number: 7, why } if why.contains("not mergeable")),
+        "{error}"
     );
 }

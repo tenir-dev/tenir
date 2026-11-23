@@ -46,7 +46,7 @@ A command that fails prints `tenir: <why>` and exits with status 2. Some command
 
 ## Acting in your name
 
-`accept`, `decide`, `declare`, `hold`, `pin`, `release` and `retire` change the record. Each one opens a pull request in your name on the record repository, through GitHub's API, and the gate judges it like any other. Tenir merges only its own pull requests, so you merge yours once the gate has passed; `accept` is the one that merges for you.
+`accept`, `decide`, `declare`, `hold`, `pin`, `release` and `retire` change the record. Each one opens a pull request in your name on the record repository, through GitHub's API, and the gate judges it like any other. Its commits, and the merge that `accept` makes, name you at your private GitHub address, `<id>+<login>@users.noreply.github.com`, rather than your own. Tenir merges only its own pull requests, so you merge yours once the gate has passed; `accept` is the one that merges for you.
 
 They share these flags:
 
