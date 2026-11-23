@@ -83,13 +83,17 @@ impl Mentions {
             )
         };
         if !lives_here {
+            eprintln!(
+                "tenir slack: a mention in the channel {}, which the charter does not name",
+                mention.channel
+            );
             return self
                 .slack
                 .tell_one(
                     &mention.channel,
                     &mention.user,
                     mention.thread.as_deref(),
-                    &messages::not_set_up(),
+                    &messages::not_set_up(&mention.channel),
                     None,
                 )
                 .await;
@@ -443,6 +447,11 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "chat.postEphemeral");
         assert_eq!(calls[0].1["user"], "U7");
+        assert!(
+            calls[0].1["text"].as_str().unwrap().contains("its id, C9,"),
+            "{}",
+            calls[0].1
+        );
         assert!(fixed.asked.lock().unwrap().is_empty());
     }
 

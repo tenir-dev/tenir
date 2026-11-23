@@ -175,8 +175,12 @@ pub fn line(text: &str) -> Message {
 }
 
 /// What Tenir answers where the charter does not let it live.
-pub fn not_set_up() -> String {
-    "I am not set up for this channel. Ops name the channels I live in, in the charter.".to_owned()
+/// It names the channel's id, which is what ops put into the charter.
+pub fn not_set_up(channel: &str) -> String {
+    format!(
+        "I am not set up for this channel. To have me here, ops add its id, {}, to the slack entry of the charter.",
+        escape(channel)
+    )
 }
 
 fn title(matter: &Matter) -> String {
