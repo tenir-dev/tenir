@@ -62,7 +62,7 @@ Tenir does not stand in the path of a run. Once a workload is placed, its schedu
 | **The Kubernetes API** | Jobs in Tenir's own namespaces, and its lease | The state of the cluster, Argo CD's applications, and the logs Tenir reads |
 | **Registries** | Wrapped images, pushed to the charter's registry | Owners' images, AX's runner layer, and the tags of Tenir's own releases |
 | **The model's endpoint** | Evidence that code collected and filtered, at most 24 KiB a job | Drafts, explanations, a decision's wording and proposed patches, as typed documents that code validates |
-| **The crews' webhooks** | One line and a link when a decision opens for the crew, or one of its workloads breaks a promise | Nothing |
+| **The crews' webhooks** | One line and a link when a decision opens for the crew, a run of one of its workloads breaks a promise for a new reason, one of its drafts is about to expire, or, for ops, the engine proposes a patch | Nothing |
 | **The hosts a workload may reach** | Nothing: the workload calls them, through the gateway Tenir renders for it | Nothing |
 
 ## Channels

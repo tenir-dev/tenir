@@ -46,7 +46,7 @@ Tenir works without a model. When the keeper is started without `--engine-model-
 
 - Without a model, drafts and explanations are plainer: Tenir fills them from code alone.
 - Every new use of the model needs code: a job type, its schema, its validation, and the path without an engine.
-- The engine is bounded per job (8 turns, 20 000 tokens, two minutes), so a long or rambling answer is cut off and the job returns nothing.
+- The engine is bounded per job (8 turns, 20 000 tokens in one answer, two minutes, and three corrections of an answer that does not validate), so a long or rambling answer is cut off and the job returns nothing.
 - Tenir's tests and end-to-end suite exercise the engine against a stand-in model, which checks the wiring. Tenir does not yet have an evaluation of its jobs against real models.
 
 ## Alternatives considered
