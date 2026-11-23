@@ -22,10 +22,15 @@
 //! 3. People ask Tenir in the channel why nosy fails, and ask it for a run
 //!    and for a change, until the file `slack-live/done` appears in the
 //!    suite's work directory.
-//! 4. Ops answer the decision and add the host to growth's reach, and
+//! 4. What Tenir prepared on the local Git host for the channel is closed.
+//!    Ops answer the decision and add the host to growth's reach, and
 //!    growth names it in nosy's. Tenir places nosy again, a run keeps the
 //!    promise, and the matter ends in the channel: its message shows the
 //!    end, and one line says so.
+//! 5. With `TENIR_GITHUB_CLIENT_ID` and `TENIR_SLACK_REPOSITORY`, the
+//!    address of a record repository on GitHub, ops then let Tenir act for
+//!    people, and the person asks it for a declaration in their own name in
+//!    that repository, until the file `slack-live/signed` appears.
 //!
 //! People change the record only while Tenir has nothing under way: the
 //! local Git host judges a change against main as it is at that moment, so
@@ -183,6 +188,21 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     std::fs::create_dir_all(work.join("slack-tokens"))?;
     std::fs::create_dir_all(work.join("agent-tokens"))?;
     let done = work.join("done");
+    let signed = work.join("signed");
+    let people = match (
+        std::env::var("TENIR_GITHUB_CLIENT_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
+        std::env::var("TENIR_SLACK_REPOSITORY")
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
+    ) {
+        (Some(client), Some(repository)) => Some((client, repository)),
+        (None, None) => None,
+        _ => anyhow::bail!(
+            "acting for people needs both TENIR_GITHUB_CLIENT_ID and TENIR_SLACK_REPOSITORY"
+        ),
+    };
     if let Ok(from) = std::env::var("TENIR_SLACK_LEDGER_FROM") {
         std::fs::copy(&from, work.join("ledger.json"))
             .with_context(|| format!("the ledger to hand over, {from}"))?;
@@ -277,7 +297,15 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
                 work.join("ledger.json").display().to_string(),
             ),
             ("TENIR_SLACK_SECONDS", "5".into()),
-        ],
+        ]
+        .into_iter()
+        .chain(people.iter().flat_map(|(client, repository)| {
+            [
+                ("TENIR_GITHUB_CLIENT_ID", client.clone()),
+                ("TENIR_REPOSITORY", repository.clone()),
+            ]
+        }))
+        .collect::<Vec<_>>(),
         &slack_log,
     )?;
     println!("  the keeper's endpoints: {keeper_url}; the agent at {agent_at}");
@@ -351,7 +379,18 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
 
-    // 4. Ops answer the decision. It has no option that adds a host, which
+    // 4. What Tenir prepared for the channel is closed first: a change of
+    // ops' would leave it behind main.
+    {
+        let _held = lock.lock().await;
+        for open in setup.keeper.host.all_open_changes().await? {
+            if open.change.branch.starts_with("slack/") {
+                setup.keeper.host.close(&open.change)?;
+                println!("  closed #{}, {}", open.change.number, open.title);
+            }
+        }
+    }
+    // Ops answer the decision. It has no option that adds a host, which
     // is ops' own change to the charter: they keep the reach as it is until
     // that change lands. A decision left open would come back on its own
     // once nosy keeps its promise.
@@ -448,6 +487,33 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
     println!("  the channel heard that growth/nosy is kept again");
+
+    // 5. Ops let Tenir act for people, and the person asks for a
+    // declaration in their own name.
+    if people.is_some() {
+        until_idle(&setup, &lock).await?;
+        let charter = text_of(&setup.head()?, charter_path)?;
+        let named = format!("slack:\n  channels: [{channel}]\n");
+        ensure!(
+            charter.contains(&named),
+            "the charter's slack entry: {charter}"
+        );
+        let on = charter.replace(&named, &format!("{named}  actForPeople: true\n"));
+        as_ops(&setup, &lock, "slack-act-for-people", charter_path, on).await?;
+        println!(
+            "  >>> Tenir may act in your name. Ask it in the channel to declare an image in your name, sign in when it asks, close the pull request it opens, then touch {}",
+            signed.display()
+        );
+        let started = Instant::now();
+        while !signed.exists() {
+            ensure!(
+                started.elapsed() < PATIENCE,
+                "nobody said the declaration was done"
+            );
+            tick(&setup, &lock).await?;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    }
     std::fs::copy(
         work.join("ledger.json"),
         work.join("ledger-at-the-end.json"),
