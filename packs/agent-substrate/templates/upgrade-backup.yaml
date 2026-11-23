@@ -4,8 +4,9 @@
 # PostgreSQL is dumped through its local socket, the only connection it
 # trusts for the postgres user, onto its own volume, then copied onto a
 # volume that outlives the upgrade, so that ops can restore it. Argo CD never
-# prunes that volume; ops delete it. The Job may only read the database's
-# pod and run a command in it.
+# prunes that volume, nor counts it out of sync once the record no longer
+# renders it after the move; ops delete it. The Job may only read the
+# database's pod and run a command in it.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -13,6 +14,7 @@ metadata:
   namespace: ate-system
   annotations:
     argocd.argoproj.io/sync-options: Prune=false
+    argocd.argoproj.io/compare-options: IgnoreExtraneous
 spec:
   accessModes: [ReadWriteOnce]
   resources:
