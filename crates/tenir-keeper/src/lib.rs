@@ -211,6 +211,7 @@ impl<H, S> Keeper<H, S> {
                 gitops_present: true,
                 today: None,
                 also: Vec::new(),
+                registry_endpoints: Vec::new(),
             },
             ax: None,
             ax_synced: Mutex::new(None),

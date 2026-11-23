@@ -133,3 +133,54 @@ fn uninstalling_says_what_to_delete_in_order_and_what_stays() {
     );
     assert!(commands[2].contains("delete namespace tenir-system"));
 }
+
+/// The keeper's settings, from the ConfigMap that its Deployment reads.
+fn keeper_settings(objects: &[Value]) -> serde_json::Map<String, Value> {
+    objects
+        .iter()
+        .find(|o| o["kind"] == "ConfigMap" && o["metadata"]["name"] == "tenir-keeper")
+        .and_then(|o| o["data"].as_object().cloned())
+        .expect("the keeper's ConfigMap")
+}
+
+#[test]
+fn the_keeper_runs_with_its_own_image_and_the_kind_settings_it_is_given() {
+    let output = install(&[
+        "--image",
+        "localhost:5001/tenir/tenir:dev",
+        "--kind-cluster",
+        "tenir",
+        "--registry-endpoint",
+        "localhost:5001=http://kind-registry:5000",
+    ]);
+    let settings = keeper_settings(&objects(&output));
+    assert_eq!(
+        settings["TENIR_KEEPER_IMAGE"],
+        "localhost:5001/tenir/tenir:dev"
+    );
+    assert_eq!(settings["TENIR_KIND_CLUSTER"], "tenir");
+    assert_eq!(
+        settings["TENIR_REGISTRY_ENDPOINTS"],
+        "localhost:5001=http://kind-registry:5000"
+    );
+}
+
+#[test]
+fn without_kind_settings_the_keeper_gets_none_and_this_release_s_image() {
+    let settings = keeper_settings(&objects(&install(&[])));
+    assert_eq!(
+        settings["TENIR_KEEPER_IMAGE"],
+        format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION")).as_str()
+    );
+    assert!(!settings.contains_key("TENIR_KIND_CLUSTER"), "{settings:?}");
+    assert!(
+        !settings.contains_key("TENIR_REGISTRY_ENDPOINTS"),
+        "{settings:?}"
+    );
+}
+
+#[test]
+fn a_registry_endpoint_that_is_not_one_is_refused() {
+    let output = install(&["--registry-endpoint", "kind-registry:5000"]);
+    assert!(!output.status.success());
+}

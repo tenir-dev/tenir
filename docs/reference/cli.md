@@ -244,7 +244,9 @@ With `--uninstall`, it prints the commands that remove Tenir instead, in order, 
 | `--cluster <CLUSTER>` | The cluster's name in the record. |
 | `--repository <REPOSITORY>` | The record repository, as the GitOps engine clones it, such as `https://github.com/acme/record.git`. Needed unless `--uninstall` is given. |
 | `--gitops <GITOPS>` | The GitOps engine already on the cluster: `argo-cd` when Argo CD is already there, `none` when there is none and the manifests should install Argo CD. Default: `none`. |
-| `--image <IMAGE>` | The keeper's image. By default, this release's. |
+| `--image <IMAGE>` | The keeper's image. By default, this release's. The keeper's Jobs run the same image. |
+| `--kind-cluster <KIND_CLUSTER>` | The cluster's name in kind, on a kind cluster. Agent Substrate's installer needs it there. |
+| `--registry-endpoint <REGISTRY_ENDPOINT>` | Where the keeper and its Jobs reach a registry elsewhere than at its name, as `<registry>=http://<host>` or `<registry>=https://<host>`; on kind, `localhost:5001=http://kind-registry:5000`. Repeat for more. |
 | `--uninstall` | Print what to delete, in order, to remove Tenir, and what stays. |
 
 ```bash
@@ -290,7 +292,7 @@ Besides its flags, it reads these from its environment, which the manifests of `
 | `TENIR_REPOSITORY` | The record repository's URL on GitHub. |
 | `TENIR_GIT_HOST` | The Git host. This release works with `github` only. |
 | `TENIR_GITHUB_APP_DIR` | A directory with the files `app-id`, `installation-id`, `private-key.pem` and `verify-app-id`, mounted from the Secret `tenir-github-app`. |
-| `TENIR_KEEPER_IMAGE` | The keeper's own image, which its Jobs also run. Without it, this release's image. |
+| `TENIR_KEEPER_IMAGE` | The keeper's own image, which its Jobs also run. `tenir install` and the record always set it. |
 | `POD_NAME`, `POD_NAMESPACE` | The lease's holder and namespace. |
 
 | Flag | Meaning |
@@ -312,7 +314,7 @@ Besides its flags, it reads these from its environment, which the manifests of `
 | `--releases <RELEASES>` | Where the keeper looks for newer releases of Tenir, as a registry repository. Without it, the one its own image comes from. Env: `TENIR_RELEASES`. |
 | `--releases-auth <RELEASES_AUTH>` | A Docker configuration file whose credential lists that repository's tags, when it is private. Env: `TENIR_RELEASES_AUTH`. |
 
-The Deployment that `tenir install` prints and the record renders sets none of these flags, so the keeper runs with the defaults above. See [Upgrading](../guides/upgrading.md) for what `--releases` does.
+The Deployment that `tenir install` prints and the record renders sets `TENIR_KIND_CLUSTER` and `TENIR_REGISTRY_ENDPOINTS` when `install` was given `--kind-cluster` and `--registry-endpoint`, and none of the other flags, so the keeper runs with the defaults above. See [Upgrading](../guides/upgrading.md) for what `--releases` does.
 
 ```yaml
 containers:

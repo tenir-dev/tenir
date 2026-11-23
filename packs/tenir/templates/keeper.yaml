@@ -10,6 +10,13 @@ data:
   TENIR_REPOSITORY: {{ params.recordRepository | tojson }}
   TENIR_GIT_HOST: {{ params.gitHost }}
   TENIR_GITOPS: {{ params.gitopsEngine }}
+  TENIR_KEEPER_IMAGE: {% if params.image %}{{ params.image | tojson }}{% else %}{{ ("ghcr.io/tenir-dev/tenir:" ~ component.version[1:]) | tojson }}{% endif %}
+{%- if params.kindCluster %}
+  TENIR_KIND_CLUSTER: {{ params.kindCluster | tojson }}
+{%- endif %}
+{%- if params.registryEndpoints %}
+  TENIR_REGISTRY_ENDPOINTS: {{ params.registryEndpoints | tojson }}
+{%- endif %}
 ---
 apiVersion: apps/v1
 kind: Deployment

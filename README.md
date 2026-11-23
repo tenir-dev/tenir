@@ -28,7 +28,7 @@ tenir install --cluster lab --repository https://github.com/<owner>/record.git >
 tenir declare ghcr.io/acme/notes-agent:1.0 --team growth        # hand Tenir an agent
 ```
 
-The [quickstart](docs/quickstart.md) walks through it on a kind cluster, step by step. It cannot be finished on kind yet: the keeper that `tenir install` deploys still lacks two kind-specific settings, which Tenir's own end-to-end suite supplies. The quickstart says exactly what is missing.
+The [quickstart](docs/quickstart.md) walks through it on a kind cluster, step by step. Nobody has followed it end to end on a clean machine yet; it says what it does not show.
 
 ---
 
