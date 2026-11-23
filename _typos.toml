@@ -12,6 +12,7 @@ extend-exclude = [
   "crates/tenir-secrets/src/gitleaks.rs",
   "crates/tenir-secrets/src/*.toml",
   "fixtures/secrets/",
+  "crates/tenir-substrate/tests/fixtures/",
   "schemas/",
   "*.snap",
   "Cargo.lock",

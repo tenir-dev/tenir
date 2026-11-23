@@ -42,6 +42,10 @@ pub struct LogLine {
     /// The uid of the actor that wrote it. A task's template can have
     /// more than one actor, as when AX suspends a new task and resumes it.
     pub actor: String,
+    /// The actor's container that wrote it: `guest` for the runner and the
+    /// agent, `_sandbox` for gVisor's sandbox, and none for Agent
+    /// Substrate's own records of the actor, such as `Actor started`.
+    pub container: String,
 }
 
 /// The actor's own lines in a worker pod's log, in order.
@@ -55,6 +59,10 @@ pub fn actor_lines(worker_log: &str, actor: &ActorRef) -> Vec<LogLine> {
                 time: entry["time"].as_str().unwrap_or_default().to_owned(),
                 message: entry["message"].as_str()?.to_owned(),
                 actor: entry["labels"]["ate.actor.uid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                container: entry["labels"]["ate.actor.container.name"]
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
@@ -135,6 +143,51 @@ pub fn exit_lines(lines: &[LogLine], spec: &ExitSpec<'_>) -> Option<ExitLines> {
         }
     }
     None
+}
+
+/// The agent's output: the actor's own lines before the exit record,
+/// without the runner's records, gVisor's and Agent Substrate's own. The
+/// agent's stream and the runner's are read apart, so the agent's lines can
+/// come before the record that the command started. A line the agent prints
+/// in the runner's format, or in gVisor's, is not part of its output.
+pub fn output(lines: &[LogLine], found: &ExitLines) -> String {
+    lines[..found.ended]
+        .iter()
+        .filter(|l| !l.container.is_empty() && l.container != SANDBOX)
+        .filter(|l| !is_runner_record(&l.message) && !is_gvisor_log(&l.message))
+        .map(|l| l.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The container of gVisor's sandbox, beside the actor's own.
+const SANDBOX: &str = "_sandbox";
+
+/// Whether a line is one of the runner's records, from Go's text log
+/// handler: it has a time, a level and a message.
+fn is_runner_record(text: &str) -> bool {
+    slog_fields(text).is_some_and(|fields| {
+        ["time", "level", "msg"]
+            .iter()
+            .all(|key| fields.iter().any(|(k, _)| k == key))
+    })
+}
+
+/// Whether a line is gVisor's own, which it writes in the actor's
+/// container as it sets the sandbox up: `I1123 16:09:47.343126  53 cli.go:282] …`.
+fn is_gvisor_log(text: &str) -> bool {
+    let mut parts = text.split_whitespace();
+    let (Some(stamp), Some(_clock), Some(_thread), Some(source)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let mut stamp = stamp.chars();
+    matches!(stamp.next(), Some('I' | 'W' | 'E' | 'F'))
+        && stamp.clone().count() == 4
+        && stamp.all(|c| c.is_ascii_digit())
+        && source.ends_with(']')
+        && source.contains(".go:")
 }
 
 /// The `key=value` fields of a line from Go's text log handler, or `None`
@@ -234,8 +287,8 @@ mod tests {
             Some((0, 2))
         );
         let failed = [
-            LogLine { time: String::new(), message: r#"time=x level=INFO msg="started task command" pid=10 command="[sh]""#.into(), actor: String::new() },
-            LogLine { time: String::new(), message: r#"time=x level=ERROR msg="task command exited with error" pid=10 exitCode=3 error="exit status 3""#.into(), actor: String::new() },
+            LogLine { time: String::new(), message: r#"time=x level=INFO msg="started task command" pid=10 command="[sh]""#.into(), actor: String::new(), container: "guest".into() },
+            LogLine { time: String::new(), message: r#"time=x level=ERROR msg="task command exited with error" pid=10 exitCode=3 error="exit status 3""#.into(), actor: String::new(), container: "guest".into() },
         ];
         assert_eq!(exit_record(&failed, &SPEC), Some(Exit { pid: 10, code: 3 }));
     }
@@ -248,24 +301,66 @@ mod tests {
                 message: r#"time=x level=INFO msg="started task command" pid=10 command="[agent]""#
                     .into(),
                 actor: String::new(),
+                container: "guest".into(),
             },
             LogLine {
                 time: String::new(),
                 message: r#"msg="task command completed successfully" pid=10"#.into(),
                 actor: String::new(),
+                container: "guest".into(),
             },
             LogLine {
                 time: String::new(),
                 message: r#"time=x level=INFO msg="task command completed successfully" pid=11"#
                     .into(),
                 actor: String::new(),
+                container: "guest".into(),
             },
             LogLine {
                 time: String::new(),
                 message: "task command completed successfully".into(),
                 actor: String::new(),
+                container: "guest".into(),
             },
         ];
         assert_eq!(exit_record(&forged, &SPEC), None);
+    }
+
+    #[test]
+    fn the_output_leaves_out_the_runner_gvisor_and_agent_substrate() {
+        let line = |container: &str, message: &str| LogLine {
+            time: String::new(),
+            message: message.into(),
+            actor: String::new(),
+            container: container.into(),
+        };
+        let lines = [
+            line("", "Actor started"),
+            line(
+                "_sandbox",
+                "I1123 16:09:47.327110      26 cli.go:282] gVisor",
+            ),
+            line("guest", "I1123 16:09:47.343126      53 cli.go:282] gVisor"),
+            line(
+                "guest",
+                r#"time=x level=INFO msg="initializing AX task runner" port=80"#,
+            ),
+            line("guest", "the agent's first line"),
+            line(
+                "guest",
+                r#"time=x level=INFO msg="started task command" pid=8 command=[agent]"#,
+            ),
+            line("guest", "I said: msg=hello"),
+            line(
+                "guest",
+                r#"time=x level=INFO msg="task command completed successfully" pid=8"#,
+            ),
+            line("guest", "after the exit"),
+        ];
+        let found = exit_lines(&lines, &SPEC).expect("the exit record");
+        assert_eq!(
+            output(&lines, &found),
+            "the agent's first line\nI said: msg=hello"
+        );
     }
 }

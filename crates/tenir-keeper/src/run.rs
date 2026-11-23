@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 use tenir_ax::{AxApi, Task, TaskRef, TaskState};
 use tenir_packs::model::ExitRecord;
 pub use tenir_substrate::guest::Ran;
-use tenir_substrate::{ActorRef, ExitLines, ExitSpec, LogLine, actor_lines, exit_lines, usage};
+use tenir_substrate::{
+    ActorRef, ExitLines, ExitSpec, LogLine, actor_lines, exit_lines, output, usage,
+};
 use tokio::time::Instant;
 
 /// Where a run's exit code comes from.
@@ -476,11 +478,7 @@ async fn follow(
                         result.ready_after_seconds = since(resumed, &own[found.started]);
                         result.ran_for_seconds = between(&own[found.started], &own[found.ended]);
                         result.log_tail = tail(&own[found.started..=found.ended]);
-                        result.output = own[found.started + 1..found.ended]
-                            .iter()
-                            .map(|l| l.message.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        result.output = output(&own, &found);
                         return Some(actor.clone());
                     }
                 }
@@ -612,9 +610,11 @@ mod tests {
         run
     }
 
+    /// A line of the actor's own container, as the worker's log labels it.
     fn line(message: &str, time: &str) -> String {
         serde_json::json!({
-            "labels": { "ate.actor.uid": UID, "ate.atespace": "growth", "ate.template.name": TEMPLATE },
+            "labels": { "ate.actor.container.name": "guest", "ate.actor.uid": UID,
+                "ate.atespace": "growth", "ate.template.name": TEMPLATE },
             "message": message, "time": time,
         })
         .to_string()
@@ -799,8 +799,8 @@ mod tests {
         assert!(result.output.contains("still writing"), "{}", result.output);
     }
 
-    /// A scenario's output check reads every line the agent wrote between
-    /// the runner's start and exit lines, and none of the runner's own.
+    /// A scenario's output check reads every line the agent wrote before
+    /// the runner's exit line, and none of the runner's own.
     #[tokio::test(start_paused = true)]
     async fn an_output_check_reads_the_agent_s_whole_output() {
         use crate::checks::scenario::judge;
