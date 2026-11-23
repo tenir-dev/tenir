@@ -36,7 +36,8 @@ python_upstream="docker.io/library/python:3.12-slim@sha256:5e2bdb1b0d542d5039cff
 pids=()
 # shellcheck disable=SC2329 # the trap below calls it
 cleanup() {
-  for pid in "${pids[@]}"; do kill "${pid}" 2>/dev/null || true; done
+  # macOS's bash 3.2 takes an empty array as unset under set -u.
+  for pid in ${pids[@]+"${pids[@]}"}; do kill "${pid}" 2>/dev/null || true; done
   if [[ -n "${record:-}" ]]; then rm -rf "${record}"; fi
 }
 trap cleanup EXIT
