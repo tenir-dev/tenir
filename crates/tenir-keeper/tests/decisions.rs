@@ -255,7 +255,7 @@ fn a_reach_decision_no_longer_stands_once_a_later_run_is_not_refused() {
     let mut answered = reach.clone();
     answered.answer = Some(tenir_record::decision::Answer {
         option: Name::new("refuse").unwrap(),
-        by: tenir_record::values::Login::parse("aymensegni").unwrap(),
+        by: tenir_record::values::Login::parse("avery").unwrap(),
         at: Timestamp::parse("2026-11-20T07:05:00Z").unwrap(),
     });
     assert_eq!(reach_gone(&answered, std::slice::from_ref(&later)), None);

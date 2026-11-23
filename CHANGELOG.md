@@ -6,6 +6,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ### Added
 
+- Tenir withdraws a decision about a host that a run was refused, once a later run of the workload is not refused, for instance after ops add the host to the reach. It does so in a pull request of its own that says why, which only Tenir may make, and the decision's file gains `withdrawn: { at, why }`. A withdrawn decision asks nothing more and is not answered. A record without it is unchanged.
 - Tenir in Slack. A team creates its own Slack app from `tenir slack manifest`, and ops name its channels in the charter's new `slack` entry. There Tenir answers a mention by looking around the cluster through a model that only reads, starts a run of an accepted workload, and prepares a new version or a retirement as its own pull request. It speaks first when a workload is unmet, a decision waits or a draft expires, in one message that changes in place, and says once in the channel when the matter ends. With `actForPeople: true`, people connect GitHub once from Slack and act there in their own name. [Tenir in Slack](docs/guides/slack.md) sets it up. A record without a `slack` entry is unchanged.
 - The engine can run on Claude. The Secret of the engine's model takes an optional `provider`: `anthropic` sends the engine's jobs to Anthropic's Messages API, where an empty `url` means Anthropic's own, and `openai`, the default, keeps any endpoint that speaks OpenAI's API, as before.
 

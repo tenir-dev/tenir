@@ -11,5 +11,5 @@ options:
   - { id: pause, summary: Pause nosy., cost: It does not run. }
 fallback: Runs continue, and calls to example.com are refused.
 openedAt: 2026-11-23T13:54:32Z
-answer: { option: refuse, by: aymensegni, at: 2026-11-23T13:55:00Z }
+answer: { option: refuse, by: avery, at: 2026-11-23T13:55:00Z }
 withdrawn: { at: 2026-11-23T13:56:10Z, why: "The run nosy-dkrkx of growth/nosy was not refused a host." }

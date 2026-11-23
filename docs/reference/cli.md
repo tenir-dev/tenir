@@ -115,7 +115,7 @@ Answer a decision in your name, in a pull request of yours.
 tenir decide [OPTIONS] <ID> <OPTION>
 ```
 
-A decision is a file under `decisions/` that Tenir opens when it needs a crew to choose, with its options and what happens until someone answers. Only the crew that owns the decision may answer it, once.
+A decision is a file under `decisions/` that Tenir opens when it needs a crew to choose, with its options and what happens until someone answers. Only the crew that owns the decision may answer it, once, and not after Tenir has withdrawn it.
 
 | Argument or flag | Meaning |
 | --- | --- |

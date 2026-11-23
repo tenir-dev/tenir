@@ -344,6 +344,8 @@ tenir decide 20261122t090000-growth-release-notes-version keep-last-version
 
 The answer is a pull request in your name, and the gate checks that you are in the crew that owns the decision. A change that waits for a crew's approval is the other form of decision: `tenir status` lists both.
 
+A question can stop standing before anyone answers it. When a run was refused a host and a later run of the workload is not, for instance after ops add the host to the reach, Tenir withdraws the decision in a pull request of its own that says why. A withdrawn decision asks nothing more, and nobody answers it.
+
 ## The changelog
 
 The **changelog** holds one entry for every change Tenir makes, at `changelog/<cluster>/<entry>.yaml`: what changed and why, the class and undo kind, the charter rule that allowed it and what that rule said, the workloads it touches, every step with its checks and their evidence, the approvals, and the outcome (`done`, `undone`, `declined` or `failed`). Repairs and proofs have entries too.

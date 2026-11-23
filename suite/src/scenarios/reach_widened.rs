@@ -48,7 +48,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     let text = text_of(&setup.head()?, charter)?;
     setup
         .as_person(
-            "aymensegni",
+            "avery",
             "growth-reaches-example-com",
             charter,
             with_growth_host(&text)?,
