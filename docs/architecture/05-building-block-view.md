@@ -10,15 +10,15 @@ This page shows the parts Tenir is made of, how they talk to each other, and the
 | **Keeper** | One Deployment in `tenir-system` | Reads the record and the cluster, plans, opens and merges Tenir's pull requests, applies AX's objects, starts trials, wraps and engine jobs, proves workloads, checks runs, repairs, opens decisions and tells crews. Serves read endpoints and starts runs on demand. |
 | **Gate** | GitHub Actions, in the record repository | Runs `tenir verify` on every pull request and posts `tenir/verify` as the `tenir-verify` GitHub App. |
 | **Record repository** | GitHub | Holds the charter, workloads, decisions, changelog and the platform. The only durable state. |
-| **GitOps engine** | Argo CD, in `argocd` | Applies `platform/<cluster>/system/` and `apps/` from the default branch. Tenir installs Argo CD when the cluster has no GitOps engine, and otherwise adds its two projects and applications to the one already there. |
-| **Agent Substrate** | `ate-system`, plus a node agent on every node | Runs every actor in a gVisor sandbox on worker pods. Its router admits only listed identities; its egress gateway enforces each actor's reach and adds credentials outside the sandbox. It is installed and upgraded by its own installer, which Tenir runs as Jobs in `tenir-install`. |
+| **GitOps engine** | Argo CD, in `argocd` | Applies `platform/<cluster>/system/` and `apps/` from `main`. Tenir installs Argo CD unless the charter's `mustReuse` names the GitOps engine already there, and adds its two projects and applications either way. |
+| **Agent Substrate** | `ate-system`, plus a node agent on every node | Runs every actor in a gVisor sandbox on worker pods. Its router admits only listed identities; its egress gateway enforces each actor's reach and adds credentials outside the sandbox. It is installed and upgraded by its own installer, which runs as Jobs in `tenir-install` that the record holds and Argo CD applies. |
 | **Worker pool** | `tenir-workers` | The Agent Substrate worker pods that tasks run on, sized from the accepted workloads and the trial allocation. Every team's runs share it. |
 | **AX** | `ax-system` | Runs a task as an Agent Substrate actor. Keeps gateways, workspaces and tasks in its own gRPC API and PostgreSQL. AX publishes no images, so Tenir's release pipeline builds them at the commit the AX pack pins. |
-| **Engine** | One short-lived pod per job, in `tenir-system` | The part that calls a language model: it drafts a workload, explains a failure, words a decision or proposes a local patch. It reads evidence from the keeper and hands back a typed document, which the keeper validates. It is optional: without a model key the keeper does everything without it. |
+| **Engine** | One short-lived pod per job, in `tenir-system` | The part that calls a language model: it drafts a workload, explains a failure, words a decision or proposes a local patch. It reads evidence from the keeper and hands back a typed document, which the keeper validates. It is optional: the keeper runs it only when started with `--engine-model-secret`, which no manifest Tenir ships sets, and does everything without it. |
 | **Run driver** | One Job per run, in `tenir-runs-<team>` | Creates the run's AX task, follows it to its end, deletes it and writes the result onto its own Job. It needs AX and Agent Substrate, not the keeper. |
 | **Wrap and trial Jobs** | `tenir-system` | A wrap Job appends AX's runner to an owner's image and pushes the result to the charter's registry. A trial runs a declared image once, with the run driver, before anyone accepts it. |
 
-Everything Tenir ships into a cluster is one binary: the same `tenir` image is the keeper, the run driver, the engine job and the wrap Job.
+Tenir's own code runs in a cluster from one image: the same `tenir` image is the keeper, the run driver of every run and trial, the engine job, the wrap Job, AX's database password Job and the credential provider's restart Job.
 
 ## How they talk
 
@@ -61,17 +61,17 @@ Everything Tenir ships into a cluster is one binary: the same `tenir` image is t
 | From | To | What | As |
 | --- | --- | --- | --- |
 | A person's CLI | GitHub | Opens pull requests, approves, merges | The person, signed in with `tenir login` through the `tenir` GitHub App's device flow |
-| A person's CLI | Keeper | `status`, `run`, `runs`, through a port-forward to port 8080 | Anyone who may port-forward into `tenir-system` |
+| A person's CLI | Keeper | `status`, `run`, `runs`, through a port-forward to port 8080 | Anyone who reaches port 8080 of the Service `tenir-keeper`: any pod in the cluster, or anyone who may port-forward into `tenir-system` |
 | GitHub | Gate workflow | Runs it when a pull request opens, moves or changes its base, when the default branch moves, every six hours, and by hand | GitHub Actions |
 | Gate workflow | GitHub | Posts `tenir/verify` on the pull request's head commit | The `tenir-verify` app |
 | Keeper | GitHub | Clones the record, pushes branches, opens pull requests, comments, merges its own pull requests once `tenir/verify` from the `tenir-verify` app has passed | The `tenir` GitHub App, as the charter's `bot` |
-| Argo CD | GitHub, then the cluster | Reads the default branch and applies `system/` and `apps/` | Argo CD's own account, with the repository credentials ops gave it |
-| Keeper | Kubernetes API | Reads the cluster; writes Jobs, CronJobs, ConfigMaps and its lease in `tenir-system`; creates run Jobs in `tenir-runs-<team>` | Service account `tenir-keeper` |
-| Keeper | Argo CD | Reads whether an application is synced and healthy at a revision | `tenir-keeper`, read-only |
+| Argo CD | GitHub, then the cluster | Reads `main` and applies `system/` and `apps/` | Argo CD's own account, with the repository credentials ops gave it |
+| Keeper | Kubernetes API | Reads the cluster, but no Secret; creates, reads and deletes Jobs, and holds its lease, in `tenir-system`; creates run Jobs in `tenir-runs-<team>` | Service account `tenir-keeper` |
+| Keeper | Kubernetes API | Reads Argo CD's application `tenir-system`, to learn whether it is synced and healthy at a revision; it never calls Argo CD itself | `tenir-keeper`, read-only |
 | Keeper | AX | Creates and deletes gateways and workspaces from `ax/`, runs the canary task and scenario runs, deletes tasks that killed runs left behind | A pod labelled as an AX client; AX checks nothing else |
 | Keeper | Agent Substrate's router | Runs a scenario's check command inside a scenario's task | Its pod certificate, which the router lists |
 | Engine pod | Keeper, port 8081 | Fetches its evidence and posts its answer | A token valid for that job only |
-| Engine pod | The model | One HTTPS endpoint, OpenAI-compatible | The model key from the Secret `tenir-engine-model` |
+| Engine pod | The model | One HTTPS endpoint, OpenAI-compatible | The model key from the Secret that `--engine-model-secret` names |
 | Run driver | AX | Creates, resumes and deletes its task | A pod labelled as an AX client |
 | Run driver | Kubernetes API | Reads the worker pool's logs, writes its result onto its own Job | Service account `tenir-run-driver` of its team |
 | AX | Agent Substrate | Creates each team's atespace and its actors | AX's server, a global owner of Agent Substrate |
@@ -87,7 +87,7 @@ Everything Tenir ships into a cluster is one binary: the same `tenir` image is t
 | 8080 | `/workloads`, `/workloads/<team>/<name>` | Workloads with their cards, states and decisions; one workload with its recent runs |
 | 8080 | `/platform`, `/decisions`, `/changelog`, `/changes` | The components, open decisions, recent changelog entries and open pull requests |
 | 8080 | `/runs/<team>/<name>` | `GET` lists the recent runs; `POST` starts one |
-| 8081 | `/engine/jobs/<id>` | An engine pod's evidence and answer, with that job's token |
+| 8081 | `/engine/jobs/<id>`, `/engine/jobs/<id>/answer` | `GET` gives an engine pod its evidence; `POST` takes its answer, once, with that job's token. The port listens only when the engine is on. |
 
 `tenir status`, `tenir run` and `tenir runs` use port 8080 through a port-forward, such as `kubectl -n tenir-system port-forward svc/tenir-keeper 8080`.
 
@@ -99,10 +99,10 @@ Tenir is one Rust workspace. The charter is decided in one place, the generated 
 | --- | --- |
 | `tenir` | The `tenir` binary: every command, including the entry points of the keeper, the run driver and the engine job, which run inside the cluster. |
 | `tenir-keeper` | The keeper: the tick, the planner, the step executor, trials, drafts, placement, proofs, run checks, diagnosis, repairs, decisions, notifications and its endpoints. The run driver's logic lives here too. |
-| `tenir-charter` | The only place that decides what the charter allows: changes, their classes and the verdict. The keeper and the gate both call it. |
+| `tenir-charter` | Decides what the charter allows a change: the changes between two revisions, their classes and the verdict. The gate calls it, and so does the keeper when a card says what the gate would ask. The keeper reads a few rules from the charter itself: who is on a team, the pins, and whether the charter is held. |
 | `tenir-record` | The shape of every record file, its validation, and the JSON schemas generated from it. |
 | `tenir-packs` | The packs a release carries, the only renderer of the generated tree, and the gate's single judging function. |
-| `tenir-api` | What a person may do, checked against the charter before any pull request opens, and carried out in their name. |
+| `tenir-api` | What a person may do, carried out in their name. Before any pull request opens, it checks that the person is in the crew the charter names for the action; the gate judges the rest. |
 | `tenir-githost` | The Git host adapter: GitHub, and a local host for tests and the suite. |
 | `tenir-cluster` | Access to Kubernetes: reading, the narrow writer, Jobs, the lease, preflight's collectors, and the GitOps adapter for Argo CD. |
 | `tenir-substrate` | The Agent Substrate adapter: the installer's settings, worker pools, actors' log lines and exit records, and usage records. |
