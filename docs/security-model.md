@@ -137,7 +137,7 @@ No secret value belongs in the record. `tenir install` prints placeholders for t
 | Secret | Where | Created by | Used by |
 | --- | --- | --- | --- |
 | `tenir-github-app`: Tenir's app ID, installation ID and private key, and the `tenir-verify` app's ID | `tenir-system` | Ops | Mounted into the keeper's pod |
-| `tenir-engine-model`: the key, an OpenAI-compatible URL and the model | `tenir-system`; optional | Ops | Mounted into engine pods |
+| The engine's model, in the Secret that `tenir keeper --engine-model-secret` names: its `key`, an OpenAI-compatible `url` and the `model` | `tenir-system`; optional, and read only when the keeper is started with that flag, which no manifest Tenir ships sets | Ops | Mounted into engine pods |
 | `tenir-registry-push`: a push credential for the charter's registry | `tenir-system` | Ops | Mounted into wrap Jobs |
 | Each crew's webhook, named in the charter's `notify`, with its `url` | `tenir-system` | Ops | Read by the keeper, by name |
 | Each team's credentials, named in the charter, labelled `ax.io/credential: "true"` | `tenir-runs-<team>` | Ops | AX, and Agent Substrate's credential provider, which lets each team's atespace resolve the labelled Secrets of its own runs namespace and no other |

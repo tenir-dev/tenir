@@ -28,7 +28,7 @@ tenir install --cluster lab --repository https://github.com/<owner>/record.git >
 tenir declare ghcr.io/acme/notes-agent:1.0 --team growth        # hand Tenir an agent
 ```
 
-The [quickstart](docs/quickstart.md) walks through it on a kind cluster, step by step. Nobody has followed it end to end on a clean machine yet; it says what it does not show.
+The [quickstart](docs/quickstart.md) walks through it on a kind cluster, step by step.
 
 ---
 
@@ -41,21 +41,36 @@ Tenir is built so that you never have to:
 
 ## 🔍 How it works
 
-You point Tenir at an agent's container image. Tenir proposes what it will keep true. You accept.
+You point Tenir at an agent's container image. Tenir proposes what it will keep true. You accept, and Tenir builds and keeps the rest, one reviewed pull request at a time.
 
-1. **Point.** `tenir declare` hands Tenir an image. Tenir inspects it and measures a trial run in a sandbox.
-2. **Propose.** Tenir drafts the workload and shows it as a card on the pull request: what it will keep true, what it may reach and use, what is not covered, and what needs ops.
-3. **Build.** Once you accept, Tenir assembles the platform the workload needs through pull requests: [gVisor](https://gvisor.dev/), [Agent Substrate](https://github.com/agent-substrate/substrate), a worker pool and [AX](https://github.com/google/ax), each installed by a pack and checked step by step.
-4. **Keep.** Every run is checked: its time, exit code, memory and the hosts it was refused. Tenir repairs what it may repair alone, asks the people the charter names for the rest, and records the evidence in the changelog.
+1. **Point.** `tenir declare` opens a pull request that hands Tenir an image. Tenir reads the image and, once the cluster has a platform, wraps it with AX's runner and runs it once in a sandbox, to measure what it needs.
+2. **Propose.** Tenir completes the workload's file in the same pull request and posts a card: what it will keep true, what the workload may reach and use, what is not covered, and what needs ops.
+3. **Accept.** `tenir accept` approves and merges the pull request in your name, once the gate, `tenir verify` in your own CI, has judged it against your charter. What goes beyond your team's share or reach waits for ops.
+4. **Build.** Tenir assembles the platform the workload needs, component by component: [Argo CD](https://argo-cd.readthedocs.io/) unless your charter reuses the one already there, [Agent Substrate](https://github.com/agent-substrate/substrate) with its [gVisor](https://gvisor.dev/) sandboxes, a worker pool and [AX](https://github.com/google/ax). Each step is a pull request that the gate judges; once it merges, Tenir checks it and records the evidence before it opens the next.
+5. **Prove.** Tenir places the workload and runs its scenarios, each in a fresh sandbox. When they pass at the rate you set, the workload is kept.
+6. **Keep.** Every run is checked: its time, exit code, memory and the hosts it was refused. Tenir repairs what the charter lets it repair alone, asks the crew that owns the rest, and records the evidence in the changelog.
 
-```text
-  you ── tenir declare / accept ──▶ record repository (Git) ◀── pull requests ── keeper
-                                          │   ▲                                     │
-                            GitOps engine │   │ tenir verify (the gate, in your CI) │ checks,
-                                          ▼   │                                     │ repairs
-                                    your Kubernetes cluster ◀───────────────────────┘
-                                  gVisor · Agent Substrate · AX · your agents
+```mermaid
+flowchart TB
+  accTitle: How Tenir works
+  accDescr: You, ops and your teams, open pull requests on your record repository and approve them. The keeper, which runs in your cluster, opens pull requests of its own on the same repository. The gate, tenir verify in your CI, judges every pull request against your charter. Argo CD applies what merges to your cluster, where AX and Agent Substrate run your agents in gVisor sandboxes. The keeper checks every run, proves each workload, and repairs through pull requests.
+
+  you([you: ops and your teams])
+  gate[the gate: tenir verify, in your CI]
+  keeper[the keeper, in your cluster]
+  record[(your record repository)]
+  argocd{{Argo CD}}
+  platform{{your agents, on AX, Agent Substrate and gVisor}}
+
+  you -->|declare, accept, approve| record
+  gate -->|judges every pull request| record
+  keeper -->|pull requests| record
+  record -->|what merges| argocd
+  argocd -->|applies| platform
+  keeper -->|checks runs, proves| platform
 ```
+
+Everything outside Tenir's own namespaces reaches your cluster as a pull request that the gate passed and Argo CD applied. The [architecture](docs/architecture.md) shows each part and each step in detail.
 
 ## 🔒 Safe to let in
 

@@ -269,7 +269,7 @@ The registry container `kind-registry` stays, because other kind clusters may sh
 What this page leaves out:
 
 - **A real cluster.** One kind node, on one architecture, with an open local registry and Agent Substrate's own snapshot store. A cluster with private registries, GCS snapshot storage or more than one node is not shown. Snapshot storage on S3 is not supported yet.
-- **A model.** Without the engine's model Secret, the keeper runs no engine: it drafts from what it measures and from the image's labels, and explains nothing in words of its own.
+- **A model.** The keeper that this page installs is not started with `--engine-model-secret`, so it runs no engine: it drafts from what it measures and from the image's labels, and explains nothing in words of its own.
 - **Notifications.** The charter's `notify` sends decisions to webhooks; this page sets none.
 - **Reach and credentials.** The sample agent reaches nothing. A workload that calls a model or an API needs the charter's `reach` and `credentials`, and ops to approve them.
 - **An existing GitOps engine.** This page lets Tenir install Argo CD. On a cluster that has Argo CD already, `tenir install --gitops argo-cd` leaves it as it is. Flux is not supported yet.

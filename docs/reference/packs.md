@@ -579,6 +579,8 @@ Every parameter of the shipped packs, with what fills it:
 | | `gitHost` | | `github` | `platform-swap`, `revert` | |
 | | `engineModelCidrs` | | empty | `reach`, `revert` | |
 | | `engineModelPorts` | | `443` | `reach`, `revert` | |
+| | `kindCluster` | `keeper.kindCluster` | empty | `platform-upgrade`, `revert` | the kind cluster's name, from `tenir keeper --kind-cluster` |
+| | `registryEndpoints` | `keeper.registryEndpoints` | empty | `reach`, `revert` | where the keeper and its Jobs reach a registry elsewhere than at its name, from `tenir keeper --registry-endpoint` |
 | | `gitopsEngine` | | `argo-cd` | `platform-swap`, `revert` | |
 
 The planner fills values by parameter name, in code; `from` only tells a reader where each value is meant to come from. It does not change the values of a component that is already installed at the release's version: the worker pool keeps the size it was installed with until the component is next installed or upgraded.

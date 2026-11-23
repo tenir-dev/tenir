@@ -121,7 +121,7 @@ notify:
 | `mustReuse` | What Tenir must reuse instead of installing its own: the GitOps engine already on the cluster, and the registry where Tenir pushes the images it wraps. |
 | `authority` | For each class of change, whether Tenir may make it alone, must ask, or must never make it (below). |
 | `pins` | Components that must stay at a version, optionally until a date. |
-| `notify` | For ops and each team, the Secret in `tenir-system` whose `url` is the crew's webhook. Tenir posts one line and a link there when a decision opens for that crew or one of its workloads becomes unmet, and at no other time. |
+| `notify` | For ops and each team, the Secret in `tenir-system` whose `url` is the crew's webhook. Tenir posts one line and a link there when a decision opens for that crew, when a run of one of its workloads breaks a promise for a reason not yet told, when one of its drafts is about to expire, and, for ops, when the engine proposes a local patch; at no other time. |
 
 ### Authority
 
@@ -254,7 +254,7 @@ A workload accepted with scenarios can be kept. One accepted without scenarios r
 
 ### Placement
 
-Accepting a workload does not yet put it on the cluster. **Placing** it does: Tenir opens a change of its own that adds the workload to `platform/<cluster>/platform.yaml`, exactly as it was accepted, with its wrapped image and its command. The workload's objects render from that entry: its namespace, quota and accounts under `system/`, its task template and CronJob under `apps/`, and its AX gateway and workspace under `ax/`.
+Accepting a workload does not yet put it on the cluster. **Placing** it does: Tenir opens a change of its own that adds the workload to `platform/<cluster>/platform.yaml`, exactly as it was accepted, with its wrapped image and its command. The workload's objects render from that entry: its namespace, quota and accounts under `system/`, its task template and CronJob under `apps/`, and its AX gateway under `ax/`, with a workspace when it names repositories.
 
 The gate checks that what is placed is what was accepted: the same image, schedule, finish time, allocation and reach. A later edit of the workload file waits until Tenir places it again, so the last accepted version keeps running meanwhile.
 
@@ -284,7 +284,7 @@ Every workload is in one of five states, which `tenir status` shows with the rea
 
 | State | When |
 | --- | --- |
-| **proposed** | Its file still misses something it needs to be accepted (an image digest, an allocation, a finish time, or a pass rule when it has scenarios), or it is in an open pull request that Tenir is drafting or has drafted. Nobody has accepted it. |
+| **proposed** | Its file still misses something it needs to be accepted (an image digest, an allocation, a finish time, or a pass rule when it has scenarios), or it is not merged yet and an open pull request brings it, such as a declaration that Tenir is drafting. Nobody has accepted it. |
 | **draft** | Accepted with everything but scenarios. It runs on best effort and expires. |
 | **kept** | Accepted with scenarios, placed as accepted, its last proof passed, no decision about it is open, and its last run broke no promise. |
 | **unmet** | Accepted with scenarios, and not kept: Tenir is still placing it, its scenarios have not run or have failed, a decision about it is open, or its last run broke a promise. |
@@ -312,7 +312,7 @@ The **platform** is what Tenir assembled: `platform.yaml`, and the three trees r
 | --- | --- | --- |
 | `system/` | Shared components, namespaces, quotas and access | The GitOps engine, with cluster-wide rights |
 | `apps/` | Each workload's task template and CronJob, in its team's runs namespace | The GitOps engine, namespaced objects only |
-| `ax/` | Each workload's AX gateway and workspace | The keeper, through AX's API |
+| `ax/` | Each workload's AX gateway, and its workspace when it names repositories | The keeper, through AX's API |
 
 `REBUILD.md` lists the commands that rebuild the platform on an empty cluster with `kubectl` alone.
 
