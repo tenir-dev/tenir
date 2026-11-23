@@ -197,7 +197,7 @@ tenir hold --cluster lab
 tenir release --cluster lab
 ```
 
-`tenir release` sets the state back to `active`. Once that has merged, the keeper goes on from where it stopped: the change under way is in `platform.yaml`.
+`tenir release` sets the state back to `active`. Once that has merged, the keeper goes on from where it stopped: the change under way is in `platform.yaml`. The hold and the release moved the default branch, so a pull request of Tenir's that was open meanwhile is built again on its head, and ops approve it again: an approval given while it was held was of a head that no longer exists.
 
 ### Decline a move
 

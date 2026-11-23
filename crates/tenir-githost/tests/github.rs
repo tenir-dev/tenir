@@ -9,7 +9,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tenir_githost::github::{App, Config, GitHub};
 use tenir_githost::repo::{Identity, Workdir, run};
-use tenir_githost::{ChangeRef, Error, Gate, GitHost, NewChange, State};
+use tenir_githost::{ChangeRef, Error, Gate, GitHost, NewChange, Revision, State};
 use wiremock::matchers::{body_partial_json, header, header_regex, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -237,6 +237,87 @@ async fn opens_a_change_from_a_pushed_branch_comments_and_runs_the_gate() {
     assert_eq!(pushed, "generated\n");
     host.comment(&opened, "Waiting for ops.").await.unwrap();
     host.run_gate(&opened).await.unwrap();
+}
+
+#[tokio::test]
+async fn builds_a_change_main_moved_past_again_on_main() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let Some(host) = github(&server, &dir).await else {
+        return;
+    };
+    let (seed, bare) = (dir.path().join("seed"), dir.path().join("record.git"));
+    let bare = bare.display().to_string();
+    let write = |branch: &str, path: &str, text: &str| {
+        run(&seed, &["checkout", "-q", branch]).unwrap();
+        Workdir::open(&seed, identity())
+            .commit(
+                &BTreeMap::from([(path.to_owned(), Some(text.as_bytes().to_vec()))]),
+                "A commit",
+            )
+            .unwrap();
+        run(&seed, &["push", "-q", &bare, branch]).unwrap();
+        Revision(
+            run(&seed, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_owned(),
+        )
+    };
+    run(&seed, &["branch", "tenir/ax", "main"]).unwrap();
+    let old = write("tenir/ax", "platform/lab/system/ax/server.yaml", "old\n");
+    let main = write("main", "charter/lab.yaml", "kind: Charter\nstate: held\n");
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/compare/main...{}", old.0)))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "ahead_by": 1, "behind_by": 1 })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("{REPO}/pulls/3")))
+        .and(body_partial_json(
+            json!({ "title": "Install AX again", "body": "On main's head." }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "number": 3 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(host.behind(&old).await.unwrap());
+
+    let again = NewChange {
+        branch: "tenir/ax".into(),
+        title: "Install AX again".into(),
+        body: "On main's head.".into(),
+        files: BTreeMap::from([(
+            "platform/lab/system/ax/server.yaml".to_owned(),
+            Some(b"new\n".to_vec()),
+        )]),
+    };
+    host.rebuild_change(&three(), &old, again.clone())
+        .await
+        .unwrap();
+    let bare = std::path::Path::new(&bare);
+    assert_eq!(
+        run(bare, &["rev-parse", "tenir/ax^"]).unwrap().trim(),
+        main.0,
+        "one commit on main's head"
+    );
+    assert_eq!(
+        run(
+            bare,
+            &["show", "tenir/ax:platform/lab/system/ax/server.yaml"]
+        )
+        .unwrap(),
+        "new\n"
+    );
+    // A branch no longer at the head it was built from is not replaced.
+    let mut other = again;
+    other.files = BTreeMap::from([(
+        "platform/lab/system/ax/other.yaml".to_owned(),
+        Some(b"other\n".to_vec()),
+    )]);
+    let refused = host.rebuild_change(&three(), &old, other).await;
+    assert!(matches!(refused, Err(Error::Git { .. })), "{refused:?}");
 }
 
 #[tokio::test]

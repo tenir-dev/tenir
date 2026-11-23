@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- When the default branch moves while a pull request of Tenir's waits, as releasing a hold does, the keeper builds the pull request again on the branch's head, and it waits for its approvals again. Before, the gate failed it for good: the change named a start that was no longer the default branch's head.
+
 ## [0.4.2] - 2026-11-23
 
 ### Fixed

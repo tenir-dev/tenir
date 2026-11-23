@@ -138,6 +138,18 @@ impl Workdir {
         self.git(&["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")])
             .map(drop)
     }
+    /// Pushes HEAD to `branch` in place of what it had, only while the
+    /// remote's `branch` is still at `expected`.
+    pub fn push_replacing(&self, branch: &str, expected: &Revision) -> Result<(), Error> {
+        self.git(&[
+            "push",
+            "-q",
+            &format!("--force-with-lease=refs/heads/{branch}:{}", expected.0),
+            "origin",
+            &format!("HEAD:refs/heads/{branch}"),
+        ])
+        .map(drop)
+    }
 
     /// Whether the remote has `branch`.
     pub fn remote_has(&self, branch: &str) -> Result<bool, Error> {

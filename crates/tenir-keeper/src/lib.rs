@@ -161,6 +161,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub ax: Option<Arc<dyn AxSync>>,
     ax_synced: Mutex<Option<Synced>>,
     picked_up: Mutex<Vec<declare::PickedUp>>,
+    /// The change of Tenir's that main moved past, which this tick builds
+    /// again on main's head.
+    catching_up: Mutex<Option<ChangeStatus>>,
     views: Mutex<Option<state::Views>>,
     /// Tries declarations and drafts them, when set.
     pub trials: Option<Arc<dyn trial::Trials>>,
@@ -216,6 +219,7 @@ impl<H, S> Keeper<H, S> {
             ax: None,
             ax_synced: Mutex::new(None),
             picked_up: Mutex::new(Vec::new()),
+            catching_up: Mutex::new(None),
             views: Mutex::new(None),
             trials: None,
             scenarios: None,
@@ -248,6 +252,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             ax: self.ax,
             ax_synced: Mutex::new(None),
             picked_up: Mutex::new(Vec::new()),
+            catching_up: Mutex::new(None),
             views: Mutex::new(None),
             trials: self.trials,
             scenarios: self.scenarios,
@@ -1688,7 +1693,10 @@ where
             .filter(|c| c.change.branch.starts_with(&self.branch_prefix) && self.own(&record, c))
             .collect();
         // A change that waits for its gate is judged against main, so
-        // nothing else of Tenir's moves main meanwhile.
+        // nothing else of Tenir's moves main meanwhile. When a person moves
+        // main, the change is built again on main's head: what this tick
+        // would open goes to the same pull request.
+        self.catch_up(None);
         if let Some(change) = open.first() {
             if change.gate == Gate::Passed {
                 let revision = self.host.merge(&change.change).await?;
@@ -1697,11 +1705,10 @@ where
                     revision: revision.0,
                 });
             }
-            return Ok(Status::Waiting {
-                change: change.change.number,
-                title: change.title.clone(),
-                gate: change.gate.clone(),
-            });
+            if !self.host.behind(&change.head).await? {
+                return Ok(waiting_on(change.clone()));
+            }
+            self.catch_up(Some(change.clone()));
         }
         let platform = record
             .platforms
@@ -1724,6 +1731,9 @@ where
                     .continue_change(&record, &head, &platform, component)
                     .await;
             }
+            if let Some(stale) = self.catching_up() {
+                return Ok(waiting_on(stale));
+            }
             let held = Status::HeldBack {
                 component: component.name.to_string(),
             };
@@ -1744,6 +1754,10 @@ where
         });
         match next {
             None => {
+                // The record leads to no change of a component now.
+                if let Some(stale) = self.catching_up() {
+                    return Ok(waiting_on(stale));
+                }
                 if let Some(status) = self.move_self(&record, &platform).await? {
                     return Ok(status);
                 }
@@ -1919,6 +1933,26 @@ where
         self.start(record, platform, &planned).await.map(Some)
     }
 
+    /// Sets the change of Tenir's that main moved past, which this tick
+    /// builds again, or clears it.
+    fn catch_up(&self, change: Option<ChangeStatus>) {
+        if let Ok(mut catching_up) = self.catching_up.lock() {
+            *catching_up = change;
+        }
+    }
+
+    /// The change of Tenir's that main moved past, which this tick builds
+    /// again on main's head, if any.
+    fn catching_up(&self) -> Option<ChangeStatus> {
+        self.catching_up.lock().ok().and_then(|c| c.clone())
+    }
+
+    /// Whether `found` is the change that this tick builds again.
+    fn rebuilds(&self, found: &ChangeStatus) -> bool {
+        self.catching_up()
+            .is_some_and(|c| c.change.number == found.change.number)
+    }
+
     async fn open(&self, record: &Snapshot, t: Transition) -> Result<Status, Error> {
         let change =
             execute::new_change(record, &self.cluster, &self.packs, &t).map_err(Error::Change)?;
@@ -1942,14 +1976,24 @@ where
                         revision: revision.0,
                     });
                 }
-                return Ok(Status::Waiting {
-                    change: found.change.number,
-                    title: found.title,
-                    gate: found.gate,
-                });
+                if self.rebuilds(&found) {
+                    self.host
+                        .rebuild_change(&found.change, &found.head, change)
+                        .await?;
+                    return Ok(Status::Rebuilt {
+                        change: found.change.number,
+                        title: t.title,
+                    });
+                }
+                return Ok(waiting_on(found));
             }
             Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+        }
+        // The record leads to another change than the one main moved past,
+        // which waits for a person to close it.
+        if let Some(stale) = self.catching_up() {
+            return Ok(waiting_on(stale));
         }
         let opened = branch::open(&self.host, change).await?;
         if let (Some((_, decision)), Some(notifier)) = (&t.decision, &self.notifier) {
@@ -2118,20 +2162,16 @@ where
         let branch = format!("{}{id}-declined", self.branch_prefix);
         match branch::branch(&self.host, &branch).await? {
             Branch::Free | Branch::Orphan => {}
-            Branch::Open(found) => {
-                if found.gate == Gate::Passed && self.own(record, &found) {
-                    let revision = self.host.merge(&found.change).await?;
-                    return Ok(Status::Merged {
-                        change: found.change.number,
-                        revision: revision.0,
-                    });
-                }
-                return Ok(Status::Waiting {
+            Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
+                let revision = self.host.merge(&found.change).await?;
+                return Ok(Status::Merged {
                     change: found.change.number,
-                    title: found.title,
-                    gate: found.gate,
+                    revision: revision.0,
                 });
             }
+            // Built again below, on main's head.
+            Branch::Open(found) if self.rebuilds(&found) => {}
+            Branch::Open(found) => return Ok(waiting_on(found)),
             Branch::Merged(_) | Branch::Closed(_) => return Ok(Status::Declined { title }),
         }
         let at = now();
@@ -2181,20 +2221,17 @@ where
             self.branch_prefix, change.entry, change.step
         );
         match branch::branch(&self.host, &undo).await? {
-            Branch::Open(found) => {
-                if found.gate == Gate::Passed && self.own(record, &found) {
-                    let revision = self.host.merge(&found.change).await?;
-                    return Ok(Status::Merged {
-                        change: found.change.number,
-                        revision: revision.0,
-                    });
-                }
-                return Ok(Status::Waiting {
+            Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
+                let revision = self.host.merge(&found.change).await?;
+                return Ok(Status::Merged {
                     change: found.change.number,
-                    title: found.title,
-                    gate: found.gate,
+                    revision: revision.0,
                 });
             }
+            // Built again below, on main's head, once the step's checks
+            // are looked at again.
+            Branch::Open(found) if self.rebuilds(&found) => {}
+            Branch::Open(found) => return Ok(waiting_on(found)),
             Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
         }
@@ -2500,8 +2537,11 @@ where
             }
             changelog::close(&mut entry, Outcome::Undone);
         }
-        self.propose_patch(record, component, step.id.as_str(), &evidence)
-            .await?;
+        // A patch was proposed when the step first failed, before main moved.
+        if self.catching_up().is_none() {
+            self.propose_patch(record, component, step.id.as_str(), &evidence)
+                .await?;
+        }
         let title = format!("{}: the {} step failed its checks", entry.summary, step.id);
         self.open(
             record,
@@ -2515,6 +2555,15 @@ where
             },
         )
         .await
+    }
+}
+
+/// A change of Tenir's that waits: on its gate, an approval or a person.
+fn waiting_on(change: ChangeStatus) -> Status {
+    Status::Waiting {
+        change: change.change.number,
+        title: change.title,
+        gate: change.gate,
     }
 }
 

@@ -313,6 +313,43 @@ impl GitHost for GitHub {
         work.push(&change.branch)
     }
 
+    async fn rebuild_change(
+        &self,
+        on: &ChangeRef,
+        head: &Revision,
+        change: NewChange,
+    ) -> Result<(), Error> {
+        if on.branch != change.branch {
+            return Err(Error::Host(format!(
+                "#{} is from {}, not {}",
+                on.number, on.branch, change.branch
+            )));
+        }
+        let work = self.workdir().await?;
+        work.fetch()?;
+        work.branch_from(&change.branch, MAIN)?;
+        work.commit(&change.files, &change.title)?;
+        work.push_replacing(&change.branch, head)?;
+        let body = json!({ "title": change.title, "body": change.body });
+        let _: Value = self
+            .client()
+            .await?
+            .patch(format!("{}/pulls/{}", self.base(), on.number), Some(&body))
+            .await
+            .map_err(host)?;
+        Ok(())
+    }
+
+    async fn behind(&self, head: &Revision) -> Result<bool, Error> {
+        let compared = self
+            .get(format!("{}/compare/{MAIN}...{}", self.base(), head.0))
+            .await?;
+        compared["behind_by"]
+            .as_u64()
+            .map(|by| by > 0)
+            .ok_or_else(|| Error::Host("GitHub's comparison gave no behind_by".into()))
+    }
+
     async fn change(&self, change: &ChangeRef) -> Result<ChangeStatus, Error> {
         self.status(change.number).await
     }

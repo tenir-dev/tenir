@@ -253,6 +253,39 @@ impl GitHost for LocalHost {
         self.work.push(&pull.branch)
     }
 
+    async fn rebuild_change(
+        &self,
+        on: &ChangeRef,
+        head: &Revision,
+        change: NewChange,
+    ) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(on.number)?;
+        if pull.state != State::Open || pull.branch != change.branch {
+            return Err(Error::Host(format!(
+                "#{} is {:?} from {}, not open from {}",
+                pull.number, pull.state, pull.branch, change.branch
+            )));
+        }
+        self.work.fetch()?;
+        self.work.branch_from(&pull.branch, MAIN)?;
+        self.work.commit(&change.files, &change.title)?;
+        self.work.push_replacing(&pull.branch, head)?;
+        pull.title = change.title;
+        pull.body = change.body;
+        pull.approvals.clear();
+        self.save(&pull)
+    }
+
+    async fn behind(&self, head: &Revision) -> Result<bool, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let missing = run(
+            &self.bare,
+            &["rev-list", "--count", &format!("{}..{MAIN}", head.0)],
+        )?;
+        Ok(missing.trim() != "0")
+    }
+
     async fn change(&self, change: &ChangeRef) -> Result<ChangeStatus, Error> {
         let _held = self.lock.lock().expect("the lock");
         let pull = self.load(change.number)?;

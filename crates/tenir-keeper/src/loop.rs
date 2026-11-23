@@ -304,6 +304,7 @@ async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {
         Status::Idle { .. } => "idle",
         Status::Waiting { .. } => "waiting",
         Status::Opened { .. } => "opened",
+        Status::Rebuilt { .. } => "rebuilt",
         Status::Merged { .. } => "merged",
         Status::Materialising { .. } => "materialising",
         Status::Applying { .. } => "applying",

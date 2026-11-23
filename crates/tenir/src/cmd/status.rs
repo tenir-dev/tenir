@@ -76,6 +76,11 @@ fn last(status: &Value) -> String {
         "idle" => format!("idle at {}", short(&field("revision"))),
         "waiting" => format!("waiting on #{}, {}", change(), field("title")),
         "opened" => format!("opened #{}, {}", change(), field("title")),
+        "rebuilt" => format!(
+            "built #{} again on the default branch's head, {}",
+            change(),
+            field("title")
+        ),
         "merged" => format!("merged #{} as {}", change(), short(&field("revision"))),
         "applying" => format!("applying {}: {}", short(&field("revision")), field("why")),
         "checking" => format!(
@@ -306,4 +311,22 @@ pub fn workload(body: &Value) -> anyhow::Result<String> {
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pull_request_built_again_says_so() {
+        let status = serde_json::to_value(tenir_keeper::Status::Rebuilt {
+            change: 3,
+            title: "Install AX v1.2.0: the server step".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            last(&status),
+            "built #3 again on the default branch's head, Install AX v1.2.0: the server step"
+        );
+    }
 }

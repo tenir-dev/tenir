@@ -47,6 +47,12 @@ pub enum Status {
         change: u64,
         title: String,
     },
+    /// Main moved past a pull request of Tenir's while it waited, so the
+    /// tick built it again on main's head. It waits for its approvals again.
+    Rebuilt {
+        change: u64,
+        title: String,
+    },
     /// A step is merged and the GitOps engine has not applied it, or it is not healthy.
     Applying {
         revision: String,

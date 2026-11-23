@@ -172,3 +172,45 @@ async fn pushes_to_a_change_lists_open_changes_and_takes_comments() {
         "each comment with who wrote it"
     );
 }
+
+#[tokio::test]
+async fn builds_a_change_main_moved_past_again_on_main_without_its_approvals() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let ours = host
+        .open_change(change("tenir/ours", "platform/lab/system/a.yaml"))
+        .await
+        .unwrap();
+    host.approve(&ours, "avery").unwrap();
+    let first = host.change(&ours).await.unwrap().head;
+    assert!(!host.behind(&first).await.unwrap());
+
+    // A person's change merges: main moves past ours.
+    let theirs = host
+        .open_change_as(change("avery/note", "docs/note.md"), "avery")
+        .unwrap();
+    host.approve(&theirs, "avery").unwrap();
+    host.merge(&theirs).await.unwrap();
+    assert!(host.behind(&first).await.unwrap());
+
+    let mut again = change("tenir/ours", "platform/lab/system/a.yaml");
+    again.title = "Write a.yaml again".into();
+    host.rebuild_change(&ours, &first, again).await.unwrap();
+    let rebuilt = host.change(&ours).await.unwrap();
+    assert!(!host.behind(&rebuilt.head).await.unwrap());
+    assert_eq!(rebuilt.title, "Write a.yaml again");
+    assert!(rebuilt.approvals.is_empty(), "{:?}", rebuilt.approvals);
+    assert_eq!(rebuilt.paths, ["platform/lab/system/a.yaml"]);
+    let parent = run(
+        host.repository(),
+        &["rev-parse", &format!("{}^", rebuilt.head.0)],
+    )
+    .unwrap();
+    let main = run(host.repository(), &["rev-parse", "main"]).unwrap();
+    assert_eq!(parent.trim(), main.trim(), "one commit on main's head");
+
+    // A branch no longer at the head it was built from is not replaced.
+    let other = change("tenir/ours", "platform/lab/system/b.yaml");
+    let refused = host.rebuild_change(&ours, &first, other).await;
+    assert!(matches!(refused, Err(Error::Git { .. })), "{refused:?}");
+}
