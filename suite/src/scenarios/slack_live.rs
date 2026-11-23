@@ -10,24 +10,33 @@
 //! It runs the keeper as the other scenarios do, serves its endpoints, and
 //! starts `tenir agent` and `tenir slack` beside it. Then:
 //!
-//! 1. Someone mentions Tenir once in the channel Tenir should live in; the
-//!    channel's id is taken from that mention, and ops add it to the
-//!    charter.
+//! 1. Someone mentions Tenir once in the channel Tenir should live in, and
+//!    the channel's id is taken from that mention. A run that names the
+//!    channel in `TENIR_SLACK_CHANNEL` waits for no mention, and for nobody
+//!    in step 3.
 //! 2. A workload calls a host outside its reach, as in conflict-reach: its
-//!    run fails, the channel hears it, and a decision opens for ops.
-//! 3. People ask Tenir in the channel, until the file `slack-live/done`
-//!    appears in the suite's work directory.
-//! 4. Ops answer the decision, the next run passes, and the matter ends in
-//!    the channel.
+//!    run fails, and a decision opens for ops. Then ops add the channel to
+//!    the charter, and the channel hears of it. `TENIR_SLACK_LEDGER_FROM`
+//!    hands over the ledger of an earlier run: its message about the same
+//!    matter is changed in place rather than posted again.
+//! 3. People ask Tenir in the channel why nosy fails, and ask it for a run
+//!    and for a change, until the file `slack-live/done` appears in the
+//!    suite's work directory.
+//! 4. Ops answer the decision and add the host to growth's reach, and
+//!    growth names it in nosy's. Tenir places nosy again, a run keeps the
+//!    promise, and the matter ends in the channel: its message shows the
+//!    end, and one line says so.
 //!
-//! What Tenir said is read back from Slack at the end, as the evidence.
+//! People change the record only while Tenir has nothing under way: the
+//! local Git host judges a change against main as it is at that moment, so
+//! a change merged beside one of Tenir's would leave Tenir's behind.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use tenir_githost::local::LocalHost;
 use tenir_githost::{ChangeRef, ChangeStatus, Error, Files, GitHost, NewChange, Revision};
 use tenir_record::layout::RecordPath;
@@ -174,6 +183,14 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     std::fs::create_dir_all(work.join("slack-tokens"))?;
     std::fs::create_dir_all(work.join("agent-tokens"))?;
     let done = work.join("done");
+    if let Ok(from) = std::env::var("TENIR_SLACK_LEDGER_FROM") {
+        std::fs::copy(&from, work.join("ledger.json"))
+            .with_context(|| format!("the ledger to hand over, {from}"))?;
+    }
+    let given = std::env::var("TENIR_SLACK_CHANNEL")
+        .ok()
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty());
 
     let mut setup = Setup::start(cluster).await?;
     let lock = Arc::new(Mutex::new(()));
@@ -264,7 +281,9 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         &slack_log,
     )?;
     println!("  the keeper's endpoints: {keeper_url}; the agent at {agent_at}");
-    println!("  >>> Mention @tenir-dev once in the channel Tenir should live in.");
+    if given.is_none() {
+        println!("  >>> Mention @tenir-dev once in the channel Tenir should live in.");
+    }
 
     // The platform is built while the person mentions Tenir.
     let nosy = nosy()?;
@@ -272,10 +291,10 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     setup.check_runs();
     setup.placed("nosy").await?;
 
-    // 1. The channel, from the mention, into the charter as ops would.
+    // 1. The channel, from the mention.
     let started = Instant::now();
     let channel = loop {
-        if let Some(channel) = mentioned_channel(&slack_log) {
+        if let Some(channel) = given.clone().or_else(|| mentioned_channel(&slack_log)) {
             break channel;
         }
         ensure!(
@@ -286,21 +305,8 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
     println!("  the channel: {channel}");
-    let record = setup.head()?;
-    let charter_path = "charter/lab.yaml";
-    let charter = record
-        .files
-        .get(charter_path)
-        .context("the record has no charter for lab")?;
-    let mut charter = String::from_utf8_lossy(charter).into_owned();
-    if !charter.ends_with('\n') {
-        charter.push('\n');
-    }
-    charter.push_str(&format!("slack:\n  channels: [{channel}]\n"));
-    as_ops(&setup, &lock, "slack-channel", charter_path, charter).await?;
-    tick(&setup, &lock).await?;
 
-    // 2. A run that calls a host outside its reach.
+    // 2. A run that calls a host outside its reach, and ops' decision.
     let first = setup.run_once("nosy").await?;
     println!(
         "  {} {}: exit {}",
@@ -315,12 +321,26 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
             |_| Ok(!setup.open_decisions(CAUSE)?.is_empty()),
         )
         .await?;
-    println!(
-        "  >>> The channel has heard of nosy. Ask Tenir there, then touch {}",
-        done.display()
-    );
+    // Ops add the channel to the charter, and the channel hears of nosy.
+    let charter_path = "charter/lab.yaml";
+    until_idle(&setup, &lock).await?;
+    let mut charter = text_of(&setup.head()?, charter_path)?;
+    if !charter.ends_with('\n') {
+        charter.push('\n');
+    }
+    charter.push_str(&format!("slack:\n  channels: [{channel}]\n"));
+    as_ops(&setup, &lock, "slack-channel", charter_path, charter).await?;
+    tick(&setup, &lock).await?;
 
     // 3. People ask Tenir, until they say they are done.
+    if given.is_none() {
+        println!(
+            "  >>> The channel has heard of nosy. Ask Tenir there why it fails, ask it for a run and for a change, then touch {}",
+            done.display()
+        );
+    } else {
+        std::fs::write(&done, "")?;
+    }
     let started = Instant::now();
     while !done.exists() {
         ensure!(
@@ -331,59 +351,103 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
 
-    // 4. Ops answer the decision; the next run passes; the matter ends.
+    // 4. Ops answer the decision. It has no option that adds a host, which
+    // is ops' own change to the charter: they keep the reach as it is until
+    // that change lands. A decision left open would come back on its own
+    // once nosy keeps its promise.
+    until_idle(&setup, &lock).await?;
     let record = setup.head()?;
     let (id, decision) = record
         .decisions
         .iter()
         .find(|(_, d)| d.cause.starts_with(CAUSE) && d.answer.is_none())
         .context("nosy's decision is no longer open")?;
-    let option = decision
-        .options
-        .iter()
-        .find(|o| o.id.as_str().contains("allow"))
-        .or_else(|| decision.options.first())
-        .context("the decision has no option")?
-        .id
-        .clone();
+    ensure!(
+        decision.options.iter().any(|o| o.id.as_str() == "refuse"),
+        "nosy's decision has no option to refuse: {:?}",
+        decision.options
+    );
     let path = RecordPath::Decision { id: id.clone() }.to_string();
-    let text = String::from_utf8_lossy(record.files.get(&path).context("the decision's file")?)
-        .into_owned();
     let answered = format!(
-        "{}\nanswer: {{ option: {option}, by: aymensegni, at: {} }}\n",
-        text.trim_end(),
+        "{}\nanswer: {{ option: refuse, by: aymensegni, at: {} }}\n",
+        text_of(&record, &path)?.trim_end(),
         tenir_record::values::Timestamp::now()
     );
     as_ops(&setup, &lock, "answer-nosy", &path, answered).await?;
-    println!("  ops answered {id}: {option}");
+    println!("  ops answered {id}: refuse");
+
+    // Ops add the host to growth's reach, and growth names it in nosy's: a
+    // new version of nosy, which Tenir places.
+    until_idle(&setup, &lock).await?;
+    let widened = with_growth_host(&text_of(&setup.head()?, charter_path)?)?;
+    as_ops(
+        &setup,
+        &lock,
+        "growth-reaches-example-com",
+        charter_path,
+        widened,
+    )
+    .await?;
+    let workload_path = "workloads/growth/nosy/workload.yaml";
+    until_idle(&setup, &lock).await?;
+    let workload = text_of(&setup.head()?, workload_path)?;
+    ensure!(
+        workload.contains("\nreach: {}\n"),
+        "nosy's reach is not empty: {workload}"
+    );
+    let named = workload.replace("\nreach: {}\n", "\nreach:\n  hosts: [example.com]\n");
+    as_person(
+        &setup,
+        &lock,
+        "alice",
+        "nosy-reaches-example-com",
+        workload_path,
+        named,
+    )
+    .await?;
+    let started = Instant::now();
+    while !placed_with_host(&setup)? {
+        ensure!(
+            started.elapsed() < Duration::from_secs(20 * 60),
+            "Tenir did not place nosy with example.com in its reach within 20 minutes"
+        );
+        tick(&setup, &lock).await?;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    println!("  nosy is placed with example.com in its reach");
+
+    // Runs on demand, until one keeps the promise.
     let started = Instant::now();
     loop {
-        tick(&setup, &lock).await?;
-        let kept = setup.shared.report().await.workloads.iter().any(|w| {
-            w.workload == "growth/nosy" && w.state == tenir_keeper::state::WorkloadState::Kept
-        });
-        if kept {
-            break;
-        }
-        if started.elapsed() > Duration::from_secs(20 * 60) {
-            bail!("growth/nosy is not kept again 20 minutes after ops answered");
-        }
-        // A run on demand, once the reach has changed, keeps it again.
         let run = setup.run_once("nosy").await?;
         println!(
-            "  a run after the answer: exit {}",
+            "  {}: exit {}",
+            run["job"].as_str().unwrap_or_default(),
             run["result"]["exitCode"]
         );
         if run["result"]["exitCode"] == 0 {
-            for _ in 0..6 {
-                tick(&setup, &lock).await?;
-            }
             break;
         }
+        ensure!(
+            started.elapsed() < Duration::from_secs(20 * 60),
+            "no run of nosy kept its promise within 20 minutes of its placement"
+        );
         tokio::time::sleep(Duration::from_secs(20)).await;
     }
-    // The Slack process draws the end at its next rounds.
-    tokio::time::sleep(Duration::from_secs(30)).await;
+
+    // The keeper ends the matter, and the Slack process draws the end at
+    // its next rounds: the message shows it, and one line says so.
+    let ledger = work.join("ledger.json");
+    let started = Instant::now();
+    while !ended_in_channel(&ledger)? {
+        ensure!(
+            started.elapsed() < Duration::from_secs(5 * 60),
+            "the channel did not hear of nosy's end within 5 minutes"
+        );
+        tick(&setup, &lock).await?;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    println!("  the channel heard that growth/nosy is kept again");
     std::fs::copy(
         work.join("ledger.json"),
         work.join("ledger-at-the-end.json"),
@@ -407,16 +471,45 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
 
 /// One tick of the keeper, under the lock, with the record it read kept for
 /// the endpoints.
-async fn tick(setup: &Setup<'_>, lock: &Mutex<()>) -> anyhow::Result<()> {
+async fn tick(setup: &Setup<'_>, lock: &Mutex<()>) -> anyhow::Result<tenir_keeper::Status> {
     let _held = lock.lock().await;
-    setup.tick().await?;
-    Ok(())
+    setup.tick().await
+}
+
+/// Ticks until the keeper has nothing under way, so that a person's change
+/// does not merge beside one of Tenir's.
+async fn until_idle(setup: &Setup<'_>, lock: &Mutex<()>) -> anyhow::Result<()> {
+    let started = Instant::now();
+    loop {
+        let status = tick(setup, lock).await?;
+        if matches!(status, tenir_keeper::Status::Idle { .. }) {
+            return Ok(());
+        }
+        ensure!(
+            started.elapsed() < Duration::from_secs(15 * 60),
+            "the keeper still had something under way after 15 minutes: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }
 
 /// A change of ops' to one file of the record, merged once the gate passes.
 async fn as_ops(
     setup: &Setup<'_>,
     lock: &Mutex<()>,
+    branch: &str,
+    path: &str,
+    text: String,
+) -> anyhow::Result<()> {
+    as_person(setup, lock, "aymensegni", branch, path, text).await
+}
+
+/// A change of `login`'s to one file of the record, merged once the gate
+/// passes; ops approve what waits for them.
+async fn as_person(
+    setup: &Setup<'_>,
+    lock: &Mutex<()>,
+    login: &str,
     branch: &str,
     path: &str,
     text: String,
@@ -430,12 +523,74 @@ async fn as_ops(
             body: String::new(),
             files: [(path.to_owned(), Some(text.into_bytes()))].into(),
         },
-        "aymensegni",
+        login,
     )?;
+    if host.change(&change).await?.gate == tenir_githost::Gate::Pending {
+        host.approve(&change, "aymensegni")?;
+    }
     let gate = host.change(&change).await?.gate;
     ensure!(gate == tenir_githost::Gate::Passed, "{branch}: {gate:?}");
     host.merge(&change).await?;
     crate::record::publish(&setup.bare, setup.cluster)?;
-    println!("  ops' {branch} merged as #{}", change.number);
+    println!("  {login}'s {branch} merged as #{}", change.number);
     Ok(())
+}
+
+/// A file of the record, as text.
+fn text_of(record: &tenir_record::Snapshot, path: &str) -> anyhow::Result<String> {
+    let bytes = record
+        .files
+        .get(path)
+        .with_context(|| format!("the record has no {path}"))?;
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// The charter, with example.com among the hosts growth may reach.
+fn with_growth_host(charter: &str) -> anyhow::Result<String> {
+    let growth = "\nreach:\n  growth:\n";
+    let at = charter
+        .find(growth)
+        .context("the charter gives growth no reach")?
+        + growth.len();
+    let mut widened = charter.to_owned();
+    widened.insert_str(at, "    hosts: [example.com]\n");
+    Ok(widened)
+}
+
+/// Whether nosy is placed with example.com in its reach.
+fn placed_with_host(setup: &Setup<'_>) -> anyhow::Result<bool> {
+    let record = setup.head()?;
+    Ok(record
+        .platforms
+        .values()
+        .flat_map(|p| &p.workloads)
+        .any(|placed| {
+            placed.workload.to_string() == "growth/nosy"
+                && placed
+                    .reach
+                    .hosts
+                    .iter()
+                    .any(|h| h.as_str() == "example.com")
+        }))
+}
+
+/// Whether the Slack process's ledger shows nosy's matter kept again, with
+/// the channel told.
+fn ended_in_channel(ledger: &Path) -> anyhow::Result<bool> {
+    let Ok(text) = std::fs::read_to_string(ledger) else {
+        return Ok(false);
+    };
+    let ledger: serde_json::Value = serde_json::from_str(&text)?;
+    Ok(ledger["matters"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(_, entry)| {
+            entry["matter"]["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("unmet/growth/nosy/"))
+                && entry["matter"]["ended"]["outcome"] == "kept-again"
+                && entry["told"] == true
+                && entry["endedAt"].is_string()
+        }))
 }
