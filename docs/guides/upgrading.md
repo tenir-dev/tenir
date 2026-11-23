@@ -95,7 +95,7 @@ When a step fails its checks, the keeper opens a pull request titled `Move <comp
 - **Tenir's own `image` step**: the `tenir` component goes back to what it was where the move began.
 - **A `restore` step**: Tenir does not restore by itself. The change stays at the failed step and waits for ops.
 
-Until ops answer, Tenir makes no further change to that component. While its change is still under way, as after a failed `restore` step, Tenir makes no change to the platform at all; it still runs proofs and repairs that change no platform file. Answer with [`tenir decide`](../reference/cli.md#tenir-decide):
+Until ops answer, Tenir makes no further change to that component, and installs nothing built on one it has not installed: every other component is built on Argo CD, and AX and the worker pool on Agent Substrate. While its change is still under way, as after a failed `restore` step, Tenir makes no change to the platform at all; it still runs proofs and repairs that change no platform file. Answer with [`tenir decide`](../reference/cli.md#tenir-decide):
 
 ```bash
 tenir decide upgrade-ax-28c414720e32-prove-check leave

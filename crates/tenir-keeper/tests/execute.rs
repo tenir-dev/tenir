@@ -765,6 +765,92 @@ async fn ops_leave_a_failed_install_out_or_retry_it() {
     }
 }
 
+/// Every other component reaches the cluster through Argo CD's
+/// applications. While Argo CD's failed install waits for ops, nothing is
+/// built on top of it; once ops answer, the keeper goes on as they said.
+#[tokio::test]
+async fn nothing_is_built_on_a_failed_install_that_waits_for_ops() {
+    // A platform with nothing built yet: none of the lab's built files, nor
+    // its patch on Agent Substrate's install.
+    let mut files = empty_platform();
+    files.retain(|path, _| {
+        !path.starts_with("platform/lab/system/")
+            && !path.starts_with("platform/lab/patches/")
+            && path != "platform/lab/REBUILD.md"
+    });
+    for (option, again) in [("leave", false), ("retry", true)] {
+        let dir = TempDir::new().unwrap();
+        let host =
+            LocalHost::create(dir.path(), &files, "tenir[bot]", identity(), gate(true)).unwrap();
+        let source = GitDir(host.repository().to_owned());
+        let keeper = Keeper::new(
+            Name::new("lab").unwrap(),
+            host,
+            source,
+            Index::builtin().unwrap(),
+        )
+        .with(
+            Applies,
+            Checks(Some("argo-cd/argo-cd")),
+            Inputs {
+                gitops_present: false,
+                ..inputs()
+            },
+        );
+        let seen = until_settled(&keeper).await;
+        // The lab's built files that an empty platform no longer renders
+        // bring decisions of their own; the components' changes are these.
+        let component = |t: &String| t.starts_with("Install ") || t.starts_with("Adopt ");
+        let opened: Vec<String> = seen
+            .iter()
+            .filter_map(|s| match s {
+                Status::Opened { title, .. } => Some(title.clone()),
+                _ => None,
+            })
+            .filter(component)
+            .collect();
+        assert_eq!(
+            opened,
+            [
+                "Install argo-cd v3.6.1: the argo-cd step",
+                "Install argo-cd v3.6.1: the argo-cd step failed its checks",
+            ],
+            "{seen:#?}"
+        );
+        let record = main_record(&keeper.host).await;
+        let lab = Name::new("lab").unwrap();
+        assert!(
+            record.platforms[&lab].components.is_empty(),
+            "{:#?}",
+            record.platforms[&lab].components
+        );
+        let waits = keeper.tick().await;
+        assert!(
+            matches!(waits, Status::HeldBack { .. }),
+            "the platform waits for the decision: {waits:?}"
+        );
+        answer(&keeper.host, "check/argo-cd/v3.6.1/argo-cd", option).await;
+        let mut next = Vec::new();
+        for _ in 0..3 {
+            if let Status::Opened { title, .. } = keeper.tick().await
+                && component(&title)
+            {
+                next.push(title);
+            }
+        }
+        assert_eq!(
+            next.first()
+                .is_some_and(|t| t.starts_with("Install argo-cd")),
+            again,
+            "{option}: {next:?}"
+        );
+        assert!(
+            next.iter().all(|t| t.starts_with("Install argo-cd")),
+            "{option}: nothing is built without Argo CD: {next:?}"
+        );
+    }
+}
+
 /// The built tree, with no workload left: its components are removed.
 fn built_without_workloads() -> Files {
     fn walk(root: &Path, dir: &Path, out: &mut Files) {

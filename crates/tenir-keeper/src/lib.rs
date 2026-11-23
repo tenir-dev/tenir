@@ -1742,21 +1742,44 @@ where
                 .await;
         }
         let plan = plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now());
-        let next = plan.components.iter().find(|p| {
-            !execute::held_back(&record, &self.cluster, p.component.name.as_str())
-                && !execute::left(
+        let waits = |p: &Planned| {
+            execute::held_back(&record, &self.cluster, p.component.name.as_str())
+                || execute::left(
                     &record,
                     &self.cluster,
                     p.component.name.as_str(),
                     &p.component.version,
                 )
-                && !execute::declined(&record, &self.cluster, &execute::stem(p))
+                || execute::declined(&record, &self.cluster, &execute::stem(p))
+        };
+        // A component is built on what it needs, which the plan puts first.
+        // One still to install that waits for ops holds back what needs it.
+        let mut held_by = None;
+        let next = plan.components.iter().find(|p| {
+            if waits(p) {
+                return false;
+            }
+            if let Some(need) = plan.components.iter().find(|m| {
+                m.phase == Phase::Install
+                    && m.component.name != p.component.name
+                    && self.needs(p, m)
+            }) {
+                held_by.get_or_insert_with(|| need.component.name.to_string());
+                return false;
+            }
+            true
         });
         match next {
             None => {
                 // The record leads to no change of a component now.
                 if let Some(stale) = self.catching_up() {
                     return Ok(waiting_on(stale));
+                }
+                if let Some(component) = held_by {
+                    let held = Status::HeldBack { component };
+                    return self
+                        .beside(&record, &head, &platform, ax_changed, held)
+                        .await;
                 }
                 if let Some(status) = self.move_self(&record, &platform).await? {
                     return Ok(status);
@@ -1845,6 +1868,21 @@ where
             }
             Some(planned) => self.start(&record, &platform, planned).await,
         }
+    }
+
+    /// Whether `component` is built on `other`: on Argo CD, whose
+    /// applications bring every other component's objects to the cluster,
+    /// and on what its pack's pin needs.
+    fn needs(&self, component: &Planned, other: &Planned) -> bool {
+        let (pack, needed) = (
+            component.component.pack.as_str(),
+            other.component.pack.as_str(),
+        );
+        (needed == "argo-cd" && pack != "argo-cd")
+            || self
+                .packs
+                .get(pack)
+                .is_some_and(|p| p.pin.needs.keys().any(|n| n.as_str() == needed))
     }
 
     /// What the keeper does while a decision holds the platform back, as
