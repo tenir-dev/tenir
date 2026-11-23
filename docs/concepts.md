@@ -52,7 +52,7 @@ The [record reference](reference/record.md) describes every field of every file.
 
 The **keeper** is Tenir's long-running process. It runs as one Deployment in the namespace `tenir-system` of the cluster it keeps. Every 30 seconds it reads the record, looks at the cluster, and takes at most one step toward what the record asks: it opens a pull request, merges one that has passed, runs a check, or opens a decision.
 
-The keeper writes only in its own namespace, and starts runs in the teams' runs namespaces. Every other change reaches the cluster as a merged commit that the GitOps engine applies. [Architecture](architecture.md#how-the-keeper-decides-what-to-do) says what the keeper does on each tick.
+The keeper writes only in its own namespace, and starts runs in the teams' runs namespaces. Every other change reaches the cluster as a merged commit that the GitOps engine applies. [Architecture](architecture/06-runtime-view.md#how-the-keeper-decides-what-to-do) says what the keeper does on each tick.
 
 ## The gate
 
@@ -330,7 +330,7 @@ Each change and each step has a class, from the [authority](#authority) table, a
 | `restore` | Undoing it needs a backup, such as a database dump. | The charter, through the change's class. Such changes are upgrades, which the charter `tenir init` writes sends to ops. |
 | `none` | It cannot be undone. | Nobody: it always goes to ops. |
 
-While a change is under way, `platform.yaml` says which step it is at and the full commit it began from. A step that fails its checks is undone by its undo kind; [architecture](architecture.md#how-a-failed-step-is-undone) says how. A pull request of Tenir's that a person closes without merging is a **declined** change: Tenir does not open it again.
+While a change is under way, `platform.yaml` says which step it is at and the full commit it began from. A step that fails its checks is undone by its undo kind; [architecture](architecture/06-runtime-view.md#how-a-failed-step-is-undone) says how. A pull request of Tenir's that a person closes without merging is a **declined** change: Tenir does not open it again.
 
 ## Decisions
 

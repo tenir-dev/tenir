@@ -161,7 +161,7 @@ New or moved images are pinned by digest. The pack workflows build Tenir's own i
 
 ## 📚 Documentation
 
-The documentation lives in [`docs/`](docs/) and is written for someone who has never heard of Tenir. It says only what the current release does. Every command runs as written; if it does not, that is a bug. A design decision that shapes the project goes into a decision record under [`docs/adr/`](docs/adr/).
+The documentation lives in [`docs/`](docs/) and is written for someone who has never heard of Tenir. It says only what the current release does. Every command runs as written; if it does not, that is a bug. A change to a part, a flow or a namespace changes its page of the [architecture](docs/architecture.md) in the same pull request. A design decision that shapes the project goes into a decision record under [`docs/adr/`](docs/adr/).
 
 ## ⏳ What to expect
 

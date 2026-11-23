@@ -25,6 +25,12 @@ The record's JSON schemas under `schemas/` and [`docs/reference/record.md`](../r
 TENIR_UPDATE_SCHEMAS=1 cargo test -p tenir-record
 ```
 
+The crate diagram in the [building block view](../architecture/05-building-block-view.md#level-2-the-crates), and the list of dependencies under it, are generated from the workspace's manifests. A test fails when they are out of date; it reads the manifests as files and runs no cargo. After adding a crate, or changing what one depends on:
+
+```bash
+TENIR_UPDATE_CRATES=1 cargo test -p tenir --test crates
+```
+
 ### The gate's cases
 
 Each folder under [`fixtures/gate/`](../../fixtures/gate/) is one pull request with the verdict `tenir verify` must reach. A change to what the gate allows comes with a case that shows it, and usually one that shows what it still refuses.
