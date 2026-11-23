@@ -66,7 +66,7 @@ pub fn list(record: &Snapshot, cluster: &Name, changes: &[ChangeStatus]) -> Vec<
         record
             .decisions
             .iter()
-            .filter(|(_, d)| &d.cluster == cluster && d.answer.is_none())
+            .filter(|(_, d)| &d.cluster == cluster && d.is_open())
             .map(|(id, d)| Item::Choice {
                 id: id.to_string(),
                 owner: d.owner.to_string(),
@@ -88,18 +88,45 @@ pub fn is_open(record: &Snapshot, cluster: &Name, cause: &str) -> bool {
     record
         .decisions
         .values()
-        .any(|d| &d.cluster == cluster && d.cause == cause && d.answer.is_none())
+        .any(|d| &d.cluster == cluster && d.cause == cause && d.is_open())
 }
 
 /// Whether a decision settles `cause` on `cluster`: one is open, or one
 /// was answered after `since`, when the workload it is about was placed as
-/// it is now. An answer settles its cause; a new version asks afresh.
+/// it is now. An answer settles its cause; a new version asks afresh. A
+/// withdrawal settles nothing: a cause that comes back asks again.
 pub fn settled(record: &Snapshot, cluster: &Name, cause: &str, since: Option<Timestamp>) -> bool {
     record.decisions.values().any(|d| {
         &d.cluster == cluster
             && d.cause == cause
-            && (d.answer.is_none() || since.is_none_or(|at| d.opened_at >= at))
+            && (d.is_open() || (d.answer.is_some() && since.is_none_or(|at| d.opened_at >= at)))
     })
+}
+
+/// Why a decision about a refused host no longer stands, if it does not:
+/// the workload's last judged run started after the decision was opened,
+/// and nothing refused it at its reach. Ops may have added the host to the
+/// reach, or its team shipped an image that no longer calls it.
+pub fn reach_gone(decision: &Decision, runs: &[RunCheck]) -> Option<String> {
+    if !decision.is_open() || !decision.cause.starts_with("reach/") {
+        return None;
+    }
+    let workload = decision.about.as_ref()?;
+    let run = runs.iter().find(|r| &r.workload == workload)?;
+    let started = Timestamp::parse(run.started.as_deref()?).ok()?;
+    (started > decision.opened_at && !refused_at_reach(run))
+        .then(|| format!("The run {} of {workload} was not refused a host.", run.job))
+}
+
+/// Whether a run was refused at its reach: the egress gateway refused it a
+/// host, or the sandbox did not resolve one that its reach does not name.
+fn refused_at_reach(run: &RunCheck) -> bool {
+    !run.result.refused_hosts.is_empty()
+        || run.findings.iter().any(|f| f.cause == Cause::Refused)
+        || matches!(
+            run.diagnosis.as_ref().map(|d| &d.origin),
+            Some(crate::diagnose::Origin::Reach { .. })
+        )
 }
 
 /// Whether a placed workload is to be paused: its crew answered the last
@@ -116,7 +143,7 @@ pub fn pausing(record: &Snapshot, cluster: &Name, placed: &Placed, while_open: W
         })
         .collect();
     about.sort_by_key(|d| d.opened_at);
-    let open = about.iter().any(|d| d.answer.is_none());
+    let open = about.iter().any(|d| d.is_open());
     let answered_pause = about
         .iter()
         .rev()
@@ -196,6 +223,7 @@ pub fn for_version(
             fallback: format!("{} keeps running {old}.", w.name),
             opened_at: at,
             answer: None,
+            withdrawn: None,
         },
     )
 }
@@ -257,6 +285,7 @@ pub fn for_run(
         fallback,
         opened_at: at,
         answer: None,
+        withdrawn: None,
     };
     // The hosts the gateway refused, or else the one the sandbox did not
     // resolve because the reach does not name it.

@@ -500,9 +500,7 @@ pub fn workload_views(
         record
             .decisions
             .iter()
-            .filter(|(_, d)| {
-                &d.cluster == cluster && d.answer.is_none() && d.about.as_ref() == Some(w)
-            })
+            .filter(|(_, d)| &d.cluster == cluster && d.is_open() && d.about.as_ref() == Some(w))
             .map(|(id, d)| DecisionView {
                 id: id.to_string(),
                 owner: d.owner.to_string(),

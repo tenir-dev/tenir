@@ -79,6 +79,16 @@ pub struct Asked {
     /// The answer, once it is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub given: Option<Given>,
+    /// Why Tenir no longer asks, once it withdrew the choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<String>,
+}
+
+impl Asked {
+    /// Neither answered nor withdrawn.
+    pub fn is_open(&self) -> bool {
+        self.given.is_none() && self.withdrawn.is_none()
+    }
 }
 
 /// One option of a choice.

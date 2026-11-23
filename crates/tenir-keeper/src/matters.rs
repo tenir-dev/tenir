@@ -70,29 +70,34 @@ pub fn seen(seen: &Seen<'_>) -> Vec<Matter> {
         let about = seen
             .decisions()
             .filter(|(_, d)| d.about.as_ref() == Some(&run.workload))
-            .filter(|(_, d)| d.answer.as_ref().is_none_or(|a| seen.lately(&a.at)))
-            // An open one before an answered one, and the latest of each.
-            .max_by_key(|(_, d)| (d.answer.is_none(), d.opened_at));
+            .filter(|(_, d)| d.is_open() || closed_at(d).is_some_and(|at| seen.lately(at)))
+            // An open one before a closed one, and the latest of each.
+            .max_by_key(|(_, d)| (d.is_open(), d.opened_at));
         if let Some((id, _)) = about {
             inside.push(id);
         }
         matters.push(unmet(seen, run, about));
     }
     for (id, decision) in seen.decisions().filter(|(id, _)| !inside.contains(id)) {
-        match &decision.answer {
-            None => matters.push(alone(seen, id, decision, None)),
-            Some(answer) if seen.lately(&answer.at) => matters.push(alone(
-                seen,
-                id,
-                decision,
-                Some(Ended {
-                    at: answer.at.to_string(),
-                    outcome: Outcome::Answered,
-                    how: String::new(),
-                }),
-            )),
-            Some(_) => {}
-        }
+        let ended = match (&decision.answer, &decision.withdrawn) {
+            // One that Tenir is withdrawing no longer asks anything.
+            (None, None) if crate::decisions::reach_gone(decision, seen.runs).is_some() => {
+                continue;
+            }
+            (None, None) => None,
+            (Some(answer), _) if seen.lately(&answer.at) => Some(Ended {
+                at: answer.at.to_string(),
+                outcome: Outcome::Answered,
+                how: String::new(),
+            }),
+            (None, Some(withdrawn)) if seen.lately(&withdrawn.at) => Some(Ended {
+                at: withdrawn.at.to_string(),
+                outcome: Outcome::Withdrawn,
+                how: withdrawn.why.clone(),
+            }),
+            _ => continue,
+        };
+        matters.push(alone(seen, id, decision, ended));
     }
     for change in seen.waiting {
         let Gate::Failed { summary } = &change.gate else {
@@ -216,7 +221,17 @@ fn asked(id: &Id, decision: &Decision) -> Asked {
             by: a.by.to_string(),
             at: a.at.to_string(),
         }),
+        withdrawn: decision.withdrawn.as_ref().map(|w| w.why.clone()),
     }
+}
+
+/// When a decision was answered or withdrawn.
+fn closed_at(decision: &Decision) -> Option<&Timestamp> {
+    decision
+        .answer
+        .as_ref()
+        .map(|a| &a.at)
+        .or(decision.withdrawn.as_ref().map(|w| &w.at))
 }
 
 /// The placed drafts whose period ends within its last quarter, or its last
@@ -388,6 +403,15 @@ impl Memory {
             });
             self.ended.push(over);
         }
+        // An ended matter shows what became of its decision since it ended.
+        for over in &mut self.ended {
+            let Some(id) = over.asked.as_ref().and_then(|a| Id::new(a.id.clone()).ok()) else {
+                continue;
+            };
+            if let Some(decision) = look.record.decisions.get(&id) {
+                over.asked = Some(asked(&id, decision));
+            }
+        }
         self.ended.retain(|m| {
             let lately = m
                 .ended
@@ -512,6 +536,22 @@ mod tests {
         .unwrap();
         let lab = Name::new(LAB).unwrap();
         record.platforms.get_mut(&lab).unwrap().workloads = std::mem::take(&mut placed.workloads);
+        record
+    }
+
+    const REACH: &str = "20261120t060000-growth-release-notes-reach";
+
+    /// The built record with ops' decision about a host release-notes was
+    /// refused, opened before its runs, and withdrawn `withdrawn` if given.
+    fn with_reach_decision(mut record: Snapshot, withdrawn: Option<&str>) -> Snapshot {
+        let mut text = "kind: Decision\nversion: v1alpha1\ncluster: lab\nowner: ops\ncause: reach/growth/release-notes\nabout: growth/release-notes\nquestion: release-notes calls example.com, which growth's reach does not list.\noptions:\n  - { id: refuse, summary: Keep the reach as it is., cost: The run keeps failing at the refused call. }\n  - { id: pause, summary: Pause release-notes., cost: It does not run. }\nfallback: Runs continue, and calls to example.com are refused.\nopenedAt: 2026-11-20T06:00:00Z\n".to_owned();
+        if let Some(at) = withdrawn {
+            text.push_str(&format!(
+                "withdrawn: {{ at: {at}, why: The run release-notes-29420640 of growth/release-notes was not refused a host. }}\n"
+            ));
+        }
+        let decision: Decision = tenir_record::parse::from_yaml(&text).unwrap();
+        record.decisions.insert(Id::new(REACH).unwrap(), decision);
         record
     }
 
@@ -869,6 +909,94 @@ mod tests {
             .find(|m| m.kind == MatterKind::Unmet)
             .unwrap_or_else(|| panic!("{listed:#?}"));
         assert_eq!(unmet.ended.as_ref().unwrap().outcome, Outcome::KeptAgain);
+    }
+
+    /// A run of release-notes that the egress gateway refused a host.
+    const REFUSED: &[(Cause, &str)] = &[(Cause::Refused, "example.com was refused")];
+
+    #[test]
+    fn a_decision_that_tenir_is_withdrawing_is_not_listed_on_its_own() {
+        let mut tick = Tick::at("2026-11-20T07:05:00Z");
+        tick.record = with_reach_decision(with_notes_placed(tick.record), None);
+        tick.runs = vec![run(NOTES, "release-notes-29420640", &[])];
+        assert_eq!(
+            tick.seen(),
+            [],
+            "the run was not refused, so nothing is asked"
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_decision_shows_inside_its_matter_and_ends_as_withdrawn_on_its_own() {
+        let why = "The run release-notes-29420640 of growth/release-notes was not refused a host.";
+        let mut failing = Tick::at("2026-11-20T08:00:00Z");
+        failing.record = with_reach_decision(
+            with_notes_placed(failing.record),
+            Some("2026-11-20T07:30:00Z"),
+        );
+        failing.runs = vec![run(NOTES, "release-notes-29420700", FAILED)];
+        let matters = failing.seen();
+        let [matter] = matters.as_slice() else {
+            panic!("one matter: {matters:#?}");
+        };
+        let asked = matter.asked.as_ref().unwrap();
+        assert_eq!(asked.id, REACH);
+        assert_eq!(asked.withdrawn.as_deref(), Some(why));
+        assert!(!asked.is_open());
+
+        let mut kept = Tick::at("2026-11-20T08:00:00Z");
+        kept.record = failing.record.clone();
+        let matters = kept.seen();
+        let [alone] = matters.as_slice() else {
+            panic!("one matter: {matters:#?}");
+        };
+        assert_eq!(alone.key, format!("decision/{REACH}"));
+        let ended = alone.ended.as_ref().unwrap();
+        assert_eq!(ended.outcome, Outcome::Withdrawn);
+        assert_eq!(
+            (ended.at.as_str(), ended.how.as_str()),
+            ("2026-11-20T07:30:00Z", why)
+        );
+
+        let mut next_day = Tick::at("2026-11-21T08:00:00Z");
+        next_day.record = failing.record;
+        assert_eq!(next_day.seen(), [], "listed for a day");
+    }
+
+    #[test]
+    fn an_ended_matter_shows_its_decision_withdrawn_after_it_ended() {
+        let mut memory = Memory::default();
+        let mut failing = Tick::at("2026-11-20T06:30:00Z");
+        failing.record = with_reach_decision(with_notes_placed(failing.record), None);
+        failing.runs = vec![run(NOTES, "release-notes-29420580", REFUSED)];
+        let listed = failing.turn(&mut memory, &[]);
+        assert!(listed[0].asked.as_ref().unwrap().is_open(), "{listed:#?}");
+
+        // The next run is not refused: the matter ends, and Tenir withdraws
+        // the decision in a change of its own.
+        let mut kept = Tick::at("2026-11-20T07:05:00Z");
+        kept.record = failing.record.clone();
+        kept.runs = vec![run(NOTES, "release-notes-29420640", &[])];
+        let listed = kept.turn(&mut memory, &[]);
+        let [ended] = listed.as_slice() else {
+            panic!("only the matter that ended: {listed:#?}");
+        };
+        assert_eq!(ended.ended.as_ref().unwrap().outcome, Outcome::KeptAgain);
+
+        let mut withdrawn = Tick::at("2026-11-20T07:06:00Z");
+        withdrawn.record =
+            with_reach_decision(with_notes_placed(record()), Some("2026-11-20T07:05:30Z"));
+        withdrawn.runs = kept.runs.clone();
+        let listed = withdrawn.turn(&mut memory, &[]);
+        let unmet = listed
+            .iter()
+            .find(|m| m.kind == MatterKind::Unmet)
+            .unwrap_or_else(|| panic!("{listed:#?}"));
+        assert_eq!(unmet.ended.as_ref().unwrap().outcome, Outcome::KeptAgain);
+        assert!(
+            unmet.asked.as_ref().unwrap().withdrawn.is_some(),
+            "its message shows the decision withdrawn: {unmet:#?}"
+        );
     }
 
     #[test]

@@ -1,0 +1,7 @@
+# Tenir writes why it no longer asks into an open decision whose cause has gone.
+base: lab
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: decision 20261120-growth-memory withdrawn, outcome: allowed }

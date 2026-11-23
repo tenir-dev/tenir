@@ -940,7 +940,7 @@ async fn while_open_pause_pauses_until_the_answer() {
 }
 
 #[tokio::test]
-async fn a_refused_host_opens_one_decision_for_ops() {
+async fn a_refused_host_opens_one_decision_for_ops_until_a_run_is_not_refused() {
     use tenir_keeper::checks::run::{Cause, Finding, RunCheck};
     let dir = TempDir::new().unwrap();
     let identity = Identity {
@@ -1017,10 +1017,46 @@ async fn a_refused_host_opens_one_decision_for_ops() {
     next.job = "notes-2".into();
     next.result.refused_hosts = vec!["elsewhere.example".into()];
     next.findings[0].evidence = "the egress gateway refused it elsewhere.example".into();
-    *runs.0.lock().unwrap() = vec![next];
+    *runs.0.lock().unwrap() = vec![next.clone()];
     for _ in 0..3 {
         if let Status::Opened { title, .. } = keeper.tick().await {
             panic!("asked again: {title}");
+        }
+    }
+
+    // Ops add the host and growth names it: a later run is not refused, so
+    // the question no longer stands, and Tenir withdraws it, saying why.
+    let mut kept = next;
+    kept.job = "notes-3".into();
+    kept.result.refused_hosts.clear();
+    kept.findings.clear();
+    kept.started = Some(tenir_record::values::Timestamp::now().to_string());
+    *runs.0.lock().unwrap() = vec![kept];
+    let mut titles = Vec::new();
+    for _ in 0..4 {
+        if let Status::Opened { title, .. } = keeper.tick().await {
+            titles.push(title);
+        }
+    }
+    let why = "The run notes-3 of growth/notes was not refused a host.";
+    assert_eq!(titles, [format!("Withdraw the decision for ops: {why}")]);
+    let head = keeper.host.head().await.unwrap();
+    let (record, errors) = Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.cause == "reach/growth/notes")
+        .expect("the decision stays in the record");
+    assert!(!decision.is_open());
+    assert_eq!(decision.answer, None);
+    assert_eq!(
+        decision.withdrawn.as_ref().map(|w| w.why.as_str()),
+        Some(why)
+    );
+    for _ in 0..3 {
+        if let Status::Opened { title, .. } = keeper.tick().await {
+            panic!("nothing more to do: {title}");
         }
     }
 }

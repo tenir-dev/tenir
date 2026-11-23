@@ -231,6 +231,7 @@ mod tests {
                     },
                 ],
                 given: None,
+                withdrawn: None,
             }),
             waiting: None,
             link: Some("https://github.com/example/record/pull/31".into()),

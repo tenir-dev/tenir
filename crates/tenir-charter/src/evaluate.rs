@@ -316,6 +316,12 @@ impl Judge<'_> {
                 allowed("Tenir opens decisions")
             }
             Change::DecisionOpened { .. } => refused("only Tenir opens decisions"),
+            Change::DecisionWithdrawn { .. } if self.actor_is_bot() => {
+                allowed("Tenir withdraws a decision whose cause has gone")
+            }
+            Change::DecisionWithdrawn { .. } => {
+                refused("only Tenir withdraws a decision; its crew answers it instead")
+            }
             Change::DecisionAnswered { .. } => {
                 if self.actor_is_bot() {
                     return refused("Tenir does not answer decisions: the crew that owns one does");

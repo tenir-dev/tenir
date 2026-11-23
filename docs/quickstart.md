@@ -254,7 +254,7 @@ tenir runs growth/echo
 
 `tenir status growth/echo` shows the workload's card: what Tenir keeps true and what the workload may use. `tenir run` starts a run now, and `tenir runs` lists the recent ones with their exit codes.
 
-From then on, Tenir keeps it. When a promise stops holding, Tenir says why on the workload's card, repairs what the charter lets it repair alone, and opens a decision for the crew that owns the rest. `tenir status` lists open decisions; `tenir decide <id> <option>` answers one.
+From then on, Tenir keeps it. When a promise stops holding, Tenir says why on the workload's card, repairs what the charter lets it repair alone, and opens a decision for the crew that owns the rest. `tenir status` lists open decisions; `tenir decide <id> <option>` answers one. A decision about a refused host needs no answer once a later run is not refused, for instance after ops add the host to the reach: Tenir withdraws it, and says why.
 
 ## Clean up
 
@@ -281,3 +281,7 @@ What this page leaves out:
 - [Security model](security-model.md): who may do what, and what Tenir does not protect against.
 - [The `tenir` command line](reference/cli.md): every command.
 - [Tenir in Slack](guides/slack.md): Tenir in your team's channels, where people ask it and it tells them when something breaks.
+
+## Next: Tenir in Slack
+
+To have Tenir in your team's Slack channels, where people can ask it and it tells them when something breaks, follow [Tenir in Slack](slack.md).

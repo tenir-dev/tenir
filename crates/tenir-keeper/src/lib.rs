@@ -182,6 +182,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub runs: Option<Arc<dyn runs::Runs>>,
     /// The failing last runs the latest tick saw, with their diagnosis.
     failing: Mutex<Vec<checks::run::RunCheck>>,
+    /// Every last run the latest tick judged, failing or not.
+    judged: Mutex<Vec<checks::run::RunCheck>>,
     /// What is remembered of the matters between ticks, to say how each
     /// ended.
     matters: Mutex<matters::Memory>,
@@ -238,6 +240,7 @@ impl<H, S> Keeper<H, S> {
             open_causes: Mutex::new(BTreeMap::new()),
             runs: None,
             failing: Mutex::new(Vec::new()),
+            judged: Mutex::new(Vec::new()),
             matters: Mutex::new(matters::Memory::default()),
             likely: Mutex::new(BTreeMap::new()),
             notifier: None,
@@ -274,6 +277,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             open_causes: self.open_causes,
             runs: self.runs,
             failing: self.failing,
+            judged: self.judged,
             matters: self.matters,
             likely: self.likely,
             notifier: self.notifier,
@@ -647,6 +651,20 @@ where
                 gate: open.gate,
             }));
         }
+        // A decision about a refused host that no longer stands is
+        // withdrawn before anything else is repaired.
+        let judged = self.judged.lock().map(|j| j.clone()).unwrap_or_default();
+        for (id, decision) in &record.decisions {
+            if decision.cluster != self.cluster {
+                continue;
+            }
+            let Some(why) = decisions::reach_gone(decision, &judged) else {
+                continue;
+            };
+            if let Some(status) = self.withdraw(record, id, decision, why).await? {
+                return Ok(Some(status));
+            }
+        }
         let Some(charter) = record.charters.get(&self.cluster) else {
             return Ok(None);
         };
@@ -944,6 +962,57 @@ where
                     RecordPath::Decision { id }.to_string(),
                     Some(
                         serde_saphyr::to_string(decision)
+                            .map_err(|e| Error::Change(e.to_string()))?
+                            .into_bytes(),
+                    ),
+                )]
+                .into(),
+            },
+        )
+        .await?;
+        if let Some(notifier) = &self.notifier {
+            let link = notifier.change(change.number);
+            self.tell(record, &decision.owner, &title, link).await;
+        }
+        Ok(Some(Status::Opened {
+            change: change.number,
+            title,
+        }))
+    }
+
+    /// Withdraws an open decision whose cause has gone: a change of Tenir's
+    /// that writes why into it, which its crew is told about.
+    async fn withdraw(
+        &self,
+        record: &Snapshot,
+        id: &Id,
+        decision: &tenir_record::decision::Decision,
+        why: String,
+    ) -> Result<Option<Status>, Error> {
+        let branch = format!("{}repair/withdraw-{id}", self.branch_prefix);
+        // One under way waits, and one a person closed stays closed.
+        if matches!(
+            branch::branch(&self.host, &branch).await?,
+            Branch::Open(_) | Branch::Closed(_)
+        ) {
+            return Ok(None);
+        }
+        let mut withdrawn = decision.clone();
+        withdrawn.withdrawn = Some(tenir_record::decision::Withdrawn {
+            at: now(),
+            why: why.clone(),
+        });
+        let title = format!("Withdraw the decision for {}: {why}", decision.owner);
+        let change = branch::open(
+            &self.host,
+            tenir_githost::NewChange {
+                branch,
+                title: title.clone(),
+                body: format!("{}\n\nTenir no longer asks this: {why}", decision.question),
+                files: [(
+                    RecordPath::Decision { id: id.clone() }.to_string(),
+                    Some(
+                        serde_saphyr::to_string(&withdrawn)
                             .map_err(|e| Error::Change(e.to_string()))?
                             .into_bytes(),
                     ),
@@ -1612,6 +1681,9 @@ where
                 .filter(|r| !r.findings.is_empty())
                 .cloned()
                 .collect();
+        }
+        if let Ok(mut judged) = self.judged.lock() {
+            judged.clone_from(&runs);
         }
         let mut moves = self.moves(&runs);
         for (workload, unmet, line) in &mut moves {
