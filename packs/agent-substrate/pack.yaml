@@ -5,7 +5,7 @@ name: agent-substrate
 pin:
   release: v1.0.0
 images:
-  installer: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.0@sha256:7306ed840e1f234d920bef41388d26a3374e407bd00e4e911c57c97512cc24ce
+  installer: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.0@sha256:97ac78869dfccf2e8df512663e20c9a1f47bc1d926fde151fa0dd654bb1ab579
   # What the installer runs, as Agent Substrate v1.0.0's manifests pin it.
   # The keeper's platform check compares the running workloads with these.
   apiServer: ghcr.io/agent-substrate/substrate/ateapi:v1.0.0@sha256:2f1ee444b126b6e3620045b61d2a87507fb0f889da0249656c474ab59dc2beaf

@@ -50,7 +50,7 @@ spec:
         env:
         - name: KIND_CLUSTER_NAME
           value: ""
-        image: ghcr.io/acme/agents/substrate-installer:v1.0.0@sha256:7306ed840e1f234d920bef41388d26a3374e407bd00e4e911c57c97512cc24ce
+        image: ghcr.io/acme/agents/substrate-installer:v1.0.0@sha256:97ac78869dfccf2e8df512663e20c9a1f47bc1d926fde151fa0dd654bb1ab579
         name: ate-setup
         volumeMounts:
         - mountPath: /settings
