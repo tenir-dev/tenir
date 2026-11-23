@@ -9,6 +9,7 @@
 pub mod adk;
 pub mod evidence;
 pub mod jobs;
+pub mod standin;
 
 use std::future::Future;
 use std::pin::Pin;

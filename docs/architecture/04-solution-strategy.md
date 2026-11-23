@@ -29,5 +29,5 @@ This page gives the few ideas that the rest of Tenir's architecture follows from
 | AX and Agent Substrate | `tonic` and `prost`, generated from the protos their packs carry |
 | Registries and images | `oci-client` and `oci-spec` |
 | The packs' templates | MiniJinja |
-| The engine | `adk-rust`, against an OpenAI-compatible endpoint |
+| The engine | `adk-rust`, against an endpoint that speaks OpenAI's API, or Anthropic's Messages API |
 | The keeper's endpoints | `axum` |

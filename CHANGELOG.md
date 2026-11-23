@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Added
+
+- The engine can run on Claude. The Secret of the engine's model takes an optional `provider`: `anthropic` sends the engine's jobs to Anthropic's Messages API, where an empty `url` means Anthropic's own, and `openai`, the default, keeps any endpoint that speaks OpenAI's API, as before.
+
 ## [0.4.3] - 2026-11-23
 
 ### Fixed
