@@ -74,7 +74,7 @@ pub struct Run {
     /// Without it, nobody acts from Slack.
     #[arg(long, env = "TENIR_GITHUB_CLIENT_ID")]
     pub github_client_id: Option<String>,
-    /// The record repository, such as https://github.com/acme/record.
+    /// The record repository, such as `https://github.com/acme/record`.
     #[arg(long, env = "TENIR_REPOSITORY")]
     pub repository: Option<String>,
     /// GitHub, where people sign in.
