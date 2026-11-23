@@ -20,6 +20,7 @@ use tenir_packs::Index;
 use tenir_packs::render::{ArgoCd, render};
 use tenir_record::{Name, Snapshot};
 
+use super::common;
 use crate::cluster::{Cluster, wait_until};
 use crate::images;
 use crate::record::{IN_CLUSTER_URL, Record};
@@ -94,6 +95,10 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
 
     let reader = cluster.reader().await?;
     // The keeper's engine reads as the keeper; the suite's checks as admin.
+    // Nothing before this scenario has to have installed Tenir, so its
+    // account and what it may read come first, as `tenir install` makes them.
+    common::install_keeper_account(cluster, &common::inputs()?.keeper_image)?;
+    println!("  the keeper's account, as tenir install makes it");
     let keeper_reader = cluster.keeper_reader().await?;
     let engine = Engine::new(&keeper_reader);
     let system = AppRef {
