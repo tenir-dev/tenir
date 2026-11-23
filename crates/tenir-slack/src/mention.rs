@@ -20,7 +20,7 @@ use tokio::sync::{RwLock, mpsc};
 use crate::answers::Answers;
 use crate::api::{Me, Post, Refused, Slack, Thread};
 use crate::events::Mention;
-use crate::messages;
+use crate::messages::{self, Reply};
 
 /// How often the "Thinking…" message changes at most.
 const PROGRESS_EVERY: Duration = Duration::from_millis(1500);
@@ -36,9 +36,10 @@ pub struct Taken<'a> {
     pub act_for_people: bool,
 }
 
-type Taking<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
+type Taking<'a> = Pin<Box<dyn Future<Output = Reply> + Send + 'a>>;
 
-/// Carries out what a person asked for, and says how it went in a line.
+/// Carries out what a person asked for, and says how it went in a line,
+/// with where it leads when it opened something.
 pub trait Asks: Send + Sync {
     fn take<'a>(&'a self, taken: Taken<'a>) -> Taking<'a>;
 }
@@ -176,13 +177,13 @@ impl Mentions {
                     })
                     .await
                 }
-                None => "I cannot carry that out from Slack here.".to_owned(),
+                None => "I cannot carry that out from Slack here.".into(),
             };
             // Nothing is said in the thread when the person alone was told.
             if said.is_empty() {
                 return Ok(());
             }
-            let message = messages::line(&said);
+            let message = messages::reply(&said);
             self.slack
                 .post(&Post {
                     channel: &mention.channel,
@@ -292,7 +293,7 @@ mod tests {
         fn take<'a>(&'a self, taken: Taken<'a>) -> Taking<'a> {
             Box::pin(async move {
                 self.0.lock().unwrap().push(format!("{:?}", taken.request));
-                "Started release-notes-1.".to_owned()
+                "Started release-notes-1.".into()
             })
         }
     }

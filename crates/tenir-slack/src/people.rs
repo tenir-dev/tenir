@@ -28,7 +28,7 @@ use crate::asks::ActsForPeople;
 use crate::events::Click;
 use crate::keeper::Keeper;
 use crate::mention::Taken;
-use crate::messages::{self, APPROVE, DECIDE};
+use crate::messages::{self, APPROVE, DECIDE, Reply};
 use crate::process::Clicks;
 
 type Done<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
@@ -152,8 +152,8 @@ pub struct SignInAt {
 /// How acting for someone went, as far as the thread hears it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Acted {
-    /// Done: the line for the thread.
-    Done(String),
+    /// Done: the reply for the thread.
+    Done(Reply),
     /// The person was asked to connect GitHub first; the line says so.
     Connecting(String),
     /// The person alone was told why not.
@@ -216,7 +216,12 @@ impl People {
     }
 
     async fn tell(&self, channel: &str, user: &str, thread: &str, text: &str) {
-        let message = messages::line(text);
+        self.tell_reply(channel, user, thread, &text.into()).await;
+    }
+
+    /// Tells one person alone, with where the reply leads.
+    async fn tell_reply(&self, channel: &str, user: &str, thread: &str, reply: &Reply) {
+        let message = messages::reply(reply);
         let _ = self
             .slack
             .tell_one(
@@ -229,8 +234,8 @@ impl People {
             .await;
     }
 
-    async fn say(&self, channel: &str, thread: &str, text: &str) {
-        let message = messages::line(text);
+    async fn say(&self, channel: &str, thread: &str, reply: &Reply) {
+        let message = messages::reply(reply);
         let _ = self
             .slack
             .post(&Post {
@@ -288,13 +293,17 @@ impl People {
                 return Acted::Told;
             }
         };
-        self.tell(
+        self.tell_reply(
             channel,
             user,
             thread,
-            &format!(
-                "To act in your name, connect GitHub once: open {} and enter {}. I then carry this out as you.",
-                started.page, started.code
+            &Reply::to(
+                format!(
+                    "To act in your name, connect GitHub once: open {} and enter {}. I then carry this out as you.",
+                    started.page, started.code
+                ),
+                "Connect GitHub",
+                started.page.clone(),
             ),
         )
         .await;
@@ -337,14 +346,15 @@ impl People {
 
     /// Carries a request out as the person. The line for the thread, or why
     /// not, for the person alone.
-    async fn carry(&self, sign_in: &SignIn, request: &Request) -> Result<String, String> {
+    async fn carry(&self, sign_in: &SignIn, request: &Request) -> Result<Reply, String> {
         let login = Login::parse(&sign_in.login).map_err(|e| format!("your login: {e}"))?;
         let token = sign_in.token.as_str();
         if let Request::Approve { change } = request {
             self.hands.approve(token, *change).await?;
             return Ok(format!(
                 "{login} approved #{change}. It counts where the charter names {login} for it."
-            ));
+            )
+            .into());
         }
         let record = self.hands.record(token).await?;
         let refused = |e: anyhow::Error| format!("I did not act in your name: {e}");
@@ -394,15 +404,20 @@ impl People {
                     .map(|m| m.iter().map(ToString::to_string).collect())
                     .unwrap_or_default();
                 let number = self.hands.accept(token, &w, &team).await?;
-                return Ok(format!("{login} accepted {w}: #{number} merged."));
+                return Ok(format!("{login} accepted {w}: #{number} merged.").into());
             }
             Request::Run { .. } | Request::Approve { .. } => {
                 return Err("That is not done in a person's name.".into());
             }
         };
         let (number, url) = self.hands.open(token, &change).await?;
+        // Each reply about the pull request opens it from a button.
+        let about = |text: String| Reply::to(text, "Open on GitHub", url.as_str());
         if !merge {
-            return Ok(format!("{login} opened #{number}, {}: {url}", change.title));
+            return Ok(about(format!(
+                "{login} opened #{number}, {}.",
+                change.title
+            )));
         }
         // An answer, a hold and a release are the person's to merge once
         // the gate has passed them.
@@ -411,20 +426,23 @@ impl People {
             if let Ok(standing) = self.keeper.standing(number).await {
                 if standing.gate == "passed" {
                     self.hands.merge(token, number).await?;
-                    return Ok(format!("{login}: {}, #{number}, merged.", change.title));
+                    return Ok(about(format!(
+                        "{login}: {}, #{number}, merged.",
+                        change.title
+                    )));
                 }
                 if standing.gate != "pending" {
-                    return Ok(format!(
-                        "{login} opened #{number}, {}: {url}. The gate: {}",
+                    return Ok(about(format!(
+                        "{login} opened #{number}, {}. The gate: {}",
                         change.title, standing.gate
-                    ));
+                    )));
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                return Ok(format!(
-                    "{login} opened #{number}, {}: {url}. It waits for the gate; merge it there once it passes.",
+                return Ok(about(format!(
+                    "{login} opened #{number}, {}. It waits for the gate; merge it there once it passes.",
                     change.title
-                ));
+                )));
             }
             tokio::time::sleep(Duration::from_secs(5).min(self.patience)).await;
         }
@@ -435,13 +453,14 @@ impl ActsForPeople for People {
     fn act<'a>(
         &'a self,
         taken: Taken<'a>,
-    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send + 'a>> {
         Box::pin(async move {
             match self
                 .act_for(taken.user, taken.channel, taken.thread, taken.request)
                 .await
             {
-                Acted::Done(line) | Acted::Connecting(line) => Some(line),
+                Acted::Done(reply) => Some(reply),
+                Acted::Connecting(line) => Some(line.into()),
                 Acted::Told => None,
             }
         })
@@ -688,6 +707,11 @@ mod tests {
             .unwrap();
         assert!(
             last["text"].as_str().unwrap().starts_with("alice: "),
+            "{last}"
+        );
+        // The merged pull request opens from a button beside the line.
+        assert_eq!(
+            last["blocks"][0]["accessory"]["url"], "https://github.com/example/record/pull/40",
             "{last}"
         );
         assert_eq!(last["thread_ts"], "1700000000.000100");

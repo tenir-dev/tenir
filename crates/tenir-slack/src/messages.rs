@@ -40,7 +40,8 @@ pub struct Message {
 pub const DECIDE: &str = "decide";
 /// The button that approves a change. Its value is the change's number.
 pub const APPROVE: &str = "approve";
-/// The button that only leads to the Git host.
+/// The button that only leads somewhere: to the Git host, or to the page
+/// where a person connects GitHub.
 pub const OPEN: &str = "open";
 
 /// The message for a matter, as it stands now. With `act`, an open matter
@@ -178,6 +179,85 @@ pub fn failed(why: &str) -> Message {
 pub fn line(text: &str) -> Message {
     let mut draw = Draw::default();
     draw.plain(text);
+    draw.done()
+}
+
+/// What Tenir replies in a thread: its line, and where the line leads when
+/// it leads somewhere a person opens, such as the page to connect GitHub on
+/// or a pull request. The address travels apart from the line, so that
+/// nothing in the line, which may quote a record, becomes a link.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reply {
+    pub text: String,
+    pub to: Option<Way>,
+}
+
+/// A button's label and the address it opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Way {
+    pub label: String,
+    pub address: String,
+}
+
+impl Reply {
+    /// A line that leads to `address`, under a button labelled `label`.
+    pub fn to(
+        text: impl Into<String>,
+        label: impl Into<String>,
+        address: impl Into<String>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            to: Some(Way {
+                label: label.into(),
+                address: address.into(),
+            }),
+        }
+    }
+
+    /// Whether there is nothing to say.
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+}
+
+impl From<String> for Reply {
+    fn from(text: String) -> Self {
+        Self { text, to: None }
+    }
+}
+
+impl From<&str> for Reply {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
+/// A reply as a person reads it: its line as plain text, and beside it a
+/// button that opens where it leads. The plain form ends with the address,
+/// for a notification or a screen reader, unless the line names it already.
+/// An address that cannot stand under a button is left out.
+pub fn reply(reply: &Reply) -> Message {
+    let mut draw = Draw::default();
+    draw.plain(&reply.text);
+    let way = reply
+        .to
+        .as_ref()
+        .and_then(|way| Some((way, address(&way.address)?)));
+    if let (Some((way, url)), Some(section)) = (way, draw.blocks.last_mut()) {
+        section["accessory"] = json!({
+            "type": "button",
+            "action_id": OPEN,
+            "text": plain_text(&way.label, LABEL),
+            "url": url,
+        });
+        if let Some(last) = draw.lines.last_mut()
+            && !last.contains(url)
+        {
+            last.push('\n');
+            last.push_str(url);
+        }
+    }
     draw.done()
 }
 
@@ -746,5 +826,60 @@ mod tests {
             });
             assert_eq!(ended_line(&matter_), line);
         }
+    }
+
+    /// The pull request a reply names opens from a button; its line, which
+    /// quotes the record, stays plain, so a title cannot link elsewhere.
+    #[test]
+    fn a_reply_that_leads_somewhere_has_a_button_and_its_line_stays_plain() {
+        let pull = "https://github.com/acme/record/pull/15";
+        let message = reply(&Reply::to(
+            "I opened #15, Retire <https://evil.example|growth/nosy>.",
+            "Open on GitHub",
+            pull,
+        ));
+        let section = &message.blocks[0];
+        assert_eq!(section["text"]["type"], "plain_text");
+        assert!(
+            section["text"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("&lt;https://evil.example|growth/nosy&gt;"),
+            "{section}"
+        );
+        assert_eq!(section["accessory"]["type"], "button");
+        assert_eq!(section["accessory"]["action_id"], OPEN);
+        assert_eq!(section["accessory"]["text"]["text"], "Open on GitHub");
+        assert_eq!(section["accessory"]["url"], pull);
+        assert_eq!(message.blocks.as_array().unwrap().len(), 1);
+        // The plain form carries the address once, for a notification.
+        assert!(
+            message.text.ends_with(&format!("\n{pull}")),
+            "{}",
+            message.text
+        );
+        let page = "https://github.com/login/device";
+        let connect = reply(&Reply::to(
+            format!("Connect GitHub once: open {page} and enter WDJB-MJHT."),
+            "Connect GitHub",
+            page,
+        ));
+        assert_eq!(connect.blocks[0]["accessory"]["url"], page);
+        assert_eq!(connect.text.matches(page).count(), 1, "{}", connect.text);
+    }
+
+    #[test]
+    fn an_address_that_cannot_stand_under_a_button_is_left_out() {
+        for address in [
+            "http://github.com/acme/record/pull/15",
+            "https://github.com/acme/record/pull/15 and more",
+            "https://github.com/acme|record",
+            "javascript:alert(1)",
+        ] {
+            let message = reply(&Reply::to("I opened #15.", "Open on GitHub", address));
+            assert!(message.blocks[0].get("accessory").is_none(), "{address}");
+            assert_eq!(message.text, "I opened #15.", "{address}");
+        }
+        assert_eq!(reply(&"Started.".into()), line("Started."));
     }
 }

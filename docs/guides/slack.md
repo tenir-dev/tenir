@@ -59,6 +59,8 @@ Once the change is merged, Tenir renders its Slack process and its agent, and a 
 - **It starts a run** of an accepted workload when someone asks, and says in the thread how it ended.
 - **It prepares a change**, a new version or a retirement, as its own pull request. The gate judges it, and a person the charter names approves it on GitHub. A correction asked for in the same thread updates the same pull request. Tenir says in the thread what the gate said and whether it merged.
 
+A reply that leads somewhere, to a pull request or to the page where a person connects GitHub, carries a button beside it that opens the address.
+
 What needs a person's own name, such as declaring a workload, approving a change, answering a decision, or holding Tenir, it does not do by default. It names the command or the place on GitHub instead.
 
 ## Acting in a person's own name

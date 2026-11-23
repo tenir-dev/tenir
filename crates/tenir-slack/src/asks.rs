@@ -21,7 +21,7 @@ use crate::api::{Post, Slack};
 use crate::keeper::{Keeper, KeeperError, Prepare};
 use crate::ledger::{Follow, Followed, Ledger};
 use crate::mention::{Asks, Taken};
-use crate::messages;
+use crate::messages::{self, Reply};
 
 /// How long a run is followed, in seconds.
 const RUN_FOR: i64 = 6 * 60 * 60;
@@ -31,12 +31,12 @@ const CHANGE_FOR: i64 = 14 * 24 * 60 * 60;
 /// Carries out in a person's name what needs it. Where the charter lets
 /// Slack act for people, the Slack process has one.
 pub trait ActsForPeople: Send + Sync {
-    /// The line for the thread, or nothing when the person alone was told
+    /// The reply for the thread, or nothing when the person alone was told
     /// why not.
     fn act<'a>(
         &'a self,
         taken: Taken<'a>,
-    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send + 'a>>;
 }
 
 /// What asks are carried out with.
@@ -62,7 +62,7 @@ impl Desk {
             .push(follow);
     }
 
-    async fn take_here(&self, taken: Taken<'_>) -> String {
+    async fn take_here(&self, taken: Taken<'_>) -> Reply {
         let in_their_name = taken.act_for_people && self.people.is_some();
         match taken.request {
             Request::Run { workload } => match self.keeper.start_run(workload).await {
@@ -75,10 +75,10 @@ impl Desk {
                         },
                         "started",
                     );
-                    format!("I started the run {job} of {workload}. I say here how it ends.")
+                    format!("I started the run {job} of {workload}. I say here how it ends.").into()
                 }
-                Err(KeeperError::Refused(why)) => format!("I did not start a run: {why}"),
-                Err(e) => format!("I could not start a run: {e}"),
+                Err(KeeperError::Refused(why)) => format!("I did not start a run: {why}").into(),
+                Err(e) => format!("I could not start a run: {e}").into(),
             },
             Request::NewVersion { .. } | Request::Retire { .. } if !in_their_name => {
                 let asked = Prepare {
@@ -88,10 +88,6 @@ impl Desk {
                 };
                 match self.keeper.prepare(&asked).await {
                     Ok(prepared) => {
-                        let link = prepared
-                            .url
-                            .as_deref()
-                            .map_or(String::new(), |url| format!(": {url}"));
                         self.follow(
                             &taken,
                             Followed::Change {
@@ -100,27 +96,31 @@ impl Desk {
                             },
                             "opened",
                         );
-                        if prepared.updated {
+                        let text = if prepared.updated {
                             format!(
-                                "I updated #{}, {}, with the correction{link}",
+                                "I updated #{}, {}, with the correction.",
                                 prepared.number, prepared.title
                             )
                         } else {
                             format!(
-                                "I opened #{}, {}{link}. The gate judges it, and a person the charter names approves it on GitHub. I say here how it goes.",
+                                "I opened #{}, {}. The gate judges it, and a person the charter names approves it on GitHub. I say here how it goes.",
                                 prepared.number, prepared.title
                             )
+                        };
+                        match prepared.url {
+                            Some(url) => Reply::to(text, "Open on GitHub", url),
+                            None => text.into(),
                         }
                     }
-                    Err(KeeperError::Refused(why)) => format!("I did not prepare it: {why}"),
-                    Err(e) => format!("I could not prepare it: {e}"),
+                    Err(KeeperError::Refused(why)) => format!("I did not prepare it: {why}").into(),
+                    Err(e) => format!("I could not prepare it: {e}").into(),
                 }
             }
             _ if in_their_name => match &self.people {
                 Some(people) => people.act(taken).await.unwrap_or_default(),
-                None => unreachable_line(),
+                None => unreachable_line().into(),
             },
-            request => by_hand(request),
+            request => by_hand(request).into(),
         }
     }
 }
@@ -156,7 +156,7 @@ fn by_hand(request: &Request) -> String {
 }
 
 impl Asks for Desk {
-    fn take<'a>(&'a self, taken: Taken<'a>) -> Pin<Box<dyn Future<Output = String> + Send + 'a>> {
+    fn take<'a>(&'a self, taken: Taken<'a>) -> Pin<Box<dyn Future<Output = Reply> + Send + 'a>> {
         Box::pin(self.take_here(taken))
     }
 }
@@ -307,6 +307,7 @@ mod tests {
         assert_eq!(
             said,
             "I started the run release-notes-manual-1 of growth/release-notes. I say here how it ends."
+                .into()
         );
 
         let slack_server = MockServer::start().await;
@@ -374,6 +375,7 @@ mod tests {
         assert_eq!(
             desk.take(taken(&request, false)).await,
             "I did not start a run: growth/release-notes has a run under way, release-notes-1; its runs do not overlap"
+                .into()
         );
         assert!(desk.inbox.lock().unwrap().is_empty());
     }
@@ -412,10 +414,17 @@ mod tests {
         };
         let said = desk.take(taken(&request, false)).await;
         assert!(
-            said.starts_with(
-                "I opened #31, Retire growth/triage: https://github.com/example/record/pull/31."
-            ),
-            "{said}"
+            said.text
+                .starts_with("I opened #31, Retire growth/triage. The gate judges it"),
+            "{said:?}"
+        );
+        // The pull request opens from a button beside the line.
+        assert_eq!(
+            said.to,
+            Some(messages::Way {
+                label: "Open on GitHub".into(),
+                address: "https://github.com/example/record/pull/31".into(),
+            })
         );
         let sent: Value =
             serde_json::from_slice(&keeper.received_requests().await.unwrap()[0].body).unwrap();
@@ -479,6 +488,7 @@ mod tests {
         assert_eq!(
             said,
             "An answer is its owner's own. Answer on GitHub, or run: tenir decide 20261120t070003-notes-memory raise\nOps have not let Slack act in a person's name on this cluster."
+                .into()
         );
         let declare = Request::Declare {
             image: "ghcr.io/acme/x:1".into(),
@@ -488,6 +498,7 @@ mod tests {
         assert!(
             desk.take(taken(&declare, false))
                 .await
+                .text
                 .contains("tenir declare ghcr.io/acme/x:1 --team growth --name x")
         );
         assert!(keeper.received_requests().await.unwrap().is_empty());
