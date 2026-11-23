@@ -79,6 +79,71 @@ The links between Tenir's own parts. Every link that leaves Tenir, to GitHub, th
 
 Tenir is one Rust workspace. The charter's verdict is reached in one place, the generated tree is rendered in one place, and each outside system is reached through an adapter of its own ([decision record 0006](../adr/0006-outside-systems-through-adapters.md)).
 
+The diagram and the list below it are generated from the workspace's manifests, and a test fails when they differ; [testing](../contributing/testing.md#generated-files) says how to write them again. An arrow points from a crate to one it depends on. An arrow that another path already implies is left out, and so are dev-dependencies, which only tests use. A box with double sides is a crate that builds a binary.
+
+<!-- The crate diagram starts here. TENIR_UPDATE_CRATES=1 cargo test -p tenir --test crates writes it. -->
+
+```mermaid
+flowchart TB
+  accTitle: The crates
+  accDescr: Generated from the workspace's manifests. tenir depends on tenir-api and tenir-keeper. tenir-api depends on tenir-githost. tenir-charter depends on tenir-record. tenir-cluster depends on tenir-record. tenir-engine depends on tenir-secrets. tenir-githost depends on tenir-record. tenir-keeper depends on tenir-ax, tenir-cluster, tenir-engine, tenir-githost, tenir-oci, tenir-packs and tenir-substrate. tenir-packs depends on tenir-charter. tenir-suite depends on tenir-keeper.
+
+  tenir[[tenir]]
+  tenir_api[tenir-api]
+  tenir_ax[tenir-ax]
+  tenir_charter[tenir-charter]
+  tenir_cluster[tenir-cluster]
+  tenir_engine[tenir-engine]
+  tenir_githost[tenir-githost]
+  tenir_keeper[tenir-keeper]
+  tenir_oci[tenir-oci]
+  tenir_packs[tenir-packs]
+  tenir_record[tenir-record]
+  tenir_secrets[tenir-secrets]
+  tenir_substrate[tenir-substrate]
+  tenir_suite[[tenir-suite]]
+
+  tenir --> tenir_api
+  tenir --> tenir_keeper
+  tenir_api --> tenir_githost
+  tenir_charter --> tenir_record
+  tenir_cluster --> tenir_record
+  tenir_engine --> tenir_secrets
+  tenir_githost --> tenir_record
+  tenir_keeper --> tenir_ax
+  tenir_keeper --> tenir_cluster
+  tenir_keeper --> tenir_engine
+  tenir_keeper --> tenir_githost
+  tenir_keeper --> tenir_oci
+  tenir_keeper --> tenir_packs
+  tenir_keeper --> tenir_substrate
+  tenir_packs --> tenir_charter
+  tenir_suite --> tenir_keeper
+```
+
+Every direct dependency between the workspace's crates, the ones the diagram leaves out included:
+
+| Crate | Depends on |
+| --- | --- |
+| `tenir` | `tenir-api`, `tenir-ax`, `tenir-charter`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-oci`, `tenir-packs`, `tenir-record` |
+| `tenir-api` | `tenir-githost`, `tenir-record` |
+| `tenir-ax` | No other crate of the workspace |
+| `tenir-charter` | `tenir-record` |
+| `tenir-cluster` | `tenir-record` |
+| `tenir-engine` | `tenir-secrets` |
+| `tenir-githost` | `tenir-record` |
+| `tenir-keeper` | `tenir-ax`, `tenir-charter`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-oci`, `tenir-packs`, `tenir-record`, `tenir-secrets`, `tenir-substrate` |
+| `tenir-oci` | No other crate of the workspace |
+| `tenir-packs` | `tenir-charter`, `tenir-record` |
+| `tenir-record` | No other crate of the workspace |
+| `tenir-secrets` | No other crate of the workspace |
+| `tenir-substrate` | No other crate of the workspace |
+| `tenir-suite` | `tenir-ax`, `tenir-charter`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-packs`, `tenir-record`, `tenir-secrets` |
+
+<!-- The crate diagram ends here. -->
+
+What each crate holds:
+
 | Crate | What it holds |
 | --- | --- |
 | `tenir` | The `tenir` binary: every command, including the entry points of the keeper, the run driver and the engine job, which run inside the cluster, and of the Jobs that create a Secret and restart a Deployment. |
