@@ -4,6 +4,18 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-11-23
+
+### Fixed
+
+- `tenir install` gives the keeper its own image, which its Jobs run too, whatever `--image` names, and with the new `--kind-cluster` and `--registry-endpoint` the kind cluster's name and the address at which pods reach the kind registry. Before, the keeper fell back to the release's image, and on kind it lacked both settings.
+- The acceptance run fails when either of the gate's proofs fails, checks its logs with the secret filter, and can load the images from the `pack-export` workflow's artifact on a machine that cannot read Tenir's registry.
+
+### Changed
+
+- Agent Substrate's installer image is built on Go 1.27.4 and Alpine 3.24, and the pack pins its new digest. Tenir's own image is built on Alpine 3.24.
+- Dependencies: base64 0.23.1, clap 4.6.8, jiff 1.0.1, regex 1.13.2 and serde-saphyr 2.2.0, and newer pinned GitHub Actions.
+
 ## [0.4.1] - 2026-11-23
 
 The first release from this repository. Tenir was developed privately before; its earlier releases are not part of this repository's history, and version numbers carry on from them. Version 0.4.0 was tagged during that time and never published; 0.4.1 replaces it.
@@ -18,5 +30,6 @@ The first release from this repository. Tenir was developed privately before; it
 
 See the [security model](docs/security-model.md) for what this release does not protect against.
 
-[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/tenir-dev/tenir/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/tenir-dev/tenir/releases/tag/v0.4.1
