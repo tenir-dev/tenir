@@ -29,6 +29,7 @@ fn inputs(gitops_present: bool) -> Inputs {
         gitops_present,
         today: None,
         also: Vec::new(),
+        registry_endpoints: Vec::new(),
     }
 }
 
@@ -452,4 +453,38 @@ fn a_pack_ops_set_the_keeper_up_to_carry_is_planned_with_the_others() {
         .unwrap();
     assert_eq!(extra.phase, Phase::Install);
     assert_eq!(extra.component.reason, "Ops set the keeper up to carry it.");
+}
+
+#[test]
+fn tenir_itself_keeps_the_keeper_s_kind_settings() {
+    // Once the record holds Tenir's own component, the keeper renders its
+    // Deployment: the kind cluster and the registry endpoints it was
+    // installed with stay in its settings.
+    let packs = Index::builtin().unwrap();
+    let mut keeping = inputs(true);
+    keeping.also = vec!["tenir".into()];
+    keeping.registry_endpoints = vec![
+        "localhost:5001=http://kind-registry:5000".into(),
+        "registry.lab=https://registry.lab.internal".into(),
+    ];
+    let plan = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &keeping,
+    );
+    let tenir = plan
+        .components
+        .iter()
+        .find(|c| c.component.name.as_str() == "tenir")
+        .expect("Tenir in the plan");
+    let parameters = &tenir.component.parameters;
+    assert_eq!(parameters["kindCluster"], Parameter::Text("lab".into()));
+    assert_eq!(
+        parameters["registryEndpoints"],
+        Parameter::Text(
+            "localhost:5001=http://kind-registry:5000,registry.lab=https://registry.lab.internal"
+                .into()
+        )
+    );
 }

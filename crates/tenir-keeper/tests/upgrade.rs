@@ -322,6 +322,7 @@ fn keeper_on(dir: &TempDir, passing: &str, files: Files) -> Upgrading {
         gitops_present: true,
         today: None,
         also: Vec::new(),
+        registry_endpoints: Vec::new(),
     };
     keeper
         .with(Applies, Passes, inputs)

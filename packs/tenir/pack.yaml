@@ -36,6 +36,19 @@ parameters:
   - name: engineModelPorts
     default: "443"
     change: { class: reach, undo: revert }
+  # The cluster's name in kind, on kind; empty elsewhere. Agent Substrate's
+  # installer needs it there.
+  - name: kindCluster
+    from: keeper.kindCluster
+    default: ""
+    change: { class: platform-upgrade, undo: revert }
+  # Where the keeper and its Jobs reach a registry other than by its own name,
+  # as <registry>=http://<host> or <registry>=https://<host>, separated by
+  # commas: on kind, localhost:5001=http://kind-registry:5000. Empty for none.
+  - name: registryEndpoints
+    from: keeper.registryEndpoints
+    default: ""
+    change: { class: reach, undo: revert }
   - name: gitopsEngine
     default: argo-cd
     change: { class: platform-swap, undo: revert }

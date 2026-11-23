@@ -310,6 +310,7 @@ data:
   TENIR_CLUSTER: lab
   TENIR_GITOPS: argo-cd
   TENIR_GIT_HOST: github
+  TENIR_KEEPER_IMAGE: ghcr.io/tenir-dev/tenir:0.4.1
   TENIR_REPOSITORY: https://github.com/acme/record.git
 kind: ConfigMap
 metadata:

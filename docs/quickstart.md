@@ -2,7 +2,7 @@
 
 This page takes you from an empty kind cluster on your own machine to an agent that Tenir runs and keeps: a task in a gVisor sandbox, with its scenario proven. It is for someone trying Tenir for the first time, and it explains each step as it goes; the [concepts](concepts.md) page has the words in one place.
 
-> **Before you start: what works today.** Tenir has not published a release from this repository yet, and nobody has followed this page end to end on a clean machine. Tenir's own suite runs each stage on a kind cluster, but with the keeper in the suite's own process, not inside the cluster as this page installs it. On kind, the keeper inside the cluster lacks two settings it needs, so the page cannot be finished there yet. [What this quickstart does not show](#what-this-quickstart-does-not-show) lists the gaps.
+> **Before you start: what works today.** Nobody has followed this page end to end on a clean machine yet. Tenir's own suite runs each stage on a kind cluster, but with the keeper in the suite's own process, not inside the cluster as this page installs it. [What this quickstart does not show](#what-this-quickstart-does-not-show) lists the gaps.
 
 ## What you need
 
@@ -119,8 +119,11 @@ Every change to the record is a pull request, and the gate, the check `tenir/ver
 
 `tenir install` prints the bootstrap manifests: Argo CD, because the cluster has no GitOps engine, the keeper, and placeholders for the Secrets it expects. They are the only objects you apply by hand. Apply them twice, server-side as Argo CD's manifests need: the first pass creates Argo CD's resource definitions, and ends with errors for Argo CD's projects and applications, which the second pass creates.
 
+On kind, the keeper also needs the kind cluster's name, for Agent Substrate's installer, and the address at which pods reach the kind registry, which the cluster's nodes and the keeper know by different names:
+
 ```bash
-tenir install --cluster lab --repository https://github.com/acme/record.git > install.yaml
+tenir install --cluster lab --repository https://github.com/acme/record.git \
+  --kind-cluster lab --registry-endpoint localhost:5001=http://kind-registry:5000 > install.yaml
 kubectl --context kind-lab apply --server-side --force-conflicts -f install.yaml
 kubectl --context kind-lab wait --for=condition=Established --timeout=2m \
   crd/applications.argoproj.io crd/appprojects.argoproj.io
@@ -263,12 +266,7 @@ The registry container `kind-registry` stays, because other kind clusters may sh
 
 ## What this quickstart does not show
 
-What does not work yet on this path:
-
-- **No published release.** `tenir install` names this release's image of the keeper, and Tenir has not published a release from this repository yet. Until it does, there is no image for the keeper's Deployment to pull, and the gate's workflow has no image to judge with.
-- **The keeper inside a kind cluster.** `tenir keeper` takes `--kind-cluster` and `--registry-endpoint` (`localhost:5001=http://kind-registry:5000`) for kind, but the Deployment that `tenir install` prints and the record renders sets neither. Without the first, Agent Substrate's installer does not use its kind settings; without the second, the keeper and its Jobs cannot reach the kind registry at `localhost:5001` from inside the cluster, so it cannot read the sample image or push its wrapped copy. Tenir's suite gives both settings to the keeper it runs in its own process.
-
-What this page leaves out, even once it runs:
+What this page leaves out:
 
 - **A real cluster.** One kind node, on one architecture, with an open local registry and Agent Substrate's own snapshot store. A cluster with private registries, GCS snapshot storage or more than one node is not shown. Snapshot storage on S3 is not supported yet.
 - **A model.** Without the engine's model Secret, the keeper runs no engine: it drafts from what it measures and from the image's labels, and explains nothing in words of its own.

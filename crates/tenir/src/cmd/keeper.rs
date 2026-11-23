@@ -208,6 +208,11 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
             today: Some(jiff::Timestamp::now().strftime("%Y-%m-%d").to_string()),
             // The keeper carries Tenir itself, as one more component.
             also: vec!["tenir".into()],
+            registry_endpoints: args
+                .registry_endpoint
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         };
         let checks = PlatformChecks::new(KubeProbe {
             reader: reader.clone(),

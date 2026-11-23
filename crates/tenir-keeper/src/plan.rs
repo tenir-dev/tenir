@@ -44,6 +44,9 @@ pub struct Inputs {
     /// Packs the platform carries besides those its workloads need, by
     /// name, as ops set the keeper up.
     pub also: Vec<String>,
+    /// Where the keeper and its Jobs reach a registry other than by its own
+    /// name, as `<registry>=http://<host>` or `<registry>=https://<host>`.
+    pub registry_endpoints: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -163,13 +166,25 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     for name in &inputs.also {
         // Tenir itself runs with the keeper's own image and record.
         let parameters = if name == "tenir" {
-            BTreeMap::from([
+            let mut tenir = BTreeMap::from([
                 ("image".to_owned(), text(&inputs.keeper_image)),
                 (
                     "recordRepository".to_owned(),
                     text(&inputs.record_repository),
                 ),
-            ])
+            ]);
+            // The keeper's own settings, so that its Deployment keeps them
+            // once the record holds it.
+            if let Some(kind) = &inputs.kind_cluster {
+                tenir.insert("kindCluster".into(), text(kind));
+            }
+            if !inputs.registry_endpoints.is_empty() {
+                tenir.insert(
+                    "registryEndpoints".into(),
+                    text(&inputs.registry_endpoints.join(",")),
+                );
+            }
+            tenir
         } else {
             BTreeMap::new()
         };
