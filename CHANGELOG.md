@@ -4,6 +4,8 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-11-23
+
 ### Fixed
 
 - When the default branch moves while a pull request of Tenir's waits, as releasing a hold does, the keeper builds the pull request again on the branch's head, and it waits for its approvals again. Before, the gate failed it for good: the change named a start that was no longer the default branch's head.
@@ -37,6 +39,7 @@ The first release from this repository. Tenir was developed privately before; it
 
 See the [security model](docs/security-model.md) for what this release does not protect against.
 
-[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/tenir-dev/tenir/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/tenir-dev/tenir/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/tenir-dev/tenir/releases/tag/v0.4.1
