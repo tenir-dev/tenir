@@ -4,12 +4,12 @@ This page shows the parts Tenir is made of, how they talk to each other, and the
 
 ## Level 1: Tenir's parts
 
-A part is one of Tenir's runnable units: a process or a Job, with the place it runs. The diagram shows the parts and the links between them. A person drives the `tenir` command line; the keeper does the work in the cluster and starts the Jobs that need a credential or a sandbox; the gate judges every pull request; the record repository holds everything they share.
+A part is one of Tenir's runnable units: a process or a Job, with the place it runs. The diagram shows the parts and the links between them. A person drives the `tenir` command line; the keeper does the work in the cluster and starts the Jobs that need a credential or a sandbox; the gate judges every pull request; the record repository holds everything they share. Where the charter names a Slack channel, the Slack process and the agent let people ask Tenir there.
 
 ```mermaid
 flowchart TB
   accTitle: Tenir's parts
-  accDescr: Tenir's parts and the links between them. A person gives commands to the tenir command line, which opens pull requests, approves and merges on the record repository, and asks the keeper for status and runs. The gate reads each pull request on the record repository and posts tenir/verify. The keeper opens and merges its own pull requests on the record repository. It starts wrap Jobs and reads their log, starts trials and reads their result, starts engine jobs, which fetch their evidence from it and hand back their answer, and starts runs on demand and reads every run's result.
+  accDescr: Tenir's parts and the links between them. A person gives commands to the tenir command line, which opens pull requests, approves and merges on the record repository, and asks the keeper for status and runs. The gate reads each pull request on the record repository and posts tenir/verify. The keeper opens and merges its own pull requests on the record repository. It starts wrap Jobs and reads their log, starts trials and reads their result, starts engine jobs, which fetch their evidence from it and hand back their answer, and starts runs on demand and reads every run's result. Where the charter names a Slack channel, a person mentions Tenir there; the Slack process reads the keeper's matters, asks it for runs and changes, hands a thread to the agent, and opens a person's pull requests in their own name where the charter lets it; the agent asks the keeper its read-only questions.
 
   person([ops or a team member])
   cli[tenir CLI]
@@ -20,6 +20,8 @@ flowchart TB
   trial[trial]
   engine[engine job]
   driver[run driver]
+  slack[Slack process]
+  agent[agent]
 
   person -->|commands| cli
   cli -->|pull requests, approvals, merges| record
@@ -31,6 +33,11 @@ flowchart TB
   keeper -->|starts| engine
   engine -->|evidence and answer| keeper
   keeper -->|starts runs on demand, reads results| driver
+  person -->|mentions, in Slack| slack
+  slack -->|matters, runs, prepared changes| keeper
+  slack -->|a thread to answer| agent
+  agent -->|read-only questions| keeper
+  slack -->|pull requests in a person's name| record
 ```
 
 Rounded ends are a person, plain boxes are Tenir's parts, and the cylinder is stored state; every arrow is a call Tenir's code makes ([key](../architecture.md#the-diagrams)). A scheduled run is started by its CronJob, which Kubernetes runs, not by the keeper.
@@ -45,8 +52,10 @@ Rounded ends are a person, plain boxes are Tenir's parts, and the cylinder is st
 | **Run driver** | One Job per run, in `tenir-runs-<team>` | Creates the run's AX task, follows it to its end, deletes it and writes the result onto its own Job. It needs AX and Agent Substrate, not the keeper. |
 | **Trial** | One Job, in `tenir-system` | The run driver, running a declared image once, before anyone accepts it, under the charter's draft allocation and with no credential. |
 | **Wrap Job** | One Job per image, in `tenir-system` | Appends AX's runner to an owner's image and pushes the result to the charter's registry. |
+| **Slack process** | One Deployment, `tenir-slack`, in `tenir-system`, once the charter names a Slack channel | Keeps one message for each of the keeper's matters in the charter's channels, answers a mention through the agent, and asks the keeper for a run or a change that someone asks for. Where the charter lets it, it opens a person's pull requests in their own name. It has no Kubernetes rights. |
+| **Agent** | One Deployment, `tenir-agent`, in `tenir-system`, beside the Slack process | Answers a question from Slack with a model. It reads what the keeper sees through the keeper's read-only endpoints, after the secret filter, and changes nothing. It has no Kubernetes rights. |
 
-Tenir's own code runs in a cluster from one image: the same `tenir` image is the keeper, the run driver of every run and trial, the engine job, the wrap Job, AX's database password Job and the credential provider's restart Job.
+Tenir's own code runs in a cluster from one image: the same `tenir` image is the keeper, the run driver of every run and trial, the engine job, the wrap Job, the Slack process, the agent, the Job that makes their tokens, AX's database password Job and the credential provider's restart Job.
 
 ### How the parts talk
 
@@ -60,6 +69,9 @@ The links between Tenir's own parts. Every link that leaves Tenir, to GitHub, th
 | Wrap Job | Keeper | Prints its result in its pod's log, which the keeper reads | |
 | Run driver, trial | Keeper | Write the result onto their own Job, which the keeper reads on its next tick | `tenir-run-driver` of the team; `tenir-trial` |
 | Engine job | Keeper, port 8081 | Fetches its evidence and posts its answer | A token valid for that job only |
+| Slack process | Keeper, port 8080 | Reads the matters and a workload's runs, starts a run, prepares a change and follows it | The Slack process's token, in the Secret `tenir-slack-keeper`, for what it prepares |
+| Slack process | Agent, port 8090 | Hands it a mention's thread, and gets back the answer | The token in the Secret `tenir-agent-door` |
+| Agent | Keeper, port 8081 | Asks its read-only questions | The agent's token, in the Secret `tenir-agent` |
 
 ### The keeper's endpoints
 
@@ -71,7 +83,10 @@ The links between Tenir's own parts. Every link that leaves Tenir, to GitHub, th
 | 8080 | `/workloads`, `/workloads/<team>/<name>` | Workloads with their cards, states and decisions; one workload with its recent runs |
 | 8080 | `/platform`, `/decisions`, `/changelog`, `/changes` | The components and what the charter's pins hold back, open decisions, recent changelog entries, and every open pull request on the record with its gate |
 | 8080 | `/runs/<team>/<name>` | `GET` lists the recent runs; `POST` starts one, unless a run of the workload is already going |
-| 8081 | `/engine/jobs/<id>`, `/engine/jobs/<id>/answer` | `GET` gives an engine pod its evidence; `POST` takes its answer, once, with that job's token. The port listens only when the engine is on. |
+| 8080 | `/slack/matters` | The keeper's matters, as the Slack process draws them, through the secret filter |
+| 8080 | `/slack/prepare`, `/slack/change/<number>` | `POST` prepares a change someone asked for in Slack, as Tenir's own pull request; `GET` gives that pull request's state and gate. Only with the Slack process's token. |
+| 8081 | `/engine/jobs/<id>`, `/engine/jobs/<id>/answer` | `GET` gives an engine pod its evidence; `POST` takes its answer, once, with that job's token. |
+| 8081 | `/engine/look/state`, `/engine/look/objects`, `/engine/look/events`, `/engine/look/runs`, `/engine/look/record` | The agent's read-only questions, through the secret filter, with the agent's token. The port listens only when the engine or the agent is on. |
 
 `tenir status`, `tenir run` and `tenir runs` use port 8080 through a port-forward, such as `kubectl -n tenir-system port-forward svc/tenir-keeper 8080`. No path on port 8080 asks who is calling; the [security model](../security-model.md#the-keeper-and-the-jobs-it-starts) says what that allows.
 
@@ -86,12 +101,13 @@ The diagram and the list below it are generated from the workspace's manifests, 
 ```mermaid
 flowchart TB
   accTitle: The crates
-  accDescr: Generated from the workspace's manifests. tenir depends on tenir-api and tenir-keeper. tenir-api depends on tenir-githost. tenir-charter depends on tenir-record. tenir-cluster depends on tenir-record. tenir-engine depends on tenir-secrets. tenir-githost depends on tenir-record. tenir-keeper depends on tenir-ax, tenir-cluster, tenir-engine, tenir-githost, tenir-oci, tenir-packs and tenir-substrate. tenir-packs depends on tenir-charter. tenir-suite depends on tenir-keeper.
+  accDescr: Generated from the workspace's manifests. tenir depends on tenir-keeper and tenir-slack. tenir-api depends on tenir-githost. tenir-charter depends on tenir-record. tenir-cluster depends on tenir-record. tenir-engine depends on tenir-chat and tenir-secrets. tenir-githost depends on tenir-record. tenir-keeper depends on tenir-api, tenir-ax, tenir-cluster, tenir-engine, tenir-oci, tenir-packs and tenir-substrate. tenir-packs depends on tenir-charter. tenir-slack depends on tenir-api and tenir-chat. tenir-suite depends on tenir-keeper.
 
   tenir[[tenir]]
   tenir_api[tenir-api]
   tenir_ax[tenir-ax]
   tenir_charter[tenir-charter]
+  tenir_chat[tenir-chat]
   tenir_cluster[tenir-cluster]
   tenir_engine[tenir-engine]
   tenir_githost[tenir-githost]
@@ -100,24 +116,28 @@ flowchart TB
   tenir_packs[tenir-packs]
   tenir_record[tenir-record]
   tenir_secrets[tenir-secrets]
+  tenir_slack[tenir-slack]
   tenir_substrate[tenir-substrate]
   tenir_suite[[tenir-suite]]
 
-  tenir --> tenir_api
   tenir --> tenir_keeper
+  tenir --> tenir_slack
   tenir_api --> tenir_githost
   tenir_charter --> tenir_record
   tenir_cluster --> tenir_record
+  tenir_engine --> tenir_chat
   tenir_engine --> tenir_secrets
   tenir_githost --> tenir_record
+  tenir_keeper --> tenir_api
   tenir_keeper --> tenir_ax
   tenir_keeper --> tenir_cluster
   tenir_keeper --> tenir_engine
-  tenir_keeper --> tenir_githost
   tenir_keeper --> tenir_oci
   tenir_keeper --> tenir_packs
   tenir_keeper --> tenir_substrate
   tenir_packs --> tenir_charter
+  tenir_slack --> tenir_api
+  tenir_slack --> tenir_chat
   tenir_suite --> tenir_keeper
 ```
 
@@ -125,18 +145,20 @@ Every direct dependency between the workspace's crates, the ones the diagram lea
 
 | Crate | Depends on |
 | --- | --- |
-| `tenir` | `tenir-api`, `tenir-ax`, `tenir-charter`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-oci`, `tenir-packs`, `tenir-record` |
+| `tenir` | `tenir-api`, `tenir-ax`, `tenir-charter`, `tenir-chat`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-oci`, `tenir-packs`, `tenir-record`, `tenir-slack` |
 | `tenir-api` | `tenir-githost`, `tenir-record` |
 | `tenir-ax` | No other crate of the workspace |
 | `tenir-charter` | `tenir-record` |
+| `tenir-chat` | No other crate of the workspace |
 | `tenir-cluster` | `tenir-record` |
-| `tenir-engine` | `tenir-secrets` |
+| `tenir-engine` | `tenir-chat`, `tenir-secrets` |
 | `tenir-githost` | `tenir-record` |
-| `tenir-keeper` | `tenir-ax`, `tenir-charter`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-oci`, `tenir-packs`, `tenir-record`, `tenir-secrets`, `tenir-substrate` |
+| `tenir-keeper` | `tenir-api`, `tenir-ax`, `tenir-charter`, `tenir-chat`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-oci`, `tenir-packs`, `tenir-record`, `tenir-secrets`, `tenir-substrate` |
 | `tenir-oci` | No other crate of the workspace |
 | `tenir-packs` | `tenir-charter`, `tenir-record` |
 | `tenir-record` | No other crate of the workspace |
 | `tenir-secrets` | No other crate of the workspace |
+| `tenir-slack` | `tenir-api`, `tenir-chat`, `tenir-githost`, `tenir-record` |
 | `tenir-substrate` | No other crate of the workspace |
 | `tenir-suite` | `tenir-ax`, `tenir-charter`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-packs`, `tenir-record`, `tenir-secrets` |
 
@@ -146,8 +168,8 @@ What each crate holds:
 
 | Crate | What it holds |
 | --- | --- |
-| `tenir` | The `tenir` binary: every command, including the entry points of the keeper, the run driver and the engine job, which run inside the cluster, and of the Jobs that create a Secret and restart a Deployment. |
-| `tenir-keeper` | The keeper: the tick, the planner, the step executor, adoption, trials, drafts, placement, proofs, run checks, diagnosis, repairs, decisions, notifications, its own moves, and its endpoints. The run driver's logic lives here too. |
+| `tenir` | The `tenir` binary: every command, including the entry points of the keeper, the run driver, the engine job, the Slack process and the agent, which run inside the cluster, and of the Jobs that create a Secret and restart a Deployment. |
+| `tenir-keeper` | The keeper: the tick, the planner, the step executor, adoption, trials, drafts, placement, proofs, run checks, diagnosis, repairs, decisions, notifications, the matters a channel shows, what Slack asks it to prepare, its own moves, and its endpoints, the agent's read-only ones among them. The run driver's logic lives here too. |
 | `tenir-charter` | Decides what the charter allows a change: the changes between two revisions, their classes and the verdict, what a placement must match, and the commit a change began from. The gate calls it, and so does the keeper when a card says what the gate would ask. The keeper reads a few rules from the charter itself: who is on a team, the pins, and whether the charter is held. |
 | `tenir-record` | The shape of every record file, its validation, reading a record from Git, and the JSON schemas generated from it. |
 | `tenir-packs` | The packs a release carries, preflight's judgement of a cluster against them, the worker pool's size, the only renderer of the generated tree and of `REBUILD.md`, and the gate's single judging function. |
@@ -157,7 +179,9 @@ What each crate holds:
 | `tenir-substrate` | The Agent Substrate adapter: the installer's settings, worker pools, actors' log lines and exit records, usage records, and commands run inside a task through the router. |
 | `tenir-ax` | The AX adapter: gateways, workspaces and tasks over AX's gRPC API. |
 | `tenir-oci` | Registries and images: the registry probe, image inspection, the wrap and its check, and finding newer releases. |
-| `tenir-engine` | The engine's four jobs: typed evidence in, a validated document out. |
+| `tenir-engine` | The engine's four jobs: typed evidence in, a validated document out. Also the agent's answer to a question from Slack, with tools that only read. |
+| `tenir-chat` | What the keeper, the agent and the Slack process say to each other: the matters a channel shows, a question, an answer with its sources, and a request someone makes. None of the three holds another's credential. |
+| `tenir-slack` | Tenir in Slack: the calls to Slack with the team's own app, the socket that Slack sends mentions and clicks through, Tenir's messages and their escaping, the ledger of what it posted, and what is done in a person's name. It reaches no cluster and holds no model key. |
 | `tenir-secrets` | The secret filter, built on Stakpak's detection and gitleaks' rules. |
 
 The end-to-end suite, under `suite/`, is a member of the same workspace. [Development](../contributing/development.md) says how to build and test it.

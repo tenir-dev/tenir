@@ -23,6 +23,8 @@ Each of these has limits. The [last section](#what-tenir-does-not-protect-agains
 | The keeper and the rest of the cluster | Kubernetes API calls | The keeper's service account and its roles. |
 | The sandbox and everything else | The agent's processes and its network traffic | gVisor, and Agent Substrate's egress gateway. |
 | The engine and everything else | Evidence in, a typed document out | An engine pod has no Kubernetes rights, sees only filtered text, and reaches only the keeper and HTTPS on public addresses. |
+| Slack and the cluster | Mentions and clicks in; messages and answers out | The charter's list of channels, and a Slack process with no Kubernetes rights that reaches only the keeper, the agent and HTTPS outside. What it asks the keeper to change is a pull request that the gate judges. |
+| The agent and everything else | A thread and what it read in, an answer out | An agent pod has no Kubernetes rights, reads only the keeper's read-only endpoints, behind its own token and the secret filter, and changes nothing. |
 | The cluster and the outside | Model calls, registry pulls and pushes, the hosts in each workload's reach, webhooks | Network policies, the egress gateway, and credentials that live only in Secrets. |
 
 ## Identities
@@ -32,10 +34,14 @@ Each of these has limits. The [last section](#what-tenir-does-not-protect-agains
 | **A person** | Their GitHub account. The CLI signs them in with `tenir login`, through the `tenir` GitHub App's device flow, and keeps the sign-in on their machine, readable by them alone. | Open pull requests, approve and merge, in their own name only. The CLI asks the charter first and refuses an action their crew may not take; the gate judges whatever is opened. |
 | **The `tenir` GitHub App** (Tenir's identity, the charter's `bot`) | The keeper, through its private key in the Secret `tenir-github-app`, which only the keeper's pod mounts | On the record repository only: read and write contents and pull requests, read checks, read and write Actions (to ask the gate to run again). It has no permission on workflow files, so it cannot change the gate's workflow. |
 | **The `tenir-verify` GitHub App** (the gate) | A secret of the GitHub environment `tenir-verify`, which only a workflow run from the default branch may use. It never enters the cluster. | Post check runs. Read pull requests and contents. |
+| **The team's Slack app** | The Slack process, through its bot token and app-level token in the Secret `tenir-slack` | Be told when someone mentions it or clicks its buttons, read the thread it was mentioned in, and post and change its own messages in the channels it was added to. It is sent only the messages that mention it. |
+| **A person signed in from Slack** | The Slack process's memory, until it restarts. The person connects GitHub once from Slack, through the `tenir` GitHub App's device flow. | What the CLI may do in their name, where the charter's `actForPeople` lets Slack act for people. The charter is asked first, and the gate judges the pull request. |
 | **The gate workflow's token** | GitHub Actions | Read contents, pull requests and packages. [Setting up the gate](guides/gate-setup.md) also makes every workflow's token read-only and keeps workflows from approving pull requests. |
 | **`tenir-keeper`** | The keeper's pod | See [the keeper's account](#the-keepers-account) below. |
 | **`tenir-trial`** | Trial runs in `tenir-system` | `get` and `patch` on Jobs in `tenir-system`; `list` and `get` on pods, and `get` on `pods/log`, in the worker pool's namespace. |
 | **`tenir-engine`** | Engine pods | Nothing: the account mounts no token. |
+| **`tenir-slack`**, **`tenir-agent`** | The Slack process and the agent | Nothing: the accounts mount no token. |
+| **`tenir-chat-tokens`** | The Job that makes the tokens the Slack process, the agent and the keeper know each other by | `create` on Secrets, and `get` on those three, in `tenir-system`. |
 | **The wrap Job** | Its pod in `tenir-system` | No service account token. It mounts the registry push credential. |
 | **`tenir-run-driver`** | One per team, in `tenir-runs-<team>` | `get` and `patch` on Jobs in its runs namespace; `list` and `get` on pods, and `get` on `pods/log`, in the worker pool's namespace. |
 | **`ax-server`** | AX's server | `get`, `list` and `watch` on Secrets in `ax-system` and in each team's runs namespace. A global owner of Agent Substrate. |
@@ -119,6 +125,8 @@ On a private repository, rulesets and environments need a paid GitHub plan. The 
 | Keeper | `tenir-system` | [Its account](#the-keepers-account) | Tenir's GitHub App key | Unrestricted egress. Admitted by AX. Listed at Agent Substrate's router. |
 | Engine pod | `tenir-system` | None | The model key | The keeper's port 8081, DNS, and port 443 on public addresses, plus any address ranges and ports ops add for a model on a private network |
 | Wrap Job | `tenir-system` | None | The registry push credential | Not admitted by AX |
+| Slack process | `tenir-system` | None | The Slack app's tokens; the sign-ins of people who act from Slack, in memory | The keeper's port 8080, the agent's port 8090, DNS, and port 443 on public addresses |
+| Agent | `tenir-system` | None | The agent's model key | The keeper's port 8081, DNS, and port 443 on public addresses. Only the Slack process reaches it. |
 | Trial run | `tenir-system` | `tenir-trial` | Nothing | Admitted by AX |
 | Run driver | `tenir-runs-<team>` | `tenir-run-driver` | Nothing | Admitted by AX |
 | The agent | A gVisor sandbox on a worker in `tenir-workers` | None | No credential | HTTPS to the hosts its reach names, through the egress gateway |
@@ -145,10 +153,15 @@ No secret value belongs in the record. `tenir install` prints placeholders for t
 | `ax-postgres`: AX's database password | `ax-system` | A one-time Job, when missing | AX and its database |
 | The `tenir-verify` app's private key | The GitHub environment `tenir-verify` | Ops | The gate's workflow, on the default branch |
 | A person's sign-in | Their own machine | `tenir login` | The CLI |
+| `tenir-slack`: the Slack app's bot token and app-level token | `tenir-system`; only where the charter names a Slack channel | Ops | Mounted into the Slack process |
+| `tenir-agent-model`: the agent's model `key`, and optionally its `model`, `provider` and `url` | `tenir-system`; likewise | Ops | Mounted into the agent |
+| `tenir-slack-keeper`, `tenir-agent` and `tenir-agent-door`: the tokens the Slack process, the agent and the keeper know each other by | `tenir-system`; likewise | The Job `tenir-chat-tokens`, when missing | The keeper holds the first two; the Slack process, the first and the last; the agent, the last two |
+| The `tenir` app's client ID, as `client-id` in `tenir-github-app` | `tenir-system`; optional | Ops | The Slack process reads that key alone, never the app's private key |
+| A person's sign-in from Slack | The Slack process's memory | The device flow, from Slack | The Slack process |
 
 The keeper's account reads no Secret but the webhooks the charter names. It never holds the model key or the push credential: only the Jobs that need them mount them. The keeper hands its GitHub token to `git` through the environment, never as an argument, and an error names only the `git` subcommand.
 
-**The secret filter** removes known secret shapes, using gitleaks' rules and Stakpak's. Text passes through it before it reaches an engine job, before `/status` serves it, before the end of a trial's log goes onto a card, and before a notification is posted.
+**The secret filter** removes known secret shapes, using gitleaks' rules and Stakpak's. Text passes through it before it reaches an engine job, before `/status` serves it, before the end of a trial's log goes onto a card, before a notification is posted, and before the agent's model sees what the agent read.
 
 ## Reach
 
@@ -211,6 +224,14 @@ Each item below is true of the code today.
 ### Drafts and the model
 
 - **A draft can be steered by its image.** A draft rests on what the image says about itself in its labels and, with a model key, on a model's reading of text that the image's author controls. The engine cannot act, its output is typed and validated, and the gate judges the result against the charter. But within the team's own limits, what the person accepts is what runs. Read the card before you accept.
+
+### Slack
+
+- Everyone in a channel the charter names reads what Tenir says about the cluster. The secret filter takes out what looks like a secret; it does not know what is merely confidential, so an answer can repeat names, hosts and lines of logs to everyone there.
+- Text in a thread, a log or a README can mislead the model into a wrong answer. It cannot make Tenir change anything: a change is a pull request that the gate judges.
+- Anyone in a named channel can start a run of an accepted workload at a time nobody planned.
+- Whoever takes over someone's Slack account can act as them while their sign-in lasts. Setting `actForPeople` back to `false` ends that for everyone.
+- Slack, and the agent's model provider, see the threads where Tenir is mentioned and what the agent read to answer.
 
 ### Availability
 

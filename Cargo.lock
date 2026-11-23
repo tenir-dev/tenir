@@ -3674,7 +3674,7 @@ name = "tenir-api"
 version = "0.4.3"
 dependencies = [
  "anyhow",
- "jiff 1.0.0",
+ "jiff 1.0.2",
  "reqwest 0.13.5",
  "serde",
  "serde-saphyr",
@@ -3714,7 +3714,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-chat"
-version = "0.4.0"
+version = "0.4.3"
 dependencies = [
  "schemars",
  "serde",
@@ -3872,12 +3872,12 @@ dependencies = [
 
 [[package]]
 name = "tenir-slack"
-version = "0.4.0"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "futures",
  "insta",
- "jiff 1.0.0",
+ "jiff 1.0.2",
  "reqwest 0.13.5",
  "rustls",
  "serde",

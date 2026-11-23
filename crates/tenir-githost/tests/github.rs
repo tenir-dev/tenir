@@ -900,3 +900,38 @@ async fn accept_says_why_github_refused_the_merge() {
         "{error}"
     );
 }
+
+/// A merge in a person's name squashes, and its commit carries their
+/// private address: through GraphQL, since GitHub's REST merge cannot name
+/// one.
+#[tokio::test]
+async fn merges_in_a_person_s_name_at_their_private_address() {
+    let server = MockServer::start().await;
+    whoami(&server).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/9")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "number": 9, "node_id": "PR_nine" })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer person-token-dummy"))
+        .and(body_partial_json(json!({ "variables": {
+            "id": "PR_nine", "method": "SQUASH",
+            "email": "4242+alice@users.noreply.github.com" } })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(merged(9)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    tenir_githost::github::merge_as_person(
+        &server.uri(),
+        "acme",
+        "record",
+        "person-token-dummy",
+        9,
+    )
+    .await
+    .unwrap();
+}

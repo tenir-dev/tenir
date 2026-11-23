@@ -29,6 +29,8 @@ The text here follows `tenir <command> --help` for Tenir 0.4.3. When the two dif
 | [`runs`](#tenir-runs) | Lists a workload's recent runs | Whoever can port-forward to the keeper | Through the keeper |
 | [`status`](#tenir-status) | Shows the platform, or one workload | Whoever can port-forward to the keeper | Through the keeper |
 | [`verify`](#tenir-verify) | Checks a change against the charter: the gate | Anyone; the gate's workflow runs it | A local clone of the record |
+| [`agent`](#tenir-agent) | Answers what people ask Tenir in Slack, with a model | The agent's Deployment | Inside the cluster |
+| [`slack`](#tenir-slack) | Runs Tenir's Slack process, or prints the manifest of Tenir's Slack app | The Slack process's Deployment; ops, for the manifest | Inside the cluster; prints only, for the manifest |
 | [`wrap`](#tenir-wrap) | Appends the runner layer to an image and pushes it | The keeper's wrap Job | A registry |
 | [`check-wrap`](#tenir-check-wrap) | Checks a wrapped image against its original | Anyone | A registry |
 | [`help`](#tenir-help) | Prints help | Anyone | Prints only |
@@ -282,7 +284,7 @@ Run the keeper, inside the cluster.
 tenir keeper [OPTIONS]
 ```
 
-This is the mode the keeper's Deployment runs (`args: [keeper]`); people do not run it by hand. Each tick is one look at the record and the cluster, and at most one step, such as opening or merging one of Tenir's own pull requests. It holds the lease `tenir-keeper` in its namespace, so only one keeper acts at a time. It serves `/healthz`, `/metrics` and `/status` on `--listen`, and the runs endpoints that [`tenir run`](#tenir-run) and [`tenir runs`](#tenir-runs) use.
+This is the mode the keeper's Deployment runs (`args: [keeper]`); people do not run it by hand. Each tick is one look at the record and the cluster, and at most one step, such as opening or merging one of Tenir's own pull requests. It holds the lease `tenir-keeper` in its namespace, so only one keeper acts at a time. It serves `/healthz`, `/metrics` and `/status` on `--listen`, the runs endpoints that [`tenir run`](#tenir-run) and [`tenir runs`](#tenir-runs) use, and, where the charter names a Slack channel, those of [Tenir's Slack process and its agent](../guides/slack.md).
 
 Besides its flags, it reads these from its environment, which the manifests of `tenir install` and the record set:
 
@@ -313,6 +315,8 @@ Besides its flags, it reads these from its environment, which the manifests of `
 | `--engine-keeper <ENGINE_KEEPER>` | The keeper as the engine's jobs reach it. Env: `TENIR_ENGINE_KEEPER`. Default: `http://tenir-keeper.tenir-system.svc:8081`. |
 | `--releases <RELEASES>` | Where the keeper looks for newer releases of Tenir, as a registry repository. Without it, the one its own image comes from. Env: `TENIR_RELEASES`. |
 | `--releases-auth <RELEASES_AUTH>` | A Docker configuration file whose credential lists that repository's tags, when it is private. Env: `TENIR_RELEASES_AUTH`. |
+| `--slack-token-file <SLACK_TOKEN_FILE>` | The token of Tenir's Slack process, from a mounted Secret. Without it, nothing asked for in Slack is prepared. Env: `TENIR_SLACK_TOKEN_FILE`. Default: `/var/run/secrets/tenir/slack-keeper/token`. |
+| `--agent-token-file <AGENT_TOKEN_FILE>` | The token of the agent that answers in Slack, from a mounted Secret. Without it, the agent's questions on the engine's port are refused. Env: `TENIR_AGENT_TOKEN_FILE`. Default: `/var/run/secrets/tenir/agent/token`. |
 
 The Deployment that `tenir install` prints and the record renders sets `TENIR_KIND_CLUSTER` and `TENIR_REGISTRY_ENDPOINTS` when `install` was given `--kind-cluster` and `--registry-endpoint`, and none of the other flags, so the keeper runs with the defaults above. See [Upgrading](../guides/upgrading.md) for what `--releases` does.
 
@@ -574,6 +578,55 @@ author: avery; approvals: none
 changes:
   allowed  readme changed: the README is free text
 ```
+
+## `tenir agent`
+
+Answer what people ask Tenir in Slack, with a model, inside the cluster.
+
+```text
+tenir agent [OPTIONS] --key <KEY>
+```
+
+This is the mode the agent's Deployment runs, which the `tenir` pack renders once the charter names a Slack channel; people do not run it by hand. It answers only the Slack process, on `--listen`, and only a request with the token in `--door-file`. To answer, it asks the keeper's read-only questions on the keeper's engine port, with the token in `--token-file`, and what it reads passes Tenir's secret filter before the model sees it. It changes nothing: a run or a change someone asks for goes back to the Slack process, which asks the keeper.
+
+| Flag | Meaning |
+| --- | --- |
+| `--listen <LISTEN>` | Where the agent listens, for the Slack process. Env: `TENIR_AGENT_LISTEN`. Default: `0.0.0.0:8090`. |
+| `--keeper <KEEPER>` | The keeper's engine port, where its read-only questions are. Env: `TENIR_KEEPER`. Default: `http://tenir-keeper:8081`. |
+| `--token-file <TOKEN_FILE>` | The agent's own token for the keeper, from a mounted Secret. Env: `TENIR_AGENT_TOKEN_FILE`. Default: `/var/run/secrets/tenir/agent/token`. |
+| `--door-file <DOOR_FILE>` | The token the Slack process presents, from a mounted Secret. Without it, every question is refused. Env: `TENIR_AGENT_DOOR_FILE`. Default: `/var/run/secrets/tenir/agent-door/token`. |
+| `--key <KEY>` | The model key. Env: `TENIR_ENGINE_KEY`. |
+| `--url <URL>` | The model's endpoint. For Anthropic, empty means Anthropic's own. Env: `TENIR_ENGINE_URL`. |
+| `--model <MODEL>` | The model. Env: `TENIR_ENGINE_MODEL`. Default: `claude-haiku-5-5`. |
+| `--provider <PROVIDER>` | `anthropic`, or `openai` for any endpoint that speaks OpenAI's API. Env: `TENIR_ENGINE_PROVIDER`. Default: `anthropic`. |
+| `--turns <TURNS>` | The most turns of the model for one answer. Default: `12`. |
+| `--tokens <TOKENS>` | The most tokens the model writes in one turn. Default: `4000`. |
+| `--seconds <SECONDS>` | The most seconds one answer takes. Default: `180`. |
+
+The pack's Deployment takes the key, the model and the provider from the Secret `tenir-agent-model`, which [Tenir in Slack](../guides/slack.md) makes.
+
+## `tenir slack`
+
+Run Tenir's Slack process, inside the cluster; or print the manifest to create Tenir's Slack app from.
+
+```text
+tenir slack [OPTIONS]
+tenir slack manifest
+```
+
+`tenir slack manifest` prints the manifest that a team creates its own Slack app from, as [Tenir in Slack](../guides/slack.md) shows. Without a command, it is the mode the Slack process's Deployment runs; people do not run it by hand. It opens a socket to Slack from inside the cluster, keeps one message for each of the keeper's matters in the channels the charter names, answers a mention through the agent, and asks the keeper for a run or a change that someone asks for. A ledger of what it posted lets a matter's message change in place after the process restarts.
+
+| Flag | Meaning |
+| --- | --- |
+| `--keeper <KEEPER>` | The keeper, inside the cluster. Env: `TENIR_KEEPER`. Default: `http://tenir-keeper:8080`. |
+| `--agent <AGENT>` | The agent that answers with a model. Without it, a mention gets the plain status. Env: `TENIR_AGENT`. |
+| `--tokens <TOKENS>` | The directory of the mounted Secret that holds `bot-token` and `app-token`, and optionally `keeper-token` and `agent-token`. Each is also read from `TENIR_SLACK_BOT_TOKEN`, `TENIR_SLACK_APP_TOKEN`, `TENIR_SLACK_KEEPER_TOKEN` and `TENIR_AGENT_TOKEN` when those are set. Env: `TENIR_SLACK_TOKENS`. Default: `/var/run/secrets/tenir/slack`. |
+| `--ledger <LEDGER>` | Where the ledger of posted messages is kept. Env: `TENIR_SLACK_LEDGER`. Default: `/var/lib/tenir/slack/ledger.json`. |
+| `--every <EVERY>` | How often the channels are brought in step with the keeper, in seconds. Env: `TENIR_SLACK_SECONDS`. Default: `10`. |
+| `--github-client-id <GITHUB_CLIENT_ID>` | The client ID of the team's own `tenir` GitHub App, for people who act from Slack in their own name where the charter allows it. Without it, nobody acts from Slack. Env: `TENIR_GITHUB_CLIENT_ID`. |
+| `--repository <REPOSITORY>` | The record repository, such as `https://github.com/acme/record`. Env: `TENIR_REPOSITORY`. |
+| `--github <GITHUB>` | GitHub, where people sign in. Default: `https://github.com`. |
+| `--github-api <GITHUB_API>` | GitHub's API, where people act. Default: `https://api.github.com`. |
 
 ## `tenir wrap`
 

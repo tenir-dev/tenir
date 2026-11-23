@@ -4,7 +4,7 @@ This page draws the line around Tenir: who and what it talks to, what crosses th
 
 ## Tenir and its neighbours
 
-Tenir is drawn here as one box, although its parts run in three places: the `tenir` command line on a person's machine, the gate in GitHub Actions, and the keeper and its Jobs in the cluster. Outside that box are the people who use it, GitHub, the cluster's Kubernetes API, container registries, the model's endpoint, the crews' webhooks and the hosts a workload may reach. Inside the cluster, but outside Tenir, is the platform that Tenir installs and keeps: Argo CD, Agent Substrate, AX and gVisor.
+Tenir is drawn here as one box, although its parts run in three places: the `tenir` command line on a person's machine, the gate in GitHub Actions, and the keeper and its Jobs in the cluster. Outside that box are the people who use it, GitHub, the cluster's Kubernetes API, container registries, the model's endpoint, Slack, the crews' webhooks and the hosts a workload may reach. Inside the cluster, but outside Tenir, is the platform that Tenir installs and keeps: Argo CD, Agent Substrate, AX and gVisor.
 
 ```mermaid
 flowchart TB
@@ -18,6 +18,7 @@ flowchart TB
   registry[registries]
   model[the model's endpoint]
   webhooks[the crews' webhooks]
+  slack[Slack]
   hosts[the hosts a workload may reach]
 
   subgraph cluster[the cluster]
@@ -39,6 +40,8 @@ flowchart TB
   tenir -->|images, release tags| registry
   tenir -->|engine jobs, when configured| model
   tenir -->|one line when a crew must act| webhooks
+  team -.->|mentions| slack
+  tenir -->|messages and answers, where the charter names a channel| slack
   tenir -->|gateways, workspaces, tasks| ax
   tenir -->|commands in scenario tasks| substrate
   argocd -.->|reads main| github
@@ -62,6 +65,7 @@ Tenir does not stand in the path of a run. Once a workload is placed, its schedu
 | **The Kubernetes API** | Jobs in Tenir's own namespaces, and its lease | The state of the cluster, Argo CD's applications, and the logs Tenir reads |
 | **Registries** | Wrapped images, pushed to the charter's registry | Owners' images, AX's runner layer, and the tags of Tenir's own releases |
 | **The model's endpoint** | Evidence that code collected and filtered, at most 24 KiB a job | Drafts, explanations, a decision's wording and proposed patches, as typed documents that code validates |
+| **Slack** | One message for each matter in the channels the charter names, changed in place, and answers in the threads where people mention Tenir | Mentions, the threads they are in, and clicks on Tenir's buttons |
 | **The crews' webhooks** | One line and a link when a decision opens for the crew, a run of one of its workloads breaks a promise for a new reason, one of its drafts is about to expire, or, for ops, the engine proposes a patch | Nothing |
 | **The hosts a workload may reach** | Nothing: the workload calls them, through the gateway Tenir renders for it | Nothing |
 
@@ -87,6 +91,9 @@ Each row is a call that the code makes. The part that makes it is named in the f
 | Wrap Job | Registries | Pulls the owner's image and AX's runner layer, and pushes the wrapped image to the charter's registry | OCI distribution, HTTPS | The Secret `tenir-registry-push` |
 | Run driver, trial | AX | Creates, resumes and deletes the run's task | gRPC | A pod labelled as an AX client |
 | Run driver, trial | Kubernetes API | Reads the worker pool's log, and writes the result onto its own Job | The Kubernetes API | `tenir-run-driver` of its team; `tenir-trial` for a trial |
+| Slack process | Slack | Opens a socket that Slack sends mentions and clicks through; posts and changes its own messages, and reads the thread it was mentioned in | WebSocket and HTTPS, Slack's API | The team's own Slack app, with its tokens in the Secret `tenir-slack` |
+| Slack process | GitHub | Signs a person in, and opens pull requests, approves and merges in their name, where the charter's `actForPeople` lets it | HTTPS, GitHub's API | The person, signed in from Slack through the `tenir` GitHub App's device flow |
+| Agent | The model's endpoint | Sends a thread and what it read, and gets back its answer | HTTPS, Anthropic's Messages API or OpenAI's | The key in the Secret `tenir-agent-model` |
 
 Who holds each identity, and what it may do, is in the [security model](../security-model.md#identities).
 

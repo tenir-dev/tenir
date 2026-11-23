@@ -734,7 +734,8 @@ pub async fn approve_as_person(
 }
 
 /// Merges a pull request in a person's name, with their token, by
-/// squashing it. GitHub refuses what its rules hold back.
+/// squashing it, the commit at their private address. GitHub refuses what
+/// its rules hold back.
 pub async fn merge_as_person(
     api: &str,
     owner: &str,
@@ -748,14 +749,17 @@ pub async fn merge_as_person(
         .personal_token(token.to_owned())
         .build()
         .map_err(host)?;
-    let _: Value = client
-        .put(
-            format!("/repos/{owner}/{repo}/pulls/{number}/merge"),
-            Some(&json!({ "merge_method": "squash" })),
-        )
+    let signature = signature(&client).await;
+    let pull: Value = client
+        .get(format!("/repos/{owner}/{repo}/pulls/{number}"), None::<&()>)
         .await
         .map_err(host)?;
-    Ok(())
+    let id = pull["node_id"]
+        .as_str()
+        .ok_or_else(|| Error::Host(format!("GitHub gave pull request #{number} no node id")))?;
+    merge_signed(&client, id, "SQUASH", signature.as_ref(), None)
+        .await
+        .map_err(host)
 }
 
 /// The pull request that `tenir accept` merges: the declaration's own.
