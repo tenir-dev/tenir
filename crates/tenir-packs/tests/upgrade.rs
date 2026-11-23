@@ -173,6 +173,21 @@ fn a_minor_move_backs_the_database_up_at_its_backup_step() {
         text.contains("Prune=false"),
         "the dump outlives the upgrade"
     );
+    // Once the move is done the record no longer renders the volume, which
+    // stays for ops: Argo CD must not count it out of sync, or every later
+    // step waits for an application that never reports synced.
+    let volume = text
+        .split("\n---\n")
+        .find(|o| o.contains("kind: PersistentVolumeClaim"))
+        .unwrap_or_else(|| panic!("the backup's volume: {text}"));
+    assert!(
+        volume.contains("argocd.argoproj.io/compare-options: IgnoreExtraneous"),
+        "{volume}"
+    );
+    assert!(
+        !tree(&Snapshot::from_files(built()).0).contains_key(BACKUP),
+        "the record renders the backup only during the move"
+    );
     assert!(
         text.contains("pods/exec") && text.contains("--username=postgres"),
         "it dumps through the database's own socket: {text}"

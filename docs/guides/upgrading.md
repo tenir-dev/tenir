@@ -131,7 +131,7 @@ The steps follow upstream's upgrade runbook. The steps that move a part of Agent
 | `node-agent` | The node agent, `atelet`, moves. |
 | `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. The schedules resume when the move is done. |
 | `worker-pools` | The worker pool rolls onto the new release's worker image. |
-| `backup` | Only on a move to a new minor release: `pg_dump` of Agent Substrate's database, copied onto the volume `agent-substrate-backup` in `ate-system`. Tenir takes the backup, and does not restore from it by itself. |
+| `backup` | Only on a move to a new minor release: `pg_dump` of Agent Substrate's database, copied onto the volume `agent-substrate-backup` in `ate-system`. Tenir takes the backup, and does not restore from it by itself. The volume stays after the move, and Argo CD neither prunes it nor counts it out of sync; ops delete it. |
 | `api-server` | The API server moves. |
 | `controller` | The controller moves. |
 | `network` | The router and the egress gateway move. |
