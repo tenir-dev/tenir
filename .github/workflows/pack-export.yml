@@ -3,13 +3,19 @@
 name: pack-export
 
 # Saves the images that packs pin in Tenir's registry as OCI layouts in an
-# artifact, so that a machine that cannot read the registry pushes the same
-# digests into a local one: crane push <layout> <reference>.
+# artifact, with those the suite's previous packs pin and, when asked, Tenir's
+# own image of a release, so that a machine that cannot read the registry
+# pushes the same digests into a local one: suite/cluster/load-images.sh.
 on:
   workflow_dispatch:
     inputs:
       packs:
         description: "Packs, separated by spaces; all when empty"
+        required: false
+        default: ""
+        type: string
+      release:
+        description: "Also Tenir's own image of this release, such as 0.4.1"
         required: false
         default: ""
         type: string
@@ -36,6 +42,7 @@ jobs:
       - name: The layouts
         env:
           PACKS: ${{ inputs.packs }}
+          RELEASE: ${{ inputs.release }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
         run: |
@@ -47,6 +54,23 @@ jobs:
             crane pull --format=oci "${ref}" "${dir}"
             echo "${ref}" > "${dir}/REFERENCE"
           done
+          # The images the suite's previous packs pin, for the upgrade scenario.
+          for file in suite/packs/previous/*/pack.yaml; do
+            pack="previous-$(basename "$(dirname "${file}")")"
+            awk '/^images:/ { inside = 1; next } /^[^ #]/ { inside = 0 } inside && /^  [A-Za-z0-9]+: / { print $1, $2 }' "${file}" \
+              | while read -r name ref; do
+                  case "${ref}" in ghcr.io/tenir-dev/*) ;; *) continue ;; esac
+                  dir="layouts/${pack}-${name%:}"
+                  crane pull --format=oci "${ref}" "${dir}"
+                  echo "${ref}" > "${dir}/REFERENCE"
+                done
+          done
+          if [[ -n "${RELEASE}" ]]; then
+            [[ "${RELEASE}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: ${RELEASE}"; exit 1; }
+            ref="ghcr.io/tenir-dev/tenir:${RELEASE}"
+            crane pull --format=oci "${ref}" "layouts/tenir-${RELEASE}"
+            echo "${ref}" > "layouts/tenir-${RELEASE}/REFERENCE"
+          fi
           ls layouts
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

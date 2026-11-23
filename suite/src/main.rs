@@ -7,6 +7,7 @@
 mod cluster;
 mod images;
 mod keeper;
+mod logs;
 mod packs;
 mod record;
 mod scenarios;
@@ -26,6 +27,30 @@ async fn main() -> ExitCode {
             println!("{name}");
         }
         return ExitCode::SUCCESS;
+    }
+    // `--check-logs <dir>`: logs are kept only when the secret filter would
+    // find nothing in them.
+    if std::env::args().nth(1).as_deref() == Some("--check-logs") {
+        let Some(dir) = std::env::args().nth(2) else {
+            eprintln!("usage: tenir-suite --check-logs <dir>");
+            return ExitCode::from(2);
+        };
+        return match logs::check(std::path::Path::new(&dir)) {
+            Ok(findings) if findings.is_empty() => {
+                println!("no secret in the logs under {dir}");
+                ExitCode::SUCCESS
+            }
+            Ok(findings) => {
+                for found in &findings {
+                    println!("SECRET {}: {}", found.file.display(), found.rule);
+                }
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("{e:#}");
+                ExitCode::from(2)
+            }
+        };
     }
     let cluster = match Cluster::from_env() {
         Ok(cluster) => cluster,

@@ -3831,6 +3831,7 @@ dependencies = [
  "tenir-keeper",
  "tenir-packs",
  "tenir-record",
+ "tenir-secrets",
  "tokio",
 ]
 
