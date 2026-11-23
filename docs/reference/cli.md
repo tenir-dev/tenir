@@ -2,7 +2,7 @@
 
 This page lists every `tenir` command, in the order `tenir --help` gives them, with its purpose, its usage line, its flags and one example. It is for anyone who runs Tenir by hand: ops setting up a cluster, a team declaring a workload, or someone reading what the gate runs.
 
-The text here follows `tenir <command> --help` for Tenir 0.4.0. When the two differ, `--help` is right for the binary you have.
+The text here follows `tenir <command> --help` for Tenir 0.4.1. When the two differ, `--help` is right for the binary you have.
 
 ## Overview
 
@@ -39,7 +39,7 @@ For the commands that act in your name, "Who may use it" is what the charter all
 
 ```console
 $ tenir --version
-tenir 0.4.0
+tenir 0.4.1
 ```
 
 A command that fails prints `tenir: <why>` and exits with status 2. Some commands also use status 1, as their sections say.
@@ -176,8 +176,8 @@ It reads `release` from `platform/<cluster>/platform.yaml` at each revision and 
 | `--repo <REPO>` | The record repository, as a local directory. Default: `.`. |
 
 ```console
-$ tenir follows --at-least 0.4.0 main HEAD
-0.4.0
+$ tenir follows --at-least 0.4.1 main HEAD
+0.4.1
 ```
 
 ## `tenir starts`
@@ -317,7 +317,7 @@ The Deployment that `tenir install` prints and the record renders sets none of t
 ```yaml
 containers:
   - name: keeper
-    image: ghcr.io/tenir-dev/tenir:0.4.0
+    image: ghcr.io/tenir-dev/tenir:0.4.1
     args: [keeper]
 ```
 

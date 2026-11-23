@@ -74,7 +74,7 @@ Tenir uses a language model only to draft: a workload's card, a decision's expla
 
 ### Release binaries
 
-Binaries for Linux (amd64, arm64) and macOS (arm64), with checksums, are attached to each [release](https://github.com/tenir-dev/tenir/releases). The first release from this repository is 0.4.1; until it is published, install from source.
+Binaries for Linux (amd64, arm64) and macOS (arm64), with checksums, are attached to each [release](https://github.com/tenir-dev/tenir/releases). The first release from this repository is 0.4.1.
 
 ```bash
 VERSION=0.4.1 PLATFORM=linux-amd64
