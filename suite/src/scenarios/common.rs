@@ -88,11 +88,11 @@ pub fn inputs() -> anyhow::Result<Inputs> {
     })
 }
 
-/// `tenir install` for a cluster without a GitOps engine, applied twice as
-/// it says. The suite runs the keeper itself, so the keeper's Deployment and
-/// the credential placeholders stay out. Argo CD's own Secrets stay: its
-/// server refuses to start without `argocd-secret`.
-pub fn install_tenir(cluster: &Cluster, image: &str) -> anyhow::Result<()> {
+/// The objects of `tenir install` for a cluster without a GitOps engine
+/// that the suite applies. The suite runs the keeper itself, so the
+/// keeper's Deployment and the credential placeholders stay out. Argo CD's
+/// own Secrets stay: its server refuses to start without `argocd-secret`.
+fn install_objects(image: &str) -> anyhow::Result<Vec<Value>> {
     let tenir = std::env::var("TENIR_SUITE_TENIR").context("TENIR_SUITE_TENIR is not set")?;
     let out = Command::new(&tenir)
         .args([
@@ -111,16 +111,56 @@ pub fn install_tenir(cluster: &Cluster, image: &str) -> anyhow::Result<()> {
         String::from_utf8_lossy(&out.stderr)
     );
     let objects: Vec<Value> = serde_saphyr::from_multiple(&String::from_utf8(out.stdout)?)?;
+    Ok(objects
+        .into_iter()
+        .filter(|o| !o.is_null() && applied_by_the_suite(o))
+        .collect())
+}
+
+fn manifests<'a>(objects: impl IntoIterator<Item = &'a Value>) -> anyhow::Result<String> {
     let mut manifests = String::new();
-    for object in objects.iter().filter(|o| !o.is_null()) {
-        if !applied_by_the_suite(object) {
-            continue;
-        }
+    for object in objects {
         manifests.push_str("---\n");
         manifests.push_str(&serde_saphyr::to_string(object)?);
     }
-    let apply = ["apply", "--server-side", "--force-conflicts", "-f", "-"];
-    let _ = cluster.kubectl_with(&apply, Some(manifests.as_bytes()));
+    Ok(manifests)
+}
+
+const APPLY: [&str; 5] = ["apply", "--server-side", "--force-conflicts", "-f", "-"];
+
+/// The keeper's account, and what it may read across the cluster, as
+/// `tenir install` makes them, without the rest of Tenir: for a scenario
+/// that reads as the keeper before anything else installs Tenir.
+pub fn install_keeper_account(cluster: &Cluster, image: &str) -> anyhow::Result<()> {
+    let objects = install_objects(image)?;
+    let account: Vec<&Value> = objects.iter().filter(|o| keeper_account(o)).collect();
+    ensure!(
+        account.len() == 4,
+        "tenir install gave {} of the keeper's namespace, account, ClusterRole and binding",
+        account.len()
+    );
+    cluster.kubectl_with(&APPLY, Some(manifests(account)?.as_bytes()))?;
+    Ok(())
+}
+
+/// Whether an object of `tenir install` is the keeper's namespace, its
+/// account, or the reader role and its binding.
+fn keeper_account(object: &Value) -> bool {
+    let name = object["metadata"]["name"].as_str().unwrap_or("");
+    match object["kind"].as_str().unwrap_or("") {
+        "Namespace" => name == "tenir-system",
+        "ServiceAccount" => name == "tenir-keeper",
+        "ClusterRole" | "ClusterRoleBinding" => name == "tenir-reader",
+        _ => false,
+    }
+}
+
+/// `tenir install` for a cluster without a GitOps engine, applied twice as
+/// it says, without what [`install_objects`] leaves out.
+pub fn install_tenir(cluster: &Cluster, image: &str) -> anyhow::Result<()> {
+    let objects = install_objects(image)?;
+    let manifests = manifests(&objects)?;
+    let _ = cluster.kubectl_with(&APPLY, Some(manifests.as_bytes()));
     cluster.kubectl(&[
         "wait",
         "--for=condition=Established",
@@ -128,7 +168,7 @@ pub fn install_tenir(cluster: &Cluster, image: &str) -> anyhow::Result<()> {
         "crd/applications.argoproj.io",
         "crd/appprojects.argoproj.io",
     ])?;
-    cluster.kubectl_with(&apply, Some(manifests.as_bytes()))?;
+    cluster.kubectl_with(&APPLY, Some(manifests.as_bytes()))?;
     for workload in [
         "deployment/argocd-server",
         "deployment/argocd-repo-server",
