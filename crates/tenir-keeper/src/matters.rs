@@ -285,8 +285,27 @@ fn drafts(seen: &Seen<'_>) -> Vec<Matter> {
     matters
 }
 
-fn decision_key(id: &Id) -> String {
+fn decision_key(id: &impl std::fmt::Display) -> String {
     format!("decision/{id}")
+}
+
+/// Whether an unmet matter's workload is still placed and has no run judged
+/// in this tick, as when a newer run of it is still going.
+fn runs_again(look: &Seen<'_>, matter: &Matter) -> bool {
+    let Some(workload) = matter
+        .workload
+        .as_deref()
+        .filter(|_| matter.kind == MatterKind::Unmet)
+        .and_then(|w| WorkloadRef::parse(w).ok())
+    else {
+        return false;
+    };
+    let placed = look
+        .record
+        .platforms
+        .get(look.cluster)
+        .is_some_and(|p| p.workloads.iter().any(|placed| placed.workload == workload));
+    placed && !look.runs.iter().any(|run| run.workload == workload)
 }
 
 fn change_key(number: u64) -> String {
@@ -338,6 +357,23 @@ impl Memory {
                 matter.since.clone_from(&before.since);
             }
             listed.insert(matter.key.clone(), matter);
+        }
+        // While a newer run of a workload is going, it has no run to judge:
+        // the one before no longer tells how it does. Its matter stays as
+        // it was, with its decision inside, until that run is judged.
+        for (key, before) in &self.open {
+            if listed.contains_key(key) || !runs_again(look, before) {
+                continue;
+            }
+            let mut kept = before.clone();
+            if let Some(alone) = before
+                .asked
+                .as_ref()
+                .and_then(|asked| listed.remove(&decision_key(&asked.id)))
+            {
+                kept.asked = alone.asked;
+            }
+            listed.insert(key.clone(), kept);
         }
         for (key, before) in &self.open {
             if listed.contains_key(key) {
@@ -471,6 +507,18 @@ mod tests {
     fn with_draft(mut record: Snapshot, placed_at: &str) -> Snapshot {
         let mut placed: tenir_record::platform::Platform = tenir_record::parse::from_yaml(&format!(
             "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.3.0\ncomponents: []\nworkloads:\n  - workload: growth/triage\n    image: ghcr.io/acme/agents/triage:wrap-1-2@sha256:{d}\n    original: ghcr.io/acme/triage@sha256:{d}\n    command: [/agent]\n    finishWithin: 5m\n    allocation: {{ cpu: 250m, memory: 256Mi, atOnce: 1 }}\n    reach: {{}}\n    placedAt: {placed_at}\n",
+            d = "d".repeat(64)
+        ))
+        .unwrap();
+        let lab = Name::new(LAB).unwrap();
+        record.platforms.get_mut(&lab).unwrap().workloads = std::mem::take(&mut placed.workloads);
+        record
+    }
+
+    /// The built record with `growth/release-notes` placed on lab.
+    fn with_notes_placed(mut record: Snapshot) -> Snapshot {
+        let mut placed: tenir_record::platform::Platform = tenir_record::parse::from_yaml(&format!(
+            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.3.0\ncomponents: []\nworkloads:\n  - workload: {NOTES}\n    image: ghcr.io/acme/agents/notes:wrap-1-2@sha256:{d}\n    original: ghcr.io/acme/notes@sha256:{d}\n    command: [/agent]\n    finishWithin: 5m\n    allocation: {{ cpu: 250m, memory: 256Mi, atOnce: 1 }}\n    reach: {{}}\n",
             d = "d".repeat(64)
         ))
         .unwrap();
@@ -792,6 +840,50 @@ mod tests {
         let mut next_day = Tick::at("2026-11-21T09:41:00Z");
         next_day.runs = vec![run(NOTES, "release-notes-29420640", &[])];
         assert_eq!(next_day.turn(&mut memory, &[]), []);
+    }
+
+    #[test]
+    fn a_matter_stays_as_it_was_while_its_workload_runs_again() {
+        let id = "20261120t070003-notes-memory";
+        let at = |now| {
+            let mut tick = Tick::at(now);
+            tick.record = with_decision(with_notes_placed(tick.record), "open.yaml", id);
+            tick
+        };
+        let mut memory = Memory::default();
+        let mut failing = at("2026-11-20T07:05:00Z");
+        failing.runs = vec![run(NOTES, "release-notes-29420580", FAILED)];
+        let before = failing.turn(&mut memory, &[]);
+        assert_eq!(before.len(), 1, "{before:#?}");
+
+        // A newer run is going, and nothing judges the workload meanwhile.
+        for now in ["2026-11-20T07:06:00Z", "2026-11-20T07:07:00Z"] {
+            assert_eq!(at(now).turn(&mut memory, &[]), before, "at {now}");
+        }
+
+        let mut kept = at("2026-11-20T07:20:00Z");
+        kept.runs = vec![run(NOTES, "release-notes-29420640", &[])];
+        let listed = kept.turn(&mut memory, &[]);
+        let unmet = listed
+            .iter()
+            .find(|m| m.kind == MatterKind::Unmet)
+            .unwrap_or_else(|| panic!("{listed:#?}"));
+        assert_eq!(unmet.ended.as_ref().unwrap().outcome, Outcome::KeptAgain);
+    }
+
+    #[test]
+    fn a_matter_whose_workload_is_no_longer_placed_ends_although_no_run_was_judged() {
+        let mut memory = Memory::default();
+        let mut failing = Tick::at("2026-11-20T07:05:00Z");
+        failing.record = with_notes_placed(failing.record);
+        failing.runs = vec![run(NOTES, "release-notes-29420580", FAILED)];
+        assert!(failing.turn(&mut memory, &[])[0].is_open());
+
+        let listed = Tick::at("2026-11-20T07:06:00Z").turn(&mut memory, &[]);
+        let [matter] = listed.as_slice() else {
+            panic!("{listed:#?}");
+        };
+        assert_eq!(matter.ended.as_ref().unwrap().outcome, Outcome::Retired);
     }
 
     #[test]
