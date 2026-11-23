@@ -195,12 +195,13 @@ impl Slack {
         text(&answer, "url")
     }
 
-    /// Posts a message, by `chat.postMessage`. Links in it are not expanded
-    /// into previews.
+    /// Posts a message, by `chat.postMessage`. A host named in it is not
+    /// made a link, and links in it are not expanded into previews.
     pub async fn post(&self, post: &Post<'_>) -> Result<Posted, Refused> {
         let mut body = json!({
             "channel": post.channel,
             "text": post.text,
+            "parse": "none",
             "unfurl_links": false,
             "unfurl_media": false,
         });
@@ -220,14 +221,21 @@ impl Slack {
         })
     }
 
-    /// Changes a message of the app's own in place, by `chat.update`.
+    /// Changes a message of the app's own in place, by `chat.update`. A host
+    /// named in it is not made a link, which `chat.update` would otherwise do
+    /// whatever the message was posted with.
     pub async fn change(
         &self,
         at: &Posted,
         text: &str,
         blocks: Option<&Value>,
     ) -> Result<(), Refused> {
-        let mut body = json!({ "channel": at.channel, "ts": at.ts, "text": text });
+        let mut body = json!({
+            "channel": at.channel,
+            "ts": at.ts,
+            "text": text,
+            "parse": "none",
+        });
         // An empty list takes the earlier blocks away; leaving the field out
         // would keep them.
         body["blocks"] = blocks.cloned().unwrap_or_else(|| json!([]));
@@ -244,7 +252,12 @@ impl Slack {
         text: &str,
         blocks: Option<&Value>,
     ) -> Result<(), Refused> {
-        let mut body = json!({ "channel": channel, "user": user, "text": text });
+        let mut body = json!({
+            "channel": channel,
+            "user": user,
+            "text": text,
+            "parse": "none",
+        });
         if let Some(blocks) = blocks {
             body["blocks"] = blocks.clone();
         }
@@ -473,7 +486,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_post_carries_its_plain_form_its_blocks_and_no_previews() {
+    async fn a_post_carries_its_plain_form_its_blocks_no_links_and_no_previews() {
         let (server, slack) = slack().await;
         Mock::given(method("POST"))
             .and(path("/chat.postMessage"))
@@ -482,6 +495,7 @@ mod tests {
                 "channel": "C1",
                 "text": "growth/notes is unmet",
                 "blocks": [{ "type": "section" }],
+                "parse": "none",
                 "unfurl_links": false,
                 "unfurl_media": false,
             })))
@@ -539,6 +553,7 @@ mod tests {
                 "ts": "1700000000.000100",
                 "text": "kept again",
                 "blocks": [],
+                "parse": "none",
             })))
             .respond_with(ok(json!({})))
             .expect(1)
@@ -560,6 +575,7 @@ mod tests {
                 "user": "U7",
                 "thread_ts": "1700000000.000100",
                 "text": "This decision belongs to ops.",
+                "parse": "none",
             })))
             .respond_with(ok(json!({ "message_ts": "1700000002.000300" })))
             .expect(1)
