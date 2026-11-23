@@ -31,6 +31,7 @@ tenir-githost.workspace = true
 tenir-keeper.workspace = true
 tenir-packs.workspace = true
 tenir-record.workspace = true
+tenir-secrets.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 
 [lints]
