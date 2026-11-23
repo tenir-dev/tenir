@@ -6,7 +6,7 @@ Nothing of it is hosted. Your team creates its own Slack app from a manifest tha
 
 ## What it takes
 
-- Tenir running on the cluster, with its record repository, as the [quickstart](quickstart.md) sets it up.
+- Tenir running on the cluster, with its record repository, as the [quickstart](../quickstart.md) sets it up.
 - A Slack workspace where you may create apps.
 - A model key. Tenir answers with Claude Haiku 5.5 through Anthropic's API by default; any endpoint that speaks OpenAI's chat completions also works.
 

@@ -280,7 +280,4 @@ What this page leaves out:
 - [Concepts](concepts.md) and [architecture](architecture.md): what you just set up, and how a change flows through it.
 - [Security model](security-model.md): who may do what, and what Tenir does not protect against.
 - [The `tenir` command line](reference/cli.md): every command.
-
-## Next: Tenir in Slack
-
-To have Tenir in your team's Slack channels, where people can ask it and it tells them when something breaks, follow [Tenir in Slack](slack.md).
+- [Tenir in Slack](guides/slack.md): Tenir in your team's channels, where people ask it and it tells them when something breaks.

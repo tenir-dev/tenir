@@ -78,6 +78,19 @@ impl GitHost for Locked {
         let _held = self.lock.lock().await;
         self.host.push_to_change(change, files).await
     }
+    async fn rebuild_change(
+        &self,
+        on: &ChangeRef,
+        head: &Revision,
+        change: NewChange,
+    ) -> Result<(), Error> {
+        let _held = self.lock.lock().await;
+        self.host.rebuild_change(on, head, change).await
+    }
+    async fn behind(&self, head: &Revision) -> Result<bool, Error> {
+        let _held = self.lock.lock().await;
+        self.host.behind(head).await
+    }
     async fn change(&self, change: &ChangeRef) -> Result<ChangeStatus, Error> {
         let _held = self.lock.lock().await;
         self.host.change(change).await
@@ -408,7 +421,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     );
     let path = RecordPath::Decision { id: id.clone() }.to_string();
     let answered = format!(
-        "{}\nanswer: {{ option: refuse, by: aymensegni, at: {} }}\n",
+        "{}\nanswer: {{ option: refuse, by: avery, at: {} }}\n",
         text_of(&record, &path)?.trim_end(),
         tenir_record::values::Timestamp::now()
     );
@@ -567,7 +580,7 @@ async fn as_ops(
     path: &str,
     text: String,
 ) -> anyhow::Result<()> {
-    as_person(setup, lock, "aymensegni", branch, path, text).await
+    as_person(setup, lock, "avery", branch, path, text).await
 }
 
 /// A change of `login`'s to one file of the record, merged once the gate
@@ -592,7 +605,7 @@ async fn as_person(
         login,
     )?;
     if host.change(&change).await?.gate == tenir_githost::Gate::Pending {
-        host.approve(&change, "aymensegni")?;
+        host.approve(&change, "avery")?;
     }
     let gate = host.change(&change).await?.gate;
     ensure!(gate == tenir_githost::Gate::Passed, "{branch}: {gate:?}");

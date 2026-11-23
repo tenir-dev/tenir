@@ -75,7 +75,7 @@ spec:
       initContainers:
 {%- for name in ["tenir-agent", "tenir-agent-door"] %}
         - name: {{ name }}
-          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/aymensegni/tenir:{{ component.version[1:] }}{% endif %}
+          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/tenir-dev/tenir:{{ component.version[1:] }}{% endif %}
           args: [ensure-secret, --namespace, {{ params.namespace }}, --name, {{ name }}, --key, token]
           securityContext:
             allowPrivilegeEscalation: false
@@ -84,7 +84,7 @@ spec:
 {%- endfor %}
       containers:
         - name: tenir-slack-keeper
-          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/aymensegni/tenir:{{ component.version[1:] }}{% endif %}
+          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/tenir-dev/tenir:{{ component.version[1:] }}{% endif %}
           args: [ensure-secret, --namespace, {{ params.namespace }}, --name, tenir-slack-keeper, --key, token]
           securityContext:
             allowPrivilegeEscalation: false
@@ -118,7 +118,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: slack
-          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/aymensegni/tenir:{{ component.version[1:] }}{% endif %}
+          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/tenir-dev/tenir:{{ component.version[1:] }}{% endif %}
           args: [slack]
           env:
             - { name: TENIR_KEEPER, value: "http://tenir-keeper:8080" }

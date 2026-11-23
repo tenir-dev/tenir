@@ -3,7 +3,7 @@ version: v1alpha1
 cluster: lab
 bot: tenir[bot]
 people:
-  ops: [aymensegni]
+  ops: [avery]
   teams:
     growth: [alice, bob]
     claims: [carol]
