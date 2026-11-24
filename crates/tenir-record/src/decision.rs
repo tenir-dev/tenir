@@ -20,7 +20,12 @@
 //! answer: { option: raise-allocation, by: avery, at: 2026-11-20T09:12:00Z }
 //! ```
 //!
-//! Once opened, only the answer may be written, once.
+//! Once opened, only the answer may be written, once, by its crew. Or Tenir
+//! withdraws an open decision whose cause has gone, once, saying why:
+//!
+//! ```yaml
+//! withdrawn: { at: 2026-11-20T09:40:00Z, why: "The run nosy-dkrkx was not refused a host." }
+//! ```
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -54,6 +59,9 @@ pub struct Decision {
     pub opened_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
+    /// Written by Tenir instead of an answer, once the cause has gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<Withdrawn>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -98,13 +106,24 @@ pub struct Answer {
     pub at: Timestamp,
 }
 
+/// Why Tenir no longer asks: the decision's cause has gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Withdrawn {
+    pub at: Timestamp,
+    /// What made the cause go, in a sentence.
+    pub why: String,
+}
+
 impl Decision {
+    /// Neither answered nor withdrawn.
     pub fn is_open(&self) -> bool {
-        self.answer.is_none()
+        self.answer.is_none() && self.withdrawn.is_none()
     }
 
     /// Every way in which `after` changes something that may not change
-    /// once the decision is opened. Only the answer may be written, once.
+    /// once the decision is opened. Only the answer may be written, once,
+    /// or else the withdrawal, once.
     pub fn check_edit(&self, after: &Decision) -> Vec<FieldError> {
         let mut errors = Errors::default();
         let fixed = |field: &str, same: bool, errors: &mut Errors| {
@@ -131,7 +150,27 @@ impl Decision {
             }
             _ => {}
         }
+        match (&self.withdrawn, &after.withdrawn) {
+            (None, Some(_)) if self.answer.is_some() || after.answer.is_some() => {
+                errors.push("withdrawn", "an answered decision cannot be withdrawn");
+            }
+            (None, _) => {}
+            (Some(_), None) => errors.push("withdrawn", "a withdrawal cannot be taken back"),
+            (Some(before), Some(now)) if before != now => {
+                errors.push("withdrawn", "a withdrawal cannot change");
+            }
+            _ => {}
+        }
+        if self.withdrawn.is_some() && self.answer.is_none() && after.answer.is_some() {
+            errors.push("answer", "a withdrawn decision cannot be answered");
+        }
         errors.into_vec()
+    }
+
+    /// Whether `after` writes the withdrawal into this decision, and
+    /// nothing else.
+    pub fn withdraws(&self, after: &Decision) -> bool {
+        self.withdrawn.is_none() && after.withdrawn.is_some() && self.check_edit(after).is_empty()
     }
 }
 
@@ -179,6 +218,20 @@ impl Validate for Decision {
                 errors.push(
                     "answer.at",
                     "the answer cannot come before the decision was opened",
+                );
+            }
+        }
+        if let Some(withdrawn) = &self.withdrawn {
+            if self.answer.is_some() {
+                errors.push("withdrawn", "a decision is answered or withdrawn, not both");
+            }
+            if withdrawn.why.trim().is_empty() {
+                errors.push("withdrawn.why", "must say why the cause has gone");
+            }
+            if withdrawn.at < self.opened_at {
+                errors.push(
+                    "withdrawn.at",
+                    "the withdrawal cannot come before the decision was opened",
                 );
             }
         }

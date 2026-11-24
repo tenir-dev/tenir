@@ -156,6 +156,9 @@ pub fn decide(
             answer.by
         );
     }
+    if let Some(withdrawn) = &decision.withdrawn {
+        bail!("{id} is withdrawn: {}", withdrawn.why);
+    }
     let Some(chosen) = decision.options.iter().find(|o| o.id.as_str() == option) else {
         let options: Vec<&str> = decision.options.iter().map(|o| o.id.as_str()).collect();
         bail!("{id} has no option {option}; it has {}", options.join(", "));

@@ -294,6 +294,7 @@ pub fn failed_decision(
         fallback,
         opened_at: now,
         answer: None,
+        withdrawn: None,
     }
 }
 
@@ -329,7 +330,7 @@ pub fn held_back(record: &Snapshot, cluster: &Name, component: &str) -> bool {
     record
         .decisions
         .values()
-        .any(|d| &d.cluster == cluster && d.answer.is_none() && d.cause.starts_with(&cause))
+        .any(|d| &d.cluster == cluster && d.is_open() && d.cause.starts_with(&cause))
 }
 
 /// A changelog entry id that the record does not use yet, from a stem.

@@ -67,7 +67,12 @@ pub enum Change {
     DecisionAnswered {
         id: Id,
     },
-    /// A decision changed in a way only its answer may: these fields.
+    /// Tenir's withdrawal written into an open decision, and nothing else.
+    DecisionWithdrawn {
+        id: Id,
+    },
+    /// A decision changed in a way only its answer or its withdrawal may:
+    /// these fields.
     DecisionRewritten {
         id: Id,
         fields: Vec<String>,
@@ -208,6 +213,7 @@ impl fmt::Display for Change {
             Change::WorkloadRemoved { workload } => write!(f, "workload {workload} removed"),
             Change::DecisionOpened { id } => write!(f, "decision {id} opened"),
             Change::DecisionAnswered { id } => write!(f, "decision {id} answered"),
+            Change::DecisionWithdrawn { id } => write!(f, "decision {id} withdrawn"),
             Change::DecisionRewritten { id, fields } => {
                 write!(f, "decision {id} rewritten: {}", list(fields))
             }
@@ -345,7 +351,9 @@ pub fn changes(base: &Snapshot, head: &Snapshot) -> Vec<Change> {
             (Some(_), None) => out.push(Change::DecisionRemoved { id }),
             (Some(b), Some(h)) if b != h => {
                 let errors = b.check_edit(h);
-                if errors.is_empty() {
+                if b.withdraws(h) {
+                    out.push(Change::DecisionWithdrawn { id });
+                } else if errors.is_empty() {
                     out.push(Change::DecisionAnswered { id });
                 } else {
                     let fields = sorted_fields(errors);

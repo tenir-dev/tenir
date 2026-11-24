@@ -16,6 +16,7 @@ mod fault_worker;
 mod first_task;
 mod hold;
 mod killed_driver;
+mod reach_widened;
 mod rebuild_from_record;
 mod remove_keeper;
 mod remove_tenir;
@@ -44,6 +45,7 @@ pub const ALL: &[&str] = &[
     "killed-driver",
     "conflict-allocation",
     "conflict-reach",
+    "reach-widened",
     "substrate-upgrade",
     "upgrade",
     "remove-tenir",
@@ -67,6 +69,7 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "killed-driver" => killed_driver::run(cluster).await,
         "conflict-allocation" => conflict_allocation::run(cluster).await,
         "conflict-reach" => conflict_reach::run(cluster).await,
+        "reach-widened" => reach_widened::run(cluster).await,
         "remove-tenir" => remove_tenir::run(cluster).await,
         "substrate-upgrade" => substrate_upgrade::run(cluster).await,
         "upgrade" => upgrade::run(cluster).await,

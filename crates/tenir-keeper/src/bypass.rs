@@ -49,6 +49,7 @@ pub fn decision(cluster: &Name, path: &str, why: &str, at: Timestamp) -> Decisio
         fallback: "Tenir leaves the file as it is and goes on.".into(),
         opened_at: at,
         answer: None,
+        withdrawn: None,
     }
 }
 

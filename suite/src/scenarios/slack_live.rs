@@ -23,10 +23,11 @@
 //!    and for a change, until the file `slack-live/done` appears in the
 //!    suite's work directory.
 //! 4. What Tenir prepared on the local Git host for the channel is closed.
-//!    Ops answer the decision and add the host to growth's reach, and
-//!    growth names it in nosy's. Tenir places nosy again, a run keeps the
-//!    promise, and the matter ends in the channel: its message shows the
-//!    end, and one line says so.
+//!    Ops add the host to growth's reach, and growth names it in nosy's.
+//!    Tenir places nosy again, a run keeps the promise, and the matter ends
+//!    in the channel: its message shows the end, and one line says so.
+//!    Then Tenir withdraws ops' decision, which no longer stands, and the
+//!    message shows that too.
 //! 5. With `TENIR_GITHUB_CLIENT_ID` and `TENIR_SLACK_REPOSITORY`, the
 //!    address of a record repository on GitHub, ops then let Tenir act for
 //!    people, and the person asks it for a declaration in their own name in
@@ -47,7 +48,7 @@ use tenir_githost::{ChangeRef, ChangeStatus, Error, Files, GitHost, NewChange, R
 use tenir_record::layout::RecordPath;
 use tokio::sync::Mutex;
 
-use super::conflict_reach::nosy;
+use super::conflict_reach::{self, nosy};
 use super::task::Setup;
 use crate::cluster::Cluster;
 
@@ -403,35 +404,18 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
             }
         }
     }
-    // Ops answer the decision. It has no option that adds a host, which
-    // is ops' own change to the charter: they keep the reach as it is until
-    // that change lands. A decision left open would come back on its own
-    // once nosy keeps its promise.
-    until_idle(&setup, &lock).await?;
-    let record = setup.head()?;
-    let (id, decision) = record
+    let id = setup
+        .head()?
         .decisions
         .iter()
-        .find(|(_, d)| d.cause.starts_with(CAUSE) && d.answer.is_none())
+        .find(|(_, d)| d.cause.starts_with(CAUSE) && d.is_open())
+        .map(|(id, _)| id.clone())
         .context("nosy's decision is no longer open")?;
-    ensure!(
-        decision.options.iter().any(|o| o.id.as_str() == "refuse"),
-        "nosy's decision has no option to refuse: {:?}",
-        decision.options
-    );
-    let path = RecordPath::Decision { id: id.clone() }.to_string();
-    let answered = format!(
-        "{}\nanswer: {{ option: refuse, by: avery, at: {} }}\n",
-        text_of(&record, &path)?.trim_end(),
-        tenir_record::values::Timestamp::now()
-    );
-    as_ops(&setup, &lock, "answer-nosy", &path, answered).await?;
-    println!("  ops answered {id}: refuse");
 
     // Ops add the host to growth's reach, and growth names it in nosy's: a
     // new version of nosy, which Tenir places.
     until_idle(&setup, &lock).await?;
-    let widened = with_growth_host(&text_of(&setup.head()?, charter_path)?)?;
+    let widened = conflict_reach::with_growth_host(&text_of(&setup.head()?, charter_path)?)?;
     as_ops(
         &setup,
         &lock,
@@ -442,12 +426,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     .await?;
     let workload_path = "workloads/growth/nosy/workload.yaml";
     until_idle(&setup, &lock).await?;
-    let workload = text_of(&setup.head()?, workload_path)?;
-    ensure!(
-        workload.contains("\nreach: {}\n"),
-        "nosy's reach is not empty: {workload}"
-    );
-    let named = workload.replace("\nreach: {}\n", "\nreach:\n  hosts: [example.com]\n");
+    let named = conflict_reach::with_nosy_host(&text_of(&setup.head()?, workload_path)?)?;
     as_person(
         &setup,
         &lock,
@@ -458,7 +437,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     )
     .await?;
     let started = Instant::now();
-    while !placed_with_host(&setup)? {
+    while !conflict_reach::placed_with_host(&setup.head()?) {
         ensure!(
             started.elapsed() < Duration::from_secs(20 * 60),
             "Tenir did not place nosy with example.com in its reach within 20 minutes"
@@ -500,6 +479,24 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
     println!("  the channel heard that growth/nosy is kept again");
+
+    // The question no longer stands: Tenir withdraws it, and the message
+    // that ended shows it.
+    let started = Instant::now();
+    while setup.head()?.decisions[&id].withdrawn.is_none() || !shows_withdrawn(&ledger)? {
+        ensure!(
+            started.elapsed() < Duration::from_secs(10 * 60),
+            "nosy's decision was not withdrawn, or its message does not show it, within 10 minutes"
+        );
+        tick(&setup, &lock).await?;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    let why = setup.head()?.decisions[&id]
+        .withdrawn
+        .clone()
+        .map(|w| w.why)
+        .unwrap_or_default();
+    println!("  Tenir withdrew {id}: {why}");
 
     // 5. Ops let Tenir act for people, and the person asks for a
     // declaration in their own name.
@@ -624,32 +621,22 @@ fn text_of(record: &tenir_record::Snapshot, path: &str) -> anyhow::Result<String
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// The charter, with example.com among the hosts growth may reach.
-fn with_growth_host(charter: &str) -> anyhow::Result<String> {
-    let growth = "\nreach:\n  growth:\n";
-    let at = charter
-        .find(growth)
-        .context("the charter gives growth no reach")?
-        + growth.len();
-    let mut widened = charter.to_owned();
-    widened.insert_str(at, "    hosts: [example.com]\n");
-    Ok(widened)
-}
-
-/// Whether nosy is placed with example.com in its reach.
-fn placed_with_host(setup: &Setup<'_>) -> anyhow::Result<bool> {
-    let record = setup.head()?;
-    Ok(record
-        .platforms
-        .values()
-        .flat_map(|p| &p.workloads)
-        .any(|placed| {
-            placed.workload.to_string() == "growth/nosy"
-                && placed
-                    .reach
-                    .hosts
-                    .iter()
-                    .any(|h| h.as_str() == "example.com")
+/// Whether the Slack process's ledger shows nosy's ended matter with its
+/// decision withdrawn.
+fn shows_withdrawn(ledger: &Path) -> anyhow::Result<bool> {
+    let Ok(text) = std::fs::read_to_string(ledger) else {
+        return Ok(false);
+    };
+    let ledger: serde_json::Value = serde_json::from_str(&text)?;
+    Ok(ledger["matters"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(_, entry)| {
+            entry["matter"]["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("unmet/growth/nosy/"))
+                && entry["matter"]["asked"]["withdrawn"].is_string()
         }))
 }
 

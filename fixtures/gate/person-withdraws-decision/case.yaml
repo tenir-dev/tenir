@@ -1,0 +1,8 @@
+# A member of the owning crew may answer the decision, but not withdraw it.
+base: lab
+head: tenir-withdraws-decision
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: decision 20261120-growth-memory withdrawn, outcome: refused, why: only Tenir withdraws }

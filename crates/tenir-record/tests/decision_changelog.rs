@@ -4,7 +4,7 @@
 mod common;
 
 use tenir_record::changelog::{Approval, CheckRecord, CheckResult, Outcome, Step, StepResult};
-use tenir_record::decision::Answer;
+use tenir_record::decision::{Answer, Withdrawn};
 use tenir_record::values::{Login, Timestamp};
 use tenir_record::{ChangeClass, ChangelogEntry, Decision, Name};
 
@@ -89,6 +89,67 @@ fn a_decision_may_only_be_answered() {
         "answer",
         "an answer stays"
     );
+}
+
+#[test]
+fn an_open_decision_may_be_withdrawn_once_and_then_not_answered() {
+    let open: Decision = load("decisions/valid", "open.yaml");
+    let mut withdrawn = open.clone();
+    withdrawn.withdrawn = Some(Withdrawn {
+        at: at("2026-11-20T09:40:00Z"),
+        why: "The run release-notes-29420640 was not refused a host.".into(),
+    });
+    assert_eq!(
+        open.check_edit(&withdrawn),
+        vec![],
+        "withdrawing is allowed"
+    );
+    assert!(open.withdraws(&withdrawn));
+    assert!(!withdrawn.is_open());
+
+    let answer = Answer {
+        option: Name::new("raise-allocation").unwrap(),
+        by: Login::parse("alice").unwrap(),
+        at: at("2026-11-20T10:00:00Z"),
+    };
+    let mut answered_after = withdrawn.clone();
+    answered_after.answer = Some(answer.clone());
+    let mut reworded = withdrawn.clone();
+    reworded.withdrawn.as_mut().unwrap().why = "Something else.".into();
+    let mut taken_back = withdrawn.clone();
+    taken_back.withdrawn = None;
+    for (after, field, what) in [
+        (
+            &answered_after,
+            "answer",
+            "a withdrawn decision is not answered",
+        ),
+        (&reworded, "withdrawn", "a withdrawal does not change"),
+        (&taken_back, "withdrawn", "a withdrawal is not taken back"),
+    ] {
+        let errors = withdrawn.check_edit(after);
+        assert!(
+            errors.iter().any(|e| e.field == field),
+            "{what}: {errors:?}"
+        );
+        assert!(!withdrawn.withdraws(after), "{what}");
+    }
+
+    let mut answered = open.clone();
+    answered.answer = Some(answer.clone());
+    let mut both = answered.clone();
+    both.withdrawn = withdrawn.withdrawn.clone();
+    for (before, what) in [
+        (&answered, "an answered decision is not withdrawn"),
+        (&open, "an answer and a withdrawal are not written together"),
+    ] {
+        let errors = before.check_edit(&both);
+        assert!(
+            errors.iter().any(|e| e.field == "withdrawn"),
+            "{what}: {errors:?}"
+        );
+        assert!(!before.withdraws(&both), "{what}");
+    }
 }
 
 #[test]

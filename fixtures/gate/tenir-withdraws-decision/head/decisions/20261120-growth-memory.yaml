@@ -1,0 +1,13 @@
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: { team: growth }
+cause: allocation/growth/release-notes/memory
+about: growth/release-notes
+question: release-notes needs 3Gi per run, and growth has 1Gi of its 8Gi left.
+options:
+  - { id: raise-allocation, summary: Ask ops for 2Gi more., cost: 2Gi of the cluster. }
+  - { id: keep-limit, summary: Keep 1Gi per run., cost: Runs may run out of memory. }
+fallback: The last accepted version keeps running.
+openedAt: 2026-11-20T07:00:03Z
+withdrawn: { at: 2026-11-20T09:40:00Z, why: "The run release-notes-29420640 of growth/release-notes was not refused a host." }

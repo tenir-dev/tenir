@@ -107,7 +107,14 @@ pub fn ended_line(matter: &Matter) -> String {
         },
         (_, Some(Outcome::Merged)) => "The change is merged.".to_owned(),
         (_, Some(Outcome::Closed)) => "The change was closed without a merge.".to_owned(),
-        (_, Some(Outcome::Withdrawn) | None) => "This is no longer needed.".to_owned(),
+        (_, Some(Outcome::Withdrawn) | None) => match &matter.asked {
+            Some(Asked {
+                owner,
+                withdrawn: Some(why),
+                ..
+            }) => format!("Tenir withdrew the decision for {owner}: {why}"),
+            _ => "This is no longer needed.".to_owned(),
+        },
     };
     escape(&line)
 }
@@ -229,7 +236,7 @@ fn body(matter: &Matter) -> String {
 
 fn choice(matter: &Matter, asked: &Asked) -> String {
     let mut lines = vec![asked.question.clone()];
-    if asked.given.is_none() {
+    if asked.is_open() {
         for option in &asked.options {
             lines.push(format!("• {} {}", option.summary, option.cost));
         }
@@ -243,9 +250,13 @@ fn choice(matter: &Matter, asked: &Asked) -> String {
     lines.join("\n")
 }
 
-/// Who answered a choice, and what: "Answered by a-login: Add the host."
+/// Who answered a choice, and what: "Answered by a-login: Add the host.";
+/// or why Tenir withdrew it.
 fn answered(matter: &Matter) -> Option<String> {
     let asked = matter.asked.as_ref()?;
+    if let Some(why) = &asked.withdrawn {
+        return Some(format!("Tenir withdrew it: {why}"));
+    }
     let given = asked.given.as_ref()?;
     let chosen = asked
         .options
@@ -257,7 +268,7 @@ fn answered(matter: &Matter) -> Option<String> {
 
 fn actions(matter: &Matter) -> Vec<Value> {
     let mut buttons = Vec::new();
-    if let Some(asked) = matter.asked.as_ref().filter(|a| a.given.is_none()) {
+    if let Some(asked) = matter.asked.as_ref().filter(|a| a.is_open()) {
         for (n, option) in asked.options.iter().take(BUTTONS).enumerate() {
             let label = option.summary.trim_end_matches('.');
             buttons.push(json!({
@@ -399,6 +410,7 @@ mod tests {
                     },
                 ],
                 given: None,
+                withdrawn: None,
             }),
             waiting: None,
             link: Some("https://github.com/example/record/pull/31".into()),
@@ -665,6 +677,36 @@ mod tests {
         assert_eq!(
             thinking(&["reading events".into()]).text,
             "Thinking… reading events"
+        );
+    }
+
+    #[test]
+    fn a_decision_tenir_withdrew_says_why_and_offers_nothing() {
+        let why = "The run release-notes-29420640 of growth/release-notes was not refused a host.";
+        let mut matter = unmet();
+        matter.asked.as_mut().unwrap().withdrawn = Some(why.into());
+        let message = super::matter(&matter, true);
+        let text = every_text(&message.blocks);
+        assert!(
+            text.contains(&format!("Tenir withdrew it: {why}")),
+            "{text}"
+        );
+        assert!(
+            !text.contains("The run keeps failing"),
+            "no option is offered: {text}"
+        );
+        assert!(!text.contains(DECIDE), "no button answers it: {text}");
+
+        let mut alone = matter.clone();
+        alone.kind = MatterKind::Decision;
+        alone.ended = Some(Ended {
+            at: "2026-11-20T09:40:00Z".into(),
+            outcome: Outcome::Withdrawn,
+            how: why.into(),
+        });
+        assert_eq!(
+            ended_line(&alone),
+            format!("Tenir withdrew the decision for ops: {why}")
         );
     }
 

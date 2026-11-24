@@ -331,6 +331,7 @@ One of: `v1alpha1`.
 | `owner` | `Crew` | yes | The one crew that answers. |
 | `question` | string | yes |  |
 | `version` | `Version` | yes |  |
+| `withdrawn` | `Withdrawn` | no | Written by Tenir instead of an answer, once the cause has gone. |
 
 ### `Answer`
 
@@ -381,6 +382,15 @@ One of: string.
 The version of every record file. A change to the shape of a file after the first tagged release comes with a new version and a migration note.
 
 One of: `v1alpha1`.
+
+### `Withdrawn`
+
+Why Tenir no longer asks: the decision's cause has gone.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `at` | `Timestamp` | yes |  |
+| `why` | string | yes | What made the cause go, in a sentence. |
 
 ### `WorkloadRef`
 

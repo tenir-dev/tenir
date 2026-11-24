@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 
 use super::common::lab;
 use super::task::{Setup, echo, image_from};
@@ -39,6 +39,44 @@ pub fn nosy() -> anyhow::Result<String> {
             planted()
         ),
     )
+}
+
+/// The host nosy calls.
+pub const HOST: &str = "example.com";
+
+/// The charter, with nosy's host among those growth may reach: ops' part of
+/// letting nosy call it.
+pub fn with_growth_host(charter: &str) -> anyhow::Result<String> {
+    let growth = "\nreach:\n  growth:\n";
+    let at = charter
+        .find(growth)
+        .context("the charter gives growth no reach")?
+        + growth.len();
+    let mut widened = charter.to_owned();
+    widened.insert_str(at, &format!("    hosts: [{HOST}]\n"));
+    Ok(widened)
+}
+
+/// nosy's workload file, with its host in its reach: growth's part, a new
+/// version of nosy.
+pub fn with_nosy_host(workload: &str) -> anyhow::Result<String> {
+    ensure!(
+        workload.contains("\nreach: {}\n"),
+        "nosy's reach is not empty: {workload}"
+    );
+    Ok(workload.replace("\nreach: {}\n", &format!("\nreach:\n  hosts: [{HOST}]\n")))
+}
+
+/// Whether nosy is placed with its host in its reach.
+pub fn placed_with_host(record: &tenir_record::Snapshot) -> bool {
+    record
+        .platforms
+        .values()
+        .flat_map(|p| &p.workloads)
+        .any(|placed| {
+            placed.workload.to_string() == "growth/nosy"
+                && placed.reach.hosts.iter().any(|h| h.as_str() == HOST)
+        })
 }
 
 pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {

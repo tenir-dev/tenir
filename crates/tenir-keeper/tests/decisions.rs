@@ -8,7 +8,8 @@ use std::path::PathBuf;
 
 use tenir_githost::{ChangeRef, ChangeStatus, Gate, State};
 use tenir_keeper::checks::run::{RunCheck, judge};
-use tenir_keeper::decisions::{Item, for_run, is_open, list};
+use tenir_keeper::decisions::{Item, for_run, is_open, list, reach_gone, settled};
+use tenir_keeper::diagnose::{Diagnosis, Origin};
 use tenir_keeper::run::RunResult;
 use tenir_record::decision::Crew;
 use tenir_record::platform::{Placed, Platform};
@@ -189,4 +190,107 @@ fn a_cause_is_asked_once_and_both_forms_are_one_list() {
     }
     assert!(!is_open(&record, &lab(), &cause));
     assert_eq!(list(&record, &lab(), &[]).len(), 0);
+}
+
+/// A run of notes that started at `started`, refused `refused`.
+fn run_at(placed: &Placed, started: &str, code: i32, refused: &[&str]) -> RunCheck {
+    let mut run = check(placed, code, 100, refused);
+    run.job = format!("notes-{}", started.replace([':', '-'], "").to_lowercase());
+    run.started = Some(started.into());
+    run
+}
+
+#[test]
+fn a_reach_decision_no_longer_stands_once_a_later_run_is_not_refused() {
+    let record = record();
+    let charter = &record.charters[&lab()];
+    let opened = Timestamp::parse("2026-11-20T07:00:03Z").unwrap();
+    let p = placed("6Gi");
+    let refused = run_at(&p, "2026-11-20T06:59:00Z", 0, &["example.com"]);
+    let (_, reach) = for_run(
+        &refused,
+        &p,
+        std::slice::from_ref(&p),
+        WhileOpen::KeepLastVersion,
+        charter,
+        &lab(),
+        0,
+        opened,
+    )
+    .unwrap();
+
+    // Ops added the host and the team named it, or the team stopped
+    // calling it: the next run is not refused.
+    let later = run_at(&p, "2026-11-20T07:10:00Z", 0, &[]);
+    assert_eq!(
+        reach_gone(&reach, std::slice::from_ref(&later)).as_deref(),
+        Some("The run notes-20261120t071000z of growth/notes was not refused a host.")
+    );
+    // Nor for a later run that fails for another reason: nothing refused it
+    // at its reach, which is all the decision asks about.
+    let failed = run_at(&p, "2026-11-20T07:10:00Z", 3, &[]);
+    assert!(reach_gone(&reach, std::slice::from_ref(&failed)).is_some());
+
+    // The run that opened it, a later one refused again, one the sandbox
+    // did not resolve a host for, and no run at all leave it standing.
+    let again = run_at(&p, "2026-11-20T07:10:00Z", 0, &["example.com"]);
+    let mut unresolved = run_at(&p, "2026-11-20T07:10:00Z", 1, &[]);
+    unresolved.diagnosis = Some(Diagnosis {
+        origin: Origin::Reach {
+            host: "example.com".into(),
+        },
+        because: "it calls example.com, which its reach does not name".into(),
+        evidence: Vec::new(),
+    });
+    for (runs, what) in [
+        (vec![refused.clone()], "the run that opened it"),
+        (vec![again], "a run refused again"),
+        (vec![unresolved], "a host the sandbox did not resolve"),
+        (vec![], "no run judged"),
+    ] {
+        assert_eq!(reach_gone(&reach, &runs), None, "{what}");
+    }
+
+    // An answered decision, and one about something else, are not withdrawn.
+    let mut answered = reach.clone();
+    answered.answer = Some(tenir_record::decision::Answer {
+        option: Name::new("refuse").unwrap(),
+        by: tenir_record::values::Login::parse("avery").unwrap(),
+        at: Timestamp::parse("2026-11-20T07:05:00Z").unwrap(),
+    });
+    assert_eq!(reach_gone(&answered, std::slice::from_ref(&later)), None);
+    let (_, memory) = for_run(
+        &check(&p, 137, 6144, &[]),
+        &p,
+        std::slice::from_ref(&p),
+        WhileOpen::KeepLastVersion,
+        charter,
+        &lab(),
+        0,
+        opened,
+    )
+    .unwrap();
+    assert_eq!(reach_gone(&memory, std::slice::from_ref(&later)), None);
+}
+
+#[test]
+fn a_withdrawn_decision_is_not_open_and_settles_nothing() {
+    let mut record = record();
+    let (id, decision) = record.decisions.iter_mut().next().unwrap();
+    let id = id.clone();
+    let cause = decision.cause.clone();
+    decision.withdrawn = Some(tenir_record::decision::Withdrawn {
+        at: Timestamp::parse("2026-11-20T09:00:00Z").unwrap(),
+        why: "The run notes-29420640 of growth/notes was not refused a host.".into(),
+    });
+    assert!(!is_open(&record, &lab(), &cause));
+    assert_eq!(list(&record, &lab(), &[]).len(), 0, "{id} is not listed");
+    // A cause that comes back asks again, whenever it was withdrawn.
+    assert!(!settled(&record, &lab(), &cause, None));
+    assert!(!settled(
+        &record,
+        &lab(),
+        &cause,
+        Some(Timestamp::parse("2026-11-19T00:00:00Z").unwrap())
+    ));
 }

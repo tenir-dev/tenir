@@ -1,0 +1,14 @@
+# expect: withdrawn.at | cannot come before the decision was opened
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: ops
+cause: reach/growth/nosy
+about: growth/nosy
+question: nosy calls example.com, which growth's reach does not list.
+options:
+  - { id: refuse, summary: Keep the reach as it is., cost: The run keeps failing. }
+  - { id: pause, summary: Pause nosy., cost: It does not run. }
+fallback: Runs continue, and calls to example.com are refused.
+openedAt: 2026-11-23T13:54:32Z
+withdrawn: { at: 2026-11-23T13:50:00Z, why: "The run nosy-dkrkx of growth/nosy was not refused a host." }

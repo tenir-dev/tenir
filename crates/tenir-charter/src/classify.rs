@@ -135,6 +135,7 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 ),
                 Change::DecisionOpened { id }
                 | Change::DecisionAnswered { id }
+                | Change::DecisionWithdrawn { id }
                 | Change::DecisionRewritten { id, .. }
                 | Change::DecisionRemoved { id } => {
                     (Subject::Decision { id: id.clone() }, None, None)

@@ -513,6 +513,18 @@ impl<'c> Setup<'c> {
     /// A change of alice's to a file of the record, merged once the gate
     /// passes; ops approve what waits for them.
     pub async fn as_alice(&self, branch: &str, path: &str, text: String) -> anyhow::Result<()> {
+        self.as_person("alice", branch, path, text).await
+    }
+
+    /// A change of `login`'s to a file of the record, merged once the gate
+    /// passes; ops approve what waits for them.
+    pub async fn as_person(
+        &self,
+        login: &str,
+        branch: &str,
+        path: &str,
+        text: String,
+    ) -> anyhow::Result<()> {
         let host = &self.keeper.host;
         let change = host.open_change_as(
             tenir_githost::NewChange {
@@ -521,7 +533,7 @@ impl<'c> Setup<'c> {
                 body: String::new(),
                 files: [(path.to_owned(), Some(text.into_bytes()))].into(),
             },
-            "alice",
+            login,
         )?;
         if host.change(&change).await?.gate == tenir_githost::Gate::Pending {
             host.approve(&change, "avery")?;
@@ -530,8 +542,26 @@ impl<'c> Setup<'c> {
         ensure!(gate == tenir_githost::Gate::Passed, "{branch}: {gate:?}");
         host.merge(&change).await?;
         crate::record::publish(&self.bare, self.cluster)?;
-        println!("  alice's {branch} merged as #{}", change.number);
+        println!("  {login}'s {branch} merged as #{}", change.number);
         Ok(())
+    }
+
+    /// Ticks until the keeper has nothing under way. The local Git host
+    /// judges a change against main as it is at that moment, so a person's
+    /// change merged beside one of Tenir's would leave Tenir's behind.
+    pub async fn until_idle(&self) -> anyhow::Result<()> {
+        let started = Instant::now();
+        loop {
+            let status = self.tick().await?;
+            if matches!(status, Status::Idle { .. }) {
+                return Ok(());
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(15 * 60),
+                "the keeper still had something under way after 15 minutes: {status:?}"
+            );
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
     }
 
     /// Ticks until the workload's CronJob is on the cluster.
