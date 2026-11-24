@@ -1,3 +1,6 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A host outside a workload's reach, which ops then let it reach. nosy's
 //! run is refused example.com, and ops get their decision, as in
 //! conflict-reach. Ops add the host to growth's reach and growth names it in
