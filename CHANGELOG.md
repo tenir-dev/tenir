@@ -8,6 +8,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 - The keeper's endpoints for the Slack process are `/matters`, `/prepare` and `/change/<number>`, without their `slack/` prefix, so that Tenir's console reads the same matters and asks for the same prepared changes. Each takes the token of the process that calls, and `/matters` now asks for one too. A change prepared for someone names where it was asked for, and a correction from Slack or the console updates the same pull request. The earlier names answer the Slack process of 0.5.0 until it is upgraded too.
 
+### Fixed
+
+- In Slack, someone who has not connected GitHub yet and clicks a button again before they have gets what they clicked last, not what they clicked first. Tenir names what it will do in its message to connect, and says when a later click replaces an earlier one. What it tells that person alone now appears beside the message they clicked rather than in its thread, which Slack shows only once its replies are opened. Before, the first click was kept, later ones were refused with "Finish connecting GitHub first", and a wrong answer clicked first was the one given.
+
 ## [0.5.0] - 2026-11-24
 
 A record from 0.4 needs no change: the charter's `slack` entry and a decision's `withdrawn` are new and optional, and a record without them reads as before.

@@ -75,6 +75,8 @@ slack:
 
 Then a person connects GitHub once from Slack, by the device flow of your `tenir` GitHub App, and what they ask for or click is done as them: their own pull request, their own approval. The charter is asked first, and a refusal is shown to that person only. Messages that wait for a decision or an approval then carry buttons, and each button asks once more before it counts.
 
+The first time, Tenir shows the person alone the page and the code to connect, beside the message they clicked, and says what it will do once they have. Until they have, each click replaces the one before, and Tenir says which it keeps: a wrong button clicked first is undone by clicking the right one.
+
 For this, the `tenir` app needs **Enable Device Flow** switched on in its settings on GitHub, and its client ID added to its Secret as `client-id`:
 
 ```bash
