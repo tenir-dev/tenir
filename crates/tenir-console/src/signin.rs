@@ -367,8 +367,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_sign_in_goes_to_github_with_its_state_challenge_and_way_back() {
-        let signins = SignIns::default();
-        let started = signins.start(&config(), "/decisions").unwrap();
+        let sign_ins = SignIns::default();
+        let started = sign_ins.start(&config(), "/decisions").unwrap();
         assert!(started.authorize.starts_with("https://github.example/login/oauth/authorize?client_id=Iv1.client&redirect_uri=https%3A%2F%2Ftenir.example.com%2Fgithub%2Fcallback&state="));
         assert!(started.authorize.contains("&code_challenge_method=S256"));
         assert!(!started.authorize.contains(&started.binding));
@@ -381,10 +381,10 @@ mod tests {
             .next()
             .unwrap()
             .to_owned();
-        assert!(signins.take(&state, Some("another browser")).is_none());
+        assert!(sign_ins.take(&state, Some("another browser")).is_none());
         // The state is spent once taken, rightly or not.
-        assert!(signins.take(&state, Some(&started.binding)).is_none());
-        let started = signins.start(&config(), "//evil.example/").unwrap();
+        assert!(sign_ins.take(&state, Some(&started.binding)).is_none());
+        let started = sign_ins.start(&config(), "//evil.example/").unwrap();
         let state = started
             .authorize
             .split("state=")
@@ -394,15 +394,15 @@ mod tests {
             .next()
             .unwrap()
             .to_owned();
-        let back = signins.take(&state, Some(&started.binding)).unwrap();
+        let back = sign_ins.take(&state, Some(&started.binding)).unwrap();
         assert_eq!(back.next, "/", "nothing leads to another site");
         assert_eq!(back.verifier.len(), 43);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_sign_in_that_takes_too_long_is_refused() {
-        let signins = SignIns::default();
-        let started = signins.start(&config(), "/").unwrap();
+        let sign_ins = SignIns::default();
+        let started = sign_ins.start(&config(), "/").unwrap();
         let state = started
             .authorize
             .split("state=")
@@ -413,23 +413,23 @@ mod tests {
             .unwrap()
             .to_owned();
         tokio::time::advance(FLOW_LASTS).await;
-        assert!(signins.take(&state, Some(&started.binding)).is_none());
+        assert!(sign_ins.take(&state, Some(&started.binding)).is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn failed_sign_ins_are_limited_for_a_while() {
-        let signins = SignIns::default();
+        let sign_ins = SignIns::default();
         for _ in 0..MOST_FAILURES - 1 {
-            signins.failed();
+            sign_ins.failed();
         }
-        assert!(signins.start(&config(), "/").is_ok());
-        signins.failed();
+        assert!(sign_ins.start(&config(), "/").is_ok());
+        sign_ins.failed();
         assert!(matches!(
-            signins.start(&config(), "/"),
+            sign_ins.start(&config(), "/"),
             Err(NotStarted::Limited { .. })
         ));
         tokio::time::advance(FAILURES_WITHIN).await;
-        assert!(signins.start(&config(), "/").is_ok());
+        assert!(sign_ins.start(&config(), "/").is_ok());
     }
 
     #[test]

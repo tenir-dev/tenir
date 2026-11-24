@@ -48,7 +48,7 @@ pub fn sign_in(
     said: Option<String>,
     next: Option<&str>,
 ) -> Response {
-    let limited = console.signins.limited().map(|until| {
+    let limited = console.sign_ins.limited().map(|until| {
         format!(
             "Too many sign-ins failed in the last minutes. Sign in again after {}.",
             crate::pages::clock(until, jiff::Timestamp::now())
@@ -99,7 +99,7 @@ pub async fn page(
 /// can bring back.
 pub async fn start(State(console): State<Arc<Console>>, Query(asked): Query<Asked>) -> Response {
     match console
-        .signins
+        .sign_ins
         .start(&console.config, asked.next.as_deref().unwrap_or("/"))
     {
         Ok(started) => {
@@ -143,7 +143,7 @@ struct Refused {
 }
 
 fn not_signed_in(console: &Console, why: &str) -> Response {
-    console.signins.failed();
+    console.sign_ins.failed();
     let mut response = sign_in(
         console,
         StatusCode::UNAUTHORIZED,
@@ -174,7 +174,7 @@ pub async fn callback(
         return not_signed_in(&console, "GitHub's answer carried no code");
     };
     let binding = cookie(&headers, console.binding_cookie());
-    let Some(returned) = console.signins.take(state, binding.as_deref()) else {
+    let Some(returned) = console.sign_ins.take(state, binding.as_deref()) else {
         return not_signed_in(
             &console,
             "the sign-in was not started in this browser, or took longer than ten minutes",
@@ -211,7 +211,7 @@ pub async fn callback(
             response
         }
         Outcome::CannotRead { login } => {
-            console.signins.failed();
+            console.sign_ins.failed();
             eprintln!(
                 "tenir console: {login} cannot read {}, so they got no session",
                 console.config.repository

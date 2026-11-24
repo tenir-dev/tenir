@@ -35,7 +35,7 @@ const SCRIPT: &str = include_str!("../assets/console.js");
 pub struct Console {
     pub config: Config,
     pub sessions: Sessions,
-    pub signins: SignIns,
+    pub sign_ins: SignIns,
     pub keeper: Keeper,
     /// The client for GitHub.
     pub github: reqwest::Client,
@@ -63,7 +63,7 @@ impl Console {
         Arc::new(Self {
             config,
             sessions: Sessions::default(),
-            signins: SignIns::default(),
+            sign_ins: SignIns::default(),
             keeper,
             github,
             views: Views::new(),

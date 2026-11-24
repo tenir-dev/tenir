@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn texts_compare_whole() {
         assert!(same("abc", "abc"));
-        assert!(!same("abc", "abd"));
+        assert!(!same("abc", "abx"));
         assert!(!same("abc", "ab"));
     }
 }
