@@ -102,7 +102,8 @@ pub trait GitHost {
         &self,
         change: NewChange,
     ) -> impl Future<Output = Result<ChangeRef, Error>> + Send;
-    /// Adds a commit to a pull request's branch.
+    /// Adds a commit to a pull request's branch, unless the branch holds the
+    /// files as given already.
     fn push_to_change(
         &self,
         change: &ChangeRef,

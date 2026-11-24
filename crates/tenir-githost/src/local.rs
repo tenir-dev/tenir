@@ -248,8 +248,13 @@ impl GitHost for LocalHost {
         let pull = self.load(change.number)?;
         self.work.fetch()?;
         self.work.checkout(&pull.branch)?;
-        self.work
-            .commit(&files, &format!("{} (more)", pull.title))?;
+        if self
+            .work
+            .commit_changes(&files, &format!("{} (more)", pull.title))?
+            .is_none()
+        {
+            return Ok(());
+        }
         self.work.push(&pull.branch)
     }
 
