@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-24
+
+A record from 0.4 needs no change: the charter's `slack` entry and a decision's `withdrawn` are new and optional, and a record without them reads as before.
+
 ### Added
 
 - Tenir withdraws a decision about a host that a run was refused, once a later run of the workload is not refused, for instance after ops add the host to the reach. It does so in a pull request of its own that says why, which only Tenir may make, and the decision's file gains `withdrawn: { at, why }`. A withdrawn decision asks nothing more and is not answered. A record without it is unchanged.
@@ -50,7 +54,8 @@ The first release from this repository. Tenir was developed privately before; it
 
 See the [security model](docs/security-model.md) for what this release does not protect against.
 
-[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/tenir-dev/tenir/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/tenir-dev/tenir/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/tenir-dev/tenir/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/tenir-dev/tenir/releases/tag/v0.4.1
