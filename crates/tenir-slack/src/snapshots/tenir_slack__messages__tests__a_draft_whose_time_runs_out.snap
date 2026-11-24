@@ -1,0 +1,50 @@
+---
+source: crates/tenir-slack/src/messages.rs
+expression: "shown(&matter(&draft, false))"
+---
+growth/triage is a draft, and its time runs out · cluster lab
+It has no scenarios, so it runs as a draft. Tenir retires it on 2026-11-25 unless its owner adds scenarios.
+Since 2026-11-18 09:00 UTC · https://github.com/example/record/tree/main/workloads/growth/triage
+---
+[
+  {
+    "text": {
+      "text": "*growth/triage is a draft, and its time runs out* · cluster lab",
+      "type": "mrkdwn",
+      "verbatim": true
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "It has no scenarios, so it runs as a draft. Tenir retires it on 2026-11-25 unless its owner adds scenarios.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "elements": [
+      {
+        "action_id": "open",
+        "text": {
+          "text": "Open on GitHub",
+          "type": "plain_text"
+        },
+        "type": "button",
+        "url": "https://github.com/example/record/tree/main/workloads/growth/triage"
+      }
+    ],
+    "type": "actions"
+  },
+  {
+    "elements": [
+      {
+        "text": "Since <!date^1794992400^{date_short_pretty} at {time}|2026-11-18 09:00 UTC>",
+        "type": "mrkdwn",
+        "verbatim": true
+      }
+    ],
+    "type": "context"
+  }
+]

@@ -1,0 +1,7 @@
+# Ops put Tenir into a Slack channel, by the charter's slack entry.
+base: lab
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: slack", outcome: allowed, why: "ops: avery is the author" }

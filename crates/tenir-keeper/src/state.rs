@@ -140,11 +140,25 @@ pub struct Report {
     /// The latest changelog entries, the latest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changelog: Vec<ChangelogLine>,
+    /// What a channel should show now: the open matters, and those that
+    /// ended in the last day.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub matters: Vec<tenir_chat::Matter>,
+    /// The charter's slack entry, when it has one.
+    #[serde(skip)]
+    pub slack: Option<tenir_record::charter::Slack>,
+    /// The record as the last tick read it.
+    #[serde(skip)]
+    pub record: Option<Arc<tenir_record::Snapshot>>,
 }
 
 /// What a tick saw of the workloads and the platform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Views {
+    /// What a channel should show now.
+    pub matters: Vec<tenir_chat::Matter>,
+    /// The charter's slack entry, when it has one.
+    pub slack: Option<tenir_record::charter::Slack>,
     pub workloads: Vec<WorkloadView>,
     pub components: Vec<ComponentView>,
     /// Workloads that moved between kept and unmet in this tick, once for
@@ -212,10 +226,17 @@ impl Shared {
             blocked: Vec::new(),
             changes: Vec::new(),
             changelog: Vec::new(),
+            matters: Vec::new(),
+            slack: None,
+            record: None,
         })))
     }
 
     /// Keeps what the last tick saw of the workloads and the platform.
+    pub async fn record_snapshot(&self, record: Arc<tenir_record::Snapshot>) {
+        self.0.write().await.record = Some(record);
+    }
+
     pub async fn record_views(&self, views: Views) {
         let mut report = self.0.write().await;
         report.components = views.components;
@@ -224,6 +245,8 @@ impl Shared {
         report.blocked = views.blocked;
         report.changes = views.changes;
         report.changelog = views.changelog;
+        report.matters = views.matters;
+        report.slack = views.slack;
         report.moves.extend(views.moves);
         let excess = report.moves.len().saturating_sub(MOVES_KEPT);
         report.moves.drain(..excess);

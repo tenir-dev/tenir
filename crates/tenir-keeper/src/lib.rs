@@ -9,6 +9,7 @@
 //! where the last one stopped.
 
 pub mod adopt;
+pub mod asked;
 pub mod ax_sync;
 pub mod branch;
 pub mod bypass;
@@ -22,8 +23,10 @@ pub mod engine_jobs;
 pub mod evidence;
 pub mod execute;
 pub mod expiry;
+pub mod look;
 pub mod r#loop;
 pub mod materialise;
+pub mod matters;
 pub mod notify;
 pub mod plan;
 pub mod repair;
@@ -165,6 +168,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// again on main's head.
     catching_up: Mutex<Option<ChangeStatus>>,
     views: Mutex<Option<state::Views>>,
+    /// The record as the last tick read it.
+    record: Mutex<Option<Arc<Snapshot>>>,
     /// Tries declarations and drafts them, when set.
     pub trials: Option<Arc<dyn trial::Trials>>,
     /// Runs placed workloads' scenarios, when set.
@@ -177,6 +182,11 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub runs: Option<Arc<dyn runs::Runs>>,
     /// The failing last runs the latest tick saw, with their diagnosis.
     failing: Mutex<Vec<checks::run::RunCheck>>,
+    /// What is remembered of the matters between ticks, to say how each
+    /// ended.
+    matters: Mutex<matters::Memory>,
+    /// The engine's reading of why each unmet workload's run failed.
+    likely: Mutex<BTreeMap<tenir_record::values::WorkloadRef, String>>,
     /// Tells the crews when a decision opens or a promise becomes unmet.
     pub notifier: Option<Arc<notify::Notifier>>,
     /// Words drafts, explanations and decisions, and proposes patches; every
@@ -221,12 +231,15 @@ impl<H, S> Keeper<H, S> {
             picked_up: Mutex::new(Vec::new()),
             catching_up: Mutex::new(None),
             views: Mutex::new(None),
+            record: Mutex::new(None),
             trials: None,
             scenarios: None,
             run_checks: None,
             open_causes: Mutex::new(BTreeMap::new()),
             runs: None,
             failing: Mutex::new(Vec::new()),
+            matters: Mutex::new(matters::Memory::default()),
+            likely: Mutex::new(BTreeMap::new()),
             notifier: None,
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
@@ -254,12 +267,15 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             picked_up: Mutex::new(Vec::new()),
             catching_up: Mutex::new(None),
             views: Mutex::new(None),
+            record: Mutex::new(None),
             trials: self.trials,
             scenarios: self.scenarios,
             run_checks: self.run_checks,
             open_causes: self.open_causes,
             runs: self.runs,
             failing: self.failing,
+            matters: self.matters,
+            likely: self.likely,
             notifier: self.notifier,
             engine: self.engine,
             releases: self.releases,
@@ -422,6 +438,11 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
     /// What the last tick saw of the workloads and the platform, once.
     pub fn last_views(&self) -> Option<state::Views> {
         self.views.lock().ok().and_then(|mut v| v.take())
+    }
+
+    /// The record as the last tick read it, once.
+    pub fn last_record(&self) -> Option<Arc<Snapshot>> {
+        self.record.lock().ok().and_then(|mut r| r.take())
     }
 
     pub fn picked_up(&self) -> Vec<declare::PickedUp> {
@@ -1512,6 +1533,9 @@ where
     /// The workloads' states and the platform's components, from the record
     /// at the head and the open pull requests that bring a workload's file.
     async fn observe(&self, record: &Snapshot) {
+        if let Ok(mut last) = self.record.lock() {
+            *last = Some(Arc::new(record.clone()));
+        }
         let Ok(changes) = self.host.all_open_changes().await else {
             return;
         };
@@ -1596,6 +1620,9 @@ where
                 && let Some(why) = self.explained(record, check).await
             {
                 *line = format!("{line}. Likely cause: {why}");
+                if let Ok(mut likely) = self.likely.lock() {
+                    likely.insert(workload.clone(), why);
+                }
             }
         }
         for (workload, unmet, line) in &moves {
@@ -1610,7 +1637,13 @@ where
                 .await;
             }
         }
+        let matters = self.matters(record, &runs, &waiting).await;
         let views = state::Views {
+            matters,
+            slack: record
+                .charters
+                .get(&self.cluster)
+                .and_then(|c| c.slack.clone()),
             workloads: state::workload_views(record, &self.cluster, &open, &runs),
             components: state::component_views(record, &self.cluster),
             moves: moves.into_iter().map(|(_, _, line)| line).collect(),
@@ -1621,6 +1654,50 @@ where
         };
         if let Ok(mut last) = self.views.lock() {
             *last = Some(views);
+        }
+    }
+
+    /// What a channel should show now: see [`matters`].
+    async fn matters(
+        &self,
+        record: &Snapshot,
+        runs: &[checks::run::RunCheck],
+        waiting: &[tenir_githost::ChangeStatus],
+    ) -> Vec<tenir_chat::Matter> {
+        // A reading is good for the stretch it was made in.
+        let likely = match self.likely.lock() {
+            Ok(mut likely) => {
+                likely.retain(|w, _| {
+                    runs.iter()
+                        .any(|r| &r.workload == w && !r.findings.is_empty())
+                });
+                likely.clone()
+            }
+            Err(_) => BTreeMap::new(),
+        };
+        let left = match self.matters.lock() {
+            Ok(memory) => memory.no_longer_waiting(waiting),
+            Err(_) => Vec::new(),
+        };
+        let mut landed = BTreeMap::new();
+        for change in left {
+            if let Ok(status) = self.host.change(&change).await {
+                landed.insert(change.number, status.state);
+            }
+        }
+        let look = matters::Seen {
+            record,
+            cluster: &self.cluster,
+            runs,
+            waiting,
+            record_url: self.notifier.as_ref().map(|n| n.record_url.as_str()),
+            now: tenir_record::values::Timestamp::now(),
+            likely: &likely,
+        };
+        let seen = matters::seen(&look);
+        match self.matters.lock() {
+            Ok(mut memory) => memory.turn(&look, seen, &landed),
+            Err(_) => seen,
         }
     }
 

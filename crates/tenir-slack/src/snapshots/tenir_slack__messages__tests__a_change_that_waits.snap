@@ -1,0 +1,88 @@
+---
+source: crates/tenir-slack/src/messages.rs
+expression: "shown(&matter(&change, true))"
+---
+A change waits for approval · cluster lab
+Tenir opened a change that it may not make alone.
+Place growth/weekly-digest on lab
+It waits for approval from ops: authority.team is ask.
+Since 2026-11-20 07:00 UTC · https://github.com/example/record/pull/16
+---
+[
+  {
+    "text": {
+      "text": "*A change waits for approval* · cluster lab",
+      "type": "mrkdwn",
+      "verbatim": true
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "Tenir opened a change that it may not make alone.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "Place growth/weekly-digest on lab\nIt waits for approval from ops: authority.team is ask.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "elements": [
+      {
+        "action_id": "approve",
+        "confirm": {
+          "confirm": {
+            "text": "Approve",
+            "type": "plain_text"
+          },
+          "deny": {
+            "text": "Cancel",
+            "type": "plain_text"
+          },
+          "text": {
+            "emoji": false,
+            "text": "Place growth/weekly-digest on lab",
+            "type": "plain_text"
+          },
+          "title": {
+            "text": "Approve this change?",
+            "type": "plain_text"
+          }
+        },
+        "text": {
+          "text": "Approve",
+          "type": "plain_text"
+        },
+        "type": "button",
+        "value": "16"
+      },
+      {
+        "action_id": "open",
+        "text": {
+          "text": "Open on GitHub",
+          "type": "plain_text"
+        },
+        "type": "button",
+        "url": "https://github.com/example/record/pull/16"
+      }
+    ],
+    "type": "actions"
+  },
+  {
+    "elements": [
+      {
+        "text": "Since <!date^1795158003^{date_short_pretty} at {time}|2026-11-20 07:00 UTC>",
+        "type": "mrkdwn",
+        "verbatim": true
+      }
+    ],
+    "type": "context"
+  }
+]

@@ -22,6 +22,7 @@
 //! authority: { workload-same-version: alone, platform-patch: alone, ... }
 //! pins: [{ component: ax, version: 68877621f9e2, until: 2027-01-31 }]
 //! notify: { ops: tenir-notify-ops, teams: { growth: tenir-notify-growth } }
+//! slack: { channels: [C0123456789], actForPeople: false }
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,7 +34,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::Version;
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
-use crate::values::{Date, Duration, Host, Login, Quantity, RegistryPath};
+use crate::values::{Date, Duration, Host, Login, Quantity, RegistryPath, SlackChannel};
 
 /// The key under `allocations` that holds the allocation for draft
 /// workloads and trial runs. It cannot be a team's name.
@@ -76,6 +77,9 @@ pub struct Charter {
     /// The secrets that hold each crew's webhook address.
     #[serde(default)]
     pub notify: Notify,
+    /// Tenir in Slack. Without it, Tenir is in no channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slack: Option<Slack>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -322,6 +326,20 @@ pub struct Notify {
     pub teams: BTreeMap<Name, Name>,
 }
 
+/// Tenir in Slack, for a cluster whose team created Tenir's Slack app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Slack {
+    /// The channels Tenir speaks and answers in. Everyone in them reads
+    /// what Tenir says about this cluster.
+    pub channels: Vec<SlackChannel>,
+    /// Whether a person who connected their account at the Git host may act
+    /// from Slack, in their own name. Without it, Tenir only tells, answers
+    /// and prepares there.
+    #[serde(default)]
+    pub act_for_people: bool,
+}
+
 impl Charter {
     pub fn is_held(&self) -> bool {
         self.state == CharterState::Held
@@ -518,6 +536,13 @@ impl Validate for Charter {
                     format!("{team} is not a team under people.teams"),
                 );
             }
+        }
+
+        if let Some(slack) = &self.slack {
+            if slack.channels.is_empty() {
+                errors.push("slack.channels", "at least one channel must be named");
+            }
+            duplicates(&mut errors, "slack.channels", &slack.channels);
         }
 
         errors.into_vec()

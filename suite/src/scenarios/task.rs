@@ -317,6 +317,9 @@ impl<'c> Setup<'c> {
         if let Some(views) = self.keeper.last_views() {
             self.shared.record_views(views).await;
         }
+        if let Some(record) = self.keeper.last_record() {
+            self.shared.record_snapshot(record).await;
+        }
         if pause {
             tokio::time::sleep(Duration::from_secs(5)).await;
         }

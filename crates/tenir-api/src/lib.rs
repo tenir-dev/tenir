@@ -10,6 +10,7 @@
 
 pub mod actions;
 pub mod host;
+pub mod signin;
 
 /// An action the charter does not allow the person.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

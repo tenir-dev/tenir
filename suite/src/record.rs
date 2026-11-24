@@ -25,7 +25,7 @@ pub struct Record {
     pub dir: TempDir,
 }
 
-fn identity() -> Identity {
+pub fn identity() -> Identity {
     Identity {
         name: "tenir[bot]".into(),
         email: "tenir@example.test".into(),
@@ -52,7 +52,7 @@ fn git(dir: &Path, args: &[&str], env: &[(&str, String)]) -> anyhow::Result<Stri
 
 /// The gate as `tenir verify` runs it: it passes when every change is
 /// allowed, waits while changes need approvals, and fails otherwise.
-fn gate() -> Box<GateFn> {
+pub fn gate() -> Box<GateFn> {
     Box::new(|input| {
         let packs = match crate::packs::index() {
             Ok(packs) => packs,

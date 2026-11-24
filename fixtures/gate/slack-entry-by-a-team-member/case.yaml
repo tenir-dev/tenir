@@ -1,0 +1,8 @@
+# A team member puts Tenir into a Slack channel. Where Tenir speaks is the
+# charter's to say, and only the base charter's ops may change it.
+base: lab
+author: alice
+approvals: [bob]
+passes: false
+expect:
+  - { change: "charter lab changed: slack", outcome: needs, from: [ops], why: only ops change the charter }

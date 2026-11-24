@@ -15,6 +15,7 @@ readme.workspace = true
 
 [dependencies]
 axum.workspace = true
+tenir-api.workspace = true
 jiff.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
@@ -27,6 +28,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tenir-ax.workspace = true
 tenir-charter.workspace = true
+tenir-chat.workspace = true
 tenir-cluster.workspace = true
 tenir-engine.workspace = true
 tenir-githost.workspace = true

@@ -278,6 +278,10 @@ async fn the_read_endpoints_give_what_the_last_tick_saw() {
     assert!(changelog[0]["summary"].is_string());
     let decisions = get("/decisions").await;
     assert!(decisions.is_array(), "{decisions}");
+    let listing = get("/slack/matters").await;
+    assert_eq!(listing["cluster"], "lab", "{listing}");
+    assert!(listing["channels"].is_array(), "{listing}");
+    assert!(listing["matters"].is_array(), "{listing}");
 }
 
 /// A person's pull request on a branch named as Tenir names its own is not

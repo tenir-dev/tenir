@@ -97,6 +97,9 @@ pub async fn run<H, S, G, C, L, F>(
         if let Some(views) = keeper.last_views() {
             shared.record_views(views).await;
         }
+        if let Some(record) = keeper.last_record() {
+            shared.record_snapshot(record).await;
+        }
     }
 }
 
@@ -119,6 +122,7 @@ pub fn router(shared: Shared) -> Router {
         .route("/decisions", get(decisions))
         .route("/changelog", get(changelog))
         .route("/changes", get(changes))
+        .route("/slack/matters", get(matters))
         .with_state(shared)
 }
 
@@ -260,6 +264,19 @@ pub async fn serve_engine(
         .await
 }
 
+/// Serves `app` on `address`: the engine's port, where the engine jobs'
+/// endpoints and the agent's questions listen apart from the rest.
+pub async fn serve_router(
+    address: SocketAddr,
+    app: Router,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(stop)
+        .await
+}
+
 /// The keeper's report, through the secret filter: this endpoint asks for no
 /// sign-in, and a tick's error can quote what a command or a server answered.
 async fn status(State(shared): State<Shared>) -> impl IntoResponse {
@@ -291,6 +308,23 @@ async fn changelog(State(shared): State<Shared>) -> impl IntoResponse {
 
 async fn changes(State(shared): State<Shared>) -> impl IntoResponse {
     axum::Json(shared.report().await.changes)
+}
+
+/// `GET /slack/matters`: where Tenir lives in Slack, as the charter says,
+/// and what those channels should show now: the open matters and those that
+/// ended in the last day.
+async fn matters(State(shared): State<Shared>) -> impl IntoResponse {
+    let report = shared.report().await;
+    axum::Json(tenir_chat::Listing {
+        cluster: report.cluster.clone(),
+        channels: report
+            .slack
+            .as_ref()
+            .map(|s| s.channels.iter().map(ToString::to_string).collect())
+            .unwrap_or_default(),
+        act_for_people: report.slack.as_ref().is_some_and(|s| s.act_for_people),
+        matters: report.matters,
+    })
 }
 
 async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {

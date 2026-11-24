@@ -1,0 +1,776 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Acting in a person's own name, where the charter lets Slack do it. A
+//! person connects GitHub once, by the device flow of the team's own
+//! `tenir` GitHub App, and from then on what they ask for, and what they
+//! click, is done as them at the Git host: their own pull request, their
+//! own approval. The charter is asked first, and a refusal is shown to that
+//! person only.
+//!
+//! The sign-ins live in this process's memory, by Slack's id. They are
+//! renewed while they last and gone at a restart.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use tenir_api::signin::{self, SignIn};
+use tenir_chat::{Listing, Request};
+use tenir_githost::NewChange;
+use tenir_record::Snapshot;
+use tenir_record::values::{Login, Timestamp, WorkloadRef};
+
+use crate::api::{Post, Slack};
+use crate::asks::ActsForPeople;
+use crate::events::Click;
+use crate::keeper::Keeper;
+use crate::mention::Taken;
+use crate::messages::{self, APPROVE, DECIDE};
+use crate::process::Clicks;
+
+type Done<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// What is done at the Git host as a person, with their token.
+pub trait Hands: Send + Sync {
+    /// The record as the person reads it.
+    fn record<'a>(&'a self, token: &'a str) -> Done<'a, Snapshot>;
+    /// Opens a change as the person: its number and its address.
+    fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)>;
+    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
+    fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
+    /// Accepts a declaration as `tenir accept` does: its number.
+    fn accept<'a>(
+        &'a self,
+        token: &'a str,
+        workload: &'a WorkloadRef,
+        team: &'a [String],
+    ) -> Done<'a, u64>;
+}
+
+/// The record repository on GitHub.
+pub struct GitHubHands {
+    pub api: String,
+    pub owner: String,
+    pub repo: String,
+}
+
+impl Hands for GitHubHands {
+    fn record<'a>(&'a self, token: &'a str) -> Done<'a, Snapshot> {
+        Box::pin(async move {
+            tenir_api::host::GitHub::new(&self.api, &format!("{}/{}", self.owner, self.repo), token)
+                .map_err(|e| e.to_string())?
+                .record()
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)> {
+        Box::pin(async move {
+            tenir_githost::github::open_as_person(&self.api, &self.owner, &self.repo, token, change)
+                .await
+                .map(|(change, url)| (change.number, url))
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
+        Box::pin(async move {
+            tenir_githost::github::approve_as_person(
+                &self.api,
+                &self.owner,
+                &self.repo,
+                token,
+                number,
+                "Approved from Slack.",
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
+        Box::pin(async move {
+            tenir_githost::github::merge_as_person(
+                &self.api,
+                &self.owner,
+                &self.repo,
+                token,
+                number,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    fn accept<'a>(
+        &'a self,
+        token: &'a str,
+        workload: &'a WorkloadRef,
+        team: &'a [String],
+    ) -> Done<'a, u64> {
+        Box::pin(async move {
+            let path = format!(
+                "workloads/{}/{}/workload.yaml",
+                workload.team, workload.name
+            );
+            let branch = format!("declare/{}/{}", workload.team, workload.name);
+            tenir_githost::github::accept_as_person(
+                &self.api,
+                &self.owner,
+                &self.repo,
+                token,
+                &tenir_githost::github::Acceptance {
+                    path: &path,
+                    branch: &branch,
+                    number: None,
+                    authors: team,
+                    check: "tenir/verify",
+                    check_app: None,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// Where the team's own `tenir` GitHub App signs people in.
+#[derive(Debug, Clone)]
+pub struct SignInAt {
+    /// `https://github.com`, or a stand-in.
+    pub github: String,
+    /// `https://api.github.com`, or a stand-in.
+    pub api: String,
+    /// The `tenir` app's client ID.
+    pub client_id: String,
+}
+
+/// How acting for someone went, as far as the thread hears it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Acted {
+    /// Done: the line for the thread.
+    Done(String),
+    /// The person was asked to connect GitHub first; the line says so.
+    Connecting(String),
+    /// The person alone was told why not.
+    Told,
+}
+
+/// The people who connected GitHub, and what is done in their names.
+pub struct People {
+    slack: Slack,
+    keeper: Keeper,
+    hands: Arc<dyn Hands>,
+    at: SignInAt,
+    /// How long a change opened in a person's name is waited on, to merge
+    /// it in their name once the gate has passed it.
+    patience: Duration,
+    sign_ins: Mutex<HashMap<String, SignIn>>,
+    connecting: Mutex<HashSet<String>>,
+    me: Weak<People>,
+}
+
+impl People {
+    pub fn new(
+        slack: Slack,
+        keeper: Keeper,
+        hands: Arc<dyn Hands>,
+        at: SignInAt,
+        patience: Duration,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            slack,
+            keeper,
+            hands,
+            at,
+            patience,
+            sign_ins: Mutex::new(HashMap::new()),
+            connecting: Mutex::new(HashSet::new()),
+            me: me.clone(),
+        })
+    }
+
+    /// Someone's live sign-in, renewed when it needs it.
+    async fn sign_in(&self, user: &str) -> Option<SignIn> {
+        let held = self.lock_sign_ins().get(user).cloned()?;
+        match signin::renewed(held).await {
+            Ok(fresh) => {
+                self.lock_sign_ins().insert(user.to_owned(), fresh.clone());
+                Some(fresh)
+            }
+            Err(_) => {
+                self.lock_sign_ins().remove(user);
+                None
+            }
+        }
+    }
+
+    fn lock_sign_ins(&self) -> std::sync::MutexGuard<'_, HashMap<String, SignIn>> {
+        self.sign_ins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn tell(&self, channel: &str, user: &str, thread: &str, text: &str) {
+        let message = messages::line(text);
+        let _ = self
+            .slack
+            .tell_one(
+                channel,
+                user,
+                Some(thread),
+                &message.text,
+                Some(&message.blocks),
+            )
+            .await;
+    }
+
+    async fn say(&self, channel: &str, thread: &str, text: &str) {
+        let message = messages::line(text);
+        let _ = self
+            .slack
+            .post(&Post {
+                channel,
+                text: &message.text,
+                blocks: Some(&message.blocks),
+                thread: Some(thread),
+                ..Post::default()
+            })
+            .await;
+    }
+
+    /// Acts for `user`, or first asks them to connect GitHub and then acts.
+    /// What is said in the thread comes back; a refusal goes to the person
+    /// alone.
+    async fn act_for(&self, user: &str, channel: &str, thread: &str, request: &Request) -> Acted {
+        if let Some(sign_in) = self.sign_in(user).await {
+            return match self.carry(&sign_in, request).await {
+                Ok(line) => Acted::Done(line),
+                Err(why) => {
+                    self.tell(channel, user, thread, &why).await;
+                    Acted::Told
+                }
+            };
+        }
+        let first = self
+            .connecting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(user.to_owned());
+        if !first {
+            self.tell(
+                channel,
+                user,
+                thread,
+                "Finish connecting GitHub first: the code I gave you is still good.",
+            )
+            .await;
+            return Acted::Told;
+        }
+        let started = match signin::start(&self.at.github, &self.at.api, &self.at.client_id).await {
+            Ok(started) => started,
+            Err(e) => {
+                self.connecting
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(user);
+                self.tell(
+                    channel,
+                    user,
+                    thread,
+                    &format!("GitHub could not be asked for a code: {e}"),
+                )
+                .await;
+                return Acted::Told;
+            }
+        };
+        self.tell(
+            channel,
+            user,
+            thread,
+            &format!(
+                "To act in your name, connect GitHub once: open {} and enter {}. I then carry this out as you.",
+                started.page, started.code
+            ),
+        )
+        .await;
+        let Some(me) = self.me.upgrade() else {
+            return Acted::Told;
+        };
+        let (user, channel, thread, request) = (
+            user.to_owned(),
+            channel.to_owned(),
+            thread.to_owned(),
+            request.clone(),
+        );
+        tokio::spawn(async move {
+            let finished = signin::finish(&started).await;
+            me.connecting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&user);
+            match finished {
+                Ok(sign_in) => {
+                    me.lock_sign_ins().insert(user.clone(), sign_in.clone());
+                    match me.carry(&sign_in, &request).await {
+                        Ok(line) => me.say(&channel, &thread, &line).await,
+                        Err(why) => me.tell(&channel, &user, &thread, &why).await,
+                    }
+                }
+                Err(e) => {
+                    me.tell(
+                        &channel,
+                        &user,
+                        &thread,
+                        &format!("Connecting GitHub did not finish: {e}"),
+                    )
+                    .await
+                }
+            }
+        });
+        Acted::Connecting("I asked you, and only you, to connect GitHub. Once you have, I carry this out in your name.".into())
+    }
+
+    /// Carries a request out as the person. The line for the thread, or why
+    /// not, for the person alone.
+    async fn carry(&self, sign_in: &SignIn, request: &Request) -> Result<String, String> {
+        let login = Login::parse(&sign_in.login).map_err(|e| format!("your login: {e}"))?;
+        let token = sign_in.token.as_str();
+        if let Request::Approve { change } = request {
+            self.hands.approve(token, *change).await?;
+            return Ok(format!(
+                "{login} approved #{change}. It counts where the charter names {login} for it."
+            ));
+        }
+        let record = self.hands.record(token).await?;
+        let refused = |e: anyhow::Error| format!("I did not act in your name: {e}");
+        let workload = |w: &str| WorkloadRef::parse(w).map_err(|e| format!("{w}: {e}"));
+        let (change, merge) = match request {
+            Request::Decide { decision, option } => (
+                tenir_api::actions::decide(&record, &login, decision, option, Timestamp::now())
+                    .map_err(refused)?,
+                true,
+            ),
+            Request::Hold => (
+                tenir_api::actions::hold(&record, &login).map_err(refused)?,
+                true,
+            ),
+            Request::Release => (
+                tenir_api::actions::release(&record, &login).map_err(refused)?,
+                true,
+            ),
+            Request::NewVersion { workload: w, image } => (
+                tenir_api::actions::new_version(&record, &login, &workload(w)?, image)
+                    .map_err(refused)?,
+                false,
+            ),
+            Request::Retire { workload: w } => (
+                tenir_api::actions::retire(&record, &login, &workload(w)?).map_err(refused)?,
+                false,
+            ),
+            Request::Declare { image, team, name } => {
+                let team =
+                    tenir_record::Name::new(team.clone()).map_err(|e| format!("{team}: {e}"))?;
+                let name =
+                    tenir_record::Name::new(name.clone()).map_err(|e| format!("{name}: {e}"))?;
+                (
+                    tenir_api::actions::declare(&record, &login, image, &team, &name)
+                        .map_err(refused)?,
+                    false,
+                )
+            }
+            Request::Accept { workload: w } => {
+                let w = workload(w)?;
+                tenir_api::actions::accept(&record, &login, &w).map_err(refused)?;
+                let team: Vec<String> = tenir_api::actions::charter(&record)
+                    .map_err(refused)?
+                    .people
+                    .teams
+                    .get(&w.team)
+                    .map(|m| m.iter().map(ToString::to_string).collect())
+                    .unwrap_or_default();
+                let number = self.hands.accept(token, &w, &team).await?;
+                return Ok(format!("{login} accepted {w}: #{number} merged."));
+            }
+            Request::Run { .. } | Request::Approve { .. } => {
+                return Err("That is not done in a person's name.".into());
+            }
+        };
+        let (number, url) = self.hands.open(token, &change).await?;
+        if !merge {
+            return Ok(format!("{login} opened #{number}, {}: {url}", change.title));
+        }
+        // An answer, a hold and a release are the person's to merge once
+        // the gate has passed them.
+        let deadline = tokio::time::Instant::now() + self.patience;
+        loop {
+            if let Ok(standing) = self.keeper.standing(number).await {
+                if standing.gate == "passed" {
+                    self.hands.merge(token, number).await?;
+                    return Ok(format!("{login}: {}, #{number}, merged.", change.title));
+                }
+                if standing.gate != "pending" {
+                    return Ok(format!(
+                        "{login} opened #{number}, {}: {url}. The gate: {}",
+                        change.title, standing.gate
+                    ));
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(format!(
+                    "{login} opened #{number}, {}: {url}. It waits for the gate; merge it there once it passes.",
+                    change.title
+                ));
+            }
+            tokio::time::sleep(Duration::from_secs(5).min(self.patience)).await;
+        }
+    }
+}
+
+impl ActsForPeople for People {
+    fn act<'a>(
+        &'a self,
+        taken: Taken<'a>,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async move {
+            match self
+                .act_for(taken.user, taken.channel, taken.thread, taken.request)
+                .await
+            {
+                Acted::Done(line) | Acted::Connecting(line) => Some(line),
+                Acted::Told => None,
+            }
+        })
+    }
+}
+
+impl Clicks for People {
+    fn click<'a>(
+        &'a self,
+        click: &'a Click,
+        listing: &'a Listing,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            // A button that should not be there does nothing.
+            if !listing.act_for_people || !listing.channels.iter().any(|c| c == &click.channel) {
+                return;
+            }
+            let request = if click.action.starts_with(DECIDE) {
+                let Some((decision, option)) = click.value.split_once(' ') else {
+                    return;
+                };
+                Request::Decide {
+                    decision: decision.to_owned(),
+                    option: option.to_owned(),
+                }
+            } else if click.action == APPROVE {
+                let Ok(change) = click.value.parse() else {
+                    return;
+                };
+                Request::Approve { change }
+            } else {
+                return;
+            };
+            let thread = click
+                .thread
+                .as_deref()
+                .unwrap_or(&click.message_ts)
+                .to_owned();
+            // Only what was done is said in the thread: the code to connect
+            // went to the person who clicked.
+            if let Acted::Done(line) = self
+                .act_for(&click.user, &click.channel, &thread, &request)
+                .await
+            {
+                self.say(&click.channel, &thread, &line).await;
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Token;
+    use serde_json::{Value, json};
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// The Git host, as fixture records and a list of what was done.
+    #[derive(Default)]
+    struct Fake {
+        done: Mutex<Vec<String>>,
+    }
+
+    impl Hands for Fake {
+        fn record<'a>(&'a self, _: &'a str) -> Done<'a, Snapshot> {
+            Box::pin(async {
+                let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../fixtures/records/trees/lab");
+                let (record, _) = Snapshot::from_dir(&root).map_err(|e| e.to_string())?;
+                Ok(record)
+            })
+        }
+        fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)> {
+            Box::pin(async move {
+                self.done
+                    .lock()
+                    .unwrap()
+                    .push(format!("open {} with {token}", change.title));
+                Ok((40, "https://github.com/example/record/pull/40".into()))
+            })
+        }
+        fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
+            Box::pin(async move {
+                self.done
+                    .lock()
+                    .unwrap()
+                    .push(format!("approve #{number} with {token}"));
+                Ok(())
+            })
+        }
+        fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
+            Box::pin(async move {
+                self.done
+                    .lock()
+                    .unwrap()
+                    .push(format!("merge #{number} with {token}"));
+                Ok(())
+            })
+        }
+        fn accept<'a>(&'a self, _: &'a str, _: &'a WorkloadRef, _: &'a [String]) -> Done<'a, u64> {
+            Box::pin(async { Ok(41) })
+        }
+    }
+
+    struct World {
+        slack: MockServer,
+        github: MockServer,
+        keeper: MockServer,
+        hands: Arc<Fake>,
+        people: Arc<People>,
+    }
+
+    async fn world(login: &str) -> World {
+        let slack = MockServer::start().await;
+        for method in ["/chat.postMessage", "/chat.postEphemeral"] {
+            Mock::given(path(method))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "ok": true, "channel": "C1", "ts": "9" })),
+                )
+                .mount(&slack)
+                .await;
+        }
+        let github = MockServer::start().await;
+        Mock::given(path("/login/device/code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "device_code": "dev", "user_code": "WDJB-MJHT", "verification_uri": "https://github.com/login/device", "interval": 0,
+            })))
+            .mount(&github)
+            .await;
+        Mock::given(path("/login/oauth/access_token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "access_token": "ghu_person" })),
+            )
+            .mount(&github)
+            .await;
+        Mock::given(path("/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "login": login })))
+            .mount(&github)
+            .await;
+        let keeper = MockServer::start().await;
+        Mock::given(path("/slack/change/40"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "number": 40, "title": "x", "state": "open", "gate": "passed",
+            })))
+            .mount(&keeper)
+            .await;
+        let hands = Arc::new(Fake::default());
+        let people = People::new(
+            Slack::new(reqwest::Client::new(), Token::new("xoxb"), None).at(&slack.uri()),
+            Keeper::new(reqwest::Client::new(), &keeper.uri(), None),
+            hands.clone(),
+            SignInAt {
+                github: github.uri(),
+                api: github.uri(),
+                client_id: "Iv1.client".into(),
+            },
+            Duration::from_millis(50),
+        );
+        World {
+            slack,
+            github,
+            keeper,
+            hands,
+            people,
+        }
+    }
+
+    async fn said(slack: &MockServer) -> Vec<(String, Value)> {
+        slack
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r.url.path().to_owned(),
+                    serde_json::from_slice(&r.body).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn listing(act: bool) -> Listing {
+        Listing {
+            cluster: "lab".into(),
+            channels: vec!["C1".into()],
+            act_for_people: act,
+            matters: Vec::new(),
+        }
+    }
+
+    async fn settle(hands: &Fake, done: usize) {
+        for _ in 0..200 {
+            if hands.done.lock().unwrap().len() >= done {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_click_asks_only_that_person_to_connect_and_then_answers_in_their_name() {
+        let w = world("alice").await;
+        let click = Click::for_tests(
+            "C1",
+            "U7",
+            "decide.0",
+            "20261120-growth-memory raise-allocation",
+            "1700000000.000100",
+        );
+        w.people.click(&click, &listing(true)).await;
+        settle(&w.hands, 2).await;
+        let done = w.hands.done.lock().unwrap().clone();
+        assert_eq!(done.len(), 2, "{done:?}");
+        assert!(
+            done[0].starts_with("open ") && done[0].ends_with(" with ghu_person"),
+            "{done:?}"
+        );
+        assert_eq!(done[1], "merge #40 with ghu_person");
+        let calls = said(&w.slack).await;
+        let (first, code) = &calls[0];
+        assert_eq!(first, "/chat.postEphemeral");
+        assert_eq!(code["user"], "U7");
+        assert!(
+            code["text"].as_str().unwrap().contains("enter WDJB-MJHT"),
+            "{code}"
+        );
+        for _ in 0..100 {
+            if said(&w.slack).await.iter().any(|(p, b)| {
+                p == "/chat.postMessage"
+                    && b["text"].as_str().unwrap_or_default().contains("merged")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let calls = said(&w.slack).await;
+        let (_, last) = calls
+            .iter()
+            .rev()
+            .find(|(p, _)| p == "/chat.postMessage")
+            .unwrap();
+        assert!(
+            last["text"].as_str().unwrap().starts_with("alice: "),
+            "{last}"
+        );
+        assert_eq!(last["thread_ts"], "1700000000.000100");
+        assert!(
+            calls
+                .iter()
+                .all(|(_, b)| !b.to_string().contains("ghu_person"))
+        );
+        let _ = (&w.github, &w.keeper);
+    }
+
+    #[tokio::test]
+    async fn someone_the_charter_does_not_name_is_refused_before_anything_is_opened() {
+        let w = world("mallory").await;
+        let click = Click::for_tests(
+            "C1",
+            "U9",
+            "decide.0",
+            "20261120-growth-memory raise-allocation",
+            "1700000000.000100",
+        );
+        w.people.click(&click, &listing(true)).await;
+        for _ in 0..100 {
+            let refused = said(&w.slack)
+                .await
+                .iter()
+                .filter(|(p, _)| p == "/chat.postEphemeral")
+                .count();
+            if refused >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(w.hands.done.lock().unwrap().is_empty());
+        let calls = said(&w.slack).await;
+        let last = &calls.last().unwrap().1;
+        assert_eq!(last["user"], "U9");
+        assert!(
+            last["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("I did not act in your name"),
+            "{last}"
+        );
+        assert!(
+            calls.iter().all(|(p, _)| p == "/chat.postEphemeral"),
+            "nothing in the thread"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_the_switch_off_a_click_does_nothing() {
+        let w = world("alice").await;
+        let click = Click::for_tests("C1", "U7", "approve", "16", "1700000000.000100");
+        w.people.click(&click, &listing(false)).await;
+        assert!(said(&w.slack).await.is_empty());
+        assert!(w.hands.done.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_the_person_s_own_review() {
+        let w = world("alice").await;
+        w.people.lock_sign_ins().insert(
+            "U7".into(),
+            SignIn {
+                login: "alice".into(),
+                client_id: "Iv1.client".into(),
+                github: w.github.uri(),
+                token: "ghu_known".into(),
+                refresh_token: None,
+                expires_at: None,
+            },
+        );
+        let click = Click::for_tests("C1", "U7", "approve", "16", "1700000000.000100");
+        w.people.click(&click, &listing(true)).await;
+        assert_eq!(
+            w.hands.done.lock().unwrap().as_slice(),
+            ["approve #16 with ghu_known"]
+        );
+        let calls = said(&w.slack).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/chat.postMessage");
+        assert_eq!(calls[0].1["thread_ts"], "1700000000.000100");
+        assert!(!calls[0].1.to_string().contains("ghu_known"));
+    }
+}

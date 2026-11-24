@@ -18,7 +18,7 @@ repository = "https://github.com/tenir-dev/tenir"
 [workspace.dependencies]
 adk-rust = { version = "2.3.0", default-features = false, features = ["agents", "models", "runner", "sessions", "openai", "anthropic", "tools"] }
 anyhow = "1.0.104"
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.23.1"
 clap = { version = "4.6", features = ["derive", "env"] }
 croner = "4.0.3"
@@ -53,12 +53,14 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml = "1.2.1"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 tower = "0.5.3"
 wiremock = "0.6.5"
 
 tenir-api = { path = "crates/tenir-api" }
 tenir-ax = { path = "crates/tenir-ax" }
 tenir-charter = { path = "crates/tenir-charter" }
+tenir-chat = { path = "crates/tenir-chat" }
 tenir-cluster = { path = "crates/tenir-cluster" }
 tenir-engine = { path = "crates/tenir-engine" }
 tenir-githost = { path = "crates/tenir-githost" }
@@ -67,6 +69,7 @@ tenir-oci = { path = "crates/tenir-oci" }
 tenir-packs = { path = "crates/tenir-packs" }
 tenir-record = { path = "crates/tenir-record" }
 tenir-secrets = { path = "crates/tenir-secrets" }
+tenir-slack = { path = "crates/tenir-slack" }
 tenir-substrate = { path = "crates/tenir-substrate" }
 
 [workspace.lints.rust]

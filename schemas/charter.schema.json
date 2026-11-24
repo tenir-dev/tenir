@@ -78,6 +78,17 @@
         }
       }
     },
+    "slack": {
+      "description": "Tenir in Slack. Without it, Tenir is in no channel.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Slack"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "state": {
       "description": "`held` stops every change from Tenir until ops sets `active` again.",
       "$ref": "#/$defs/CharterState",
@@ -413,6 +424,33 @@
       "enum": [
         "gvisor"
       ]
+    },
+    "Slack": {
+      "description": "Tenir in Slack, for a cluster whose team created Tenir's Slack app.",
+      "type": "object",
+      "properties": {
+        "actForPeople": {
+          "description": "Whether a person who connected their account at the Git host may act\nfrom Slack, in their own name. Without it, Tenir only tells, answers\nand prepares there.",
+          "type": "boolean",
+          "default": false
+        },
+        "channels": {
+          "description": "The channels Tenir speaks and answers in. Everyone in them reads\nwhat Tenir says about this cluster.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SlackChannel"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "channels"
+      ]
+    },
+    "SlackChannel": {
+      "description": "A Slack channel's id such as C0123456789.",
+      "type": "string",
+      "pattern": "^[CG][A-Z0-9]{8,20}$"
     },
     "Version": {
       "description": "The version of every record file. A change to the shape of a file after\nthe first tagged release comes with a new version and a migration note.",

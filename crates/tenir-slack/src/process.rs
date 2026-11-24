@@ -1,0 +1,130 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The Slack process: it keeps the socket open, answers each mention, hands
+//! each click on, and every few seconds brings the channels in step with
+//! the keeper's matters.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tenir_chat::Listing;
+use tokio::sync::{RwLock, mpsc};
+
+use crate::api::Slack;
+use crate::events::{Click, Event};
+use crate::keeper::Keeper;
+use crate::ledger::Keep;
+use crate::matters::{self, Channels};
+use crate::mention::Mentions;
+use crate::socket::{self, Stopped};
+
+type Clicking<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// Takes a click on a button of one of Tenir's messages.
+pub trait Clicks: Send + Sync {
+    fn click<'a>(&'a self, click: &'a Click, listing: &'a Listing) -> Clicking<'a>;
+}
+
+/// Everything the Slack process runs on.
+pub struct Process {
+    pub slack: Slack,
+    pub keeper: Keeper,
+    pub keep: Arc<dyn Keep>,
+    pub mentions: Arc<Mentions>,
+    pub clicks: Option<Arc<dyn Clicks>>,
+    /// What was asked for in threads lately, to follow.
+    pub inbox: Arc<std::sync::Mutex<Vec<crate::ledger::Follow>>>,
+    /// How often the channels are brought in step with the keeper.
+    pub every: Duration,
+}
+
+impl Process {
+    /// Runs until the socket stops for good, and says why.
+    pub async fn run(self) -> Stopped {
+        let listing = self.mentions.listing.clone();
+        let (events, mut taken) = mpsc::channel::<Event>(64);
+        let slack = self.slack.clone();
+        let socket = tokio::spawn(async move { socket::run(&slack, events).await });
+        let mut ledger = match self.keep.load().await {
+            Ok(ledger) => ledger,
+            Err(e) => {
+                eprintln!("tenir slack: {e}; starting with an empty ledger");
+                Default::default()
+            }
+        };
+        let mut tick = tokio::time::interval(self.every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    self.round(&listing, &mut ledger).await;
+                }
+                event = taken.recv() => {
+                    let Some(event) = event else { break };
+                    self.dispatch(event, &listing);
+                }
+            }
+        }
+        socket.await.unwrap_or(Stopped::Unheard)
+    }
+
+    /// One round: the keeper's listing, drawn in every channel it names.
+    async fn round(&self, listing: &Arc<RwLock<Listing>>, ledger: &mut crate::ledger::Ledger) {
+        let fresh = match self.keeper.listing().await {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                eprintln!("tenir slack: {e}");
+                return;
+            }
+        };
+        let before = ledger.clone();
+        let to = Channels {
+            slack: &self.slack,
+            channels: &fresh.channels,
+            act: fresh.act_for_people,
+        };
+        for trouble in matters::draw(&to, &fresh.matters, ledger, jiff::Timestamp::now()).await {
+            eprintln!("tenir slack: channel {}: {}", trouble.channel, trouble.why);
+        }
+        *listing.write().await = fresh;
+        crate::asks::follow_round(
+            &self.slack,
+            &self.keeper,
+            &self.inbox,
+            ledger,
+            jiff::Timestamp::now(),
+        )
+        .await;
+        if *ledger != before
+            && let Err(e) = self.keep.save(ledger).await
+        {
+            eprintln!("tenir slack: {e}");
+        }
+    }
+
+    fn dispatch(&self, event: Event, listing: &Arc<RwLock<Listing>>) {
+        match event {
+            Event::Mention(mention) => {
+                let mentions = self.mentions.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = mentions.handle(&mention).await {
+                        eprintln!("tenir slack: a mention in {}: {e}", mention.channel);
+                    }
+                });
+            }
+            Event::Click(click) => {
+                let Some(clicks) = self.clicks.clone() else {
+                    return;
+                };
+                let listing = listing.clone();
+                tokio::spawn(async move {
+                    let listing = listing.read().await.clone();
+                    clicks.click(&click, &listing).await;
+                });
+            }
+        }
+    }
+}

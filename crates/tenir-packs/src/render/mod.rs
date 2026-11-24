@@ -195,9 +195,13 @@ pub fn render_with(
                 .collect()
         })
         .unwrap_or_default();
+    let charted = system::Charted {
+        webhooks,
+        slack: charter.is_some_and(|c| c.slack.is_some()),
+    };
     let kept = |path: &RecordPath| committed.files.get(&path.to_string()).cloned();
     let system = system::render(
-        cluster, platform, &patches, registry, &webhooks, packs, marks, &kept,
+        cluster, platform, &patches, registry, &charted, packs, marks, &kept,
     );
     let workloads = workload::render(cluster, platform, charter, packs, marks);
     let mut tree = match (system, workloads) {

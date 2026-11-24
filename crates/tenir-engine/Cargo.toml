@@ -19,9 +19,10 @@ futures.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tenir-chat.workspace = true
 tenir-secrets.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 wiremock.workspace = true

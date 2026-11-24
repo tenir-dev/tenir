@@ -12,6 +12,7 @@ Tenir is an open source agent that builds, runs and keeps an AI platform on your
 ## Guides
 
 - [Setting up the gate on GitHub](guides/gate-setup.md)
+- [Tenir in Slack](guides/slack.md)
 - [Upgrading Tenir and the platform](guides/upgrading.md)
 - [Uninstalling](guides/uninstalling.md)
 

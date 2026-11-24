@@ -1,0 +1,708 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The messages Tenir posts by itself: one for each matter, while it is
+//! open and after it has ended, and the one line that tells the channel a
+//! matter ended.
+//!
+//! Each message has two forms. The blocks are what a person reads in the
+//! channel. The plain text is what a notification shows and a screen reader
+//! reads, so it carries everything the blocks do.
+//!
+//! Words that Tenir chose are set in Slack's markup. Every text that comes
+//! from a record, a cluster or a model goes through [`escape`] into a text
+//! object of the plain kind, where it can neither mention, link nor format.
+
+use serde_json::{Value, json};
+use tenir_chat::{Answer, Asked, Matter, MatterKind, Outcome};
+
+use crate::escape::{address, cut, escape, moment, utc};
+
+/// The most characters Slack takes in one text object of a section.
+const SECTION: usize = 3000;
+/// The most characters of a button's label.
+const LABEL: usize = 75;
+/// The most characters of the text in a button's question.
+const QUESTION: usize = 300;
+/// The most options that get a button of their own.
+const BUTTONS: usize = 5;
+
+/// A message in both its forms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    /// The plain form.
+    pub text: String,
+    pub blocks: Value,
+}
+
+/// The button of an option of a choice. Its value is the decision and the
+/// option, separated by a space.
+pub const DECIDE: &str = "decide";
+/// The button that approves a change. Its value is the change's number.
+pub const APPROVE: &str = "approve";
+/// The button that only leads to the Git host.
+pub const OPEN: &str = "open";
+
+/// The message for a matter, as it stands now. With `act`, an open matter
+/// carries a button for each thing a person may do about it in Slack;
+/// without, it carries only the way to the Git host.
+pub fn matter(matter: &Matter, act: bool) -> Message {
+    let mut draw = Draw::default();
+    draw.title(&title(matter));
+    draw.plain(&body(matter));
+    if let Some(asked) = &matter.asked {
+        if matter.kind != MatterKind::Decision {
+            draw.title(&format!("*Decision for {}*", name(&asked.owner)));
+        }
+        draw.plain(&choice(matter, asked));
+    }
+    if let Some(waiting) = &matter.waiting {
+        draw.plain(&format!("{}\n{}", waiting.title, waiting.waits_for));
+    }
+    if let Some(ended) = &matter.ended {
+        draw.plain(&ended.how);
+    }
+    let link = matter.link.as_deref().and_then(address);
+    if matter.is_open() {
+        let mut buttons = if act { actions(matter) } else { Vec::new() };
+        if let Some(link) = link {
+            buttons.push(json!({
+                "type": "button",
+                "action_id": OPEN,
+                "text": { "type": "plain_text", "text": "Open on GitHub" },
+                "url": link,
+            }));
+        }
+        draw.buttons(buttons);
+        let mut plain = format!("Since {}", utc(&matter.since));
+        if let Some(link) = link {
+            plain.push_str(&format!(" · {link}"));
+        }
+        draw.context(&format!("Since {}", moment(&matter.since)), &plain);
+    } else {
+        let ended = matter.ended.as_ref().map_or("", |e| e.at.as_str());
+        let mut marked = format!("Since {} · ended {}", moment(&matter.since), moment(ended));
+        let mut plain = format!("Since {} · ended {}", utc(&matter.since), utc(ended));
+        if let Some(link) = link {
+            marked.push_str(&format!(" · <{link}|Open on GitHub>"));
+            plain.push_str(&format!(" · {link}"));
+        }
+        draw.context(&marked, &plain);
+    }
+    draw.done()
+}
+
+/// The one line that tells the channel a matter ended. It goes under the
+/// matter's message and into the channel.
+pub fn ended_line(matter: &Matter) -> String {
+    let outcome = matter.ended.as_ref().map(|e| e.outcome);
+    let workload = matter.workload.as_deref().unwrap_or("The workload");
+    let line = match (matter.kind, outcome) {
+        (_, Some(Outcome::KeptAgain)) => format!("{workload} is kept again."),
+        (_, Some(Outcome::Retired)) => format!("{workload} is retired."),
+        (_, Some(Outcome::Promoted)) => format!("{workload} is a draft no longer."),
+        (_, Some(Outcome::Answered)) => match answered(matter) {
+            Some(answer) => answer,
+            None => "The decision is answered.".to_owned(),
+        },
+        (_, Some(Outcome::Merged)) => "The change is merged.".to_owned(),
+        (_, Some(Outcome::Closed)) => "The change was closed without a merge.".to_owned(),
+        (_, Some(Outcome::Withdrawn) | None) => "This is no longer needed.".to_owned(),
+    };
+    escape(&line)
+}
+
+/// The most sections an answer is drawn in.
+const ANSWER_SECTIONS: usize = 4;
+
+/// The message that stands for an answer while it is being worked out:
+/// what Tenir is looking at, the latest last.
+pub fn thinking(seen: &[String]) -> Message {
+    let mut text = "Thinking…".to_owned();
+    if let Some(latest) = seen.last() {
+        text = format!("Thinking… {latest}");
+    }
+    let mut draw = Draw::default();
+    draw.plain(&text);
+    draw.done()
+}
+
+/// An answer, with where its facts come from.
+pub fn answer(answer: &Answer) -> Message {
+    let mut draw = Draw::default();
+    let text = escape(answer.text.trim());
+    let chars: Vec<char> = text.chars().collect();
+    let size = SECTION - 100;
+    let parts = chars.chunks(size).count();
+    for (n, part) in chars.chunks(size).take(ANSWER_SECTIONS).enumerate() {
+        let mut part: String = part.iter().collect();
+        if n + 1 == ANSWER_SECTIONS && parts > ANSWER_SECTIONS {
+            part.push_str("\nThe rest did not fit in one message.");
+        }
+        draw.blocks.push(json!({
+            "type": "section",
+            "text": { "type": "plain_text", "text": part, "emoji": false },
+        }));
+    }
+    let (plain, _) = cut(&text, 3900);
+    draw.lines.push(plain);
+    let sources: Vec<String> = answer
+        .sources
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace(['*', '_', '~', '`'], ""))
+        .collect();
+    if !sources.is_empty() {
+        let (from, _) = cut(&escape(&format!("From {}", sources.join("; "))), 2000);
+        draw.context(&from, &from);
+    }
+    draw.done()
+}
+
+/// What stands where an answer could not be given.
+pub fn failed(why: &str) -> Message {
+    let mut draw = Draw::default();
+    draw.plain(&format!("I could not answer: {why}"));
+    draw.done()
+}
+
+/// A line Tenir says in a thread.
+pub fn line(text: &str) -> Message {
+    let mut draw = Draw::default();
+    draw.plain(text);
+    draw.done()
+}
+
+/// What Tenir answers where the charter does not let it live.
+/// It names the channel's id, which is what ops put into the charter.
+pub fn not_set_up(channel: &str) -> String {
+    format!(
+        "I am not set up for this channel. To have me here, ops add its id, {}, to the slack entry of the charter.",
+        escape(channel)
+    )
+}
+
+fn title(matter: &Matter) -> String {
+    let workload = name(matter.workload.as_deref().unwrap_or("A workload"));
+    let owner = matter.asked.as_ref().map(|a| name(&a.owner));
+    let owner = owner.as_deref().unwrap_or("its owner");
+    let outcome = matter.ended.as_ref().map(|e| e.outcome);
+    let head = match (matter.kind, outcome) {
+        (MatterKind::Unmet, None) => format!("*{workload} is unmet*"),
+        (_, Some(Outcome::KeptAgain)) => {
+            format!(":white_check_mark: *{workload} is kept again*")
+        }
+        (_, Some(Outcome::Retired)) => format!("*{workload} is retired*"),
+        (MatterKind::Unmet, Some(_)) => format!("*{workload} is no longer unmet*"),
+        (MatterKind::Decision, None) => format!("*Decision for {owner}*"),
+        (MatterKind::Decision, Some(Outcome::Answered)) => {
+            format!("*Decision for {owner}, answered*")
+        }
+        (MatterKind::Decision, Some(_)) => format!("*Decision for {owner}, no longer needed*"),
+        (MatterKind::Change, None) => "*A change waits for approval*".to_owned(),
+        (MatterKind::Change, Some(Outcome::Merged)) => "*The change is merged*".to_owned(),
+        (MatterKind::Change, Some(Outcome::Closed)) => "*The change was closed*".to_owned(),
+        (MatterKind::Change, Some(_)) => "*The change no longer waits*".to_owned(),
+        (MatterKind::Draft, None) => {
+            format!("*{workload} is a draft, and its time runs out*")
+        }
+        (MatterKind::Draft, Some(_)) => format!("*{workload} is a draft no longer*"),
+    };
+    format!("{head} · cluster {}", name(&matter.cluster))
+}
+
+fn body(matter: &Matter) -> String {
+    let mut lines = vec![matter.what.clone()];
+    if let Some(cause) = &matter.likely_cause {
+        lines.push(format!("Likely cause: {cause}"));
+    }
+    if matter.is_open() {
+        lines.extend(matter.doing.clone());
+        if matter.kind != MatterKind::Decision {
+            lines.extend(matter.meanwhile.clone());
+        }
+    }
+    lines.retain(|l| !l.trim().is_empty());
+    lines.join("\n")
+}
+
+fn choice(matter: &Matter, asked: &Asked) -> String {
+    let mut lines = vec![asked.question.clone()];
+    if asked.given.is_none() {
+        for option in &asked.options {
+            lines.push(format!("• {} {}", option.summary, option.cost));
+        }
+        if matter.kind == MatterKind::Decision
+            && let Some(meanwhile) = &matter.meanwhile
+        {
+            lines.push(format!("Until it is answered: {meanwhile}"));
+        }
+    }
+    lines.extend(answered(matter));
+    lines.join("\n")
+}
+
+/// Who answered a choice, and what: "Answered by a-login: Add the host."
+fn answered(matter: &Matter) -> Option<String> {
+    let asked = matter.asked.as_ref()?;
+    let given = asked.given.as_ref()?;
+    let chosen = asked
+        .options
+        .iter()
+        .find(|o| o.id == given.option)
+        .map_or(given.option.as_str(), |o| o.summary.as_str());
+    Some(format!("Answered by {}: {chosen}", given.by))
+}
+
+fn actions(matter: &Matter) -> Vec<Value> {
+    let mut buttons = Vec::new();
+    if let Some(asked) = matter.asked.as_ref().filter(|a| a.given.is_none()) {
+        for (n, option) in asked.options.iter().take(BUTTONS).enumerate() {
+            let label = option.summary.trim_end_matches('.');
+            buttons.push(json!({
+                "type": "button",
+                "action_id": format!("{DECIDE}.{n}"),
+                "value": format!("{} {}", asked.id, option.id),
+                "text": plain_text(label, LABEL),
+                "confirm": {
+                    "title": plain_text(&format!("Answer for {}?", asked.owner), 100),
+                    "text": plain_text(&format!("{} {}", option.summary, option.cost), QUESTION),
+                    "confirm": { "type": "plain_text", "text": "Answer" },
+                    "deny": { "type": "plain_text", "text": "Cancel" },
+                },
+            }));
+        }
+    }
+    if let Some(waiting) = &matter.waiting {
+        buttons.push(json!({
+            "type": "button",
+            "action_id": APPROVE,
+            "value": waiting.change.to_string(),
+            "text": { "type": "plain_text", "text": "Approve" },
+            "confirm": {
+                "title": { "type": "plain_text", "text": "Approve this change?" },
+                "text": plain_text(&waiting.title, QUESTION),
+                "confirm": { "type": "plain_text", "text": "Approve" },
+                "deny": { "type": "plain_text", "text": "Cancel" },
+            },
+        }));
+    }
+    buttons
+}
+
+/// A name from the record, for Tenir's own markup: escaped, and without the
+/// marks that would end the bold it stands in.
+fn name(text: &str) -> String {
+    escape(text)
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '~' | '`' | '\n'))
+        .collect()
+}
+
+fn plain_text(text: &str, limit: usize) -> Value {
+    let (text, _) = cut(&escape(text), limit);
+    json!({ "type": "plain_text", "text": text, "emoji": false })
+}
+
+/// A message under construction, in both forms at once.
+#[derive(Default)]
+struct Draw {
+    blocks: Vec<Value>,
+    lines: Vec<String>,
+}
+
+impl Draw {
+    /// A line in Tenir's own markup.
+    fn title(&mut self, marked: &str) {
+        self.blocks.push(json!({
+            "type": "section",
+            "text": { "type": "mrkdwn", "text": marked, "verbatim": true },
+        }));
+        self.lines
+            .push(marked.replace(":white_check_mark: ", "✓ ").replace('*', ""));
+    }
+
+    /// Text that came from elsewhere. Nothing is drawn for an empty text.
+    fn plain(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let (shown, was_cut) = cut(&escape(text), SECTION - 40);
+        let shown = if was_cut {
+            format!("{shown}\nThe rest is on the Git host.")
+        } else {
+            shown
+        };
+        self.blocks.push(json!({
+            "type": "section",
+            "text": { "type": "plain_text", "text": shown, "emoji": false },
+        }));
+        self.lines.push(shown);
+    }
+
+    fn buttons(&mut self, buttons: Vec<Value>) {
+        if !buttons.is_empty() {
+            self.blocks
+                .push(json!({ "type": "actions", "elements": buttons }));
+        }
+    }
+
+    fn context(&mut self, marked: &str, plain: &str) {
+        self.blocks.push(json!({
+            "type": "context",
+            "elements": [{ "type": "mrkdwn", "text": marked, "verbatim": true }],
+        }));
+        self.lines.push(plain.to_owned());
+    }
+
+    fn done(self) -> Message {
+        Message {
+            text: self.lines.join("\n"),
+            blocks: Value::Array(self.blocks),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenir_chat::{Choice, Ended, Given, Waiting};
+
+    fn unmet() -> Matter {
+        Matter {
+            key: "unmet/growth/release-notes/2026-11-20T07:12:04Z".into(),
+            kind: MatterKind::Unmet,
+            cluster: "lab".into(),
+            workload: Some("growth/release-notes".into()),
+            since: "2026-11-20T07:12:04Z".into(),
+            what: "Its 07:00 run called hosts.example.com. Growth's reach does not list that host, so the call was refused.".into(),
+            likely_cause: Some(
+                "The version accepted yesterday calls a host the one before did not.".into(),
+            ),
+            doing: None,
+            meanwhile: Some("The last accepted version keeps running.".into()),
+            asked: Some(Asked {
+                id: "20261120t071204-release-notes-host".into(),
+                owner: "ops".into(),
+                question: "Add the host to growth's reach, or keep the reach as it is?".into(),
+                options: vec![
+                    Choice {
+                        id: "allow-host".into(),
+                        summary: "Add the host.".into(),
+                        cost: "Every growth workload could then reach that host.".into(),
+                    },
+                    Choice {
+                        id: "refuse".into(),
+                        summary: "Keep the reach.".into(),
+                        cost: "The run keeps failing at the refused call.".into(),
+                    },
+                ],
+                given: None,
+            }),
+            waiting: None,
+            link: Some("https://github.com/example/record/pull/31".into()),
+            ended: None,
+        }
+    }
+
+    fn kept_again() -> Matter {
+        let mut matter = unmet();
+        matter.asked.as_mut().unwrap().given = Some(Given {
+            option: "allow-host".into(),
+            by: "a-login".into(),
+            at: "2026-11-20T09:12:00Z".into(),
+        });
+        matter.ended = Some(Ended {
+            at: "2026-11-20T09:41:00Z".into(),
+            outcome: Outcome::KeptAgain,
+            how: "Its run release-notes-29420640 kept its promise.".into(),
+        });
+        matter
+    }
+
+    fn shown(message: &Message) -> String {
+        format!(
+            "{}\n---\n{}",
+            message.text,
+            serde_json::to_string_pretty(&message.blocks).unwrap()
+        )
+    }
+
+    fn every_text(blocks: &Value) -> String {
+        blocks.to_string()
+    }
+
+    #[test]
+    fn a_workload_that_is_unmet_with_its_decision_and_the_switch_off() {
+        insta::assert_snapshot!(shown(&matter(&unmet(), false)));
+    }
+
+    #[test]
+    fn a_workload_that_is_unmet_with_its_decision_and_the_switch_on() {
+        insta::assert_snapshot!(shown(&matter(&unmet(), true)));
+    }
+
+    #[test]
+    fn the_same_message_after_the_workload_is_kept_again() {
+        let message = matter(&kept_again(), true);
+        insta::assert_snapshot!(shown(&message));
+        assert!(
+            !every_text(&message.blocks).contains("\"actions\""),
+            "an ended matter has no button"
+        );
+        assert_eq!(
+            ended_line(&kept_again()),
+            "growth/release-notes is kept again."
+        );
+    }
+
+    #[test]
+    fn with_the_switch_off_the_only_control_leads_to_the_git_host() {
+        let message = matter(&unmet(), false);
+        let buttons: Vec<&Value> = message
+            .blocks
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "actions")
+            .flat_map(|b| b["elements"].as_array().unwrap())
+            .collect();
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0]["action_id"], OPEN);
+        assert_eq!(
+            buttons[0]["url"],
+            "https://github.com/example/record/pull/31"
+        );
+    }
+
+    #[test]
+    fn with_the_switch_on_each_option_has_a_button_that_asks_once_more() {
+        let message = matter(&unmet(), true);
+        let actions = message
+            .blocks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["type"] == "actions")
+            .unwrap();
+        let buttons = actions["elements"].as_array().unwrap();
+        assert_eq!(buttons.len(), 3);
+        assert_eq!(buttons[0]["action_id"], "decide.0");
+        assert_eq!(
+            buttons[0]["value"],
+            "20261120t071204-release-notes-host allow-host"
+        );
+        assert_eq!(buttons[0]["text"]["text"], "Add the host");
+        assert_eq!(buttons[0]["confirm"]["title"]["text"], "Answer for ops?");
+        assert_eq!(
+            buttons[1]["value"],
+            "20261120t071204-release-notes-host refuse"
+        );
+    }
+
+    #[test]
+    fn a_decision_alone_a_change_that_waits_and_a_draft() {
+        let mut decision = unmet();
+        decision.kind = MatterKind::Decision;
+        decision.what = "About growth/release-notes.".into();
+        decision.likely_cause = None;
+        decision.meanwhile = Some("Runs continue at 2Gi.".into());
+        insta::assert_snapshot!("a_decision_alone", shown(&matter(&decision, false)));
+
+        let change = Matter {
+            key: "change/16".into(),
+            kind: MatterKind::Change,
+            cluster: "lab".into(),
+            workload: None,
+            since: "2026-11-20T07:00:03Z".into(),
+            what: "Tenir opened a change that it may not make alone.".into(),
+            likely_cause: None,
+            doing: None,
+            meanwhile: None,
+            asked: None,
+            waiting: Some(Waiting {
+                change: 16,
+                title: "Place growth/weekly-digest on lab".into(),
+                waits_for: "It waits for approval from ops: authority.team is ask.".into(),
+            }),
+            link: Some("https://github.com/example/record/pull/16".into()),
+            ended: None,
+        };
+        insta::assert_snapshot!("a_change_that_waits", shown(&matter(&change, true)));
+
+        let draft = Matter {
+            key: "draft/growth/triage/2026-11-18T09:00:00Z".into(),
+            kind: MatterKind::Draft,
+            cluster: "lab".into(),
+            workload: Some("growth/triage".into()),
+            since: "2026-11-18T09:00:00Z".into(),
+            what: "It has no scenarios, so it runs as a draft. Tenir retires it on 2026-11-25 unless its owner adds scenarios.".into(),
+            likely_cause: None,
+            doing: None,
+            meanwhile: None,
+            asked: None,
+            waiting: None,
+            link: Some("https://github.com/example/record/tree/main/workloads/growth/triage".into()),
+            ended: None,
+        };
+        insta::assert_snapshot!("a_draft_whose_time_runs_out", shown(&matter(&draft, false)));
+    }
+
+    #[test]
+    fn text_from_a_cluster_or_a_model_cannot_mention_link_or_format() {
+        let hostile =
+            "<!channel> <@U123> see <https://evil.example|the docs> *bold* _it_ `code` :tada:";
+        let mut matter_ = unmet();
+        matter_.what = hostile.into();
+        matter_.likely_cause = Some(hostile.into());
+        matter_.meanwhile = Some(hostile.into());
+        let asked = matter_.asked.as_mut().unwrap();
+        asked.question = hostile.into();
+        asked.options[0].summary = hostile.into();
+        asked.options[0].cost = hostile.into();
+        let message = matter(&matter_, true);
+        let drawn = every_text(&message.blocks);
+        for forbidden in ["<!channel>", "<@U123>", "<https://evil.example"] {
+            assert!(!drawn.contains(forbidden), "{forbidden} in {drawn}");
+            assert!(
+                !message.text.contains(forbidden),
+                "{forbidden} in the plain form"
+            );
+        }
+        // The marks that would format are only ever in text of the plain
+        // kind, where Slack formats nothing.
+        for block in message.blocks.as_array().unwrap() {
+            let text = &block["text"];
+            if text["type"] == "mrkdwn" {
+                let marked = text["text"].as_str().unwrap();
+                assert!(!marked.contains("bold"), "{marked}");
+                assert!(!marked.contains("evil"), "{marked}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_cannot_break_out_of_tenir_s_own_markup() {
+        let mut matter_ = unmet();
+        matter_.workload = Some("growth/*x* <!here>".into());
+        matter_.cluster = "lab_`x`".into();
+        let message = matter(&matter_, false);
+        let title = message.blocks[0]["text"]["text"].as_str().unwrap();
+        assert_eq!(title, "*growth/x &lt;!here&gt; is unmet* · cluster labx");
+    }
+
+    #[test]
+    fn a_link_that_is_not_a_plain_https_address_is_left_out() {
+        let mut matter_ = unmet();
+        matter_.link = Some("https://a.example|Click> <!channel".into());
+        let message = matter(&matter_, false);
+        assert!(!every_text(&message.blocks).contains("a.example"));
+        matter_.link = Some("javascript:alert(1)".into());
+        assert!(!every_text(&matter(&matter_, true).blocks).contains("javascript"));
+    }
+
+    #[test]
+    fn a_text_too_long_for_slack_is_cut_and_says_where_the_rest_is() {
+        let mut matter_ = unmet();
+        matter_.what = "x".repeat(5000);
+        let message = matter(&matter_, false);
+        let body = message.blocks[1]["text"]["text"].as_str().unwrap();
+        assert!(body.chars().count() <= SECTION, "{}", body.chars().count());
+        assert!(body.ends_with("The rest is on the Git host."));
+    }
+
+    #[test]
+    fn many_options_get_at_most_five_buttons_and_all_stay_in_the_text() {
+        let mut matter_ = unmet();
+        let asked = matter_.asked.as_mut().unwrap();
+        asked.options = (0..9)
+            .map(|n| Choice {
+                id: format!("option-{n}"),
+                summary: format!("Option {n}."),
+                cost: "It costs something.".into(),
+            })
+            .collect();
+        let message = matter(&matter_, true);
+        let actions = message
+            .blocks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["type"] == "actions")
+            .unwrap();
+        assert_eq!(actions["elements"].as_array().unwrap().len(), BUTTONS + 1);
+        assert!(message.text.contains("Option 8."));
+    }
+
+    #[test]
+    fn an_answer_is_plain_text_with_its_sources_and_cannot_format() {
+        let message = answer(&Answer {
+            text: "It waits for room. <!channel> *bold*".into(),
+            sources: vec![
+                "the runs in growth-runs".into(),
+                "growth's *allocation*".into(),
+            ],
+            request: None,
+        });
+        assert_eq!(
+            message.text,
+            "It waits for room. &lt;!channel&gt; *bold*\nFrom the runs in growth-runs; growth's allocation"
+        );
+        assert_eq!(message.blocks[0]["text"]["type"], "plain_text");
+        let long = answer(&Answer {
+            text: "x".repeat(20_000),
+            ..Answer::default()
+        });
+        let sections = long.blocks.as_array().unwrap().len();
+        assert_eq!(sections, ANSWER_SECTIONS);
+        assert!(
+            long.blocks[ANSWER_SECTIONS - 1]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("The rest did not fit in one message.")
+        );
+        assert_eq!(
+            thinking(&["reading events".into()]).text,
+            "Thinking… reading events"
+        );
+    }
+
+    #[test]
+    fn each_way_a_matter_ends_has_its_line_for_the_channel() {
+        let mut answered_ = unmet();
+        answered_.kind = MatterKind::Decision;
+        answered_.asked.as_mut().unwrap().given = Some(Given {
+            option: "refuse".into(),
+            by: "a-login".into(),
+            at: "2026-11-20T09:12:00Z".into(),
+        });
+        answered_.ended = Some(Ended {
+            at: "2026-11-20T09:12:00Z".into(),
+            outcome: Outcome::Answered,
+            how: String::new(),
+        });
+        assert_eq!(
+            ended_line(&answered_),
+            "Answered by a-login: Keep the reach."
+        );
+        for (outcome, line) in [
+            (Outcome::Retired, "growth/release-notes is retired."),
+            (
+                Outcome::Promoted,
+                "growth/release-notes is a draft no longer.",
+            ),
+            (Outcome::Merged, "The change is merged."),
+            (Outcome::Closed, "The change was closed without a merge."),
+            (Outcome::Withdrawn, "This is no longer needed."),
+        ] {
+            let mut matter_ = unmet();
+            matter_.ended = Some(Ended {
+                at: "2026-11-20T09:41:00Z".into(),
+                outcome,
+                how: String::new(),
+            });
+            assert_eq!(ended_line(&matter_), line);
+        }
+    }
+}
