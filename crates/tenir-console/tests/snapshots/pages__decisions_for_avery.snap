@@ -1,0 +1,32 @@
+---
+source: crates/tenir-console/tests/pages.rs
+expression: read
+---
+Skip to the page
+lab, home
+keeper looked [a moment] ago
+avery Sign out
+Home
+Platform
+Decisions (2) wait for you
+Changelog
+Search workloads, decisions and the changelog Search Ask
+Decisions
+Open
+#16 Place growth/weekly-digest on lab · waits for you
+A change that waits for approval: waits for approval from ops (avery): authority.team is ask
+Until it is approved, Tenir changes nothing it holds.
+intake needs 3Gi per run, and claims has 2Gi of its 4Gi left. Raise claims' share? · waits for you
+For ops · opened Sat 21 Nov, 07:12 UTC · about claims/intake
+Until it is answered: intake keeps running at 2Gi.
+release-notes ends close to its memory limit. Raise it?
+For team growth · opened Fri 20 Nov, 07:00 UTC · about growth/release-notes
+Until it is answered: Runs continue at 2Gi.
+Answered
+release-notes calls hosts.example.com, which growth's reach does not list.
+For ops · answered Fri 20 Nov, 09:12 UTC
+avery answered: Keep the reach as it is.
+Withdrawn
+nosy calls example.com, which growth's reach does not list. Ops can add it to the reach in the charter.
+For ops · withdrawn Mon 23 Nov, 13:56 UTC
+Tenir withdrew it: The run nosy-dkrkx of growth/nosy was not refused a host.

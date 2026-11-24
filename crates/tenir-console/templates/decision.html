@@ -1,0 +1,37 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% block main %}
+{%- if not read %}
+<h1>Decision</h1>
+{%- elif not found %}
+<h1>Decision</h1>
+<p>This cluster has no such decision, or it no longer waits. <a href="/decisions">Decisions</a> lists them all.</p>
+{%- else %}
+{%- if ended %}
+<p class="said">{{ ended }}</p>
+{%- endif %}
+<h1>{{ question }}</h1>
+<p class="muted">{{ about }}</p>
+{%- if change %}
+<p>{{ change.waits_for }}</p>
+<p>The pull request is the change itself: <a href="{{ change.href }}">#{{ change.number }} on GitHub</a>.</p>
+{%- endif %}
+{%- if options %}
+<section aria-labelledby="options-title" data-part="options">
+  <h2 id="options-title">Options</h2>
+  <dl class="card">
+    {%- for o in options %}
+    <dt>{{ o.summary }}</dt><dd>{{ o.cost }}</dd>
+    {%- endfor %}
+  </dl>
+</section>
+{%- endif %}
+{%- if meanwhile %}
+<p>{{ meanwhile }}</p>
+{%- endif %}
+{%- if on_github and not change %}
+<p><a href="{{ on_github }}">Its file on GitHub</a></p>
+{%- endif %}
+{%- endif %}
+{% endblock %}

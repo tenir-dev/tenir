@@ -1,0 +1,21 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- A state is a word and its reason; the brand's green marks kept alone. -#}
+{% macro state(word, because) -%}
+<span class="state{% if word == "kept" %} state-kept{% endif %}">{{ word }}</span>{% if because %} <span class="reason">{{ because }}</span>{% endif %}
+{%- endmacro %}
+{#- A result's text, with the console's own marking around the words that matched. -#}
+{% macro pieces(list) -%}
+{% for piece in list %}{% if piece.marked %}<mark>{{ piece.text }}</mark>{% else %}{{ piece.text }}{% endif %}{% endfor %}
+{%- endmacro %}
+{#- A matter, as the first lines of its Slack message, with its action. -#}
+{% macro matter(line) -%}
+<div class="item-head">
+  {%- if line.workload %}<a class="name" href="{{ line.workload }}">{{ line.headline }}</a>{% else %}<span class="name">{{ line.headline }}</span>{% endif %}
+  <span>· {{ line.what }}</span>
+  {%- if line.action and not line.decision %} <a href="{{ line.action.href }}">{{ line.action.label }}</a>{% endif %}
+</div>
+{%- if line.decision %}
+<p class="item-body">{{ line.decision }} <a href="{{ line.action.href }}">{{ line.action.label }}</a></p>
+{%- endif %}
+{%- endmacro %}

@@ -45,6 +45,13 @@ pub const CREDENTIAL_LABEL: &str = "ax.io/credential";
 pub const TEMPLATE_PATH: &str = "/etc/tenir/task/task.json";
 /// What the run driver has, past the workload's time limit, to delete the
 /// task, wait for its last usage record and write its result.
+/// How many succeeded runs, and how many failed ones, a workload's
+/// CronJob keeps.
+pub const RUNS_KEPT: u32 = 25;
+
+/// How long a finished run's Job stays, in seconds: 30 days.
+pub const RUNS_KEPT_FOR: u32 = 30 * 24 * 60 * 60;
+
 const DRIVER_MARGIN: u64 = 120;
 /// A run's task is named `<workload>-<run id>`, and a run id has 20
 /// characters, within AX's 63.
@@ -436,14 +443,17 @@ fn workload_files(
             "suspend": on_demand || shown.paused,
             "concurrencyPolicy": "Forbid",
             "startingDeadlineSeconds": 300,
-            "successfulJobsHistoryLimit": 5,
-            "failedJobsHistoryLimit": 5,
+            // The cluster is where a workload's runs are kept, for the
+            // console's chart of them among others: the last 25 of each
+            // ending, for 30 days. A finished run holds no CPU or memory.
+            "successfulJobsHistoryLimit": RUNS_KEPT,
+            "failedJobsHistoryLimit": RUNS_KEPT,
             "jobTemplate": {
                 "metadata": { "labels": labels(placed) },
                 "spec": {
                     "backoffLimit": 0,
                     "activeDeadlineSeconds": deadline + DRIVER_MARGIN,
-                    "ttlSecondsAfterFinished": 604_800,
+                    "ttlSecondsAfterFinished": RUNS_KEPT_FOR,
                     "template": {
                         "metadata": { "labels": pod_labels },
                         "spec": {

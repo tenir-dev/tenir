@@ -1,0 +1,47 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% block main %}
+<h1>Decisions</h1>
+{%- if read %}
+{%- if none_ever %}
+<p>No decision has been needed on this cluster.</p>
+{%- else %}
+<section aria-labelledby="open-title" data-part="open">
+  <h2 id="open-title">Open</h2>
+  {%- if none_open %}
+  <p>Nothing waits for anyone.</p>
+  {%- endif %}
+  <ul class="items">
+    {%- for d in open %}
+    <li>
+      <div class="item-head"><a class="name" href="{{ d.href }}">{{ d.question }}</a>{% if d.mine %} <span>· waits for you</span>{% endif %}</div>
+      <p class="item-body muted">{{ d.about }}</p>
+      <p class="item-body">{{ d.then }}</p>
+    </li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- if answered %}
+<section aria-labelledby="answered-title">
+  <h2 id="answered-title">Answered</h2>
+  <ul class="items">
+    {%- for d in answered %}
+    <li><div class="item-head"><a class="name" href="{{ d.href }}">{{ d.question }}</a></div><p class="item-body muted">{{ d.about }}</p><p class="item-body">{{ d.then }}</p></li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
+{%- if withdrawn %}
+<section aria-labelledby="withdrawn-title">
+  <h2 id="withdrawn-title">Withdrawn</h2>
+  <ul class="items">
+    {%- for d in withdrawn %}
+    <li><div class="item-head"><a class="name" href="{{ d.href }}">{{ d.question }}</a></div><p class="item-body muted">{{ d.about }}</p><p class="item-body">{{ d.then }}</p></li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
+{%- endif %}
+{%- endif %}
+{% endblock %}

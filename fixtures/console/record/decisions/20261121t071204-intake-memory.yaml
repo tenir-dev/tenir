@@ -1,0 +1,12 @@
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: ops
+cause: allocation/claims/intake/memory
+about: claims/intake
+question: intake needs 3Gi per run, and claims has 2Gi of its 4Gi left. Raise claims' share?
+options:
+  - { id: raise, summary: Raise claims' memory to 5Gi., cost: 1Gi more of the cluster. }
+  - { id: keep, summary: Keep claims' share., cost: intake keeps ending out of memory. }
+fallback: intake keeps running at 2Gi.
+openedAt: 2026-11-21T07:12:04Z

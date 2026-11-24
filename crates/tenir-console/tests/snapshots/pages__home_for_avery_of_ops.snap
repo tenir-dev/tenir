@@ -1,0 +1,31 @@
+---
+source: crates/tenir-console/tests/pages.rs
+expression: read
+---
+Skip to the page
+lab, home
+keeper looked [a moment] ago
+avery Sign out
+Home
+Platform
+Decisions (2) wait for you
+Changelog
+Search workloads, decisions and the changelog Search Ask
+Home
+Waiting for you
+claims/intake is unmet · Its 06:30 run ended out of memory.
+Decision for ops: intake needs 3Gi per run, and claims has 2Gi of its 4Gi left. Raise claims' share? answer
+A change waits for approval · #16 Place growth/weekly-digest on lab · waits for approval from ops (avery): authority.team is ask approve
+Waiting for others: 1 decision, for team growth; 1 draft's time is running out. decisions
+Workloads
+claims
+intake unmet its last run, intake-29421000: ended out of memory <script>alert(1)</script>
+next run [when]
+growth
+release-notes kept its scenarios passed at 222222222222: weekly: 4 of 5 runs passed, 4 needed
+next run [when]
+triage draft accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios
+its draft period ends on [when]
+weekly-digest proposed Tenir drafted it in #15; nobody has accepted it
+old-digest retired its file is gone from the record; Tenir is taking it off the cluster
+Tenir has nothing to do right now. platform

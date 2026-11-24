@@ -1,0 +1,20 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% block main %}
+<h1>Changelog</h1>
+{%- if read %}
+{%- if entries %}
+<ul class="items" data-part="entries">
+  {%- for e in entries %}
+  <li>
+    <div class="item-head"><a class="name" href="{{ e.href }}">{{ e.title }}</a> <span class="state">{{ e.outcome }}</span></div>
+    <p class="item-body muted">{{ e.class }}{% if e.workloads %} · {{ e.workloads }}{% endif %} · {{ e.when }}</p>
+  </li>
+  {%- endfor %}
+</ul>
+{%- else %}
+<p>Tenir has changed nothing on this cluster yet.</p>
+{%- endif %}
+{%- endif %}
+{% endblock %}

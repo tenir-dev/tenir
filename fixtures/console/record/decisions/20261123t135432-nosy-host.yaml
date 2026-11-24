@@ -1,0 +1,15 @@
+# A decision about a refused host, which Tenir withdrew once a run was no
+# longer refused.
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: ops
+cause: reach/growth/nosy
+about: growth/nosy
+question: nosy calls example.com, which growth's reach does not list. Ops can add it to the reach in the charter.
+options:
+  - { id: refuse, summary: Keep the reach as it is., cost: The run keeps failing at the refused call. }
+  - { id: pause, summary: Pause nosy's schedule until its team changes it., cost: It does not run until a new version is placed. }
+fallback: Runs continue, and calls to example.com are refused.
+openedAt: 2026-11-23T13:54:32Z
+withdrawn: { at: 2026-11-23T13:56:10Z, why: "The run nosy-dkrkx of growth/nosy was not refused a host." }

@@ -1,0 +1,18 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Prove growth/release-notes with its scenarios
+reason: growth/release-notes runs ghcr.io/acme/agents/release-notes-agent:wrap-9f2c9f2c9f2c9f2c-8a9764c86e3131b2@sha256:2222222222222222222222222222222222222222222222222222222222222222 on the platform
+class: workload-same-version
+undo: none
+rule: { field: authority.workload-same-version, authority: alone }
+workloads: [growth/release-notes]
+openedAt: 2026-11-21T07:00:00Z
+steps:
+  - id: weekly
+    summary: "weekly: 4 of 5 runs passed, 4 needed"
+    startedAt: 2026-11-21T07:00:00Z
+    finishedAt: 2026-11-21T07:40:00Z
+    result: passed
+    checks:
+      - { name: output, result: passed, at: 2026-11-21T07:40:00Z, evidence: "## Release 4.2 found in the output" }
+outcome: done

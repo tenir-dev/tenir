@@ -262,6 +262,28 @@ impl Schedule {
     pub fn as_str(&self) -> &str {
         &self.text
     }
+
+    /// When the schedule next starts a run after `after`, in seconds since
+    /// 1970, reading it in UTC as a CronJob does.
+    pub fn next_after(&self, after: i64) -> Option<i64> {
+        let fields = match self.text.as_str() {
+            "@yearly" | "@annually" => "0 0 1 1 *",
+            "@monthly" => "0 0 1 * *",
+            "@weekly" => "0 0 * * 0",
+            "@daily" | "@midnight" => "0 0 * * *",
+            "@hourly" => "0 * * * *",
+            other => other,
+        };
+        let cron = croner::parser::CronParser::builder()
+            .seconds(croner::parser::Seconds::Disallowed)
+            .year(croner::parser::Year::Disallowed)
+            .build()
+            .parse(fields)
+            .ok()?;
+        let start = chrono::DateTime::from_timestamp(after, 0)?.naive_utc();
+        let next = cron.find_next_occurrence(&start, false).ok()?;
+        Some(next.and_utc().timestamp())
+    }
 }
 
 impl fmt::Display for Schedule {
@@ -512,5 +534,19 @@ mod tests {
         ] {
             assert!(Schedule::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_schedule_names_its_next_run_in_utc() {
+        let at = |text: &str| text.parse::<jiff::Timestamp>().unwrap().as_second();
+        // Tuesday 24 November 2026, 12:00 UTC.
+        let now = at("2026-11-24T12:00:00Z");
+        let next = |schedule: &str| Schedule::parse(schedule).unwrap().next_after(now).unwrap();
+        assert_eq!(next("0 7 * * 1-5"), at("2026-11-25T07:00:00Z"));
+        assert_eq!(next("0 7 * * MON"), at("2026-11-30T07:00:00Z"));
+        assert_eq!(next("*/15 * * * *"), at("2026-11-24T12:15:00Z"));
+        assert_eq!(next("@daily"), at("2026-11-25T00:00:00Z"));
+        assert_eq!(next("@weekly"), at("2026-11-29T00:00:00Z"));
+        assert_eq!(next("@hourly"), at("2026-11-24T13:00:00Z"));
     }
 }

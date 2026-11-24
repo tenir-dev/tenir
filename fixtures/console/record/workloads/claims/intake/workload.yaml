@@ -1,0 +1,9 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: claims
+image: ghcr.io/acme/intake-agent@sha256:5555555555555555555555555555555555555555555555555555555555555555
+run: { schedule: "30 6 * * *", finishWithin: 15m }
+reach:
+  hosts: [api.github.com]
+allocation: { cpu: "1", memory: 2Gi, atOnce: 1 }

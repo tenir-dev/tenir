@@ -14,7 +14,7 @@
 //! object of the plain kind, where it can neither mention, link nor format.
 
 use serde_json::{Value, json};
-use tenir_chat::{Answer, Asked, Matter, MatterKind, Outcome};
+use tenir_chat::{Answer, Asked, Matter, MatterKind, words};
 
 use crate::escape::{address, cut, escape, moment, utc};
 
@@ -96,28 +96,7 @@ pub fn matter(matter: &Matter, act: bool) -> Message {
 /// The one line that tells the channel a matter ended. It goes under the
 /// matter's message and into the channel.
 pub fn ended_line(matter: &Matter) -> String {
-    let outcome = matter.ended.as_ref().map(|e| e.outcome);
-    let workload = matter.workload.as_deref().unwrap_or("The workload");
-    let line = match (matter.kind, outcome) {
-        (_, Some(Outcome::KeptAgain)) => format!("{workload} is kept again."),
-        (_, Some(Outcome::Retired)) => format!("{workload} is retired."),
-        (_, Some(Outcome::Promoted)) => format!("{workload} is a draft no longer."),
-        (_, Some(Outcome::Answered)) => match answered(matter) {
-            Some(answer) => answer,
-            None => "The decision is answered.".to_owned(),
-        },
-        (_, Some(Outcome::Merged)) => "The change is merged.".to_owned(),
-        (_, Some(Outcome::Closed)) => "The change was closed without a merge.".to_owned(),
-        (_, Some(Outcome::Withdrawn) | None) => match &matter.asked {
-            Some(Asked {
-                owner,
-                withdrawn: Some(why),
-                ..
-            }) => format!("Tenir withdrew the decision for {owner}: {why}"),
-            _ => "This is no longer needed.".to_owned(),
-        },
-    };
-    escape(&line)
+    escape(&words::ended(matter))
 }
 
 /// The most sections an answer is drawn in.
@@ -271,79 +250,21 @@ pub fn not_set_up(channel: &str) -> String {
 }
 
 fn title(matter: &Matter) -> String {
-    let workload = name(matter.workload.as_deref().unwrap_or("A workload"));
-    let owner = matter.asked.as_ref().map(|a| name(&a.owner));
-    let owner = owner.as_deref().unwrap_or("its owner");
-    let outcome = matter.ended.as_ref().map(|e| e.outcome);
-    let head = match (matter.kind, outcome) {
-        (MatterKind::Unmet, None) => format!("*{workload} is unmet*"),
-        (_, Some(Outcome::KeptAgain)) => {
-            format!(":white_check_mark: *{workload} is kept again*")
-        }
-        (_, Some(Outcome::Retired)) => format!("*{workload} is retired*"),
-        (MatterKind::Unmet, Some(_)) => format!("*{workload} is no longer unmet*"),
-        (MatterKind::Decision, None) => format!("*Decision for {owner}*"),
-        (MatterKind::Decision, Some(Outcome::Answered)) => {
-            format!("*Decision for {owner}, answered*")
-        }
-        (MatterKind::Decision, Some(_)) => format!("*Decision for {owner}, no longer needed*"),
-        (MatterKind::Change, None) => "*A change waits for approval*".to_owned(),
-        (MatterKind::Change, Some(Outcome::Merged)) => "*The change is merged*".to_owned(),
-        (MatterKind::Change, Some(Outcome::Closed)) => "*The change was closed*".to_owned(),
-        (MatterKind::Change, Some(_)) => "*The change no longer waits*".to_owned(),
-        (MatterKind::Draft, None) => {
-            format!("*{workload} is a draft, and its time runs out*")
-        }
-        (MatterKind::Draft, Some(_)) => format!("*{workload} is a draft no longer*"),
+    let head = name(&words::headline(matter));
+    let head = if words::kept_again(matter) {
+        format!(":white_check_mark: *{head}*")
+    } else {
+        format!("*{head}*")
     };
     format!("{head} · cluster {}", name(&matter.cluster))
 }
 
 fn body(matter: &Matter) -> String {
-    let mut lines = vec![matter.what.clone()];
-    if let Some(cause) = &matter.likely_cause {
-        lines.push(format!("Likely cause: {cause}"));
-    }
-    if matter.is_open() {
-        lines.extend(matter.doing.clone());
-        if matter.kind != MatterKind::Decision {
-            lines.extend(matter.meanwhile.clone());
-        }
-    }
-    lines.retain(|l| !l.trim().is_empty());
-    lines.join("\n")
+    words::body(matter).join("\n")
 }
 
 fn choice(matter: &Matter, asked: &Asked) -> String {
-    let mut lines = vec![asked.question.clone()];
-    if asked.is_open() {
-        for option in &asked.options {
-            lines.push(format!("• {} {}", option.summary, option.cost));
-        }
-        if matter.kind == MatterKind::Decision
-            && let Some(meanwhile) = &matter.meanwhile
-        {
-            lines.push(format!("Until it is answered: {meanwhile}"));
-        }
-    }
-    lines.extend(answered(matter));
-    lines.join("\n")
-}
-
-/// Who answered a choice, and what: "Answered by a-login: Add the host.";
-/// or why Tenir withdrew it.
-fn answered(matter: &Matter) -> Option<String> {
-    let asked = matter.asked.as_ref()?;
-    if let Some(why) = &asked.withdrawn {
-        return Some(format!("Tenir withdrew it: {why}"));
-    }
-    let given = asked.given.as_ref()?;
-    let chosen = asked
-        .options
-        .iter()
-        .find(|o| o.id == given.option)
-        .map_or(given.option.as_str(), |o| o.summary.as_str());
-    Some(format!("Answered by {}: {chosen}", given.by))
+    words::choice(matter, asked).join("\n")
 }
 
 fn actions(matter: &Matter) -> Vec<Value> {
@@ -458,7 +379,7 @@ impl Draw {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenir_chat::{Choice, Ended, Given, Waiting};
+    use tenir_chat::{Choice, Ended, Given, Outcome, Waiting};
 
     fn unmet() -> Matter {
         Matter {

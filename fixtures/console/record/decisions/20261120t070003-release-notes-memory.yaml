@@ -1,0 +1,12 @@
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: { team: growth }
+cause: memory/growth/release-notes
+about: growth/release-notes
+question: release-notes ends close to its memory limit. Raise it?
+options:
+  - { id: raise, summary: Raise it to 3Gi., cost: 1Gi more of growth's share. }
+  - { id: keep, summary: Keep it., cost: Runs may end out of memory. }
+fallback: Runs continue at 2Gi.
+openedAt: 2026-11-20T07:00:03Z

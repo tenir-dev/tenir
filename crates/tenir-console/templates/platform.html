@@ -1,0 +1,101 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% import "macros.html" as show %}
+{% block main %}
+<h1>Platform · {{ shell.cluster }}</h1>
+{%- if read %}
+<section aria-labelledby="tenir-title" data-part="tenir">
+  <h2 id="tenir-title" class="visually-hidden">Tenir on this cluster</h2>
+  <p>{{ tenir.text }}</p>
+  {%- if tenir.errors %}
+  <ul class="items">
+    {%- for e in tenir.errors %}
+    <li class="mono">{{ e }}</li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+</section>
+{%- if for_ops %}
+<section aria-labelledby="ops-title" data-part="for-ops">
+  <h2 id="ops-title">Waiting for ops</h2>
+  <ul class="items">
+    {%- for line in for_ops %}
+    <li>{{ show.matter(line) }}</li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
+{%- if on_its_way %}
+<section aria-labelledby="way-title" data-part="on-its-way">
+  <h2 id="way-title">Changes on their way</h2>
+  <ul class="items">
+    {%- for c in on_its_way %}
+    <li><a href="{{ c.href }}">{{ c.summary }}</a> <span class="muted">{{ c.class }}{% if c.workloads %} · for {{ c.workloads }}{% endif %} · {{ c.waits }}</span></li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
+<section aria-labelledby="components-title" data-part="components">
+  <h2 id="components-title">Components</h2>
+  {%- if components %}
+  <div class="table-wrap">
+  <table class="listable">
+    <thead><tr><th scope="col">Name</th><th scope="col">Version</th><th scope="col">Why</th></tr></thead>
+    <tbody>
+      {%- for c in components %}
+      <tr>
+        <td data-label="Name">{{ c.name }}</td>
+        <td data-label="Version" class="mono">{{ c.version }}</td>
+        <td data-label="Why">{{ c.why }}{% for more in c.more %}<br><span class="muted">{{ more }}</span>{% endfor %}</td>
+      </tr>
+      {%- endfor %}
+    </tbody>
+  </table>
+  </div>
+  {%- else %}
+  <p>Nothing is installed. Tenir builds the platform when the first workload is accepted.</p>
+  {%- endif %}
+</section>
+<section aria-labelledby="pins-title">
+  <h2 id="pins-title">Held back by the charter's pins</h2>
+  {%- if blocked %}
+  <ul class="items">
+    {%- for b in blocked %}
+    <li>{{ b }}</li>
+    {%- endfor %}
+  </ul>
+  {%- else %}
+  <p>The charter pins nothing.</p>
+  {%- endif %}
+</section>
+{%- if charter %}
+<section aria-labelledby="charter-title">
+  <h2 id="charter-title">The charter</h2>
+  <dl class="card">
+    {%- for row in charter %}
+    <dt>{{ row.label }}</dt><dd>{{ row.value }}</dd>
+    {%- endfor %}
+  </dl>
+  {%- if charter_file %}
+  <p>Change it in Git: <a href="{{ charter_file }}">the charter's file on GitHub</a>.</p>
+  {%- endif %}
+</section>
+{%- endif %}
+{%- if shares %}
+<section aria-labelledby="shares-title">
+  <h2 id="shares-title">Allocations</h2>
+  <div class="table-wrap">
+  <table class="listable">
+    <thead><tr><th scope="col">Team</th><th scope="col">Its share</th><th scope="col">What its workloads use</th></tr></thead>
+    <tbody>
+      {%- for s in shares %}
+      <tr><td data-label="Team">{{ s.team }}</td><td data-label="Its share">{{ s.share }}</td><td data-label="What its workloads use">{{ s.used }}</td></tr>
+      {%- endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{%- endif %}
+{%- endif %}
+{% endblock %}

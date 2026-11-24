@@ -1,0 +1,64 @@
+---
+source: crates/tenir-console/tests/pages.rs
+expression: steady(&read)
+---
+Skip to the page
+lab, home
+keeper looked [a moment] ago
+alice Sign out
+Home
+Platform
+Decisions (1) wait for you
+Changelog
+Search workloads, decisions and the changelog Search Ask
+growth/release-notes
+kept its scenarios passed at 222222222222: weekly: 4 of 5 runs passed, 4 needed
+next run [when].
+Decisions that wait for its owner
+release-notes ends close to its memory limit. Raise it?
+For team growth
+Raise it to 3Gi. 1Gi more of growth's share.
+Keep it. Runs may end out of memory.
+Until it is answered: Runs continue at 2Gi.
+The card
+Runs | ghcr.io/acme/release-notes-agent as a task, on the schedule 0 7 * * 1-5
+Keeps true | each run finishes within 10m · its 1 scenario pass, 4 of 5 runs: weekly
+May reach | its model through growth-openai · api.github.com · https://github.com/acme/app.git · nothing else
+May use | 1 CPU, 2Gi per run, 1 at once, from the growth allocation
+Asks you first | a new image, model, tool, host or repository
+While a decision is open | keep the last accepted version running
+Details
+Image | ghcr.io/acme/release-notes-agent@sha256:9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c
+Command | /agent --goal write the release notes
+Runs
+[chart]
+Runs over time · the 34 runs the cluster holds, since Sun 18 Oct, 07:00 UTC. Runs take about 41.7 s and peak near 612 MB. One failed, out of memory, on Tue 17 Nov, 07:00 UTC.
+next run [when]
+The last runs that the cluster holds, the latest first
+| Started | State | Exit | Ran for | Peak memory | Log
+| Fri 20 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400033
+| Thu 19 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400032
+| Wed 18 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400031
+| Tue 17 Nov, 07:00 UTC | failed | 137 | 9.8 s | 2.1 GB | log of release-notes-29400030
+| Mon 16 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400029
+| Sun 15 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400028
+| Sat 14 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400027
+| Fri 13 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400026
+| Thu 12 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400025
+| Wed 11 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400024
+| Tue 10 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400023
+| Mon 9 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400022
+| Sun 8 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400021
+| Sat 7 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400020
+| Fri 6 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400019
+| Thu 5 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400018
+| Wed 4 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400017
+| Tue 3 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400016
+| Mon 2 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400015
+| Sun 1 Nov, 07:00 UTC | succeeded | 0 | 41.7 s | 612 MB | log of release-notes-29400014
+Proof
+weekly passed: weekly: 4 of 5 runs passed, 4 needed
+Versions
+sha256:222222222222 kept, proven from Sat 21 Nov, 07:00 UTC · runs now
+What Tenir is changing
+Build the sandbox platform platform-install · being applied

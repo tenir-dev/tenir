@@ -1,0 +1,26 @@
+---
+source: crates/tenir-console/tests/pages.rs
+expression: entry
+---
+Skip to the page
+lab, home
+keeper looked [a moment] ago
+avery Sign out
+Home
+Platform
+Decisions (2) wait for you
+Changelog
+Search workloads, decisions and the changelog Search Ask
+Build the sandbox platform
+under way platform-install · growth/release-notes · opened Fri 20 Nov, 07:00 UTC
+Why
+growth/release-notes is accepted and the cluster has no sandbox platform.
+The charter's rule that allowed it: authority.platform-install: ask
+Steps
+namespaces Namespaces, quotas and network policies passed #12
+synced-and-healthy: passed, Fri 20 Nov, 07:02 UTC
+tenir-system synced and healthy
+Approvals
+avery approved on #12 at Fri 20 Nov, 07:01 UTC
+Pull requests
+#12

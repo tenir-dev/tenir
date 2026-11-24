@@ -6,8 +6,17 @@
 //! Ask, when the keeper last looked and the account; and the banner that
 //! says since when the keeper has not answered.
 
+pub mod changelog;
+pub mod decisions;
+pub mod facts;
 pub mod home;
+pub mod platform;
+pub mod search;
 pub mod signin;
+pub mod tenir;
+pub mod workload;
+
+pub use facts::record_facts;
 
 use std::sync::Arc;
 
@@ -23,7 +32,19 @@ use crate::server::{Console, Reader};
 
 /// The pages' routes.
 pub fn router() -> Router<Arc<Console>> {
-    Router::new().route("/", get(home::page))
+    Router::new()
+        .route("/", get(home::page))
+        .route("/workloads/{team}/{name}", get(workload::page))
+        .route(
+            "/workloads/{team}/{name}/runs/{run}/log",
+            get(workload::log),
+        )
+        .route("/platform", get(platform::page))
+        .route("/decisions", get(decisions::list))
+        .route("/decisions/{id}", get(decisions::one))
+        .route("/changelog", get(changelog::list))
+        .route("/changelog/{entry}", get(changelog::entry))
+        .route("/search", get(search::page))
 }
 
 /// What a page read of the keeper when it was opened: nothing more is

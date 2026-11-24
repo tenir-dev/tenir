@@ -87,13 +87,13 @@ async fn a_reader_of_the_record_gets_a_session_and_the_console_keeps_no_token() 
 #[tokio::test]
 async fn a_person_who_cannot_read_the_record_gets_no_session_and_reads_why() {
     let world = world(false).await;
-    person(&world.github, "sara-k", false).await;
+    person(&world.github, "mallory", false).await;
     let started = get(&world.app, "/sign-in/github", &[]).await;
     let (binding, _) = started.cookie("__Host-tenir-signin").unwrap();
     let back = get(
         &world.app,
         &format!(
-            "/github/callback?code=code-sara-k&state={}",
+            "/github/callback?code=code-mallory&state={}",
             param(started.location(), "state")
         ),
         &[("__Host-tenir-signin", &binding)],
@@ -101,7 +101,7 @@ async fn a_person_who_cannot_read_the_record_gets_no_session_and_reads_why() {
     .await;
     assert_eq!(back.status, StatusCode::FORBIDDEN);
     assert!(
-        text(&back.body).contains("Your GitHub account, sara-k, cannot read acme/record, so this console shows you nothing. Ops give you read access on GitHub."),
+        text(&back.body).contains("Your GitHub account, mallory, cannot read acme/record, so this console shows you nothing. Ops give you read access on GitHub."),
         "{}",
         text(&back.body)
     );
@@ -232,8 +232,9 @@ async fn a_switch_turned_off_forgets_the_sign_ins_at_the_next_page() {
     let world = world(true).await;
     let cookie = sign_in(&world, "alice").await;
     assert_eq!(world.console.sessions.tokens_held(), 1);
-    world.keeper.reset().await;
-    common::keeper(&world.keeper, false).await;
+    let keeper = world.keeper.as_ref().unwrap();
+    keeper.reset().await;
+    common::keeper(keeper, false).await;
     get(&world.app, "/", &[("__Host-tenir", &cookie)]).await;
     assert_eq!(world.console.sessions.tokens_held(), 0);
 }

@@ -391,6 +391,8 @@ pub struct OpenWorkload {
     pub change: u64,
     /// Whether Tenir has posted the draft's card on it.
     pub drafted: bool,
+    /// The rows of that card, as Tenir posted them.
+    pub card: Vec<CardLine>,
 }
 
 fn text<T: Serialize>(value: &T) -> String {
@@ -633,7 +635,7 @@ pub fn workload_views(
                 } else {
                     format!("Tenir is drafting it in #{}", o.change)
                 },
-                card: Vec::new(),
+                card: o.card.clone(),
                 change: Some(o.change),
                 decisions: decisions(&o.workload),
             },

@@ -1,0 +1,22 @@
+---
+source: crates/tenir-console/tests/pages.rs
+expression: read
+---
+Skip to the page
+lab, home
+keeper looked [a moment] ago
+alice Sign out
+Home
+Platform
+Decisions (1) wait for you
+Changelog
+Search workloads, decisions and the changelog Search Ask
+Search · “release”
+4 found
+Workloads
+growth/release-notes kept its scenarios passed at 222222222222: weekly: 4 of 5 runs passed, 4 needed
+Decisions
+release-notes calls hosts.example.com, which growth's reach does not list. answered · ops
+release-notes ends close to its memory limit. Raise it? open · team growth
+Changelog
+Prove growth/release-notes with its scenarios done Sat 21 Nov, 07:00 UTC
