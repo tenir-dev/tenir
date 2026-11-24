@@ -309,14 +309,44 @@ where
             );
         }
         if pause {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(between_ticks(&status)).await;
         }
+    }
+}
+
+/// How long [`drive`] waits before the next tick. While the keeper waits on
+/// the cluster, for Argo CD to apply a revision, a check to pass or an image
+/// to be wrapped, it looks again soon: each look reads the record and the
+/// cluster, and changes nothing. After a failure it waits longer, so that
+/// the five failures it allows span most of a minute.
+fn between_ticks(status: &Status) -> Duration {
+    match status {
+        Status::Failed { .. } => Duration::from_secs(10),
+        _ => Duration::from_secs(2),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::compare;
+    use std::time::Duration;
+
+    use tenir_keeper::Status;
+
+    use super::{between_ticks, compare};
+
+    #[test]
+    fn a_wait_on_the_cluster_looks_again_sooner_than_a_failure() {
+        let applying = Status::Applying {
+            revision: "abc".into(),
+            why: "not applied yet".into(),
+        };
+        let failed = Status::Failed {
+            error: "the API is down".into(),
+        };
+        assert_eq!(between_ticks(&applying), Duration::from_secs(2));
+        // Five failures in a row still span most of a minute.
+        assert_eq!(between_ticks(&failed) * 5, Duration::from_secs(50));
+    }
 
     #[test]
     fn a_scenario_says_which_changes_wait_for_ops() {
