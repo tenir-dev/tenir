@@ -13,6 +13,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 ### Fixed
 
 - A commit or a merge that the `tenir` command line makes in a person's name names them at their private GitHub address, `<id>+<login>@users.noreply.github.com`. Before, GitHub gave such a commit the account's own address unless its owner kept that address private, and the address landed in the record. A token that is no person's, such as a workflow's, keeps GitHub's own choice.
+- `REBUILD.md` needs `kubectl` alone, as it says. It applies AX's objects with AX's own CLI from the image that the AX pack pins, run on the cluster through `kubectl run`, with the label that AX's network policy lets through. Before, its last commands were `ax apply`, which needed AX's CLI on ops' machine and a port forward, and named neither the CLI's version nor where to get it.
 
 ## [0.4.3] - 2026-11-23
 

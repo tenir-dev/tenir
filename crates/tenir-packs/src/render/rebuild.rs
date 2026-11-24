@@ -126,7 +126,22 @@ pub(super) fn rebuild(
     }
 
     if !platform.workloads.is_empty() {
-        out.push_str("\n## Workloads\n\nThe runs namespaces and their access, then each workload's template and CronJob. AX's objects go through AX's own CLI, `ax apply`, with AX's server reached through `kubectl -n ax-system port-forward svc/ax-server 8080`.\n\n```sh\n");
+        // AX's objects go through AX's own CLI. It runs on the cluster, from
+        // the image the AX pack pins, so that kubectl is all ops need.
+        let ax = packs.get("ax");
+        let ax_namespace = components
+            .iter()
+            .find(|(_, _, _, pack)| pack.name.as_str() == "ax")
+            .and_then(|(_, _, component, pack)| parameter(component, pack, "namespace"))
+            .unwrap_or_else(|| "ax-system".into());
+        let registry = charter.and_then(|charter| charter.must_reuse.registry.as_ref());
+        let ax_cli = ax
+            .and_then(|pack| pack.images.get("cli"))
+            .map(|image| crate::mirror::pulled(image, registry));
+        let _ = write!(
+            out,
+            "\n## Workloads\n\nThe runs namespaces and their access, then each workload's template and CronJob. AX's objects go through AX's own CLI, `ax apply`, run on the cluster in `{ax_namespace}` from the image the AX pack pins, with the label that AX's network policy lets through.\n\n```sh\n"
+        );
         let generated = |tree: &str| -> Vec<String> {
             let prefix = format!("platform/{cluster}/{tree}/");
             files
@@ -149,12 +164,26 @@ pub(super) fn rebuild(
                 "kubectl apply --server-side --force-conflicts -f {path}"
             );
         }
-        let mut ax = generated("ax");
-        ax.sort_by_key(|p| !p.contains("/ax/gateways/"));
-        for path in ax {
-            let _ = writeln!(out, "ax apply -f {path}");
+        let mut objects = generated("ax");
+        objects.sort_by_key(|p| !p.contains("/ax/gateways/"));
+        for (n, path) in objects.iter().enumerate() {
+            let Some(cli) = &ax_cli else {
+                errors.push(RenderError::new(
+                    path.clone(),
+                    "an AX object, and no AX pack pins AX's CLI to apply it with",
+                ));
+                continue;
+            };
+            let _ = writeln!(
+                out,
+                "kubectl -n {ax_namespace} run ax-apply-{} --rm -i --quiet --restart=Never --labels=tenir.dev/ax-client=true --env=AX_SERVER=http://ax-server.{ax_namespace}.svc:8080 --image={cli} -- apply -f - < {path}",
+                n + 1
+            );
         }
         out.push_str("```\n");
+        if !errors.is_empty() {
+            return Err(errors);
+        }
     }
 
     out.push_str("\n## Credentials the record does not hold\n\n");
