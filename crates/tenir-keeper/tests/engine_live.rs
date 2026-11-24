@@ -210,9 +210,10 @@ async fn an_engine_job_reaches_only_the_keeper_and_its_model_and_its_answer_is_v
     let app = router(pending.clone());
     tokio::spawn(async move { axum::serve(endpoints, app).await.unwrap() });
 
-    // The pod cannot reach the API or AX; it can reach the keeper.
+    // The pod cannot reach the API or AX; it can reach the keeper. Tenir's
+    // namespace enforces the restricted Pod Security level.
     let probe_pod = format!(
-        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: tenir-engine-probe\n  namespace: tenir-system\n  labels: {{ tenir.dev/engine-job: probe }}\nspec:\n  serviceAccountName: tenir-engine\n  automountServiceAccountToken: false\n  restartPolicy: Never\n  containers:\n    - name: probe\n      image: {probe}\n      command: [python3, -c, \"import socket\\nfor h, p in [('kubernetes.default.svc', 443), ('ax-server.ax-system.svc', 8080), ('{host}', {port})]:\\n    try:\\n        socket.create_connection((h, p), 3).close(); print(h, 'open')\\n    except OSError as e:\\n        print(h, 'closed', e)\"]\n",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: tenir-engine-probe\n  namespace: tenir-system\n  labels: {{ tenir.dev/engine-job: probe }}\nspec:\n  serviceAccountName: tenir-engine\n  automountServiceAccountToken: false\n  restartPolicy: Never\n  securityContext: {{ runAsNonRoot: true, runAsUser: 10001, seccompProfile: {{ type: RuntimeDefault }} }}\n  containers:\n    - name: probe\n      image: {probe}\n      securityContext: {{ allowPrivilegeEscalation: false, capabilities: {{ drop: [ALL] }} }}\n      command: [python3, -c, \"import socket\\nfor h, p in [('kubernetes.default.svc', 443), ('ax-server.ax-system.svc', 8080), ('{host}', {port})]:\\n    try:\\n        socket.create_connection((h, p), 3).close(); print(h, 'open')\\n    except OSError as e:\\n        print(h, 'closed', e)\"]\n",
         port = keeper.rsplit(':').next().unwrap()
     );
     k(

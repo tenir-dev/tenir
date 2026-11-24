@@ -246,9 +246,24 @@ async fn on_a_cluster() {
     template.metadata.generate_name = Some("tenir-test-".into());
     let spec = template.spec.as_mut().unwrap();
     spec.ttl_seconds_after_finished = Some(300);
-    let container = &mut spec.template.spec.as_mut().unwrap().containers[0];
+    // Tenir's namespace enforces the restricted Pod Security level.
+    let pod = spec.template.spec.as_mut().unwrap();
+    pod.security_context = Some(
+        serde_json::from_value(json!({
+            "runAsNonRoot": true, "runAsUser": 10001,
+            "seccompProfile": { "type": "RuntimeDefault" },
+        }))
+        .unwrap(),
+    );
+    let container = &mut pod.containers[0];
     container.image = Some("busybox:1.37".into());
     container.command = Some(vec!["sh".into(), "-c".into(), "echo ok".into()]);
+    container.security_context = Some(
+        serde_json::from_value(json!({
+            "allowPrivilegeEscalation": false, "capabilities": { "drop": ["ALL"] },
+        }))
+        .unwrap(),
+    );
     let name = writer.start_job("tenir-system", &template).await.unwrap();
     let mut state = JobState::Running;
     for _ in 0..60 {
