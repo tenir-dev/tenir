@@ -149,6 +149,41 @@ settled() {
   return 1
 }
 
+contract=(TENIR_CONTRACT_REPOSITORY TENIR_CONTRACT_APP_ID TENIR_CONTRACT_INSTALLATION
+  TENIR_CONTRACT_KEY_FILE TENIR_CONTRACT_VERIFY_APP_ID)
+missing=()
+for var in "${contract[@]}"; do
+  [[ -n "${!var:-}" ]] || missing+=("${var}")
+done
+# Whether a test is one this run takes: every test, or those named.
+chosen() {
+  [[ ${#names[@]} -eq 0 ]] || printf '%s\n' "${names[@]}" | grep -qx "$1"
+}
+names=("$@")
+
+# The test binaries, built before any test runs, a crate at a time: cargo
+# builds a crate's binaries side by side, where a test built as its turn
+# comes waits for the one before. Each crate is built on its own, as its
+# tests run, so that cargo resolves the same features and builds nothing
+# again. A binary that does not build fails its test below, as before.
+builds=()
+for entry in "${tests[@]}"; do
+  IFS='|' read -r name crate file _ <<<"${entry}"
+  if chosen "${name}"; then builds+=("${crate}|${file}"); fi
+done
+if chosen contract && [[ ${#missing[@]} -eq 0 ]]; then builds+=("tenir-githost|contract"); fi
+crates=()
+for build in ${builds[@]+"${builds[@]}"}; do
+  [[ " ${crates[*]-} " == *" ${build%%|*} "* ]] || crates+=("${build%%|*}")
+done
+for crate in ${crates[@]+"${crates[@]}"}; do
+  targets=()
+  for build in "${builds[@]}"; do
+    if [[ "${build%%|*}" == "${crate}" ]]; then targets+=(--test "${build#*|}"); fi
+  done
+  cargo test --locked --no-run -p "${crate}" "${targets[@]}" > "${logs}/.build-${crate}.log" 2>&1 || true
+done
+
 status=0
 for entry in "${tests[@]}"; do
   IFS='|' read -r name crate file vars <<<"${entry}"
@@ -164,12 +199,6 @@ for entry in "${tests[@]}"; do
     echo "FAIL live ${name} (${crate} tests/${file}.rs): $(grep -m1 -E 'panicked|error' "${logs}/${name}.log" || tail -n1 "${logs}/${name}.log")"
     status=1
   fi
-done
-contract=(TENIR_CONTRACT_REPOSITORY TENIR_CONTRACT_APP_ID TENIR_CONTRACT_INSTALLATION
-  TENIR_CONTRACT_KEY_FILE TENIR_CONTRACT_VERIFY_APP_ID)
-missing=()
-for var in "${contract[@]}"; do
-  [[ -n "${!var:-}" ]] || missing+=("${var}")
 done
 if [[ $# -gt 0 ]] && ! printf '%s\n' "$@" | grep -qx contract; then
   :
