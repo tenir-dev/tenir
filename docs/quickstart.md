@@ -281,7 +281,3 @@ What this page leaves out:
 - [Security model](security-model.md): who may do what, and what Tenir does not protect against.
 - [The `tenir` command line](reference/cli.md): every command.
 - [Tenir in Slack](guides/slack.md): Tenir in your team's channels, where people ask it and it tells them when something breaks.
-
-## Next: Tenir in Slack
-
-To have Tenir in your team's Slack channels, where people can ask it and it tells them when something breaks, follow [Tenir in Slack](slack.md).
