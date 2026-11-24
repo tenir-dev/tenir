@@ -198,6 +198,7 @@ pub fn render_with(
     let charted = system::Charted {
         webhooks,
         slack: charter.is_some_and(|c| c.slack.is_some()),
+        console: charter.and_then(|c| c.console.clone()),
     };
     let kept = |path: &RecordPath| committed.files.get(&path.to_string()).cloned();
     let system = system::render(

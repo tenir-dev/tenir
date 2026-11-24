@@ -28,6 +28,17 @@
       "description": "The cluster this charter governs. It names the file:\n`charter/<cluster>.yaml`.",
       "$ref": "#/$defs/Name"
     },
+    "console": {
+      "description": "Tenir's console, in this cluster. Without it, no console runs.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Console"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "credentials": {
       "description": "What each credential named under `reach` is, by name.",
       "type": "object",
@@ -174,6 +185,30 @@
         "active",
         "held"
       ]
+    },
+    "Console": {
+      "description": "Tenir's console: pages in the cluster where whoever can read the record\nrepository signs in with GitHub, sees what Tenir keeps, asks it, starts\nruns and has Tenir prepare changes. Ops make its address reachable.",
+      "type": "object",
+      "properties": {
+        "actForPeople": {
+          "description": "Whether a person who is signed in may act there in their own name,\nas the CLI would: answer, accept, approve, pin, hold, release and\nretire what the charter lets them. Without it, the console keeps no\none's GitHub sign-in.",
+          "type": "boolean",
+          "default": false
+        },
+        "address": {
+          "description": "Where people open it, and where GitHub sends them back once they\nhave signed in: HTTPS, or HTTP on the machine's own address for a\nport-forward.",
+          "$ref": "#/$defs/ConsoleAddress"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "address"
+      ]
+    },
+    "ConsoleAddress": {
+      "description": "Where people open the console: `https://` and a host, or `http://127.0.0.1` and a port for a port-forward.",
+      "type": "string",
+      "pattern": "^(https://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*|http://(127\\.0\\.0\\.1|localhost|\\[::1\\]))(:[1-9][0-9]{0,4})?/?$"
     },
     "Credential": {
       "description": "A credential: a Secret of its name in each team's runs namespace,\n`tenir-runs-<team>`, labelled `ax.io/credential: \"true\"`, which ops\ncreate. The egress gateway puts its value into one header of the\nrequests to one host, so the task never holds it.",

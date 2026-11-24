@@ -1,0 +1,20 @@
+# expect: console.address | HTTP is only for this machine's own address
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [alice]
+  teams: { growth: [bob] }
+mayRun: [{ type: task, sandbox: gvisor }]
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+console: { address: "http://tenir.example.com" }

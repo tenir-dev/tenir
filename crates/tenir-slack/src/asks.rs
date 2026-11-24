@@ -384,7 +384,7 @@ mod tests {
     async fn a_change_is_prepared_by_the_keeper_and_its_stages_are_said_once() {
         let keeper = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/slack/prepare"))
+            .and(path("/prepare"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "number": 31, "title": "Retire growth/triage", "url": "https://github.com/example/record/pull/31",
             })))
@@ -399,7 +399,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            Mock::given(path("/slack/change/31"))
+            Mock::given(path("/change/31"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                     "number": 31, "title": "Retire growth/triage", "state": state, "gate": gate,
                 })))

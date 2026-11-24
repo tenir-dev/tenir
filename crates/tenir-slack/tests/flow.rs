@@ -103,7 +103,7 @@ async fn a_matter_a_question_a_run_and_the_end_in_one_channel() {
     let run_started = Arc::new(Mutex::new(false));
     let started = run_started.clone();
     Mock::given(method("GET"))
-        .and(path("/slack/matters"))
+        .and(path("/matters"))
         .respond_with(move |_: &Request| {
             let ended = *started.lock().unwrap();
             ResponseTemplate::new(200).set_body_json(json!({

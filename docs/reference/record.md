@@ -10,6 +10,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `authority` | map of `Authority` | yes | For every class of change, whether Tenir may make it alone, must ask the owning crew, or must never make it. |
 | `bot` | `Login` | yes | The login that Tenir's pull requests come from. |
 | `cluster` | `Name` | yes | The cluster this charter governs. It names the file: `charter/<cluster>.yaml`. |
+| `console` | `Console` | no | Tenir's console, in this cluster. Without it, no console runs. |
 | `credentials` | object | no | What each credential named under `reach` is, by name. |
 | `kind` | `CharterKind` | yes |  |
 | `mayRun` | list of `MayRun` | yes | The kinds of workload that may run on the cluster. |
@@ -42,6 +43,21 @@ One of: `Charter`.
 ### `CharterState`
 
 One of: `active` or `held`.
+
+### `Console`
+
+Tenir's console: pages in the cluster where whoever can read the record repository signs in with GitHub, sees what Tenir keeps, asks it, starts runs and has Tenir prepare changes. Ops make its address reachable.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `actForPeople` | boolean | no | Whether a person who is signed in may act there in their own name, as the CLI would: answer, accept, approve, pin, hold, release and retire what the charter lets them. Without it, the console keeps no one's GitHub sign-in. |
+| `address` | `ConsoleAddress` | yes | Where people open it, and where GitHub sends them back once they have signed in: HTTPS, or HTTP on the machine's own address for a port-forward. |
+
+### `ConsoleAddress`
+
+Where people open the console: `https://` and a host, or `http://127.0.0.1` and a port for a port-forward.
+
+One of: string.
 
 ### `Credential`
 

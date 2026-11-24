@@ -82,13 +82,14 @@ The links between Tenir's own parts. Every link that leaves Tenir, to GitHub, th
 | 8080 | `/status` | The last tick, the platform's components and the workloads' states, through the secret filter |
 | 8080 | `/workloads`, `/workloads/<team>/<name>` | Workloads with their cards, states and decisions; one workload with its recent runs |
 | 8080 | `/platform`, `/decisions`, `/changelog`, `/changes` | The components and what the charter's pins hold back, open decisions, recent changelog entries, and every open pull request on the record with its gate |
-| 8080 | `/runs/<team>/<name>` | `GET` lists the recent runs; `POST` starts one, unless a run of the workload is already going |
-| 8080 | `/slack/matters` | The keeper's matters, as the Slack process draws them, through the secret filter |
-| 8080 | `/slack/prepare`, `/slack/change/<number>` | `POST` prepares a change someone asked for in Slack, as Tenir's own pull request; `GET` gives that pull request's state and gate. Only with the Slack process's token. |
+| 8080 | `/runs/<team>/<name>` | `GET` lists the recent runs; `POST` starts one, unless a run of the workload is already going. The Slack process or the console may say who asked, and the run's Job notes it as `tenir.dev/asked-by`. |
+| 8080 | `/matters` | The keeper's matters, as the Slack process and the console draw them, through the secret filter. Only with the Slack process's token or the console's; `actForPeople` is the caller's own switch in the charter. |
+| 8080 | `/prepare`, `/change/<number>` | `POST` prepares a change someone asked for in Slack or in the console, as Tenir's own pull request that says who asked and where; `GET` gives that pull request's state and gate. Only with the Slack process's token or the console's. |
+| 8080 | `/runs/<team>/<name>/<run>/log`, `/record` | The end of one run's log, read from the cluster when it is asked; the record's files that the console's pages show, as the last tick read them. Both through the secret filter, only with the console's token. |
 | 8081 | `/engine/jobs/<id>`, `/engine/jobs/<id>/answer` | `GET` gives an engine pod its evidence; `POST` takes its answer, once, with that job's token. |
 | 8081 | `/engine/look/state`, `/engine/look/objects`, `/engine/look/events`, `/engine/look/runs`, `/engine/look/record` | The agent's read-only questions, through the secret filter, with the agent's token. The port listens only when the engine or the agent is on. |
 
-`tenir status`, `tenir run` and `tenir runs` use port 8080 through a port-forward, such as `kubectl -n tenir-system port-forward svc/tenir-keeper 8080`. No path on port 8080 asks who is calling; the [security model](../security-model.md#the-keeper-and-the-jobs-it-starts) says what that allows.
+`tenir status`, `tenir run` and `tenir runs` use port 8080 through a port-forward, such as `kubectl -n tenir-system port-forward svc/tenir-keeper 8080`. Only the matters, the prepared changes, a run's log and the record ask who is calling; the other paths on port 8080 do not, and the [security model](../security-model.md#the-keeper-and-the-jobs-it-starts) says what that allows. For an upgrade from 0.5.0, whose Slack process calls them by their earlier names, `/slack/matters`, `/slack/prepare` and `/slack/change/<number>` answer it too.
 
 ## Level 2: the crates
 

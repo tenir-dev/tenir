@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
 name = "tenir-chat"
-description = "What the keeper, the agent and the Slack process say to each other"
+description = "What the keeper, the agent, the Slack process and the console say to each other"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

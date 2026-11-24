@@ -70,6 +70,7 @@ fn views() -> Views {
     Views {
         matters: Vec::new(),
         slack: None,
+        console: None,
         components: vec![
             ComponentView {
                 name: "agent-substrate".into(),

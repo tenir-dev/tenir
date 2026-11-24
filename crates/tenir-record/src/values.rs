@@ -381,6 +381,93 @@ string_schema!(
     "A Slack channel's id such as C0123456789."
 );
 
+/// Where people open the console, such as `https://tenir.example.com`: an
+/// HTTPS address that ops' ingress serves, or HTTP on the machine's own
+/// address, such as `http://127.0.0.1:8070`, for a port-forward. It is an
+/// origin alone, with no path: GitHub sends people back to its
+/// `/github/callback`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConsoleAddress {
+    text: String,
+}
+
+impl ConsoleAddress {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let wrong = |why: &str| {
+            Err(format!(
+                "{text:?} is not the console's address: {why}. Give https://<host>, or http://127.0.0.1:<port> for a port-forward"
+            ))
+        };
+        let origin = text.strip_suffix('/').unwrap_or(text);
+        let (secure, rest) = if let Some(rest) = origin.strip_prefix("https://") {
+            (true, rest)
+        } else if let Some(rest) = origin.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            return wrong("it is neither https:// nor http://");
+        };
+        if rest.contains(['/', '?', '#', '@']) {
+            return wrong(
+                "it has a path, a query or a user, and the console is an address of its own",
+            );
+        }
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((host, port)) if !host.ends_with(':') && !port.contains(']') => (host, Some(port)),
+            _ => (rest, None),
+        };
+        if let Some(port) = port
+            && !matches!(port.parse::<u16>(), Ok(p) if p > 0 && port.len() <= 5 && !port.starts_with('0'))
+        {
+            return wrong("its port is not a number from 1 to 65535");
+        }
+        let local = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+        if !secure && !local {
+            return wrong("HTTP is only for this machine's own address, through a port-forward");
+        }
+        let label = |l: &str| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        if !local && (host.len() > 253 || !host.split('.').all(label)) {
+            return wrong("its host is not a host name in lower case, such as tenir.example.com");
+        }
+        Ok(Self {
+            text: text.to_owned(),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The address without a trailing slash.
+    pub fn origin(&self) -> &str {
+        self.text.strip_suffix('/').unwrap_or(&self.text)
+    }
+
+    /// Whether people reach it over HTTPS.
+    pub fn is_secure(&self) -> bool {
+        self.text.starts_with("https://")
+    }
+
+    /// Where GitHub sends people back once they have signed in.
+    pub fn callback(&self) -> String {
+        format!("{}/github/callback", self.origin())
+    }
+}
+
+text_value!(ConsoleAddress);
+string_deserialize!(ConsoleAddress);
+string_schema!(
+    ConsoleAddress,
+    "^(https://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*|http://(127\\.0\\.0\\.1|localhost|\\[::1\\]))(:[1-9][0-9]{0,4})?/?$",
+    "Where people open the console: `https://` and a host, or `http://127.0.0.1` and a port for a port-forward."
+);
+
 /// A login on the Git host, such as `alice`, or an app's bot such as
 /// `tenir[bot]`. Logins compare without regard to case, as GitHub's do.
 #[derive(Debug, Clone)]
@@ -918,6 +1005,53 @@ mod tests {
             "ghcr.io/x/",
         ] {
             assert!(RegistryPath::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_console_is_https_or_this_machine_s_own_address() {
+        for ok in [
+            "https://tenir.example.com",
+            "https://tenir.example.com/",
+            "https://tenir.example.com:8443",
+            "http://127.0.0.1:8070",
+            "http://localhost:8070",
+            "http://[::1]:8070",
+            "http://localhost",
+        ] {
+            let address = ConsoleAddress::parse(ok).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(address.as_str(), ok);
+            assert!(!address.origin().ends_with('/'));
+        }
+        let address = ConsoleAddress::parse("https://tenir.example.com/").unwrap();
+        assert_eq!(
+            address.callback(),
+            "https://tenir.example.com/github/callback"
+        );
+        assert!(address.is_secure());
+        assert!(
+            !ConsoleAddress::parse("http://127.0.0.1:8070")
+                .unwrap()
+                .is_secure()
+        );
+        for bad in [
+            "tenir.example.com",
+            "http://tenir.example.com",
+            "http://10.0.0.5:8070",
+            "https://Tenir.example.com",
+            "https://tools.example.com/tenir",
+            "https://tenir.example.com?x=1",
+            "https://tenir.example.com#top",
+            "https://someone@tenir.example.com",
+            "https://tenir.example.com:0",
+            "https://tenir.example.com:65536",
+            "https://tenir.example.com:",
+            "https://-tenir.example.com",
+            "https://tenir..example.com",
+            "javascript:alert(1)",
+            "ftp://tenir.example.com",
+        ] {
+            assert!(ConsoleAddress::parse(bad).is_err(), "{bad}");
         }
     }
 }

@@ -76,11 +76,18 @@ pub fn job_from(cronjob: &CronJob) -> Result<Job, String> {
     .map_err(|e| e.to_string())
 }
 
-/// Starts a run of `workload`, and gives its Job's name.
+/// The annotation on a run's Job that says who asked for it, and where, when
+/// someone asked for it in Slack or in the console.
+pub const ASKED_BY: &str = "tenir.dev/asked-by";
+
+/// Starts a run of `workload`, and gives its Job's name. `asked` says who
+/// asked for it and where, such as "alice, in the console", when someone
+/// did.
 pub async fn start(
     reader: &Reader,
     writer: &Writer,
     workload: &WorkloadRef,
+    asked: Option<&str>,
 ) -> Result<String, RunsError> {
     let namespace = runs_namespace(&workload.team);
     let cronjob: CronJob = reader
@@ -102,7 +109,13 @@ pub async fn start(
             job: running.metadata.name.clone().unwrap_or_default(),
         });
     }
-    let job = job_from(&cronjob).map_err(RunsError::Cluster)?;
+    let mut job = job_from(&cronjob).map_err(RunsError::Cluster)?;
+    if let Some(asked) = asked {
+        job.metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(ASKED_BY.into(), asked.to_owned());
+    }
     writer
         .start_job(&namespace, &job)
         .await
@@ -152,6 +165,19 @@ pub async fn list(reader: &Reader, workload: &WorkloadRef) -> Result<Vec<RunSumm
         .collect())
 }
 
+/// The end of one run's log, as the keeper reads it from the cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunLog {
+    pub run: String,
+    /// `waiting`, `running`, `succeeded` or `failed`.
+    pub state: String,
+    /// The end of the log, once the run has ended: what its driver kept of
+    /// the agent's own lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
+}
+
 /// What the keeper's endpoints use to start and list runs.
 pub trait Runs: Send + Sync {
     fn start<'a>(
@@ -162,6 +188,38 @@ pub trait Runs: Send + Sync {
         &'a self,
         workload: &'a WorkloadRef,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<RunSummary>, RunsError>> + Send + 'a>>;
+
+    /// Starts a run that someone asked for, and notes on its Job who asked
+    /// and where, such as "alice, in the console".
+    fn start_asked<'a>(
+        &'a self,
+        workload: &'a WorkloadRef,
+        asked: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, RunsError>> + Send + 'a>> {
+        let _ = asked;
+        self.start(workload)
+    }
+
+    /// The end of one run's log, read from the cluster now; `None` when the
+    /// run is gone from it.
+    fn log<'a>(
+        &'a self,
+        workload: &'a WorkloadRef,
+        run: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<RunLog>, RunsError>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(self
+                .list(workload)
+                .await?
+                .into_iter()
+                .find(|r| r.job == run)
+                .map(|r| RunLog {
+                    run: r.job,
+                    state: r.state,
+                    log: r.result.map(|result| result.log_tail),
+                }))
+        })
+    }
 }
 
 /// Runs on the cluster the keeper runs in.
@@ -176,7 +234,15 @@ impl Runs for ClusterRuns {
         &'a self,
         workload: &'a WorkloadRef,
     ) -> Pin<Box<dyn Future<Output = Result<String, RunsError>> + Send + 'a>> {
-        Box::pin(start(&self.reader, &self.writer, workload))
+        Box::pin(start(&self.reader, &self.writer, workload, None))
+    }
+
+    fn start_asked<'a>(
+        &'a self,
+        workload: &'a WorkloadRef,
+        asked: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, RunsError>> + Send + 'a>> {
+        Box::pin(start(&self.reader, &self.writer, workload, Some(asked)))
     }
 
     fn list<'a>(

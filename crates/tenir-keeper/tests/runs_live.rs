@@ -179,10 +179,13 @@ async fn a_run_through_the_keeper_is_a_run_from_kubectl() {
     let writer = Writer::from_kubeconfig(kube, Some(&context), Scope::tenir())
         .await
         .unwrap();
-    let app = runs_router(Arc::new(ClusterRuns {
-        reader: reader.clone(),
-        writer,
-    }));
+    let app = runs_router(
+        Arc::new(ClusterRuns {
+            reader: reader.clone(),
+            writer,
+        }),
+        tenir_keeper::callers::Callers::default(),
+    );
 
     let (status, body) = call(&app, "POST").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");

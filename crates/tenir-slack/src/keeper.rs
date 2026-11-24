@@ -38,7 +38,7 @@ impl Keeper {
 
     /// Where Tenir lives in Slack, and what to show there.
     pub async fn listing(&self) -> Result<Listing, KeeperError> {
-        self.get("/slack/matters").await
+        self.get("/matters").await
     }
 
     /// Every workload with its state and why.
@@ -68,7 +68,7 @@ impl Keeper {
     /// Has the keeper prepare a change in Tenir's own name.
     pub async fn prepare(&self, asked: &Prepare) -> Result<Prepared, KeeperError> {
         let answer = self
-            .request(reqwest::Method::POST, "/slack/prepare")
+            .request(reqwest::Method::POST, "/prepare")
             .json(asked)
             .send()
             .await
@@ -78,7 +78,7 @@ impl Keeper {
 
     /// Where a pull request stands.
     pub async fn standing(&self, number: u64) -> Result<Standing, KeeperError> {
-        self.get(&format!("/slack/change/{number}")).await
+        self.get(&format!("/change/{number}")).await
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -190,7 +190,7 @@ mod tests {
     async fn the_listing_and_the_workloads_come_from_the_keeper_with_the_token() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/slack/matters"))
+            .and(path("/matters"))
             .and(header("authorization", "Bearer s3cret"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "cluster": "lab", "channels": ["C0123456789"], "actForPeople": false, "matters": [],

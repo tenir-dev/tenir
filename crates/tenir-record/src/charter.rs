@@ -23,6 +23,7 @@
 //! pins: [{ component: ax, version: 68877621f9e2, until: 2027-01-31 }]
 //! notify: { ops: tenir-notify-ops, teams: { growth: tenir-notify-growth } }
 //! slack: { channels: [C0123456789], actForPeople: false }
+//! console: { address: https://tenir.example.com, actForPeople: false }
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,7 +35,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::Version;
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
-use crate::values::{Date, Duration, Host, Login, Quantity, RegistryPath, SlackChannel};
+use crate::values::{
+    ConsoleAddress, Date, Duration, Host, Login, Quantity, RegistryPath, SlackChannel,
+};
 
 /// The key under `allocations` that holds the allocation for draft
 /// workloads and trial runs. It cannot be a team's name.
@@ -80,6 +83,9 @@ pub struct Charter {
     /// Tenir in Slack. Without it, Tenir is in no channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<Slack>,
+    /// Tenir's console, in this cluster. Without it, no console runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<Console>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -336,6 +342,24 @@ pub struct Slack {
     /// Whether a person who connected their account at the Git host may act
     /// from Slack, in their own name. Without it, Tenir only tells, answers
     /// and prepares there.
+    #[serde(default)]
+    pub act_for_people: bool,
+}
+
+/// Tenir's console: pages in the cluster where whoever can read the record
+/// repository signs in with GitHub, sees what Tenir keeps, asks it, starts
+/// runs and has Tenir prepare changes. Ops make its address reachable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Console {
+    /// Where people open it, and where GitHub sends them back once they
+    /// have signed in: HTTPS, or HTTP on the machine's own address for a
+    /// port-forward.
+    pub address: ConsoleAddress,
+    /// Whether a person who is signed in may act there in their own name,
+    /// as the CLI would: answer, accept, approve, pin, hold, release and
+    /// retire what the charter lets them. Without it, the console keeps no
+    /// one's GitHub sign-in.
     #[serde(default)]
     pub act_for_people: bool,
 }

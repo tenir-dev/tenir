@@ -9,10 +9,17 @@
 //!
 //! The keeper lists them, and whoever draws them decides nothing: when a
 //! channel is told stays the keeper's judgement. A matter that ended stays
-//! listed for a day, with how it ended.
+//! listed for a day, with how it ended. `GET /matters` serves the list to
+//! the Slack process and the console alike, so that both use one wording.
 
 use std::collections::BTreeMap;
 
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde_json::Value;
 use tenir_chat::{Asked, Choice, Ended, Given, Matter, MatterKind, Outcome, Waiting};
 use tenir_githost::{ChangeRef, ChangeStatus, Gate};
 use tenir_record::decision::Decision;
@@ -20,7 +27,9 @@ use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::workload::Completeness;
 use tenir_record::{Id, Name, RecordPath, Snapshot};
 
+use crate::callers::{Caller, Callers};
 use crate::checks::run::RunCheck;
+use crate::state::Shared;
 
 /// How long an ended matter stays listed, in seconds.
 pub const LISTED_FOR: i64 = 24 * 60 * 60;
@@ -495,6 +504,69 @@ fn ending(
             }
         }
     }
+}
+
+/// Every text of a value through the secret filter, one string at a time,
+/// so that what the filter takes out never breaks the JSON around it.
+pub fn filtered(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(tenir_secrets::filter(&text).text),
+        Value::Array(items) => Value::Array(items.into_iter().map(filtered).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, filtered(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// `GET /matters`, with the caller's token: the open matters and those that
+/// ended in the last day, through the secret filter. `actForPeople` is the
+/// caller's own switch, the slack entry's for the Slack process and the
+/// console entry's for the console, and `channels` are the Slack process's
+/// alone.
+pub fn router(shared: Shared, callers: Callers) -> Router {
+    Router::new()
+        .route("/matters", get(listing))
+        // The name the Slack process of 0.5.0 calls, for an upgrade from it.
+        .route("/slack/matters", get(listing))
+        .with_state((shared, callers))
+}
+
+async fn listing(
+    State((shared, callers)): State<(Shared, Callers)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(caller) = callers.who(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let report = shared.report().await;
+    let (channels, act_for_people) = match caller {
+        Caller::Slack => (
+            report
+                .slack
+                .as_ref()
+                .map(|s| s.channels.iter().map(ToString::to_string).collect())
+                .unwrap_or_default(),
+            report.slack.as_ref().is_some_and(|s| s.act_for_people),
+        ),
+        Caller::Console => (
+            Vec::new(),
+            report.console.as_ref().is_some_and(|c| c.act_for_people),
+        ),
+    };
+    let listing = tenir_chat::Listing {
+        cluster: report.cluster.clone(),
+        channels,
+        act_for_people,
+        matters: report.matters,
+    };
+    axum::Json(filtered(
+        serde_json::to_value(listing).unwrap_or(Value::Null),
+    ))
+    .into_response()
 }
 
 #[cfg(test)]

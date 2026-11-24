@@ -316,6 +316,7 @@ Besides its flags, it reads these from its environment, which the manifests of `
 | `--releases <RELEASES>` | Where the keeper looks for newer releases of Tenir, as a registry repository. Without it, the one its own image comes from. Env: `TENIR_RELEASES`. |
 | `--releases-auth <RELEASES_AUTH>` | A Docker configuration file whose credential lists that repository's tags, when it is private. Env: `TENIR_RELEASES_AUTH`. |
 | `--slack-token-file <SLACK_TOKEN_FILE>` | The token of Tenir's Slack process, from a mounted Secret. Without it, nothing asked for in Slack is prepared. Env: `TENIR_SLACK_TOKEN_FILE`. Default: `/var/run/secrets/tenir/slack-keeper/token`. |
+| `--console-token-file <CONSOLE_TOKEN_FILE>` | The token of Tenir's console, from a mounted Secret. Without it, the console reads no matter, no log and no record, and nothing asked for in it is prepared. Env: `TENIR_CONSOLE_TOKEN_FILE`. Default: `/var/run/secrets/tenir/console-keeper/token`. |
 | `--agent-token-file <AGENT_TOKEN_FILE>` | The token of the agent that answers in Slack, from a mounted Secret. Without it, the agent's questions on the engine's port are refused. Env: `TENIR_AGENT_TOKEN_FILE`. Default: `/var/run/secrets/tenir/agent/token`. |
 
 The Deployment that `tenir install` prints and the record renders sets `TENIR_KIND_CLUSTER` and `TENIR_REGISTRY_ENDPOINTS` when `install` was given `--kind-cluster` and `--registry-endpoint`, and none of the other flags, so the keeper runs with the defaults above. See [Upgrading](../guides/upgrading.md) for what `--releases` does.
@@ -581,20 +582,21 @@ changes:
 
 ## `tenir agent`
 
-Answer what people ask Tenir in Slack, with a model, inside the cluster.
+Answer what people ask Tenir in Slack and in the console, with a model, inside the cluster.
 
 ```text
 tenir agent [OPTIONS] --key <KEY>
 ```
 
-This is the mode the agent's Deployment runs, which the `tenir` pack renders once the charter names a Slack channel; people do not run it by hand. It answers only the Slack process, on `--listen`, and only a request with the token in `--door-file`. To answer, it asks the keeper's read-only questions on the keeper's engine port, with the token in `--token-file`, and what it reads passes Tenir's secret filter before the model sees it. It changes nothing: a run or a change someone asks for goes back to the Slack process, which asks the keeper.
+This is the mode the agent's Deployment runs, which the `tenir` pack renders once the charter names a Slack channel or a console; people do not run it by hand. It answers only the Slack process and the console, on `--listen`, and only a request with the token in `--door-file` or in `--console-door-file`. To answer, it asks the keeper's read-only questions on the keeper's engine port, with the token in `--token-file`, and what it reads passes Tenir's secret filter before the model sees it. It changes nothing: a run or a change someone asks for goes back to the Slack process or the console, which asks the keeper.
 
 | Flag | Meaning |
 | --- | --- |
-| `--listen <LISTEN>` | Where the agent listens, for the Slack process. Env: `TENIR_AGENT_LISTEN`. Default: `0.0.0.0:8090`. |
+| `--listen <LISTEN>` | Where the agent listens, for the Slack process and the console. Env: `TENIR_AGENT_LISTEN`. Default: `0.0.0.0:8090`. |
 | `--keeper <KEEPER>` | The keeper's engine port, where its read-only questions are. Env: `TENIR_KEEPER`. Default: `http://tenir-keeper:8081`. |
 | `--token-file <TOKEN_FILE>` | The agent's own token for the keeper, from a mounted Secret. Env: `TENIR_AGENT_TOKEN_FILE`. Default: `/var/run/secrets/tenir/agent/token`. |
-| `--door-file <DOOR_FILE>` | The token the Slack process presents, from a mounted Secret. Without it, every question is refused. Env: `TENIR_AGENT_DOOR_FILE`. Default: `/var/run/secrets/tenir/agent-door/token`. |
+| `--door-file <DOOR_FILE>` | The token the Slack process presents, from a mounted Secret. Without it, every question from Slack is refused. Env: `TENIR_AGENT_DOOR_FILE`. Default: `/var/run/secrets/tenir/agent-door/token`. |
+| `--console-door-file <CONSOLE_DOOR_FILE>` | The token the console presents, from a mounted Secret. Without it, every question from the console is refused. The agent starts with either token, and refuses to start with neither. Env: `TENIR_AGENT_CONSOLE_DOOR_FILE`. Default: `/var/run/secrets/tenir/console-agent/token`. |
 | `--key <KEY>` | The model key. Env: `TENIR_ENGINE_KEY`. |
 | `--url <URL>` | The model's endpoint. For Anthropic, empty means Anthropic's own. Env: `TENIR_ENGINE_URL`. |
 | `--model <MODEL>` | The model. Env: `TENIR_ENGINE_MODEL`. Default: `claude-haiku-5-5`. |

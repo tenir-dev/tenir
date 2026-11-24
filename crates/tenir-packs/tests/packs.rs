@@ -661,6 +661,157 @@ fn the_slack_process_and_the_agent_run_only_where_the_charter_puts_tenir_in_slac
     }
 }
 
+/// The tokens by which the Slack process, the console, the agent and the
+/// keeper know each other follow the charter: the Job `tenir-chat-tokens`
+/// makes the agent's always, Slack's with the slack entry and the console's
+/// with the console entry, and the agent takes the question of each caller
+/// that runs, and of no other.
+#[test]
+fn the_chat_tokens_and_the_agent_s_doors_follow_slack_and_the_console() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let tenir = packs.get("tenir").expect("the tenir pack");
+    let charter = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/charters/valid/lab.yaml"),
+    )
+    .unwrap();
+    let platform = format!(
+        "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.4.0\ncomponents:\n  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git }}\n    reason: Tenir keeps this cluster.\n",
+        tenir.pin.version()
+    );
+    let tree = |extra: &str| {
+        let (record, errors) = Snapshot::from_files(
+            [
+                (
+                    "charter/lab.yaml".to_owned(),
+                    format!("{charter}{extra}").into_bytes(),
+                ),
+                (
+                    "platform/lab/platform.yaml".to_owned(),
+                    platform.clone().into_bytes(),
+                ),
+            ]
+            .into(),
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+        render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap()
+    };
+    let slack = "slack:\n  channels: [C0123456789]\n";
+    let console = "console:\n  address: https://tenir.example.com\n";
+    // What the Job makes, what its Role may read, what the agent mounts and
+    // whose pods may reach it.
+    let seen = |tree: &Generated| {
+        let agent = objects(tree, "platform/lab/system/tenir/agent.yaml");
+        let job = agent
+            .iter()
+            .find(|o| o["kind"] == "Job" && o["metadata"]["name"] == "tenir-chat-tokens")
+            .expect("the Job tenir-chat-tokens");
+        let pod = &job["spec"]["template"]["spec"];
+        let made: Vec<String> = pod["initContainers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(pod["containers"].as_array().unwrap())
+            .map(|c| {
+                let args = c["args"].as_array().unwrap();
+                let at = args.iter().position(|a| a == "--name").unwrap();
+                args[at + 1].as_str().unwrap().to_owned()
+            })
+            .collect();
+        let role = agent
+            .iter()
+            .find(|o| o["kind"] == "Role" && o["metadata"]["name"] == "tenir-chat-tokens")
+            .unwrap();
+        assert_eq!(role["rules"][1]["resourceNames"], serde_json::json!(made));
+        let answering = agent
+            .iter()
+            .find(|o| o["kind"] == "Deployment" && o["metadata"]["name"] == "tenir-agent")
+            .unwrap();
+        let mounted: Vec<String> = answering["spec"]["template"]["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["secret"]["secretName"].as_str().unwrap().to_owned())
+            .collect();
+        let policy = agent
+            .iter()
+            .find(|o| o["kind"] == "NetworkPolicy" && o["metadata"]["name"] == "tenir-agent")
+            .unwrap();
+        let callers: Vec<String> = policy["spec"]["ingress"][0]["from"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                f["podSelector"]["matchLabels"]["app.kubernetes.io/name"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        (made, mounted, callers)
+    };
+    assert_eq!(
+        seen(&tree(slack)),
+        (
+            vec![
+                "tenir-agent".into(),
+                "tenir-agent-door".into(),
+                "tenir-slack-keeper".into()
+            ],
+            vec!["tenir-agent".into(), "tenir-agent-door".into()],
+            vec!["tenir-slack".into()],
+        ),
+        "Slack alone"
+    );
+    let alone = tree(console);
+    assert!(
+        objects(&alone, "platform/lab/system/tenir/slack.yaml").is_empty(),
+        "no Slack process without the slack entry"
+    );
+    assert_eq!(
+        seen(&alone),
+        (
+            vec![
+                "tenir-agent".into(),
+                "tenir-console-keeper".into(),
+                "tenir-console-agent".into()
+            ],
+            vec!["tenir-agent".into(), "tenir-console-agent".into()],
+            vec!["tenir-console".into()],
+        ),
+        "the console alone"
+    );
+    assert_eq!(
+        seen(&tree(&format!("{slack}{console}"))),
+        (
+            vec![
+                "tenir-agent".into(),
+                "tenir-agent-door".into(),
+                "tenir-slack-keeper".into(),
+                "tenir-console-keeper".into(),
+                "tenir-console-agent".into()
+            ],
+            vec![
+                "tenir-agent".into(),
+                "tenir-agent-door".into(),
+                "tenir-console-agent".into()
+            ],
+            vec!["tenir-slack".into(), "tenir-console".into()],
+        ),
+        "both"
+    );
+    // The keeper mounts the console's token for the keeper, never the one
+    // the agent knows the console by.
+    let keeper = objects(&alone, "platform/lab/system/tenir/keeper.yaml");
+    let keeper = keeper
+        .iter()
+        .find(|o| o["kind"] == "Deployment")
+        .unwrap()
+        .to_string();
+    assert!(keeper.contains("tenir-console-keeper"));
+    assert!(!keeper.contains("tenir-console-agent"));
+}
+
 /// The keeper may create a run's Job in each team's runs namespace, and
 /// nothing else there: `tenir run` under its own account.
 #[test]

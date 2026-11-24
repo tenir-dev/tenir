@@ -238,9 +238,10 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     std::fs::write(work.join("slack-tokens/keeper-token"), &slack_token)?;
     std::fs::write(work.join("slack-tokens/agent-token"), &door)?;
 
-    // The keeper's endpoints for the Slack process: its state, its runs, and
-    // what Slack asks it to prepare, on a local Git host of its own that
-    // shares the keeper's lock.
+    // The keeper's endpoints for the Slack process: its state, its runs, its
+    // matters, and what Slack asks it to prepare, on a local Git host of its
+    // own that shares the keeper's lock.
+    let callers = tenir_keeper::callers::Callers::new(Some(&slack_token), None);
     let desk = Arc::new(tenir_keeper::asked::Desk {
         host: Locked {
             host: LocalHost::open(
@@ -253,11 +254,15 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         },
         shared: setup.shared.clone(),
         record_url: None,
-        token: Some(tenir_keeper::look::digest(&slack_token)),
+        callers: callers.clone(),
     });
     let keeper_url = serve(
-        tenir_keeper::r#loop::app(setup.shared.clone(), Some(Arc::new(setup.runs.clone())))
-            .merge(tenir_keeper::asked::router(desk)),
+        tenir_keeper::r#loop::app_with(
+            setup.shared.clone(),
+            Some(Arc::new(setup.runs.clone())),
+            callers,
+        )
+        .merge(tenir_keeper::asked::router(desk)),
     )
     .await?;
     // And the agent's questions.

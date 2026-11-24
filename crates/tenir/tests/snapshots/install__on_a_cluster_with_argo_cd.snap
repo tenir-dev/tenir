@@ -417,6 +417,9 @@ spec:
         - mountPath: /var/run/secrets/tenir/slack-keeper
           name: slack-token
           readOnly: true
+        - mountPath: /var/run/secrets/tenir/console-keeper
+          name: console-token
+          readOnly: true
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -437,6 +440,10 @@ spec:
         secret:
           optional: true
           secretName: tenir-slack-keeper
+      - name: console-token
+        secret:
+          optional: true
+          secretName: tenir-console-keeper
       - name: ate-token
         projected:
           sources:

@@ -603,7 +603,7 @@ mod tests {
             .mount(&github)
             .await;
         let keeper = MockServer::start().await;
-        Mock::given(path("/slack/change/40"))
+        Mock::given(path("/change/40"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "number": 40, "title": "x", "state": "open", "gate": "passed",
             })))

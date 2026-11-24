@@ -1,0 +1,20 @@
+# The console through a port-forward, where people look, ask and ask for things.
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [alice]
+  teams: { growth: [bob] }
+mayRun: [{ type: task, sandbox: gvisor }]
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+console: { address: "http://127.0.0.1:8070" }

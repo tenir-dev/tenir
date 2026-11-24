@@ -212,3 +212,7 @@ authority:
   team: ask
 pins: []
 notify: {}
+# Tenir's console, at the address people open: HTTPS through your own
+# ingress, or http://127.0.0.1:8070 through a port-forward. With
+# actForPeople, a person who is signed in acts there in their own name.
+# console: { address: https://tenir.example.com, actForPeople: false }

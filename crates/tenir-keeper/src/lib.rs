@@ -13,6 +13,7 @@ pub mod asked;
 pub mod ax_sync;
 pub mod branch;
 pub mod bypass;
+pub mod callers;
 pub mod changelog;
 pub mod checks;
 pub mod decisions;
@@ -1716,6 +1717,10 @@ where
                 .charters
                 .get(&self.cluster)
                 .and_then(|c| c.slack.clone()),
+            console: record
+                .charters
+                .get(&self.cluster)
+                .and_then(|c| c.console.clone()),
             workloads: state::workload_views(record, &self.cluster, &open, &runs),
             components: state::component_views(record, &self.cluster),
             moves: moves.into_iter().map(|(_, _, line)| line).collect(),

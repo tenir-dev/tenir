@@ -47,4 +47,26 @@ fn the_plan_example_reads_as_written() {
     );
     assert!(lab.team_allocation(&Name::new("draft").unwrap()).is_none());
     assert_eq!(lab.pins[0].component.as_str(), "ax");
+    assert!(lab.console.is_none(), "no console runs without the entry");
+}
+
+#[test]
+fn the_console_entry_names_the_address_and_acts_for_people_only_when_set() {
+    let charters = common::assert_all_load::<Charter>("charters/valid");
+    let console = |file: &str| {
+        charters
+            .iter()
+            .find(|(path, _)| path.ends_with(file))
+            .and_then(|(_, charter)| charter.console.clone())
+            .unwrap()
+    };
+    let at_ops = console("console.yaml");
+    assert_eq!(at_ops.address.as_str(), "https://tenir.example.com");
+    assert!(at_ops.act_for_people);
+    let forwarded = console("console-port-forward.yaml");
+    assert_eq!(
+        forwarded.address.callback(),
+        "http://127.0.0.1:8070/github/callback"
+    );
+    assert!(!forwarded.act_for_people, "off unless it is set");
 }
