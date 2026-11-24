@@ -248,9 +248,16 @@ pub struct Setup<'c> {
 impl<'c> Setup<'c> {
     /// first-task's record with Tenir installed, the stand-in and the model
     /// credential, and the keeper as it runs in the cluster, which tries
-    /// declarations and serves the CLI.
+    /// declarations and serves the CLI. These scenarios do not prove the
+    /// build, so Argo CD keeps the images it runs: the build does not
+    /// restart it.
     pub async fn start(cluster: &'c Cluster) -> anyhow::Result<Self> {
-        let (record, inputs) = common::prepare_from(cluster, common::first_task_files()?, true)?;
+        let (record, inputs) = common::prepare_from(
+            cluster,
+            common::first_task_files()?,
+            true,
+            common::ArgoImages::Running,
+        )?;
         // The keeper borrows the reader for as long as the scenario runs.
         // The keeper's code acts as the keeper's own account.
         let reader: &'static Reader = Box::leak(Box::new(cluster.keeper_reader().await?));
