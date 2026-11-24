@@ -17,11 +17,13 @@ if [[ -z "${TENIR_SUITE_REUSE:-}" ]]; then
 fi
 TENIR_SUITE_IMAGE="$("${suite}/cluster/image.sh")"
 export TENIR_SUITE_IMAGE
-cargo build --quiet --locked -p tenir -p tenir-suite
+# The suite runs the keeper in its own process, so both are built with
+# optimisations: the suite profile, in the workspace's Cargo.toml.
+cargo build --quiet --locked --profile suite -p tenir -p tenir-suite
 target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
-export TENIR_SUITE_TENIR="${target}/debug/tenir"
+export TENIR_SUITE_TENIR="${target}/suite/tenir"
 status=0
-"${target}/debug/tenir-suite" "$@" || status=$?
+"${target}/suite/tenir-suite" "$@" || status=$?
 if [[ -z "${TENIR_SUITE_REUSE:-}" && -z "${TENIR_SUITE_KEEP:-}" ]]; then
   "${suite}/cluster/down.sh"
 fi

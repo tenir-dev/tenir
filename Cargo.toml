@@ -81,3 +81,13 @@ unsafe_code = "forbid"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The suite's scenarios run the keeper in the suite's own process. Without
+# optimisations its ticks take several times as long, the gate's renders of
+# the record most of all, and the suite waits on them at every pull request.
+# This is the dev profile with optimisations: the same debug assertions and
+# overflow checks, and line tables for backtraces.
+[profile.suite]
+inherits = "dev"
+opt-level = 2
+debug = "line-tables-only"

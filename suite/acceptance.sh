@@ -54,10 +54,13 @@ else
   echo "FAIL the gate through tenir verify"
   status=1
 fi
-cargo build --quiet --locked -p tenir-suite
+# The suite runs the keeper in its own process, so it is built with
+# optimisations: the suite profile, in the workspace's Cargo.toml.
+cargo build --quiet --locked --profile suite -p tenir-suite
 target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
+tenir_suite="${target}/suite/tenir-suite"
 check_logs() {
-  "${target}/debug/tenir-suite" --check-logs "${logs}" || status=1
+  "${tenir_suite}" --check-logs "${logs}" || status=1
   echo "the logs: ${logs}"
 }
 if [[ "${only}" == "gate" ]]; then
@@ -100,7 +103,7 @@ echo "the release's image: ${TENIR_SUITE_IMAGE}"
 
 # One scenario, into its own log.
 scenario() {
-  if "${target}/debug/tenir-suite" "$1" > "${logs}/$1.log" 2>&1; then
+  if "${tenir_suite}" "$1" > "${logs}/$1.log" 2>&1; then
     echo "PASS $1"
   else
     echo "FAIL $1: $(tail -1 "${logs}/$1.log")"
@@ -109,7 +112,7 @@ scenario() {
 }
 
 # Every scenario of a full run.
-for name in $("${target}/debug/tenir-suite" --list); do
+for name in $("${tenir_suite}" --list); do
   scenario "${name}"
 done
 
