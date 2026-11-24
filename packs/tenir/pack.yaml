@@ -3,7 +3,7 @@
 kind: Pack
 name: tenir
 pin:
-  release: v0.4.3
+  release: v0.5.0
 # Tenir itself: the keeper and its rights, the same objects whether `tenir
 # install` prints them for the first apply or the record holds them under
 # system/tenir/ afterwards. The keeper reads the cluster but not secret values,
