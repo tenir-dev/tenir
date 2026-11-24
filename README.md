@@ -131,7 +131,8 @@ The [CLI reference](docs/reference/cli.md) has every command and flag.
 
 Tenir is **alpha**. What is proven, and where:
 
-- **Tested on kind,** by an end-to-end suite of 17 scenarios: building the platform from empty and adopting an existing install, keeping tasks, faults and conflicts, upgrades with undo, holding, removing Tenir, and rebuilding the platform from the record alone. The full set has not yet passed in one run on a released build.
+- **Tested on kind,** by an end-to-end suite of 18 scenarios: building the platform from empty and adopting an existing install, keeping tasks, faults and conflicts, upgrades with undo, holding, removing Tenir, and rebuilding the platform from the record alone. All of them passed in one run on release 0.5.0, on a fresh cluster.
+- **The keeper inside the cluster** is not there yet. The suite runs the keeper in its own process, and on a fresh cluster the keeper that `tenir install` deploys does not start yet. The [quickstart](docs/quickstart.md) marks each step that cannot work yet.
 - **The gate's rules** are tested case by case. Running them through GitHub's own rulesets and protected environments is the next step.
 - **Not yet:** a production cluster beyond kind, long-running agents as services, and drafting against real models (the suite uses a stand-in).
 

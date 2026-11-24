@@ -2,7 +2,12 @@
 
 This page takes you from an empty kind cluster on your own machine to an agent that Tenir runs and keeps: a task in a gVisor sandbox, with its scenario proven. It is for someone trying Tenir for the first time, and it explains each step as it goes; the [concepts](concepts.md) page has the words in one place.
 
-> **Before you start: what works today.** Nobody has followed this page end to end on a clean machine yet. Tenir's own suite runs each stage on a kind cluster, but with the keeper in the suite's own process, not inside the cluster as this page installs it. [What this quickstart does not show](#what-this-quickstart-does-not-show) lists the gaps.
+> **Before you start: what works today.** This page does not work end to end yet:
+>
+> - On a fresh cluster, the keeper that step 6 installs does not start.
+> - Steps 9 and 11 meet two more faults of the keeper inside the cluster.
+>
+> Each of those steps says what fails and why. Tenir's own suite runs every stage on a kind cluster, and all of its scenarios passed in one run on release 0.5.0. But the suite runs the keeper in its own process, not inside the cluster as this page installs it. [What this quickstart does not show](#what-this-quickstart-does-not-show) lists the other gaps.
 
 ## What you need
 
@@ -18,7 +23,7 @@ This page takes you from an empty kind cluster on your own machine to an agent t
 | [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane) | | Copying the packs' images into the kind registry |
 | A GitHub organisation or account | GitHub Team for an organisation, or Pro for a personal account, to use environments and rulesets on a private repository | The record repository and the two GitHub apps |
 
-About memory and CPU: with Agent Substrate and AX on one kind node, Tenir measured 3.0 to 3.2 GiB of memory in use, and requests of 1.8 CPUs and 2.6 GiB. They were taken with Docker given 12 CPUs and 7.75 GiB, and leave out Argo CD, the keeper and the runs. With the charter below, the worker pool adds three workers of 750m CPU and 768 MiB each. The [measurements of the upstream projects](reference/upstream.md#resources-on-one-kind-node) have the details, including Docker's disk: 18 GB, of which 10 GB were build images that this page does not make.
+About memory and CPU: with Agent Substrate and AX on one kind node, Tenir measured 3.0 to 3.2 GiB of memory in use, and requests of 1.8 CPUs and 2.6 GiB. They were taken with Docker given 12 CPUs and 7.75 GiB, and leave out Argo CD, the keeper and the runs. With the charter below, the worker pool adds three workers of 750m CPU and 768 MiB each. Those requests alone come to more than 4 CPUs, before Argo CD and Kubernetes' own pods, so a Docker with 4 CPUs cannot hold the pool. Give it more. The [measurements of the upstream projects](reference/upstream.md#resources-on-one-kind-node) have the details, including Docker's disk: 18 GB, of which 10 GB were build images that this page does not make.
 
 The examples use these names; replace them with yours:
 
@@ -170,6 +175,13 @@ kubectl --context kind-lab -n tenir-system rollout restart deployment/tenir-keep
 kubectl --context kind-lab -n tenir-system rollout status deployment/tenir-keeper --timeout=5m
 ```
 
+> **Does not work yet.** On a fresh cluster, the keeper's pod stays in `ContainerCreating`, and the rollout above times out.
+>
+> - **What fails:** the keeper's Deployment mounts two volumes that only Agent Substrate issues: a pod certificate from the signer `podidentity.podcert.ate.dev/identity`, and the trust bundle of `servicedns.podcert.ate.dev/identity`. Agent Substrate is what the keeper installs, so neither can exist yet.
+> - **What it looks like:** `kubectl --context kind-lab -n tenir-system describe pod -l app.kubernetes.io/name=tenir-keeper` shows `credential bundle is not issued yet` and `matched zero ClusterTrustBundles`.
+>
+> Until this is repaired, the steps from 9 on cannot run.
+
 ## 7. Copy the packs' images
 
 Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. Tenir does not copy them itself yet. Copy every image this release's packs pin into the kind registry:
@@ -211,6 +223,11 @@ tenir declare localhost:5001/acme/echo:1.0 --team growth
 
 The keeper picks the declaration up and drafts the rest of the file in the same pull request: the image pinned by digest, a finish time, an allocation, and the scenario the image's labels propose. On a cluster that has no platform yet, there is nowhere to try the image, so the draft rests on reading it alone, and the allocation is the charter's `draft` one. Read the draft in the pull request and change what you want.
 
+> **Does not work yet.** Even once the keeper runs, it fails here in two ways:
+>
+> - **It cannot read the image.** The keeper inspects the image at the reference as declared, `localhost:5001/acme/echo:1.0`. It ignores the `--registry-endpoint` that step 6 gave it, so inside the cluster it cannot read the image. It never pins the digest, and the gate refuses the declaration.
+> - **It runs out of memory.** The keeper's memory limit is 512 MiB, and it has been stopped for lack of memory while drafting a declaration.
+
 ## 10. Accept it
 
 ```bash
@@ -241,6 +258,8 @@ gh workflow run tenir-verify.yml --repo acme/record -f pr=<number>
 ```
 
 The keeper merges each one on its next tick once the gate has passed.
+
+> **Does not work yet.** The keeper has also been stopped for lack of memory right after the worker pool's step, with its limit of 512 MiB. Each time it starts again, it pushes an empty commit onto its open pull request, which runs the gate on it again.
 
 ## 12. Kept
 

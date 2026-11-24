@@ -195,7 +195,7 @@ Each item below is true of the code today.
 ### The keeper and the Jobs it starts
 
 - **A keeper that is taken over** can act as Tenir on GitHub: push branches, open and comment on pull requests, and merge those the gate passed. It can create, change and delete anything in AX for every team, run commands in every task that has `debug: true`, start runs of any workload, and read most of the cluster. It cannot change Kubernetes objects outside its namespaces, or get a change past an enforced gate.
-- **Jobs in `tenir-system` can mount its Secrets.** The keeper's account cannot read the model key or the registry push credential, but a Job it creates in `tenir-system` can mount them, and Kubernetes checks no right of the keeper's for that. So can a Job mount Tenir's own GitHub App key.
+- **Jobs in `tenir-system` can mount its Secrets.** The keeper's account cannot read the model key or the registry push credential, but a Job it creates in `tenir-system` can mount them, and Kubernetes checks no right of the keeper's for that. So can a Job mount Tenir's own GitHub App key. Such a Job can also run under any service account of `tenir-system`, `tenir-chat-tokens` among them, which may create Secrets there.
 - **A run's Job is the keeper's to write.** The keeper may create Jobs in every runs namespace, and Kubernetes does not check what such a Job holds. A keeper that is taken over could make one that mounts a team's credential.
 - **`patch` on every Job.** `tenir-trial` may patch every Job in `tenir-system`, and each team's `tenir-run-driver` every Job in its runs namespace, because a run writes its result onto its own Job and Kubernetes cannot narrow `patch` to one Job with a generated name. A trial or run driver that is taken over can rewrite other runs' results.
 - **The keeper reads most of the cluster.** Every core object but Secrets, ConfigMaps and pod specs included, and every object of the API groups its reader role lists. A value that an application keeps in a ConfigMap, or sets inline in a pod's environment, is readable by the keeper.
@@ -236,10 +236,10 @@ Each item below is true of the code today.
 ### Availability
 
 - **One waiting change stops the rest.** While one of Tenir's changes waits for its gate or an approval, the keeper places, proves and repairs nothing else. It still drafts declarations, checks runs and tells crews. A slow approval delays every repair.
-- **A hold stops Tenir, not the work.** Scheduled runs go on while the charter is held, and Argo CD puts back a CronJob that someone suspends by hand. A workload's runs stop when its team retires it, or when a decision about it is answered with `pause`.
+- **A hold stops Tenir, not the work.** Scheduled runs go on while the charter is held, and Argo CD puts back a CronJob that someone suspends by hand. A workload's scheduled runs stop when its team retires it, or when a decision about it is answered with `pause`, once Tenir's change for it has merged. A run started by hand, through `tenir run`, the keeper's endpoint or Slack, is not refused while the charter is held or the workload is paused.
 
 ### Not yet proven
 
 - Tenir has been run on kind only, on one arm64 node: not on a cluster with more than one node, on amd64 nodes, or on a production cluster.
-- The full set of end-to-end scenarios has not yet been run in one go on released images and a fresh cluster.
+- The keeper inside the cluster, as `tenir install` deploys it, has not built a platform. The end-to-end scenarios passed in one run on release 0.5.0, on a fresh kind cluster, but they run the keeper in the suite's own process, under the keeper's own account. On a fresh cluster the keeper's pod does not start yet: see [step 6 of the quickstart](quickstart.md#6-install-tenir-on-the-cluster).
 - The engine has been run against a stand-in model, not against real models.
