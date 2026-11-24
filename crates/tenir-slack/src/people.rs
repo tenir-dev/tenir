@@ -8,10 +8,15 @@
 //! own approval. The charter is asked first, and a refusal is shown to that
 //! person only.
 //!
+//! Someone who has not connected yet is asked to, and told what is done once
+//! they have: what they asked for last, which replaces anything they asked
+//! for before. What is said to them alone is said where they see it, beside
+//! the message they clicked on rather than in its thread.
+//!
 //! The sign-ins live in this process's memory, by Slack's id. They are
 //! renewed while they last and gone at a restart.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
@@ -160,6 +165,35 @@ enum Acted {
     Told,
 }
 
+/// What someone asked for while they connect GitHub, and where. Only the
+/// last of it is done once they have.
+#[derive(Debug, Clone)]
+struct Pending {
+    channel: String,
+    /// The thread that hears what was done.
+    thread: String,
+    /// Where the person alone is told: a thread, or beside the message.
+    alone: Option<String>,
+    request: Request,
+}
+
+/// A request in words, as in "Then I … as you".
+fn what(request: &Request) -> String {
+    match request {
+        Request::Decide { decision, option } => format!("answer {decision}: {option}"),
+        Request::Approve { change } => format!("approve #{change}"),
+        Request::Accept { workload } => format!("accept {workload}"),
+        Request::Declare { image, team, name } => format!("declare {image} as {team}/{name}"),
+        Request::NewVersion { workload, image } => {
+            format!("open a new version of {workload} with {image}")
+        }
+        Request::Retire { workload } => format!("retire {workload}"),
+        Request::Hold => "hold Tenir".into(),
+        Request::Release => "release Tenir's hold".into(),
+        Request::Run { workload } => format!("start a run of {workload}"),
+    }
+}
+
 /// The people who connected GitHub, and what is done in their names.
 pub struct People {
     slack: Slack,
@@ -170,7 +204,8 @@ pub struct People {
     /// it in their name once the gate has passed it.
     patience: Duration,
     sign_ins: Mutex<HashMap<String, SignIn>>,
-    connecting: Mutex<HashSet<String>>,
+    /// Who is connecting GitHub, and what they asked for last.
+    pending: Mutex<HashMap<String, Pending>>,
     me: Weak<People>,
 }
 
@@ -189,7 +224,7 @@ impl People {
             at,
             patience,
             sign_ins: Mutex::new(HashMap::new()),
-            connecting: Mutex::new(HashSet::new()),
+            pending: Mutex::new(HashMap::new()),
             me: me.clone(),
         })
     }
@@ -215,22 +250,23 @@ impl People {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    async fn tell(&self, channel: &str, user: &str, thread: &str, text: &str) {
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pending>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn tell(&self, channel: &str, user: &str, thread: Option<&str>, text: &str) {
         self.tell_reply(channel, user, thread, &text.into()).await;
     }
 
-    /// Tells one person alone, with where the reply leads.
-    async fn tell_reply(&self, channel: &str, user: &str, thread: &str, reply: &Reply) {
+    /// Tells one person alone, in a thread or beside the message, with where
+    /// the reply leads.
+    async fn tell_reply(&self, channel: &str, user: &str, thread: Option<&str>, reply: &Reply) {
         let message = messages::reply(reply);
         let _ = self
             .slack
-            .tell_one(
-                channel,
-                user,
-                Some(thread),
-                &message.text,
-                Some(&message.blocks),
-            )
+            .tell_one(channel, user, thread, &message.text, Some(&message.blocks))
             .await;
     }
 
@@ -250,43 +286,60 @@ impl People {
 
     /// Acts for `user`, or first asks them to connect GitHub and then acts.
     /// What is said in the thread comes back; a refusal goes to the person
-    /// alone.
-    async fn act_for(&self, user: &str, channel: &str, thread: &str, request: &Request) -> Acted {
+    /// alone, in `alone`: a thread, or beside the message when `None`.
+    ///
+    /// While someone connects, what they ask for last is what is done once
+    /// they have: each request replaces the one before, and they are told
+    /// which is kept.
+    async fn act_for(
+        &self,
+        user: &str,
+        channel: &str,
+        thread: &str,
+        alone: Option<&str>,
+        request: &Request,
+    ) -> Acted {
         if let Some(sign_in) = self.sign_in(user).await {
             return match self.carry(&sign_in, request).await {
                 Ok(line) => Acted::Done(line),
                 Err(why) => {
-                    self.tell(channel, user, thread, &why).await;
+                    self.tell(channel, user, alone, &why).await;
                     Acted::Told
                 }
             };
         }
-        let first = self
-            .connecting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(user.to_owned());
-        if !first {
-            self.tell(
-                channel,
-                user,
-                thread,
-                "Finish connecting GitHub first: the code I gave you is still good.",
-            )
-            .await;
+        let asked = Pending {
+            channel: channel.to_owned(),
+            thread: thread.to_owned(),
+            alone: alone.map(str::to_owned),
+            request: request.clone(),
+        };
+        // Its own statement, so that the lock is let go before any await.
+        let before = self.lock_pending().insert(user.to_owned(), asked);
+        if let Some(before) = before {
+            let text = if before.request == *request {
+                format!(
+                    "Finish connecting GitHub first: the code I gave you is still good. Then I {} as you.",
+                    what(request)
+                )
+            } else {
+                format!(
+                    "Once you have connected GitHub, I {} as you, and not {}: what you ask for last is done. The code I gave you is still good.",
+                    what(request),
+                    what(&before.request)
+                )
+            };
+            self.tell(channel, user, alone, &text).await;
             return Acted::Told;
         }
         let started = match signin::start(&self.at.github, &self.at.api, &self.at.client_id).await {
             Ok(started) => started,
             Err(e) => {
-                self.connecting
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(user);
+                self.lock_pending().remove(user);
                 self.tell(
                     channel,
                     user,
-                    thread,
+                    alone,
                     &format!("GitHub could not be asked for a code: {e}"),
                 )
                 .await;
@@ -296,11 +349,13 @@ impl People {
         self.tell_reply(
             channel,
             user,
-            thread,
+            alone,
             &Reply::to(
                 format!(
-                    "To act in your name, connect GitHub once: open {} and enter {}. I then carry this out as you.",
-                    started.page, started.code
+                    "To act in your name, connect GitHub once: open {} and enter {}. Then I {} as you. If you ask for something else before that, I do what you ask for last.",
+                    started.page,
+                    started.code,
+                    what(request)
                 ),
                 "Connect GitHub",
                 started.page.clone(),
@@ -308,40 +363,43 @@ impl People {
         )
         .await;
         let Some(me) = self.me.upgrade() else {
+            self.lock_pending().remove(user);
             return Acted::Told;
         };
-        let (user, channel, thread, request) = (
-            user.to_owned(),
-            channel.to_owned(),
-            thread.to_owned(),
-            request.clone(),
-        );
+        let user = user.to_owned();
         tokio::spawn(async move {
             let finished = signin::finish(&started).await;
-            me.connecting
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&user);
+            // The sign-in is kept before the last request is taken, so that
+            // a click in between is carried out at once rather than asking
+            // to connect again.
+            if let Ok(sign_in) = &finished {
+                me.lock_sign_ins().insert(user.clone(), sign_in.clone());
+            }
+            let asked = me.lock_pending().remove(&user);
+            let Some(asked) = asked else {
+                return;
+            };
+            let alone = asked.alone.as_deref();
             match finished {
-                Ok(sign_in) => {
-                    me.lock_sign_ins().insert(user.clone(), sign_in.clone());
-                    match me.carry(&sign_in, &request).await {
-                        Ok(line) => me.say(&channel, &thread, &line).await,
-                        Err(why) => me.tell(&channel, &user, &thread, &why).await,
-                    }
-                }
+                Ok(sign_in) => match me.carry(&sign_in, &asked.request).await {
+                    Ok(line) => me.say(&asked.channel, &asked.thread, &line).await,
+                    Err(why) => me.tell(&asked.channel, &user, alone, &why).await,
+                },
                 Err(e) => {
                     me.tell(
-                        &channel,
+                        &asked.channel,
                         &user,
-                        &thread,
+                        alone,
                         &format!("Connecting GitHub did not finish: {e}"),
                     )
-                    .await
+                    .await;
                 }
             }
         });
-        Acted::Connecting("I asked you, and only you, to connect GitHub. Once you have, I carry this out in your name.".into())
+        Acted::Connecting(format!(
+            "I asked you, and only you, to connect GitHub. Once you have, I {} in your name.",
+            what(request)
+        ))
     }
 
     /// Carries a request out as the person. The line for the thread, or why
@@ -455,8 +513,15 @@ impl ActsForPeople for People {
         taken: Taken<'a>,
     ) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send + 'a>> {
         Box::pin(async move {
+            // A mention is answered in its thread, which its author reads.
             match self
-                .act_for(taken.user, taken.channel, taken.thread, taken.request)
+                .act_for(
+                    taken.user,
+                    taken.channel,
+                    taken.thread,
+                    Some(taken.thread),
+                    taken.request,
+                )
                 .await
             {
                 Acted::Done(reply) => Some(reply),
@@ -499,10 +564,18 @@ impl Clicks for People {
                 .as_deref()
                 .unwrap_or(&click.message_ts)
                 .to_owned();
+            // What the person alone is told goes beside the message they
+            // clicked, where they see it: Slack shows a thread only once its
+            // replies are opened. A button on a reply in a thread is answered
+            // in that thread, which they are reading.
+            let alone = click
+                .thread
+                .as_deref()
+                .filter(|thread| *thread != click.message_ts);
             // Only what was done is said in the thread: the code to connect
             // went to the person who clicked.
             if let Acted::Done(line) = self
-                .act_for(&click.user, &click.channel, &thread, &request)
+                .act_for(&click.user, &click.channel, &thread, alone, &request)
                 .await
             {
                 self.say(&click.channel, &thread, &line).await;
@@ -690,6 +763,16 @@ mod tests {
             code["text"].as_str().unwrap().contains("enter WDJB-MJHT"),
             "{code}"
         );
+        // Beside the message, where the person sees it, and saying what is
+        // done once they have connected.
+        assert!(code.get("thread_ts").is_none(), "{code}");
+        assert!(
+            code["text"]
+                .as_str()
+                .unwrap()
+                .contains("Then I answer 20261120-growth-memory: raise-allocation as you."),
+            "{code}"
+        );
         for _ in 0..100 {
             if said(&w.slack).await.iter().any(|(p, b)| {
                 p == "/chat.postMessage"
@@ -721,6 +804,78 @@ mod tests {
                 .all(|(_, b)| !b.to_string().contains("ghu_person"))
         );
         let _ = (&w.github, &w.keeper);
+    }
+
+    #[tokio::test]
+    async fn a_click_before_connecting_replaces_the_one_before_and_says_so() {
+        let w = world("alice").await;
+        // GitHub is first asked whether the person connected a second after
+        // the code was given: both clicks are in by then.
+        Mock::given(path("/login/device/code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "device_code": "dev", "user_code": "WDJB-MJHT", "verification_uri": "https://github.com/login/device", "interval": 1,
+            })))
+            .with_priority(1)
+            .mount(&w.github)
+            .await;
+        let mistaken = Click::for_tests(
+            "C1",
+            "U7",
+            "decide.1",
+            "20261120-growth-memory keep-limit",
+            "1700000000.000100",
+        );
+        let meant = Click::for_tests(
+            "C1",
+            "U7",
+            "decide.0",
+            "20261120-growth-memory raise-allocation",
+            "1700000000.000100",
+        );
+        w.people.click(&mistaken, &listing(true)).await;
+        w.people.click(&meant, &listing(true)).await;
+        settle(&w.hands, 2).await;
+        let done = w.hands.done.lock().unwrap().clone();
+        assert!(
+            done[0].starts_with("open Decide 20261120-growth-memory: raise-allocation"),
+            "{done:?}"
+        );
+        assert_eq!(done[1], "merge #40 with ghu_person");
+        let told: Vec<String> = said(&w.slack)
+            .await
+            .into_iter()
+            .filter(|(p, _)| p == "/chat.postEphemeral")
+            .map(|(_, b)| b["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            told[0].contains("Then I answer 20261120-growth-memory: keep-limit as you."),
+            "{told:?}"
+        );
+        assert!(
+            told[1].contains(
+                "I answer 20261120-growth-memory: raise-allocation as you, and not answer 20261120-growth-memory: keep-limit"
+            ),
+            "{told:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_button_on_a_reply_in_a_thread_is_answered_in_that_thread() {
+        let w = world("alice").await;
+        let mut click = Click::for_tests(
+            "C1",
+            "U7",
+            "decide.0",
+            "20261120-growth-memory raise-allocation",
+            "1700000000.000200",
+        );
+        click.thread = Some("1700000000.000100".into());
+        w.people.click(&click, &listing(true)).await;
+        let calls = said(&w.slack).await;
+        let (first, code) = &calls[0];
+        assert_eq!(first, "/chat.postEphemeral");
+        assert_eq!(code["thread_ts"], "1700000000.000100", "{code}");
+        settle(&w.hands, 2).await;
     }
 
     #[tokio::test]
