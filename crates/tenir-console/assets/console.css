@@ -19,6 +19,7 @@
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   --shell: 1080px;
   --gutter: clamp(16px, 4vw, 40px);
+  --panel: min(30rem, 40vw);
   --radius-s: 8px;
   --radius-m: 14px;
   --hairline: 1px solid var(--color-border);
@@ -133,19 +134,22 @@ pre {
   border: 0;
 }
 
+/* Out of sight by its own height, whatever the text size, until it has
+   the focus. */
 .skip {
   position: absolute;
   left: 8px;
-  top: -60px;
+  top: 8px;
   z-index: 10;
   padding: 8px 12px;
   color: var(--color-body);
   background: var(--color-primary);
   border-radius: var(--radius-s);
+  transform: translateY(calc(-100% - 16px));
 }
 
 .skip:focus {
-  top: 8px;
+  transform: none;
 }
 
 /* The header. */
@@ -223,6 +227,13 @@ nav a[aria-current="page"] {
 
 .search input {
   width: min(16rem, 50vw);
+}
+
+/* A narrow screen's Search link, and the search page's own box: on a wide
+   screen, the box in the header does for both. */
+.nav-search,
+.search.here {
+  display: none;
 }
 
 /* Forms and buttons. */
@@ -446,6 +457,11 @@ dl.card dd {
   margin: 0;
 }
 
+/* A decision's options: the option in the text's colour, its cost muted. */
+dl.options dt {
+  color: var(--color-text);
+}
+
 details > summary {
   cursor: pointer;
 }
@@ -470,14 +486,15 @@ figure.chart svg {
   max-width: 760px;
 }
 
+/* Ordinary runs muted, a failed run solid, which its cross and its words
+   mark too. The muted bars keep 5:1 against the page in light and 8:1 in
+   dark. */
 .chart .bar {
-  fill: var(--color-text);
+  fill: var(--color-muted);
 }
 
 .chart .bar-failed {
-  fill: var(--color-body);
-  stroke: var(--color-text);
-  stroke-width: 1.5;
+  fill: var(--color-text);
 }
 
 .chart .limit {
@@ -504,7 +521,7 @@ figure.chart svg {
   right: 0;
   bottom: 0;
   z-index: 20;
-  width: min(30rem, 100vw);
+  width: var(--panel);
   padding: 16px 18px;
   overflow-y: auto;
   border-left: var(--hairline);
@@ -515,10 +532,23 @@ figure.chart svg {
   display: none;
 }
 
+/* While the panel is open, the page makes room for it. */
+body:has(> .ask-panel:not([hidden])) {
+  padding-right: var(--panel);
+}
+
 .ask-panel .panel-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+/* The box's first line: what the question is about, and what Tenir
+   answers from. */
+.ask-about {
+  margin: 0 0 12px;
+  color: var(--color-muted);
+  font-size: 0.92rem;
 }
 
 .exchange {
@@ -559,6 +589,51 @@ figure.chart svg {
     margin-left: 0;
   }
 
+  /* The header keeps the cluster, when the keeper last looked and the
+     account together, and puts the page links, Search and Ask in one row.
+     The search box is on the search page. Where the links do not fit, they
+     wrap onto a second line, and Ask stays beside the last one. */
+  .top .bar {
+    gap: 6px 10px;
+  }
+
+  .top .search {
+    display: none;
+  }
+
+  .top nav li.nav-search {
+    display: block;
+  }
+
+  .top .bar + .bar {
+    flex-wrap: nowrap;
+    align-items: last baseline;
+    font-size: 0.85rem;
+  }
+
+  .top .bar + .bar nav {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .top nav a,
+  .top .ask-open {
+    white-space: nowrap;
+  }
+
+  .top .ask-open {
+    flex: none;
+  }
+
+  .top nav ul {
+    gap: 4px 10px;
+  }
+
+  .search.here {
+    display: flex;
+    margin: 0 0 1em;
+  }
+
   table.listable thead {
     position: absolute;
     width: 1px;
@@ -591,6 +666,49 @@ figure.chart svg {
     font-weight: 600;
   }
 
+  /* A run in two lines: when it started and its state, with its exit code
+     when it failed; then how long it ran, its peak memory and its log. */
+  table.runs tr {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: 0.9em;
+  }
+
+  table.runs tr::after {
+    content: "";
+    flex-basis: 100%;
+    order: 1;
+  }
+
+  table.runs td {
+    width: auto;
+  }
+
+  table.runs td[data-label="Ran for"],
+  table.runs td[data-label="Peak memory"],
+  table.runs td[data-label="Log"] {
+    order: 2;
+  }
+
+  table.runs td::before {
+    font-weight: 400;
+    text-transform: lowercase;
+  }
+
+  table.runs td[data-label="Started"]::before,
+  table.runs td[data-label="State"]::before,
+  table.runs td[data-label="Log"]::before {
+    content: none;
+  }
+
+  table.runs td[data-label="State"] {
+    font-weight: 600;
+  }
+
+  table.runs tr:not(.failed) td[data-label="Exit"] {
+    display: none;
+  }
+
   dl.card {
     grid-template-columns: 1fr;
     gap: 0 0;
@@ -600,9 +718,14 @@ figure.chart svg {
     margin-bottom: 8px;
   }
 
+  /* On a narrow screen the panel covers the page instead. */
   .ask-panel {
     width: 100vw;
     border-left: 0;
+  }
+
+  body:has(> .ask-panel:not([hidden])) {
+    padding-right: 0;
   }
 }
 

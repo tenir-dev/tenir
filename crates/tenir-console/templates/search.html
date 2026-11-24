@@ -4,8 +4,14 @@
 {% import "macros.html" as show %}
 {% block main %}
 <h1>Search{% if asked %} · “{{ query }}”{% endif %}</h1>
+{#- The search box of a narrow screen, where the header has none. -#}
+<form class="search here" role="search" aria-label="Search" method="get" action="/search">
+  <label for="search-here" class="visually-hidden">Search workloads, decisions and the changelog</label>
+  <input id="search-here" name="q" type="search" value="{{ query }}" placeholder="Search" autocomplete="off">
+  <button type="submit">Search</button>
+</form>
 {%- if not asked %}
-<p>Type words above: names, teams, states and their reasons, decisions' questions, and changelog titles.</p>
+<p>Type words into the search box: names, teams, states and their reasons, decisions' questions, and changelog titles.</p>
 {%- elif said %}
 <p role="status">{{ said }}</p>
 {%- else %}
@@ -14,7 +20,7 @@
 <h2>Workloads</h2>
 <ul class="items">
   {%- for f in workloads %}
-  <li><a class="name" href="{{ f.href }}">{{ show.pieces(f.name) }}</a> <span class="state">{{ show.pieces(f.state) }}</span> <span class="reason">{{ show.pieces(f.words) }}</span></li>
+  <li><a class="name" href="{{ f.href }}">{{ show.pieces(f.name) }}</a> <span class="state{% if f.kept %} state-kept{% endif %}">{{ show.pieces(f.state) }}</span> <span class="reason">{{ show.pieces(f.words) }}</span></li>
   {%- endfor %}
 </ul>
 {%- endif %}

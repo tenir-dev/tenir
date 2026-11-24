@@ -299,6 +299,21 @@ async fn the_panel_is_beside_every_page_and_the_box_has_its_own_page() {
     assert!(
         home.contains(r#"<a class="ask-open" href="/ask?from=%2F" aria-controls="ask">Ask</a>"#)
     );
+    // The panel opens with one line: what the question is about, here the
+    // cluster, and what Tenir answers from.
+    assert!(home.contains(
+        r#"<p class="ask-about">About the cluster lab. Tenir answers from what it keeps: runs and their logs, decisions, the charter and the changelog.</p>"#
+    ));
+    let workload = decoded(
+        &get(
+            &world.app,
+            "/workloads/growth/release-notes",
+            &[("__Host-tenir", &cookie)],
+        )
+        .await
+        .body,
+    );
+    assert!(workload.contains(r#"<p class="ask-about">About growth/release-notes. "#));
     let page = get(
         &world.app,
         "/ask?from=%2Fplatform",
@@ -308,6 +323,7 @@ async fn the_panel_is_beside_every_page_and_the_box_has_its_own_page() {
     assert_eq!(page.status, StatusCode::OK);
     let html = decoded(&page.body);
     assert!(html.contains(r#"<a href="/platform">Back to the page</a>"#));
+    assert!(html.contains(r#"<p class="ask-about">About the platform. "#));
     assert!(
         !html.contains("<aside id=\"ask\""),
         "no panel on the box's own page"

@@ -10,10 +10,15 @@ Home
 Platform
 Decisions (1) wait for you
 Changelog
+Search
 Search workloads, decisions and the changelog Search Ask
 growth/release-notes
 kept its scenarios passed at 222222222222: weekly: 4 of 5 runs passed, 4 needed
 next run [when].
+Run now Retire
+Change its image
+The new image, pinned by digest Have Tenir prepare the change
+The pull request is the preview: the page that follows it says what is in it, what the gate said, and when it merged.
 Decisions that wait for its owner
 release-notes ends close to its memory limit. Raise it?
 For team growth
@@ -63,4 +68,6 @@ sha256:222222222222 kept, proven from Sat 21 Nov, 07:00 UTC · runs now
 What Tenir is changing
 Build the sandbox platform platform-install · being applied
 Ask Tenir
-Close Your question Ask
+Close
+About growth/release-notes. Tenir answers from what it keeps: runs and their logs, decisions, the charter and the changelog.
+Your question Ask

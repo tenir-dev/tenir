@@ -12,6 +12,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use serde::Serialize;
+use tenir_chat::words;
 use tenir_record::Snapshot;
 use tenir_record::decision::{Crew, Decision};
 
@@ -54,6 +55,41 @@ fn chosen(decision: &Decision, option: &str) -> String {
         .iter()
         .find(|o| o.id.as_str() == option)
         .map_or_else(|| option.to_owned(), |o| o.summary.clone())
+}
+
+/// Whose approval a change waits for, as the gate says it without the
+/// charter's keys.
+fn whose(waits_for: &str) -> String {
+    let whose = words::whose(waits_for);
+    if whose.is_empty() {
+        "approval".to_owned()
+    } else {
+        whose
+    }
+}
+
+/// A change that waits, in the list: whose approval it waits for, and its
+/// kind in words. "A change that waits for approval from ops (avery): a
+/// new team".
+fn change_about(waits_for: &str, kind: &str) -> String {
+    let whose = whose(waits_for);
+    if kind.is_empty() {
+        format!("A change that waits for {whose}")
+    } else {
+        format!("A change that waits for {whose}: {kind}")
+    }
+}
+
+/// A change that waits, on its own page: its kind in words, then whose
+/// approval it waits for. "A new team. It waits for approval from ops
+/// (avery)."
+fn change_said(waits_for: &str, kind: &str) -> String {
+    let waits = format!("It waits for {}.", whose(waits_for));
+    let mut first = kind.chars();
+    match first.next() {
+        Some(letter) => format!("{}{}. {waits}", letter.to_uppercase(), first.as_str()),
+        None => waits,
+    }
 }
 
 /// The cluster's decisions, by id.
@@ -109,6 +145,7 @@ fn open_lines(status: &Status, record: &Snapshot, cluster: &str, crews: &Crews) 
             change,
             title,
             waits_for,
+            kind,
         } = item
         {
             let said = waits_for.to_ascii_lowercase();
@@ -123,7 +160,7 @@ fn open_lines(status: &Status, record: &Snapshot, cluster: &str, crews: &Crews) 
                 Line {
                     href: format!("/decisions/{change}"),
                     question: format!("#{change} {title}"),
-                    about: format!("A change that waits for approval: {waits_for}"),
+                    about: change_about(waits_for, kind),
                     then: "Until it is approved, Tenir changes nothing it holds.".to_owned(),
                     mine,
                 },
@@ -233,6 +270,16 @@ struct One {
     shell: Shell,
     read: bool,
     found: bool,
+    id: String,
+    /// Whether the reader may answer it here, or approve it.
+    answerable: bool,
+    approvable: bool,
+    /// Why not, and what to do instead.
+    why_not: Option<String>,
+    /// With acting off, for a reader whose crew owns the choice: the
+    /// options' ids for `tenir decide`. The page says to answer on GitHub
+    /// or with the CLI, and its file is the link where it says so.
+    answer_elsewhere: Vec<String>,
     question: String,
     about: String,
     /// Above the question: how it ended, when it did.
@@ -266,11 +313,22 @@ pub async fn one(
     };
     let looked = Looked::read(&console).await;
     let shell = Shell::new(&console, &reader, "decisions", &looked).at(uri.path());
+    let acts = shell.acts;
+    let crews = Crews {
+        login: reader.login().to_owned(),
+        ops: shell.ops,
+        teams: shell.teams.clone(),
+    };
     let mut page = One {
         title: "Decision".to_owned(),
         shell,
         read: false,
         found: false,
+        id: id.clone(),
+        answerable: false,
+        approvable: false,
+        why_not: None,
+        answer_elsewhere: Vec::new(),
         question: String::new(),
         about: String::new(),
         ended: None,
@@ -290,7 +348,8 @@ pub async fn one(
                 change,
                 title,
                 waits_for,
-            } if *change == number => Some((title.clone(), waits_for.clone())),
+                kind,
+            } if *change == number => Some((title.clone(), change_said(waits_for, kind))),
             _ => None,
         });
         if let Some((title, waits_for)) = waiting {
@@ -305,6 +364,10 @@ pub async fn one(
                 href: format!("{repository}/pull/{number}"),
             });
             page.on_github = Some(format!("{repository}/pull/{number}"));
+            page.approvable = acts;
+            if !acts {
+                page.why_not = Some("Acting in your own name is off on this cluster: approve it on GitHub, from the link above, as your own review.".to_owned());
+            }
             return console.views.ok("decision.html", &page);
         }
         return console
@@ -350,10 +413,26 @@ pub async fn one(
             .options
             .iter()
             .map(|o| Choice {
+                id: o.id.to_string(),
                 summary: o.summary.clone(),
                 cost: o.cost.clone(),
             })
             .collect();
+        let owner = owner_name(&decision.owner);
+        let theirs = crews.is_in(&owner);
+        page.answerable = acts && theirs;
+        if !theirs {
+            page.why_not = Some(format!(
+                "This belongs to {}.",
+                if owner == "ops" {
+                    "ops".to_owned()
+                } else {
+                    format!("team {owner}")
+                }
+            ));
+        } else if !acts {
+            page.answer_elsewhere = decision.options.iter().map(|o| o.id.to_string()).collect();
+        }
         page.meanwhile = Some(format!("Until it is answered: {}", decision.fallback));
     }
     console.views.ok("decision.html", &page)

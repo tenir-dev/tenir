@@ -15,6 +15,56 @@
   {%- for line in more %}
   <p class="muted">{{ line }}</p>
   {%- endfor %}
+  <div class="actions" role="group" aria-label="What you may ask for">
+    {%- if runnable %}
+    <form method="post" action="/act" class="inline">
+      <input type="hidden" name="form" value="{{ shell.form }}">
+      <input type="hidden" name="nonce" value="{{ nonce() }}">
+      <input type="hidden" name="kind" value="run">
+      <input type="hidden" name="workload" value="{{ workload }}">
+      <button type="submit">Run now</button>
+    </form>
+    {%- endif %}
+    {%- if changeable %}
+    <form method="post" action="/act" class="inline">
+      <input type="hidden" name="form" value="{{ shell.form }}">
+      <input type="hidden" name="nonce" value="{{ nonce() }}">
+      <input type="hidden" name="kind" value="retire">
+      <input type="hidden" name="workload" value="{{ workload }}">
+      <button type="submit" class="quiet">Retire</button>
+    </form>
+    {%- endif %}
+    {%- if acceptable %}
+    {%- if shell.acts and mine %}
+    <form method="post" action="/act" class="inline">
+      <input type="hidden" name="form" value="{{ shell.form }}">
+      <input type="hidden" name="nonce" value="{{ nonce() }}">
+      <input type="hidden" name="kind" value="accept">
+      <input type="hidden" name="workload" value="{{ workload }}">
+      <button type="submit">Accept, in your own name</button>
+    </form>
+    {%- elif mine %}
+    <p class="why-not">Accepting is done in your own name, which is off in this console: run <code>tenir accept {{ workload }}</code>, or approve and merge its pull request on GitHub.</p>
+    {%- else %}
+    <p class="why-not">Accepting it is its team's to do.</p>
+    {%- endif %}
+    {%- endif %}
+  </div>
+  {%- if changeable %}
+  <details class="change">
+    <summary>Change its image</summary>
+    <form method="post" action="/act">
+      <input type="hidden" name="form" value="{{ shell.form }}">
+      <input type="hidden" name="nonce" value="{{ nonce() }}">
+      <input type="hidden" name="kind" value="new-version">
+      <input type="hidden" name="workload" value="{{ workload }}">
+      <label for="change-image">The new image, pinned by digest</label>
+      <input id="change-image" name="image" type="text" required spellcheck="false" autocomplete="off" placeholder="ghcr.io/acme/agent@sha256:…">
+      <div class="actions"><button type="submit">{% if shell.acts and mine %}Open the change in your own name{% else %}Have Tenir prepare the change{% endif %}</button></div>
+    </form>
+    <p class="muted">The pull request is the preview: the page that follows it says what is in it, what the gate said, and when it merged.</p>
+  </details>
+  {%- endif %}
 </section>
 {%- if decisions %}
 <section aria-labelledby="decisions-title" data-part="decisions">
@@ -105,12 +155,12 @@
   <p>{{ runs.none }}</p>
   {%- else %}
   <div class="table-wrap">
-  <table class="listable">
+  <table class="listable runs">
     <caption class="visually-hidden">The last runs that the cluster holds, the latest first</caption>
     <thead><tr><th scope="col">Started</th><th scope="col">State</th><th scope="col">Exit</th><th scope="col">Ran for</th><th scope="col">Peak memory</th><th scope="col">Log</th></tr></thead>
     <tbody>
       {%- for r in runs.rows %}
-      <tr>
+      <tr{% if r.state == "failed" %} class="failed"{% endif %}>
         <td data-label="Started">{{ r.started }}</td>
         <td data-label="State">{{ r.state }}</td>
         <td data-label="Exit" class="number">{{ r.exit }}</td>

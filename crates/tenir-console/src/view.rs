@@ -42,6 +42,8 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../templates/ask-panel.html"),
     ),
     ("answer.html", include_str!("../templates/answer.html")),
+    ("acted.html", include_str!("../templates/acted.html")),
+    ("confirm.html", include_str!("../templates/confirm.html")),
     (
         "not-found.html",
         include_str!("../templates/not-found.html"),
@@ -64,6 +66,9 @@ impl Views {
         let mut env = Environment::new();
         env.set_undefined_behavior(UndefinedBehavior::Strict);
         env.set_auto_escape_callback(|_| AutoEscape::Html);
+        // A fresh value for each action's form, so that a second click
+        // sends nothing again.
+        env.add_function("nonce", crate::sessions::random);
         for (name, source) in TEMPLATES {
             env.add_template(name, source)
                 .unwrap_or_else(|e| unreachable!("the template {name} is not valid: {e}"));

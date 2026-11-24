@@ -41,6 +41,8 @@ pub struct Console {
     pub github: reqwest::Client,
     /// The agent that answers questions, when one is set up.
     pub agent: Option<Arc<crate::ask::Agent>>,
+    /// What is done at GitHub in a person's own name.
+    pub hands: Arc<dyn crate::acts::Hands>,
     pub views: Views,
 }
 
@@ -56,6 +58,20 @@ impl Console {
 
     /// With a keeper of the caller's making, as the tests make one.
     pub fn with(config: Config, keeper: Keeper) -> Arc<Self> {
+        let hands = Arc::new(crate::acts::GitHubHands {
+            api: config.github_api.clone(),
+            owner: config.repository.owner.clone(),
+            repo: config.repository.name.clone(),
+        });
+        Self::with_hands(config, keeper, hands)
+    }
+
+    /// With hands of the caller's making, as the tests make them.
+    pub fn with_hands(
+        config: Config,
+        keeper: Keeper,
+        hands: Arc<dyn crate::acts::Hands>,
+    ) -> Arc<Self> {
         let github = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))
@@ -76,6 +92,7 @@ impl Console {
         });
         Arc::new(Self {
             agent,
+            hands,
             config,
             sessions: Sessions::default(),
             sign_ins: SignIns::default(),
@@ -250,6 +267,8 @@ pub fn router(console: Arc<Console>) -> Router {
         .route("/github/callback", get(crate::pages::signin::callback))
         .route("/sign-out", post(crate::pages::signin::sign_out))
         .route("/ask", get(crate::ask::page).post(crate::ask::ask))
+        .route("/act", post(crate::acts::act))
+        .route("/changes/{number}", get(crate::acts::following))
         .merge(pages::router())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(console.clone(), guard))

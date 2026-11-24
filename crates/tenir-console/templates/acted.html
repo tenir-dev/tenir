@@ -1,0 +1,24 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% block main %}
+<h1>{{ title }}</h1>
+{%- if said %}
+<section aria-label="What was done">
+{%- for line in said %}
+<p>{{ line }}</p>
+{%- endfor %}
+</section>
+{%- endif %}
+{%- if follow %}
+<section aria-labelledby="follow-title" data-part="follow" data-from="/changes/{{ follow }}">
+  <h2 id="follow-title">Where #{{ follow }} stands</h2>
+  <p role="status">{{ standing }}</p>
+</section>
+{%- endif %}
+<ul class="actions">
+  {%- for way in onward %}
+  <li><a href="{{ way.href }}">{{ way.label }}</a></li>
+  {%- endfor %}
+</ul>
+{% endblock %}

@@ -120,6 +120,10 @@ pub struct Waiting {
     pub title: String,
     /// Whose approval it waits for, as the gate says.
     pub waits_for: String,
+    /// The change's kind in words, such as "a new team", without the
+    /// charter's keys. Empty from a keeper that does not say it.
+    #[serde(default)]
+    pub kind: String,
 }
 
 /// How a matter ended.

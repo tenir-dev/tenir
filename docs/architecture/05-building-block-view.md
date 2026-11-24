@@ -102,7 +102,7 @@ The diagram and the list below it are generated from the workspace's manifests, 
 ```mermaid
 flowchart TB
   accTitle: The crates
-  accDescr: Generated from the workspace's manifests. tenir depends on tenir-console, tenir-keeper and tenir-slack. tenir-api depends on tenir-githost. tenir-charter depends on tenir-record. tenir-cluster depends on tenir-record. tenir-console depends on tenir-chat and tenir-record. tenir-engine depends on tenir-chat and tenir-secrets. tenir-githost depends on tenir-record. tenir-keeper depends on tenir-api, tenir-ax, tenir-cluster, tenir-engine, tenir-oci, tenir-packs and tenir-substrate. tenir-packs depends on tenir-charter. tenir-slack depends on tenir-api and tenir-chat. tenir-suite depends on tenir-keeper.
+  accDescr: Generated from the workspace's manifests. tenir depends on tenir-console, tenir-keeper and tenir-slack. tenir-api depends on tenir-githost. tenir-charter depends on tenir-record. tenir-cluster depends on tenir-record. tenir-console depends on tenir-api and tenir-chat. tenir-engine depends on tenir-chat and tenir-secrets. tenir-githost depends on tenir-record. tenir-keeper depends on tenir-api, tenir-ax, tenir-cluster, tenir-engine, tenir-oci, tenir-packs and tenir-substrate. tenir-packs depends on tenir-charter. tenir-slack depends on tenir-api and tenir-chat. tenir-suite depends on tenir-keeper.
 
   tenir[[tenir]]
   tenir_api[tenir-api]
@@ -128,8 +128,8 @@ flowchart TB
   tenir_api --> tenir_githost
   tenir_charter --> tenir_record
   tenir_cluster --> tenir_record
+  tenir_console --> tenir_api
   tenir_console --> tenir_chat
-  tenir_console --> tenir_record
   tenir_engine --> tenir_chat
   tenir_engine --> tenir_secrets
   tenir_githost --> tenir_record
@@ -156,7 +156,7 @@ Every direct dependency between the workspace's crates, the ones the diagram lea
 | `tenir-charter` | `tenir-record` |
 | `tenir-chat` | No other crate of the workspace |
 | `tenir-cluster` | `tenir-record` |
-| `tenir-console` | `tenir-chat`, `tenir-record` |
+| `tenir-console` | `tenir-api`, `tenir-chat`, `tenir-githost`, `tenir-record` |
 | `tenir-engine` | `tenir-chat`, `tenir-secrets` |
 | `tenir-githost` | `tenir-record` |
 | `tenir-keeper` | `tenir-api`, `tenir-ax`, `tenir-charter`, `tenir-chat`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-oci`, `tenir-packs`, `tenir-record`, `tenir-secrets`, `tenir-substrate` |
@@ -187,7 +187,7 @@ What each crate holds:
 | `tenir-oci` | Registries and images: the registry probe, image inspection, the wrap and its check, and finding newer releases. |
 | `tenir-engine` | The engine's four jobs: typed evidence in, a validated document out. Also the agent's answer to a question from Slack, with tools that only read. |
 | `tenir-chat` | What the keeper, the agent, the Slack process and the console say to each other: the matters a channel or a page shows, a question, an answer with its sources, and a request someone makes. None of them holds another's credential. |
-| `tenir-console` | Tenir's console: its server, "Sign in with GitHub" through the team's own `tenir` app, the sessions in memory, what the pages read of the keeper, and the pages, their stylesheet and their one script. It keeps no copy of what it shows and holds no key of Tenir's, no model key and no Slack token. |
+| `tenir-console` | Tenir's console: its server, "Sign in with GitHub" through the team's own `tenir` app, the sessions in memory, what the pages read of the keeper, the pages, their stylesheet and their one script, and what it does in a signed-in person's name, where the charter lets it, through the actions of `tenir-api`. It keeps no copy of what it shows and holds no key of Tenir's, no model key and no Slack token. |
 | `tenir-slack` | Tenir in Slack: the calls to Slack with the team's own app, the socket that Slack sends mentions and clicks through, Tenir's messages and their escaping, the ledger of what it posted, and what is done in a person's name. It reaches no cluster and holds no model key. |
 | `tenir-secrets` | The secret filter, built on Stakpak's detection and gitleaks' rules. |
 

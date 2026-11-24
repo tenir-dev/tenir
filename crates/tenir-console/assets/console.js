@@ -267,6 +267,13 @@
     });
   }
 
+  // A page that a form led to has no address of its own to read again: it
+  // takes the address of the pull request it follows, which a reload opens.
+  const follows = document.querySelector("[data-from]");
+  if (follows && follows.dataset.from.startsWith("/changes/")) {
+    window.history.replaceState(null, "", follows.dataset.from);
+  }
+
   if (document.body && document.body.dataset.keeper) {
     window.setInterval(refresh, EVERY);
     document.addEventListener("visibilitychange", () => {

@@ -149,6 +149,7 @@ fn views() -> Views {
                 change: 16,
                 title: "Place growth/weekly-digest on lab".into(),
                 waits_for: "approval from ops (avery): authority.team is ask".into(),
+                kind: "a new team".into(),
             },
             tenir_keeper::decisions::Item::Choice {
                 id: "20261120t070003-release-notes-memory".into(),

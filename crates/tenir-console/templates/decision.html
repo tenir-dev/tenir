@@ -16,21 +16,48 @@
 {%- if change %}
 <p>{{ change.waits_for }}</p>
 <p>The pull request is the change itself: <a href="{{ change.href }}">#{{ change.number }} on GitHub</a>.</p>
+{%- if approvable %}
+<form method="post" action="/act">
+  <input type="hidden" name="form" value="{{ shell.form }}">
+  <input type="hidden" name="nonce" value="{{ nonce() }}">
+  <input type="hidden" name="kind" value="approve">
+  <input type="hidden" name="change" value="{{ change.number }}">
+  <div class="actions"><button type="submit">Approve, as your own review on GitHub</button></div>
+</form>
+{%- elif why_not %}
+<p class="why-not">{{ why_not }}</p>
+{%- endif %}
 {%- endif %}
 {%- if options %}
 <section aria-labelledby="options-title" data-part="options">
   <h2 id="options-title">Options</h2>
-  <dl class="card">
+  <dl class="card options">
     {%- for o in options %}
-    <dt>{{ o.summary }}</dt><dd>{{ o.cost }}</dd>
+    <dt>{{ o.summary }}</dt><dd><span class="muted">{{ o.cost }}</span>
+      {%- if answerable %}
+      <form method="post" action="/act" class="inline">
+        <input type="hidden" name="form" value="{{ shell.form }}">
+        <input type="hidden" name="nonce" value="{{ nonce() }}">
+        <input type="hidden" name="kind" value="decide">
+        <input type="hidden" name="decision" value="{{ id }}">
+        <input type="hidden" name="option" value="{{ o.id }}">
+        <button type="submit">Answer this<span class="visually-hidden">: {{ o.summary }}</span></button>
+      </form>
+      {%- endif %}
+    </dd>
     {%- endfor %}
   </dl>
+  {%- if why_not %}
+  <p class="why-not">{{ why_not }}</p>
+  {%- elif answer_elsewhere %}
+  <p class="why-not">Acting in your own name is off on this cluster: answer it on GitHub, in <a href="{{ on_github }}">its file</a>, or run <code>tenir decide {{ id }}</code> with the option's id: {% for option in answer_elsewhere %}{% if not loop.first %} or {% endif %}<code>{{ option }}</code>{% endfor %}.</p>
+  {%- endif %}
 </section>
 {%- endif %}
 {%- if meanwhile %}
 <p>{{ meanwhile }}</p>
 {%- endif %}
-{%- if on_github and not change %}
+{%- if on_github and not change and not answer_elsewhere %}
 <p><a href="{{ on_github }}">Its file on GitHub</a></p>
 {%- endif %}
 {%- endif %}

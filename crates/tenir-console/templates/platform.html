@@ -8,6 +8,18 @@
 <section aria-labelledby="tenir-title" data-part="tenir">
   <h2 id="tenir-title" class="visually-hidden">Tenir on this cluster</h2>
   <p>{{ tenir.text }}</p>
+  {%- if shell.acts and shell.ops %}
+  <form method="post" action="/act" class="inline">
+    <input type="hidden" name="form" value="{{ shell.form }}">
+      <input type="hidden" name="nonce" value="{{ nonce() }}">
+    <input type="hidden" name="kind" value="{% if held %}release{% else %}hold{% endif %}">
+    <button type="submit">{% if held %}Release Tenir{% else %}Hold Tenir{% endif %}</button>
+  </form>
+  {%- elif shell.ops %}
+  <p class="why-not">Holding and releasing Tenir, and pinning a component, are done in your own name, which is off in this console: run <code>tenir hold</code>, <code>tenir release</code> or <code>tenir pin</code>, or change the charter in Git.</p>
+  {%- else %}
+  <p class="why-not">Holding and releasing Tenir, and pinning a component, belong to ops.</p>
+  {%- endif %}
   {%- if tenir.errors %}
   <ul class="items">
     {%- for e in tenir.errors %}
@@ -47,7 +59,25 @@
       <tr>
         <td data-label="Name">{{ c.name }}</td>
         <td data-label="Version" class="mono">{{ c.version }}</td>
-        <td data-label="Why">{{ c.why }}{% for more in c.more %}<br><span class="muted">{{ more }}</span>{% endfor %}</td>
+        <td data-label="Why">{{ c.why }}{% for more in c.more %}<br><span class="muted">{{ more }}</span>{% endfor %}
+          {%- if shell.acts and shell.ops %}
+          <details>
+            <summary>Pin {{ c.name }}</summary>
+            <form method="post" action="/act">
+              <input type="hidden" name="form" value="{{ shell.form }}">
+      <input type="hidden" name="nonce" value="{{ nonce() }}">
+              <input type="hidden" name="kind" value="pin">
+              <input type="hidden" name="component" value="{{ c.name }}">
+              <input type="hidden" name="version" value="{{ c.version }}">
+              <label for="pin-until-{{ loop.index }}">Until, as 2027-01-31, or empty</label>
+              <input id="pin-until-{{ loop.index }}" name="until" type="text" autocomplete="off">
+              <label for="pin-reason-{{ loop.index }}">Why</label>
+              <input id="pin-reason-{{ loop.index }}" name="reason" type="text" autocomplete="off">
+              <div class="actions"><button type="submit">Pin it at {{ c.version }}, in your own name</button></div>
+            </form>
+          </details>
+          {%- endif %}
+        </td>
       </tr>
       {%- endfor %}
     </tbody>

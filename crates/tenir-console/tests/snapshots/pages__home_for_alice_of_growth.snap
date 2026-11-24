@@ -10,12 +10,15 @@ Home
 Platform
 Decisions (1) wait for you
 Changelog
+Search
 Search workloads, decisions and the changelog Search Ask
 Home
 Waiting for you
 Decision for growth · release-notes ends close to its memory limit. Raise it? answer
 growth/triage is a draft, and its time runs out · Its draft period ends on 2026-11-26.
 Waiting for others: 1 decision, for ops; 1 change waits for approval. decisions
+Declare a workload
+Declare a workload: that is done in your own name, which is off in this console. Run tenir declare <image> --team growth, or ask ops to let people act in their own name here.
 Workloads
 growth, your team
 release-notes kept its scenarios passed at 222222222222: weekly: 4 of 5 runs passed, 4 needed
@@ -29,4 +32,6 @@ intake unmet its last run, intake-29421000: ended out of memory <script>alert(1)
 next run [when]
 Tenir has nothing to do right now. platform
 Ask Tenir
-Close Your question Ask
+Close
+About the cluster lab. Tenir answers from what it keeps: runs and their logs, decisions, the charter and the changelog.
+Your question Ask

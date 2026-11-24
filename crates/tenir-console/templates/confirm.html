@@ -1,0 +1,17 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% block main %}
+<h1>{{ title }}</h1>
+<p>{{ what }}</p>
+<form method="post" action="/act">
+  <input type="hidden" name="form" value="{{ shell.form }}">
+  {%- for field in fields %}
+  <input type="hidden" name="{{ field[0] }}" value="{{ field[1] }}">
+  {%- endfor %}
+  <div class="actions">
+    <button type="submit">Yes, do it</button>
+    <a href="{{ back }}">No, go back</a>
+  </div>
+</form>
+{% endblock %}

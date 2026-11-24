@@ -15,7 +15,7 @@
   <ul class="items">
     {%- for d in open %}
     <li>
-      <div class="item-head"><a class="name" href="{{ d.href }}">{{ d.question }}</a>{% if d.mine %} <span>· waits for you</span>{% endif %}</div>
+      <div class="item-head"><span><a class="name" href="{{ d.href }}">{{ d.question }}</a>{% if d.mine %}&nbsp;· waits for you{% endif %}</span></div>
       <p class="item-body muted">{{ d.about }}</p>
       <p class="item-body">{{ d.then }}</p>
     </li>

@@ -185,7 +185,7 @@ pub fn views() -> Views {
         {
             "key": "change/16", "kind": "change", "cluster": "lab", "since": "2026-11-22T09:00:00Z",
             "what": "Placing growth/weekly-digest needs ops' approval.",
-            "waiting": { "change": 16, "title": "Place growth/weekly-digest on lab", "waitsFor": "waits for approval from ops (avery): authority.team is ask" },
+            "waiting": { "change": 16, "title": "Place growth/weekly-digest on lab", "waitsFor": "waits for approval from ops (avery): authority.team is ask", "kind": "a new team" },
         },
         {
             "key": "decision/20261120t070003-release-notes-memory", "kind": "decision", "cluster": "lab",
@@ -279,7 +279,7 @@ pub fn views() -> Views {
         ],
         moves: Vec::new(),
         decisions: serde_json::from_value(json!([
-            { "form": "change", "change": 16, "title": "Place growth/weekly-digest on lab", "waits_for": "waits for approval from ops (avery): authority.team is ask" },
+            { "form": "change", "change": 16, "title": "Place growth/weekly-digest on lab", "waits_for": "waits for approval from ops (avery): authority.team is ask", "kind": "a new team" },
         ]))
         .unwrap(),
         blocked: vec!["ax stays at 68877621f9e2 by the charter's pin until 2027-01-31".into()],
@@ -336,9 +336,46 @@ pub async fn serve(runs: Arc<StandinRuns>, views: Views, status: Status) -> Stri
     serve_with(runs, views, status, record()).await
 }
 
+/// As [`serve`], with the keeper's endpoints for what people ask for
+/// preparing changes on `host`.
+pub async fn serve_preparing(
+    runs: Arc<StandinRuns>,
+    views: Views,
+    status: Status,
+    host: tenir_githost::local::LocalHost,
+) -> String {
+    warm();
+    let shared = Shared::new("lab");
+    shared.record_snapshot(Arc::new(record())).await;
+    shared.record_views(views).await;
+    shared.record(status).await;
+    let callers = Callers::new(None, Some(KEEPER_TOKEN));
+    let desk = Arc::new(tenir_keeper::asked::Desk {
+        host,
+        shared: shared.clone(),
+        record_url: Some("https://github.com/acme/record".into()),
+        callers: callers.clone(),
+    });
+    let app = tenir_keeper::r#loop::app_with(shared, Some(runs), callers)
+        .merge(tenir_keeper::asked::router(desk));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{address}")
+}
+
 /// As [`serve`], over another record tree, with the keeper idle.
 pub async fn serve_record(runs: Arc<StandinRuns>, views: Views, tree: &str) -> String {
     serve_with(runs, views, idle(), record_of(tree)).await
+}
+
+/// The filter compiles its rules on its first use, which takes seconds in
+/// a test build: once, before any page waits on it.
+fn warm() {
+    static WARM: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    WARM.get_or_init(|| {
+        tenir_secrets::filter("warm");
+    });
 }
 
 async fn serve_with(
@@ -347,12 +384,7 @@ async fn serve_with(
     status: Status,
     record: Snapshot,
 ) -> String {
-    // The filter compiles its rules on its first use, which takes seconds
-    // in a test build: once here, before any page waits on it.
-    static WARM: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    WARM.get_or_init(|| {
-        tenir_secrets::filter("warm");
-    });
+    warm();
     let shared = Shared::new("lab");
     shared.record_snapshot(Arc::new(record)).await;
     shared.record_views(views).await;

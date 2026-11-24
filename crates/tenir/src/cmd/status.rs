@@ -193,6 +193,7 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
                     change,
                     title,
                     waits_for,
+                    ..
                 } => {
                     let _ = writeln!(out, "  #{change} {title}\n    waits for {waits_for}");
                 }

@@ -55,9 +55,17 @@ pub fn matter_line(matter: &Matter) -> MatterLine {
     let asked = matter.asked.as_ref().filter(|a| a.is_open());
     let (what, decision, action) = match (matter.kind, &matter.waiting, asked) {
         (MatterKind::Change, Some(waiting), _) => (
+            // Its kind in words, or from a keeper that does not say it,
+            // whose approval it waits for.
             format!(
                 "#{} {} · {}",
-                waiting.change, waiting.title, waiting.waits_for
+                waiting.change,
+                waiting.title,
+                if waiting.kind.is_empty() {
+                    words::whose(&waiting.waits_for)
+                } else {
+                    waiting.kind.clone()
+                }
             ),
             None,
             Some(Link {
@@ -338,13 +346,21 @@ mod tests {
         change.waiting = Some(Waiting {
             change: 16,
             title: "Place growth/weekly-digest on lab".into(),
-            waits_for: "a new team".into(),
+            waits_for: "approval from ops (avery): authority.team is ask".into(),
+            kind: "a new team".into(),
         });
         let line = matter_line(&change);
         assert_eq!(line.headline, "A change waits for approval");
         assert_eq!(
             line.what,
             "#16 Place growth/weekly-digest on lab · a new team"
+        );
+        // From a keeper that does not say the kind, whose approval it waits
+        // for, without the charter's key.
+        change.waiting.as_mut().unwrap().kind = String::new();
+        assert_eq!(
+            matter_line(&change).what,
+            "#16 Place growth/weekly-digest on lab · approval from ops (avery)"
         );
         let action = line.action.unwrap();
         assert_eq!(

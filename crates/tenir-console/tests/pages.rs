@@ -60,6 +60,10 @@ async fn home_for_a_member_of_a_team_puts_what_waits_for_them_first() {
     // Text from the keeper is text.
     assert!(html.contains("&lt;script&gt;alert(1)&lt;&#x2f;script&gt;"));
     assert!(!html.contains("<script>alert"));
+    // A matter's dot stays with its headline, so that no wrapped line
+    // starts with it.
+    assert!(html.contains("&nbsp;· "), "{html}");
+    assert!(!html.contains(">·"), "a part of the page starts with a dot");
 }
 
 #[tokio::test]
@@ -317,8 +321,10 @@ async fn the_platform_without_components_or_pins() {
 #[tokio::test]
 async fn decisions_open_answered_and_withdrawn() {
     let (world, _) = console(views()).await;
-    let (_, _, read) = page(&world, "avery", "/decisions").await;
+    let (_, html, read) = page(&world, "avery", "/decisions").await;
     insta::assert_snapshot!("decisions_for_avery", read);
+    assert!(html.contains("&nbsp;· waits for you"));
+    assert!(!html.contains(">·"), "a part of the page starts with a dot");
     let open = read.find("Open").unwrap();
     let answered = read.find("Answered").unwrap();
     let withdrawn = read.find("Withdrawn").unwrap();
@@ -334,7 +340,7 @@ async fn decisions_open_answered_and_withdrawn() {
             "Tenir withdrew it: The run nosy-dkrkx of growth/nosy was not refused a host."
         )
     );
-    let (_, _, one) = page(
+    let (_, one_html, one) = page(
         &world,
         "alice",
         "/decisions/20261120t070003-release-notes-memory",
@@ -346,6 +352,18 @@ async fn decisions_open_answered_and_withdrawn() {
     );
     assert!(one.contains("Raise it to 3Gi. | 1Gi more of growth's share."));
     assert!(one.contains("Until it is answered: Runs continue at 2Gi."));
+    let one_html = common::decoded(&one_html);
+    // The option in the text's colour, and its cost muted after it, as on
+    // the workload's page.
+    assert!(one_html.contains(
+        "<dt>Raise it to 3Gi.</dt><dd><span class=\"muted\">1Gi more of growth's share.</span>"
+    ));
+    // Acting in one's own name is off here, so the page says how to answer
+    // instead, with the decision's file as the link where it says so.
+    assert!(one_html.contains(
+        "answer it on GitHub, in <a href=\"https://github.com/acme/record/blob/main/decisions/20261120t070003-release-notes-memory.yaml\">its file</a>, or run <code>tenir decide 20261120t070003-release-notes-memory</code> with the option's id: <code>raise</code> or <code>keep</code>."
+    ), "{one_html}");
+    assert!(!one.contains("Its file on GitHub"));
     let (_, _, gone) = page(&world, "avery", "/decisions/20261123t135432-nosy-host").await;
     assert!(gone.contains("Withdrawn by Tenir at Mon 23 Nov, 13:56 UTC: The run nosy-dkrkx of growth/nosy was not refused a host."));
     assert!(
@@ -354,6 +372,10 @@ async fn decisions_open_answered_and_withdrawn() {
     );
     let (_, _, change) = page(&world, "avery", "/decisions/16").await;
     assert!(change.contains("#16 on GitHub"));
+    // Its kind in words and whose approval it waits for, without the
+    // charter's key.
+    assert!(change.contains("A new team. It waits for approval from ops (avery)."));
+    assert!(!change.contains("authority."), "{change}");
 }
 
 #[tokio::test]
@@ -413,11 +435,24 @@ async fn a_search_finds_each_kind_and_keeps_markup_as_text() {
         "by kind, workloads first"
     );
     assert!(common::decoded(&html).contains("growth/<mark>release</mark>-notes"));
+    // Kept is green here too, as wherever it appears.
+    assert!(html.contains("<span class=\"state state-kept\">kept</span>"));
     let (_, html, _) = page(&world, "alice", "/search?q=alert").await;
     assert!(
         html.contains("&lt;script&gt;<mark>alert</mark>(1)&lt;&#x2f;script&gt;"),
         "{html}"
     );
+    // The search page has a box of its own, which a narrow screen shows in
+    // place of the header's, with the words asked.
+    assert!(
+        common::decoded(&html)
+            .contains(r#"<input id="search-here" name="q" type="search" value="alert""#)
+    );
+    assert!(common::decoded(&html).contains(
+        r#"<li class="nav-search"><a href="/search" aria-current="page">Search</a></li>"#
+    ));
     let (_, _, read) = page(&world, "alice", "/search?q=nothing-like-it").await;
     assert!(read.contains("Nothing on this cluster matches “nothing-like-it”. The search looks at workloads, decisions and the changelog."));
+    let (_, _, read) = page(&world, "alice", "/search").await;
+    assert!(read.contains("Type words into the search box: names, teams"));
 }

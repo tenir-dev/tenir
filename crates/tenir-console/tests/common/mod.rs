@@ -171,6 +171,57 @@ pub async fn world_at(keeper: &str, act_for_people: bool) -> World {
     }
 }
 
+/// A console in front of the keeper at `keeper`, whose people act at
+/// GitHub through `hands`.
+pub async fn world_with_hands(
+    keeper: &str,
+    act_for_people: bool,
+    hands: Arc<dyn tenir_console::acts::Hands>,
+) -> World {
+    let github = MockServer::start().await;
+    let config = config(&github.uri(), keeper, act_for_people);
+    let console = Console::with_hands(
+        config.clone(),
+        Keeper::new(reqwest::Client::new(), keeper, config.keeper_token.clone())
+            .patient(std::time::Duration::from_secs(5)),
+        hands,
+    );
+    World {
+        github,
+        keeper: None,
+        app: router(console.clone()),
+        console,
+    }
+}
+
+/// A form posted with the session's cookie from another site.
+pub async fn post_from(
+    app: &Router,
+    uri: &str,
+    cookie: &str,
+    origin: &str,
+    form: &[(&str, &str)],
+) -> Answer {
+    let body: Vec<String> = form
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                tenir_console::signin::encoded(k),
+                tenir_console::signin::encoded(v)
+            )
+        })
+        .collect();
+    let request = Request::post(uri)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("origin", origin)
+        .header("sec-fetch-site", "cross-site")
+        .header("cookie", format!("__Host-tenir={cookie}"))
+        .body(Body::from(body.join("&")))
+        .unwrap();
+    ask(app, request).await
+}
+
 /// The page as a person reads it, one block to a line: headings, items,
 /// table rows and paragraphs. A chart reads as `[chart]`: what it draws is
 /// checked on its own.
@@ -359,6 +410,7 @@ pub fn text(html: &str) -> String {
         .replace("&#x27;", "'")
         .replace("&#39;", "'")
         .replace("&quot;", "\"")
+        .replace("&nbsp;", " ")
         .replace("&amp;", "&")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -371,6 +423,7 @@ pub fn decoded(html: &str) -> String {
     html.replace("&#x2f;", "/")
         .replace("&#x27;", "'")
         .replace("&quot;", "\"")
+        .replace("&nbsp;", "\u{a0}")
         .replace("&amp;", "&")
 }
 

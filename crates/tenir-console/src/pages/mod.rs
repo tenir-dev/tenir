@@ -189,14 +189,26 @@ pub struct Shell {
     pub ask: String,
     /// The page's own path, which a question is asked from.
     pub path: String,
+    /// What a question asked from the page is about, for the ask box's
+    /// first line.
+    pub about: String,
     /// Whether the ask panel goes beside the page.
     pub panel: bool,
+    /// Whether the reader acts in their own name here: the charter's
+    /// switch, as the pack and the keeper read it, and their sign-in kept.
+    pub acts: bool,
+    /// Whether the reader is in ops, and their teams.
+    pub ops: bool,
+    pub teams: Vec<String>,
     pub silent: Option<Silent>,
 }
 
 impl Shell {
     pub fn new(console: &Console, reader: &Reader, page: &'static str, looked: &Looked) -> Self {
         let crews = Crews::of(looked.record.as_ref().ok(), reader.login());
+        let acts = console.config.act_for_people
+            && reader.session.token.is_some()
+            && looked.listing.as_ref().is_ok_and(|l| l.act_for_people);
         let waiting = looked
             .open_matters()
             .into_iter()
@@ -245,7 +257,11 @@ impl Shell {
             query: String::new(),
             ask: format!("/ask?from={}", crate::signin::encoded(page_path(page))),
             path: page_path(page).to_owned(),
+            about: about(page_path(page), &console.config.cluster),
             panel: page != "ask",
+            acts,
+            ops: crews.ops,
+            teams: crews.teams.clone(),
             silent,
         }
     }
@@ -257,10 +273,34 @@ impl Shell {
     pub fn at(mut self, path: &str) -> Self {
         if let Some(path) = crate::signin::local(path) {
             self.ask = format!("/ask?from={}", crate::signin::encoded(&path));
+            self.about = about(&path, &self.cluster);
             self.path = path;
         }
         self
     }
+}
+
+/// The ask box's first line, for a question asked from the page at
+/// `path`: what it is about, the workload of a workload's pages, the part
+/// of the console a page shows, or the cluster, and what Tenir answers
+/// from.
+pub fn about(path: &str, cluster: &str) -> String {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let subject = match parts.as_slice() {
+        ["workloads", team, name, ..] => format!("{team}/{name}"),
+        ["platform"] => "the platform".to_owned(),
+        ["decisions"] => "the decisions".to_owned(),
+        ["decisions", _] => "this decision".to_owned(),
+        ["changelog"] => "the changelog".to_owned(),
+        ["changelog", _] => "this change".to_owned(),
+        ["changes", number] => format!("#{number}"),
+        _ => format!("the cluster {cluster}"),
+    };
+    format!(
+        "About {subject}. Tenir answers from what it keeps: runs and their logs, decisions, \
+         the charter and the changelog."
+    )
 }
 
 fn page_path(page: &str) -> &'static str {
@@ -342,6 +382,36 @@ mod tests {
     }
 
     #[test]
+    fn a_question_is_about_the_page_it_is_asked_from() {
+        let from = |path| about(path, "lab");
+        assert_eq!(
+            from("/workloads/growth/release-notes"),
+            "About growth/release-notes. Tenir answers from what it keeps: runs and their logs, \
+             decisions, the charter and the changelog."
+        );
+        let subject = |path| {
+            from(path)
+                .split(". Tenir answers")
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(subject("/"), "About the cluster lab");
+        assert_eq!(
+            subject("/workloads/growth/release-notes/runs/release-notes-29420580/log"),
+            "About growth/release-notes"
+        );
+        assert_eq!(subject("/platform"), "About the platform");
+        assert_eq!(subject("/decisions/16"), "About this decision");
+        assert_eq!(
+            subject("/changelog/20261120t070003-build"),
+            "About this change"
+        );
+        assert_eq!(subject("/changes/31"), "About #31");
+        assert_eq!(subject("/search?q=memory"), "About the cluster lab");
+    }
+
+    #[test]
     fn a_matter_waits_for_the_crew_that_answers_it() {
         let alice = Crews {
             login: "alice".into(),
@@ -372,6 +442,7 @@ mod tests {
             change: 16,
             title: "Place growth/weekly-digest on lab".into(),
             waits_for: "waits for approval from ops (avery): authority.team is ask".into(),
+            kind: "a new team".into(),
         });
         assert!(avery.waits_for_me(&change));
         assert!(!alice.waits_for_me(&change));

@@ -8,7 +8,7 @@
 //!
 //! The words are plain text. Whoever shows them escapes them first.
 
-use crate::{Asked, Matter, MatterKind, Outcome};
+use crate::{Asked, Matter, MatterKind, Outcome, Waiting};
 
 /// The matter's first line, such as "growth/release-notes is unmet" or
 /// "Decision for ops, answered".
@@ -98,6 +98,40 @@ pub fn answered(matter: &Matter) -> Option<String> {
         .find(|o| o.id == given.option)
         .map_or(given.option.as_str(), |o| o.summary.as_str());
     Some(format!("Answered by {}: {chosen}", given.by))
+}
+
+/// A change that waits: its title with its kind in words, "Place
+/// growth/weekly-digest on lab · a new team", then whose approval it waits
+/// for. The charter's keys stay out of both.
+pub fn waiting(waiting: &Waiting) -> Vec<String> {
+    let whose = whose(&waiting.waits_for);
+    let mut lines = vec![if waiting.kind.is_empty() {
+        waiting.title.clone()
+    } else {
+        format!("{} · {}", waiting.title, waiting.kind)
+    }];
+    if !whose.is_empty() {
+        lines.push(format!("It waits for {whose}."));
+    }
+    lines
+}
+
+/// Whose approval a change waits for, in the gate's words without the
+/// reasons that name the charter's keys: from "approval from ops (avery):
+/// authority.team is ask", "approval from ops (avery)".
+pub fn whose(waits_for: &str) -> String {
+    waits_for
+        .split("; ")
+        .map(|part| {
+            let part = part.trim().trim_end_matches('.');
+            let part = part.strip_prefix("waits for ").unwrap_or(part);
+            part.split_once(": ")
+                .map_or(part, |(who, _)| who)
+                .to_owned()
+        })
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The one line that says a matter ended.
@@ -197,5 +231,39 @@ mod tests {
         assert!(kept_again(&matter));
         assert_eq!(answered(&matter).unwrap(), "Answered by avery: Raise it.");
         assert_eq!(ended(&matter), "growth/release-notes is kept again.");
+    }
+
+    #[test]
+    fn a_change_that_waits_says_its_kind_and_whose_approval_without_the_charter_s_keys() {
+        let change = Waiting {
+            change: 16,
+            title: "Place growth/weekly-digest on lab".into(),
+            waits_for: "approval from ops (avery): authority.team is ask".into(),
+            kind: "a new team".into(),
+        };
+        assert_eq!(
+            waiting(&change),
+            [
+                "Place growth/weekly-digest on lab · a new team",
+                "It waits for approval from ops (avery).",
+            ]
+        );
+        assert_eq!(
+            whose(
+                "waits for approval from ops (a-login): authority.team is ask; \
+                 approval from team growth (alice): only its team changes a workload"
+            ),
+            "approval from ops (a-login); approval from team growth (alice)"
+        );
+        assert_eq!(
+            whose("approvals the charter asks for"),
+            "approvals the charter asks for"
+        );
+        // From a keeper that does not say the kind.
+        let older = Waiting {
+            kind: String::new(),
+            ..change
+        };
+        assert_eq!(waiting(&older)[0], "Place growth/weekly-digest on lab");
     }
 }
