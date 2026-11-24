@@ -1,0 +1,158 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{%- if console %}
+# Tenir's console: the pages where whoever can read the record repository
+# signs in with GitHub, through the team's own tenir app, and sees what
+# Tenir keeps. It reads the keeper and asks the agent, each by a token of
+# its own, and keeps nothing but its sessions, in memory. Its account has no
+# rights on the cluster and mounts no token. Ops create the Secret
+# tenir-console, with the app's client-secret, once they have added the
+# console's callback address to the app; no Secret of theirs is rendered
+# here, so a sync never overwrites one. Ops make the Service reachable,
+# through their own ingress or a port-forward: no Ingress is rendered.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tenir-console
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tenir-console
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+spec:
+  selector:
+    app.kubernetes.io/name: tenir-console
+  ports:
+    - { name: http, port: 8070, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tenir-console
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/name: tenir-console
+    app.kubernetes.io/managed-by: tenir
+spec:
+  # Its sessions live in its memory: one replica, and a restart signs
+  # everyone out.
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tenir-console
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tenir-console
+    spec:
+      serviceAccountName: tenir-console
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: console
+          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/tenir-dev/tenir:{{ component.version[1:] }}{% endif %}
+          args: [console]
+          env:
+            - { name: TENIR_CONSOLE_ADDRESS, value: {{ console.address | tojson }} }
+            - { name: TENIR_CONSOLE_ACT_FOR_PEOPLE, value: "{% if console.actForPeople %}true{% else %}false{% endif %}" }
+            - { name: TENIR_KEEPER, value: "http://tenir-keeper:8080" }
+            - { name: TENIR_AGENT, value: "http://tenir-agent:8090" }
+            - { name: TENIR_CONSOLE_TOKENS, value: /var/run/secrets/tenir/console }
+            - name: TENIR_CLUSTER
+              valueFrom: { configMapKeyRef: { name: tenir-keeper, key: TENIR_CLUSTER } }
+            - name: TENIR_REPOSITORY
+              valueFrom: { configMapKeyRef: { name: tenir-keeper, key: TENIR_REPOSITORY } }
+            # The tenir app's client ID alone, never its key.
+            - name: TENIR_GITHUB_CLIENT_ID
+              valueFrom: { secretKeyRef: { name: tenir-github-app, key: client-id } }
+          ports:
+            - { containerPort: 8070, name: http }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8070 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8070 }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits: { cpu: 500m, memory: 128Mi }
+          volumeMounts:
+            - { name: tokens, mountPath: /var/run/secrets/tenir/console, readOnly: true }
+      volumes:
+        - name: tokens
+          projected:
+            sources:
+              - secret:
+                  name: tenir-console
+                  items: [{ key: client-secret, path: client-secret }]
+              - secret:
+                  name: tenir-console-keeper
+                  items: [{ key: token, path: keeper-token }]
+              - secret:
+                  name: tenir-console-agent
+                  items: [{ key: token, path: agent-token }]
+---
+# Anything may reach the console's port, since ops' ingress controller lives
+# in a namespace of its own. The console reaches the keeper's port, the
+# agent's, the cluster's DNS, and GitHub over HTTPS outside the private
+# ranges.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tenir-console
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tenir-console
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - { protocol: TCP, port: 8070 }
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tenir-keeper
+      ports:
+        - { protocol: TCP, port: 8080 }
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tenir-agent
+      ports:
+        - { protocol: TCP, port: 8090 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8]
+      ports:
+        - { protocol: TCP, port: 443 }
+{%- endif %}

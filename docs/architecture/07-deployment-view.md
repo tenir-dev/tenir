@@ -9,9 +9,10 @@ Tenir runs in three places. The `tenir` command line runs on a person's machine 
 ```mermaid
 flowchart TB
   accTitle: Infrastructure level 1
-  accDescr: A person's machine runs the tenir command line, which opens pull requests, approves and merges on the record repository on GitHub, and reaches the cluster through a port-forward and the Kubernetes API. On GitHub, Actions runs the gate in the environment tenir-verify; it reads the record repository, posts tenir/verify, and pulls Tenir's image and reads wrapped images in registries. The cluster opens Tenir's pull requests on the record repository, and pushes wrapped images and lists release tags in registries. It calls the model's endpoint for engine jobs, and posts to the crews' webhooks.
+  accDescr: A person's machine runs the tenir command line, which opens pull requests, approves and merges on the record repository on GitHub, and reaches the cluster through a port-forward and the Kubernetes API. A person's browser opens Tenir's console in the cluster, through ops' ingress or a port-forward, where the charter names one. On GitHub, Actions runs the gate in the environment tenir-verify; it reads the record repository, posts tenir/verify, and pulls Tenir's image and reads wrapped images in registries. The cluster opens Tenir's pull requests on the record repository, and pushes wrapped images and lists release tags in registries. It calls the model's endpoint for engine jobs, and posts to the crews' webhooks.
 
   machine[a person's machine: tenir CLI]
+  browser[a person's browser: the console's pages]
   cluster[the cluster: Tenir's namespaces and the platform]
   record[(GitHub: the record repository)]
   actions[GitHub Actions: the gate, in the environment tenir-verify]
@@ -21,6 +22,7 @@ flowchart TB
 
   machine -->|pull requests, approvals, merges| record
   machine -->|port-forward to the keeper, preflight| cluster
+  browser -->|the console, through ops' ingress or a port-forward| cluster
   actions -->|reads, posts tenir/verify| record
   actions -->|reads images| registry
   cluster -->|pull requests| record
@@ -34,6 +36,7 @@ Plain boxes are places and services, the cylinder is the record, and every arrow
 | Place | What runs there | What it holds |
 | --- | --- | --- |
 | A person's machine | The `tenir` command line | The person's sign-in, in `~/.config/tenir/login.json`, readable by them alone |
+| A person's browser | The console's pages and its one script, served by the console | A session's cookie, which names a session in the console's memory |
 | GitHub: the record repository | Tenir's and people's pull requests | The record, and the variables `TENIR_VERIFY_APP_ID` and `TENIR_VERIFY_CLIENT_ID` |
 | GitHub Actions | The gate's workflow, `tenir-verify.yml`, running Tenir's image by tag | The `tenir-verify` app's key, in the environment `tenir-verify`, which only the default branch may use |
 | The cluster | The keeper and the Jobs it starts, the runs, and the platform | Tenir's Secrets, which ops create; see level 2 |
@@ -75,7 +78,7 @@ Plain boxes are Tenir's own namespaces, hexagons the platform's; a solid arrow i
 
 | Namespace | What lives there | Pod Security |
 | --- | --- | --- |
-| `tenir-system` | The keeper, its settings and Secrets, its lease, its Service on ports 8080 and 8081, and the wrap, trial and engine Jobs. | `restricted` |
+| `tenir-system` | The keeper, its settings and Secrets, its lease, its Service on ports 8080 and 8081, and the wrap, trial and engine Jobs. Where the charter names them: the Slack process; the agent, with its Service on port 8090; the console, with its Service on port 8070, which ops make reachable; and the Job that makes the tokens they know each other by. | `restricted` |
 | `tenir-runs-<team>` | One per team: its quota, the run driver's account, the workloads' task templates and CronJobs, the run Jobs, and the team's credentials. | `restricted` |
 | `tenir-workers` | The worker pool. | None set by Tenir |
 | `tenir-install` | Agent Substrate's install, upgrade, uninstall and access-policy Jobs, the account they run under, and the Job that restarts the credential provider. | None set by Tenir |

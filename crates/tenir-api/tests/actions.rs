@@ -178,6 +178,33 @@ fn each_action_makes_the_pull_request_the_cli_made() {
     );
 }
 
+#[test]
+fn a_new_version_replaces_an_image_written_on_the_line_after_its_key() {
+    // Tenir's drafts write a long reference on a line of its own.
+    let path = "workloads/growth/release-notes/workload.yaml";
+    let old = "ghcr.io/acme/agents/release-notes@sha256:9f2c1b7e4a3d5f6081726354a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e";
+    let mut files = files();
+    let text = String::from_utf8(files[path].clone()).unwrap();
+    let split = text.replace(&format!("image: {old}"), &format!("image:\n  {old}"));
+    assert_ne!(split, text, "the fixture names {old}");
+    files.insert(path.to_owned(), split.into_bytes());
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let notes = WorkloadRef::parse("growth/release-notes").unwrap();
+    let new = "ghcr.io/acme/agents/release-notes@sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    let change = actions::version(
+        &record,
+        &notes,
+        new,
+        "asked/version/growth/release-notes".into(),
+        "alice in Slack: move growth/release-notes",
+    )
+    .unwrap();
+    let changed = String::from_utf8(change.files[path].clone().unwrap()).unwrap();
+    assert!(changed.contains(&format!("image: {new}\n")), "{changed}");
+    assert!(!changed.contains(old), "the old image is gone: {changed}");
+}
+
 #[tokio::test]
 async fn a_refused_action_opens_nothing_and_an_allowed_one_merges_on_the_local_host() {
     let dir = TempDir::new().unwrap();

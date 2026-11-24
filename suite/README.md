@@ -10,12 +10,15 @@ suite/run.sh                            # every scenario
 
 Docker needs at least 8 GiB of memory. A full run takes a few hours, because each scenario builds what it needs from scratch.
 
+Three scenarios are left out of a full run, and run only when named. `slack-live` needs a person in a Slack channel, and the team's own Slack app's tokens. `console-live` needs a person at a browser on this machine, the team's own `tenir` GitHub App with the callback `http://127.0.0.1:8070/github/callback`, and a model key: its opening comment names its variables, and `TENIR_CONSOLE_LIVE_STANDINS=1` rehearses it with stand-ins instead. `console` drives Tenir's console from the Chrome of the machine that runs the suite, headless; `TENIR_SUITE_CHROME` names another Chrome binary. It keeps each page's text and a picture of it under `console/` in the suite's work directory. A release's acceptance run names it after the live tests, so the machine that runs `acceptance.sh` needs Chrome.
+
 | Path | What it holds |
 | --- | --- |
 | [`src/scenarios/`](src/scenarios/) | One file per scenario, each opening with a comment that says what it proves. `mod.rs` lists them in the order a full run takes. |
+| `src/browser.rs`, `src/standin_github.rs` | The console scenario's browser, driven through Chrome's DevTools protocol, and its stand-in of GitHub's sign-in. |
 | [`cluster/`](cluster/) | Creating and removing the kind cluster, the local Git server, the image the cluster's Jobs run, and `load-images.sh`, which loads the pack images from the `pack-export` workflow's artifact on a machine that cannot read Tenir's registry. |
 | [`packs/`](packs/) | Packs only the suite uses: one that fails on purpose, and the previous release's AX pack for the upgrade scenario. |
 | `run.sh` | Brings the cluster up, builds Tenir, runs the scenarios named, and takes the cluster down. |
-| `acceptance.sh` | The acceptance run against a release's published artifacts rather than this checkout. Any failed proof fails it, and its logs pass through the secret filter. `--only gate` runs the gate's proofs alone. |
+| `acceptance.sh` | The acceptance run against a release's published artifacts rather than this checkout: the gate's proofs, every scenario of a full run, the live tests, and then the console scenario, so it needs Chrome. Any failed proof fails it, and its logs pass through the secret filter. `--only gate` runs the gate's proofs alone. |
 | `live.sh` | The tests marked `#[ignore]` that need the suite's cluster. |
 | `preflight/` | `tenir preflight` against a cluster through a read-only account. |

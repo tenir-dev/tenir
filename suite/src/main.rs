@@ -4,6 +4,7 @@
 //! Tenir's suite: scenarios against the kind cluster that
 //! `suite/cluster/up.sh` made. `suite/run.sh` runs it.
 
+mod browser;
 mod cluster;
 mod images;
 mod keeper;
@@ -12,6 +13,7 @@ mod packs;
 mod record;
 mod scenarios;
 mod standin;
+mod standin_github;
 
 use std::process::ExitCode;
 

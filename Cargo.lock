@@ -3949,12 +3949,16 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
+ "futures",
  "jiff 1.0.2",
  "k8s-openapi",
  "kube",
+ "reqwest 0.13.5",
  "rustls",
  "serde-saphyr",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tenir-ax",
  "tenir-charter",
@@ -3966,6 +3970,7 @@ dependencies = [
  "tenir-record",
  "tenir-secrets",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

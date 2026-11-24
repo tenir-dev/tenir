@@ -812,6 +812,212 @@ fn the_chat_tokens_and_the_agent_s_doors_follow_slack_and_the_console() {
     assert!(!keeper.contains("tenir-console-agent"));
 }
 
+/// Tenir's console runs only where the charter names it, as one replica,
+/// since its sessions live in its memory. Its account has no right on the
+/// cluster and mounts no token. Its pod holds the `tenir` app's client
+/// secret and the two tokens the keeper and the agent know it by, and
+/// neither Tenir's key, the model key nor a Slack token. Anything may reach
+/// its port, through ops' ingress, and it reaches the keeper, the agent,
+/// DNS and HTTPS outside the private ranges, nothing else. The keeper's pod
+/// mounts neither the console's client secret nor its token for the agent,
+/// nor the model key or the Slack tokens.
+#[test]
+fn the_console_mounts_only_its_own_secrets() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let tenir = packs.get("tenir").expect("the tenir pack");
+    let charter = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/charters/valid/lab.yaml"),
+    )
+    .unwrap();
+    let platform = format!(
+        "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.4.0\ncomponents:\n  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git }}\n    reason: Tenir keeps this cluster.\n",
+        tenir.pin.version()
+    );
+    let tree = |extra: &str| {
+        let (record, errors) = Snapshot::from_files(
+            [
+                (
+                    "charter/lab.yaml".to_owned(),
+                    format!("{charter}{extra}").into_bytes(),
+                ),
+                (
+                    "platform/lab/platform.yaml".to_owned(),
+                    platform.clone().into_bytes(),
+                ),
+            ]
+            .into(),
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+        render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap()
+    };
+    let path = "platform/lab/system/tenir/console.yaml";
+    // Without the entry, the file holds nothing, and Argo CD prunes what it
+    // held: removing the entry removes the console.
+    assert!(
+        objects(&tree(""), path).is_empty(),
+        "no console without the console entry"
+    );
+    let with = tree("console:\n  address: https://tenir.example.com\n  actForPeople: true\n");
+    let console = objects(&with, path);
+    let named: Vec<(&str, &str)> = console
+        .iter()
+        .map(|o| {
+            (
+                o["kind"].as_str().unwrap(),
+                o["metadata"]["name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("ServiceAccount", "tenir-console"),
+            ("Service", "tenir-console"),
+            ("Deployment", "tenir-console"),
+            ("NetworkPolicy", "tenir-console"),
+        ],
+        "no Role, no binding, no Ingress and no Secret"
+    );
+    assert_eq!(console[0]["automountServiceAccountToken"], false);
+    let deployment = &console[2];
+    assert_eq!(
+        deployment["spec"]["replicas"], 1,
+        "its sessions are in its memory"
+    );
+    let pod = &deployment["spec"]["template"]["spec"];
+    assert_eq!(pod["serviceAccountName"], "tenir-console");
+    assert_eq!(pod["automountServiceAccountToken"], false);
+    let container = &pod["containers"][0];
+    assert_eq!(container["args"], serde_json::json!(["console"]));
+    let env = |name: &str| -> Value {
+        container["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("the console's {name}"))
+    };
+    assert_eq!(
+        env("TENIR_CONSOLE_ADDRESS")["value"],
+        "https://tenir.example.com"
+    );
+    assert_eq!(env("TENIR_CONSOLE_ACT_FOR_PEOPLE")["value"], "true");
+    assert_eq!(
+        env("TENIR_GITHUB_CLIENT_ID")["valueFrom"]["secretKeyRef"],
+        serde_json::json!({ "name": "tenir-github-app", "key": "client-id" }),
+        "the app's client ID alone, never its key"
+    );
+    let volumes = pod["volumes"].as_array().unwrap();
+    assert_eq!(volumes.len(), 1, "{volumes:#?}");
+    let held: Vec<(String, String)> = volumes[0]["projected"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| {
+            let items = source["secret"]["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "one key of each Secret");
+            (
+                source["secret"]["name"].as_str().unwrap().to_owned(),
+                items[0]["key"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        held,
+        [
+            ("tenir-console".to_owned(), "client-secret".to_owned()),
+            ("tenir-console-keeper".to_owned(), "token".to_owned()),
+            ("tenir-console-agent".to_owned(), "token".to_owned()),
+        ]
+    );
+    let seen = format!("{} {}", pod["volumes"], container["env"]);
+    for elsewhere in [
+        "private-key",
+        "tenir-agent-model",
+        "\"tenir-slack\"",
+        "bot-token",
+        "app-token",
+        "\"tenir-agent\"",
+        "tenir-agent-door",
+    ] {
+        assert!(
+            !seen.contains(elsewhere),
+            "the console holds no {elsewhere}: {seen}"
+        );
+    }
+    // No Role or binding of Tenir's gives its account a right.
+    for file in with.files.keys() {
+        let file = file.to_string();
+        if !file.starts_with("platform/lab/system/tenir/") || !file.ends_with(".yaml") {
+            continue;
+        }
+        for object in objects(&with, &file) {
+            if object["kind"] == "RoleBinding" || object["kind"] == "ClusterRoleBinding" {
+                let subjects = object["subjects"].to_string();
+                assert!(!subjects.contains("tenir-console"), "{file}: {subjects}");
+            }
+        }
+    }
+    // Anything may reach its port; it reaches the keeper, the agent, DNS
+    // and HTTPS outside the private ranges.
+    let policy = &console[3]["spec"];
+    assert_eq!(
+        policy["policyTypes"],
+        serde_json::json!(["Ingress", "Egress"])
+    );
+    assert_eq!(
+        policy["ingress"],
+        serde_json::json!([{ "ports": [{ "protocol": "TCP", "port": 8070 }] }])
+    );
+    let pods = |name: &str| serde_json::json!([{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": name } } }]);
+    assert_eq!(
+        policy["egress"],
+        serde_json::json!([
+            { "to": pods("tenir-keeper"), "ports": [{ "protocol": "TCP", "port": 8080 }] },
+            { "to": pods("tenir-agent"), "ports": [{ "protocol": "TCP", "port": 8090 }] },
+            {
+                "to": [{
+                    "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                    "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } },
+                }],
+                "ports": [{ "protocol": "UDP", "port": 53 }, { "protocol": "TCP", "port": 53 }],
+            },
+            {
+                "to": [{ "ipBlock": {
+                    "cidr": "0.0.0.0/0",
+                    "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8"],
+                } }],
+                "ports": [{ "protocol": "TCP", "port": 443 }],
+            },
+        ])
+    );
+    // The keeper knows the console by the console's token for it, and
+    // mounts nothing else of the console's, nor the model key or the Slack
+    // tokens.
+    let keeper = objects(&with, "platform/lab/system/tenir/keeper.yaml");
+    let keeper = keeper.iter().find(|o| o["kind"] == "Deployment").unwrap();
+    let mounted: Vec<&str> = keeper["spec"]["template"]["spec"]["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["secret"]["secretName"].as_str())
+        .collect();
+    assert!(mounted.contains(&"tenir-console-keeper"), "{mounted:?}");
+    for elsewhere in [
+        "tenir-console",
+        "tenir-console-agent",
+        "tenir-agent-model",
+        "tenir-slack",
+    ] {
+        assert!(
+            !mounted.contains(&elsewhere),
+            "the keeper mounts no {elsewhere}: {mounted:?}"
+        );
+    }
+}
+
 /// The keeper may create a run's Job in each team's runs namespace, and
 /// nothing else there: `tenir run` under its own account.
 #[test]

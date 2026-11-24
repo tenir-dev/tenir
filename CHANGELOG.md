@@ -4,13 +4,24 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+A record from 0.5 needs no change: the charter's `console` entry is new and optional, and a record without it reads as before.
+
+### Added
+
+- Tenir's console. Ops name it in the charter's new `console` entry, with the address people open it at, and Tenir runs it in the cluster next to the keeper. Everyone who can read the record repository signs in with GitHub, through the team's own `tenir` app, and sees what Tenir keeps: first what waits for them, then every workload with its runs, the platform, the decisions, the changelog and a search. From any page they ask Tenir in their own words, start a run of an accepted workload, and have Tenir prepare a new version or a retirement as its own pull request. With `actForPeople: true`, they also answer, declare, accept, approve, pin, hold and release there, in their own name on GitHub. The console keeps no copy of what it shows, and nothing but its sessions, in memory. [Tenir's console](docs/guides/console.md) sets it up.
+
 ### Changed
 
 - The keeper's endpoints for the Slack process are `/matters`, `/prepare` and `/change/<number>`, without their `slack/` prefix, so that Tenir's console reads the same matters and asks for the same prepared changes. Each takes the token of the process that calls, and `/matters` now asks for one too. A change prepared for someone names where it was asked for, and a correction from Slack or the console updates the same pull request. The earlier names answer the Slack process of 0.5.0 until it is upgraded too.
+- A workload's CronJob keeps its last 25 succeeded and 25 failed runs, and each run's Job for 30 days, where it kept 5, 5 and 7 days, so that the console has runs to chart.
+- The agent starts without a model key. It then answers every question that no model is set up for this cluster, and Slack and the console say so in those words.
+- Slack's message for a change that waits for approval names the change's kind in words, such as "a new team", and whose approval it waits for, as the console's pages do. The charter's keys, such as `authority.team is ask`, stay out of both. The keeper's matters and decisions carry the kind in a new field, `kind`, which a reader of an older keeper does without.
+- A release's acceptance run ends with the suite's console scenario, which drives the console from the machine's Chrome, headless, so that machine needs Chrome. A full run of the suite leaves it out.
 
 ### Fixed
 
 - In Slack, someone who has not connected GitHub yet and clicks a button again before they have gets what they clicked last, not what they clicked first. Tenir names what it will do in its message to connect, and says when a later click replaces an earlier one. What it tells that person alone now appears beside the message they clicked rather than in its thread, which Slack shows only once its replies are opened. Before, the first click was kept, later ones were refused with "Finish connecting GitHub first", and a wrong answer clicked first was the one given.
+- A new version that Tenir prepares for someone in Slack or the console replaces the workload's whole image, also where the image stands on the line after its key, as Tenir writes a long reference pinned by digest. Before, the old reference stayed on that line, and the workload file no longer read.
 
 ## [0.5.0] - 2026-11-24
 
