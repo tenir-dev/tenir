@@ -1,0 +1,23 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- One answer: its text, where its facts come from, and the request it carries. -#}
+{%- if a.failed %}
+<p>{{ a.failed }}</p>
+{%- else %}
+<p class="answer">{{ a.text }}</p>
+{%- if a.from %}
+<p class="from">{{ a.from }}</p>
+{%- endif %}
+{%- if a.button %}
+<form method="post" action="/act" class="inline">
+  <input type="hidden" name="form" value="{{ shell.form }}">
+  {%- for field in a.button.fields %}
+  <input type="hidden" name="{{ field[0] }}" value="{{ field[1] }}">
+  {%- endfor %}
+  <button type="submit">{{ a.button.label }}</button>
+</form>
+{%- endif %}
+{%- if a.why_not %}
+<p class="why-not">{{ a.why_not }}</p>
+{%- endif %}
+{%- endif %}

@@ -65,9 +65,10 @@ pub struct Agent {
         default_value = "/var/run/secrets/tenir/console-agent/token"
     )]
     pub console_door_file: PathBuf,
-    /// The model key.
+    /// The model key. Without it, the agent answers every question that
+    /// no model is set up for this cluster.
     #[arg(long, env = "TENIR_ENGINE_KEY", hide_env_values = true)]
-    pub key: String,
+    pub key: Option<String>,
     /// The model's endpoint; for Anthropic, empty means Anthropic's own.
     #[arg(long, env = "TENIR_ENGINE_URL", default_value = "")]
     pub url: String,
@@ -126,7 +127,8 @@ impl Look for HttpLook {
 /// What a question is answered with.
 #[derive(Clone)]
 struct Answering {
-    engine: Arc<Adk>,
+    /// The model, when a key is set up for it.
+    engine: Option<Arc<Adk>>,
     look: Arc<dyn Look>,
     limits: Limits,
     /// The digests of the tokens the Slack process and the console present.
@@ -161,6 +163,13 @@ async fn answer(
         Ok(question) => question,
         Err(e) => return (StatusCode::BAD_REQUEST, format!("not a question: {e}")).into_response(),
     };
+    let Some(engine) = answering.engine.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({ "error": "no model is set up for this cluster" })),
+        )
+            .into_response();
+    };
     let (lines, out) = mpsc::channel::<String>(32);
     tokio::spawn(async move {
         let Ok(_room) = answering.room.clone().acquire_owned().await else {
@@ -176,7 +185,7 @@ async fn answer(
             })
         };
         let answered = tenir_engine::answer::answer(
-            answering.engine.model(),
+            engine.model(),
             answering.look.clone(),
             &question,
             answering.limits,
@@ -229,7 +238,10 @@ pub fn run(args: &Agent) -> anyhow::Result<ExitCode> {
         );
     }
     let provider = Provider::parse(&args.provider)?;
-    let engine = Adk::with(provider, &args.key, &args.url, &args.model)?;
+    let engine = match args.key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        Some(key) => Some(Arc::new(Adk::with(provider, key, &args.url, &args.model)?)),
+        None => None,
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -241,7 +253,7 @@ pub fn run(args: &Agent) -> anyhow::Result<ExitCode> {
             .build()
             .context("the keeper's client")?;
         let answering = Answering {
-            engine: Arc::new(engine),
+            engine,
             look: Arc::new(HttpLook {
                 http,
                 base: args.keeper.trim_end_matches('/').to_owned(),
@@ -313,7 +325,9 @@ mod tests {
             .mount(&keeper)
             .await;
         let answering = Answering {
-            engine: Arc::new(Adk::anthropic(KEY, Some(&model.uri()), "claude-haiku-5-5").unwrap()),
+            engine: Some(Arc::new(
+                Adk::anthropic(KEY, Some(&model.uri()), "claude-haiku-5-5").unwrap(),
+            )),
             look: Arc::new(HttpLook {
                 http: reqwest::Client::new(),
                 base: keeper.uri(),
@@ -407,6 +421,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn without_a_model_key_every_question_hears_that_no_model_is_set_up() {
+        let answering = Answering {
+            engine: None,
+            look: Arc::new(HttpLook {
+                http: reqwest::Client::new(),
+                base: "http://127.0.0.1:1".into(),
+                token: None,
+            }),
+            limits: Limits::default(),
+            doors: vec![digest(CONSOLE)],
+            room: Arc::new(Semaphore::new(AT_ONCE)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(answering)).await });
+        let answer = reqwest::Client::new()
+            .post(format!("http://{address}/answer"))
+            .bearer_auth(CONSOLE)
+            .json(&question())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 503);
+        let body: Value = answer.json().await.unwrap();
+        assert_eq!(body["error"], "no model is set up for this cluster");
+    }
+
+    #[tokio::test]
     async fn a_model_that_fails_ends_as_one_failure_line() {
         let model = MockServer::start().await;
         Mock::given(path("/v1/messages"))
@@ -415,7 +457,9 @@ mod tests {
             .mount(&model)
             .await;
         let answering = Answering {
-            engine: Arc::new(Adk::anthropic(KEY, Some(&model.uri()), "claude-haiku-5-5").unwrap()),
+            engine: Some(Arc::new(
+                Adk::anthropic(KEY, Some(&model.uri()), "claude-haiku-5-5").unwrap(),
+            )),
             look: Arc::new(HttpLook {
                 http: reqwest::Client::new(),
                 base: "http://127.0.0.1:1".into(),

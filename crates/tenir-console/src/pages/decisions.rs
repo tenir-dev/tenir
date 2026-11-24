@@ -265,7 +265,7 @@ pub async fn one(
         return no_session(&console, &method, &headers, &uri);
     };
     let looked = Looked::read(&console).await;
-    let shell = Shell::new(&console, &reader, "decisions", &looked);
+    let shell = Shell::new(&console, &reader, "decisions", &looked).at(uri.path());
     let mut page = One {
         title: "Decision".to_owned(),
         shell,

@@ -162,13 +162,12 @@ async fn the_script_refreshes_parts_and_announces_without_taking_the_focus() {
     ] {
         assert!(script.contains(needed), "{needed}");
     }
-    for never in [
-        "innerHTML = ",
-        "outerHTML",
-        "eval(",
-        "document.write",
-        "focus()",
-    ] {
+    for never in ["innerHTML = ", "outerHTML", "eval(", "document.write"] {
         assert!(!script.contains(never), "{never}");
     }
+    // The focus moves only when the reader opens or closes the ask panel,
+    // never when a part refreshes.
+    let refresh = &script[script.find("const refresh = async").unwrap()..];
+    let refresh = &refresh[..refresh.find("\n  };\n").unwrap()];
+    assert!(!refresh.contains("focus("), "{refresh}");
 }

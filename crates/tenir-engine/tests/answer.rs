@@ -65,6 +65,7 @@ impl Look for Keeper {
 
 fn question(text: &str) -> Question {
     Question {
+        page: None,
         cluster: "lab".into(),
         thread: vec![Line {
             who: "person-1".into(),

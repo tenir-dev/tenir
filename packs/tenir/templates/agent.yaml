@@ -144,8 +144,10 @@ spec:
 {%- if console %}
             - { name: TENIR_AGENT_CONSOLE_DOOR_FILE, value: /var/run/secrets/tenir/console-agent/token }
 {%- endif %}
+            # Without the model's Secret, the agent answers that no model
+            # is set up, and the console and Slack say so.
             - name: TENIR_ENGINE_KEY
-              valueFrom: { secretKeyRef: { name: {{ params.agentModelSecret }}, key: key } }
+              valueFrom: { secretKeyRef: { name: {{ params.agentModelSecret }}, key: key, optional: true } }
             - name: TENIR_ENGINE_MODEL
               valueFrom: { secretKeyRef: { name: {{ params.agentModelSecret }}, key: model, optional: true } }
             - name: TENIR_ENGINE_URL

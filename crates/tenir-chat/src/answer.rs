@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A question put to Tenir in a thread, and its answer. The Slack process
-//! asks and the agent answers; the agent never reaches Slack, and the Slack
-//! process never holds the model key.
+//! and the console ask and the agent answers; the agent never reaches Slack
+//! or a person's browser, and neither of them holds the model key.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,10 @@ pub struct Question {
     /// The thread is longer, and its start is missing.
     #[serde(default)]
     pub cut: bool,
+    /// The console's page the question was asked from, such as
+    /// `/workloads/growth/release-notes`. Slack's questions have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
 }
 
 /// One message of a thread.

@@ -16,6 +16,7 @@ readme.workspace = true
 [dependencies]
 axum = { workspace = true, features = ["form"] }
 base64.workspace = true
+futures.workspace = true
 jiff.workspace = true
 minijinja = { workspace = true, features = ["macros", "multi_template"] }
 reqwest = { workspace = true, features = ["form"] }

@@ -1,0 +1,14 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- The ask panel beside every page, opened by Ask in the header; the console's script shows it. -#}
+<aside id="ask" class="ask-panel" aria-labelledby="ask-title" hidden>
+  <div class="panel-head">
+    <h2 id="ask-title">Ask Tenir</h2>
+    <button type="button" class="quiet" data-ask="close">Close</button>
+  </div>
+  <ol class="exchange" aria-label="The exchange so far" aria-live="polite"></ol>
+  {%- set id = "ask-question" %}
+  {%- set from = shell.path %}
+  {%- set exchange = "[]" %}
+  {% include "ask-form.html" %}
+</aside>

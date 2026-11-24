@@ -35,6 +35,13 @@ const TEMPLATES: &[(&str, &str)] = &[
     ),
     ("entry.html", include_str!("../templates/entry.html")),
     ("search.html", include_str!("../templates/search.html")),
+    ("ask.html", include_str!("../templates/ask.html")),
+    ("ask-form.html", include_str!("../templates/ask-form.html")),
+    (
+        "ask-panel.html",
+        include_str!("../templates/ask-panel.html"),
+    ),
+    ("answer.html", include_str!("../templates/answer.html")),
     (
         "not-found.html",
         include_str!("../templates/not-found.html"),

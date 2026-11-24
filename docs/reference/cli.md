@@ -586,7 +586,7 @@ changes:
 Answer what people ask Tenir in Slack and in the console, with a model, inside the cluster.
 
 ```text
-tenir agent [OPTIONS] --key <KEY>
+tenir agent [OPTIONS]
 ```
 
 This is the mode the agent's Deployment runs, which the `tenir` pack renders once the charter names a Slack channel or a console; people do not run it by hand. It answers only the Slack process and the console, on `--listen`, and only a request with the token in `--door-file` or in `--console-door-file`. To answer, it asks the keeper's read-only questions on the keeper's engine port, with the token in `--token-file`, and what it reads passes Tenir's secret filter before the model sees it. It changes nothing: a run or a change someone asks for goes back to the Slack process or the console, which asks the keeper.
@@ -598,7 +598,7 @@ This is the mode the agent's Deployment runs, which the `tenir` pack renders onc
 | `--token-file <TOKEN_FILE>` | The agent's own token for the keeper, from a mounted Secret. Env: `TENIR_AGENT_TOKEN_FILE`. Default: `/var/run/secrets/tenir/agent/token`. |
 | `--door-file <DOOR_FILE>` | The token the Slack process presents, from a mounted Secret. Without it, every question from Slack is refused. Env: `TENIR_AGENT_DOOR_FILE`. Default: `/var/run/secrets/tenir/agent-door/token`. |
 | `--console-door-file <CONSOLE_DOOR_FILE>` | The token the console presents, from a mounted Secret. Without it, every question from the console is refused. The agent starts with either token, and refuses to start with neither. Env: `TENIR_AGENT_CONSOLE_DOOR_FILE`. Default: `/var/run/secrets/tenir/console-agent/token`. |
-| `--key <KEY>` | The model key. Env: `TENIR_ENGINE_KEY`. |
+| `--key <KEY>` | The model key. Without it, the agent answers every question that no model is set up for this cluster, and the console and Slack say so. Env: `TENIR_ENGINE_KEY`. |
 | `--url <URL>` | The model's endpoint. For Anthropic, empty means Anthropic's own. Env: `TENIR_ENGINE_URL`. |
 | `--model <MODEL>` | The model. Env: `TENIR_ENGINE_MODEL`. Default: `claude-haiku-5-5`. |
 | `--provider <PROVIDER>` | `anthropic`, or `openai` for any endpoint that speaks OpenAI's API. Env: `TENIR_ENGINE_PROVIDER`. Default: `anthropic`. |

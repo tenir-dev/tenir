@@ -39,6 +39,8 @@ pub struct Console {
     pub keeper: Keeper,
     /// The client for GitHub.
     pub github: reqwest::Client,
+    /// The agent that answers questions, when one is set up.
+    pub agent: Option<Arc<crate::ask::Agent>>,
     pub views: Views,
 }
 
@@ -60,7 +62,20 @@ impl Console {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
+        // An answer can take minutes: the agent gets its own client.
+        let agent = config.agent.as_deref().map(|at| {
+            Arc::new(crate::ask::Agent::new(
+                reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(600))
+                    .build()
+                    .unwrap_or_default(),
+                at,
+                config.agent_token.clone(),
+            ))
+        });
         Arc::new(Self {
+            agent,
             config,
             sessions: Sessions::default(),
             sign_ins: SignIns::default(),
@@ -234,6 +249,7 @@ pub fn router(console: Arc<Console>) -> Router {
         .route("/sign-in/github", get(crate::pages::signin::start))
         .route("/github/callback", get(crate::pages::signin::callback))
         .route("/sign-out", post(crate::pages::signin::sign_out))
+        .route("/ask", get(crate::ask::page).post(crate::ask::ask))
         .merge(pages::router())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(console.clone(), guard))

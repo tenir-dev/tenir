@@ -356,7 +356,7 @@ pub async fn page(
     };
     let workload = format!("{team}/{name}");
     let (looked, runs) = tokio::join!(Looked::read(&console), console.keeper.runs(&workload));
-    let shell = Shell::new(&console, &reader, "workload", &looked);
+    let shell = Shell::new(&console, &reader, "workload", &looked).at(uri.path());
     let empty = |read: bool, found: bool, shell: Shell| Page {
         title: workload.clone(),
         shell,

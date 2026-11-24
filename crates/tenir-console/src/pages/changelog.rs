@@ -156,7 +156,7 @@ pub async fn entry(
         return no_session(&console, &method, &headers, &uri);
     };
     let looked = Looked::read(&console).await;
-    let shell = Shell::new(&console, &reader, "changelog", &looked);
+    let shell = Shell::new(&console, &reader, "changelog", &looked).at(uri.path());
     let mut page = Entry {
         title: "Changelog entry".to_owned(),
         shell,
