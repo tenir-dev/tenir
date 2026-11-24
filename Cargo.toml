@@ -61,6 +61,7 @@ tenir-api = { path = "crates/tenir-api" }
 tenir-ax = { path = "crates/tenir-ax" }
 tenir-charter = { path = "crates/tenir-charter" }
 tenir-chat = { path = "crates/tenir-chat" }
+tenir-console = { path = "crates/tenir-console" }
 tenir-cluster = { path = "crates/tenir-cluster" }
 tenir-engine = { path = "crates/tenir-engine" }
 tenir-githost = { path = "crates/tenir-githost" }

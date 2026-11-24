@@ -30,6 +30,7 @@ sha2.workspace = true
 tenir-ax.workspace = true
 tenir-charter.workspace = true
 tenir-chat.workspace = true
+tenir-console.workspace = true
 tenir-cluster.workspace = true
 tenir-engine.workspace = true
 tenir-githost.workspace = true

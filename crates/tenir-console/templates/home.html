@@ -1,0 +1,9 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% block main %}
+<h1 class="visually-hidden">Home</h1>
+{%- if tenir %}
+<p class="tenir" data-part="tenir">{{ tenir }}</p>
+{%- endif %}
+{% endblock %}

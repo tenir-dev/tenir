@@ -1,0 +1,10 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% block main %}
+<section class="sign-in" aria-labelledby="refused-title">
+  <h1 id="refused-title">{{ cluster }}</h1>
+  <p class="said" role="status">Your GitHub account, {{ login }}, cannot read {{ repository }}, so this console shows you nothing. Ops give you read access on GitHub.</p>
+  <p><a class="button" href="{{ start }}">Sign in with GitHub again</a></p>
+</section>
+{% endblock %}

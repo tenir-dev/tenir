@@ -73,6 +73,9 @@ enum Command {
     /// Run Tenir's Slack process, inside the cluster; or print the manifest
     /// to create Tenir's Slack app from.
     Slack(cmd::slack::Slack),
+    /// Run Tenir's console, inside the cluster: the pages where whoever can
+    /// read the record signs in with GitHub and sees what Tenir keeps.
+    Console(cmd::console::Console),
     /// Append the runner layer to an owner's image and push the result.
     Wrap(cmd::wrap::Wrap),
     /// Check that a wrapped image is its original plus exactly the runner layer.
@@ -123,6 +126,7 @@ fn main() -> ExitCode {
         Some(Command::Status(args)) => cmd::status::run(&args),
         Some(Command::Verify(args)) => cmd::verify::run(&args),
         Some(Command::Slack(args)) => cmd::slack::run(&args),
+        Some(Command::Console(args)) => cmd::console::run(&args),
         Some(Command::Agent(args)) => cmd::agent::run(&args),
         Some(Command::Follows(args)) => cmd::follows::run(&args),
         Some(Command::Starts(args)) => cmd::starts::run(&args),

@@ -1,0 +1,18 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% block main %}
+<section class="sign-in" aria-labelledby="sign-in-title">
+  <h1 id="sign-in-title">{{ cluster }}</h1>
+  <p>Tenir keeps the AI workloads of this cluster working.</p>
+  {%- if said %}
+  <p class="said" role="status">{{ said }}</p>
+  {%- endif %}
+  {%- if limited %}
+  <p>{{ limited }}</p>
+  {%- else %}
+  <p>Sign in with GitHub to see them.</p>
+  <p><a class="button" href="{{ start }}">Sign in with GitHub</a></p>
+  {%- endif %}
+</section>
+{% endblock %}

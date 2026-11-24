@@ -29,8 +29,9 @@ The text here follows `tenir <command> --help` for Tenir 0.5.0. When the two dif
 | [`runs`](#tenir-runs) | Lists a workload's recent runs | Whoever can port-forward to the keeper | Through the keeper |
 | [`status`](#tenir-status) | Shows the platform, or one workload | Whoever can port-forward to the keeper | Through the keeper |
 | [`verify`](#tenir-verify) | Checks a change against the charter: the gate | Anyone; the gate's workflow runs it | A local clone of the record |
-| [`agent`](#tenir-agent) | Answers what people ask Tenir in Slack, with a model | The agent's Deployment | Inside the cluster |
+| [`agent`](#tenir-agent) | Answers what people ask Tenir in Slack and in the console, with a model | The agent's Deployment | Inside the cluster |
 | [`slack`](#tenir-slack) | Runs Tenir's Slack process, or prints the manifest of Tenir's Slack app | The Slack process's Deployment; ops, for the manifest | Inside the cluster; prints only, for the manifest |
+| [`console`](#tenir-console) | Runs Tenir's console, the pages where people who can read the record sign in with GitHub | The console's Deployment | Inside the cluster |
 | [`wrap`](#tenir-wrap) | Appends the runner layer to an image and pushes it | The keeper's wrap Job | A registry |
 | [`check-wrap`](#tenir-check-wrap) | Checks a wrapped image against its original | Anyone | A registry |
 | [`help`](#tenir-help) | Prints help | Anyone | Prints only |
@@ -629,6 +630,30 @@ tenir slack manifest
 | `--repository <REPOSITORY>` | The record repository, such as `https://github.com/acme/record`. Env: `TENIR_REPOSITORY`. |
 | `--github <GITHUB>` | GitHub, where people sign in. Default: `https://github.com`. |
 | `--github-api <GITHUB_API>` | GitHub's API, where people act. Default: `https://api.github.com`. |
+
+## `tenir console`
+
+Run Tenir's console, inside the cluster: the pages where whoever can read the record signs in with GitHub and sees what Tenir keeps.
+
+```text
+tenir console [OPTIONS] --address <ADDRESS> --cluster <CLUSTER> --repository <REPOSITORY> --github-client-id <GITHUB_CLIENT_ID>
+```
+
+This is the mode the console's Deployment runs, which the `tenir` pack renders once the charter has a `console` entry; people do not run it by hand. It serves its pages on `--listen`, which ops reach through their own ingress or a port-forward. People sign in through the team's own `tenir` GitHub App, and only a person who can read the record repository gets a session, which lasts eight hours or until the console restarts. The console reads the keeper when a page is opened and keeps no copy of what it shows. It keeps a person's GitHub sign-in only while the charter's `actForPeople` is on, as the pack passed it and as the keeper reads the charter.
+
+| Flag | Meaning |
+| --- | --- |
+| `--listen <LISTEN>` | Where the console listens, for ops' ingress or a port-forward. Env: `TENIR_CONSOLE_LISTEN`. Default: `0.0.0.0:8070`. |
+| `--address <ADDRESS>` | Where people open the console, as the charter's console entry names it: GitHub sends them back to its `/github/callback`. Env: `TENIR_CONSOLE_ADDRESS`. |
+| `--act-for-people <ACT_FOR_PEOPLE>` | Whether people may act in their own name, as the charter's console entry says. The keeper's reading of the charter must say so too. Env: `TENIR_CONSOLE_ACT_FOR_PEOPLE`. Default: `false`. |
+| `--cluster <CLUSTER>` | The cluster's name, as the record names it. Env: `TENIR_CLUSTER`. |
+| `--repository <REPOSITORY>` | The record repository, such as `https://github.com/acme/record`. Only a person who can read it gets a session. Env: `TENIR_REPOSITORY`. |
+| `--keeper <KEEPER>` | The keeper, inside the cluster. Env: `TENIR_KEEPER`. Default: `http://tenir-keeper:8080`. |
+| `--agent <AGENT>` | The agent that answers questions with a model. Without it, the ask box says that no model is set up. Env: `TENIR_AGENT`. |
+| `--tokens <TOKENS>` | The directory of the mounted Secrets: `client-secret`, the `tenir` app's client secret, and `keeper-token` and `agent-token`, by which the keeper and the agent know the console. Each is also read from `TENIR_CONSOLE_CLIENT_SECRET`, `TENIR_CONSOLE_KEEPER_TOKEN` and `TENIR_CONSOLE_AGENT_TOKEN` when those are set. Env: `TENIR_CONSOLE_TOKENS`. Default: `/var/run/secrets/tenir/console`. |
+| `--github-client-id <GITHUB_CLIENT_ID>` | The client ID of the team's own `tenir` GitHub App, which signs people in. Env: `TENIR_GITHUB_CLIENT_ID`. |
+| `--github <GITHUB>` | GitHub, where people sign in. Env: `TENIR_GITHUB`. Default: `https://github.com`. |
+| `--github-api <GITHUB_API>` | GitHub's API. Env: `TENIR_GITHUB_API`. Default: `https://api.github.com`. |
 
 ## `tenir wrap`
 
