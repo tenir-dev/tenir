@@ -64,7 +64,7 @@ kubectl -n ax-system wait --for=create --timeout=15m deployment/ax-server && kub
 
 ## Workloads
 
-The runs namespaces and their access, then each workload's template and CronJob. AX's objects go through AX's own CLI, `ax apply`, with AX's server reached through `kubectl -n ax-system port-forward svc/ax-server 8080`.
+The runs namespaces and their access, then each workload's template and CronJob. AX's objects go through AX's own CLI, `ax apply`, run on the cluster in `ax-system` from the image the AX pack pins, with the label that AX's network policy lets through.
 
 ```sh
 kubectl apply --server-side --force-conflicts -f platform/lab/system/tenir-credentials/policy.yaml
@@ -73,9 +73,9 @@ kubectl apply --server-side --force-conflicts -f platform/lab/system/tenir-runs-
 kubectl apply --server-side --force-conflicts -f platform/lab/system/tenir-runs-growth/workers.yaml
 kubectl apply --server-side --force-conflicts -f platform/lab/apps/growth/release-notes.yaml
 kubectl apply --server-side --force-conflicts -f platform/lab/apps/growth/triage.yaml
-ax apply -f platform/lab/ax/gateways/growth-release-notes.yaml
-ax apply -f platform/lab/ax/gateways/growth-triage.yaml
-ax apply -f platform/lab/ax/workspaces/growth-release-notes.yaml
+kubectl -n ax-system run ax-apply-1 --rm -i --quiet --restart=Never --labels=tenir.dev/ax-client=true --env=AX_SERVER=http://ax-server.ax-system.svc:8080 --image=ghcr.io/acme/agents/ax-cli:28c414720e32@sha256:b089961479d27641466b7d40f13326dc8c5b68d8cc521677f0d30e4882e4370b -- apply -f - < platform/lab/ax/gateways/growth-release-notes.yaml
+kubectl -n ax-system run ax-apply-2 --rm -i --quiet --restart=Never --labels=tenir.dev/ax-client=true --env=AX_SERVER=http://ax-server.ax-system.svc:8080 --image=ghcr.io/acme/agents/ax-cli:28c414720e32@sha256:b089961479d27641466b7d40f13326dc8c5b68d8cc521677f0d30e4882e4370b -- apply -f - < platform/lab/ax/gateways/growth-triage.yaml
+kubectl -n ax-system run ax-apply-3 --rm -i --quiet --restart=Never --labels=tenir.dev/ax-client=true --env=AX_SERVER=http://ax-server.ax-system.svc:8080 --image=ghcr.io/acme/agents/ax-cli:28c414720e32@sha256:b089961479d27641466b7d40f13326dc8c5b68d8cc521677f0d30e4882e4370b -- apply -f - < platform/lab/ax/workspaces/growth-release-notes.yaml
 ```
 
 ## Credentials the record does not hold

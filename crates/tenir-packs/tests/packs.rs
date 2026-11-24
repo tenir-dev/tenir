@@ -314,6 +314,56 @@ fn the_rebuild_notes_of_a_full_build() {
     insta::assert_snapshot!(String::from_utf8_lossy(notes));
 }
 
+/// REBUILD.md says that it rebuilds the platform with `kubectl` alone. AX's
+/// objects need AX's own CLI, so it runs on the cluster, from the image that
+/// the AX pack pins, pulled as the cluster pulls every pack image.
+#[test]
+fn a_rebuild_applies_ax_s_objects_with_kubectl_alone() {
+    let tree = everything("workloads");
+    let notes = String::from_utf8_lossy(
+        &tree.files[&RecordPath::Rebuild {
+            cluster: Name::new("lab").unwrap(),
+        }],
+    )
+    .into_owned();
+    let mut commands = Vec::new();
+    let mut shell = false;
+    for line in notes.lines() {
+        match line {
+            "```sh" => shell = true,
+            "```" => shell = false,
+            _ if shell && !line.starts_with(' ') => commands.push(line),
+            _ => {}
+        }
+    }
+    for command in &commands {
+        assert!(
+            command.starts_with("kubectl ") || command.starts_with("until kubectl "),
+            "a command that needs more than kubectl: {command}"
+        );
+    }
+
+    let packs = Index::builtin().unwrap();
+    let cli = tenir_packs::mirror::pulled(
+        &packs.get("ax").unwrap().images["cli"],
+        Some(&"ghcr.io/acme/agents".parse().unwrap()),
+    );
+    let ax: Vec<String> = paths(&tree)
+        .into_iter()
+        .filter(|p| p.starts_with("platform/lab/ax/"))
+        .collect();
+    assert!(!ax.is_empty(), "the workloads place AX objects");
+    for file in &ax {
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.contains(&format!("--image={cli} "))
+                    && c.ends_with(&format!(" -- apply -f - < {file}"))),
+            "{file} is not applied through AX's pinned CLI:\n{notes}"
+        );
+    }
+}
+
 /// The files the platform file's workloads render, without the platform's own.
 fn workload_files(tree: &Generated) -> Generated {
     Generated {

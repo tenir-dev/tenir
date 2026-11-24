@@ -195,20 +195,9 @@ async fn rebuild_and_check(
     };
     println!("  an empty cluster: {}", rebuilt.context);
 
-    // REBUILD.md's commands, with kubectl and AX's CLI pointed at it.
-    let ax_home = TempDir::new()?;
-    let mut ax: Option<crate::cluster::PortForward> = None;
+    // REBUILD.md's commands, with kubectl alone pointed at it.
+    let env = [("KUBECONFIG", kubeconfig.clone())];
     for step in steps {
-        if step.starts_with("ax ") && ax.is_none() {
-            ax = Some(rebuilt.port_forward("ax-system", "svc/ax-server", 8080)?);
-        }
-        let mut env = vec![
-            ("KUBECONFIG", kubeconfig.clone()),
-            ("AX_HOME", ax_home.path().display().to_string()),
-        ];
-        if let Some(forward) = &ax {
-            env.push(("AX_SERVER", format!("http://127.0.0.1:{}", forward.port)));
-        }
         println!("  $ {step}");
         let command = format!(
             "kubectl config use-context {} >/dev/null && {step}",
