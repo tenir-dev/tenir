@@ -12,10 +12,15 @@
 #        TENIR_SUITE_IMAGE, the Tenir image the cluster's Jobs run (built
 #        from this checkout by suite/cluster/image.sh when not set);
 #        TENIR_SUITE_TENIR, the tenir CLI (this checkout's when not set);
-#        TENIR_LIVE_LOGS, where the logs go (default: the work directory).
+#        TENIR_LIVE_LOGS, where the logs go (default: the work directory);
+#        TENIR_CONTRACT_REPOSITORY, TENIR_CONTRACT_APP_ID,
+#        TENIR_CONTRACT_INSTALLATION, TENIR_CONTRACT_KEY_FILE and
+#        TENIR_CONTRACT_VERIFY_APP_ID, for the GitHub host's contract test.
 #
-# One live test is not run here: the GitHub host's contract test needs the
-# gate's GitHub app and a record repository (`docs/guides/gate-setup.md`).
+# The contract test runs against a record repository on GitHub with the
+# gate's apps (`docs/guides/gate-setup.md`), and only when all five
+# TENIR_CONTRACT_* variables are set; without them it is reported not run.
+# It leaves the pull request it opens for a person to close.
 set -euo pipefail
 
 suite="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -160,6 +165,22 @@ for entry in "${tests[@]}"; do
     status=1
   fi
 done
-echo "NOT RUN live contract (tenir-githost tests/contract.rs): it needs the gate's GitHub app and a record repository (docs/guides/gate-setup.md)"
+contract=(TENIR_CONTRACT_REPOSITORY TENIR_CONTRACT_APP_ID TENIR_CONTRACT_INSTALLATION
+  TENIR_CONTRACT_KEY_FILE TENIR_CONTRACT_VERIFY_APP_ID)
+missing=()
+for var in "${contract[@]}"; do
+  [[ -n "${!var:-}" ]] || missing+=("${var}")
+done
+if [[ $# -gt 0 ]] && ! printf '%s\n' "$@" | grep -qx contract; then
+  :
+elif [[ ${#missing[@]} -gt 0 ]]; then
+  echo "NOT RUN live contract (tenir-githost tests/contract.rs): it needs the gate's GitHub app and a record repository (docs/guides/gate-setup.md); not set: ${missing[*]}"
+elif cargo test --locked -p tenir-githost --test contract -- --ignored --nocapture --test-threads 1 \
+  > "${logs}/contract.log" 2>&1; then
+  echo "PASS live contract (tenir-githost tests/contract.rs) on ${TENIR_CONTRACT_REPOSITORY}: $(grep -m1 'close pull request' "${logs}/contract.log" || true)"
+else
+  echo "FAIL live contract (tenir-githost tests/contract.rs): $(grep -m1 -E 'panicked|error' "${logs}/contract.log" || tail -n1 "${logs}/contract.log")"
+  status=1
+fi
 echo "the logs: ${logs}"
 exit "${status}"
