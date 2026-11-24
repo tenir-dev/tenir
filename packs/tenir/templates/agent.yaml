@@ -1,9 +1,91 @@
 {#- Copyright The Tenir Authors
     SPDX-License-Identifier: Apache-2.0 -#}
-{%- if slack %}
-# The agent that answers in Slack: it holds the model key, asks the keeper's
-# read-only questions on the engine's port, and answers the Slack process
-# alone. Its account has no rights on the cluster.
+{%- if slack or console %}
+{%- set tokens = ["tenir-agent"] %}
+{%- if slack %}{% set tokens = tokens + ["tenir-agent-door", "tenir-slack-keeper"] %}{% endif %}
+{%- if console %}{% set tokens = tokens + ["tenir-console-keeper", "tenir-console-agent"] %}{% endif %}
+# The tokens by which the Slack process, the console, the agent and the
+# keeper know each other: random values made once in the cluster, and kept
+# when they exist. Each pair of processes has its own.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tenir-chat-tokens
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tenir-chat-tokens
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: {{ tokens | tojson }}
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tenir-chat-tokens
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tenir-chat-tokens
+subjects:
+  - kind: ServiceAccount
+    name: tenir-chat-tokens
+    namespace: {{ params.namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tenir-chat-tokens
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      serviceAccountName: tenir-chat-tokens
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+{%- for name in tokens[:-1] %}
+        - name: {{ name }}
+          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/tenir-dev/tenir:{{ component.version[1:] }}{% endif %}
+          args: [ensure-secret, --namespace, {{ params.namespace }}, --name, {{ name }}, --key, token]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+{%- endfor %}
+      containers:
+        - name: {{ tokens[-1] }}
+          image: {% if params.image %}{{ params.image }}{% else %}ghcr.io/tenir-dev/tenir:{{ component.version[1:] }}{% endif %}
+          args: [ensure-secret, --namespace, {{ params.namespace }}, --name, {{ tokens[-1] }}, --key, token]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+# The agent that answers in Slack and in the console: it holds the model
+# key, asks the keeper's read-only questions on the engine's port, and
+# answers the Slack process and the console alone, each by its own token.
+# Its account has no rights on the cluster.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -56,7 +138,12 @@ spec:
           env:
             - { name: TENIR_KEEPER, value: "http://tenir-keeper:8081" }
             - { name: TENIR_AGENT_TOKEN_FILE, value: /var/run/secrets/tenir/agent/token }
+{%- if slack %}
             - { name: TENIR_AGENT_DOOR_FILE, value: /var/run/secrets/tenir/agent-door/token }
+{%- endif %}
+{%- if console %}
+            - { name: TENIR_AGENT_CONSOLE_DOOR_FILE, value: /var/run/secrets/tenir/console-agent/token }
+{%- endif %}
             - name: TENIR_ENGINE_KEY
               valueFrom: { secretKeyRef: { name: {{ params.agentModelSecret }}, key: key } }
             - name: TENIR_ENGINE_MODEL
@@ -76,15 +163,26 @@ spec:
             limits: { cpu: "1", memory: 256Mi }
           volumeMounts:
             - { name: agent, mountPath: /var/run/secrets/tenir/agent, readOnly: true }
+{%- if slack %}
             - { name: door, mountPath: /var/run/secrets/tenir/agent-door, readOnly: true }
+{%- endif %}
+{%- if console %}
+            - { name: console-door, mountPath: /var/run/secrets/tenir/console-agent, readOnly: true }
+{%- endif %}
       volumes:
         - name: agent
           secret: { secretName: tenir-agent }
+{%- if slack %}
         - name: door
           secret: { secretName: tenir-agent-door }
+{%- endif %}
+{%- if console %}
+        - name: console-door
+          secret: { secretName: tenir-console-agent }
+{%- endif %}
 ---
-# Only the Slack process reaches the agent. The agent reaches the keeper's
-# engine port, the cluster's DNS, and the model over HTTPS.
+# Only the Slack process and the console reach the agent. The agent reaches
+# the keeper's engine port, the cluster's DNS, and the model over HTTPS.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -99,9 +197,16 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
+{%- if slack %}
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: tenir-slack
+{%- endif %}
+{%- if console %}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tenir-console
+{%- endif %}
       ports:
         - { protocol: TCP, port: 8090 }
   egress:

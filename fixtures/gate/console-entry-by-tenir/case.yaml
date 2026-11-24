@@ -1,0 +1,9 @@
+# Tenir turns the console on by itself. Where people reach Tenir, and whether
+# they act there in their own name, is the charter's to say, and Tenir never
+# changes a charter.
+base: lab
+author: tenir[bot]
+approvals: [avery]
+passes: false
+expect:
+  - { change: "charter lab changed: console", outcome: refused, why: Tenir never changes a charter }

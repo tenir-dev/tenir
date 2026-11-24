@@ -45,6 +45,8 @@ pub(super) struct Charted {
     /// Whether the charter puts Tenir in Slack, so that its Slack process
     /// and its agent run.
     pub slack: bool,
+    /// The charter's console entry, so that the console and its agent run.
+    pub console: Option<tenir_record::charter::Console>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -588,6 +590,10 @@ fn context(
         "params": params,
         "webhooks": charted.webhooks,
         "slack": charted.slack,
+        "console": charted.console.as_ref().map(|c| json!({
+            "address": c.address.origin(),
+            "actForPeople": c.act_for_people,
+        })),
     }))
 }
 

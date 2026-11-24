@@ -164,7 +164,7 @@ async fn the_endpoints_report_the_last_tick() {
             cluster: "lab".into(),
         })
         .await;
-    let app = router(shared);
+    let app = router(shared.clone());
     let status = app
         .clone()
         .oneshot(Request::get("/status").body(Body::empty()).unwrap())
@@ -232,7 +232,7 @@ async fn the_read_endpoints_give_what_the_last_tick_saw() {
     shared
         .record_views(keeper.last_views().expect("the tick's views"))
         .await;
-    let app = router(shared);
+    let app = router(shared.clone());
     let get = |path: &'static str| {
         let app = app.clone();
         async move {
@@ -278,7 +278,24 @@ async fn the_read_endpoints_give_what_the_last_tick_saw() {
     assert!(changelog[0]["summary"].is_string());
     let decisions = get("/decisions").await;
     assert!(decisions.is_array(), "{decisions}");
-    let listing = get("/slack/matters").await;
+    // The matters are for the Slack process and the console alone, each by
+    // its token: tests/callers.rs.
+    let matters = tenir_keeper::matters::router(
+        shared.clone(),
+        tenir_keeper::callers::Callers::new(Some("slack-to-keeper"), None),
+    )
+    .oneshot(
+        Request::get("/matters")
+            .header("authorization", "Bearer slack-to-keeper")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(matters.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let listing: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(listing["cluster"], "lab", "{listing}");
     assert!(listing["channels"].is_array(), "{listing}");
     assert!(listing["matters"].is_array(), "{listing}");

@@ -1,0 +1,7 @@
+# Ops turn the console on, at the address their ingress serves.
+base: lab
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: console", outcome: allowed, why: "ops: avery is the author" }

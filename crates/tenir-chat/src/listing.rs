@@ -1,23 +1,26 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the keeper hands the Slack process in one call: where Tenir lives in
-//! Slack, as the charter says, and the matters to show there.
+//! What the keeper hands the Slack process and the console in one call: the
+//! matters to show, where Tenir lives in Slack, as the charter says, and
+//! whether people act in their own name where the caller is.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::Matter;
 
-/// The answer of the keeper's `GET /slack/matters`.
+/// The answer of the keeper's `GET /matters`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Listing {
     pub cluster: String,
-    /// The channels the charter names, by Slack's ids. Empty when the
-    /// charter has no slack entry: Tenir is then in no channel.
+    /// The channels the charter names, by Slack's ids, for the Slack
+    /// process. Empty when the charter has no slack entry, and for the
+    /// console.
     pub channels: Vec<String>,
-    /// Whether a person may act from Slack in their own name.
+    /// Whether a person may act in their own name where the caller is:
+    /// from Slack for the Slack process, in the console for the console.
     #[serde(default)]
     pub act_for_people: bool,
     /// The open matters, and those that ended in the last day.

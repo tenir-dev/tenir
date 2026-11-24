@@ -1,10 +1,11 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `tenir agent` answers questions put to Tenir in Slack, inside the
-//! cluster. It holds the model key and nothing else of the cluster's: it
-//! looks through the keeper's read-only questions, and it never reaches
-//! Slack. The Slack process asks it, one thread at a time.
+//! `tenir agent` answers questions put to Tenir in Slack and in the console,
+//! inside the cluster. It holds the model key and nothing else of the
+//! cluster's: it looks through the keeper's read-only questions, and it
+//! never reaches Slack, GitHub or a person's browser. The Slack process and
+//! the console ask it, each by a token of its own, one exchange at a time.
 //!
 //! `POST /answer` takes a question and answers with JSON lines: what it is
 //! looking at, then one answer or one failure.
@@ -35,7 +36,7 @@ const AT_ONCE: usize = 4;
 
 #[derive(Debug, clap::Args)]
 pub struct Agent {
-    /// Where the agent listens, for the Slack process.
+    /// Where the agent listens, for the Slack process and the console.
     #[arg(long, env = "TENIR_AGENT_LISTEN", default_value = "0.0.0.0:8090")]
     pub listen: SocketAddr,
     /// The keeper's engine port, where its read-only questions are.
@@ -49,13 +50,21 @@ pub struct Agent {
     )]
     pub token_file: PathBuf,
     /// The token the Slack process presents, from a mounted Secret. Without
-    /// it, every question is refused.
+    /// it, every question from Slack is refused.
     #[arg(
         long,
         env = "TENIR_AGENT_DOOR_FILE",
         default_value = "/var/run/secrets/tenir/agent-door/token"
     )]
     pub door_file: PathBuf,
+    /// The token the console presents, from a mounted Secret. Without it,
+    /// every question from the console is refused.
+    #[arg(
+        long,
+        env = "TENIR_AGENT_CONSOLE_DOOR_FILE",
+        default_value = "/var/run/secrets/tenir/console-agent/token"
+    )]
+    pub console_door_file: PathBuf,
     /// The model key.
     #[arg(long, env = "TENIR_ENGINE_KEY", hide_env_values = true)]
     pub key: String,
@@ -120,7 +129,8 @@ struct Answering {
     engine: Arc<Adk>,
     look: Arc<dyn Look>,
     limits: Limits,
-    door: Option<[u8; 32]>,
+    /// The digests of the tokens the Slack process and the console present.
+    doors: Vec<[u8; 32]>,
     room: Arc<Semaphore>,
 }
 
@@ -143,8 +153,7 @@ async fn answer(
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    let allowed =
-        matches!((answering.door, given), (Some(door), Some(given)) if door == digest(given));
+    let allowed = given.is_some_and(|given| answering.doors.contains(&digest(given)));
     if !allowed {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -207,12 +216,18 @@ fn read_token(path: &Path) -> Option<String> {
 }
 
 pub fn run(args: &Agent) -> anyhow::Result<ExitCode> {
-    let Some(door) = read_token(&args.door_file) else {
+    let doors: Vec<[u8; 32]> = [&args.door_file, &args.console_door_file]
+        .into_iter()
+        .filter_map(|file| read_token(file))
+        .map(|token| digest(&token))
+        .collect();
+    if doors.is_empty() {
         bail!(
-            "the token the Slack process presents is missing: mount it as {}",
-            args.door_file.display()
+            "neither the token the Slack process presents nor the console's is there: mount one as {} or {}",
+            args.door_file.display(),
+            args.console_door_file.display()
         );
-    };
+    }
     let provider = Provider::parse(&args.provider)?;
     let engine = Adk::with(provider, &args.key, &args.url, &args.model)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -237,7 +252,7 @@ pub fn run(args: &Agent) -> anyhow::Result<ExitCode> {
                 tokens: args.tokens,
                 time: Duration::from_secs(args.seconds),
             },
-            door: Some(digest(&door)),
+            doors,
             room: Arc::new(Semaphore::new(AT_ONCE)),
         };
         let listener = tokio::net::TcpListener::bind(args.listen)
@@ -269,6 +284,7 @@ mod tests {
 
     const KEY: &str = "sk-ant-dummy-agent-key";
     const DOOR: &str = "door-token";
+    const CONSOLE: &str = "console-door-token";
 
     struct Streams(Script);
 
@@ -304,7 +320,7 @@ mod tests {
                 token: Some("agent-to-keeper".into()),
             }),
             limits: Limits::default(),
-            door: Some(digest(DOOR)),
+            doors: vec![digest(DOOR), digest(CONSOLE)],
             room: Arc::new(Semaphore::new(AT_ONCE)),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -354,9 +370,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_question_without_the_slack_process_s_token_is_refused() {
+    async fn the_console_asks_by_its_own_token() {
+        let (at, _model, _keeper) = agent(vec![Turn::Text(
+            json!({ "text": "No workload runs here yet.", "sources": ["the keeper's state"] })
+                .to_string(),
+        )])
+        .await;
+        let body = reqwest::Client::new()
+            .post(format!("{at}/answer"))
+            .bearer_auth(CONSOLE)
+            .json(&json!({ "cluster": "lab", "thread": [{ "who": "person-1", "text": "what runs here?" }] }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let last: Said = serde_json::from_str(body.lines().last().unwrap()).unwrap();
+        assert!(matches!(last, Said::Answer(_)), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_question_without_the_slack_process_s_or_the_console_s_token_is_refused() {
         let (at, model, _keeper) = agent(Vec::new()).await;
-        for token in [None, Some("wrong")] {
+        // The agent's own token is the keeper's to take, never the door's.
+        for token in [None, Some("wrong"), Some("agent-to-keeper")] {
             let mut request = reqwest::Client::new()
                 .post(format!("{at}/answer"))
                 .json(&question());
@@ -384,7 +422,7 @@ mod tests {
                 token: None,
             }),
             limits: Limits::default(),
-            door: Some(digest(DOOR)),
+            doors: vec![digest(DOOR), digest(CONSOLE)],
             room: Arc::new(Semaphore::new(AT_ONCE)),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -147,6 +147,9 @@ pub struct Report {
     /// The charter's slack entry, when it has one.
     #[serde(skip)]
     pub slack: Option<tenir_record::charter::Slack>,
+    /// The charter's console entry, when it has one.
+    #[serde(skip)]
+    pub console: Option<tenir_record::charter::Console>,
     /// The record as the last tick read it.
     #[serde(skip)]
     pub record: Option<Arc<tenir_record::Snapshot>>,
@@ -159,6 +162,8 @@ pub struct Views {
     pub matters: Vec<tenir_chat::Matter>,
     /// The charter's slack entry, when it has one.
     pub slack: Option<tenir_record::charter::Slack>,
+    /// The charter's console entry, when it has one.
+    pub console: Option<tenir_record::charter::Console>,
     pub workloads: Vec<WorkloadView>,
     pub components: Vec<ComponentView>,
     /// Workloads that moved between kept and unmet in this tick, once for
@@ -228,6 +233,7 @@ impl Shared {
             changelog: Vec::new(),
             matters: Vec::new(),
             slack: None,
+            console: None,
             record: None,
         })))
     }
@@ -247,6 +253,7 @@ impl Shared {
         report.changelog = views.changelog;
         report.matters = views.matters;
         report.slack = views.slack;
+        report.console = views.console;
         report.moves.extend(views.moves);
         let excess = report.moves.len().saturating_sub(MOVES_KEPT);
         report.moves.drain(..excess);

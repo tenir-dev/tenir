@@ -4,7 +4,9 @@
 //! The keeper's loop and its endpoints: `/healthz`, `/metrics` in
 //! Prometheus' text format, `/status`, the last tick as JSON with the
 //! platform's components and the workloads' states, and
-//! `/workloads/<team>/<name>`, one workload with its recent runs.
+//! `/workloads/<team>/<name>`, one workload with its recent runs. The
+//! console's own two, with its token alone: one run's log, and the record
+//! as the last tick read it.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -14,13 +16,14 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use serde_json::json;
 use tenir_githost::GitHost;
 use tenir_record::values::WorkloadRef;
 
+use crate::callers::{Caller, Callers};
 use crate::runs::{Runs, RunsError};
 
 use crate::execute::Checker;
@@ -122,16 +125,17 @@ pub fn router(shared: Shared) -> Router {
         .route("/decisions", get(decisions))
         .route("/changelog", get(changelog))
         .route("/changes", get(changes))
-        .route("/slack/matters", get(matters))
         .with_state(shared)
 }
 
 /// `POST /runs/<team>/<name>` starts a run of the workload, and `GET` lists
-/// its runs, the latest first.
-pub fn runs_router(runs: Arc<dyn Runs>) -> Router {
+/// its runs, the latest first. A caller that `callers` knows may say who
+/// asked for the run, as `{"askedBy": "<login>"}`, and the run's Job notes
+/// it.
+pub fn runs_router(runs: Arc<dyn Runs>, callers: Callers) -> Router {
     Router::new()
         .route("/runs/{team}/{name}", get(list_runs).post(start_run))
-        .with_state(runs)
+        .with_state((runs, callers))
 }
 
 fn not_a_workload(why: &str) -> axum::response::Response {
@@ -147,22 +151,63 @@ fn failed(e: &RunsError) -> axum::response::Response {
     (status, axum::Json(json!({ "error": e.to_string() }))).into_response()
 }
 
+/// Who asked for a run, as a caller that the keeper knows says it: the
+/// login, or Slack's id, and where. Nothing for anyone else, whatever the
+/// body says.
+fn asked_by(caller: Option<Caller>, body: &[u8]) -> Result<Option<String>, String> {
+    let Some(caller) = caller else {
+        return Ok(None);
+    };
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let asked: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("not a request for a run: {e}"))?;
+    let Some(who) = asked["askedBy"].as_str() else {
+        return Ok(None);
+    };
+    let plain = !who.is_empty()
+        && who.len() <= 64
+        && who
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'[' | b']'));
+    if !plain {
+        return Err("askedBy names a person by a login or an id".into());
+    }
+    Ok(Some(format!("{who}, {}", caller.place())))
+}
+
 async fn start_run(
-    State(runs): State<Arc<dyn Runs>>,
+    State((runs, callers)): State<(Arc<dyn Runs>, Callers)>,
     Path((team, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
     let workload = match WorkloadRef::parse(&format!("{team}/{name}")) {
         Ok(w) => w,
         Err(why) => return not_a_workload(&why),
     };
-    match runs.start(&workload).await {
-        Ok(job) => (StatusCode::ACCEPTED, axum::Json(json!({ "job": job }))).into_response(),
+    let asked = match asked_by(callers.who(&headers), &body) {
+        Ok(asked) => asked,
+        Err(why) => return not_a_workload(&why),
+    };
+    let started = match &asked {
+        Some(asked) => runs.start_asked(&workload, asked).await,
+        None => runs.start(&workload).await,
+    };
+    match started {
+        Ok(job) => {
+            if let Some(asked) = &asked {
+                eprintln!("tenir keeper: started {job} of {workload}, asked for by {asked}");
+            }
+            (StatusCode::ACCEPTED, axum::Json(json!({ "job": job }))).into_response()
+        }
         Err(e) => failed(&e),
     }
 }
 
 async fn list_runs(
-    State(runs): State<Arc<dyn Runs>>,
+    State((runs, _)): State<(Arc<dyn Runs>, Callers)>,
     Path((team, name)): Path<(String, String)>,
 ) -> axum::response::Response {
     let workload = match WorkloadRef::parse(&format!("{team}/{name}")) {
@@ -230,11 +275,123 @@ pub async fn serve(
 /// runs' when the keeper can start runs. The engine jobs' are not among
 /// them: they listen apart, see [`serve_engine`].
 pub fn app(shared: Shared, runs: Option<Arc<dyn Runs>>) -> Router {
-    let mut app = router(shared.clone()).merge(workload_router(shared, runs.clone()));
+    app_with(shared, runs, Callers::default())
+}
+
+/// As [`app`], with the callers that the keeper knows by their tokens: the
+/// matters for them, and the console's own endpoints.
+pub fn app_with(shared: Shared, runs: Option<Arc<dyn Runs>>, callers: Callers) -> Router {
+    let mut app = router(shared.clone())
+        .merge(workload_router(shared.clone(), runs.clone()))
+        .merge(crate::matters::router(shared.clone(), callers.clone()))
+        .merge(console_router(shared, runs.clone(), callers.clone()));
     if let Some(runs) = runs {
-        app = app.merge(runs_router(runs));
+        app = app.merge(runs_router(runs, callers));
     }
     app
+}
+
+/// The console's own endpoints, with its token alone, each answer through
+/// the secret filter: `GET /runs/<team>/<name>/<run>/log`, the end of one
+/// run's log, read from the cluster when it is asked and kept nowhere; and
+/// `GET /record`, the files of the record that the console's pages show,
+/// as the keeper's last tick read them.
+pub fn console_router(shared: Shared, runs: Option<Arc<dyn Runs>>, callers: Callers) -> Router {
+    Router::new()
+        .route("/runs/{team}/{name}/{run}/log", get(run_log))
+        .route("/record", get(record))
+        .with_state(Console {
+            shared,
+            runs,
+            callers,
+        })
+}
+
+#[derive(Clone)]
+struct Console {
+    shared: Shared,
+    runs: Option<Arc<dyn Runs>>,
+    callers: Callers,
+}
+
+impl Console {
+    fn allowed(&self, headers: &HeaderMap) -> bool {
+        self.callers.who(headers) == Some(Caller::Console)
+    }
+}
+
+async fn run_log(
+    State(console): State<Console>,
+    Path((team, name, run)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if !console.allowed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let workload = match WorkloadRef::parse(&format!("{team}/{name}")) {
+        Ok(w) => w,
+        Err(why) => return not_a_workload(&why),
+    };
+    let Some(runs) = &console.runs else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({ "error": "the keeper cannot read runs here" })),
+        )
+            .into_response();
+    };
+    match runs.log(&workload, &run).await {
+        Ok(Some(log)) => axum::Json(crate::matters::filtered(
+            serde_json::to_value(log).unwrap_or(serde_json::Value::Null),
+        ))
+        .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({
+                "error": format!("{run} is gone from the cluster, and its log with it: the cluster keeps a workload's last runs for a while")
+            })),
+        )
+            .into_response(),
+        Err(e) => failed(&e),
+    }
+}
+
+/// Whether the console's pages read a file of the record: the charter, the
+/// decisions, the workloads, the changelog and the platforms' files, and
+/// none of the generated trees.
+fn shown(path: &str) -> bool {
+    let mut parts = path.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("charter" | "decisions"), Some(_), None, None)
+            | (Some("workloads" | "changelog"), Some(_), Some(_), _)
+            | (Some("platform"), Some(_), Some("platform.yaml"), None)
+    )
+}
+
+async fn record(State(console): State<Console>, headers: HeaderMap) -> axum::response::Response {
+    if !console.allowed(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(record) = console.shared.report().await.record else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({ "error": "the keeper has not read the record yet" })),
+        )
+            .into_response();
+    };
+    let files: serde_json::Map<String, serde_json::Value> = record
+        .files
+        .iter()
+        .filter(|(path, _)| shown(path))
+        .filter_map(|(path, bytes)| {
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some((
+                path.clone(),
+                serde_json::Value::String(tenir_secrets::filter(text).text),
+            ))
+        })
+        .collect();
+    axum::Json(json!({ "files": files })).into_response()
 }
 
 /// As [`serve`].
@@ -308,23 +465,6 @@ async fn changelog(State(shared): State<Shared>) -> impl IntoResponse {
 
 async fn changes(State(shared): State<Shared>) -> impl IntoResponse {
     axum::Json(shared.report().await.changes)
-}
-
-/// `GET /slack/matters`: where Tenir lives in Slack, as the charter says,
-/// and what those channels should show now: the open matters and those that
-/// ended in the last day.
-async fn matters(State(shared): State<Shared>) -> impl IntoResponse {
-    let report = shared.report().await;
-    axum::Json(tenir_chat::Listing {
-        cluster: report.cluster.clone(),
-        channels: report
-            .slack
-            .as_ref()
-            .map(|s| s.channels.iter().map(ToString::to_string).collect())
-            .unwrap_or_default(),
-        act_for_people: report.slack.as_ref().is_some_and(|s| s.act_for_people),
-        matters: report.matters,
-    })
 }
 
 async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {
