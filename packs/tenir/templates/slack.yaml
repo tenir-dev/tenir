@@ -1,3 +1,5 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
 {%- if slack %}
 # Tenir in Slack: the Slack process, which holds the team's own Slack app's
 # two tokens and opens a socket to Slack from here, so that nothing in the

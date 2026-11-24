@@ -1,3 +1,5 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
 {%- if slack %}
 # The agent that answers in Slack: it holds the model key, asks the keeper's
 # read-only questions on the engine's port, and answers the Slack process
