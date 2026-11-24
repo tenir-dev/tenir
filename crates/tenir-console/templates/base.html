@@ -1,0 +1,57 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="same-origin">
+<title>{% block title %}{{ title }}{% endblock %} · {% if shell %}{{ shell.cluster }} · {% endif %}Tenir</title>
+<link rel="stylesheet" href="/assets/console.css">
+<script src="/assets/console.js" defer></script>
+</head>
+<body{% if shell %} data-keeper="{% if shell.silent %}silent{% else %}live{% endif %}"{% endif %}>
+<a class="skip" href="#main">Skip to the page</a>
+{%- if shell %}
+<header class="top">
+  <div class="bar">
+    <a class="cluster" href="/" aria-label="{{ shell.cluster }}, home">{{ shell.cluster }}</a>
+    <p class="looked" data-part="looked">{{ shell.looked }}</p>
+    <div class="account">
+      <span class="who">{{ shell.login }}</span>
+      <form method="post" action="/sign-out">
+        <input type="hidden" name="form" value="{{ shell.form }}">
+        <button type="submit" class="link">Sign out</button>
+      </form>
+    </div>
+  </div>
+  <div class="bar">
+    <nav aria-label="Pages">
+      <ul>
+        <li><a href="/"{% if shell.page == "home" %} aria-current="page"{% endif %}>Home</a></li>
+        <li><a href="/platform"{% if shell.page == "platform" %} aria-current="page"{% endif %}>Platform</a></li>
+        <li><a href="/decisions"{% if shell.page == "decisions" %} aria-current="page"{% endif %} data-part="decisions-count">Decisions{% if shell.waiting %} ({{ shell.waiting }})<span class="visually-hidden"> wait for you</span>{% endif %}</a></li>
+        <li><a href="/changelog"{% if shell.page == "changelog" %} aria-current="page"{% endif %}>Changelog</a></li>
+      </ul>
+    </nav>
+    <form class="search" role="search" aria-label="Search" method="get" action="/search">
+      <label for="search-words" class="visually-hidden">Search workloads, decisions and the changelog</label>
+      <input id="search-words" name="q" type="search" value="{{ shell.query }}" placeholder="Search" autocomplete="off">
+      <button type="submit">Search</button>
+    </form>
+    <a class="ask-open" href="{{ shell.ask }}" aria-controls="ask">Ask</a>
+  </div>
+</header>
+<div data-part="banner">
+{%- if shell.silent %}
+<p class="banner" role="status" data-stale="{{ shell.silent.stale }}">{{ shell.silent.fresh }}</p>
+{%- endif %}
+</div>
+{%- endif %}
+<main id="main" tabindex="-1">
+{% block main %}{% endblock %}
+</main>
+<div id="announce" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

@@ -3657,6 +3657,7 @@ dependencies = [
  "tenir-charter",
  "tenir-chat",
  "tenir-cluster",
+ "tenir-console",
  "tenir-engine",
  "tenir-githost",
  "tenir-keeper",
@@ -3735,6 +3736,28 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tenir-record",
+ "thiserror",
+ "tokio",
+ "tower",
+ "wiremock",
+]
+
+[[package]]
+name = "tenir-console"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "jiff 1.0.2",
+ "minijinja",
+ "reqwest 0.13.5",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tenir-chat",
+ "tenir-keeper",
  "tenir-record",
  "thiserror",
  "tokio",

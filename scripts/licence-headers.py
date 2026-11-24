@@ -53,8 +53,12 @@ NOT_SOURCE = [
 HASH = "#"
 SLASH = "//"
 JINJA = "jinja"
+CSS = "css"
 KINDS = [
     ("*.rs", SLASH),
+    ("*.js", SLASH),
+    ("*.css", CSS),
+    ("crates/*/templates/*", JINJA),
     ("*.sh", HASH),
     ("*.py", HASH),
     ("*.toml", HASH),
@@ -99,6 +103,8 @@ def kind(path):
 def header(syntax):
     if syntax == JINJA:
         return [f"{{#- {COPYRIGHT}", f"    {SPDX} -#}}"]
+    if syntax == CSS:
+        return [f"/* {COPYRIGHT}", f"   {SPDX} */"]
     return [f"{syntax} {COPYRIGHT}", f"{syntax} {SPDX}"]
 
 
