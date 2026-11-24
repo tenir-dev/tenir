@@ -1,0 +1,161 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% import "macros.html" as show %}
+{% block main %}
+{%- if not read %}
+<h1>{{ workload }}</h1>
+{%- elif not found %}
+<h1>{{ workload }}</h1>
+<p>{{ workload }} is not a workload of this cluster. <a href="/">Home</a> lists them all.</p>
+{%- else %}
+<section aria-labelledby="state-title" data-part="state">
+  <h1 id="state-title">{{ workload }}</h1>
+  <p>{{ show.state(state, because) }}</p>
+  {%- for line in more %}
+  <p class="muted">{{ line }}</p>
+  {%- endfor %}
+</section>
+{%- if decisions %}
+<section aria-labelledby="decisions-title" data-part="decisions">
+  <h2 id="decisions-title">Decisions that wait for its owner</h2>
+  {%- for d in decisions %}
+  <article class="said">
+    <p><a href="{{ d.href }}">{{ d.question }}</a></p>
+    <p class="muted">{{ d.owner }}</p>
+    <ul class="items">
+      {%- for o in d.options %}
+      <li>{{ o.summary }} <span class="muted">{{ o.cost }}</span></li>
+      {%- endfor %}
+    </ul>
+    <p>Until it is answered: {{ d.meanwhile }}</p>
+  </article>
+  {%- endfor %}
+</section>
+{%- endif %}
+<section aria-labelledby="card-title">
+  <h2 id="card-title">The card</h2>
+  {%- if card %}
+  <dl class="card">
+    {%- for row in card %}
+    <dt>{{ row.label }}</dt><dd>{{ row.value }}</dd>
+    {%- endfor %}
+    {%- for row in proposal %}
+    <dt>{{ row.label }}</dt><dd>{{ row.value }}</dd>
+    {%- endfor %}
+  </dl>
+  {%- if details %}
+  <details>
+    <summary>Details</summary>
+    <dl class="card">
+      {%- for row in details %}
+      <dt>{{ row.label }}</dt><dd class="mono">{{ row.value }}</dd>
+      {%- endfor %}
+    </dl>
+  </details>
+  {%- endif %}
+  {%- else %}
+  <p>Tenir has not drafted its card yet.</p>
+  {%- endif %}
+</section>
+<section aria-labelledby="runs-title" data-part="runs">
+  <h2 id="runs-title">Runs</h2>
+  {%- if runs.unread %}
+  <p>{{ runs.unread }}</p>
+  {%- else %}
+  {%- if runs.chart %}
+  {% set c = runs.chart %}
+  <figure class="chart">
+    <svg viewBox="0 0 {{ c.width }} {{ c.height }}" role="img" aria-labelledby="chart-name chart-line">
+      <title id="chart-name">{{ c.name }}</title>
+      <desc id="chart-line">{{ c.line }}</desc>
+      <text x="0" y="{{ c.ran_y + 12 }}">RAN FOR</text>
+      <text x="0" y="{{ c.ran_y + 26 }}">up to {{ c.ran_top }}</text>
+      <text x="0" y="{{ c.memory_y + 12 }}">MEMORY</text>
+      <text x="0" y="{{ c.memory_y + 26 }}">up to {{ c.memory_top }}</text>
+      {%- for b in c.ran %}
+      <rect class="{% if b.failed %}bar-failed{% else %}bar{% endif %}" x="{{ b.x }}" y="{{ b.y }}" width="{{ b.width }}" height="{{ b.height }}"><title>{{ b.title }}</title></rect>
+      {%- endfor %}
+      {%- for x in c.crosses %}
+      <text class="mark-failed" x="{{ x.x }}" y="{{ x.y }}" text-anchor="middle">×</text>
+      {%- endfor %}
+      {%- for b in c.memory %}
+      <rect class="{% if b.failed %}bar-failed{% else %}bar{% endif %}" x="{{ b.x }}" y="{{ b.y }}" width="{{ b.width }}" height="{{ b.height }}"><title>{{ b.title }}</title></rect>
+      {%- endfor %}
+      {%- if c.limit %}
+      <line class="limit" x1="{{ c.left }}" x2="{{ c.width }}" y1="{{ c.limit.y }}" y2="{{ c.limit.y }}"></line>
+      <text x="{{ c.width }}" y="{{ c.limit.y - 3 }}" text-anchor="end">{{ c.limit.label }}</text>
+      {%- endif %}
+      {%- if c.failure %}
+      <text x="{{ c.width }}" y="{{ c.ran_y - 4 }}" text-anchor="end">{{ c.failure }}</text>
+      {%- endif %}
+    </svg>
+    <figcaption>{{ c.name }}. {{ c.line }}</figcaption>
+  </figure>
+  {%- elif runs.no_chart and not runs.none %}
+  <p class="muted">{{ runs.no_chart }}</p>
+  {%- endif %}
+  {%- if runs.going %}
+  <p>{{ runs.going }}</p>
+  {%- endif %}
+  {%- if runs.next %}
+  <p>Next run: {{ runs.next }}</p>
+  {%- endif %}
+  {%- if runs.none %}
+  <p>{{ runs.none }}</p>
+  {%- else %}
+  <div class="table-wrap">
+  <table class="listable">
+    <caption class="visually-hidden">The last runs that the cluster holds, the latest first</caption>
+    <thead><tr><th scope="col">Started</th><th scope="col">State</th><th scope="col">Exit</th><th scope="col">Ran for</th><th scope="col">Peak memory</th><th scope="col">Log</th></tr></thead>
+    <tbody>
+      {%- for r in runs.rows %}
+      <tr>
+        <td data-label="Started">{{ r.started }}</td>
+        <td data-label="State">{{ r.state }}</td>
+        <td data-label="Exit" class="number">{{ r.exit }}</td>
+        <td data-label="Ran for" class="number">{{ r.ran_for }}</td>
+        <td data-label="Peak memory" class="number">{{ r.peak }}</td>
+        <td data-label="Log"><a href="{{ r.log }}">log<span class="visually-hidden"> of {{ r.job }}</span></a></td>
+      </tr>
+      {%- endfor %}
+    </tbody>
+  </table>
+  </div>
+  {%- endif %}
+  {%- endif %}
+</section>
+<section aria-labelledby="proof-title">
+  <h2 id="proof-title">Proof</h2>
+  {%- if proof %}
+  <ul class="items">
+    {%- for p in proof %}
+    <li><span class="name">{{ p.scenario }}</span> {{ p.result }}</li>
+    {%- endfor %}
+  </ul>
+  {%- else %}
+  <p>{{ proof_none }}</p>
+  {%- endif %}
+</section>
+{%- if versions %}
+<section aria-labelledby="versions-title">
+  <h2 id="versions-title">Versions</h2>
+  <ul class="items">
+    {%- for v in versions %}
+    <li><a class="mono" href="{{ v.href }}">{{ v.image }}</a> {{ v.word }}, proven from {{ v.when }}{% if v.now %} · runs now{% endif %}</li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
+{%- if changing %}
+<section aria-labelledby="changing-title" data-part="changing">
+  <h2 id="changing-title">What Tenir is changing</h2>
+  <ul class="items">
+    {%- for c in changing %}
+    <li><a href="{{ c.href }}">{{ c.summary }}</a> <span class="muted">{{ c.class }} · {{ c.waits }}</span></li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
+{%- endif %}
+{% endblock %}

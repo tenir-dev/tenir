@@ -335,6 +335,40 @@ pub fn words(draft: &tenir_engine::jobs::Draft) -> String {
     out
 }
 
+/// The rows of the card that [`card`] wrote into a comment: the first text
+/// block's lines, each a label and its value, for the console to show the
+/// proposal as the pull request does. A line without a label goes on the
+/// row above, as the needs for ops do.
+pub fn card_lines(comment: &str) -> Vec<crate::state::CardLine> {
+    let mut lines = Vec::new();
+    let Some(start) = comment.find("```text\n") else {
+        return lines;
+    };
+    let block = &comment[start + "```text\n".len()..];
+    let block = &block[..block.find("```").unwrap_or(block.len())];
+    for line in block.lines().skip(1) {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        match line.split_once(": ") {
+            Some((label, value)) if !label.starts_with(' ') && !label.is_empty() => {
+                lines.push(crate::state::CardLine {
+                    label: label.to_owned(),
+                    value: value.trim().to_owned(),
+                });
+            }
+            _ => {
+                if let Some(last) = lines.last_mut() {
+                    last.value.push_str("; ");
+                    last.value.push_str(line.trim());
+                }
+            }
+        }
+    }
+    lines
+}
+
 /// The workload's card, as a pull request comment.
 pub fn card(card: &Card<'_>) -> String {
     let w = card.completed;
@@ -580,14 +614,40 @@ mod tests {
         };
         let workload = WorkloadRef::parse("growth/release-notes").unwrap();
         let needs = ["workload growth/release-notes added: authority.team is ask".to_owned()];
-        insta::assert_snapshot!(card(&Card {
+        let written = card(&Card {
             workload: &workload,
             completed: &completed,
             found: &found,
             charter: &charter,
             scenarios: &[],
             needs_ops: &needs,
-        }));
+        });
+        insta::assert_snapshot!(written);
+        // The console reads the same rows back.
+        let rows = card_lines(&written);
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Runs",
+                "Keeps true",
+                "May reach",
+                "May use",
+                "Asks you first",
+                "While a decision is open",
+                "Not covered",
+                "Still to prove",
+                "Needs ops",
+                "Runs on",
+                "Measured",
+                "Refused hosts",
+            ]
+        );
+        assert_eq!(
+            rows[8].value,
+            "workload growth/release-notes added: authority.team is ask"
+        );
+        assert_eq!(rows[9].value, "AX task · Agent Substrate · gVisor");
     }
 
     /// The end of the trial's log, which the agent can write to, goes into

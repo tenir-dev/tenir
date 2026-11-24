@@ -1657,18 +1657,31 @@ where
             else {
                 continue;
             };
-            let drafted = match record.charters.get(&self.cluster) {
-                Some(charter) => self
-                    .host
-                    .comments(&status.change)
-                    .await
-                    .is_ok_and(|comments| declare::marked(&comments, charter, draft::DRAFTED)),
-                None => false,
+            // Tenir's card on the pull request, once it has drafted it.
+            let card = match record.charters.get(&self.cluster) {
+                Some(charter) => {
+                    self.host
+                        .comments(&status.change)
+                        .await
+                        .ok()
+                        .and_then(|comments| {
+                            comments
+                                .iter()
+                                .rev()
+                                .find(|c| {
+                                    charter.bot.matches(&c.author)
+                                        && c.body.contains(draft::DRAFTED)
+                                })
+                                .map(|c| draft::card_lines(&c.body))
+                        })
+                }
+                None => None,
             };
             open.push(state::OpenWorkload {
                 workload,
                 change: status.change.number,
-                drafted,
+                drafted: card.is_some(),
+                card: card.unwrap_or_default(),
             });
         }
         let mut runs = match (&self.run_checks, record.platforms.get(&self.cluster)) {

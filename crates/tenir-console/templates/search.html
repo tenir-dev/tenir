@@ -1,0 +1,38 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% import "macros.html" as show %}
+{% block main %}
+<h1>Search{% if asked %} · “{{ query }}”{% endif %}</h1>
+{%- if not asked %}
+<p>Type words above: names, teams, states and their reasons, decisions' questions, and changelog titles.</p>
+{%- elif said %}
+<p role="status">{{ said }}</p>
+{%- else %}
+<p role="status">{{ count }} found</p>
+{%- if workloads %}
+<h2>Workloads</h2>
+<ul class="items">
+  {%- for f in workloads %}
+  <li><a class="name" href="{{ f.href }}">{{ show.pieces(f.name) }}</a> <span class="state">{{ show.pieces(f.state) }}</span> <span class="reason">{{ show.pieces(f.words) }}</span></li>
+  {%- endfor %}
+</ul>
+{%- endif %}
+{%- if decisions %}
+<h2>Decisions</h2>
+<ul class="items">
+  {%- for f in decisions %}
+  <li><a class="name" href="{{ f.href }}">{{ show.pieces(f.name) }}</a> <span class="muted">{{ show.pieces(f.state) }}</span></li>
+  {%- endfor %}
+</ul>
+{%- endif %}
+{%- if changelog %}
+<h2>Changelog</h2>
+<ul class="items">
+  {%- for f in changelog %}
+  <li><a class="name" href="{{ f.href }}">{{ show.pieces(f.name) }}</a> <span class="muted">{{ show.pieces(f.state) }}</span></li>
+  {%- endfor %}
+</ul>
+{%- endif %}
+{%- endif %}
+{% endblock %}

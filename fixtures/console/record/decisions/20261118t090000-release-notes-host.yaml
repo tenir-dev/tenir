@@ -1,0 +1,18 @@
+# A decision for ops about a new host, answered.
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: ops
+cause: reach/growth/release-notes/hosts.example.com
+about: growth/release-notes
+question: release-notes calls hosts.example.com, which growth's reach does not list.
+options:
+  - id: allow-host
+    summary: Add hosts.example.com to growth's reach.
+    cost: Every growth workload may reach it.
+  - id: refuse
+    summary: Keep the reach as it is.
+    cost: The run keeps failing at the refused call.
+fallback: Runs continue, and calls to hosts.example.com are refused.
+openedAt: 2026-11-20T07:00:03Z
+answer: { option: refuse, by: avery, at: 2026-11-20T09:12:00Z }

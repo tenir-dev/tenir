@@ -1,0 +1,45 @@
+---
+source: crates/tenir-console/tests/pages.rs
+expression: read
+---
+Skip to the page
+lab, home
+keeper looked [a moment] ago
+avery Sign out
+Home
+Platform
+Decisions (2) wait for you
+Changelog
+Search workloads, decisions and the changelog Search Ask
+Platform · lab
+Tenir on this cluster
+Tenir has nothing to do right now.
+Waiting for ops
+claims/intake is unmet · Its 06:30 run ended out of memory.
+Decision for ops: intake needs 3Gi per run, and claims has 2Gi of its 4Gi left. Raise claims' share? answer
+A change waits for approval · #16 Place growth/weekly-digest on lab · waits for approval from ops (avery): authority.team is ask approve
+Changes on their way
+Build the sandbox platform platform-install · for growth/release-notes · after its step namespaces, which passed
+Components
+| Name | Version | Why
+| agent-substrate | v1.0.0 | Tasks run in gVisor sandboxes on Agent Substrate.
+| ax | 28c414720e32 | Tasks are AX tasks.
+pinned at 28c414720e32 until 2026-12-31
+changing: upgrade to c6299c34b8fc, at its step server
+Held back by the charter's pins
+ax stays at 68877621f9e2 by the charter's pin until 2027-01-31
+The charter
+May run | task in gvisor
+Allocations | claims: 2 CPU, 4Gi memory, 1 at once; draft: 1 CPU, 2Gi memory, 1 at once, for 72h; growth: 4 CPU, 8Gi memory, 3 at once
+May reach | growth: credential growth-openai, api.github.com
+Must reuse | registry: ghcr.io/acme/agents
+Tenir alone | workload-same-version, platform-patch
+Ask ops first | platform-upgrade, platform-install, platform-swap, platform-remove, reach, allocation, team
+Never | nothing
+Tenir | active as tenir[bot]
+Console | at https://tenir.example.com; people look, ask and ask for things there, and act in their own name elsewhere
+Change it in Git: the charter's file on GitHub.
+Allocations
+| Team | Its share | What its workloads use
+| claims | 2 CPU, 4Gi memory, 1 at once | 1 CPU, 2Gi memory, 1 at once, by its workloads at their most
+| growth | 4 CPU, 8Gi memory, 3 at once | 1500m CPU, 3Gi memory, 2 at once, by its workloads at their most

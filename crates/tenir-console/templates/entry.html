@@ -1,0 +1,52 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% block main %}
+{%- if not read %}
+<h1>Changelog entry</h1>
+{%- elif not found %}
+<h1>Changelog entry</h1>
+<p>The changelog of this cluster has no such entry. <a href="/changelog">The changelog</a> lists them all.</p>
+{%- else %}
+<h1>{{ line.title }}</h1>
+<p><span class="state">{{ line.outcome }}</span> <span class="muted">{{ line.class }}{% if line.workloads %} · {{ line.workloads }}{% endif %} · opened {{ line.when }}</span></p>
+<section aria-labelledby="why-title">
+  <h2 id="why-title">Why</h2>
+  <p>{{ reason }}</p>
+  <p>The charter's rule that allowed it: <span class="mono">{{ rule }}</span></p>
+</section>
+<section aria-labelledby="steps-title" data-part="steps">
+  <h2 id="steps-title">Steps</h2>
+  <ol class="items">
+    {%- for s in steps %}
+    <li>
+      <div class="item-head"><span class="name">{{ s.id }}</span> <span>{{ s.summary }}</span> <span class="state">{{ s.result }}</span>{% if s.change %} <a href="{{ s.change.href }}">{{ s.change.label }}</a>{% endif %}</div>
+      {%- if s.checks %}
+      <ul>
+        {%- for c in s.checks %}
+        <li>{{ c.name }}: {{ c.result }}, {{ c.when }}<br><span class="muted">{{ c.evidence }}</span></li>
+        {%- endfor %}
+      </ul>
+      {%- endif %}
+    </li>
+    {%- endfor %}
+  </ol>
+</section>
+{%- if approvals %}
+<section aria-labelledby="approvals-title">
+  <h2 id="approvals-title">Approvals</h2>
+  <ul class="items">
+    {%- for a in approvals %}
+    <li>{{ a }}</li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
+{%- if pulls %}
+<section aria-labelledby="pulls-title">
+  <h2 id="pulls-title">Pull requests</h2>
+  <p>{% for p in pulls %}<a href="{{ p.href }}">{{ p.label }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+</section>
+{%- endif %}
+{%- endif %}
+{% endblock %}

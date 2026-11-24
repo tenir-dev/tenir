@@ -16,7 +16,7 @@
 {%- if shell %}
 <header class="top">
   <div class="bar">
-    <a class="cluster" href="/" aria-label="{{ shell.cluster }}, home">{{ shell.cluster }}</a>
+    <a class="cluster" href="/"><svg viewBox="0 0 64 64" fill="currentColor" aria-hidden="true" focusable="false"><path d="M12 0H52A12 12 0 0 1 64 12V16H40V44H24V16H0V12A12 12 0 0 1 12 0Z"/><path d="M0 20H20V48H44V20H64V52A12 12 0 0 1 52 64H12A12 12 0 0 1 0 52Z"/></svg>{{ shell.cluster }}<span class="visually-hidden">, home</span></a>
     <p class="looked" data-part="looked">{{ shell.looked }}</p>
     <div class="account">
       <span class="who">{{ shell.login }}</span>

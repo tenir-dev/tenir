@@ -1,9 +1,46 @@
 {#- Copyright The Tenir Authors
     SPDX-License-Identifier: Apache-2.0 -#}
 {% extends "base.html" %}
+{% import "macros.html" as show %}
 {% block main %}
 <h1 class="visually-hidden">Home</h1>
+{%- if read %}
+<section aria-label="What waits" data-part="mine">
+  {%- if mine %}
+  <h2>Waiting for you</h2>
+  <ul class="items">
+    {%- for line in mine %}
+    <li>{{ show.matter(line) }}</li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+  {%- if others %}
+  <p>{{ others }}. <a href="/decisions">decisions</a></p>
+  {%- elif nothing_waits %}
+  <p>Nothing waits for anyone.</p>
+  {%- endif %}
+</section>
+<section aria-labelledby="workloads-title" data-part="workloads">
+  <h2 id="workloads-title">Workloads</h2>
+  {%- if empty %}
+  <p>{{ empty }}</p>
+  {%- endif %}
+  {%- for team in teams %}
+  <h3>{{ team.team }}{% if team.mine %}<span class="visually-hidden">, your team</span>{% endif %}</h3>
+  <ul class="items">
+    {%- for w in team.workloads %}
+    <li>
+      <div class="item-head"><a class="name" href="{{ w.href }}">{{ w.name }}</a> {{ show.state(w.state, w.because) }}</div>
+      {%- for more in w.more %}
+      <p class="item-body muted">{{ more }}</p>
+      {%- endfor %}
+    </li>
+    {%- endfor %}
+  </ul>
+  {%- endfor %}
+</section>
 {%- if tenir %}
-<p class="tenir" data-part="tenir">{{ tenir }}</p>
+<p class="tenir" data-part="tenir">{{ tenir.text }} <a href="/platform">platform</a></p>
+{%- endif %}
 {%- endif %}
 {% endblock %}

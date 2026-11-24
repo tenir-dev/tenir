@@ -19,7 +19,22 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("sign-in.html", include_str!("../templates/sign-in.html")),
     ("refused.html", include_str!("../templates/refused.html")),
     ("continue.html", include_str!("../templates/continue.html")),
+    ("macros.html", include_str!("../templates/macros.html")),
     ("home.html", include_str!("../templates/home.html")),
+    ("workload.html", include_str!("../templates/workload.html")),
+    ("log.html", include_str!("../templates/log.html")),
+    ("platform.html", include_str!("../templates/platform.html")),
+    (
+        "decisions.html",
+        include_str!("../templates/decisions.html"),
+    ),
+    ("decision.html", include_str!("../templates/decision.html")),
+    (
+        "changelog.html",
+        include_str!("../templates/changelog.html"),
+    ),
+    ("entry.html", include_str!("../templates/entry.html")),
+    ("search.html", include_str!("../templates/search.html")),
     (
         "not-found.html",
         include_str!("../templates/not-found.html"),

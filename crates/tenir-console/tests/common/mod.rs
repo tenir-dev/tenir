@@ -7,6 +7,8 @@
 // Each test binary uses only part of this module.
 #![allow(dead_code)]
 
+pub mod standin;
+
 use std::sync::Arc;
 
 use axum::Router;
@@ -36,7 +38,8 @@ pub fn charter() -> String {
 
 pub struct World {
     pub github: MockServer,
-    pub keeper: MockServer,
+    /// The keeper, when it is a mock rather than the stand-in.
+    pub keeper: Option<MockServer>,
     pub console: Arc<Console>,
     pub app: Router,
 }
@@ -145,10 +148,93 @@ pub async fn world_with(rendered: bool, read: bool) -> World {
     );
     World {
         github,
-        keeper: keeper_server,
+        keeper: Some(keeper_server),
         app: router(console.clone()),
         console,
     }
+}
+
+/// A console in front of the keeper at `keeper`, such as the stand-in.
+pub async fn world_at(keeper: &str, act_for_people: bool) -> World {
+    let github = MockServer::start().await;
+    let config = config(&github.uri(), keeper, act_for_people);
+    let console = Console::with(
+        config.clone(),
+        Keeper::new(reqwest::Client::new(), keeper, config.keeper_token.clone())
+            .patient(std::time::Duration::from_secs(2)),
+    );
+    World {
+        github,
+        keeper: None,
+        app: router(console.clone()),
+        console,
+    }
+}
+
+/// The page as a person reads it, one block to a line: headings, items,
+/// table rows and paragraphs. A chart reads as `[chart]`: what it draws is
+/// checked on its own.
+pub fn reading(html: &str) -> String {
+    let body = html.split("<body").nth(1).unwrap_or(html);
+    let mut body = body
+        .split_once('>')
+        .map_or(body, |(_, rest)| rest)
+        .to_owned();
+    while let (Some(a), Some(b)) = (body.find("<svg"), body.find("</svg>")) {
+        if b < a {
+            break;
+        }
+        let drawing = &body[a..b];
+        let stands = if drawing.contains("role=\"img\"") {
+            "[chart]"
+        } else {
+            ""
+        };
+        body.replace_range(a..b + "</svg>".len(), stands);
+    }
+    let mut out = String::new();
+    let mut tag = String::new();
+    let mut inside = false;
+    for c in body.chars() {
+        match c {
+            '<' => {
+                inside = true;
+                tag.clear();
+            }
+            '>' if inside => {
+                inside = false;
+                let name: String = tag
+                    .trim_start_matches('/')
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                let closing = tag.starts_with('/');
+                match name.as_str() {
+                    "tr" | "dt" if !closing => out.push('\n'),
+                    "dd" | "td" | "th" if !closing => out.push_str(" | "),
+                    "tr" | "dt" | "dd" | "td" | "th" => {}
+                    "h1" | "h2" | "h3" | "p" | "li" | "section" | "figure" | "figcaption"
+                    | "header" | "nav" | "article" | "summary" | "pre" | "br" | "caption" => {
+                        out.push('\n')
+                    }
+                    "a" | "span" | "mark" | "code" | "strong" | "em" | "b" | "i" | "time" => {}
+                    _ => out.push(' '),
+                }
+            }
+            _ if inside => tag.push(c),
+            // The markup's own line breaks are no breaks a person reads.
+            '\n' | '\r' | '\t' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    decoded(&out)
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty() && l != "|")
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// An answer, read whole.

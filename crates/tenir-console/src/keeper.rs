@@ -104,17 +104,17 @@ pub struct Component {
     pub changing: Option<String>,
 }
 
-/// An open decision, in either of its forms.
+/// An open decision, in either of its forms, as the keeper writes it: the
+/// form in camel case, its fields as they are named.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "form")]
 pub enum DecisionItem {
-    #[serde(rename_all = "camelCase")]
     Change {
         change: u64,
         title: String,
+        #[serde(alias = "waitsFor")]
         waits_for: String,
     },
-    #[serde(rename_all = "camelCase")]
     Choice {
         id: String,
         owner: String,
@@ -123,7 +123,7 @@ pub enum DecisionItem {
         options: Vec<String>,
         #[serde(default)]
         fallback: String,
-        #[serde(default)]
+        #[serde(default, alias = "openedAt")]
         opened_at: String,
     },
 }
@@ -463,8 +463,8 @@ mod tests {
                 "at": "2026-11-24T07:00:31Z",
                 "workloads": [{ "workload": "growth/notes", "state": "kept", "because": "its scenarios passed" }],
                 "decisions": [
-                    { "form": "change", "change": 16, "title": "Place growth/x on lab", "waitsFor": "approval from ops (avery)" },
-                    { "form": "choice", "id": "d1", "owner": "ops", "question": "Raise it?", "options": [], "fallback": "Runs continue.", "openedAt": "2026-11-20T07:00:03Z" },
+                    { "form": "change", "change": 16, "title": "Place growth/x on lab", "waits_for": "approval from ops (avery)" },
+                    { "form": "choice", "id": "d1", "owner": "ops", "question": "Raise it?", "options": [], "fallback": "Runs continue.", "opened_at": "2026-11-20T07:00:03Z" },
                 ],
                 "somethingNew": true,
             })))

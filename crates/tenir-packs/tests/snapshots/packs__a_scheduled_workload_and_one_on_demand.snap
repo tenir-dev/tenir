@@ -364,7 +364,7 @@ metadata:
   namespace: tenir-runs-growth
 spec:
   concurrencyPolicy: Forbid
-  failedJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 25
   jobTemplate:
     metadata:
       labels:
@@ -435,10 +435,10 @@ spec:
           - configMap:
               name: release-notes-fc069ef709
             name: task
-      ttlSecondsAfterFinished: 604800
+      ttlSecondsAfterFinished: 2592000
   schedule: 0 7 * * 1-5
   startingDeadlineSeconds: 300
-  successfulJobsHistoryLimit: 5
+  successfulJobsHistoryLimit: 25
   suspend: false
   timeZone: Etc/UTC
 === platform/lab/apps/growth/triage.yaml
@@ -482,7 +482,7 @@ metadata:
   namespace: tenir-runs-growth
 spec:
   concurrencyPolicy: Forbid
-  failedJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 25
   jobTemplate:
     metadata:
       labels:
@@ -553,10 +553,10 @@ spec:
           - configMap:
               name: triage-3f6baa8f9a
             name: task
-      ttlSecondsAfterFinished: 604800
+      ttlSecondsAfterFinished: 2592000
   schedule: 0 0 1 1 *
   startingDeadlineSeconds: 300
-  successfulJobsHistoryLimit: 5
+  successfulJobsHistoryLimit: 25
   suspend: true
   timeZone: Etc/UTC
 === platform/lab/ax/gateways/growth-release-notes.yaml

@@ -3749,8 +3749,10 @@ version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "insta",
  "jiff 1.0.2",
  "minijinja",
+ "regex",
  "reqwest 0.13.5",
  "ring",
  "serde",
@@ -3759,6 +3761,7 @@ dependencies = [
  "tenir-chat",
  "tenir-keeper",
  "tenir-record",
+ "tenir-secrets",
  "thiserror",
  "tokio",
  "tower",
@@ -3871,6 +3874,7 @@ dependencies = [
 name = "tenir-record"
 version = "0.5.0"
 dependencies = [
+ "chrono",
  "croner",
  "jiff 1.0.2",
  "regex",

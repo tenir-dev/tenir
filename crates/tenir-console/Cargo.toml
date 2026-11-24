@@ -29,6 +29,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "time"] }
 
 [dev-dependencies]
+insta.workspace = true
+tenir-secrets.workspace = true
+regex.workspace = true
 tenir-keeper.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { workspace = true, features = ["util"] }

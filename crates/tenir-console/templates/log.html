@@ -1,0 +1,11 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% block main %}
+<h1>The log of {{ run }}</h1>
+<p><a href="/workloads/{{ workload }}">{{ workload }}</a></p>
+<p>{{ said }}</p>
+{%- if log %}
+<pre>{{ log }}</pre>
+{%- endif %}
+{% endblock %}

@@ -132,20 +132,34 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
             workload: w("new"),
             change: 7,
             drafted: false,
+            card: Vec::new(),
         },
         OpenWorkload {
             workload: w("drafted"),
             change: 8,
             drafted: true,
+            card: vec![tenir_keeper::state::CardLine {
+                label: "Runs on".into(),
+                value: "AX task · Agent Substrate · gVisor".into(),
+            }],
         },
         // A new version of a kept workload, still open.
         OpenWorkload {
             workload: w("kept"),
             change: 9,
             drafted: true,
+            card: Vec::new(),
         },
     ];
     let views = workload_views(&record, &lab, &open, &[]);
+    let drafted = views
+        .iter()
+        .find(|v| v.workload == "growth/drafted")
+        .unwrap();
+    assert_eq!(
+        drafted.card[0].label, "Runs on",
+        "the card Tenir posted on its pull request"
+    );
     let table: Vec<(&str, WorkloadState, &str)> = views
         .iter()
         .map(|v| (v.workload.as_str(), v.state, v.because.as_str()))

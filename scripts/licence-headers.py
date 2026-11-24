@@ -43,6 +43,7 @@ NOT_SOURCE = [
     "fixtures/packs/*",
     "fixtures/render/*",
     "fixtures/secrets/*",
+    "fixtures/console/*",
     "crates/*/tests/fixtures/*",
     "crates/tenir/assets/*",
     "schemas/*",
