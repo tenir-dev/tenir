@@ -49,6 +49,6 @@ TENIR_SUITE_KEEP=1 suite/run.sh         # every scenario, keeping the cluster af
 
 The suite creates a kind cluster with Agent Substrate's own setup at the version the Agent Substrate pack pins, runs a Git server in it for Argo CD to read, builds Tenir's image from the checkout and pushes it to the kind registry. Each scenario then starts from a record, drives the keeper tick by tick, approves what the charter says a person must approve, and checks the cluster and the record at the end.
 
-Requirements: Docker with at least 8 GiB of memory, kind and kubectl. A full run takes a few hours. The `suite` workflow runs chosen scenarios on GitHub's runners on demand.
+Requirements: Docker with at least 8 GiB of memory, kind and kubectl. A full run takes about an hour and a half. The `suite` workflow runs chosen scenarios on GitHub's runners on demand.
 
 Each scenario's file in [`suite/src/scenarios/`](../../suite/src/scenarios/) opens with what it proves. A scenario that drives the keeper also checks which changes waited for a person's approval, against what the charter says should.

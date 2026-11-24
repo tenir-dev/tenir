@@ -115,7 +115,7 @@ Tests marked `#[ignore]` need a cluster or a live service. Each says in its comm
 
 ### The end-to-end suite
 
-The suite runs Tenir's keeper against a real kind cluster with Agent Substrate, AX and Argo CD, and drives it through pull requests on a local Git server. Each scenario builds what it needs from scratch, so a full run takes a few hours; run the scenarios your change touches.
+The suite runs Tenir's keeper against a real kind cluster with Agent Substrate, AX and Argo CD, and drives it through pull requests on a local Git server. Each scenario builds what it needs from scratch, so a full run takes about an hour and a half; run the scenarios your change touches.
 
 ```bash
 suite/run.sh first-task                 # one scenario, on a cluster it creates and removes
