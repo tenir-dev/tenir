@@ -52,6 +52,9 @@
 <main id="main" tabindex="-1">
 {% block main %}{% endblock %}
 </main>
+{%- if shell and shell.panel %}
+{% include "ask-panel.html" %}
+{%- endif %}
 <div id="announce" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
 </body>
 </html>

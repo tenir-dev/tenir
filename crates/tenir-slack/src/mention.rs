@@ -242,6 +242,7 @@ impl Mentions {
             cluster: cluster.to_owned(),
             thread: lines,
             cut: thread.cut,
+            page: None,
         }
     }
 }

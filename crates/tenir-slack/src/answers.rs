@@ -87,7 +87,12 @@ impl Answers for Agent {
                 .await
                 .map_err(|e| format!("the agent could not be reached: {}", e.without_url()))?;
             if !answer.status().is_success() {
-                return Err(format!("the agent answered {}", answer.status()));
+                let status = answer.status();
+                let body = answer.text().await.unwrap_or_default();
+                return Err(serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| format!("the agent answered {status}")));
             }
             // One JSON value on each line: progress, then the answer.
             let mut pending = Vec::new();
@@ -136,6 +141,7 @@ mod tests {
                 text: "@tenir-dev why does it wait?".into(),
             }],
             cut: false,
+            page: None,
         }
     }
 

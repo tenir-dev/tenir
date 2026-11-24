@@ -187,6 +187,10 @@ pub struct Shell {
     pub waiting: usize,
     pub query: String,
     pub ask: String,
+    /// The page's own path, which a question is asked from.
+    pub path: String,
+    /// Whether the ask panel goes beside the page.
+    pub panel: bool,
     pub silent: Option<Silent>,
 }
 
@@ -240,8 +244,22 @@ impl Shell {
             waiting,
             query: String::new(),
             ask: format!("/ask?from={}", crate::signin::encoded(page_path(page))),
+            path: page_path(page).to_owned(),
+            panel: page != "ask",
             silent,
         }
+    }
+}
+
+impl Shell {
+    /// The shell of the page at `path`, which a question is asked from.
+    #[must_use]
+    pub fn at(mut self, path: &str) -> Self {
+        if let Some(path) = crate::signin::local(path) {
+            self.ask = format!("/ask?from={}", crate::signin::encoded(&path));
+            self.path = path;
+        }
+        self
     }
 }
 

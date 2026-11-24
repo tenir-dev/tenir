@@ -1,0 +1,11 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- The ask box's form, in the panel and on its own page. -#}
+<form class="ask-form" method="post" action="/ask">
+  <input type="hidden" name="form" value="{{ shell.form }}">
+  <input type="hidden" name="from" value="{{ from }}">
+  <input type="hidden" name="exchange" value="{{ exchange }}">
+  <label for="{{ id }}">Your question</label>
+  <textarea id="{{ id }}" name="question" rows="3" required maxlength="2000"></textarea>
+  <div class="actions"><button type="submit">Ask</button></div>
+</form>
