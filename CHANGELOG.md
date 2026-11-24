@@ -28,6 +28,7 @@ A record from 0.5 needs no change: the charter's `console` entry is new and opti
 
 - In Slack, someone who has not connected GitHub yet and clicks a button again before they have gets what they clicked last, not what they clicked first. Tenir names what it will do in its message to connect, and says when a later click replaces an earlier one. What it tells that person alone now appears beside the message they clicked rather than in its thread, which Slack shows only once its replies are opened. Before, the first click was kept, later ones were refused with "Finish connecting GitHub first", and a wrong answer clicked first was the one given.
 - A new version that Tenir prepares for someone in Slack or the console replaces the workload's whole image, also where the image stands on the line after its key, as Tenir writes a long reference pinned by digest. Before, the old reference stayed on that line, and the workload file no longer read.
+- The keeper reads a declared image where `tenir install --registry-endpoint` says pods reach its registry, as its wrap Jobs already did, and pins the image's digest from there under the registry's own name. Before, it read the image at the registry's own name, which a pod on kind cannot reach for `localhost:5001`. On a cluster without a platform, or with a charter that names no registry, the draft then had no inspection and no pinned digest, and the gate refused the declaration.
 
 ## [0.5.0] - 2026-11-24
 

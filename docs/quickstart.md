@@ -5,7 +5,7 @@ This page takes you from an empty kind cluster on your own machine to an agent t
 > **Before you start: what works today.** This page does not work end to end yet:
 >
 > - On a fresh cluster, the keeper that step 6 installs does not start.
-> - Steps 9 and 11 meet two more faults of the keeper inside the cluster.
+> - Steps 9 and 11 meet one more fault of the keeper inside the cluster.
 >
 > Each of those steps says what fails and why. Tenir's own suite runs every stage on a kind cluster, and all of its scenarios passed in one run on release 0.5.0. But the suite runs the keeper in its own process, not inside the cluster as this page installs it. [What this quickstart does not show](#what-this-quickstart-does-not-show) lists the other gaps.
 
@@ -223,10 +223,7 @@ tenir declare localhost:5001/acme/echo:1.0 --team growth
 
 The keeper picks the declaration up and drafts the rest of the file in the same pull request: the image pinned by digest, a finish time, an allocation, and the scenario the image's labels propose. On a cluster that has no platform yet, there is nowhere to try the image, so the draft rests on reading it alone, and the allocation is the charter's `draft` one. Read the draft in the pull request and change what you want.
 
-> **Does not work yet.** Even once the keeper runs, it fails here in two ways:
->
-> - **It cannot read the image.** The keeper inspects the image at the reference as declared, `localhost:5001/acme/echo:1.0`. It ignores the `--registry-endpoint` that step 6 gave it, so inside the cluster it cannot read the image. It never pins the digest, and the gate refuses the declaration.
-> - **It runs out of memory.** The keeper's memory limit is 512 MiB, and it has been stopped for lack of memory while drafting a declaration.
+> **Does not work yet.** Even once the keeper runs, it can run out of memory here. Its memory limit is 512 MiB, and it has been stopped for lack of memory while drafting a declaration.
 
 ## 10. Accept it
 

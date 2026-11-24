@@ -282,10 +282,10 @@ async fn wraps_a_static_agent_and_a_python_image() {
         .expect("the check, for the wrapped image's own architecture");
         assert!(own.holds(), "{name}: {:?}", own.differences);
 
-        let original = inspect(&image, "arm64", &CredentialSource::None)
+        let original = inspect(&image, "arm64", &CredentialSource::None, &[])
             .await
             .expect("the original");
-        let wrapped = inspect(&first.wrapped, "arm64", &CredentialSource::None)
+        let wrapped = inspect(&first.wrapped, "arm64", &CredentialSource::None, &[])
             .await
             .expect("the wrapped image");
         assert_eq!(
@@ -405,7 +405,7 @@ async fn a_registry_reached_at_an_endpoint() {
     .expect("the check");
     assert!(report.holds(), "{:?}", report.differences);
     let at = wrapped.wrapped.replacen("wrap.test:5001", &registry, 1);
-    let found = inspect(&at, "arm64", &CredentialSource::None)
+    let found = inspect(&at, "arm64", &CredentialSource::None, &[])
         .await
         .expect("the wrapped image, at the registry's own address");
     assert_eq!(found.digest, wrapped.digest);

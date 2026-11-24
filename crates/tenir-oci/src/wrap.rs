@@ -225,13 +225,21 @@ fn client(
 ) -> Result<(Client, RegistryAuth, Reference), WrapError> {
     let (_, auth) = registry::credentials(credentials, name.resolve_registry());
     let auth = auth.unwrap_or(RegistryAuth::Anonymous);
-    let Some(endpoint) = endpoints.iter().find(|e| e.registry == name.registry()) else {
+    let Some((client, at)) = at_endpoint(name, endpoints) else {
         return Ok((
             registry::client_for(name.resolve_registry()),
             auth,
             name.clone(),
         ));
     };
+    Ok((client, auth, parse(&at)?))
+}
+
+/// Where `name` is read when `endpoints` names its registry: a client for
+/// the endpoint's host, and `name` at that host. `None` when the registry
+/// is reached at its own name.
+pub(crate) fn at_endpoint(name: &Reference, endpoints: &[Endpoint]) -> Option<(Client, String)> {
+    let endpoint = endpoints.iter().find(|e| e.registry == name.registry())?;
     let mut at = format!("{}/{}", endpoint.host, name.repository());
     if let Some(tag) = name.tag() {
         at.push(':');
@@ -241,10 +249,9 @@ fn client(
         at.push('@');
         at.push_str(digest);
     }
-    Ok((
+    Some((
         registry::client_with(&endpoint.host, endpoint.plain_http),
-        auth,
-        parse(&at)?,
+        at,
     ))
 }
 

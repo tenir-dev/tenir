@@ -54,7 +54,8 @@ pub struct TrialSettings {
     /// The Secret, of type `kubernetes.io/dockerconfigjson`, with the
     /// credential that pushes to the charter's registry.
     pub registry_secret: String,
-    /// Where pods reach a registry elsewhere than at its name, as in kind.
+    /// Where the keeper and its pods reach a registry elsewhere than at its
+    /// name, as in kind.
     pub endpoints: Vec<Endpoint>,
     /// AX's address for the keeper's own calls.
     pub ax: String,
@@ -270,8 +271,13 @@ impl ClusterTrials {
         let mut notes = vec![note];
         let inspection = match self.architecture().await {
             Ok(architecture) => {
-                match tenir_oci::inspect(&declaration.image, &architecture, &CredentialSource::None)
-                    .await
+                match tenir_oci::inspect(
+                    &declaration.image,
+                    &architecture,
+                    &CredentialSource::None,
+                    &self.settings.endpoints,
+                )
+                .await
                 {
                     Ok(inspection) => Some(inspection),
                     Err(e) => {
