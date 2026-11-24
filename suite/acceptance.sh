@@ -101,12 +101,25 @@ loaded="$(crane digest "localhost:5001/tenir/tenir:${version}")"
 export TENIR_SUITE_IMAGE="localhost:5001/tenir/tenir@${loaded}"
 echo "the release's image: ${TENIR_SUITE_IMAGE}"
 
-# One scenario, into its own log.
+# One scenario, into its own log. Each line of the log starts with the time
+# it was printed, and the result says how long the scenario took, so that
+# the run shows where its time goes.
+stamp() {
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    printf '%s %s\n' "$(date -u +%H:%M:%S)" "${line}"
+  done
+}
+took() {
+  local seconds=$(($(date +%s) - $1))
+  printf '%dm%02ds' $((seconds / 60)) $((seconds % 60))
+}
 scenario() {
-  if "${tenir_suite}" "$1" > "${logs}/$1.log" 2>&1; then
-    echo "PASS $1"
+  local began
+  began="$(date +%s)"
+  if "${tenir_suite}" "$1" 2>&1 | stamp > "${logs}/$1.log"; then
+    echo "PASS $1 in $(took "${began}")"
   else
-    echo "FAIL $1: $(tail -1 "${logs}/$1.log")"
+    echo "FAIL $1 in $(took "${began}"): $(tail -1 "${logs}/$1.log")"
     status=1
   fi
 }
