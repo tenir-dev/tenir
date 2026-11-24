@@ -10,11 +10,12 @@ Home
 Platform
 Decisions (2) wait for you
 Changelog
+Search
 Search workloads, decisions and the changelog Search Ask
 Decisions
 Open
 #16 Place growth/weekly-digest on lab · waits for you
-A change that waits for approval: waits for approval from ops (avery): authority.team is ask
+A change that waits for approval from ops (avery): a new team
 Until it is approved, Tenir changes nothing it holds.
 intake needs 3Gi per run, and claims has 2Gi of its 4Gi left. Raise claims' share? · waits for you
 For ops · opened Sat 21 Nov, 07:12 UTC · about claims/intake
@@ -31,4 +32,6 @@ nosy calls example.com, which growth's reach does not list. Ops can add it to th
 For ops · withdrawn Mon 23 Nov, 13:56 UTC
 Tenir withdrew it: The run nosy-dkrkx of growth/nosy was not refused a host.
 Ask Tenir
-Close Your question Ask
+Close
+About the decisions. Tenir answers from what it keeps: runs and their logs, decisions, the charter and the changelog.
+Your question Ask

@@ -24,12 +24,15 @@ ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tenir-api.workspace = true
 tenir-chat.workspace = true
+tenir-githost.workspace = true
 tenir-record.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "time"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 insta.workspace = true
 tenir-secrets.workspace = true
 regex.workspace = true

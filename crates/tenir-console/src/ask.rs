@@ -306,6 +306,8 @@ struct Page {
     title: &'static str,
     shell: Shell,
     from: String,
+    /// The box's first line: what a question from that page is about.
+    about: String,
     turns: Vec<Turn>,
     exchange: String,
     no_model: bool,
@@ -340,12 +342,14 @@ pub async fn page(
         return no_session(&console, &method, &headers, &uri);
     };
     let looked = Looked::read(&console).await;
+    let from = page_of(&from.from);
     console.views.ok(
         "ask.html",
         &Page {
             title: "Ask Tenir",
             shell: Shell::new(&console, &reader, "ask", &looked),
-            from: page_of(&from.from),
+            about: crate::pages::about(&from, &console.config.cluster),
+            from,
             turns: Vec::new(),
             exchange: "[]".into(),
             no_model: console.agent.is_none(),
@@ -498,6 +502,7 @@ async fn answered_page(
         &Page {
             title: "Ask Tenir",
             shell: Shell::new(console, reader, "ask", &looked),
+            about: crate::pages::about(from, &console.config.cluster),
             from: from.to_owned(),
             turns,
             exchange: serde_json::to_string(&thread).unwrap_or_else(|_| "[]".into()),

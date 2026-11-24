@@ -97,6 +97,8 @@ pub struct Found {
     pub name: Vec<Piece>,
     pub state: Vec<Piece>,
     pub words: Vec<Piece>,
+    /// A workload that is kept, whose state the brand's green marks.
+    pub kept: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -179,6 +181,7 @@ pub async fn page(
                 name: marked(&w.workload, &words),
                 state: marked(&w.state, &words),
                 words: marked(&w.because, &words),
+                kept: w.state == "kept",
             });
         }
     }
@@ -216,6 +219,7 @@ pub async fn page(
                     name: marked(&d.question, &words),
                     state: marked(&format!("{state} · {}", d.owner), &words),
                     words: Vec::new(),
+                    kept: false,
                 },
             )
         })
@@ -232,6 +236,7 @@ pub async fn page(
                     &words,
                 ),
                 words: Vec::new(),
+                kept: false,
             });
         }
     }

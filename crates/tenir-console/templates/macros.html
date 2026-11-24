@@ -8,11 +8,11 @@
 {% macro pieces(list) -%}
 {% for piece in list %}{% if piece.marked %}<mark>{{ piece.text }}</mark>{% else %}{{ piece.text }}{% endif %}{% endfor %}
 {%- endmacro %}
-{#- A matter, as the first lines of its Slack message, with its action. -#}
+{#- A matter, as the first lines of its Slack message, with its action. The
+    dot stays with the headline, so that no wrapped line starts with it. -#}
 {% macro matter(line) -%}
 <div class="item-head">
-  {%- if line.workload %}<a class="name" href="{{ line.workload }}">{{ line.headline }}</a>{% else %}<span class="name">{{ line.headline }}</span>{% endif %}
-  <span>· {{ line.what }}</span>
+  <span>{% if line.workload %}<a class="name" href="{{ line.workload }}">{{ line.headline }}</a>{% else %}<span class="name">{{ line.headline }}</span>{% endif %}&nbsp;· {{ line.what }}</span>
   {%- if line.action and not line.decision %} <a href="{{ line.action.href }}">{{ line.action.label }}</a>{% endif %}
 </div>
 {%- if line.decision %}

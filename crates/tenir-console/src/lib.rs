@@ -16,6 +16,7 @@
 //! page: the templates escape every value, and nothing they show from
 //! there can link, format or run.
 
+pub mod acts;
 pub mod ask;
 pub mod charts;
 pub mod keeper;

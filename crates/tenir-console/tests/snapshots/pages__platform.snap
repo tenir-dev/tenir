@@ -10,14 +10,16 @@ Home
 Platform
 Decisions (2) wait for you
 Changelog
+Search
 Search workloads, decisions and the changelog Search Ask
 Platform · lab
 Tenir on this cluster
 Tenir has nothing to do right now.
+Holding and releasing Tenir, and pinning a component, are done in your own name, which is off in this console: run tenir hold, tenir release or tenir pin, or change the charter in Git.
 Waiting for ops
 claims/intake is unmet · Its 06:30 run ended out of memory.
 Decision for ops: intake needs 3Gi per run, and claims has 2Gi of its 4Gi left. Raise claims' share? answer
-A change waits for approval · #16 Place growth/weekly-digest on lab · waits for approval from ops (avery): authority.team is ask approve
+A change waits for approval · #16 Place growth/weekly-digest on lab · a new team approve
 Changes on their way
 Build the sandbox platform platform-install · for growth/release-notes · after its step namespaces, which passed
 Components
@@ -44,4 +46,6 @@ Allocations
 | claims | 2 CPU, 4Gi memory, 1 at once | 1 CPU, 2Gi memory, 1 at once, by its workloads at their most
 | growth | 4 CPU, 8Gi memory, 3 at once | 1500m CPU, 3Gi memory, 2 at once, by its workloads at their most
 Ask Tenir
-Close Your question Ask
+Close
+About the platform. Tenir answers from what it keeps: runs and their logs, decisions, the charter and the changelog.
+Your question Ask

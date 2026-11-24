@@ -58,7 +58,7 @@ pub fn matter(matter: &Matter, act: bool) -> Message {
         draw.plain(&choice(matter, asked));
     }
     if let Some(waiting) = &matter.waiting {
-        draw.plain(&format!("{}\n{}", waiting.title, waiting.waits_for));
+        draw.plain(&words::waiting(waiting).join("\n"));
     }
     if let Some(ended) = &matter.ended {
         draw.plain(&ended.how);
@@ -537,7 +537,8 @@ mod tests {
             waiting: Some(Waiting {
                 change: 16,
                 title: "Place growth/weekly-digest on lab".into(),
-                waits_for: "It waits for approval from ops: authority.team is ask.".into(),
+                waits_for: "approval from ops (avery): authority.team is ask".into(),
+                kind: "a new team".into(),
             }),
             link: Some("https://github.com/example/record/pull/16".into()),
             ended: None,

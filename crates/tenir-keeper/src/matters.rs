@@ -135,6 +135,7 @@ pub fn seen(seen: &Seen<'_>) -> Vec<Matter> {
                 change: change.change.number,
                 title: change.title.clone(),
                 waits_for: waits_for.join("; "),
+                kind: crate::decisions::kinds(summary),
             }),
             link: seen.link(&format!("pull/{}", change.change.number)),
             ended: None,
@@ -880,6 +881,7 @@ mod tests {
             waiting.waits_for,
             "waits for approval from ops (a-login): authority.team is ask"
         );
+        assert_eq!(waiting.kind, "a new team", "its kind in words");
         assert_eq!(
             matter.link.as_deref(),
             Some("https://github.com/example/record/pull/16")

@@ -33,6 +33,7 @@
         <li><a href="/platform"{% if shell.page == "platform" %} aria-current="page"{% endif %}>Platform</a></li>
         <li><a href="/decisions"{% if shell.page == "decisions" %} aria-current="page"{% endif %} data-part="decisions-count">Decisions{% if shell.waiting %} ({{ shell.waiting }})<span class="visually-hidden"> wait for you</span>{% endif %}</a></li>
         <li><a href="/changelog"{% if shell.page == "changelog" %} aria-current="page"{% endif %}>Changelog</a></li>
+        <li class="nav-search"><a href="/search"{% if shell.page == "search" %} aria-current="page"{% endif %}>Search</a></li>
       </ul>
     </nav>
     <form class="search" role="search" aria-label="Search" method="get" action="/search">

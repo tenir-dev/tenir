@@ -20,6 +20,30 @@
   <p>Nothing waits for anyone.</p>
   {%- endif %}
 </section>
+{%- if shell.teams %}
+<section aria-labelledby="declare-title">
+  <h2 id="declare-title" class="visually-hidden">Declare a workload</h2>
+  {%- if shell.acts %}
+  <details>
+    <summary>Declare a workload</summary>
+    <form method="post" action="/act">
+      <input type="hidden" name="form" value="{{ shell.form }}">
+      <input type="hidden" name="nonce" value="{{ nonce() }}">
+      <input type="hidden" name="kind" value="declare">
+      <label for="declare-image">The image</label>
+      <input id="declare-image" name="image" type="text" required spellcheck="false" autocomplete="off">
+      <label for="declare-team">The team</label>
+      <select id="declare-team" name="team">{% for team in shell.teams %}<option>{{ team }}</option>{% endfor %}</select>
+      <label for="declare-name">Its name</label>
+      <input id="declare-name" name="name" type="text" required spellcheck="false" autocomplete="off">
+      <div class="actions"><button type="submit">Declare it in your own name</button></div>
+    </form>
+  </details>
+  {%- else %}
+  <p class="why-not">Declare a workload: that is done in your own name, which is off in this console. Run <code>tenir declare &lt;image&gt; --team {{ shell.teams[0] }}</code>, or ask ops to let people act in their own name here.</p>
+  {%- endif %}
+</section>
+{%- endif %}
 <section aria-labelledby="workloads-title" data-part="workloads">
   <h2 id="workloads-title">Workloads</h2>
   {%- if empty %}

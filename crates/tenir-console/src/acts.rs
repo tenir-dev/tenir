@@ -1,0 +1,985 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What people ask for in the console, carried out.
+//!
+//! Anyone signed in may ask for a run of an accepted workload, which the
+//! keeper starts, and for a change that Tenir prepares in its own name, as
+//! a pull request that the gate judges and a person the charter names
+//! approves. The page follows the pull request: opened, what the gate said,
+//! merged.
+//!
+//! Where the charter lets people act in their own name, and the person's
+//! GitHub sign-in is kept for it, the console opens what they ask for in
+//! their name, as the CLI would: their own pull request, their own review.
+//! The charter is asked first, so that an action it does not allow opens
+//! nothing. Answering a decision, holding Tenir and retiring a workload ask
+//! once more, because they are hard to take back.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Form;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use tenir_chat::Request;
+use tenir_githost::NewChange;
+use tenir_record::Snapshot;
+use tenir_record::values::{Login, Timestamp, WorkloadRef};
+
+use crate::keeper::KeeperError;
+use crate::pages::{Looked, Shell};
+use crate::server::{Console, Reader, form_is_ours, no_session};
+
+type Done<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// What is done at GitHub as a person, with their token.
+pub trait Hands: Send + Sync {
+    /// The record as the person reads it.
+    fn record<'a>(&'a self, token: &'a str) -> Done<'a, Snapshot>;
+    /// Opens a change as the person: its number and its address.
+    fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)>;
+    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
+    fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
+    /// Accepts a declaration as `tenir accept` does: its number.
+    fn accept<'a>(
+        &'a self,
+        token: &'a str,
+        workload: &'a WorkloadRef,
+        team: &'a [String],
+    ) -> Done<'a, u64>;
+}
+
+/// The record repository on GitHub.
+pub struct GitHubHands {
+    pub api: String,
+    pub owner: String,
+    pub repo: String,
+}
+
+impl Hands for GitHubHands {
+    fn record<'a>(&'a self, token: &'a str) -> Done<'a, Snapshot> {
+        Box::pin(async move {
+            tenir_api::host::GitHub::new(&self.api, &format!("{}/{}", self.owner, self.repo), token)
+                .map_err(|e| e.to_string())?
+                .record()
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)> {
+        Box::pin(async move {
+            tenir_githost::github::open_as_person(&self.api, &self.owner, &self.repo, token, change)
+                .await
+                .map(|(change, url)| (change.number, url))
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
+        Box::pin(async move {
+            tenir_githost::github::approve_as_person(
+                &self.api,
+                &self.owner,
+                &self.repo,
+                token,
+                number,
+                "Approved in Tenir's console.",
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
+        Box::pin(async move {
+            tenir_githost::github::merge_as_person(
+                &self.api,
+                &self.owner,
+                &self.repo,
+                token,
+                number,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    fn accept<'a>(
+        &'a self,
+        token: &'a str,
+        workload: &'a WorkloadRef,
+        team: &'a [String],
+    ) -> Done<'a, u64> {
+        Box::pin(async move {
+            let path = format!(
+                "workloads/{}/{}/workload.yaml",
+                workload.team, workload.name
+            );
+            let branch = format!("declare/{}/{}", workload.team, workload.name);
+            tenir_githost::github::accept_as_person(
+                &self.api,
+                &self.owner,
+                &self.repo,
+                token,
+                &tenir_githost::github::Acceptance {
+                    path: &path,
+                    branch: &branch,
+                    number: None,
+                    authors: team,
+                    check: "tenir/verify",
+                    check_app: None,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// What a form asks for, as `/act` takes it.
+#[derive(Debug, Default, Deserialize)]
+pub struct Asked {
+    #[serde(default)]
+    pub form: String,
+    #[serde(default)]
+    pub nonce: String,
+    #[serde(default)]
+    pub confirmed: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub workload: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub team: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub decision: String,
+    #[serde(default)]
+    pub option: String,
+    #[serde(default)]
+    pub change: String,
+    #[serde(default)]
+    pub component: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub until: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// An action, read from a form: a request as Slack's are, or a pin.
+#[derive(Debug, Clone)]
+pub enum Action {
+    Request(Request),
+    Pin(tenir_api::actions::PinTo),
+}
+
+fn plain(text: &str, what: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(format!("the form names no {what}"));
+    }
+    if text.len() > 512 || text.chars().any(char::is_control) {
+        return Err(format!("the {what} the form names is not one"));
+    }
+    Ok(text.to_owned())
+}
+
+/// The action a form asks for, checked for its shape. Whether the person
+/// may take it is the charter's to say, later.
+pub fn action(asked: &Asked) -> Result<Action, String> {
+    let workload = || {
+        let w = plain(&asked.workload, "workload")?;
+        WorkloadRef::parse(&w)
+            .map(|r| r.to_string())
+            .map_err(|e| e.to_string())
+    };
+    let request = match asked.kind.as_str() {
+        "run" => Request::Run {
+            workload: workload()?,
+        },
+        "new-version" => Request::NewVersion {
+            workload: workload()?,
+            image: plain(&asked.image, "image")?,
+        },
+        "retire" => Request::Retire {
+            workload: workload()?,
+        },
+        "declare" => Request::Declare {
+            image: plain(&asked.image, "image")?,
+            team: plain(&asked.team, "team")?,
+            name: plain(&asked.name, "name")?,
+        },
+        "decide" => Request::Decide {
+            decision: plain(&asked.decision, "decision")?,
+            option: plain(&asked.option, "option")?,
+        },
+        "accept" => Request::Accept {
+            workload: workload()?,
+        },
+        "approve" => Request::Approve {
+            change: asked
+                .change
+                .trim()
+                .parse()
+                .map_err(|_| "the form names no pull request".to_owned())?,
+        },
+        "hold" => Request::Hold,
+        "release" => Request::Release,
+        "pin" => {
+            return Ok(Action::Pin(tenir_api::actions::PinTo {
+                component: plain(&asked.component, "component")?,
+                version: plain(&asked.version, "version")?,
+                until: Some(asked.until.trim().to_owned()).filter(|u| !u.is_empty()),
+                reason: Some(asked.reason.trim().to_owned()).filter(|r| !r.is_empty()),
+            }));
+        }
+        other => return Err(format!("{other:?} is not something the console does")),
+    };
+    Ok(Action::Request(request))
+}
+
+impl Action {
+    /// Whether it is done only in the person's own name.
+    pub fn in_own_name(&self) -> bool {
+        match self {
+            Action::Pin(_) => true,
+            Action::Request(r) => r.needs_a_person() || matches!(r, Request::Declare { .. }),
+        }
+    }
+
+    /// Whether it is hard to take back, so that the console asks once more.
+    pub fn asks_once_more(&self) -> bool {
+        matches!(
+            self,
+            Action::Request(Request::Decide { .. } | Request::Hold | Request::Retire { .. })
+        )
+    }
+
+    /// The heading of the question asked once more: what it confirms.
+    pub fn heading(&self) -> String {
+        match self {
+            Action::Request(Request::Decide { .. }) => "Answer this decision?".to_owned(),
+            Action::Request(Request::Hold) => "Hold Tenir?".to_owned(),
+            Action::Request(Request::Retire { workload }) => format!("Retire {workload}?"),
+            Action::Pin(pin) => format!("Pin {} at {}?", pin.component, pin.version),
+            Action::Request(_) => "Go ahead?".to_owned(),
+        }
+    }
+
+    /// What it will change, in a sentence, for the question asked once more.
+    pub fn what(&self, record: Option<&Snapshot>) -> String {
+        match self {
+            Action::Request(Request::Decide { decision, option }) => {
+                let found = record.and_then(|r| {
+                    r.decisions
+                        .iter()
+                        .find(|(id, _)| id.as_str() == decision)
+                        .map(|(_, d)| d)
+                });
+                match found {
+                    Some(d) => {
+                        let chosen = d
+                            .options
+                            .iter()
+                            .find(|o| o.id.as_str() == option)
+                            .map_or_else(
+                                || option.clone(),
+                                |o| format!("{} {}", o.summary, o.cost),
+                            );
+                        format!(
+                            "You answer \u{201c}{}\u{201d}: {chosen} An answer is hard to take \
+                             back: once it merges, Tenir acts on it.",
+                            d.question
+                        )
+                    }
+                    None => format!("You answer {decision} with {option}."),
+                }
+            }
+            Action::Request(Request::Hold) => {
+                "You hold Tenir: it makes no change to this cluster until someone in ops \
+                 releases it. Runs continue."
+                    .to_owned()
+            }
+            Action::Request(Request::Retire { workload }) => format!(
+                "{workload} is retired once the pull request merges: Tenir takes it off the \
+                 platform, with its runs and its schedule."
+            ),
+            Action::Request(r) => format!("{r:?}"),
+            Action::Pin(pin) => format!("{} stays at {}.", pin.component, pin.version),
+        }
+    }
+}
+
+/// A way onward from a page that says what was done.
+#[derive(Debug, Clone, Serialize)]
+pub struct Onward {
+    pub label: String,
+    pub href: String,
+}
+
+/// An address of Tenir's own that may stand under a link: `https`, and
+/// nothing in it that could end it early, as Slack's button checks it.
+pub fn address(url: &str) -> Option<String> {
+    let safe = url.starts_with("https://")
+        && !url.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '|' | '&' | '"' | '\'')
+        });
+    safe.then(|| url.to_owned())
+}
+
+#[derive(Serialize)]
+struct Page {
+    title: String,
+    shell: Shell,
+    said: Vec<String>,
+    onward: Vec<Onward>,
+    /// The pull request the page follows, when it follows one.
+    follow: Option<u64>,
+    standing: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Confirm {
+    title: String,
+    shell: Shell,
+    what: String,
+    fields: Vec<(String, String)>,
+    back: String,
+}
+
+/// Whether the console acts in the person's own name now: the pack's and
+/// the keeper's readings of the charter, and a sign-in kept for it.
+pub async fn acts_for(console: &Console, reader: &Reader) -> bool {
+    console.config.act_for_people
+        && reader.session.token.is_some()
+        && console
+            .keeper
+            .listing()
+            .await
+            .is_ok_and(|l| l.act_for_people)
+}
+
+async fn said(
+    console: &Console,
+    reader: &Reader,
+    status: StatusCode,
+    title: &str,
+    said: Vec<String>,
+    onward: Vec<Onward>,
+    follow: Option<u64>,
+) -> Response {
+    let looked = Looked::read(console).await;
+    let standing = match follow {
+        Some(number) => standing(console, number).await.map(|(_, said)| said),
+        None => None,
+    };
+    console.views.page(
+        status,
+        "acted.html",
+        &Page {
+            title: title.to_owned(),
+            shell: Shell::new(console, reader, "act", &looked),
+            said,
+            onward,
+            follow,
+            standing,
+        },
+    )
+}
+
+/// A pull request's title, and where it stands, in words.
+pub async fn standing(console: &Console, number: u64) -> Option<(String, String)> {
+    let standing = console.keeper.standing(number).await.ok()?;
+    let said = match (standing.state.as_str(), standing.gate.as_str()) {
+        ("merged", _) => format!("#{number} is merged."),
+        ("closed", _) => format!("#{number} was closed without a merge."),
+        (_, "pending") => format!("#{number} is open and waits for the gate's checks."),
+        (_, "passed") => format!("#{number} is open, and the gate passed it."),
+        (_, gate) => format!(
+            "#{number} is open. The gate: {}.",
+            gate.trim_end_matches('.')
+        ),
+    };
+    Some((standing.title, said))
+}
+
+fn back_to(action: &Action) -> String {
+    match action {
+        Action::Request(
+            Request::Run { workload }
+            | Request::NewVersion { workload, .. }
+            | Request::Retire { workload }
+            | Request::Accept { workload },
+        ) => {
+            format!("/workloads/{workload}")
+        }
+        Action::Request(Request::Decide { decision, .. }) => format!("/decisions/{decision}"),
+        Action::Request(Request::Approve { change }) => format!("/decisions/{change}"),
+        Action::Request(Request::Hold | Request::Release) | Action::Pin(_) => {
+            "/platform".to_owned()
+        }
+        Action::Request(Request::Declare { .. }) => "/".to_owned(),
+    }
+}
+
+fn onward_to(href: String) -> Onward {
+    Onward {
+        label: "Back to the page".to_owned(),
+        href,
+    }
+}
+
+/// `POST /act`.
+pub async fn act(
+    State(console): State<Arc<Console>>,
+    headers: HeaderMap,
+    Form(asked): Form<Asked>,
+) -> Response {
+    let Some(reader) = console.reader(&headers) else {
+        return crate::server::see_other("/sign-in");
+    };
+    if !form_is_ours(&console, &headers, &reader, &asked.form) {
+        return (
+            StatusCode::FORBIDDEN,
+            "This form did not come from the console's own page.\n",
+        )
+            .into_response();
+    }
+    let action = match action(&asked) {
+        Ok(action) => action,
+        Err(why) => {
+            return said(
+                &console,
+                &reader,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Nothing was sent",
+                vec![format!("Nothing was sent: {why}.")],
+                vec![onward_to("/".into())],
+                None,
+            )
+            .await;
+        }
+    };
+    let back = back_to(&action);
+    let own_name = acts_for(&console, &reader).await;
+    if action.in_own_name() && !own_name {
+        let why = match &action {
+            Action::Request(r) => crate::ask::instead(r),
+            Action::Pin(pin) => format!(
+                "That is done in your own name, which is off in this console: tenir pin {} {}, \
+                 or ask ops to let people act in their own name here.",
+                pin.component, pin.version
+            ),
+        };
+        return said(
+            &console,
+            &reader,
+            StatusCode::FORBIDDEN,
+            "Not done here",
+            vec![why],
+            vec![onward_to(back)],
+            None,
+        )
+        .await;
+    }
+    if action.asks_once_more() && asked.confirmed != "yes" {
+        let record = console.keeper.record().await.ok();
+        let looked = Looked::read(&console).await;
+        let mut fields: Vec<(String, String)> = [
+            ("kind", &asked.kind),
+            ("workload", &asked.workload),
+            ("image", &asked.image),
+            ("team", &asked.team),
+            ("name", &asked.name),
+            ("decision", &asked.decision),
+            ("option", &asked.option),
+            ("change", &asked.change),
+        ]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| (k.to_owned(), v.clone()))
+        .collect();
+        fields.push(("nonce".into(), crate::sessions::random()));
+        fields.push(("confirmed".into(), "yes".into()));
+        return console.views.ok(
+            "confirm.html",
+            &Confirm {
+                title: action.heading(),
+                shell: Shell::new(&console, &reader, "act", &looked),
+                what: action.what(record.as_ref()),
+                fields,
+                back,
+            },
+        );
+    }
+    if asked.nonce.is_empty() || !console.sessions.first_time(&reader.cookie, &asked.nonce) {
+        return said(
+            &console,
+            &reader,
+            StatusCode::CONFLICT,
+            "Sent already",
+            vec!["This was sent already, once. Nothing was sent again.".to_owned()],
+            vec![onward_to(back)],
+            None,
+        )
+        .await;
+    }
+    let login = reader.login().to_owned();
+    match &action {
+        Action::Request(Request::Run { workload }) => {
+            match console.keeper.start_run(workload, &login).await {
+                Ok(job) => {
+                    let line = format!(
+                        "Sent. The run {job} of {workload} started. Its page shows it while it \
+                         runs, and how it ended."
+                    );
+                    let onward = vec![Onward {
+                        label: workload.clone(),
+                        href: back,
+                    }];
+                    said(
+                        &console,
+                        &reader,
+                        StatusCode::OK,
+                        "Run started",
+                        vec![line],
+                        onward,
+                        None,
+                    )
+                    .await
+                }
+                Err(e) => refused(&console, &reader, &e, back).await,
+            }
+        }
+        Action::Request(request @ (Request::NewVersion { .. } | Request::Retire { .. }))
+            if !own_name =>
+        {
+            match console.keeper.prepare(request, &login).await {
+                Ok(prepared) => {
+                    let mut onward = Vec::new();
+                    if let Some(url) = prepared.url.as_deref().and_then(address) {
+                        onward.push(Onward {
+                            label: "Open on GitHub".into(),
+                            href: url,
+                        });
+                    }
+                    onward.push(onward_to(back));
+                    let opened = if prepared.updated {
+                        "updated"
+                    } else {
+                        "opened"
+                    };
+                    let line = format!(
+                        "Sent. Tenir {opened} #{}, {}, in its own name. The gate judges it, and a \
+                         person the charter names approves it on GitHub.",
+                        prepared.number, prepared.title
+                    );
+                    let follow = Some(prepared.number);
+                    said(
+                        &console,
+                        &reader,
+                        StatusCode::OK,
+                        "Tenir prepares it",
+                        vec![line],
+                        onward,
+                        follow,
+                    )
+                    .await
+                }
+                Err(e) => refused(&console, &reader, &e, back).await,
+            }
+        }
+        _ => in_own_name(&console, &reader, &action, back).await,
+    }
+}
+
+async fn refused(console: &Console, reader: &Reader, e: &KeeperError, back: String) -> Response {
+    let (status, line) = match e {
+        KeeperError::Refused { why, .. } => (
+            StatusCode::CONFLICT,
+            format!("Nothing was done: {}.", why.trim_end_matches('.')),
+        ),
+        KeeperError::Silent { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Nothing was done: Tenir's keeper does not answer now. Runs do not depend on the \
+             console. Try again when it does."
+                .to_owned(),
+        ),
+    };
+    said(
+        console,
+        reader,
+        status,
+        "Not done",
+        vec![line],
+        vec![onward_to(back)],
+        None,
+    )
+    .await
+}
+
+/// How long the console waits for the gate to pass what it opened in a
+/// person's name, to merge it in their name: an answer, a hold, a release.
+pub const PATIENCE: Duration = Duration::from_secs(180);
+
+async fn in_own_name(
+    console: &Arc<Console>,
+    reader: &Reader,
+    action: &Action,
+    back: String,
+) -> Response {
+    let Some(token) = reader.session.token.clone() else {
+        return said(
+            console,
+            reader,
+            StatusCode::FORBIDDEN,
+            "Not done here",
+            vec!["Sign in again to act in your own name.".into()],
+            vec![onward_to(back)],
+            None,
+        )
+        .await;
+    };
+    let Ok(login) = Login::parse(reader.login()) else {
+        return said(
+            console,
+            reader,
+            StatusCode::FORBIDDEN,
+            "Not done here",
+            vec!["Your login is not one the charter names.".into()],
+            vec![onward_to(back)],
+            None,
+        )
+        .await;
+    };
+    let hands = console.hands.clone();
+    let not = |why: String| format!("Nothing was opened: {why}");
+    if let Action::Request(Request::Approve { change }) = action {
+        return match hands.approve(token.expose(), *change).await {
+            Ok(()) => {
+                let line = format!(
+                    "{login} approved #{change} on GitHub, as a review of their own. It counts \
+                     where the charter names {login} for it."
+                );
+                let onward = vec![onward_to(back)];
+                said(
+                    console,
+                    reader,
+                    StatusCode::OK,
+                    "Approved",
+                    vec![line],
+                    onward,
+                    Some(*change),
+                )
+                .await
+            }
+            Err(e) => {
+                let onward = vec![onward_to(back)];
+                said(
+                    console,
+                    reader,
+                    StatusCode::BAD_GATEWAY,
+                    "Not done",
+                    vec![not(e)],
+                    onward,
+                    None,
+                )
+                .await
+            }
+        };
+    }
+    let record = match hands.record(token.expose()).await {
+        Ok(record) => record,
+        Err(e) => {
+            return said(
+                console,
+                reader,
+                StatusCode::BAD_GATEWAY,
+                "Not done",
+                vec![not(format!(
+                    "the record could not be read with your sign-in: {e}"
+                ))],
+                vec![onward_to(back)],
+                None,
+            )
+            .await;
+        }
+    };
+    let workload = |w: &str| WorkloadRef::parse(w).map_err(|e| format!("{w}: {e}"));
+    let built: Result<(NewChange, bool), String> = match action {
+        Action::Request(Request::Decide { decision, option }) => {
+            tenir_api::actions::decide(&record, &login, decision, option, Timestamp::now())
+                .map(|c| (c, true))
+                .map_err(|e| e.to_string())
+        }
+        Action::Request(Request::Hold) => tenir_api::actions::hold(&record, &login)
+            .map(|c| (c, true))
+            .map_err(|e| e.to_string()),
+        Action::Request(Request::Release) => tenir_api::actions::release(&record, &login)
+            .map(|c| (c, true))
+            .map_err(|e| e.to_string()),
+        Action::Pin(pin) => tenir_api::actions::pin(&record, &login, pin)
+            .map(|c| (c, true))
+            .map_err(|e| e.to_string()),
+        Action::Request(Request::NewVersion { workload: w, image }) => workload(w).and_then(|w| {
+            tenir_api::actions::new_version(&record, &login, &w, image)
+                .map(|c| (c, false))
+                .map_err(|e| e.to_string())
+        }),
+        Action::Request(Request::Retire { workload: w }) => workload(w).and_then(|w| {
+            tenir_api::actions::retire(&record, &login, &w)
+                .map(|c| (c, false))
+                .map_err(|e| e.to_string())
+        }),
+        Action::Request(Request::Declare { image, team, name }) => {
+            match (
+                tenir_record::Name::new(team.clone()),
+                tenir_record::Name::new(name.clone()),
+            ) {
+                (Ok(team), Ok(name)) => {
+                    tenir_api::actions::declare(&record, &login, image, &team, &name)
+                        .map(|c| (c, false))
+                        .map_err(|e| e.to_string())
+                }
+                _ => Err(format!("{team}/{name} is not a workload's name")),
+            }
+        }
+        Action::Request(Request::Accept { workload: w }) => {
+            let w = match workload(w) {
+                Ok(w) => w,
+                Err(why) => {
+                    return said(
+                        console,
+                        reader,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Not done",
+                        vec![not(why)],
+                        vec![onward_to(back)],
+                        None,
+                    )
+                    .await;
+                }
+            };
+            if let Err(e) = tenir_api::actions::accept(&record, &login, &w) {
+                return said(
+                    console,
+                    reader,
+                    StatusCode::FORBIDDEN,
+                    "Not done",
+                    vec![not(e.to_string())],
+                    vec![onward_to(back)],
+                    None,
+                )
+                .await;
+            }
+            let team: Vec<String> = tenir_api::actions::charter(&record)
+                .map(|c| {
+                    c.people
+                        .teams
+                        .get(&w.team)
+                        .map(|m| m.iter().map(ToString::to_string).collect())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            return match hands.accept(token.expose(), &w, &team).await {
+                Ok(number) => {
+                    said(
+                        console,
+                        reader,
+                        StatusCode::OK,
+                        "Accepted",
+                        vec![format!(
+                            "{login} accepted {w}: #{number} merged in their name."
+                        )],
+                        vec![onward_to(back)],
+                        Some(number),
+                    )
+                    .await
+                }
+                Err(e) => {
+                    said(
+                        console,
+                        reader,
+                        StatusCode::BAD_GATEWAY,
+                        "Not done",
+                        vec![not(e)],
+                        vec![onward_to(back)],
+                        None,
+                    )
+                    .await
+                }
+            };
+        }
+        Action::Request(Request::Run { .. } | Request::Approve { .. }) => {
+            Err("that is not done in a person's name".into())
+        }
+    };
+    let (change, merge) = match built {
+        Ok(built) => built,
+        Err(why) => {
+            return said(
+                console,
+                reader,
+                StatusCode::FORBIDDEN,
+                "Not done",
+                vec![not(why)],
+                vec![onward_to(back)],
+                None,
+            )
+            .await;
+        }
+    };
+    let (number, url) = match hands.open(token.expose(), &change).await {
+        Ok(opened) => opened,
+        Err(e) => {
+            return said(
+                console,
+                reader,
+                StatusCode::BAD_GATEWAY,
+                "Not done",
+                vec![not(e)],
+                vec![onward_to(back)],
+                None,
+            )
+            .await;
+        }
+    };
+    let mut onward = Vec::new();
+    if let Some(url) = address(&url) {
+        onward.push(Onward {
+            label: "Open on GitHub".into(),
+            href: url,
+        });
+    }
+    onward.push(onward_to(back));
+    let mut lines = vec![format!(
+        "{login} opened #{number}, {}, in their own name.",
+        change.title
+    )];
+    if merge {
+        lines.push(
+            "Once the gate passes it, the console merges it in your name. This page follows it."
+                .into(),
+        );
+        let console = console.clone();
+        let cookie = reader.cookie.clone();
+        tokio::spawn(async move { merge_once_passed(&console, &cookie, number).await });
+    } else {
+        lines.push(
+            "The gate judges it, and the people the charter names approve it on GitHub. This \
+             page follows it."
+                .into(),
+        );
+    }
+    said(
+        console,
+        reader,
+        StatusCode::OK,
+        "Opened in your name",
+        lines,
+        onward,
+        Some(number),
+    )
+    .await
+}
+
+/// Merges, in the person's name, a change they opened once the gate has
+/// passed it, while their session and its sign-in last.
+async fn merge_once_passed(console: &Console, cookie: &str, number: u64) {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let Some(token) = console.sessions.find(cookie).and_then(|s| s.token) else {
+            return;
+        };
+        match console.keeper.standing(number).await {
+            Ok(s) if s.state != "open" => return,
+            Ok(s) if s.gate == "passed" => {
+                if let Err(e) = console.hands.merge(token.expose(), number).await {
+                    eprintln!("tenir console: #{number} could not be merged: {e}");
+                }
+                return;
+            }
+            Ok(s) if s.gate != "pending" => return,
+            _ => {}
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Following {
+    title: String,
+    shell: Shell,
+    said: Vec<String>,
+    onward: Vec<Onward>,
+    follow: Option<u64>,
+    standing: Option<String>,
+}
+
+/// `GET /changes/<number>`: where a pull request stands, as the page that
+/// follows it refreshes it.
+pub async fn following(
+    State(console): State<Arc<Console>>,
+    Path(number): Path<u64>,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let Some(reader) = console.reader(&headers) else {
+        return no_session(&console, &method, &headers, &uri);
+    };
+    let looked = Looked::read(&console).await;
+    let (title, standing) = match standing(&console, number).await {
+        Some((title, said)) => (format!("#{number}, {title}"), said),
+        None => (
+            format!("#{number}"),
+            "The keeper does not say where it stands now.".to_owned(),
+        ),
+    };
+    let url = format!("{}/pull/{number}", console.config.repository.url());
+    console.views.ok(
+        "acted.html",
+        &Following {
+            title,
+            shell: Shell::new(&console, &reader, "act", &looked),
+            said: Vec::new(),
+            onward: vec![Onward {
+                label: "Open on GitHub".into(),
+                href: url,
+            }],
+            follow: Some(number),
+            standing: Some(standing),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_question_asked_once_more_names_what_it_confirms() {
+        let decide = Action::Request(Request::Decide {
+            decision: "20261120t070003-release-notes-memory".into(),
+            option: "raise".into(),
+        });
+        assert_eq!(decide.heading(), "Answer this decision?");
+        assert_eq!(Action::Request(Request::Hold).heading(), "Hold Tenir?");
+        let retire = Action::Request(Request::Retire {
+            workload: "growth/release-notes".into(),
+        });
+        assert_eq!(retire.heading(), "Retire growth/release-notes?");
+        assert!(decide.asks_once_more() && retire.asks_once_more());
+    }
+}

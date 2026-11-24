@@ -14,7 +14,7 @@ use tenir_record::decision::{Crew, Decision, DecisionKind, DecisionOption};
 use tenir_record::platform::Placed;
 use tenir_record::values::Timestamp;
 use tenir_record::workload::WhileOpen;
-use tenir_record::{Name, Snapshot, Version};
+use tenir_record::{ChangeClass, Name, Snapshot, Version};
 
 use crate::checks::run::{Cause, RunCheck};
 
@@ -27,6 +27,9 @@ pub enum Item {
         title: String,
         /// Who it waits for, as the gate says.
         waits_for: String,
+        /// Its kind in words, such as "a new team": [`kinds`].
+        #[serde(default)]
+        kind: String,
     },
     Choice {
         id: String,
@@ -48,6 +51,7 @@ pub fn list(record: &Snapshot, cluster: &Name, changes: &[ChangeStatus]) -> Vec<
                 change: c.change.number,
                 title: c.title.clone(),
                 waits_for: "approvals the charter asks for".into(),
+                kind: String::new(),
             }),
             Gate::Failed { summary } if summary.contains("approval from") => Some(Item::Change {
                 change: c.change.number,
@@ -58,6 +62,7 @@ pub fn list(record: &Snapshot, cluster: &Name, changes: &[ChangeStatus]) -> Vec<
                     .map(str::trim)
                     .collect::<Vec<_>>()
                     .join("; "),
+                kind: kinds(summary),
             }),
             _ => None,
         })
@@ -81,6 +86,33 @@ pub fn list(record: &Snapshot, cluster: &Name, changes: &[ChangeStatus]) -> Vec<
             }),
     );
     items
+}
+
+/// The kinds of a change that waits, in words, from the gate's report on
+/// it: the class of each part that waits for an approval, such as "a new
+/// team", never the charter's key. Empty when the report names no class.
+pub fn kinds(summary: &str) -> String {
+    let mut kinds: Vec<&'static str> = Vec::new();
+    for line in summary.lines().map(str::trim) {
+        // "waiting  platform/lab/platform.yaml [team, undo revert]:", or the
+        // reason of an approval it waits for, "authority.team is ask".
+        let key = if let Some(rest) = line.strip_prefix("waiting") {
+            rest.rsplit_once('[')
+                .and_then(|(_, class)| class.split([',', ']']).next())
+        } else if line.contains("approval from") {
+            line.split_once("authority.")
+                .and_then(|(_, class)| class.split(' ').next())
+        } else {
+            None
+        };
+        if let Some(class) = key.and_then(|k| k.trim().parse::<ChangeClass>().ok()) {
+            let words = class.in_words();
+            if !kinds.contains(&words) {
+                kinds.push(words);
+            }
+        }
+    }
+    kinds.join("; ")
 }
 
 /// Whether a decision for `cause` is open on `cluster`.
@@ -406,4 +438,40 @@ pub fn for_run(
         ));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_that_waits_is_named_by_its_kind_in_words() {
+        // The gate's report, as tenir verify writes it.
+        let report = "tenir verify: failed: 1 of 2 changes are not allowed yet\n\
+                      author: tenir[bot]; approvals: none\n\
+                      \n\
+                      changes:\n  \
+                      allowed  workloads/growth/weekly-digest.yaml [workload-same-version]: authority.workload-same-version is alone\n  \
+                      waiting  platform/lab/platform.yaml [team, undo revert]:\n             \
+                      approval from ops (avery): authority.team is ask\n";
+        assert_eq!(kinds(report), "a new team");
+        // The reason alone, as an older report says it.
+        assert_eq!(
+            kinds(
+                "tenir verify\n  waits for approval from ops (a-login): authority.reach is ask\n"
+            ),
+            "a new host or credential"
+        );
+        // Two parts that wait, each said once.
+        assert_eq!(
+            kinds(
+                "  waiting  platform/lab/platform.yaml [platform-install, undo backup]:\n    \
+                 approval from ops (avery): it cannot be undone, so it always goes to ops\n  \
+                 waiting  workloads/growth/x.yaml [workload-new-version]:\n    \
+                 approval from team growth (alice): a new version of a workload is its owner's to accept\n"
+            ),
+            "the first install of a component; a new version of a workload"
+        );
+        assert_eq!(kinds("the charter is not Tenir's to change"), "");
+    }
 }

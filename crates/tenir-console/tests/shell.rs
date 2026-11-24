@@ -126,6 +126,12 @@ async fn a_narrow_screen_reads_tables_as_lists_in_the_same_order() {
         "content: attr(data-label)",
         "table.listable thead",
         "dl.card",
+        // A run in two lines; the page links, Search and Ask in one row,
+        // and the search box on the search page.
+        "table.runs tr::after",
+        ".top .search",
+        ".top nav li.nav-search",
+        ".search.here",
     ] {
         assert!(narrow.contains(rule), "{rule}");
     }

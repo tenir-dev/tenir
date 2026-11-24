@@ -54,6 +54,40 @@ impl ChangeClass {
             other => other.authority_class().map_or("", AuthorityClass::as_str),
         }
     }
+
+    /// The class in the product's words, as the people who approve such a
+    /// change read it: "a new team", never the charter's key.
+    pub fn in_words(self) -> &'static str {
+        match self {
+            ChangeClass::WorkloadSameVersion => "a workload recreated or resized",
+            ChangeClass::WorkloadNewVersion => "a new version of a workload",
+            ChangeClass::PlatformPatch => "a patch release of a component",
+            ChangeClass::PlatformUpgrade => "an upgrade of a component",
+            ChangeClass::PlatformInstall => "the first install of a component",
+            ChangeClass::PlatformSwap => "one component replacing another",
+            ChangeClass::PlatformRemove => "the removal of a component",
+            ChangeClass::Reach => "a new host or credential",
+            ChangeClass::Allocation => "more than a team's share",
+            ChangeClass::Team => "a new team",
+        }
+    }
+}
+
+impl std::str::FromStr for ChangeClass {
+    type Err = String;
+
+    /// The class that a key names, as the charter and the gate's report
+    /// write it: `team`, `workload-new-version`.
+    fn from_str(key: &str) -> Result<Self, Self::Err> {
+        if key == ChangeClass::WorkloadNewVersion.as_str() {
+            return Ok(ChangeClass::WorkloadNewVersion);
+        }
+        AuthorityClass::ALL
+            .into_iter()
+            .find(|class| class.as_str() == key)
+            .map(ChangeClass::from)
+            .ok_or_else(|| format!("{key:?} is no class of change"))
+    }
 }
 
 impl From<AuthorityClass> for ChangeClass {
@@ -118,5 +152,23 @@ mod tests {
             ChangeClass::WorkloadNewVersion.to_string(),
             "workload-new-version"
         );
+    }
+
+    #[test]
+    fn every_class_reads_back_from_its_key_and_has_words_of_its_own() {
+        let mut every: Vec<ChangeClass> = AuthorityClass::ALL.map(ChangeClass::from).to_vec();
+        every.push(ChangeClass::WorkloadNewVersion);
+        let mut words: Vec<&str> = Vec::new();
+        for class in every {
+            assert_eq!(class.as_str().parse::<ChangeClass>(), Ok(class));
+            assert!(!class.in_words().contains('-'), "{}", class.in_words());
+            words.push(class.in_words());
+        }
+        let count = words.len();
+        words.sort_unstable();
+        words.dedup();
+        assert_eq!(words.len(), count, "each class has words of its own");
+        assert_eq!(ChangeClass::Team.in_words(), "a new team");
+        assert!("authority".parse::<ChangeClass>().is_err());
     }
 }

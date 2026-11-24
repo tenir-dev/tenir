@@ -43,6 +43,7 @@ fn row(label: &str, value: impl Into<String>) -> Row {
 /// An option of a decision, with what it costs.
 #[derive(Debug, Clone, Serialize)]
 pub struct Choice {
+    pub id: String,
     pub summary: String,
     pub cost: String,
 }
@@ -125,6 +126,12 @@ struct Page {
     proof_none: Option<String>,
     versions: Vec<Version>,
     changing: Vec<Changing>,
+    /// What the reader may ask for here.
+    runnable: bool,
+    changeable: bool,
+    acceptable: bool,
+    /// Whether the workload is one of the reader's teams'.
+    mine: bool,
 }
 
 /// The image's name without its tag or digest.
@@ -375,6 +382,10 @@ pub async fn page(
         proof_none: None,
         versions: Vec::new(),
         changing: Vec::new(),
+        runnable: false,
+        changeable: false,
+        acceptable: false,
+        mine: false,
     };
     let (Ok(status), Ok(record)) = (&looked.status, &looked.record) else {
         return console
@@ -389,6 +400,11 @@ pub async fn page(
         );
     };
     let facts = record_facts(record, &console.config.cluster);
+    let accepted = matches!(view.state.as_str(), "kept" | "draft" | "unmet");
+    let mine = super::Crews::of(Some(record), reader.login())
+        .teams
+        .iter()
+        .any(|t| Some(t.as_str()) == workload.split('/').next());
     let mut more = Vec::new();
     if let Some(change) = view.change.filter(|_| view.state != "proposed") {
         more.push(format!("A pull request about it is open: #{change}."));
@@ -423,6 +439,7 @@ pub async fn page(
                 .options
                 .iter()
                 .map(|o| Choice {
+                    id: o.id.to_string(),
                     summary: o.summary.clone(),
                     cost: o.cost.clone(),
                 })
@@ -547,6 +564,10 @@ pub async fn page(
             proof_none,
             versions,
             changing,
+            runnable: accepted && facts.placed(&workload).is_some(),
+            changeable: accepted && facts.file(&workload).is_some(),
+            acceptable: view.state == "proposed",
+            mine,
         },
     )
 }
@@ -575,7 +596,7 @@ pub async fn log(
     };
     let workload = format!("{team}/{name}");
     let (looked, read) = tokio::join!(Looked::read(&console), console.keeper.log(&workload, &run));
-    let shell = Shell::new(&console, &reader, "workload", &looked);
+    let shell = Shell::new(&console, &reader, "workload", &looked).at(uri.path());
     let (status, log, said) = match read {
         Ok(found) => match found.log {
             Some(text) => (

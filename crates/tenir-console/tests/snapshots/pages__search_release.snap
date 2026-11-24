@@ -10,8 +10,10 @@ Home
 Platform
 Decisions (1) wait for you
 Changelog
+Search
 Search workloads, decisions and the changelog Search Ask
 Search · “release”
+Search workloads, decisions and the changelog Search
 4 found
 Workloads
 growth/release-notes kept its scenarios passed at 222222222222: weekly: 4 of 5 runs passed, 4 needed
@@ -21,4 +23,6 @@ release-notes ends close to its memory limit. Raise it? open · team growth
 Changelog
 Prove growth/release-notes with its scenarios done Sat 21 Nov, 07:00 UTC
 Ask Tenir
-Close Your question Ask
+Close
+About the cluster lab. Tenir answers from what it keeps: runs and their logs, decisions, the charter and the changelog.
+Your question Ask

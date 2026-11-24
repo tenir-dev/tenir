@@ -114,6 +114,9 @@ pub enum DecisionItem {
         title: String,
         #[serde(alias = "waitsFor")]
         waits_for: String,
+        /// Its kind in words, such as "a new team".
+        #[serde(default)]
+        kind: String,
     },
     Choice {
         id: String,

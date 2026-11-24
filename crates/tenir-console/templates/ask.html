@@ -3,6 +3,7 @@
 {% extends "base.html" %}
 {% block main %}
 <h1>Ask Tenir</h1>
+<p class="ask-about">{{ about }}</p>
 {%- if no_model %}
 <p>No model is set up for this cluster, so Tenir cannot answer questions here. The pages show everything it keeps.</p>
 {%- endif %}

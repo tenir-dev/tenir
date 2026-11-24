@@ -4,8 +4,8 @@ expression: "shown(&matter(&change, true))"
 ---
 A change waits for approval · cluster lab
 Tenir opened a change that it may not make alone.
-Place growth/weekly-digest on lab
-It waits for approval from ops: authority.team is ask.
+Place growth/weekly-digest on lab · a new team
+It waits for approval from ops (avery).
 Since 2026-11-20 07:00 UTC · https://github.com/example/record/pull/16
 ---
 [
@@ -28,7 +28,7 @@ Since 2026-11-20 07:00 UTC · https://github.com/example/record/pull/16
   {
     "text": {
       "emoji": false,
-      "text": "Place growth/weekly-digest on lab\nIt waits for approval from ops: authority.team is ask.",
+      "text": "Place growth/weekly-digest on lab · a new team\nIt waits for approval from ops (avery).",
       "type": "plain_text"
     },
     "type": "section"
