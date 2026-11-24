@@ -86,4 +86,6 @@ Tenir's scenario checks run a command inside a task the way `ax ssh` does: throu
 3. the router's certificate authority, from a projected `clusterTrustBundle` with the signer `servicedns.podcert.ate.dev/identity`;
 4. a task with `debug: true`; without it the task serves no process service.
 
+Agent Substrate issues the certificate and the trust bundle, and a pod that mounts them does not start before it runs. The keeper installs Agent Substrate, so the keeper that `tenir install` deploys mounts neither. The keeper's Deployment in the record mounts both once Agent Substrate's install is done, and the keeper restarts with them when Argo CD applies it. Until then it reaches no router.
+
 It needs no Kubernetes role. A pod whose identity is not allowed is refused at the TLS handshake. Every allowed identity can run commands in every task that has `debug: true`, so Tenir sets `debug: true` only on the tasks it checks, and keeps the list to AX and the keeper.

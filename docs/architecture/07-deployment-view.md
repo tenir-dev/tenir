@@ -42,7 +42,7 @@ Plain boxes are places and services, the cylinder is the record, and every arrow
 | The cluster | The keeper and the Jobs it starts, the runs, and the platform | Tenir's Secrets, which ops create; see level 2 |
 | Registries | | Tenir's image, and the images Tenir builds for its packs, under `ghcr.io/tenir-dev/`; upstream's own images; owners' images; and, in the charter's registry, the wrapped images and copies of the packs' images |
 
-`tenir install` prints the only objects a person applies by hand: the namespace `tenir-system`, the keeper's accounts and roles, the keeper, Argo CD's projects and applications for the record, Argo CD itself when the cluster has none, and placeholders for two Secrets that ops then fill in. After that, the record holds the same objects, and Argo CD applies them. [Setting up the gate](../guides/gate-setup.md) says where each key and variable goes.
+`tenir install` prints the only objects a person applies by hand: the namespace `tenir-system`, the keeper's accounts and roles, the keeper, Argo CD's projects and applications for the record, Argo CD itself when the cluster has none, and placeholders for two Secrets that ops then fill in. After that, the record holds the same objects, and Argo CD applies them. One part of the keeper waits for Agent Substrate: its certificate for Agent Substrate's router, and the router's authority, which only Agent Substrate issues. The record's keeper mounts them once Agent Substrate's install is done, and the keeper restarts with them when Argo CD applies it. [Setting up the gate](../guides/gate-setup.md) says where each key and variable goes.
 
 ## Level 2: the cluster's namespaces
 

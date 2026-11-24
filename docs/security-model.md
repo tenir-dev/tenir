@@ -64,7 +64,7 @@ The keeper runs as the service account `tenir-keeper` in `tenir-system`. It has 
 | Role `tenir-keeper-egress-log` | `ate-system` | `list` and `get` on pods, and `get` on `pods/log`, to read which hosts the egress gateway refused. |
 | Role `tenir-trial` | `tenir-workers` | `list` and `get` on pods, and `get` on `pods/log`, to read scenario runs' lines. |
 
-Outside Kubernetes roles, the keeper's pod holds Tenir's GitHub App key, carries the label that AX's network policy admits, and has a pod certificate that Agent Substrate's router lists, so it can run commands in tasks that have `debug: true`.
+Outside Kubernetes roles, the keeper's pod holds Tenir's GitHub App key, carries the label that AX's network policy admits, and, once Agent Substrate's install is done, has a pod certificate that Agent Substrate's router lists, so it can run commands in tasks that have `debug: true`.
 
 `tenir-system` enforces the Pod Security level `restricted`, so the keeper cannot start a pod there that runs privileged or mounts the node.
 
@@ -276,5 +276,5 @@ Each item below is true of the code today.
 ### Not yet proven
 
 - Tenir has been run on kind only, on one arm64 node: not on a cluster with more than one node, on amd64 nodes, or on a production cluster.
-- The keeper inside the cluster, as `tenir install` deploys it, has not built a platform. The end-to-end scenarios passed in one run on release 0.5.0, on a fresh kind cluster, but they run the keeper in the suite's own process, under the keeper's own account. On a fresh cluster the keeper's pod does not start yet: see [step 6 of the quickstart](quickstart.md#6-install-tenir-on-the-cluster).
+- The keeper inside the cluster, as `tenir install` deploys it, has not built a platform. The end-to-end scenarios passed in one run on release 0.5.0, on a fresh kind cluster, but they run the keeper in the suite's own process, under the keeper's own account.
 - The engine has been run against a stand-in model, not against real models.

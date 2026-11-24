@@ -661,6 +661,121 @@ fn the_slack_process_and_the_agent_run_only_where_the_charter_puts_tenir_in_slac
     }
 }
 
+/// The keeper mounts its certificate for Agent Substrate's router, and the
+/// router's authority, once Agent Substrate's install is done: they are
+/// Agent Substrate's to issue, and a pod that mounts them earlier does not
+/// start. Until then the keeper runs without them, as `tenir install`
+/// deploys it.
+#[test]
+fn the_keeper_mounts_agent_substrate_s_certificate_once_agent_substrate_is_installed() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let tenir = packs.get("tenir").expect("the tenir pack");
+    let substrate = packs
+        .get("agent-substrate")
+        .expect("the agent-substrate pack");
+    let charter = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/charters/valid/lab.yaml"),
+    )
+    .unwrap();
+    let keeper = |substrate_change: &str| -> Value {
+        let platform = format!(
+            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.5.0\ncomponents:\n  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git }}\n    reason: Tenir keeps this cluster.\n  - name: agent-substrate\n    pack: agent-substrate\n    version: {}\n    parameters: {{ kindCluster: lab, routerIdentities: \"spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper\", globalOwners: \"system:serviceaccount:ax-system:ax-server\" }}\n    reason: Tasks run in gVisor sandboxes on Agent Substrate.\n{substrate_change}",
+            tenir.pin.version(),
+            substrate.pin.version(),
+        );
+        let (record, errors) = Snapshot::from_files(
+            [
+                ("charter/lab.yaml".to_owned(), charter.clone().into_bytes()),
+                (
+                    "platform/lab/platform.yaml".to_owned(),
+                    platform.into_bytes(),
+                ),
+            ]
+            .into(),
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+        let tree = render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd)
+            .unwrap_or_else(|e| panic!("{e:#?}"));
+        objects(&tree, "platform/lab/system/tenir/keeper.yaml")
+            .into_iter()
+            .find(|o| o["kind"] == "Deployment")
+            .expect("the keeper's Deployment")
+    };
+    let volumes = |deployment: &Value| -> (Vec<String>, Vec<String>) {
+        let spec = &deployment["spec"]["template"]["spec"];
+        let names = |list: &Value| -> Vec<String> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        (
+            names(&spec["volumes"]),
+            names(&spec["containers"][0]["volumeMounts"]),
+        )
+    };
+    let issued = ["podidentity".to_owned(), "servicedns-ca".to_owned()];
+
+    for step in ["installer-access", "install", "access-policy"] {
+        let installing = keeper(&format!(
+            "    change: {{ phase: install, step: {step}, entry: 20261124t090000-agent-substrate }}\n"
+        ));
+        let (volumes, mounts) = volumes(&installing);
+        for name in &issued {
+            assert!(
+                !volumes.contains(name) && !mounts.contains(name),
+                "at Agent Substrate's step {step} the keeper does not wait for {name}"
+            );
+        }
+    }
+
+    let installed = keeper("");
+    let (volumes, mounts) = volumes(&installed);
+    for name in &issued {
+        assert!(volumes.contains(name), "the volume {name}: {volumes:?}");
+        assert!(mounts.contains(name), "the mount of {name}: {mounts:?}");
+    }
+    let spec = &installed["spec"]["template"]["spec"];
+    let projected = |name: &str| -> Value {
+        spec["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap()["projected"]["sources"][0]
+            .clone()
+    };
+    assert_eq!(
+        projected("podidentity")["podCertificate"]["signerName"],
+        "podidentity.podcert.ate.dev/identity"
+    );
+    assert_eq!(
+        projected("servicedns-ca")["clusterTrustBundle"]["signerName"],
+        "servicedns.podcert.ate.dev/identity"
+    );
+    let mount = |name: &str| -> Value {
+        spec["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap()["mountPath"]
+            .clone()
+    };
+    // Where the keeper reads them as the router's guest.
+    let router = tenir_substrate::guest::Router::in_cluster("ate-system");
+    assert_eq!(
+        Path::new(mount("podidentity").as_str().unwrap()).join("credential-bundle.pem"),
+        router.identity
+    );
+    assert_eq!(
+        Path::new(mount("servicedns-ca").as_str().unwrap()).join("trust-bundle.pem"),
+        router.ca
+    );
+}
+
 /// The tokens by which the Slack process, the console, the agent and the
 /// keeper know each other follow the charter: the Job `tenir-chat-tokens`
 /// makes the agent's always, Slack's with the slack entry and the console's

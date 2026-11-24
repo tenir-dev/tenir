@@ -30,7 +30,7 @@ This page lists what Tenir does not protect against and what it has not proven y
 | What | On the roadmap |
 | --- | --- |
 | [Tenir has run on kind only, on one arm64 node](../security-model.md#not-yet-proven): not on more than one node, on amd64, or on a production cluster. | [A first production-like cluster](../../ROADMAP.md#next) |
-| [The keeper inside the cluster](../security-model.md#not-yet-proven), as `tenir install` deploys it, has not built a platform. The end-to-end scenarios passed in one run on 0.5.0, but they run the keeper in the suite's own process, and on a fresh cluster its pod does not start yet. | |
+| [The keeper inside the cluster](../security-model.md#not-yet-proven), as `tenir install` deploys it, has not built a platform. The end-to-end scenarios passed in one run on 0.5.0, but they run the keeper in the suite's own process. | |
 | [The engine has run against a stand-in model](../security-model.md#not-yet-proven), not against real models. | [Evaluation of the engine's drafts against real models](../../ROADMAP.md#later) |
 | [Tenir moving itself](../guides/upgrading.md#how-tenir-moves-itself) is tested against a local Git host, not yet end to end on a cluster. | [Tenir moving itself](../../ROADMAP.md#now-ready-for-a-real-cluster) |
 

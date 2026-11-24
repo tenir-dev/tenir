@@ -64,6 +64,7 @@ pub(super) fn render(
     let mut errors = Vec::new();
     let mut matched = BTreeSet::new();
     let mut generated = Generated::default();
+    let installed = installed(platform);
     for component in &platform.components {
         let at = format!(
             "platform/{cluster}/platform.yaml: components.{}",
@@ -80,7 +81,7 @@ pub(super) fn render(
             continue;
         };
         let mut files = match component_files(
-            &env, cluster, component, pack, registry, charted, packs, committed,
+            &env, cluster, component, pack, registry, charted, &installed, packs, committed,
         ) {
             Ok(files) => files,
             Err(found) => {
@@ -199,6 +200,7 @@ fn component_files(
     pack: &Pack,
     registry: Option<&RegistryPath>,
     charted: &Charted,
+    installed: &[&str],
     packs: &Index,
     committed: &dyn Fn(&RecordPath) -> Option<Vec<u8>>,
 ) -> Result<Vec<File>, Vec<RenderError>> {
@@ -216,7 +218,7 @@ fn component_files(
     let (steps, keep) =
         steps(component, pack).map_err(|message| vec![RenderError::new("", message)])?;
     let context = minijinja::Value::from(Serde(context(
-        cluster, component, pack, version, registry, charted,
+        cluster, component, pack, version, registry, charted, installed,
     )?));
     let level = level(pack, packs, 0);
     let header = format!(
@@ -332,6 +334,23 @@ pub(crate) fn rendering_version<'c>(component: &'c Component, pack: &Pack) -> &'
         }
         _ => component.version.as_str(),
     }
+}
+
+/// The packs of the platform's components whose install is done, for a
+/// template whose objects need what such a component provides, such as the
+/// keeper's certificate from Agent Substrate. A component that an upgrade or
+/// a removal moves is installed until it leaves the platform.
+fn installed(platform: &Platform) -> Vec<&str> {
+    platform
+        .components
+        .iter()
+        .filter(|c| {
+            c.change
+                .as_ref()
+                .is_none_or(|change| change.phase != Phase::Install)
+        })
+        .map(|c| c.pack.as_str())
+        .collect()
 }
 
 /// The release that `other`'s upgrades last rolled pods for: the version it
@@ -514,7 +533,8 @@ fn steps<'p>(component: &Component, pack: &'p Pack) -> Result<StepsAndKept<'p>, 
 /// What a template sees: the cluster, the component, the pack's images,
 /// pulled from the charter's registry when it names one, and the
 /// parameters, the pack's defaults overlaid with the platform file's values.
-/// `charted` is what the templates take from the charter.
+/// `charted` is what the templates take from the charter, and `installed`
+/// the packs of the platform's components whose install is done.
 fn context(
     cluster: &Name,
     component: &Component,
@@ -522,6 +542,7 @@ fn context(
     version: &str,
     registry: Option<&RegistryPath>,
     charted: &Charted,
+    installed: &[&str],
 ) -> Result<Value, Vec<RenderError>> {
     let mut params = Map::new();
     for parameter in &pack.parameters {
@@ -588,6 +609,7 @@ fn context(
         },
         "images": images,
         "params": params,
+        "installed": installed,
         "webhooks": charted.webhooks,
         "slack": charted.slack,
         "console": charted.console.as_ref().map(|c| json!({
@@ -611,6 +633,7 @@ pub(super) fn checks(
         pack.pin.version(),
         registry,
         &Charted::default(),
+        &[],
     )?));
     let env = environment();
     let invalid = |e: serde_json::Error| vec![RenderError::new("checks", e.to_string())];

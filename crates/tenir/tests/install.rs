@@ -73,6 +73,46 @@ fn on_a_cluster_without_a_gitops_engine() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Apply this twice"));
 }
 
+/// The keeper is what installs Agent Substrate, so the keeper's pod that
+/// `tenir install` prints cannot wait for anything only Agent Substrate
+/// issues: a pod certificate from its signer, or its trust bundle. Such a
+/// volume keeps the pod in ContainerCreating on a fresh cluster.
+#[test]
+fn the_keeper_starts_on_a_cluster_without_agent_substrate() {
+    for gitops in ["argo-cd", "none"] {
+        let objects = objects(&install(&["--gitops", gitops]));
+        let keeper = objects
+            .iter()
+            .find(|o| o["kind"] == "Deployment" && o["metadata"]["name"] == "tenir-keeper")
+            .expect("the keeper's Deployment");
+        let spec = &keeper["spec"]["template"]["spec"];
+        for volume in spec["volumes"].as_array().expect("volumes") {
+            let sources = volume["projected"]["sources"].as_array();
+            for source in sources.into_iter().flatten() {
+                assert!(
+                    source.get("podCertificate").is_none()
+                        && source.get("clusterTrustBundle").is_none(),
+                    "--gitops {gitops}: the keeper's volume {} waits for Agent Substrate: {source}",
+                    volume["name"]
+                );
+            }
+        }
+        let names: Vec<&str> = spec["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        for mount in spec["containers"][0]["volumeMounts"].as_array().unwrap() {
+            let name = mount["name"].as_str().unwrap();
+            assert!(
+                names.contains(&name),
+                "--gitops {gitops}: {name} mounts no volume"
+            );
+        }
+    }
+}
+
 #[test]
 fn credentials_are_placeholders() {
     let output = install(&[]);

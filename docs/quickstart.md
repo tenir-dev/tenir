@@ -2,10 +2,7 @@
 
 This page takes you from an empty kind cluster on your own machine to an agent that Tenir runs and keeps: a task in a gVisor sandbox, with its scenario proven. It is for someone trying Tenir for the first time, and it explains each step as it goes; the [concepts](concepts.md) page has the words in one place.
 
-> **Before you start: what works today.** This page does not work end to end yet:
->
-> - On a fresh cluster, the keeper that step 6 installs does not start.
-> - Steps 9 and 11 meet one more fault of the keeper inside the cluster.
+> **Before you start: what works today.** This page does not work end to end yet: steps 9 and 11 meet one more fault of the keeper inside the cluster.
 >
 > Each of those steps says what fails and why. Tenir's own suite runs every stage on a kind cluster, and all of its scenarios passed in one run on release 0.5.0. But the suite runs the keeper in its own process, not inside the cluster as this page installs it. [What this quickstart does not show](#what-this-quickstart-does-not-show) lists the other gaps.
 
@@ -174,13 +171,6 @@ Do not apply `install.yaml` again after this: it would put the placeholders back
 kubectl --context kind-lab -n tenir-system rollout restart deployment/tenir-keeper
 kubectl --context kind-lab -n tenir-system rollout status deployment/tenir-keeper --timeout=5m
 ```
-
-> **Does not work yet.** On a fresh cluster, the keeper's pod stays in `ContainerCreating`, and the rollout above times out.
->
-> - **What fails:** the keeper's Deployment mounts two volumes that only Agent Substrate issues: a pod certificate from the signer `podidentity.podcert.ate.dev/identity`, and the trust bundle of `servicedns.podcert.ate.dev/identity`. Agent Substrate is what the keeper installs, so neither can exist yet.
-> - **What it looks like:** `kubectl --context kind-lab -n tenir-system describe pod -l app.kubernetes.io/name=tenir-keeper` shows `credential bundle is not issued yet` and `matched zero ClusterTrustBundles`.
->
-> Until this is repaired, the steps from 9 on cannot run.
 
 ## 7. Copy the packs' images
 

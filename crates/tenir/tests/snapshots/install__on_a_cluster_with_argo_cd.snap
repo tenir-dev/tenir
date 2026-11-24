@@ -405,12 +405,6 @@ spec:
         - mountPath: /var/run/secrets/ateapi
           name: ate-token
           readOnly: true
-        - mountPath: /run/podidentity.podcert.ate.dev
-          name: podidentity
-          readOnly: true
-        - mountPath: /run/servicedns-ca
-          name: servicedns-ca
-          readOnly: true
         - mountPath: /var/run/secrets/tenir/agent
           name: agent-token
           readOnly: true
@@ -451,22 +445,6 @@ spec:
               audience: api.ate-system.svc
               expirationSeconds: 7200
               path: token
-      - name: podidentity
-        projected:
-          sources:
-          - podCertificate:
-              credentialBundlePath: credential-bundle.pem
-              keyType: ECDSAP256
-              signerName: podidentity.podcert.ate.dev/identity
-      - name: servicedns-ca
-        projected:
-          sources:
-          - clusterTrustBundle:
-              labelSelector:
-                matchLabels:
-                  podcert.ate.dev/canarying: live
-              path: trust-bundle.pem
-              signerName: servicedns.podcert.ate.dev/identity
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
