@@ -501,7 +501,7 @@ Start a run of a workload, through the keeper.
 tenir run [OPTIONS] <WORKLOAD>
 ```
 
-It asks the keeper to start a run from the workload's CronJob, as a Job in the team's runs namespace.
+It asks the keeper to start a run from the workload's CronJob, as a Job in the team's runs namespace. The keeper starts none while the charter is held or the workload's runs are paused, by a decision answered `pause` or by a change of the platform that pauses every run. It also starts none before it has read the record, and none while a run of the workload is going. Each refusal says why.
 
 | Argument or flag | Meaning |
 | --- | --- |

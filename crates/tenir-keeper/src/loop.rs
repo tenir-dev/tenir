@@ -131,11 +131,67 @@ pub fn router(shared: Shared) -> Router {
 /// `POST /runs/<team>/<name>` starts a run of the workload, and `GET` lists
 /// its runs, the latest first. A caller that `callers` knows may say who
 /// asked for the run, as `{"askedBy": "<login>"}`, and the run's Job notes
-/// it.
-pub fn runs_router(runs: Arc<dyn Runs>, callers: Callers) -> Router {
+/// it. No run starts while the record that `shared` holds, as the last tick
+/// read it, holds the charter or pauses the workload's runs.
+pub fn runs_router(runs: Arc<dyn Runs>, callers: Callers, shared: Shared) -> Router {
     Router::new()
         .route("/runs/{team}/{name}", get(list_runs).post(start_run))
-        .with_state((runs, callers))
+        .with_state((runs, callers, shared))
+}
+
+/// Why a run that someone asks for now does not start: the charter is held,
+/// the workload is placed paused, by a decision answered `pause` or opened
+/// with `whileOpen: pause`, or a change under way pauses every run, as AX's
+/// upgrade does. Each is read from the record as the keeper's last tick read
+/// it, so it holds once its change has merged. The status says whether to
+/// ask again later.
+async fn held_back(shared: &Shared, workload: &WorkloadRef) -> Option<(StatusCode, String)> {
+    let report = shared.report().await;
+    let Some(record) = report.record.as_ref() else {
+        return Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the keeper has not read the record yet: ask again once it has".into(),
+        ));
+    };
+    let cluster = report.cluster.as_str();
+    if record
+        .charters
+        .iter()
+        .any(|(name, charter)| name.as_str() == cluster && charter.is_held())
+    {
+        return Some((
+            StatusCode::CONFLICT,
+            format!("the charter of {cluster} is held: no run starts until ops release it"),
+        ));
+    }
+    let platform = record
+        .platforms
+        .iter()
+        .find(|(name, _)| name.as_str() == cluster)
+        .map(|(_, platform)| platform)?;
+    if let Some(changing) = platform
+        .components
+        .iter()
+        .find(|c| c.change.as_ref().is_some_and(|change| change.paused))
+    {
+        return Some((
+            StatusCode::CONFLICT,
+            format!(
+                "the platform's runs are paused while {} changes: no run starts until the change resumes them",
+                changing.name
+            ),
+        ));
+    }
+    platform
+        .workloads
+        .iter()
+        .any(|placed| &placed.workload == workload && placed.paused)
+        .then(|| {
+            (
+                StatusCode::CONFLICT,
+                format!("{workload} is paused: no run starts until it is resumed"),
+            )
+        })
 }
 
 fn not_a_workload(why: &str) -> axum::response::Response {
@@ -178,7 +234,7 @@ fn asked_by(caller: Option<Caller>, body: &[u8]) -> Result<Option<String>, Strin
 }
 
 async fn start_run(
-    State((runs, callers)): State<(Arc<dyn Runs>, Callers)>,
+    State((runs, callers, shared)): State<(Arc<dyn Runs>, Callers, Shared)>,
     Path((team, name)): Path<(String, String)>,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -191,6 +247,9 @@ async fn start_run(
         Ok(asked) => asked,
         Err(why) => return not_a_workload(&why),
     };
+    if let Some((status, why)) = held_back(&shared, &workload).await {
+        return (status, axum::Json(json!({ "error": why }))).into_response();
+    }
     let started = match &asked {
         Some(asked) => runs.start_asked(&workload, asked).await,
         None => runs.start(&workload).await,
@@ -207,7 +266,7 @@ async fn start_run(
 }
 
 async fn list_runs(
-    State((runs, _)): State<(Arc<dyn Runs>, Callers)>,
+    State((runs, _, _)): State<(Arc<dyn Runs>, Callers, Shared)>,
     Path((team, name)): Path<(String, String)>,
 ) -> axum::response::Response {
     let workload = match WorkloadRef::parse(&format!("{team}/{name}")) {
@@ -284,9 +343,13 @@ pub fn app_with(shared: Shared, runs: Option<Arc<dyn Runs>>, callers: Callers) -
     let mut app = router(shared.clone())
         .merge(workload_router(shared.clone(), runs.clone()))
         .merge(crate::matters::router(shared.clone(), callers.clone()))
-        .merge(console_router(shared, runs.clone(), callers.clone()));
+        .merge(console_router(
+            shared.clone(),
+            runs.clone(),
+            callers.clone(),
+        ));
     if let Some(runs) = runs {
-        app = app.merge(runs_router(runs, callers));
+        app = app.merge(runs_router(runs, callers, shared));
     }
     app
 }
