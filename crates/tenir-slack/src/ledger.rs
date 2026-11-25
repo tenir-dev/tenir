@@ -79,6 +79,27 @@ pub struct Follow {
     pub last: String,
     /// When it was asked for, as an RFC 3339 time.
     pub since: String,
+    /// The request's own message, which says each stage in place. Without
+    /// one, each stage is a line of its own in the thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Shown>,
+}
+
+/// A request's own message in its thread, and what it says before how the
+/// request goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Shown {
+    pub ts: String,
+    /// What is being done, in code's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// What Tenir expected, in a sentence.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expect: String,
+    /// Where each stage leads, such as a pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 /// What is followed.

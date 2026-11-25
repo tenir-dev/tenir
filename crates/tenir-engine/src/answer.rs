@@ -290,7 +290,9 @@ pub fn checked(text: &str) -> std::result::Result<Answer, Error> {
         .trim();
     let mut answer: Answer =
         serde_json::from_str(trimmed).map_err(|e| rejected(format!("not an answer: {e}")))?;
-    if answer.text.trim().is_empty() {
+    // An answer that names a request may say nothing else: code says what
+    // is done and how it goes.
+    if answer.text.trim().is_empty() && answer.request.is_none() {
         return Err(rejected("the text is empty".into()));
     }
     // Filtered before it is cut, so that no secret loses the end the filter

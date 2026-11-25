@@ -433,7 +433,7 @@ fn back_to(action: &Action) -> String {
         Action::Request(Request::Hold | Request::Release) | Action::Pin(_) => {
             "/platform".to_owned()
         }
-        Action::Request(Request::Declare { .. }) => "/".to_owned(),
+        Action::Request(Request::Declare { .. } | Request::Amend { .. }) => "/".to_owned(),
     }
 }
 
@@ -831,6 +831,7 @@ async fn in_own_name(
         Action::Request(Request::Run { .. } | Request::Approve { .. }) => {
             Err("that is not done in a person's name".into())
         }
+        Action::Request(Request::Amend { what, .. }) => Err(crate::ask::cannot_amend(what)),
     };
     let (change, merge) = match built {
         Ok(built) => built,

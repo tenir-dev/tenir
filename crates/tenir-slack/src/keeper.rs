@@ -128,6 +128,17 @@ pub struct RunLine {
     pub job: String,
     /// `waiting`, `running`, `succeeded` or `failed`.
     pub state: String,
+    /// What the run driver wrote onto the run, once it has.
+    #[serde(default)]
+    pub result: Option<RunEnd>,
+}
+
+/// How a run ended, as far as Slack says it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEnd {
+    #[serde(default)]
+    pub exit_code: Option<i64>,
 }
 
 /// A change asked for in Slack, as the keeper takes it.
