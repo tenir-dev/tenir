@@ -27,6 +27,12 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     setup.keeper.inputs.also = vec!["suite-fault".into()];
     println!("  ops set the keeper up to carry the suite-fault pack");
 
+    // The fault step's check never passes, so each look after the first
+    // only waits: three looks, not the thirty that give the build's
+    // components time to start. The platform is up, so nothing else the
+    // keeper checks meanwhile needs more.
+    let attempts = setup.keeper.checker.attempts;
+    setup.keeper.checker.attempts = 3;
     let undone = |setup: &Setup<'_>| -> anyhow::Result<bool> {
         Ok(setup.head()?.changelog.iter().any(|((c, id), e)| {
             c == &lab()
@@ -41,6 +47,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
             |_| undone(&setup),
         )
         .await?;
+    setup.keeper.checker.attempts = attempts;
     let record = setup.head()?;
     let (id, entry) = record
         .changelog

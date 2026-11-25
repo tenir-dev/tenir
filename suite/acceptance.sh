@@ -54,10 +54,13 @@ else
   echo "FAIL the gate through tenir verify"
   status=1
 fi
-cargo build --quiet --locked -p tenir-suite
+# The suite runs the keeper in its own process, so it is built with
+# optimisations: the suite profile, in the workspace's Cargo.toml.
+cargo build --quiet --locked --profile suite -p tenir-suite
 target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
+tenir_suite="${target}/suite/tenir-suite"
 check_logs() {
-  "${target}/debug/tenir-suite" --check-logs "${logs}" || status=1
+  "${tenir_suite}" --check-logs "${logs}" || status=1
   echo "the logs: ${logs}"
 }
 if [[ "${only}" == "gate" ]]; then
@@ -98,18 +101,31 @@ loaded="$(crane digest "localhost:5001/tenir/tenir:${version}")"
 export TENIR_SUITE_IMAGE="localhost:5001/tenir/tenir@${loaded}"
 echo "the release's image: ${TENIR_SUITE_IMAGE}"
 
-# One scenario, into its own log.
+# One scenario, into its own log. Each line of the log starts with the time
+# it was printed, and the result says how long the scenario took, so that
+# the run shows where its time goes.
+stamp() {
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    printf '%s %s\n' "$(date -u +%H:%M:%S)" "${line}"
+  done
+}
+took() {
+  local seconds=$(($(date +%s) - $1))
+  printf '%dm%02ds' $((seconds / 60)) $((seconds % 60))
+}
 scenario() {
-  if "${target}/debug/tenir-suite" "$1" > "${logs}/$1.log" 2>&1; then
-    echo "PASS $1"
+  local began
+  began="$(date +%s)"
+  if "${tenir_suite}" "$1" 2>&1 | stamp > "${logs}/$1.log"; then
+    echo "PASS $1 in $(took "${began}")"
   else
-    echo "FAIL $1: $(tail -1 "${logs}/$1.log")"
+    echo "FAIL $1 in $(took "${began}"): $(tail -1 "${logs}/$1.log")"
     status=1
   fi
 }
 
 # Every scenario of a full run.
-for name in $("${target}/debug/tenir-suite" --list); do
+for name in $("${tenir_suite}" --list); do
   scenario "${name}"
 done
 

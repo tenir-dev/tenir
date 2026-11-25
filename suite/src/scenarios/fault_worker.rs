@@ -23,11 +23,13 @@ fn runs(url: &str) -> anyhow::Result<Vec<Value>> {
 pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     let mut setup = Setup::start(cluster).await?;
     let echo = echo()?;
-    // A run that lasts long enough to lose its worker.
+    // A run that lasts long enough to lose its worker. Only a run without
+    // a goal is slow, as the run on demand is: the scenario runs that keep
+    // the workload have one, and need not wait.
     let slow = image_from(
         "slow",
         &echo,
-        "RUN printf '#!/bin/sh\\nsleep 40\\nexec /usr/local/bin/agent \"$@\"\\n' > /usr/local/bin/slow && chmod 0755 /usr/local/bin/slow\nENTRYPOINT [\"/usr/local/bin/slow\"]",
+        "RUN printf '#!/bin/sh\\n[ -n \"${TENIR_GOAL:-}\" ] || sleep 40\\nexec /usr/local/bin/agent \"$@\"\\n' > /usr/local/bin/slow && chmod 0755 /usr/local/bin/slow\nENTRYPOINT [\"/usr/local/bin/slow\"]",
     )?;
     setup.kept(&[("slow", &slow)]).await?;
     setup.check_runs();

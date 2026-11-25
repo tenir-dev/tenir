@@ -32,10 +32,13 @@ async fn tasks(setup: &Setup<'_>) -> anyhow::Result<Vec<String>> {
 pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     let mut setup = Setup::start(cluster).await?;
     let echo = echo()?;
+    // Slow only in a run without a goal, the run on demand that loses its
+    // driver: the scenario runs that keep the workload have one, and need
+    // not wait.
     let slow = image_from(
         "slow",
         &echo,
-        "RUN printf '#!/bin/sh\\nsleep 120\\nexec /usr/local/bin/agent \"$@\"\\n' > /usr/local/bin/slow && chmod 0755 /usr/local/bin/slow\nENTRYPOINT [\"/usr/local/bin/slow\"]",
+        "RUN printf '#!/bin/sh\\n[ -n \"${TENIR_GOAL:-}\" ] || sleep 120\\nexec /usr/local/bin/agent \"$@\"\\n' > /usr/local/bin/slow && chmod 0755 /usr/local/bin/slow\nENTRYPOINT [\"/usr/local/bin/slow\"]",
     )?;
     setup.kept(&[("slow", &slow)]).await?;
     // The keeper lists runs, and so sweeps, but judges none: no repair

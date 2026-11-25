@@ -155,10 +155,36 @@ fn keeper_account(object: &Value) -> bool {
     }
 }
 
+/// The image names Argo CD's workloads take when the suite applies `tenir
+/// install` over an Argo CD that a scenario before left.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ArgoImages {
+    /// `tenir install`'s own, upstream's. Argo CD restarts onto them, and
+    /// again at the keeper's argo-cd step, which pins the same images to the
+    /// charter's registry: the path of a first install, which the scenarios
+    /// that prove the build take.
+    Installed,
+    /// The ones Argo CD runs, where they are the same images by digest, so
+    /// that neither the install nor the argo-cd step restarts it: for the
+    /// scenarios that only need Tenir installed.
+    Running,
+}
+
 /// `tenir install` for a cluster without a GitOps engine, applied twice as
 /// it says, without what [`install_objects`] leaves out.
-pub fn install_tenir(cluster: &Cluster, image: &str) -> anyhow::Result<()> {
-    let objects = install_objects(image)?;
+pub fn install_tenir(cluster: &Cluster, image: &str, argo: ArgoImages) -> anyhow::Result<()> {
+    let mut objects = install_objects(image)?;
+    if argo == ArgoImages::Running {
+        let running: Value = serde_json::from_str(&cluster.kubectl(&[
+            "-n",
+            "argocd",
+            "get",
+            "deployments,statefulsets",
+            "-o",
+            "json",
+        ])?)?;
+        keep_running_images(&mut objects, &running);
+    }
     let manifests = manifests(&objects)?;
     let _ = cluster.kubectl_with(&APPLY, Some(manifests.as_bytes()));
     cluster.kubectl(&[
@@ -186,18 +212,77 @@ pub fn install_tenir(cluster: &Cluster, image: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A fresh record from the build fixture, the pack images the plan needs in
-/// the kind registry, Tenir installed, and, when `publish`, the record on
-/// the cluster's Git server.
-pub fn prepare(cluster: &Cluster, publish: bool) -> anyhow::Result<(Record, Inputs)> {
-    prepare_from(cluster, build_files()?, publish)
+/// Gives each container of Argo CD's workloads in `objects` the image that
+/// `running`, a list of the cluster's Deployments and StatefulSets in
+/// Argo CD's namespace, runs it with, where the two are the same image by
+/// digest under other names. Any other image stays as it is.
+fn keep_running_images(objects: &mut [Value], running: &Value) {
+    const CONTAINERS: [&str; 2] = ["containers", "initContainers"];
+    let key = |workload: &Value, container: &Value| {
+        (
+            workload["kind"].as_str().unwrap_or_default().to_owned(),
+            workload["metadata"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            container["name"].as_str().unwrap_or_default().to_owned(),
+        )
+    };
+    let mut images = BTreeMap::new();
+    for workload in running["items"].as_array().into_iter().flatten() {
+        for list in CONTAINERS {
+            for container in workload["spec"]["template"]["spec"][list]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if let Some(image) = container["image"].as_str() {
+                    images.insert(key(workload, container), image.to_owned());
+                }
+            }
+        }
+    }
+    let digest = |image: &str| image.split_once('@').map(|(_, d)| d.to_owned());
+    for workload in objects
+        .iter_mut()
+        .filter(|o| o["metadata"]["namespace"] == "argocd")
+    {
+        let shape = workload.clone();
+        for list in CONTAINERS {
+            // A pointer, as indexing a value to change it would add the
+            // fields it does not have to every object that is no workload.
+            let Some(containers) = workload
+                .pointer_mut(&format!("/spec/template/spec/{list}"))
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            for container in containers {
+                let Some(live) = images.get(&key(&shape, container)) else {
+                    continue;
+                };
+                let installed = container["image"].as_str().unwrap_or_default();
+                if digest(installed).is_some() && digest(installed) == digest(live) {
+                    container["image"] = Value::String(live.clone());
+                }
+            }
+        }
+    }
 }
 
-/// As [`prepare`], from other files.
+/// A fresh record from the build fixture, the pack images the plan needs in
+/// the kind registry, Tenir installed as `tenir install` has it, and, when
+/// `publish`, the record on the cluster's Git server.
+pub fn prepare(cluster: &Cluster, publish: bool) -> anyhow::Result<(Record, Inputs)> {
+    prepare_from(cluster, build_files()?, publish, ArgoImages::Installed)
+}
+
+/// As [`prepare`], from other files, with Argo CD's images as `argo` says.
 pub fn prepare_from(
     cluster: &Cluster,
     files: Files,
     publish: bool,
+    argo: ArgoImages,
 ) -> anyhow::Result<(Record, Inputs)> {
     let sources = files
         .iter()
@@ -223,7 +308,7 @@ pub fn prepare_from(
     if publish {
         record.publish(cluster)?;
     }
-    install_tenir(cluster, &inputs.keeper_image)?;
+    install_tenir(cluster, &inputs.keeper_image, argo)?;
     println!("  Tenir is installed");
     Ok((record, inputs))
 }
@@ -299,6 +384,62 @@ mod tests {
             "argocd-notifications-secret"
         )));
         assert!(applied_by_the_suite(&object("Deployment", "argocd-server")));
+    }
+
+    fn workload(kind: &str, namespace: &str, name: &str, image: &str) -> Value {
+        serde_json::json!({
+            "kind": kind,
+            "metadata": { "name": name, "namespace": namespace },
+            "spec": { "template": { "spec": {
+                "initContainers": [{ "name": "copyutil", "image": image }],
+                "containers": [{ "name": name, "image": image }],
+            } } },
+        })
+    }
+
+    fn images(object: &Value) -> Vec<&str> {
+        let spec = &object["spec"]["template"]["spec"];
+        [&spec["initContainers"][0], &spec["containers"][0]]
+            .iter()
+            .map(|c| c["image"].as_str().unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn argo_cd_keeps_the_names_it_runs_its_images_by() {
+        let upstream = "quay.io/argoproj/argocd:v3.6.1@sha256:aaa";
+        let mirrored = "localhost:5001/tenir/argocd:v3.6.1@sha256:aaa";
+        let running = serde_json::json!({ "items": [
+            workload("Deployment", "argocd", "argocd-server", mirrored),
+            workload("StatefulSet", "argocd", "argocd-application-controller", "localhost:5001/tenir/argocd:v3.6.0@sha256:bbb"),
+        ] });
+        let mut objects = vec![
+            workload("Deployment", "argocd", "argocd-server", upstream),
+            // Another image than the one it runs: a new install's.
+            workload(
+                "StatefulSet",
+                "argocd",
+                "argocd-application-controller",
+                upstream,
+            ),
+            // Not running yet.
+            workload("Deployment", "argocd", "argocd-repo-server", upstream),
+            // Not Argo CD's.
+            workload("Deployment", "tenir-system", "argocd-server", upstream),
+            // No workload: it stays exactly as it is.
+            serde_json::json!({
+                "kind": "ConfigMap",
+                "metadata": { "name": "argocd-cm", "namespace": "argocd" },
+                "data": {},
+            }),
+        ];
+        let config = objects[4].clone();
+        keep_running_images(&mut objects, &running);
+        assert_eq!(images(&objects[0]), [mirrored, mirrored]);
+        assert_eq!(images(&objects[1]), [upstream, upstream]);
+        assert_eq!(images(&objects[2]), [upstream, upstream]);
+        assert_eq!(images(&objects[3]), [upstream, upstream]);
+        assert_eq!(objects[4], config);
     }
 
     #[test]
