@@ -81,8 +81,9 @@ spec:
               - secret:
                   name: tenir-agent-door
                   items: [{ key: token, path: agent-token }]
-        # Outlives a restart of the container, not of the pod: the open
-        # matters are then posted afresh.
+        # Outlives a restart of the container, not of the pod. A new pod
+        # finds its cards again in the channels, by the matter's key each
+        # one carries, and posts none of them a second time.
         - name: ledger
           emptyDir: {}
 ---

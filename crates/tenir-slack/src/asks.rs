@@ -67,6 +67,7 @@ impl Desk {
         match taken.request {
             Request::Run { workload } => match self.keeper.start_run(workload).await {
                 Ok(job) => {
+                    note!("started the run {job} of {workload} for {}", taken.user);
                     self.follow(
                         &taken,
                         Followed::Run {
@@ -77,8 +78,14 @@ impl Desk {
                     );
                     format!("I started the run {job} of {workload}. I say here how it ends.").into()
                 }
-                Err(KeeperError::Refused(why)) => format!("I did not start a run: {why}").into(),
-                Err(e) => format!("I could not start a run: {e}").into(),
+                Err(KeeperError::Refused(why)) => {
+                    note!("the keeper did not start a run of {workload}: {why}");
+                    format!("I did not start a run: {why}").into()
+                }
+                Err(e) => {
+                    note!("could not start a run of {workload}: {e}");
+                    format!("I could not start a run: {e}").into()
+                }
             },
             Request::NewVersion { .. } | Request::Retire { .. } if !in_their_name => {
                 let asked = Prepare {
@@ -88,6 +95,17 @@ impl Desk {
                 };
                 match self.keeper.prepare(&asked).await {
                     Ok(prepared) => {
+                        note!(
+                            "{} #{}, {}, for {}",
+                            if prepared.updated {
+                                "updated"
+                            } else {
+                                "opened"
+                            },
+                            prepared.number,
+                            prepared.title,
+                            taken.user
+                        );
                         self.follow(
                             &taken,
                             Followed::Change {
@@ -112,8 +130,14 @@ impl Desk {
                             None => text.into(),
                         }
                     }
-                    Err(KeeperError::Refused(why)) => format!("I did not prepare it: {why}").into(),
-                    Err(e) => format!("I could not prepare it: {e}").into(),
+                    Err(KeeperError::Refused(why)) => {
+                        note!("the keeper did not prepare a change: {why}");
+                        format!("I did not prepare it: {why}").into()
+                    }
+                    Err(e) => {
+                        note!("could not prepare a change: {e}");
+                        format!("I could not prepare it: {e}").into()
+                    }
                 }
             }
             _ if in_their_name => match &self.people {
@@ -253,6 +277,11 @@ pub async fn follow_round(
                 kept.push(follow);
                 continue;
             }
+            note!(
+                "said in {}, thread {}: {line}",
+                follow.channel,
+                follow.thread
+            );
             follow.last = stage;
         }
         if !over {

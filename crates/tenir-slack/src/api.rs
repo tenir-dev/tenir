@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Slack's Web API, as far as Tenir uses it: who am I, open the socket,
-//! post, change, post to one person only, and read a thread.
+//! post, change, post to one person only, read a thread, and read back a
+//! channel's recent messages.
 //!
 //! A refusal of Slack's becomes a [`Refused`] with a plain reason. When
 //! Slack says to wait, the call waits and tries again, a few times. No
@@ -23,6 +24,9 @@ const PAGE: usize = 200;
 /// The most messages of a thread Tenir reads. A longer thread is cut at its
 /// start, and [`Thread::cut`] says so.
 pub const THREAD_LIMIT: usize = 1000;
+
+/// The most messages of a channel Tenir reads back, newest first.
+pub const HISTORY_LIMIT: usize = 1000;
 
 /// A token of the Slack app. It never prints.
 #[derive(Clone)]
@@ -107,6 +111,9 @@ pub struct Post<'a> {
     pub thread: Option<&'a str>,
     /// With a thread: show the answer in the channel too.
     pub also_in_channel: bool,
+    /// What the message carries for Tenir alone, as Slack's metadata: an
+    /// `event_type` and an `event_payload`. Nobody reads it in the channel.
+    pub metadata: Option<&'a Value>,
 }
 
 /// Where a posted message is.
@@ -127,6 +134,9 @@ pub struct Said {
     #[serde(default)]
     pub text: String,
     pub ts: String,
+    /// What the message carries for its app, when it was read with it.
+    #[serde(default)]
+    pub metadata: Option<Value>,
 }
 
 /// A thread, oldest message first.
@@ -214,6 +224,9 @@ impl Slack {
                 body["reply_broadcast"] = json!(true);
             }
         }
+        if let Some(metadata) = post.metadata {
+            body["metadata"] = metadata.clone();
+        }
         let answer = self.json("chat.postMessage", &self.bot, &body).await?;
         Ok(Posted {
             channel: text(&answer, "channel")?,
@@ -230,6 +243,19 @@ impl Slack {
         text: &str,
         blocks: Option<&Value>,
     ) -> Result<(), Refused> {
+        self.change_with(at, text, blocks, None).await
+    }
+
+    /// Changes a message in place as [`Slack::change`] does, and replaces
+    /// what it carries for Tenir alone. Without `metadata`, it keeps what it
+    /// carried.
+    pub async fn change_with(
+        &self,
+        at: &Posted,
+        text: &str,
+        blocks: Option<&Value>,
+        metadata: Option<&Value>,
+    ) -> Result<(), Refused> {
         let mut body = json!({
             "channel": at.channel,
             "ts": at.ts,
@@ -239,6 +265,9 @@ impl Slack {
         // An empty list takes the earlier blocks away; leaving the field out
         // would keep them.
         body["blocks"] = blocks.cloned().unwrap_or_else(|| json!([]));
+        if let Some(metadata) = metadata {
+            body["metadata"] = metadata.clone();
+        }
         self.json("chat.update", &self.bot, &body).await.map(|_| ())
     }
 
@@ -304,6 +333,43 @@ impl Slack {
             thread.cut = true;
         }
         Ok(thread)
+    }
+
+    /// Reads back a channel's messages since `oldest`, a Unix time in
+    /// seconds, by `conversations.history`, with what each carries for its
+    /// app: newest first, and at most [`HISTORY_LIMIT`] of them. Answers in
+    /// threads are not among them.
+    pub async fn history(&self, channel: &str, oldest: i64) -> Result<Vec<Said>, Refused> {
+        let mut said: Vec<Said> = Vec::new();
+        let mut cursor = String::new();
+        let oldest = oldest.to_string();
+        let limit = PAGE.to_string();
+        loop {
+            let mut form = vec![
+                ("channel", channel),
+                ("oldest", oldest.as_str()),
+                ("limit", limit.as_str()),
+                ("include_all_metadata", "true"),
+            ];
+            if !cursor.is_empty() {
+                form.push(("cursor", cursor.as_str()));
+            }
+            let answer = self.form("conversations.history", &self.bot, &form).await?;
+            let page: Vec<Said> =
+                serde_json::from_value(answer["messages"].clone()).map_err(|e| {
+                    Refused::Unreachable(format!("Slack's history was not understood: {e}"))
+                })?;
+            said.extend(page);
+            cursor = answer["response_metadata"]["next_cursor"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if cursor.is_empty() || said.len() >= HISTORY_LIMIT {
+                break;
+            }
+        }
+        said.truncate(HISTORY_LIMIT);
+        Ok(said)
     }
 
     async fn json(&self, method: &str, token: &Token, body: &Value) -> Result<Value, Refused> {
@@ -632,6 +698,77 @@ mod tests {
         );
         assert_eq!(thread.messages[1].user, None);
         assert!(!thread.cut);
+    }
+
+    #[tokio::test]
+    async fn a_channel_is_read_back_with_what_each_message_carries_for_tenir() {
+        let (server, slack) = slack().await;
+        Mock::given(path("/conversations.history"))
+            .and(body_string_contains("cursor=next"))
+            .respond_with(ok(json!({
+                "messages": [{ "bot_id": "B1", "text": "older", "ts": "1" }],
+                "response_metadata": { "next_cursor": "" },
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/conversations.history"))
+            .and(body_string_contains("channel=C1"))
+            .and(body_string_contains("oldest=1700000000"))
+            .and(body_string_contains("include_all_metadata=true"))
+            .respond_with(ok(json!({
+                "messages": [
+                    {
+                        "bot_id": "B1", "text": "growth/notes is unmet", "ts": "3",
+                        "metadata": { "event_type": "tenir_matter", "event_payload": { "key": "k" } },
+                    },
+                    { "user": "U2", "text": "anyone?", "ts": "2" },
+                ],
+                "has_more": true,
+                "response_metadata": { "next_cursor": "next" },
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let said = slack.history("C1", 1_700_000_000).await.unwrap();
+        let ts: Vec<&str> = said.iter().map(|m| m.ts.as_str()).collect();
+        assert_eq!(ts, ["3", "2", "1"]);
+        assert_eq!(
+            said[0].metadata.as_ref().unwrap()["event_payload"]["key"],
+            "k"
+        );
+        assert_eq!(said[1].metadata, None);
+    }
+
+    #[tokio::test]
+    async fn a_post_and_a_change_can_carry_metadata_for_tenir() {
+        let (server, slack) = slack().await;
+        let card = json!({ "event_type": "tenir_matter", "event_payload": { "key": "k" } });
+        Mock::given(path("/chat.postMessage"))
+            .and(body_partial_json(json!({ "metadata": card })))
+            .respond_with(ok(json!({ "channel": "C1", "ts": "1700000001.000200" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/chat.update"))
+            .and(body_partial_json(json!({ "metadata": card })))
+            .respond_with(ok(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let at = slack
+            .post(&Post {
+                channel: "C1",
+                text: "growth/notes is unmet",
+                metadata: Some(&card),
+                ..Post::default()
+            })
+            .await
+            .unwrap();
+        slack
+            .change_with(&at, "growth/notes is kept again", None, Some(&card))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

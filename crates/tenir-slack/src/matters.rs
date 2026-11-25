@@ -7,14 +7,23 @@
 //! matter is gets changed in place, and a matter that ended gets its end
 //! drawn and said once in the channel.
 //!
+//! Each card carries its matter's key for Tenir alone, as Slack's metadata,
+//! so that a Slack process that starts without its ledger, as a new pod
+//! does, finds its cards again instead of posting them a second time.
+//!
 //! Nothing is decided here. The keeper lists, and this draws.
 
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tenir_chat::{Ended, Matter, Outcome};
 
-use crate::api::{Post, Refused, Slack};
-use crate::ledger::{Entry, Ledger};
+use crate::api::{Me, Post, Refused, Slack};
+use crate::ledger::{Entry, Ledger, REMEMBERED_FOR};
 use crate::messages::{self, Message};
+
+/// The `event_type` of what a card carries for Tenir alone: its matter's
+/// key, and whether it shows the matter's end.
+pub const CARD: &str = "tenir_matter";
 
 /// Where the matters are drawn, and how.
 #[derive(Debug, Clone, Copy)]
@@ -82,9 +91,11 @@ async fn channel_round(
                         channel,
                         text: &message.text,
                         blocks: Some(&message.blocks),
+                        metadata: Some(&card(matter)),
                         ..Post::default()
                     })
                     .await?;
+                note!("posted the card of {} in {channel}", matter.key);
                 ledger.matters.insert(
                     name,
                     Entry {
@@ -139,16 +150,27 @@ async fn show(to: &Channels<'_>, entry: &mut Entry, matter: &Matter) -> Result<(
     if shown != entry.shown {
         match to
             .slack
-            .change(&entry.at(), &message.text, Some(&message.blocks))
+            .change_with(
+                &entry.at(),
+                &message.text,
+                Some(&message.blocks),
+                Some(&card(matter)),
+            )
             .await
         {
             Ok(()) => {
+                note!("changed the card of {} in {}", matter.key, entry.channel);
                 entry.shown = shown;
                 entry.matter = matter.clone();
             }
             // Someone deleted it. It is not posted again, and its end is
             // not said under a message that is gone.
             Err(Refused::MessageGone) => {
+                note!(
+                    "the card of {} in {} was deleted; it is not posted again",
+                    matter.key,
+                    entry.channel
+                );
                 entry.gone = true;
                 return Ok(());
             }
@@ -167,11 +189,105 @@ async fn show(to: &Channels<'_>, entry: &mut Entry, matter: &Matter) -> Result<(
                     ..Post::default()
                 })
                 .await?;
+            note!(
+                "said in {} that {} ended: {:?}",
+                entry.channel,
+                matter.key,
+                ended.outcome
+            );
             entry.told = true;
         }
         entry.ended_at = Some(ended.at.clone());
     }
     Ok(())
+}
+
+/// What a card carries for Tenir alone.
+fn card(matter: &Matter) -> Value {
+    json!({
+        "event_type": CARD,
+        "event_payload": { "key": matter.key, "ended": matter.ended.is_some() },
+    })
+}
+
+/// Finds Tenir's own cards of the matters the keeper lists among each
+/// channel's recent messages, and files them in the ledger, for a Slack
+/// process that starts without one. A matter whose card is found is then
+/// not posted again. Returns how many cards were found, and the channels
+/// that could not be read.
+pub async fn read_back(
+    to: &Channels<'_>,
+    me: &Me,
+    listed: &[Matter],
+    ledger: &mut Ledger,
+    now: jiff::Timestamp,
+) -> (usize, Vec<Trouble>) {
+    let mut found = 0;
+    let mut troubles = Vec::new();
+    for channel in to.channels {
+        let said = match to
+            .slack
+            .history(channel, now.as_second() - REMEMBERED_FOR)
+            .await
+        {
+            Ok(said) => said,
+            Err(why) => {
+                troubles.push(Trouble {
+                    channel: channel.clone(),
+                    why,
+                });
+                continue;
+            }
+        };
+        // Newest first: the newest card of a matter is the one that stands
+        // for it.
+        for message in said {
+            let mine = (message.bot_id.is_some() && message.bot_id == me.bot_id)
+                || message.user.as_deref() == Some(me.user_id.as_str());
+            let Some(payload) = message
+                .metadata
+                .as_ref()
+                .filter(|m| mine && m["event_type"] == CARD)
+                .map(|m| &m["event_payload"])
+            else {
+                continue;
+            };
+            let Some(matter) = payload["key"]
+                .as_str()
+                .and_then(|key| listed.iter().find(|m| m.key == key))
+            else {
+                continue;
+            };
+            let name = Ledger::name(channel, &matter.key);
+            if ledger.matters.contains_key(&name) {
+                continue;
+            }
+            let drawn = messages::matter(matter, to.act);
+            // A card that showed the end was followed by the line that says
+            // it: the channel is not told a second time.
+            let told = payload["ended"].as_bool() == Some(true);
+            ledger.matters.insert(
+                name,
+                Entry {
+                    channel: channel.clone(),
+                    ts: message.ts.clone(),
+                    matter: matter.clone(),
+                    // A card that already shows what it would show now is
+                    // not changed.
+                    shown: if message.text == drawn.text {
+                        digest(&drawn)
+                    } else {
+                        String::new()
+                    },
+                    ended_at: matter.ended.as_ref().filter(|_| told).map(|e| e.at.clone()),
+                    told,
+                    gone: false,
+                },
+            );
+            found += 1;
+        }
+    }
+    (found, troubles)
 }
 
 /// A digest of a message in both its forms.
@@ -272,7 +388,8 @@ mod tests {
         (server, slack)
     }
 
-    /// The calls a stand-in received, as `(method, body)`.
+    /// The calls a stand-in received, as `(method, body)`. A call sent as a
+    /// form, such as reading a channel back, has a body of null.
     async fn calls(server: &MockServer) -> Vec<(String, Value)> {
         server
             .received_requests()
@@ -282,7 +399,7 @@ mod tests {
             .map(|r| {
                 (
                     r.url.path().trim_start_matches('/').to_owned(),
-                    serde_json::from_slice(&r.body).unwrap(),
+                    serde_json::from_slice(&r.body).unwrap_or(Value::Null),
                 )
             })
             .collect()
@@ -319,6 +436,10 @@ mod tests {
                 .unwrap()
                 .starts_with("growth/release-notes is unmet")
         );
+        // The card carries its matter's key for Tenir alone.
+        assert_eq!(calls[0].1["metadata"]["event_type"], CARD);
+        assert_eq!(calls[0].1["metadata"]["event_payload"]["key"], unmet().key);
+        assert_eq!(calls[0].1["metadata"]["event_payload"]["ended"], false);
     }
 
     #[tokio::test]
@@ -336,6 +457,138 @@ mod tests {
         let mut after_restart: Ledger = serde_json::from_str(&saved).unwrap();
         draw(&to, &[unmet()], &mut after_restart, now()).await;
         assert_eq!(count(&calls(&server).await, "chat.postMessage"), 1);
+    }
+
+    fn me() -> Me {
+        Me {
+            user_id: "UTENIR".into(),
+            team: "T1".into(),
+            bot_id: Some("BTENIR".into()),
+        }
+    }
+
+    /// A channel whose history holds Tenir's card of `matter`, a card of
+    /// another app's with the same metadata, and a person's message.
+    async fn history_with(server: &MockServer, matter: &Matter, act: bool) {
+        let card = json!({
+            "event_type": CARD,
+            "event_payload": { "key": matter.key, "ended": matter.ended.is_some() },
+        });
+        Mock::given(path("/conversations.history"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "messages": [
+                    { "user": "U7", "text": "is nosy still failing?", "ts": "1700000000.000009" },
+                    { "bot_id": "BOTHER", "text": "copied", "ts": "1700000000.000008", "metadata": card },
+                    {
+                        "user": "UTENIR", "bot_id": "BTENIR",
+                        "text": messages::matter(matter, act).text,
+                        "ts": "1700000000.000004", "metadata": card,
+                    },
+                ],
+                "response_metadata": { "next_cursor": "" },
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_new_process_finds_its_cards_and_posts_none_of_them_again() {
+        let (server, slack) = slack().await;
+        history_with(&server, &unmet(), false).await;
+        let channels = one("C1");
+        let to = Channels {
+            slack: &slack,
+            channels: &channels,
+            act: false,
+        };
+        let mut ledger = Ledger::default();
+        let (found, troubles) = read_back(&to, &me(), &[unmet()], &mut ledger, now()).await;
+        assert_eq!((found, troubles), (1, vec![]));
+        let entry = ledger.matters.values().next().unwrap();
+        assert_eq!(
+            entry.ts, "1700000000.000004",
+            "Tenir's own card, not a copy"
+        );
+        assert!(!entry.told);
+        draw(&to, &[unmet()], &mut ledger, now()).await;
+        let first = calls(&server).await;
+        assert_eq!(count(&first, "chat.postMessage"), 0, "not posted again");
+        assert_eq!(count(&first, "chat.update"), 0, "it already shows this");
+        draw(&to, &[kept_again()], &mut ledger, now()).await;
+        let second = calls(&server).await;
+        let (_, change) = second.iter().find(|(m, _)| m == "chat.update").unwrap();
+        assert_eq!(change["ts"], "1700000000.000004");
+        assert_eq!(change["metadata"]["event_payload"]["ended"], true);
+        assert_eq!(count(&second, "chat.postMessage"), 1, "its end, said once");
+    }
+
+    #[tokio::test]
+    async fn a_card_that_already_showed_its_end_is_not_said_to_have_ended_again() {
+        let (server, slack) = slack().await;
+        history_with(&server, &kept_again(), true).await;
+        let channels = one("C1");
+        let to = Channels {
+            slack: &slack,
+            channels: &channels,
+            act: true,
+        };
+        let mut ledger = Ledger::default();
+        read_back(&to, &me(), &[kept_again()], &mut ledger, now()).await;
+        for _ in 0..2 {
+            draw(&to, &[kept_again()], &mut ledger, now()).await;
+        }
+        let calls = calls(&server).await;
+        assert_eq!(count(&calls, "chat.postMessage"), 0);
+        assert_eq!(count(&calls, "chat.update"), 0);
+        assert_eq!(
+            ledger.matters.values().next().unwrap().ended_at.as_deref(),
+            Some(NOW)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_card_of_a_matter_the_keeper_no_longer_lists_is_left_as_it_is() {
+        let (server, slack) = slack().await;
+        history_with(&server, &unmet(), false).await;
+        let channels = one("C1");
+        let to = Channels {
+            slack: &slack,
+            channels: &channels,
+            act: false,
+        };
+        let mut ledger = Ledger::default();
+        let (found, _) = read_back(&to, &me(), &[], &mut ledger, now()).await;
+        assert_eq!(found, 0);
+        assert!(ledger.matters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_cannot_be_read_back_is_named() {
+        let (server, slack) = slack().await;
+        Mock::given(path("/conversations.history"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "ok": false, "error": "not_in_channel" })),
+            )
+            .mount(&server)
+            .await;
+        let channels = one("C1");
+        let to = Channels {
+            slack: &slack,
+            channels: &channels,
+            act: false,
+        };
+        let mut ledger = Ledger::default();
+        let (found, troubles) = read_back(&to, &me(), &[unmet()], &mut ledger, now()).await;
+        assert_eq!(found, 0);
+        assert_eq!(
+            troubles,
+            [Trouble {
+                channel: "C1".into(),
+                why: Refused::NotInChannel
+            }]
+        );
     }
 
     #[tokio::test]
