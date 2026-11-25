@@ -344,18 +344,20 @@ pub fn for_run(
                     "{} calls {hosts}, which {}'s reach does not list. Ops can add it to the reach in the charter.",
                     w.name, w.team
                 ),
+                // What the runs show is that they fail where they call the
+                // host; that the reach refused it is not always recorded.
                 vec![
                     option(
                         "refuse",
                         "Keep the reach as it is.".into(),
-                        "The run keeps failing at the refused call.".into(),
+                        format!("Its runs keep failing if they still call {hosts}."),
                     ),
                     pause(w.name.as_str()),
                 ],
                 meanwhile(
                     w.name.as_str(),
                     while_open,
-                    format!("Runs continue, and calls to {hosts} are refused."),
+                    format!("Runs continue, and the reach still does not name {hosts}."),
                 ),
             ),
         ));

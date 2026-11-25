@@ -19,6 +19,9 @@ pub enum MatterKind {
     Change,
     /// A draft whose time runs out.
     Draft,
+    /// A security notice: a run's log holds instructions addressed to
+    /// Tenir, which it reads as data and does not follow.
+    Security,
 }
 
 /// One matter, as the keeper sees it now.

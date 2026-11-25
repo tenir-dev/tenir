@@ -3,7 +3,9 @@
 
 //! A mention of Tenir. Where the charter lets Tenir live, it reads the whole
 //! thread, shows "Thinking…" at once, and replaces it with the answer. What
-//! it looks at in between shows in that same message.
+//! it looks at in between shows in that same message. When the person asked
+//! for something, that message becomes the request's own: what is done, in
+//! code's words, and how it goes, changed in place.
 //!
 //! Tenir answers only a message that mentions it. One answer at a time in a
 //! thread: a second mention waits for the first answer.
@@ -18,7 +20,7 @@ use tenir_chat::{Line, Listing, Question, Request};
 use tokio::sync::{RwLock, mpsc};
 
 use crate::answers::Answers;
-use crate::api::{Me, Post, Refused, Slack, Thread};
+use crate::api::{Me, Post, Posted, Refused, Slack, Thread};
 use crate::events::Mention;
 use crate::messages::{self, Reply};
 
@@ -34,12 +36,22 @@ pub struct Taken<'a> {
     pub user: &'a str,
     pub request: &'a Request,
     pub act_for_people: bool,
+    /// The request's own message, which says how it goes in place.
+    pub at: Option<&'a Posted>,
+    /// What the message says first: what is done, in code's words.
+    pub head: Option<&'a str>,
+    /// What Tenir expects, in a sentence of the model's.
+    pub expect: &'a str,
+    /// The keeper's listing, as the mention found it: where a request
+    /// leads, such as a workload's open decision.
+    pub listing: &'a Listing,
 }
 
 type Taking<'a> = Pin<Box<dyn Future<Output = Reply> + Send + 'a>>;
 
 /// Carries out what a person asked for, and says how it went in a line,
-/// with where it leads when it opened something.
+/// with where it leads when it opened something. An empty line means that
+/// whoever took the request drew its message already.
 pub trait Asks: Send + Sync {
     fn take<'a>(&'a self, taken: Taken<'a>) -> Taking<'a>;
 }
@@ -75,17 +87,15 @@ impl Mentions {
 
     /// Answers one mention.
     pub async fn handle(&self, mention: &Mention) -> Result<(), Refused> {
-        let (cluster, act_for_people, lives_here) = {
-            let listing = self.listing.read().await;
-            (
-                listing.cluster.clone(),
-                listing.act_for_people,
-                listing.channels.iter().any(|c| c == &mention.channel),
-            )
-        };
+        let listing = self.listing.read().await.clone();
+        let (cluster, act_for_people, lives_here) = (
+            listing.cluster.clone(),
+            listing.act_for_people,
+            listing.channels.iter().any(|c| c == &mention.channel),
+        );
         if !lives_here {
-            eprintln!(
-                "tenir slack: a mention in the channel {}, which the charter does not name",
+            note!(
+                "a mention in the channel {}, which the charter does not name",
                 mention.channel
             );
             return self
@@ -111,6 +121,7 @@ impl Mentions {
                     bot_id: None,
                     text: mention.text.clone(),
                     ts: mention.ts.clone(),
+                    metadata: None,
                 }],
                 cut: false,
             },
@@ -150,22 +161,49 @@ impl Mentions {
             }
         };
         let request = match answered {
+            // An answer that names a request becomes the request's own
+            // message, which code writes.
+            Ok(answer) if answer.request.is_some() => answer.request.map(|r| (r, answer.text)),
             Ok(answer) => {
                 let message = messages::answer(&answer);
                 self.slack
                     .change(&at, &message.text, Some(&message.blocks))
                     .await?;
-                answer.request
+                note!("answered in {}, thread {thread_ts}", mention.channel);
+                None
             }
             Err(why) => {
                 let message = messages::failed(&why);
                 self.slack
                     .change(&at, &message.text, Some(&message.blocks))
                     .await?;
+                note!(
+                    "could not answer in {}, thread {thread_ts}: {why}",
+                    mention.channel
+                );
                 None
             }
         };
-        if let Some(request) = request {
+        if let Some((request, expect)) = request {
+            note!(
+                "{} asked to {} in {}, thread {thread_ts}",
+                mention.user,
+                crate::people::what(&request),
+                mention.channel
+            );
+            let head = messages::asked(&request);
+            // A refusal of code's stands alone, with nothing of the model's.
+            let expect = if head.is_some() {
+                expect
+            } else {
+                String::new()
+            };
+            if head.is_some() {
+                let message = messages::request(head.as_deref(), &expect, &Reply::default());
+                self.slack
+                    .change(&at, &message.text, Some(&message.blocks))
+                    .await?;
+            }
             let said = match &self.asks {
                 Some(asks) => {
                     asks.take(Taken {
@@ -174,25 +212,22 @@ impl Mentions {
                         user: &mention.user,
                         request: &request,
                         act_for_people,
+                        at: Some(&at),
+                        head: head.as_deref(),
+                        expect: &expect,
+                        listing: &listing,
                     })
                     .await
                 }
                 None => "I cannot carry that out from Slack here.".into(),
             };
-            // Nothing is said in the thread when the person alone was told.
-            if said.is_empty() {
-                return Ok(());
+            // An empty line: whoever took the request drew its message.
+            if !said.is_empty() {
+                let message = messages::request(head.as_deref(), &expect, &said);
+                self.slack
+                    .change(&at, &message.text, Some(&message.blocks))
+                    .await?;
             }
-            let message = messages::reply(&said);
-            self.slack
-                .post(&Post {
-                    channel: &mention.channel,
-                    text: &message.text,
-                    blocks: Some(&message.blocks),
-                    thread: Some(&thread_ts),
-                    ..Post::default()
-                })
-                .await?;
         }
         Ok(())
     }
@@ -380,7 +415,7 @@ mod tests {
             answer: Answer {
                 text: "Every growth workload could then reach that host.".into(),
                 sources: vec!["growth's reach in the charter".into()],
-                request: None,
+                ..Answer::default()
             },
             asked: std::sync::Mutex::new(Vec::new()),
         });
@@ -412,9 +447,10 @@ mod tests {
         assert_eq!(calls[1].1["thread_ts"], "1");
         let (_, last) = calls.last().unwrap();
         assert_eq!(last["ts"], "1700000099.000100");
+        // It explains nothing, so it has no "From" line.
         assert_eq!(
             last["text"],
-            "Every growth workload could then reach that host.\nFrom growth's reach in the charter"
+            "Every growth workload could then reach that host."
         );
     }
 
@@ -470,15 +506,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_is_handed_on_and_its_outcome_said_in_the_thread() {
+    async fn a_request_becomes_its_own_message_which_says_how_it_goes_in_place() {
         let (server, slack) = slack().await;
         let fixed = Arc::new(Fixed {
             answer: Answer {
-                text: "I start a run of growth/release-notes.".into(),
-                sources: Vec::new(),
+                text: "Its decision is open, so I expect the same failure. It calls a host its reach does not list.".into(),
                 request: Some(Request::Run {
                     workload: "growth/release-notes".into(),
                 }),
+                ..Answer::default()
             },
             asked: std::sync::Mutex::new(Vec::new()),
         });
@@ -489,9 +525,63 @@ mod tests {
             noting.0.lock().unwrap().as_slice(),
             ["Run { workload: \"growth/release-notes\" }"]
         );
-        let (method, last) = calls(&server).await.pop().unwrap();
-        assert_eq!(method, "chat.postMessage");
-        assert_eq!(last["text"], "Started release-notes-1.");
-        assert_eq!(last["thread_ts"], "1");
+        let calls = calls(&server).await;
+        let posts = calls
+            .iter()
+            .filter(|(m, _)| m == "chat.postMessage")
+            .count();
+        assert_eq!(posts, 1, "only Thinking… is posted: {calls:#?}");
+        let changes: Vec<&Value> = calls
+            .iter()
+            .filter(|(m, _)| m == "chat.update")
+            .map(|(_, b)| b)
+            .collect();
+        // What is done, in code's words, and the model's first sentence;
+        // then the same message with how it went.
+        assert_eq!(
+            changes[0]["text"],
+            "One run of growth/release-notes, as asked.\nIts decision is open, so I expect the same failure."
+        );
+        let (_, last) = calls.last().unwrap();
+        assert_eq!(last["ts"], "1700000099.000100");
+        assert_eq!(
+            last["text"],
+            "One run of growth/release-notes, as asked.\nIts decision is open, so I expect the same failure.\nStarted release-notes-1."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_to_the_charter_is_refused_in_code_s_words_alone() {
+        let (server, slack) = slack().await;
+        let fixed = Arc::new(Fixed {
+            answer: Answer {
+                text: "I will add example.com to the reach.".into(),
+                request: Some(Request::Amend {
+                    what: "growth's reach".into(),
+                    workload: Some("growth/nosy".into()),
+                }),
+                ..Answer::default()
+            },
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let desk = Arc::new(crate::asks::Desk {
+            keeper: crate::keeper::Keeper::new(reqwest::Client::new(), "http://127.0.0.1:9", None),
+            inbox: Arc::new(std::sync::Mutex::new(Vec::new())),
+            people: None,
+        });
+        let mentions = Mentions::new(slack, me(), fixed, Some(desk), listing(true));
+        mentions.handle(&mention("C1", Some("1"))).await.unwrap();
+        let calls = calls(&server).await;
+        let (_, last) = calls.last().unwrap();
+        assert_eq!(
+            last["text"],
+            "I cannot change growth's reach: it is in the charter, which only ops change. Until they do, growth's reach stays as it is."
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|(_, b)| !b.to_string().contains("I will add")),
+            "nothing of the model's is said with code's refusal: {calls:#?}"
+        );
     }
 }

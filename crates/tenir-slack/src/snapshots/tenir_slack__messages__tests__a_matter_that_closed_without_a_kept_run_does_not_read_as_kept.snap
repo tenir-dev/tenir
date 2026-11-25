@@ -1,0 +1,45 @@
+---
+source: crates/tenir-slack/src/messages.rs
+expression: "shown(&matter(&closed, true))"
+---
+growth/release-notes: matter closed · cluster lab
+Its 07:00 run called hosts.example.com. Growth's reach does not list that host, so the call was refused.
+a-login answered the decision for ops: Keep the reach.
+Since 2026-11-20 07:12 UTC · ended 2026-11-20 09:41 UTC · https://github.com/example/record/pull/31
+---
+[
+  {
+    "text": {
+      "text": "*growth/release-notes: matter closed* · cluster lab",
+      "type": "mrkdwn",
+      "verbatim": true
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "Its 07:00 run called hosts.example.com. Growth's reach does not list that host, so the call was refused.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "a-login answered the decision for ops: Keep the reach.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "elements": [
+      {
+        "text": "Since <!date^1795158724^{date_short_pretty} at {time}|2026-11-20 07:12 UTC> · ended <!date^1795167660^{date_short_pretty} at {time}|2026-11-20 09:41 UTC> · <https://github.com/example/record/pull/31|Open on GitHub>",
+        "type": "mrkdwn",
+        "verbatim": true
+      }
+    ],
+    "type": "context"
+  }
+]

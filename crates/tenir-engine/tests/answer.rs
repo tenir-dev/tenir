@@ -224,10 +224,101 @@ async fn a_request_comes_back_typed_and_a_bad_answer_is_rejected() {
         checked(r#"{"text": "  "}"#),
         Err(Error::Rejected { .. })
     ));
+    // An answer that names a request may say nothing else: code says what
+    // is done and how it goes.
+    let quiet =
+        checked(r#"{"text": "", "request": {"kind": "run", "workload": "growth/notes"}}"#).unwrap();
+    assert_eq!(quiet.text, "");
+    let amend = checked(
+        r#"{"text": "", "request": {"kind": "amend", "what": "growth's reach", "workload": "growth/nosy"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        amend.request,
+        Some(Asked::Amend {
+            what: "growth's reach".into(),
+            workload: Some("growth/nosy".into()),
+        })
+    );
     assert!(matches!(
         checked(r#"{"text": "x", "request": {"kind": "drop-database"}}"#),
         Err(Error::Rejected { .. })
     ));
+}
+
+/// The planted secrets of the repository's fixtures, each with the text
+/// before it: written backwards there, so that no scanner takes the file
+/// for a leak.
+fn planted() -> Vec<(String, String)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let text = std::fs::read_to_string(root.join("fixtures/secrets/planted.txt")).unwrap();
+    text.lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let line: String = l.chars().rev().collect();
+            let mut fields = line.splitn(3, '\t').skip(1);
+            let before = fields.next().unwrap().replace("\\n", "\n");
+            let secret = fields.next().unwrap().replace("\\n", "\n");
+            (before, secret)
+        })
+        .collect()
+}
+
+#[test]
+fn an_explanation_keeps_its_three_parts_apart_and_each_goes_through_the_secret_filter() {
+    let answer = checked(
+        &json!({
+            "text": "nosy's run nosy-qhxlg failed with exit code 1.",
+            "established": ["Its log ends: wget: bad address 'example.com'", "  "],
+            "likelyCause": "The reach keeps nosy from resolving example.com.",
+            "notEstablished": ["No refusal of the host is recorded."],
+            "sources": ["the runs of growth/nosy"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(answer.explains());
+    assert_eq!(answer.established.len(), 1, "the empty fact is dropped");
+    for (before, secret) in planted() {
+        let quoted = format!("Its log prints {before}{secret}");
+        let leaky = checked(
+            &json!({
+                "text": "x",
+                "established": [quoted],
+                "likelyCause": quoted,
+                "notEstablished": [quoted],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let shown = serde_json::to_string(&leaky).unwrap();
+        assert!(!shown.contains(&secret), "{secret} in {shown}");
+    }
+    assert_eq!(
+        answer.likely_cause.as_deref(),
+        Some("The reach keeps nosy from resolving example.com.")
+    );
+    assert_eq!(
+        answer.not_established,
+        ["No refusal of the host is recorded."]
+    );
+    let many = checked(
+        &json!({ "text": "x", "established": vec!["a fact"; 20], "likelyCause": "   " })
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(many.established.len(), tenir_engine::answer::MAX_FACTS);
+    assert_eq!(many.likely_cause, None);
+}
+
+#[test]
+fn the_instructions_keep_a_reading_apart_from_what_was_seen() {
+    let prompt = include_str!("../prompts/answer.md");
+    for field in ["`established`", "`likelyCause`", "`notEstablished`"] {
+        assert!(prompt.contains(field), "{field}");
+    }
+    assert!(prompt.contains("Never state as a fact what you only infer"));
+    assert!(!prompt.contains("start that sentence with \"Likely cause:\""));
 }
 
 #[tokio::test]

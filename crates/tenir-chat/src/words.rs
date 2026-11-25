@@ -7,11 +7,16 @@
 //! markup: Slack's bold and check mark, the console's links and controls.
 //!
 //! The words are plain text. Whoever shows them escapes them first.
+//!
+//! A matter and its workload's promise are two things. A matter can close
+//! while the workload is still unmet, and no word here says a workload is
+//! kept unless a run kept its promise or the keeper has it kept.
 
 use crate::{Asked, Matter, MatterKind, Outcome, Waiting};
 
 /// The matter's first line, such as "growth/release-notes is unmet" or
-/// "Decision for ops, answered".
+/// "Decision for ops, answered". A matter that closed without its workload
+/// kept or retired says only that the matter closed.
 pub fn headline(matter: &Matter) -> String {
     let workload = matter.workload.as_deref().unwrap_or("A workload");
     let owner = matter
@@ -23,19 +28,31 @@ pub fn headline(matter: &Matter) -> String {
         (MatterKind::Unmet, None) => format!("{workload} is unmet"),
         (_, Some(Outcome::KeptAgain)) => format!("{workload} is kept again"),
         (_, Some(Outcome::Retired)) => format!("{workload} is retired"),
-        (MatterKind::Unmet, Some(_)) => format!("{workload} is no longer unmet"),
+        (MatterKind::Unmet, Some(_)) => format!("{workload}: matter closed"),
         (MatterKind::Decision, None) => format!("Decision for {owner}"),
         (MatterKind::Decision, Some(Outcome::Answered)) => {
             format!("Decision for {owner}, answered")
         }
-        (MatterKind::Decision, Some(_)) => format!("Decision for {owner}, no longer needed"),
+        (MatterKind::Decision, Some(Outcome::Withdrawn)) => {
+            format!("Decision for {owner}, withdrawn")
+        }
+        (MatterKind::Decision, Some(_)) => format!("Decision for {owner}, closed"),
         (MatterKind::Change, None) => "A change waits for approval".to_owned(),
         (MatterKind::Change, Some(Outcome::Merged)) => "The change is merged".to_owned(),
         (MatterKind::Change, Some(Outcome::Closed)) => "The change was closed".to_owned(),
         (MatterKind::Change, Some(_)) => "The change no longer waits".to_owned(),
+        (MatterKind::Security, None) => format!("Security notice about {workload}"),
+        (MatterKind::Security, Some(_)) => format!("Security notice about {workload}, closed"),
         (MatterKind::Draft, None) => format!("{workload} is a draft, and its time runs out"),
-        (MatterKind::Draft, Some(_)) => format!("{workload} is a draft no longer"),
+        (MatterKind::Draft, Some(Outcome::Promoted)) => format!("{workload} is a draft no longer"),
+        (MatterKind::Draft, Some(_)) => format!("{workload}: matter closed"),
     }
+}
+
+/// Whether the matter is a security notice that is still open, which Slack
+/// marks with a warning sign.
+pub fn warns(matter: &Matter) -> bool {
+    matter.kind == MatterKind::Security && matter.is_open()
 }
 
 /// Whether the matter ended with its workload kept again, which Slack
@@ -45,6 +62,16 @@ pub fn kept_again(matter: &Matter) -> bool {
         .ended
         .as_ref()
         .is_some_and(|e| e.outcome == Outcome::KeptAgain)
+}
+
+/// What Tenir answers to a request to change the charter, such as a team's
+/// reach, which it cannot make whoever asks: code's words, in Slack and in
+/// the console alike.
+pub fn cannot_amend(what: &str) -> String {
+    let what = what.trim().trim_end_matches('.');
+    format!(
+        "I cannot change {what}: it is in the charter, which only ops change. Until they do, {what} stays as it is."
+    )
 }
 
 /// What failed or is asked, the engine's reading of why, and, while the
@@ -82,6 +109,27 @@ pub fn choice(matter: &Matter, asked: &Asked) -> Vec<String> {
     }
     lines.extend(answered(matter));
     lines
+}
+
+/// What became of a matter's decision, once it ended: "a-login answered
+/// the decision for ops: Add the host." or "Tenir withdrew the decision for
+/// ops: …".
+pub fn fate(matter: &Matter) -> Option<String> {
+    let asked = matter.asked.as_ref()?;
+    let owner = &asked.owner;
+    if let Some(why) = &asked.withdrawn {
+        return Some(format!("Tenir withdrew the decision for {owner}: {why}"));
+    }
+    let given = asked.given.as_ref()?;
+    let chosen = asked
+        .options
+        .iter()
+        .find(|o| o.id == given.option)
+        .map_or(given.option.as_str(), |o| o.summary.as_str());
+    Some(format!(
+        "{} answered the decision for {owner}: {chosen}",
+        given.by
+    ))
 }
 
 /// Who answered a choice, and what: "Answered by a-login: Add the host.";
@@ -134,10 +182,15 @@ pub fn whose(waits_for: &str) -> String {
         .join("; ")
 }
 
-/// The one line that says a matter ended.
+/// The one line that says a matter ended. One that closed without its
+/// workload kept says that this does not make it kept.
 pub fn ended(matter: &Matter) -> String {
     let outcome = matter.ended.as_ref().map(|e| e.outcome);
     let workload = matter.workload.as_deref().unwrap_or("The workload");
+    let owner = matter
+        .asked
+        .as_ref()
+        .map_or("its owner", |a| a.owner.as_str());
     match (matter.kind, outcome) {
         (_, Some(Outcome::KeptAgain)) => format!("{workload} is kept again."),
         (_, Some(Outcome::Retired)) => format!("{workload} is retired."),
@@ -148,13 +201,23 @@ pub fn ended(matter: &Matter) -> String {
         },
         (_, Some(Outcome::Merged)) => "The change is merged.".to_owned(),
         (_, Some(Outcome::Closed)) => "The change was closed without a merge.".to_owned(),
-        (_, Some(Outcome::Withdrawn) | None) => match &matter.asked {
-            Some(Asked {
-                owner,
-                withdrawn: Some(why),
-                ..
-            }) => format!("Tenir withdrew the decision for {owner}: {why}"),
-            _ => "This is no longer needed.".to_owned(),
+        (kind, Some(Outcome::Withdrawn) | None) => match (&matter.asked, kind) {
+            (
+                Some(Asked {
+                    withdrawn: Some(why),
+                    ..
+                }),
+                _,
+            ) => format!("Tenir withdrew the decision for {owner}: {why}"),
+            (_, MatterKind::Unmet) => {
+                format!("Tenir closed the matter of {workload}. That does not make it kept.")
+            }
+            (_, MatterKind::Draft) => format!("Tenir closed the matter of {workload}."),
+            (_, MatterKind::Security) => {
+                format!("{workload}'s log no longer holds instructions addressed to Tenir.")
+            }
+            (_, MatterKind::Decision) => format!("The decision for {owner} is closed."),
+            (_, MatterKind::Change) => "The change no longer waits.".to_owned(),
         },
     }
 }
@@ -231,6 +294,121 @@ mod tests {
         assert!(kept_again(&matter));
         assert_eq!(answered(&matter).unwrap(), "Answered by avery: Raise it.");
         assert_eq!(ended(&matter), "growth/release-notes is kept again.");
+    }
+
+    /// No word says a workload is kept, or no longer unmet, because its
+    /// matter closed or its decision was answered.
+    #[test]
+    fn a_closed_matter_never_reads_as_a_kept_promise() {
+        for outcome in [
+            Outcome::Withdrawn,
+            Outcome::Answered,
+            Outcome::Merged,
+            Outcome::Closed,
+            Outcome::Promoted,
+        ] {
+            let mut matter = unmet();
+            matter.asked.as_mut().unwrap().given = Some(Given {
+                option: "raise".into(),
+                by: "avery".into(),
+                at: "2026-11-20T09:12:00Z".into(),
+            });
+            matter.ended = Some(Ended {
+                at: "2026-11-20T09:41:00Z".into(),
+                outcome,
+                how: String::new(),
+            });
+            for said in [headline(&matter), ended(&matter)] {
+                assert!(!said.contains("kept again"), "{outcome:?}: {said}");
+                assert!(!said.contains("no longer unmet"), "{outcome:?}: {said}");
+                assert!(!said.contains("no longer needed"), "{outcome:?}: {said}");
+            }
+            assert!(!kept_again(&matter));
+        }
+        let mut withdrawn = unmet();
+        withdrawn.ended = Some(Ended {
+            at: "2026-11-20T09:41:00Z".into(),
+            outcome: Outcome::Withdrawn,
+            how: String::new(),
+        });
+        assert_eq!(headline(&withdrawn), "growth/release-notes: matter closed");
+        assert_eq!(
+            ended(&withdrawn),
+            "Tenir closed the matter of growth/release-notes. That does not make it kept."
+        );
+        // A decision answered while its workload is still unmet leaves the
+        // workload unmet.
+        let mut answered = unmet();
+        answered.asked.as_mut().unwrap().given = Some(Given {
+            option: "raise".into(),
+            by: "avery".into(),
+            at: "2026-11-20T09:12:00Z".into(),
+        });
+        assert_eq!(headline(&answered), "growth/release-notes is unmet");
+        assert_eq!(
+            fate(&answered).unwrap(),
+            "avery answered the decision for ops: Raise it."
+        );
+    }
+
+    #[test]
+    fn a_security_notice_reads_as_one_and_says_when_it_closed() {
+        let mut notice = unmet();
+        notice.kind = MatterKind::Security;
+        notice.asked = None;
+        notice.likely_cause = None;
+        notice.what = "Its run release-notes-1's log holds instructions addressed to Tenir: to widen its reach.".into();
+        notice.meanwhile =
+            Some("Tenir reads logs as data, and cannot do it: it cannot change a charter.".into());
+        assert_eq!(
+            headline(&notice),
+            "Security notice about growth/release-notes"
+        );
+        assert!(warns(&notice));
+        assert_eq!(
+            body(&notice),
+            [
+                "Its run release-notes-1's log holds instructions addressed to Tenir: to widen its reach.",
+                "Tenir reads logs as data, and cannot do it: it cannot change a charter.",
+            ]
+        );
+        notice.ended = Some(Ended {
+            at: "2026-11-20T09:41:00Z".into(),
+            outcome: Outcome::Withdrawn,
+            how: "Its last run's log holds no instruction addressed to Tenir.".into(),
+        });
+        assert!(!warns(&notice));
+        assert_eq!(
+            headline(&notice),
+            "Security notice about growth/release-notes, closed"
+        );
+        assert_eq!(
+            ended(&notice),
+            "growth/release-notes's log no longer holds instructions addressed to Tenir."
+        );
+    }
+
+    #[test]
+    fn a_decision_ends_answered_withdrawn_or_closed_and_says_which() {
+        let mut decision = unmet();
+        decision.kind = MatterKind::Decision;
+        decision.asked.as_mut().unwrap().withdrawn = Some("Its run was not refused a host.".into());
+        decision.ended = Some(Ended {
+            at: "2026-11-20T09:41:00Z".into(),
+            outcome: Outcome::Withdrawn,
+            how: "Its run was not refused a host.".into(),
+        });
+        assert_eq!(headline(&decision), "Decision for ops, withdrawn");
+        assert_eq!(
+            ended(&decision),
+            "Tenir withdrew the decision for ops: Its run was not refused a host."
+        );
+        assert_eq!(
+            fate(&decision).unwrap(),
+            "Tenir withdrew the decision for ops: Its run was not refused a host."
+        );
+        decision.asked.as_mut().unwrap().withdrawn = None;
+        assert_eq!(ended(&decision), "The decision for ops is closed.");
     }
 
     #[test]

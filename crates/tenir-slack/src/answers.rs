@@ -44,7 +44,7 @@ impl Answers for NoModel {
             Ok(Answer {
                 text,
                 sources: vec!["the keeper's state".into()],
-                request: None,
+                ..Answer::default()
             })
         })
     }

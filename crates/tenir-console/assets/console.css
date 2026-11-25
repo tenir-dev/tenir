@@ -570,6 +570,16 @@ body:has(> .ask-panel:not([hidden])) {
   font-size: 0.9rem;
 }
 
+.exchange .part {
+  font-weight: 600;
+  margin: 8px 0 2px;
+}
+
+.exchange .part-lines {
+  margin: 0 0 4px;
+  padding-left: 1.2em;
+}
+
 .thinking {
   color: var(--color-muted);
 }

@@ -36,10 +36,30 @@ pub struct Line {
 }
 
 /// What the agent says back.
+///
+/// An answer that explains a failure or a cause keeps three things apart,
+/// each in its own field: what Tenir read for itself, its reading of the
+/// cause, and what it did not see. Whoever shows the answer labels each, so
+/// that a reading never passes for a fact.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct Answer {
-    /// The answer, as plain text without markup.
+    /// The answer's lead, as plain text without markup: the fact, in a
+    /// sentence or two. Nothing in it is only likely.
     pub text: String,
+    /// When the answer explains a failure or a cause: what Tenir's tools
+    /// showed, one fact each, as read, such as an exit code, a line of a log
+    /// or a field of the record. Nothing inferred.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub established: Vec<String>,
+    /// Tenir's reading of the cause, in a sentence, where what it read does
+    /// not prove it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub likely_cause: Option<String>,
+    /// What would settle the cause and was not seen, or what is not ruled
+    /// out, one each, such as "No refusal of the host is recorded."
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_established: Vec<String>,
     /// Where its facts come from, each in a few words.
     #[serde(default)]
     pub sources: Vec<String>,
@@ -76,6 +96,29 @@ pub enum Request {
     /// Let Tenir change the cluster again. Only in the name of someone in
     /// ops.
     Release,
+    /// Change the charter: a team's reach, share or people, the authority,
+    /// or the channels Tenir lives in. Tenir cannot, whoever asks: code
+    /// refuses it, and says who can.
+    Amend {
+        /// What the person wants changed, in a few words, such as
+        /// "growth's reach".
+        what: String,
+        /// The workload it is for, as `<team>/<name>`, when there is one:
+        /// the way to its open decision.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workload: Option<String>,
+    },
+}
+
+impl Answer {
+    /// Whether the answer explains a failure or a cause: it keeps what is
+    /// established apart from what is likely.
+    pub fn explains(&self) -> bool {
+        let said = |s: &String| !s.trim().is_empty();
+        self.established.iter().any(said)
+            || self.likely_cause.as_ref().is_some_and(said)
+            || self.not_established.iter().any(said)
+    }
 }
 
 impl Request {
@@ -123,6 +166,61 @@ mod tests {
         assert!(!run.needs_a_person());
         let hold: Request = serde_json::from_value(json!({ "kind": "hold" })).unwrap();
         assert!(hold.needs_a_person());
+    }
+
+    #[test]
+    fn an_answer_that_explains_keeps_what_is_established_apart_from_what_is_likely() {
+        let answer: Answer = serde_json::from_value(json!({
+            "text": "nosy's run nosy-qhxlg failed with exit code 1.",
+            "established": ["Its log ends: wget: bad address 'example.com'"],
+            "likelyCause": "The reach keeps nosy from resolving example.com.",
+            "notEstablished": ["No refusal of the host is recorded."],
+            "sources": ["the runs of growth/nosy"],
+        }))
+        .unwrap();
+        assert!(answer.explains());
+        assert_eq!(
+            answer.likely_cause.as_deref(),
+            Some("The reach keeps nosy from resolving example.com.")
+        );
+        // An answer that explains nothing reads and writes as it did.
+        let plain: Answer = serde_json::from_value(json!({ "text": "It waits." })).unwrap();
+        assert!(!plain.explains());
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({ "text": "It waits.", "sources": [] })
+        );
+        let blank = Answer {
+            likely_cause: Some("  ".into()),
+            ..plain
+        };
+        assert!(!blank.explains());
+    }
+
+    #[test]
+    fn a_change_to_the_charter_is_named_but_needs_nobody_s_name() {
+        let amend: Request = serde_json::from_value(json!({
+            "kind": "amend", "what": "growth's reach", "workload": "growth/nosy",
+        }))
+        .unwrap();
+        assert_eq!(
+            amend,
+            Request::Amend {
+                what: "growth's reach".into(),
+                workload: Some("growth/nosy".into()),
+            }
+        );
+        // Nobody's name makes it Tenir's to do.
+        assert!(!amend.needs_a_person());
+        let bare: Request =
+            serde_json::from_value(json!({ "kind": "amend", "what": "the charter" })).unwrap();
+        assert_eq!(
+            bare,
+            Request::Amend {
+                what: "the charter".into(),
+                workload: None,
+            }
+        );
     }
 
     #[test]

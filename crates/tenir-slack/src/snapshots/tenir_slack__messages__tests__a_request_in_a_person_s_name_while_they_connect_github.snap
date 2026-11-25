@@ -1,0 +1,25 @@
+---
+source: crates/tenir-slack/src/messages.rs
+expression: "shown(&request(asked(&asked_for).as_deref(), \"\",\n&\"I asked you, and only you, to connect GitHub. Once you have, I declare ghcr.io/aymensegni/tenir:0.1.0 as lab/probe in your name.\".into(),))"
+---
+A declaration of ghcr.io/aymensegni/tenir:0.1.0 as lab/probe, as asked.
+I asked you, and only you, to connect GitHub. Once you have, I declare ghcr.io/aymensegni/tenir:0.1.0 as lab/probe in your name.
+---
+[
+  {
+    "text": {
+      "emoji": false,
+      "text": "A declaration of ghcr.io/aymensegni/tenir:0.1.0 as lab/probe, as asked.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "I asked you, and only you, to connect GitHub. Once you have, I declare ghcr.io/aymensegni/tenir:0.1.0 as lab/probe in your name.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  }
+]

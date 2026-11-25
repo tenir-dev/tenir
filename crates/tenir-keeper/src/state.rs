@@ -592,15 +592,14 @@ pub fn workload_views(
             ),
             (None, Some(run)) if state == WorkloadState::Kept && !run.findings.is_empty() => {
                 let found: Vec<&str> = run.findings.iter().map(|f| f.evidence.as_str()).collect();
+                // What the diagnosis saw, then where it reads the failure
+                // started, said as the likely cause it is.
                 let started = run.diagnosis.as_ref().map_or(String::new(), |d| {
-                    let origin = match &d.origin {
-                        crate::diagnose::Origin::TenirChange { .. } => "Tenir's own change",
-                        crate::diagnose::Origin::Platform => "the platform",
-                        crate::diagnose::Origin::Workload => "the workload",
-                        crate::diagnose::Origin::Reach { .. } => "the workload's reach",
-                        crate::diagnose::Origin::Outside { .. } => "something outside",
-                    };
-                    format!(". It started in {origin}: {}", d.because)
+                    format!(
+                        ". {} Likely cause: {}",
+                        d.seen(),
+                        d.reading().trim_end_matches('.')
+                    )
                 });
                 (
                     WorkloadState::Unmet,
