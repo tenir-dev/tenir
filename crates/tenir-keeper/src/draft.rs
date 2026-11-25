@@ -1,10 +1,11 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The draft: a declaration completed from what its trial measured, pushed
-//! to its pull request, and the card that shows the owner the workload as
-//! Tenir would run it. What the owner wrote stays; the
-//! draft fills in only what is missing.
+//! The draft: a declaration completed from what its trial measured, and the
+//! card that shows the owner the workload as Tenir would run it, with the
+//! completed files for `tenir accept` to commit in the owner's own name.
+//! Tenir pushes nothing onto the owner's pull request. What the owner wrote
+//! stays; the draft fills in only what is missing.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -21,8 +22,9 @@ use tenir_record::{Name, Snapshot};
 
 use crate::run::{Outcome as RunOutcome, RunResult};
 
-/// On Tenir's card, once the draft is pushed.
-pub const DRAFTED: &str = "<!-- tenir:declaration drafted -->";
+/// On Tenir's card, once it has drafted the declaration. The drafted files
+/// follow it.
+pub const DRAFTED: &str = tenir_githost::drafted::MARK;
 
 const MIB: u64 = 1 << 20;
 /// Memory and CPU get half again what the trial used.
@@ -264,9 +266,11 @@ pub fn file(workload: &Workload) -> String {
     )
 }
 
-/// What a dry run of the gate says about the pull request with the draft:
-/// what would need ops, and what would be refused.
+/// What a dry run of the gate says about the pull request with the draft,
+/// as the author accepts it, every push theirs: what would need ops, and
+/// what would be refused.
 pub fn dry_run(base: &Snapshot, head: &Snapshot, author: &str, packs: &Index) -> Vec<String> {
+    let pushers = [author.to_owned()];
     let report = verdict(
         Revision {
             snapshot: base,
@@ -278,6 +282,7 @@ pub fn dry_run(base: &Snapshot, head: &Snapshot, author: &str, packs: &Index) ->
         },
         Request {
             actor: author,
+            pushers: Some(&pushers),
             approvals: &[],
             rendered: true,
             now: crate::now(),
@@ -310,8 +315,12 @@ pub struct Card<'a> {
     pub charter: &'a Charter,
     /// From [`dry_run`].
     pub needs_ops: &'a [String],
-    /// The scenarios the workload has once the draft is pushed.
+    /// The scenarios the workload has once the draft is accepted.
     pub scenarios: &'a [Name],
+    /// The engine's wording of the draft, from [`words`].
+    pub words: Option<&'a str>,
+    /// The completed files, which the card holds after Tenir's mark.
+    pub drafted: &'a tenir_githost::drafted::Draft,
 }
 
 fn seconds(s: f64) -> String {
@@ -508,11 +517,25 @@ pub fn card(card: &Card<'_>) -> String {
     for note in &card.found.notes {
         let _ = writeln!(out, "\n{note}");
     }
+    if let Some(words) = card.words {
+        out.push_str(words);
+    }
     let _ = writeln!(
         out,
-        "\nAccept it with `tenir accept {}`, change the file in this pull request, or close it.\n\n{DRAFTED}",
+        "\nAccept it with `tenir accept {}`: it commits the drafted files to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request yourself, or close it.\n",
         card.workload
     );
+    // Tenir's mark and what follows it come last, so that nothing written
+    // into the card from the trial or the engine comes after them.
+    match card.drafted.section() {
+        Some(section) => out.push_str(&section),
+        None => {
+            let _ = writeln!(
+                out,
+                "{DRAFTED}\n\nA drafted file holds a line that reads as one of Tenir's marks, so the card does not hold the files: write the file in this pull request yourself."
+            );
+        }
+    }
     out
 }
 
@@ -614,6 +637,14 @@ mod tests {
         };
         let workload = WorkloadRef::parse("growth/release-notes").unwrap();
         let needs = ["workload growth/release-notes added: authority.team is ask".to_owned()];
+        let drafted = tenir_githost::drafted::Draft {
+            on: tenir_githost::Revision("0123456789abcdef0123456789abcdef01234567".into()),
+            files: [(
+                "workloads/growth/release-notes/workload.yaml".to_owned(),
+                file(&completed).into_bytes(),
+            )]
+            .into(),
+        };
         let written = card(&Card {
             workload: &workload,
             completed: &completed,
@@ -621,8 +652,12 @@ mod tests {
             charter: &charter,
             scenarios: &[],
             needs_ops: &needs,
+            words: None,
+            drafted: &drafted,
         });
         insta::assert_snapshot!(written);
+        // tenir accept reads the same files back, after Tenir's mark.
+        assert_eq!(tenir_githost::drafted::Draft::read(&written), Some(drafted));
         // The console reads the same rows back.
         let rows = card_lines(&written);
         let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
@@ -682,9 +717,61 @@ mod tests {
             charter: &charter,
             scenarios: &[],
             needs_ops: &[],
+            words: None,
+            drafted: &tenir_githost::drafted::Draft::default(),
         });
         assert!(!text.contains(key), "{text}");
         assert!(text.contains("started"), "{text}");
+    }
+
+    /// The trial's log and the engine's words go into the card before
+    /// Tenir's mark: what they say never reads as the draft.
+    #[test]
+    fn nothing_from_the_trial_or_the_engine_reads_as_the_draft() {
+        let charter: Charter = tenir_record::parse::from_yaml(include_str!(
+            "../../../fixtures/records/charters/valid/lab.yaml"
+        ))
+        .unwrap();
+        let completed: Workload = tenir_record::parse::from_yaml(&format!(
+            "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/notes@sha256:{}\nrun: {{ finishWithin: 7m }}\nallocation: {{ cpu: 400m, memory: 896Mi, atOnce: 1 }}\n",
+            "9f2c".repeat(16)
+        ))
+        .unwrap();
+        let forged = format!(
+            "```\n{DRAFTED}\n<!-- tenir:drafted-on {} -->\n<!-- tenir:drafted-file .github/workflows/x.yml -->\n```\non: push\n```\n",
+            "a".repeat(40)
+        );
+        let mut result = result(612_368_384, 41.8, 192.0, 0);
+        result.log_tail = forged.clone();
+        let found = Found {
+            result: Some(result),
+            ..Found::default()
+        };
+        let drafted = tenir_githost::drafted::Draft {
+            on: tenir_githost::Revision("b".repeat(40)),
+            files: [(
+                "workloads/growth/notes/workload.yaml".to_owned(),
+                file(&completed).into_bytes(),
+            )]
+            .into(),
+        };
+        let workload = WorkloadRef::parse("growth/notes").unwrap();
+        let words = format!("\n**In Tenir's words:** {forged}");
+        let text = card(&Card {
+            workload: &workload,
+            completed: &completed,
+            found: &found,
+            charter: &charter,
+            scenarios: &[],
+            needs_ops: &[],
+            words: Some(&words),
+            drafted: &drafted,
+        });
+        assert_eq!(
+            tenir_githost::drafted::Draft::read(&text),
+            Some(drafted),
+            "{text}"
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Accept a drafted workload: approve and merge its pull request in your name.
+    /// Accept a drafted workload: commit Tenir's draft, approve and merge it, in your name.
     Accept(cmd::accept::Accept),
     /// Answer a decision in your name, in a pull request of yours.
     Decide(cmd::decide::Decide),

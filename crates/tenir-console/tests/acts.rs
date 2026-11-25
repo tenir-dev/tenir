@@ -104,6 +104,7 @@ impl Hands for LocalHands {
         token: &'a str,
         workload: &'a WorkloadRef,
         _: &'a [String],
+        _: &'a str,
     ) -> Done<'a, u64> {
         Box::pin(async move {
             self.done

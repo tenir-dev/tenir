@@ -220,7 +220,7 @@ On a cluster that has no platform yet, the trial waits for the platform, and the
 
 The **draft** fills in what the declaration left out, and nothing else. From the trial it takes the image's digest, an allocation of one run at a time with half again the CPU and memory the run used (at least 250m and 256Mi), and a finish time of twice what the run took (at least five minutes). From the image's own labels it takes scenarios (`dev.tenir.scenario.<name>`, each a scenario's fields in YAML flow style), the pass rule (`dev.tenir.pass`) and the hosts the image calls (`dev.tenir.reach.hosts`); a host that one of the team's credentials names becomes the workload's model. With a model key, Tenir's engine also words the draft. What the owner already wrote stays as it is.
 
-Tenir pushes the draft onto the declaration's pull request, and posts a **card**: the workload as Tenir would run it, and what the gate would ask of it.
+Tenir posts a **card** on the declaration's pull request: the workload as Tenir would run it, and what the gate would ask of it. The drafted files come last in the card, folded away. Tenir pushes nothing onto the pull request: `tenir accept` commits the draft in your name.
 
 ```text
 release-notes · proposed
@@ -242,13 +242,13 @@ Below it, the card shows the end of the trial's log, through the secret filter.
 
 ### Acceptance
 
-**Acceptance** is merging the declaration's pull request. You may change the file in the pull request first, or close it.
+**Acceptance** is merging the declaration's pull request, with Tenir's draft committed to it in your name. You may change the file in the pull request first, or close it.
 
 ```bash
 tenir accept growth/release-notes
 ```
 
-`tenir accept` approves and merges the declaration's own pull request, in your name, once the gate has passed on it. Only the workload's team may accept. If the workload asks for more than the team has, such as a host beyond its reach or more than its allocation, or if it is the team's first workload on the cluster, the gate also waits for ops to approve.
+`tenir accept` commits the card's drafted files that the pull request does not have yet, then approves and merges the declaration's own pull request, all in your name, once the gate has passed on it. A file you changed in the pull request after the card stays as you left it. Only the workload's team may accept. If the workload asks for more than the team has, such as a host beyond its reach or more than its allocation, or if it is the team's first workload on the cluster, the gate also waits for ops to approve.
 
 A workload accepted with scenarios can be kept. One accepted without scenarios runs as a **draft**: on best effort, for the charter's draft period. Its owner hears once before the period ends, and then Tenir retires it, unless the owner has added scenarios.
 

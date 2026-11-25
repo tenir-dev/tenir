@@ -8,7 +8,7 @@ The text here follows `tenir <command> --help` for Tenir 0.5.0. When the two dif
 
 | Command | What it does | Who may use it | Where it acts |
 | --- | --- | --- | --- |
-| [`accept`](#tenir-accept) | Approves and merges a drafted workload's pull request | The workload's team | GitHub, in your name |
+| [`accept`](#tenir-accept) | Commits Tenir's draft to a declaration's pull request, then approves and merges it | The workload's team | GitHub, in your name |
 | [`decide`](#tenir-decide) | Answers a decision | The crew that owns the decision | GitHub, in your name |
 | [`declare`](#tenir-declare) | Declares an image as a team's workload | The team | GitHub, in your name |
 | [`follows`](#tenir-follows) | Prints the release the gate judges a change with | Anyone; the gate's workflow runs it | A local clone of the record |
@@ -87,13 +87,19 @@ The keeper does not sign people in yet. Whoever may port-forward to it may use t
 
 ## `tenir accept`
 
-Accept a drafted workload: approve and merge its pull request in your name.
+Accept a drafted workload: commit Tenir's draft, approve and merge it, in your name.
 
 ```text
 tenir accept [OPTIONS] <WORKLOAD>
 ```
 
-It approves the declaration's own pull request: the open one from the branch `declare/<team>/<name>`, or the one `--pull` names. That pull request must have been opened by a member of the workload's team and must hold the workload's file. It then reads the gate's check, `tenir/verify`, as the `tenir-verify` app posted it on the pull request's head, and merges only once it has passed. If the gate has not passed yet, the pull request stays approved and open: run `tenir accept` again once it has. Approving your own pull request is skipped, since GitHub does not allow it. Another pull request that touches the same file is left alone.
+It works on the declaration's own pull request: the open one from the branch `declare/<team>/<name>`, or the one `--pull` names. That pull request must have been opened by a member of the workload's team and must hold the workload's file.
+
+First it commits Tenir's draft onto the pull request's branch, in your name. The draft is in Tenir's latest card on the pull request: the last comment with Tenir's mark that the charter's `bot` wrote. A comment anyone else wrote is ignored, and so is a card edited after Tenir posted it. Only what the head lacks is committed, and only files under `workloads/<team>/<name>/`. A file you changed, added or deleted in the pull request after the card stays as you left it. On GitHub, it does not commit to a pull request from a fork.
+
+Then it approves the pull request, reads the gate's check, `tenir/verify`, as the `tenir-verify` app posted it on the pull request's head, and merges only once it has passed. If the gate has not passed yet, the pull request stays approved and open: run `tenir accept` again once it has. On GitHub, a commit of the draft always starts a new run of the gate, so the first `tenir accept` commits and the second merges. Approving your own pull request is skipped, since GitHub does not allow it. Another pull request that touches the same file is left alone.
+
+Everyone who pushed to the pull request is then of the workload's team, so the gate counts the declarer as its author. See [`tenir verify`](#tenir-verify).
 
 | Argument or flag | Meaning |
 | --- | --- |
@@ -138,7 +144,7 @@ Declare an image as a team's workload, in a pull request in your name.
 tenir declare [OPTIONS] --team <TEAM> <IMAGE>
 ```
 
-It opens a pull request from `declare/<team>/<name>` that adds a minimal `workloads/<team>/<name>/workload.yaml`. The keeper picks it up and drafts the rest of the file in the same pull request. When it is drafted, [`tenir accept`](#tenir-accept) accepts it.
+It opens a pull request from `declare/<team>/<name>` that adds a minimal `workloads/<team>/<name>/workload.yaml`. The keeper picks it up, drafts the rest of the file and posts it in its card on the pull request. Tenir pushes nothing onto the pull request: [`tenir accept`](#tenir-accept) commits the draft in your name and accepts it.
 
 | Argument or flag | Meaning |
 | --- | --- |
@@ -154,7 +160,7 @@ Who may use it: a member of the team.
 $ tenir declare ghcr.io/acme/notes-agent:1.0 --team growth --dry-run
 Declare growth/notes-agent on a branch declare/growth/notes-agent
 === workloads/growth/notes-agent/workload.yaml
-# Declared with tenir declare. Tenir drafts the rest of this file in this pull request.
+# Declared with tenir declare. Tenir drafts the rest of this file in its card on this pull request.
 kind: Workload
 version: v1alpha1
 type: task
@@ -560,12 +566,18 @@ tenir verify [OPTIONS] --base <BASE> --head <HEAD> --actor <ACTOR>
 
 This is the gate. It lists every change between the two revisions, judges each one against the charter of the base revision, and says which are allowed, which need an approval and from whom, and which are refused. It exits with status 0 when every change is allowed, 1 when one is not, and 2 when the revisions cannot be read. The record's workflow `tenir-verify.yml` runs it on every pull request and posts the result as the check `tenir/verify`; see [Setting up the gate](../guides/gate-setup.md).
 
+The change is judged by everyone who pushed to it, not only by who opened it. Being the author meets a crew's need only when the actor and everyone who pushed are in that crew. When who pushed is not known, being the author meets no need, and the change waits for an approval. When the charter's `bot` opened the change or pushed to it, the change is judged as Tenir's. An approval counts as before: from a member of the crew who is neither the actor nor the bot. The report names who pushed when someone other than the actor did, or says it is not known.
+
+The workflow reads who pushed from the repository's activity on the pull request's branch, since the branch was last created, and passes each login with `--pushed-by`. For a pull request from a fork, whose pushes are not in that activity, and when the activity names nobody, it passes `--pushers-unknown`.
+
 | Flag | Meaning |
 | --- | --- |
 | `--repo <REPO>` | The record repository, as a local directory. Default: `.`. |
 | `--base <BASE>` | The revision the change merges into. Its charter decides. |
 | `--head <HEAD>` | The revision with the change. |
-| `--actor <ACTOR>` | The login of the change's author. |
+| `--actor <ACTOR>` | The login of the change's author: who opened the pull request. |
+| `--pushed-by <LOGIN>` | A login that pushed to the change. Repeat it for everyone who did. Without it, and without `--pushers-unknown`, the actor alone pushed. |
+| `--pushers-unknown` | Who pushed to the change is not known, as for a pull request from a fork. It cannot go with `--pushed-by`. |
 | `--base-branch <BASE_BRANCH>` | The branch the pull request merges into, as the Git host names it. With `--default-branch`, a change to any other branch fails: a verdict belongs to the default branch, and a pass against a side branch must not count once the pull request points at it. |
 | `--default-branch <DEFAULT_BRANCH>` | The record repository's default branch. |
 | `--approved-by <LOGIN>` | A login that approved the change. Repeat it for every approval. |

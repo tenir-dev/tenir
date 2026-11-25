@@ -209,7 +209,7 @@ Declare the image as team `growth`'s workload. `tenir declare` opens a pull requ
 tenir declare localhost:5001/acme/echo:1.0 --team growth
 ```
 
-The keeper picks the declaration up and drafts the rest of the file in the same pull request: the image pinned by digest, a finish time, an allocation, and the scenario the image's labels propose. On a cluster that has no platform yet, there is nowhere to try the image, so the draft rests on reading it alone, and the allocation is the charter's `draft` one. Read the draft in the pull request and change what you want.
+The keeper picks the declaration up, drafts the rest of the file, and posts it in a comment on the pull request, its card: the image pinned by digest, a finish time, an allocation, and the scenario the image's labels propose. On a cluster that has no platform yet, there is nowhere to try the image, so the draft rests on reading it alone, and the allocation is the charter's `draft` one. Tenir pushes nothing onto your pull request. Read the draft in the card, under its drafted files; if you want something else, change the file in the pull request yourself.
 
 ## 10. Accept it
 
@@ -218,7 +218,7 @@ export TENIR_VERIFY_APP_ID=$(gh variable get TENIR_VERIFY_APP_ID --repo acme/rec
 tenir accept growth/echo
 ```
 
-`tenir accept` approves the declaration's pull request in your name and merges it once the gate has passed on it. If the gate has not passed yet, the pull request stays approved and open: run `tenir accept` again once it has. It needs the `tenir-verify` app's ID to read the gate's check; the variable above gives it.
+`tenir accept` commits Tenir's draft from the card to the declaration's pull request in your name, approves it, and merges it once the gate has passed on it. It commits only what the pull request does not have yet: a file you changed after the card stays as you left it. The commit starts the gate again, so the first `tenir accept` leaves the pull request approved and open: run `tenir accept` again once the gate has passed. It needs the `tenir-verify` app's ID to read the gate's check; the variable above gives it.
 
 ## 11. Approve the platform build
 

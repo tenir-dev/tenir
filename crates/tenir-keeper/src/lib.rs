@@ -476,7 +476,9 @@ where
     }
 
     /// Moves each declaration that waits for its draft one step: its trial,
-    /// then the completed file and the card.
+    /// then the card, which holds the completed files. Tenir pushes nothing
+    /// onto the person's pull request: they commit the draft in their own
+    /// name when they accept it.
     async fn draft(
         &self,
         main: &Snapshot,
@@ -560,18 +562,21 @@ where
                 .unwrap_or_default();
             let mut completed = draft::complete(&dir.workload, &found, &sized);
             draft::reach_from(&mut completed, &labelled.hosts, charter);
-            let mut pushed = tenir_githost::Files::new();
+            let mut drafted = tenir_githost::drafted::Draft {
+                on: status.head.clone(),
+                files: std::collections::BTreeMap::new(),
+            };
             let mut scenarios: Vec<Name> = dir.scenarios.keys().cloned().collect();
             for (name, scenario) in &labelled.scenarios {
                 if dir.scenarios.contains_key(name) {
                     continue;
                 }
-                pushed.insert(
+                drafted.files.insert(
                     format!(
                         "workloads/{}/{}/scenarios/{name}/scenario.yaml",
                         workload.team, workload.name
                     ),
-                    Some(draft::scenario_file(name, scenario).into_bytes()),
+                    draft::scenario_file(name, scenario).into_bytes(),
                 );
                 scenarios.push(name.clone());
             }
@@ -582,31 +587,24 @@ where
                 "workloads/{}/{}/workload.yaml",
                 workload.team, workload.name
             );
-            pushed.insert(path, Some(text.into_bytes()));
-            self.host
-                .push_to_change(&status.change, pushed.clone())
-                .await?;
+            drafted.files.insert(path, text.into_bytes());
             let mut files = head.files.clone();
-            files.extend(
-                pushed
-                    .into_iter()
-                    .filter_map(|(path, bytes)| bytes.map(|b| (path, b))),
-            );
+            files.extend(drafted.files.clone());
             let (with_draft, _) = Snapshot::from_files(files);
             let needs_ops = draft::dry_run(main, &with_draft, &status.author, &self.packs);
             let mut found = found;
             found.notes.extend(labelled.notes);
-            let mut body = draft::card(&draft::Card {
+            let words = self.draft_words(&workload, &found).await;
+            let body = draft::card(&draft::Card {
                 workload: &workload,
                 completed: &completed,
                 found: &found,
                 charter,
                 needs_ops: &needs_ops,
                 scenarios: &scenarios,
+                words: words.as_deref(),
+                drafted: &drafted,
             });
-            if let Some(words) = self.draft_words(&workload, &found).await {
-                body.push_str(&words);
-            }
             self.host.comment(&status.change, &body).await?;
             trials.clean(&declaration).await;
         }

@@ -239,3 +239,51 @@ async fn builds_a_change_main_moved_past_again_on_main_without_its_approvals() {
     let refused = host.rebuild_change(&ours, &first, other).await;
     assert!(matches!(refused, Err(Error::Git { .. })), "{refused:?}");
 }
+
+/// The gate sees everyone who pushed to a change: whoever opened it, and
+/// each who pushed onto it since, the host's own identity among them.
+#[tokio::test]
+async fn the_gate_sees_who_pushed() {
+    let dir = TempDir::new().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let saw = seen.clone();
+    let files: Files = BTreeMap::from([(
+        "charter/lab.yaml".to_owned(),
+        Some(b"kind: Charter\n".to_vec()),
+    )]);
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        identity(),
+        Box::new(move |input| {
+            *saw.lock().unwrap() = input.pushers.to_vec();
+            Gate::Pending
+        }),
+    )
+    .unwrap();
+    let opened = host
+        .open_change_as(
+            change(
+                "declare/growth/notes",
+                "workloads/growth/notes/workload.yaml",
+            ),
+            "alice",
+        )
+        .unwrap();
+    let pushers = || seen.lock().unwrap().clone();
+    host.change(&opened).await.unwrap();
+    assert_eq!(pushers(), ["alice"]);
+    let more = |path: &str| BTreeMap::from([(path.to_owned(), Some(b"more\n".to_vec()))]);
+    host.push_to_change_as(&opened, more("workloads/growth/notes/a.yaml"), "mallory")
+        .unwrap();
+    host.push_to_change_as(&opened, more("workloads/growth/notes/b.yaml"), "alice")
+        .unwrap();
+    host.change(&opened).await.unwrap();
+    assert_eq!(pushers(), ["alice", "mallory"]);
+    host.push_to_change(&opened, more("workloads/growth/notes/c.yaml"))
+        .await
+        .unwrap();
+    host.change(&opened).await.unwrap();
+    assert_eq!(pushers(), ["alice", "mallory", "tenir[bot]"]);
+}

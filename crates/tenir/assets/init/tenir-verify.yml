@@ -127,6 +127,27 @@ jobs:
               --jq ".[] | select(.commit_id == \"${head}\" and .state != \"COMMENTED\") | [.user.login, .state] | @tsv" \
               | awk -F'\t' '{ last[$1] = $2 } END { for (u in last) if (last[u] == "APPROVED") print u }' | sort)
 
+            # Everyone who pushed counts, not only who opened it: the pushes,
+            # force pushes and the creation of the head branch since it was
+            # last created, newest first, as this repository's activity has
+            # them. A fork's pushes are not in it, and neither is a push
+            # older than GitHub keeps, nor one by an account GitHub no
+            # longer names: then who pushed is not known, and being the
+            # author meets no need.
+            pushers=(--pushers-unknown)
+            if [ "$(jq -r '.head.repo.id != null and .head.repo.id == .base.repo.id' <<< "${pull}")" = true ]; then
+              ref=$(jq -rn --arg ref "refs/heads/$(jq -r .head.ref <<< "${pull}")" '$ref | @uri')
+              pushed=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/activity?ref=${ref}&direction=desc&per_page=100" \
+                --jq '.[] | select(.activity_type == "push" or .activity_type == "force_push" or .activity_type == "branch_creation") | [.activity_type, (.actor.login // "-")] | @tsv' \
+                | awk -F'\t' '!created { print $2 } $1 == "branch_creation" { created = 1 }' | sort -u) || pushed=""
+              if [ -n "${pushed}" ] && ! grep -qx -- - <<< "${pushed}"; then
+                pushers=()
+                while IFS= read -r login; do
+                  pushers+=(--pushed-by "${login}")
+                done <<< "${pushed}"
+              fi
+            fi
+
             set +e
             if [ "${found}" -eq 0 ]; then
               # The registry sign-in of the step above, so that the gate can
@@ -135,7 +156,7 @@ jobs:
                 -v "${HOME}/.docker/config.json:/docker/config.json:ro" -e DOCKER_CONFIG=/docker \
                 "${image}" verify --repo /record --base refs/tenir/base --head refs/tenir/head \
                 --base-branch "${into}" --default-branch "${default}" \
-                --actor "${author}" "${approvals[@]}" > report.txt 2>&1
+                --actor "${author}" "${pushers[@]}" "${approvals[@]}" > report.txt 2>&1
               code=$?
             else
               { echo "The release to judge with cannot be read:"; cat follows.txt; } > report.txt

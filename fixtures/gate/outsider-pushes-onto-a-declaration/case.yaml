@@ -1,0 +1,9 @@
+# Someone outside growth pushes last onto alice's declaration. alice opened
+# it, but not everyone who pushed to it is in growth, so growth approves.
+base: lab
+head: owner-declares
+author: alice
+pushed: [alice, mallory]
+passes: false
+expect:
+  - { change: workload growth/summarizer declared, outcome: needs, from: [team growth], why: only its team changes a workload }
