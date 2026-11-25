@@ -4,6 +4,8 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-25
+
 A record from 0.5 reads as before: the charter's `console` entry is new and optional.
 
 The gate counts everyone who pushed, and pulls its image from `TENIR_IMAGE_REPOSITORY`, once ops replace the record's `.github/workflows/tenir-verify.yml` with the one that `tenir init` of this release writes, in a pull request of their own, since only ops change the gate. Until then, the gate judges by the opener alone, as before. Tenir no longer pushes its draft onto a declaration's pull request. An open declaration that an earlier release drafted has its draft on the pull request already, pushed by Tenir's identity, so the new gate judges it as Tenir's: another member of the team approves it, or the declarer closes it, deletes its branch and declares again.
@@ -88,7 +90,8 @@ The first release from this repository. Tenir was developed privately before; it
 
 See the [security model](docs/security-model.md) for what this release does not protect against.
 
-[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/tenir-dev/tenir/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/tenir-dev/tenir/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/tenir-dev/tenir/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/tenir-dev/tenir/compare/v0.4.1...v0.4.2
