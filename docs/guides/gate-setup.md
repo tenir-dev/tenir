@@ -30,6 +30,7 @@ The keeper never holds the `tenir-verify` key, so a keeper that is wrong or take
 | --- | --- | --- | --- |
 | `TENIR_VERIFY_APP_ID` | Repository variable | `acme/record` | You, when you create the ruleset; and `tenir accept`, unless `--verify-app` or the environment variable `TENIR_VERIFY_APP_ID` gives the ID |
 | `TENIR_VERIFY_CLIENT_ID` | Repository variable | `acme/record` | The gate's workflow, to sign in as the `tenir-verify` app |
+| `TENIR_IMAGE_REPOSITORY` | Repository variable, optional | `acme/record` | The gate's workflow, which pulls Tenir's image from it instead of `ghcr.io/tenir-dev/tenir`: see [Actions](#6-actions) |
 | `TENIR_VERIFY_PRIVATE_KEY` | Secret of the environment `tenir-verify` | `acme/record` | The gate's workflow, which runs only from the default branch |
 | `tenir-github-app`: `app-id`, `installation-id`, `private-key.pem`, `verify-app-id` | Kubernetes Secret | Namespace `tenir-system` on the cluster | The keeper. `verify-app-id` is the `tenir-verify` app's ID: the keeper counts a `tenir/verify` check only when that app posted it. |
 | `tenir-record-repository`: `githubAppID`, `githubAppInstallationID`, `githubAppPrivateKey` | Kubernetes Secret | Namespace `argocd` on the cluster | Argo CD, to read the record |
@@ -149,7 +150,17 @@ gh api -X PUT "repos/$REPO/actions/permissions/workflow" \
   -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false
 ```
 
-The gate's workflow pulls Tenir's image, `ghcr.io/tenir-dev/tenir`, at the release that `tenir init` wrote into it. If you run the gate with an image from a private package instead, give the record repository read access to it: in the package's settings, choose **Add Repository** under **Manage Actions access**, pick the record repository and give it the role **Read**.
+The gate's workflow pulls Tenir's image, `ghcr.io/tenir-dev/tenir`, at the release that `tenir init` wrote into it.
+
+To judge with a copy instead, set the repository variable `TENIR_IMAGE_REPOSITORY` to the copy's repository on `ghcr.io`, for instance when the record cannot pull tenir-dev's image. The workflow then pulls every release it judges with from there, under the same tags, so the copy needs each release the record follows:
+
+```bash
+gh variable set TENIR_IMAGE_REPOSITORY --repo "$REPO" --body "ghcr.io/acme/tenir"
+```
+
+Whoever may set the repository's variables chooses the image that judges every pull request, as whoever administers the repository chooses its ruleset.
+
+If the image is in a private package, give the record repository read access to it: in the package's settings, choose **Add Repository** under **Manage Actions access**, pick the record repository and give it the role **Read**.
 
 ## 7. The ruleset
 

@@ -9,6 +9,7 @@ A record from 0.5 needs no change: the charter's `console` entry is new and opti
 ### Added
 
 - Tenir's console. Ops name it in the charter's new `console` entry, with the address people open it at, and Tenir runs it in the cluster next to the keeper. Everyone who can read the record repository signs in with GitHub, through the team's own `tenir` app, and sees what Tenir keeps: first what waits for them, then every workload with its runs, the platform, the decisions, the changelog and a search. From any page they ask Tenir in their own words, start a run of an accepted workload, and have Tenir prepare a new version or a retirement as its own pull request. With `actForPeople: true`, they also answer, declare, accept, approve, pin, hold and release there, in their own name on GitHub. The console keeps no copy of what it shows, and nothing but its sessions, in memory. [Tenir's console](docs/guides/console.md) sets it up.
+- The gate's workflow pulls Tenir's image from the repository that the record's variable `TENIR_IMAGE_REPOSITORY` names, and from `ghcr.io/tenir-dev/tenir` without it. A record that cannot pull tenir-dev's image can judge with a copy it can. Before, the workflow named tenir-dev's repository alone. A record keeps the workflow it has until ops replace it with the one that this release's `tenir init` writes.
 
 ### Changed
 
