@@ -9,6 +9,8 @@ mod build_from_empty;
 mod common;
 mod conflict_allocation;
 mod conflict_reach;
+mod console;
+mod console_live;
 mod engine_eval;
 mod fault_step;
 mod fault_version;
@@ -77,6 +79,12 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "engine-eval" => engine_eval::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
+        // Not among ALL, so that a full run needs no Chrome: a release's
+        // acceptance run (suite/acceptance.sh) names it after the live tests.
+        "console" => console::run(cluster).await,
+        // Not among ALL: it needs a person at a browser, the team's own
+        // GitHub App and a model key.
+        "console-live" => console_live::run(cluster).await,
         other => bail!("no scenario {other}; the scenarios are {}", ALL.join(", ")),
     }
 }

@@ -13,12 +13,12 @@ Where Tenir is going, in order. Plans change when users ask for something else; 
 ## Next
 
 - **A first production-like cluster** beyond kind, with private registries and a real snapshot store.
-- **A console** that shows the platform, its workloads and the decisions that wait, on top of the read endpoints the keeper already serves.
 - **Agents as long-running services** on Agent Substrate, not only as tasks.
 
 ## Later
 
 - More GitOps engines (Flux) and managed clusters (GKE, EKS), each as one adapter and one pack, when users need them.
 - Evaluation of the engine's drafts against real models.
+- **The console, further:** a view for one team, sign-ins that outlive a restart, and more than one cluster in one console.
 
 Something missing? Open a feature request.

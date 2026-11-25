@@ -2,14 +2,15 @@
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
 # The full acceptance run of a release: the gate's two proofs first, then a
-# fresh kind cluster with the release's artifacts only, every scenario in one
-# go, each into its own log, and the live tests (suite/live.sh) on the
-# platform the scenarios left. The release's CLI, checked against its
-# SHA256SUMS, is the one the scenarios run; the release's image, copied by
-# digest into the kind registry, is the one the cluster's Jobs run. The suite
-# itself is built from the release's tag. Any failed proof fails the run.
-# The logs are checked with Tenir's secret filter before the run ends, so
-# that they can be kept.
+# fresh kind cluster with the release's artifacts only, every scenario of a
+# full run in one go, each into its own log, the live tests (suite/live.sh)
+# on the platform the scenarios left, and last the console scenario, which a
+# full run leaves out because it drives this machine's Chrome. The release's
+# CLI, checked against its SHA256SUMS, is the one the scenarios run, the
+# console's included; the release's image, copied by digest into the kind
+# registry, is the one the cluster's Jobs run. The suite itself is built from
+# the release's tag. Any failed proof fails the run. The logs are checked
+# with Tenir's secret filter before the run ends, so that they can be kept.
 #
 # usage: suite/acceptance.sh v0.4.1 [--only gate]
 #   --only gate   run the gate's two proofs and stop: no cluster, no release.
@@ -19,8 +20,11 @@
 #                                 run with release=<version>, for a machine
 #                                 that cannot read ghcr.io/tenir-dev:
 #                                 gh run download <run> -n pack-images -D <dir>
+#        TENIR_SUITE_CHROME       the Chrome binary the console scenario
+#                                 drives (default: macOS's Google Chrome).
 # needs: what suite/cluster/up.sh needs, gh signed in to read the release,
-#        and either crane signed in to ghcr.io or TENIR_ACCEPTANCE_IMAGES.
+#        either crane signed in to ghcr.io or TENIR_ACCEPTANCE_IMAGES, and
+#        Chrome.
 set -euo pipefail
 tag="${1:?the release tag, such as v0.4.1}"
 only="${3:-}"
@@ -94,18 +98,28 @@ loaded="$(crane digest "localhost:5001/tenir/tenir:${version}")"
 export TENIR_SUITE_IMAGE="localhost:5001/tenir/tenir@${loaded}"
 echo "the release's image: ${TENIR_SUITE_IMAGE}"
 
-# Every scenario, each into its own log.
-for scenario in $("${target}/debug/tenir-suite" --list); do
-  if "${target}/debug/tenir-suite" "${scenario}" > "${logs}/${scenario}.log" 2>&1; then
-    echo "PASS ${scenario}"
+# One scenario, into its own log.
+scenario() {
+  if "${target}/debug/tenir-suite" "$1" > "${logs}/$1.log" 2>&1; then
+    echo "PASS $1"
   else
-    echo "FAIL ${scenario}: $(tail -1 "${logs}/${scenario}.log")"
+    echo "FAIL $1: $(tail -1 "${logs}/$1.log")"
     status=1
   fi
+}
+
+# Every scenario of a full run.
+for name in $("${target}/debug/tenir-suite" --list); do
+  scenario "${name}"
 done
 
 # The live tests, on the platform the scenarios left, with the release's CLI
 # and image.
 TENIR_LIVE_LOGS="${logs}/live" "${suite}/live.sh" || status=1
+
+# The console, from this machine's Chrome. It builds a platform of its own,
+# as every scenario does, so it comes after the live tests: they run on the
+# platform that the full run's scenarios left.
+scenario console
 check_logs
 exit "${status}"

@@ -415,11 +415,17 @@ pub fn version(
     // The owner's file stays as they wrote it, but for its image.
     let text = String::from_utf8_lossy(text);
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let line = lines
-        .iter_mut()
-        .find(|l| l.starts_with("image:"))
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("image:"))
         .with_context(|| format!("{path} names no image"))?;
-    *line = format!("image: {image}");
+    // A long reference can stand on the lines after the key, indented, as
+    // Tenir's own drafts write it: those lines are the old image too.
+    let mut end = at + 1;
+    while lines.get(end).is_some_and(|l| l.starts_with([' ', '\t'])) {
+        end += 1;
+    }
+    lines.splice(at..end, [format!("image: {image}")]);
     let changed = lines.join("\n") + "\n";
     let _: Workload = from_yaml(&changed).map_err(|errors| {
         let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();

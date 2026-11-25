@@ -61,9 +61,9 @@ const PATIENCE: Duration = Duration::from_secs(45 * 60);
 /// The local Git host, with one lock that the keeper's ticks and the
 /// endpoint that prepares changes share, so that two of them never work in
 /// its working copy at once.
-struct Locked {
-    host: LocalHost,
-    lock: Arc<Mutex<()>>,
+pub(super) struct Locked {
+    pub(super) host: LocalHost,
+    pub(super) lock: Arc<Mutex<()>>,
 }
 
 impl GitHost for Locked {
@@ -131,7 +131,7 @@ impl GitHost for Locked {
 }
 
 /// A child process that is stopped when the scenario ends.
-struct Running(Child);
+pub(super) struct Running(pub(super) Child);
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -140,7 +140,7 @@ impl Drop for Running {
     }
 }
 
-fn needed(variable: &str) -> anyhow::Result<String> {
+pub(super) fn needed(variable: &str) -> anyhow::Result<String> {
     std::env::var(variable)
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -148,21 +148,21 @@ fn needed(variable: &str) -> anyhow::Result<String> {
 }
 
 /// A random token, as the pack's Job makes one.
-fn token() -> anyhow::Result<String> {
+pub(super) fn token() -> anyhow::Result<String> {
     let mut bytes = [0u8; 32];
     let mut random = std::fs::File::open("/dev/urandom")?;
     std::io::Read::read_exact(&mut random, &mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-async fn serve(app: axum::Router) -> anyhow::Result<String> {
+pub(super) async fn serve(app: axum::Router) -> anyhow::Result<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     tokio::spawn(async move { axum::serve(listener, app).await });
     Ok(format!("http://{address}"))
 }
 
-fn spawn(
+pub(super) fn spawn(
     binary: &str,
     args: &[&str],
     env: &[(&str, String)],
@@ -552,14 +552,17 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
 
 /// One tick of the keeper, under the lock, with the record it read kept for
 /// the endpoints.
-async fn tick(setup: &Setup<'_>, lock: &Mutex<()>) -> anyhow::Result<tenir_keeper::Status> {
+pub(super) async fn tick(
+    setup: &Setup<'_>,
+    lock: &Mutex<()>,
+) -> anyhow::Result<tenir_keeper::Status> {
     let _held = lock.lock().await;
     setup.tick().await
 }
 
 /// Ticks until the keeper has nothing under way, so that a person's change
 /// does not merge beside one of Tenir's.
-async fn until_idle(setup: &Setup<'_>, lock: &Mutex<()>) -> anyhow::Result<()> {
+pub(super) async fn until_idle(setup: &Setup<'_>, lock: &Mutex<()>) -> anyhow::Result<()> {
     let started = Instant::now();
     loop {
         let status = tick(setup, lock).await?;
@@ -575,7 +578,7 @@ async fn until_idle(setup: &Setup<'_>, lock: &Mutex<()>) -> anyhow::Result<()> {
 }
 
 /// A change of ops' to one file of the record, merged once the gate passes.
-async fn as_ops(
+pub(super) async fn as_ops(
     setup: &Setup<'_>,
     lock: &Mutex<()>,
     branch: &str,
@@ -587,7 +590,7 @@ async fn as_ops(
 
 /// A change of `login`'s to one file of the record, merged once the gate
 /// passes; ops approve what waits for them.
-async fn as_person(
+pub(super) async fn as_person(
     setup: &Setup<'_>,
     lock: &Mutex<()>,
     login: &str,
@@ -618,7 +621,7 @@ async fn as_person(
 }
 
 /// A file of the record, as text.
-fn text_of(record: &tenir_record::Snapshot, path: &str) -> anyhow::Result<String> {
+pub(super) fn text_of(record: &tenir_record::Snapshot, path: &str) -> anyhow::Result<String> {
     let bytes = record
         .files
         .get(path)

@@ -42,6 +42,5 @@ These are the qualities Tenir's architecture must keep, most important first. Ea
 - A command that proposes a new version or a changed target of a workload. Today you edit the workload file in a pull request.
 - Scenario runs on a schedule, and a new proof when a scenario changes.
 - Git hosts other than GitHub, and GitOps engines other than Argo CD.
-- A web console.
 
 The [roadmap](../../ROADMAP.md) says what comes next.

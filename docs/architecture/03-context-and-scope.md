@@ -4,12 +4,12 @@ This page draws the line around Tenir: who and what it talks to, what crosses th
 
 ## Tenir and its neighbours
 
-Tenir is drawn here as one box, although its parts run in three places: the `tenir` command line on a person's machine, the gate in GitHub Actions, and the keeper and its Jobs in the cluster. Outside that box are the people who use it, GitHub, the cluster's Kubernetes API, container registries, the model's endpoint, Slack, the crews' webhooks and the hosts a workload may reach. Inside the cluster, but outside Tenir, is the platform that Tenir installs and keeps: Argo CD, Agent Substrate, AX and gVisor.
+Tenir is drawn here as one box, although its parts run in three places: the `tenir` command line on a person's machine, the gate in GitHub Actions, and the keeper and its Jobs in the cluster, with the console where the charter names one. Outside that box are the people who use it, GitHub, the cluster's Kubernetes API, container registries, the model's endpoint, Slack, the crews' webhooks and the hosts a workload may reach. Inside the cluster, but outside Tenir, is the platform that Tenir installs and keeps: Argo CD, Agent Substrate, AX and gVisor.
 
 ```mermaid
 flowchart TB
   accTitle: Tenir's context
-  accDescr: Tenir as one box, with everything that crosses its boundary. Ops and team members give Tenir commands, and approve and merge on GitHub. Tenir opens, merges and judges pull requests on GitHub, reads the cluster and starts Jobs through the Kubernetes API, reads and pushes images in registries, calls the model's endpoint when one is configured, and posts to the crews' webhooks. Inside the cluster but outside Tenir is the platform Tenir installs and keeps. Argo CD reads main on GitHub and applies the record through the Kubernetes API. Tenir asks AX for gateways, workspaces and tasks, and runs commands in scenario tasks through Agent Substrate. AX makes each task an Agent Substrate actor, which runs in a gVisor sandbox and reaches only the hosts its workload may reach, through the egress gateway.
+  accDescr: Tenir as one box, with everything that crosses its boundary. Ops and team members give Tenir commands, read and ask in its console where the charter names one, and approve and merge on GitHub. Tenir opens, merges and judges pull requests on GitHub, reads the cluster and starts Jobs through the Kubernetes API, reads and pushes images in registries, calls the model's endpoint when one is configured, and posts to the crews' webhooks. Inside the cluster but outside Tenir is the platform Tenir installs and keeps. Argo CD reads main on GitHub and applies the record through the Kubernetes API. Tenir asks AX for gateways, workspaces and tasks, and runs commands in scenario tasks through Agent Substrate. AX makes each task an Agent Substrate actor, which runs in a gVisor sandbox and reaches only the hosts its workload may reach, through the egress gateway.
 
   ops([ops])
   team([a team member])
@@ -33,6 +33,7 @@ flowchart TB
 
   ops -->|hold, release, pin, decide| tenir
   team -->|declare, accept, decide, retire, run| tenir
+  team -->|the console's pages, where the charter names one| tenir
   ops -.->|the charter, approvals| github
   team -.->|approvals| github
   tenir -->|pull requests, merges, tenir/verify| github
@@ -59,8 +60,8 @@ Tenir does not stand in the path of a run. Once a workload is placed, its schedu
 
 | Neighbour | What Tenir gives it | What Tenir gets from it |
 | --- | --- | --- |
-| **Ops** | Pull requests to approve, decisions to answer, the platform's state through `tenir status` | The charter, approvals, answers, and `hold`, `release` and `pin` |
-| **A team member** | Drafts and cards on their declarations, a workload's state and runs, decisions to answer | Declarations, acceptances, answers, retirements and runs on demand |
+| **Ops** | Pull requests to approve, decisions to answer, the platform's state through `tenir status` and the console's pages | The charter, approvals, answers, and `hold`, `release` and `pin` |
+| **A team member** | Drafts and cards on their declarations, a workload's state and runs, decisions to answer, in the CLI and the console's pages | Declarations, acceptances, answers, retirements and runs on demand, and questions in the console |
 | **GitHub** | Pull requests, comments, merges, and the `tenir/verify` check | The record, approvals, people's sign-ins, and the runs of the gate's workflow |
 | **The Kubernetes API** | Jobs in Tenir's own namespaces, and its lease | The state of the cluster, Argo CD's applications, and the logs Tenir reads |
 | **Registries** | Wrapped images, pushed to the charter's registry | Owners' images, AX's runner layer, and the tags of Tenir's own releases |
@@ -93,7 +94,9 @@ Each row is a call that the code makes. The part that makes it is named in the f
 | Run driver, trial | Kubernetes API | Reads the worker pool's log, and writes the result onto its own Job | The Kubernetes API | `tenir-run-driver` of its team; `tenir-trial` for a trial |
 | Slack process | Slack | Opens a socket that Slack sends mentions and clicks through; posts and changes its own messages, and reads the thread it was mentioned in | WebSocket and HTTPS, Slack's API | The team's own Slack app, with its tokens in the Secret `tenir-slack` |
 | Slack process | GitHub | Signs a person in, and opens pull requests, approves and merges in their name, where the charter's `actForPeople` lets it | HTTPS, GitHub's API | The person, signed in from Slack through the `tenir` GitHub App's device flow |
-| Agent | The model's endpoint | Sends a thread and what it read, and gets back its answer | HTTPS, Anthropic's Messages API or OpenAI's | The key in the Secret `tenir-agent-model` |
+| Agent | The model's endpoint | Sends a thread from Slack or the console and what it read, and gets back its answer | HTTPS, Anthropic's Messages API or OpenAI's | The key in the Secret `tenir-agent-model` |
+| A person's browser | Console | Opens its pages, sends its forms and questions, and reads its pages' parts again while they stay open | HTTPS through ops' ingress, or HTTP to a port-forward on the person's own machine | A session, which an `HttpOnly` cookie names |
+| Console | GitHub | Signs a person in: sends them to the `tenir` app's authorisation page, exchanges the code it gets back, and asks who they are and whether they can read the record repository. Where the charter's `console.actForPeople` lets it, opens pull requests, approves and merges in their name | HTTPS, GitHub's sign-in and API | The `tenir` GitHub App's client ID and client secret, in the Secrets `tenir-github-app` and `tenir-console`; then the person's own token |
 
 Who holds each identity, and what it may do, is in the [security model](../security-model.md#identities).
 

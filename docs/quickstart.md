@@ -300,3 +300,4 @@ What this page leaves out:
 - [Security model](security-model.md): who may do what, and what Tenir does not protect against.
 - [The `tenir` command line](reference/cli.md): every command.
 - [Tenir in Slack](guides/slack.md): Tenir in your team's channels, where people ask it and it tells them when something breaks.
+- [Tenir's console](guides/console.md): pages where everyone who can read the record sees what Tenir keeps, asks it, and starts runs.
