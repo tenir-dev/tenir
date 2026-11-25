@@ -1,6 +1,6 @@
 # Tenir in Slack
 
-Tenir can live in your team's Slack channels. Everyone there can mention it and talk with it: it looks around the cluster and answers, starts a run when asked, and prepares a change as a pull request. It also speaks first when a workload breaks its promise or a decision needs someone, keeps that message true, and says in the channel when the matter ends.
+Tenir can live in your team's Slack channels. Everyone there can mention it and talk with it: it looks around the cluster and answers, starts a run when asked, and prepares a change as a pull request. It also speaks first when a workload breaks its promise or a decision needs someone, keeps that message true, and says in its thread when the matter ends.
 
 Nothing of it is hosted. Your team creates its own Slack app from a manifest that Tenir ships, and the app's tokens stay in your cluster. Tenir opens a socket to Slack from inside the cluster, so nothing in the cluster becomes reachable from outside.
 
@@ -54,7 +54,8 @@ Once the change is merged, Tenir renders its Slack process and its agent, and a 
 
 ## What Tenir does there
 
-- **It speaks first** when a workload is unmet, when a decision waits for someone, and when a draft's time runs out. One matter has one message. When the matter ends, the message changes in place, and one line under it, also shown in the channel, says so. Otherwise it is silent: silence means every promise holds.
+- **It speaks first** when a workload is unmet, when a decision waits for someone, and when a draft's time runs out. One matter has one message. When the matter ends, the message changes in place to say how first, then what it was and what became of its decision, and one line in its thread says so. Otherwise it is silent: silence means every promise holds.
+- **A matter is not a promise.** A workload is kept again only when a run keeps its promise or the keeper has it kept. A matter that closes otherwise says that it closed, and that this does not make the workload kept; a decision answered while its workload fails leaves the workload unmet.
 - **It answers a mention.** It reads the whole thread first, so people can talk among themselves and then ask, and it leads with the fact in a line or two. Asked why something failed, it keeps apart what is established, the likely cause and what is not established, each under its label, and says where its facts come from. It says that it does not know when what it can read does not say.
 - **It starts a run** of an accepted workload when someone asks, and says in the thread how it ended.
 - **It prepares a change**, a new version or a retirement, as its own pull request. The gate judges it, and a person the charter names approves it on GitHub. A correction asked for in the same thread updates the same pull request. Tenir says in the thread what the gate said and whether it merged.

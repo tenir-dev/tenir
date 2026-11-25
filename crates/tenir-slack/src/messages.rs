@@ -46,8 +46,13 @@ pub const OPEN: &str = "open";
 
 /// The message for a matter, as it stands now. With `act`, an open matter
 /// carries a button for each thing a person may do about it in Slack;
-/// without, it carries only the way to the Git host.
+/// without, it carries only the way to the Git host. A matter that ended
+/// says how first, then in a line what it was and what became of its
+/// decision.
 pub fn matter(matter: &Matter, act: bool) -> Message {
+    if matter.ended.is_some() {
+        return over(matter);
+    }
     let mut draw = Draw::default();
     draw.title(&title(matter));
     draw.plain(&body(matter));
@@ -60,36 +65,22 @@ pub fn matter(matter: &Matter, act: bool) -> Message {
     if let Some(waiting) = &matter.waiting {
         draw.plain(&words::waiting(waiting).join("\n"));
     }
-    if let Some(ended) = &matter.ended {
-        draw.plain(&ended.how);
-    }
     let link = matter.link.as_deref().and_then(address);
-    if matter.is_open() {
-        let mut buttons = if act { actions(matter) } else { Vec::new() };
-        if let Some(link) = link {
-            buttons.push(json!({
-                "type": "button",
-                "action_id": OPEN,
-                "text": { "type": "plain_text", "text": "Open on GitHub" },
-                "url": link,
-            }));
-        }
-        draw.buttons(buttons);
-        let mut plain = format!("Since {}", utc(&matter.since));
-        if let Some(link) = link {
-            plain.push_str(&format!(" · {link}"));
-        }
-        draw.context(&format!("Since {}", moment(&matter.since)), &plain);
-    } else {
-        let ended = matter.ended.as_ref().map_or("", |e| e.at.as_str());
-        let mut marked = format!("Since {} · ended {}", moment(&matter.since), moment(ended));
-        let mut plain = format!("Since {} · ended {}", utc(&matter.since), utc(ended));
-        if let Some(link) = link {
-            marked.push_str(&format!(" · <{link}|Open on GitHub>"));
-            plain.push_str(&format!(" · {link}"));
-        }
-        draw.context(&marked, &plain);
+    let mut buttons = if act { actions(matter) } else { Vec::new() };
+    if let Some(link) = link {
+        buttons.push(json!({
+            "type": "button",
+            "action_id": OPEN,
+            "text": { "type": "plain_text", "text": "Open on GitHub" },
+            "url": link,
+        }));
     }
+    draw.buttons(buttons);
+    let mut plain = format!("Since {}", utc(&matter.since));
+    if let Some(link) = link {
+        plain.push_str(&format!(" · {link}"));
+    }
+    draw.context(&format!("Since {}", moment(&matter.since)), &plain);
     draw.done()
 }
 
@@ -269,6 +260,42 @@ pub fn not_set_up(channel: &str) -> String {
         "I am not set up for this channel. To have me here, ops add its id, {}, to the slack entry of the charter.",
         escape(channel)
     )
+}
+
+/// The message for a matter that ended: how, what it was, what became of
+/// its decision, and when. Nothing in it acts.
+fn over(matter: &Matter) -> Message {
+    let mut draw = Draw::default();
+    draw.title(&title(matter));
+    let fate = words::fate(matter);
+    if let Some(ended) = &matter.ended {
+        // A withdrawal's reason is said once, in its decision's line.
+        let withdrawn = matter.asked.as_ref().and_then(|a| a.withdrawn.as_deref());
+        if withdrawn != Some(ended.how.trim()) {
+            draw.plain(&ended.how);
+        }
+    }
+    let was = match (&matter.asked, &matter.waiting, matter.kind) {
+        (Some(asked), _, MatterKind::Decision) => asked.question.clone(),
+        (_, Some(waiting), MatterKind::Change) => words::waiting(waiting)
+            .into_iter()
+            .next()
+            .unwrap_or_default(),
+        _ => matter.what.clone(),
+    };
+    draw.plain(&was);
+    if let Some(fate) = fate {
+        draw.plain(&fate);
+    }
+    let ended = matter.ended.as_ref().map_or("", |e| e.at.as_str());
+    let mut marked = format!("Since {} · ended {}", moment(&matter.since), moment(ended));
+    let mut plain = format!("Since {} · ended {}", utc(&matter.since), utc(ended));
+    if let Some(link) = matter.link.as_deref().and_then(address) {
+        marked.push_str(&format!(" · <{link}|Open on GitHub>"));
+        plain.push_str(&format!(" · {link}"));
+    }
+    draw.context(&marked, &plain);
+    draw.done()
 }
 
 fn title(matter: &Matter) -> String {
@@ -551,6 +578,49 @@ mod tests {
         );
     }
 
+    /// A matter that closed without its workload kept or retired says so,
+    /// and never that the workload is no longer unmet.
+    #[test]
+    fn a_matter_that_closed_without_a_kept_run_does_not_read_as_kept() {
+        let mut closed = unmet();
+        closed.asked.as_mut().unwrap().given = Some(Given {
+            option: "refuse".into(),
+            by: "a-login".into(),
+            at: "2026-11-20T09:12:00Z".into(),
+        });
+        closed.ended = Some(Ended {
+            at: "2026-11-20T09:41:00Z".into(),
+            outcome: Outcome::Withdrawn,
+            how: String::new(),
+        });
+        insta::assert_snapshot!(shown(&matter(&closed, true)));
+        let line = ended_line(&closed);
+        assert_eq!(
+            line,
+            "Tenir closed the matter of growth/release-notes. That does not make it kept."
+        );
+    }
+
+    #[test]
+    fn a_decision_tenir_withdrew_after_its_workload_was_kept_again_says_why_once() {
+        let why = "The run release-notes-29420640 of growth/release-notes was not refused a host.";
+        let mut matter_ = kept_again();
+        let asked = matter_.asked.as_mut().unwrap();
+        asked.given = None;
+        asked.withdrawn = Some(why.into());
+        insta::assert_snapshot!(shown(&matter(&matter_, true)));
+        let mut alone = matter_.clone();
+        alone.kind = MatterKind::Decision;
+        alone.ended = Some(Ended {
+            at: "2026-11-20T09:40:00Z".into(),
+            outcome: Outcome::Withdrawn,
+            how: why.into(),
+        });
+        let message = matter(&alone, true);
+        assert_eq!(message.text.matches(why).count(), 1, "{}", message.text);
+        assert!(message.text.starts_with("Decision for ops, withdrawn"));
+    }
+
     #[test]
     fn a_decision_alone_a_change_that_waits_and_a_draft() {
         let mut decision = unmet();
@@ -822,7 +892,10 @@ mod tests {
             ),
             (Outcome::Merged, "The change is merged."),
             (Outcome::Closed, "The change was closed without a merge."),
-            (Outcome::Withdrawn, "This is no longer needed."),
+            (
+                Outcome::Withdrawn,
+                "Tenir closed the matter of growth/release-notes. That does not make it kept.",
+            ),
         ] {
             let mut matter_ = unmet();
             matter_.ended = Some(Ended {

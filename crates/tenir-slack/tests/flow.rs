@@ -257,11 +257,11 @@ async fn a_matter_a_question_a_run_and_the_end_in_one_channel() {
     );
 
     // One message for the matter, changed in place once it ended, and its
-    // end said once, in the channel too.
+    // end said once, in its thread alone.
     let (_, first) = &calls[matter_posted];
     assert!(first["thread_ts"].is_null());
     let (_, end) = &calls[line];
-    assert_eq!(end["reply_broadcast"], true);
+    assert!(end["reply_broadcast"].is_null(), "{end}");
     assert_eq!(
         said.iter()
             .filter(|s| s.starts_with("chat.postMessage: growth/release-notes is unmet"))

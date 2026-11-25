@@ -3,12 +3,9 @@ source: crates/tenir-slack/src/messages.rs
 expression: shown(&message)
 ---
 ✓ growth/release-notes is kept again · cluster lab
-Its 07:00 run called hosts.example.com. Growth's reach does not list that host, so the call was refused.
-Likely cause: The version accepted yesterday calls a host the one before did not.
-Decision for ops
-Add the host to growth's reach, or keep the reach as it is?
-Answered by a-login: Add the host.
 Its run release-notes-29420640 kept its promise.
+Its 07:00 run called hosts.example.com. Growth's reach does not list that host, so the call was refused.
+a-login answered the decision for ops: Add the host.
 Since 2026-11-20 07:12 UTC · ended 2026-11-20 09:41 UTC · https://github.com/example/record/pull/31
 ---
 [
@@ -23,31 +20,23 @@ Since 2026-11-20 07:12 UTC · ended 2026-11-20 09:41 UTC · https://github.com/e
   {
     "text": {
       "emoji": false,
-      "text": "Its 07:00 run called hosts.example.com. Growth's reach does not list that host, so the call was refused.\nLikely cause: The version accepted yesterday calls a host the one before did not.",
-      "type": "plain_text"
-    },
-    "type": "section"
-  },
-  {
-    "text": {
-      "text": "*Decision for ops*",
-      "type": "mrkdwn",
-      "verbatim": true
-    },
-    "type": "section"
-  },
-  {
-    "text": {
-      "emoji": false,
-      "text": "Add the host to growth's reach, or keep the reach as it is?\nAnswered by a-login: Add the host.",
-      "type": "plain_text"
-    },
-    "type": "section"
-  },
-  {
-    "text": {
-      "emoji": false,
       "text": "Its run release-notes-29420640 kept its promise.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "Its 07:00 run called hosts.example.com. Growth's reach does not list that host, so the call was refused.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "a-login answered the decision for ops: Add the host.",
       "type": "plain_text"
     },
     "type": "section"
