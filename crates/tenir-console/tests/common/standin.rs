@@ -375,7 +375,10 @@ pub async fn serve_record(runs: Arc<StandinRuns>, views: Views, tree: &str) -> S
 fn warm() {
     static WARM: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     WARM.get_or_init(|| {
-        tenir_secrets::filter("warm");
+        // A run's log holds the planted secrets, which name many of the
+        // filter's rules: their regexes compile here, and not within the
+        // console's patience while a page waits on the keeper.
+        tenir_secrets::filter(&planted());
     });
 }
 
