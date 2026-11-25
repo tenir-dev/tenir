@@ -160,9 +160,11 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
+          # The agent reads the record to answer, and a record that holds a
+          # platform passed 256Mi at its first question.
           resources:
-            requests: { cpu: 50m, memory: 64Mi }
-            limits: { cpu: "1", memory: 256Mi }
+            requests: { cpu: 50m, memory: 256Mi }
+            limits: { cpu: "1", memory: 1Gi }
           volumeMounts:
             - { name: agent, mountPath: /var/run/secrets/tenir/agent, readOnly: true }
 {%- if slack %}
