@@ -31,12 +31,40 @@ pub enum Origin {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnosis {
+    /// Where the failure likely started: a reading of the clues, which they
+    /// do not prove.
     #[serde(flatten)]
     pub origin: Origin,
-    /// In the owner's terms.
+    /// What the clues show, in the owner's terms.
     pub because: String,
     /// What the diagnosis rests on.
     pub evidence: Vec<String>,
+}
+
+impl Diagnosis {
+    /// What the clues show, as a sentence: "It calls example.com, which its
+    /// reach does not name."
+    pub fn seen(&self) -> String {
+        let because = self.because.trim().trim_end_matches('.');
+        let mut chars = because.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}.", first.to_uppercase(), chars.as_str()),
+            None => String::new(),
+        }
+    }
+
+    /// Where the failure likely started, as Tenir's reading of its cause:
+    /// "Its reach, which keeps it from example.com."
+    pub fn reading(&self) -> String {
+        match &self.origin {
+            Origin::TenirChange { .. } => "Tenir's own change to the platform.".into(),
+            Origin::Platform => "The platform rather than the workload.".into(),
+            Origin::Workload => "The workload itself, its image or its command.".into(),
+            Origin::Reach { host } if host.is_empty() => "Its reach.".into(),
+            Origin::Reach { host } => format!("Its reach, which keeps it from {host}."),
+            Origin::Outside { host } => format!("{host}, outside the cluster."),
+        }
+    }
 }
 
 /// What the diagnosis looks at.

@@ -148,16 +148,18 @@ pub fn seen(seen: &Seen<'_>) -> Vec<Matter> {
 fn unmet(seen: &Seen<'_>, run: &RunCheck, about: Option<(&Id, &Decision)>) -> Matter {
     let found: Vec<&str> = run.findings.iter().map(|f| f.evidence.as_str()).collect();
     let mut what = format!("Its run {}: {}.", run.job, found.join("; "));
+    // What the diagnosis saw goes with what failed. Where it says the
+    // failure started is a reading, and is the likely cause unless the
+    // engine gave its own.
     if let Some(diagnosis) = &run.diagnosis {
-        let origin = match &diagnosis.origin {
-            crate::diagnose::Origin::TenirChange { .. } => "Tenir's own change",
-            crate::diagnose::Origin::Platform => "the platform",
-            crate::diagnose::Origin::Workload => "the workload",
-            crate::diagnose::Origin::Reach { .. } => "the workload's reach",
-            crate::diagnose::Origin::Outside { .. } => "something outside",
-        };
-        what.push_str(&format!(" It started in {origin}: {}", diagnosis.because));
+        what.push(' ');
+        what.push_str(&diagnosis.seen());
     }
+    let likely_cause = seen.likely.get(&run.workload).cloned().or_else(|| {
+        run.diagnosis
+            .as_ref()
+            .map(crate::diagnose::Diagnosis::reading)
+    });
     // The run before the failing ones names the stretch: it does not move
     // while the workload stays unmet.
     let stretch = run.last_good.as_deref().unwrap_or("first");
@@ -168,7 +170,7 @@ fn unmet(seen: &Seen<'_>, run: &RunCheck, about: Option<(&Id, &Decision)>) -> Ma
         workload: Some(run.workload.to_string()),
         since: run.started.clone().unwrap_or_else(|| seen.now.to_string()),
         what,
-        likely_cause: seen.likely.get(&run.workload).cloned(),
+        likely_cause,
         doing: None,
         meanwhile: about.map(|(_, d)| d.fallback.clone()),
         asked: about.map(|(id, d)| asked(id, d)),
@@ -784,6 +786,47 @@ mod tests {
             Some("https://github.com/example/record/tree/main/workloads/growth/release-notes")
         );
         assert!(matter.is_open());
+    }
+
+    /// What the diagnosis saw goes with what failed; where it reads the
+    /// failure started is the likely cause, unless the engine gave one.
+    #[test]
+    fn a_failing_run_says_what_was_seen_apart_from_where_it_likely_started() {
+        let mut tick = Tick::at("2026-11-20T07:05:00Z");
+        let mut failing = run(
+            NOTES,
+            "release-notes-29420580",
+            &[(Cause::Failed, "it exited with 1")],
+        );
+        failing.diagnosis = Some(crate::diagnose::Diagnosis {
+            origin: crate::diagnose::Origin::Reach {
+                host: "example.com".into(),
+            },
+            because: "it calls example.com, which its reach does not name".into(),
+            evidence: vec!["log: wget: bad address 'example.com'".into()],
+        });
+        tick.runs = vec![failing];
+        let matters = tick.seen();
+        let [matter] = matters.as_slice() else {
+            panic!("{matters:#?}");
+        };
+        assert_eq!(
+            matter.what,
+            "Its run release-notes-29420580: it exited with 1. It calls example.com, which its reach does not name."
+        );
+        assert_eq!(
+            matter.likely_cause.as_deref(),
+            Some("Its reach, which keeps it from example.com.")
+        );
+        assert!(!matter.what.contains("started"), "{}", matter.what);
+        tick.likely.insert(
+            WorkloadRef::parse(NOTES).unwrap(),
+            "The new version calls a host the one before did not.".into(),
+        );
+        assert_eq!(
+            tick.seen()[0].likely_cause.as_deref(),
+            Some("The new version calls a host the one before did not.")
+        );
     }
 
     #[test]
