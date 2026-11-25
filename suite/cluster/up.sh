@@ -66,7 +66,7 @@ sha256() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 25
 nonce="tenir-suite ${cluster} $(date +%s) $$"
 digest="sha256:$(printf '%s' "${nonce}" | sha256 | cut -d' ' -f1)"
 upload="$(curl -fsS -X POST -D - -o /dev/null http://localhost:5001/v2/tenir-suite/probe/blobs/uploads/ \
-  | tr -d '\r' | sed -n 's/^[Ll]ocation: //p')"
+  | tr -d '\r' | awk 'tolower($1) == "location:" { print $2 }')"
 case "${upload}" in *\?*) joint='&' ;; *) joint='?' ;; esac
 curl -fsS -X PUT -H 'Content-Type: application/octet-stream' --data-binary "${nonce}" -o /dev/null \
   "${upload}${joint}digest=${digest}"
