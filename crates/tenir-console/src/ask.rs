@@ -232,10 +232,41 @@ pub fn button(request: &Request, acts: bool) -> Result<Button, String> {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Shown {
     pub text: String,
+    /// What is established, the likely cause and what is not established,
+    /// each under its label, for an answer that explains a failure or a
+    /// cause. The same three as in Slack. Always there, empty when the
+    /// answer explains nothing, since the page's template reads it.
+    pub parts: Vec<Part>,
     pub from: Option<String>,
     pub button: Option<Button>,
     pub why_not: Option<String>,
     pub failed: Option<String>,
+}
+
+/// One part of an answer that explains: its label, and its lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Part {
+    pub label: &'static str,
+    pub lines: Vec<String>,
+}
+
+/// The parts of an answer that explains, without the empty ones.
+fn parts(answer: &Answer) -> Vec<Part> {
+    let lines = |said: &[String]| -> Vec<String> {
+        said.iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    [
+        ("Established", lines(&answer.established)),
+        ("Likely cause", lines(answer.likely_cause.as_slice())),
+        ("Not established", lines(&answer.not_established)),
+    ]
+    .into_iter()
+    .filter(|(_, lines)| !lines.is_empty())
+    .map(|(label, lines)| Part { label, lines })
+    .collect()
 }
 
 pub const NO_MODEL: &str = "No model is set up for this cluster, so Tenir cannot answer questions here. The pages show everything it keeps.";
@@ -257,6 +288,7 @@ pub fn shown(asked: &Asked, acts: bool) -> Shown {
             };
             Shown {
                 text: answer.text.trim().to_owned(),
+                parts: parts(answer),
                 from: (!sources.is_empty()).then(|| format!("From {}", sources.join("; "))),
                 button,
                 why_not,

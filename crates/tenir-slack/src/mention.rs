@@ -392,7 +392,7 @@ mod tests {
             answer: Answer {
                 text: "Every growth workload could then reach that host.".into(),
                 sources: vec!["growth's reach in the charter".into()],
-                request: None,
+                ..Answer::default()
             },
             asked: std::sync::Mutex::new(Vec::new()),
         });
@@ -424,9 +424,10 @@ mod tests {
         assert_eq!(calls[1].1["thread_ts"], "1");
         let (_, last) = calls.last().unwrap();
         assert_eq!(last["ts"], "1700000099.000100");
+        // It explains nothing, so it has no "From" line.
         assert_eq!(
             last["text"],
-            "Every growth workload could then reach that host.\nFrom growth's reach in the charter"
+            "Every growth workload could then reach that host."
         );
     }
 
@@ -487,10 +488,10 @@ mod tests {
         let fixed = Arc::new(Fixed {
             answer: Answer {
                 text: "I start a run of growth/release-notes.".into(),
-                sources: Vec::new(),
                 request: Some(Request::Run {
                     workload: "growth/release-notes".into(),
                 }),
+                ..Answer::default()
             },
             asked: std::sync::Mutex::new(Vec::new()),
         });

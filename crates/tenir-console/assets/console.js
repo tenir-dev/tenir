@@ -250,6 +250,17 @@
         turn.append(paragraph(said.failed));
       } else {
         turn.append(paragraph(said.text, "answer"));
+        for (const part of said.parts || []) {
+          turn.append(paragraph(part.label, "part"));
+          const list = document.createElement("ul");
+          list.className = "part-lines";
+          for (const line of part.lines) {
+            const item = document.createElement("li");
+            item.textContent = line;
+            list.append(item);
+          }
+          turn.append(list);
+        }
         if (said.from) {
           turn.append(paragraph(said.from, "from"));
         }

@@ -4,10 +4,15 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Changed
+
+- An answer of Tenir's that explains a failure or a cause keeps three things apart: what is established, which its tools showed; the likely cause; and what is not established. The agent's answer carries each in its own field, `established`, `likelyCause` and `notEstablished`, and Slack and the console show each under its label. Its lead is a sentence or two, and in Slack only an answer that explains says where its facts come from. Before, one paragraph mixed what was read with what was inferred, and every answer ended with its sources.
+
 ### Fixed
 
 - A new pod of the Slack process posts no open matter a second time. Each of Tenir's messages about a matter carries the matter's key for Tenir, as Slack's message metadata, and a Slack process that starts without its ledger finds them among the channel's messages of the last week. Before, the ledger lived on the pod's `emptyDir`, and each new pod, as a rollout makes, posted every open matter and decision again.
 - The Slack process writes to its log: a line when it starts, then one for each mention, message posted or changed, click and request it carries out, with Slack's ids and never what someone wrote. Before, it wrote only its errors, so a run with none left nothing to read.
+- The agent passes an answer through the secret filter before it cuts the answer to its length. Before, it cut first, and a secret at the cut could lose the end the filter knows it by.
 
 ## [0.6.0] - 2026-11-25
 

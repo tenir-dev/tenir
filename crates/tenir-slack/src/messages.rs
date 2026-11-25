@@ -114,7 +114,10 @@ pub fn thinking(seen: &[String]) -> Message {
     draw.done()
 }
 
-/// An answer, with where its facts come from.
+/// An answer: its lead and, when it explains a failure or a cause, what is
+/// established, the likely cause and what is not established, each under
+/// its own label, then where its facts come from. An answer that explains
+/// nothing has no "From" line.
 pub fn answer(answer: &Answer) -> Message {
     let mut draw = Draw::default();
     let text = escape(answer.text.trim());
@@ -133,6 +136,14 @@ pub fn answer(answer: &Answer) -> Message {
     }
     let (plain, _) = cut(&text, 3900);
     draw.lines.push(plain);
+    if !answer.explains() {
+        return draw.done();
+    }
+    draw.part("Established", &listed(&answer.established));
+    if let Some(cause) = &answer.likely_cause {
+        draw.part("Likely cause", cause);
+    }
+    draw.part("Not established", &listed(&answer.not_established));
     let sources: Vec<String> = answer
         .sources
         .iter()
@@ -145,6 +156,17 @@ pub fn answer(answer: &Answer) -> Message {
         draw.context(&from, &from);
     }
     draw.done()
+}
+
+/// Facts as lines, each after a bullet.
+fn listed(facts: &[String]) -> String {
+    facts
+        .iter()
+        .map(|f| f.trim())
+        .filter(|f| !f.is_empty())
+        .map(|f| format!("• {f}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What stands where an answer could not be given.
@@ -337,12 +359,27 @@ impl Draw {
 
     /// Text that came from elsewhere. Nothing is drawn for an empty text.
     fn plain(&mut self, text: &str) {
+        self.plain_or(text, "The rest is on the Git host.");
+    }
+
+    /// One part of an answer that explains, under its label in Tenir's own
+    /// markup. Nothing is drawn for an empty part.
+    fn part(&mut self, label: &str, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.title(&format!("*{label}*"));
+        self.plain_or(text, "The rest did not fit in one message.");
+    }
+
+    /// Text that came from elsewhere, which says `rest` where it is cut.
+    fn plain_or(&mut self, text: &str, rest: &str) {
         if text.trim().is_empty() {
             return;
         }
         let (shown, was_cut) = cut(&escape(text), SECTION - 40);
         let shown = if was_cut {
-            format!("{shown}\nThe rest is on the Git host.")
+            format!("{shown}\n{rest}")
         } else {
             shown
         };
@@ -649,21 +686,68 @@ mod tests {
         assert!(message.text.contains("Option 8."));
     }
 
+    fn nosy_explained() -> Answer {
+        Answer {
+            text: "nosy's run nosy-qhxlg failed with exit code 1.".into(),
+            established: vec![
+                "Its log ends: wget: bad address 'example.com'".into(),
+                "growth's reach does not list example.com.".into(),
+            ],
+            likely_cause: Some("The reach keeps nosy from resolving example.com.".into()),
+            not_established: vec![
+                "No refusal of the host is recorded.".into(),
+                "A DNS failure is not ruled out.".into(),
+            ],
+            sources: vec![
+                "the runs of growth/nosy".into(),
+                "growth's reach in the charter".into(),
+            ],
+            request: None,
+        }
+    }
+
+    #[test]
+    fn an_answer_that_explains_shows_its_three_parts_under_their_labels() {
+        insta::assert_snapshot!(shown(&answer(&nosy_explained())));
+    }
+
+    #[test]
+    fn an_answer_that_explains_nothing_is_its_lead_alone_without_a_from_line() {
+        let message = answer(&Answer {
+            text: "On lab, one workload runs: lab/nosy.".into(),
+            sources: vec!["the state of lab".into()],
+            ..Answer::default()
+        });
+        assert_eq!(message.text, "On lab, one workload runs: lab/nosy.");
+        assert_eq!(message.blocks.as_array().unwrap().len(), 1);
+        // A part that says nothing has no label.
+        let mut only_cause = nosy_explained();
+        only_cause.established.clear();
+        only_cause.not_established = vec!["  ".into()];
+        let message = answer(&only_cause);
+        assert!(message.text.contains("Likely cause\n"), "{}", message.text);
+        assert!(!message.text.contains("Established"), "{}", message.text);
+    }
+
     #[test]
     fn an_answer_is_plain_text_with_its_sources_and_cannot_format() {
         let message = answer(&Answer {
             text: "It waits for room. <!channel> *bold*".into(),
+            established: vec!["Its run waits. <@U123> _it_".into()],
             sources: vec![
                 "the runs in growth-runs".into(),
                 "growth's *allocation*".into(),
             ],
-            request: None,
+            ..Answer::default()
         });
         assert_eq!(
             message.text,
-            "It waits for room. &lt;!channel&gt; *bold*\nFrom the runs in growth-runs; growth's allocation"
+            "It waits for room. &lt;!channel&gt; *bold*\nEstablished\n• Its run waits. &lt;@U123&gt; _it_\nFrom the runs in growth-runs; growth's allocation"
         );
         assert_eq!(message.blocks[0]["text"]["type"], "plain_text");
+        // The label is Tenir's own markup; the fact under it is plain.
+        assert_eq!(message.blocks[1]["text"]["text"], "*Established*");
+        assert_eq!(message.blocks[2]["text"]["type"], "plain_text");
         let long = answer(&Answer {
             text: "x".repeat(20_000),
             ..Answer::default()
