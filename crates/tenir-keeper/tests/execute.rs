@@ -363,6 +363,184 @@ fn empty_platform() -> Files {
     files
 }
 
+/// The lab tree's charter and the rest of its record, with no component and
+/// none of their generated files.
+fn nothing_built() -> Files {
+    let mut files = empty_platform();
+    files.retain(|path, _| {
+        !path.starts_with("platform/lab/system/")
+            && !path.starts_with("platform/lab/patches/")
+            && path != "platform/lab/REBUILD.md"
+    });
+    files
+}
+
+/// Builds the platform from `files` with Tenir among the components, and
+/// checks every revision of main: the keeper's Deployment mounts the
+/// certificate for Agent Substrate's router and the router's authority
+/// exactly when Agent Substrate's install is done. Where a pull request
+/// gives the keeper both, the gate allows the change as what its sources
+/// render to. Returns how many revisions had the keeper without them, and
+/// with them.
+async fn keeper_through_a_build(files: &Files) -> (usize, usize) {
+    let dir = TempDir::new().unwrap();
+    let host = LocalHost::create(dir.path(), files, "tenir[bot]", identity(), gate(true)).unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let mut inputs = inputs();
+    inputs.also = vec!["tenir".into()];
+    let keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with(Applies, Checks(None), inputs);
+    let mut seen = Vec::new();
+    for _ in 0..60 {
+        let status = keeper.tick().await;
+        let idle = matches!(status, Status::Idle { .. });
+        seen.push(status);
+        if idle {
+            break;
+        }
+    }
+    assert!(
+        matches!(seen.last(), Some(Status::Idle { .. })),
+        "{seen:#?}"
+    );
+
+    let lab = Name::new("lab").unwrap();
+    let repository = keeper.host.repository();
+    let revisions =
+        tenir_githost::repo::run(repository, &["rev-list", "--first-parent", "main"]).unwrap();
+    let (mut without, mut with) = (0, 0);
+    // From the newest revision to the oldest.
+    let mut later: Option<(Snapshot, bool)> = None;
+    for revision in revisions.lines() {
+        let (record, _) = Snapshot::from_git(repository, revision).unwrap();
+        let installed = record.platforms[&lab]
+            .component("agent-substrate")
+            .is_some_and(|c| c.change.is_none());
+        let deployment = record
+            .files
+            .get("platform/lab/system/tenir/keeper.yaml")
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        for signer in [
+            "podidentity.podcert.ate.dev/identity",
+            "servicedns.podcert.ate.dev/identity",
+        ] {
+            let mounts = deployment.as_ref().map(|d| d.contains(signer));
+            assert!(
+                mounts.is_none_or(|mounts| mounts == installed),
+                "at {revision}, with Agent Substrate installed: {installed}, the keeper mounts {signer}: {mounts:?}"
+            );
+        }
+        if let Some((next, true)) = &later
+            && (!installed || deployment.is_none())
+        {
+            let approvals = ["avery".to_owned()];
+            let report = tenir_charter::verdict(
+                tenir_charter::Revision {
+                    snapshot: &record,
+                    errors: &[],
+                },
+                tenir_charter::Revision {
+                    snapshot: next,
+                    errors: &[],
+                },
+                tenir_charter::Request {
+                    actor: "tenir[bot]",
+                    approvals: &approvals,
+                    rendered: true,
+                    now: now(),
+                },
+                &Index::builtin().unwrap(),
+            );
+            let keeper = report
+                .verdicts
+                .iter()
+                .find(|v| v.change.contains("platform/lab/system/tenir/keeper.yaml"))
+                .unwrap_or_else(|| {
+                    panic!("the change brings the keeper's Deployment: {report:#?}")
+                });
+            assert!(
+                matches!(keeper.outcome, tenir_charter::Outcome::Allowed { .. }),
+                "{keeper:#?}"
+            );
+        }
+        if deployment.is_none() {
+            later = None;
+            continue;
+        }
+        if installed {
+            with += 1;
+        } else {
+            without += 1;
+        }
+        later = Some((record, installed));
+    }
+    (without, with)
+}
+
+/// On a fresh record the keeper installs Agent Substrate before it takes
+/// Tenir into the record, so the keeper's Deployment lands there with the
+/// certificate. The keeper that `tenir install` deployed runs without it
+/// until then.
+#[tokio::test]
+async fn on_a_fresh_record_the_keeper_lands_in_it_with_agent_substrate_s_certificate() {
+    let (without, with) = keeper_through_a_build(&nothing_built()).await;
+    assert_eq!(
+        without, 0,
+        "no revision has the keeper before Agent Substrate"
+    );
+    assert!(with > 0, "the record holds the keeper");
+}
+
+/// With Tenir in the record before Agent Substrate, the keeper's Deployment
+/// gains the certificate in the pull request that ends Agent Substrate's
+/// install.
+#[tokio::test]
+async fn the_keeper_mounts_agent_substrate_s_certificate_once_the_install_is_done() {
+    let mut files = nothing_built();
+    let platform = "platform/lab/platform.yaml".to_owned();
+    let text = String::from_utf8(files[&platform].clone().unwrap()).unwrap();
+    let tenir = format!(
+        "{}components:\n  - name: tenir\n    pack: tenir\n    version: {}\n    parameters:\n      image: {}\n      recordRepository: {}\n    reason: Ops set the keeper up to carry it.\n",
+        text.split("components:").next().unwrap(),
+        Index::builtin()
+            .unwrap()
+            .get("tenir")
+            .unwrap()
+            .pin
+            .version(),
+        inputs().keeper_image,
+        inputs().record_repository,
+    );
+    files.insert(platform, Some(tenir.into_bytes()));
+    let (record, errors) = Snapshot::from_files(
+        files
+            .iter()
+            .filter_map(|(path, bytes)| bytes.clone().map(|b| (path.clone(), b)))
+            .collect(),
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+    let tree = tenir_packs::render::render(
+        &record,
+        &Name::new("lab").unwrap(),
+        &Index::builtin().unwrap(),
+        &tenir_packs::render::ArgoCd,
+    )
+    .unwrap();
+    for (path, bytes) in tree.files {
+        files.insert(path.to_string(), Some(bytes));
+    }
+    let (without, with) = keeper_through_a_build(&files).await;
+    assert!(
+        without > 0 && with > 0,
+        "the keeper ran both before and after Agent Substrate: {without} and {with} revisions"
+    );
+}
+
 #[tokio::test]
 async fn a_substrate_at_the_pinned_release_is_adopted_not_installed() {
     let dir = TempDir::new().unwrap();

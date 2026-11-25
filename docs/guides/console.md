@@ -10,7 +10,7 @@ Nothing of it is hosted. The console is a mode of the Tenir binary that runs in 
 - Your team's own `tenir` GitHub App, which [`tenir login`](../reference/cli.md#tenir-login) already uses, installed on the record repository, and the right to change its settings.
 - For questions, a model key in the Secret `tenir-agent-model`, as [Tenir in Slack](slack.md#2-put-the-tokens-and-the-model-key-into-the-cluster) describes. Without it, the pages work and the ask box says that no model is set up.
 
-> **Does not work yet end to end.** The console reads the keeper inside the cluster, and on a fresh cluster that keeper does not start yet: see [step 6 of the quickstart](../quickstart.md#6-install-tenir-on-the-cluster). Until it does, the console's pages say that the keeper does not answer. Tenir's own suite runs the console, its sign-in and its questions against a keeper in the suite's own process, with stand-ins of GitHub and of the model.
+> **Does not work yet end to end.** The console reads the keeper inside the cluster, and that keeper, as `tenir install` deploys it, has not built a platform yet: the [quickstart](../quickstart.md) marks each step that cannot work yet. Tenir's own suite runs the console, its sign-in and its questions against a keeper in the suite's own process, with stand-ins of GitHub and of the model.
 
 ## 1. Choose the address
 

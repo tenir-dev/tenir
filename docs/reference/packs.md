@@ -416,6 +416,7 @@ A template sees these values:
 | `component.version` | The version the pack pins, such as `v1.0.0`. A release renders no other. |
 | `images.<name>` | Each of the pack's images, as the cluster pulls it: the pinned reference, or its copy in the charter's registry. |
 | `params.<name>` | Each parameter's value. |
+| `installed` | The packs of the platform's components whose install is done, by pack name. A component that an upgrade or a removal moves stays in it until it leaves the platform. Only the `tenir` pack uses it, so that the keeper mounts the certificate that Agent Substrate issues once `"agent-substrate" in installed`. A pack's checks see it empty. |
 | `webhooks` | The names of the Secrets that hold the crews' webhook addresses, as the charter's `notify` names them. Only the `tenir` pack uses it, to let the keeper read those Secrets and no other. |
 
 The worker pool's template:
