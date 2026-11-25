@@ -35,6 +35,8 @@ TENIR_UPDATE_CRATES=1 cargo test -p tenir --test crates
 
 Each folder under [`fixtures/gate/`](../../fixtures/gate/) is one pull request with the verdict `tenir verify` must reach. A change to what the gate allows comes with a case that shows it, and usually one that shows what it still refuses.
 
+`suite/gate/run.sh` opens the same cases as pull requests on a record repository on GitHub, where the ruleset and the `tenir-verify` app hold the gate, and compares each `tenir/verify` check with the case's verdict. Then it tries the ways around the gate: a forged check, a pull request judged against a side branch, a merge before the check, and pushes to the default branch. Its opening comment names what it needs; [Setting up the gate](../guides/gate-setup.md) sets up such a repository.
+
 ## Tests that need a cluster
 
 Tests marked `#[ignore]` need the suite's cluster or a live service; each says what in its `ignore` reason. `suite/live.sh` runs those that need the suite's cluster.
