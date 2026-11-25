@@ -165,6 +165,44 @@ async fn an_answer_says_where_its_facts_come_from_and_a_request_becomes_a_button
 }
 
 #[tokio::test]
+async fn an_answer_that_explains_keeps_each_part_under_its_label() {
+    let explained = json!({ "answer": {
+        "text": "triage's run triage-1 failed with exit code 1.",
+        "established": ["Its log ends: wget: bad address 'example.com'"],
+        "likelyCause": "The reach keeps triage from resolving example.com.",
+        "notEstablished": ["No refusal of the host is recorded."],
+        "sources": ["the runs of growth/triage"],
+    } });
+    let (world, _agent) = console_with(Some((200, lines(std::slice::from_ref(&explained))))).await;
+    let cookie = sign_in(&world, "alice").await;
+    let page = asked(&world, &cookie, "why did triage fail?", "[]", false).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = decoded(&page.body);
+    for shown in [
+        r#"<p class="part">Established</p>"#,
+        "<li>Its log ends: wget: bad address 'example.com'</li>",
+        r#"<p class="part">Likely cause</p>"#,
+        "<li>The reach keeps triage from resolving example.com.</li>",
+        r#"<p class="part">Not established</p>"#,
+        "<li>No refusal of the host is recorded.</li>",
+    ] {
+        assert!(html.contains(shown), "{shown} in {html}");
+    }
+    let (world, _agent) = console_with(Some((200, lines(&[explained])))).await;
+    let cookie = sign_in(&world, "alice").await;
+    let streamed = asked(&world, &cookie, "why did triage fail?", "[]", true).await;
+    let said: Value = serde_json::from_str(streamed.body.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        said["answer"]["parts"],
+        json!([
+            { "label": "Established", "lines": ["Its log ends: wget: bad address 'example.com'"] },
+            { "label": "Likely cause", "lines": ["The reach keeps triage from resolving example.com."] },
+            { "label": "Not established", "lines": ["No refusal of the host is recorded."] },
+        ])
+    );
+}
+
+#[tokio::test]
 async fn the_script_reads_the_answer_as_it_comes() {
     let (world, _agent) = console_with(Some((
         200,

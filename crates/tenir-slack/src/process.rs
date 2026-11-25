@@ -51,16 +51,22 @@ impl Process {
         let mut ledger = match self.keep.load().await {
             Ok(ledger) => ledger,
             Err(e) => {
-                eprintln!("tenir slack: {e}; starting with an empty ledger");
+                note!("{e}; starting with an empty ledger");
                 Default::default()
             }
         };
+        // A ledger without a card, as a new pod has, is filled from the
+        // channels at the first round that reaches the keeper.
+        let mut to_read_back = ledger.matters.is_empty();
+        if !to_read_back {
+            note!("the ledger holds {} cards", ledger.matters.len());
+        }
         let mut tick = tokio::time::interval(self.every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    self.round(&listing, &mut ledger).await;
+                    self.round(&listing, &mut ledger, &mut to_read_back).await;
                 }
                 event = taken.recv() => {
                     let Some(event) = event else { break };
@@ -72,22 +78,75 @@ impl Process {
     }
 
     /// One round: the keeper's listing, drawn in every channel it names.
-    async fn round(&self, listing: &Arc<RwLock<Listing>>, ledger: &mut crate::ledger::Ledger) {
+    /// The first one with `to_read_back` first finds the cards already
+    /// posted.
+    async fn round(
+        &self,
+        listing: &Arc<RwLock<Listing>>,
+        ledger: &mut crate::ledger::Ledger,
+        to_read_back: &mut bool,
+    ) {
         let fresh = match self.keeper.listing().await {
             Ok(fresh) => fresh,
             Err(e) => {
-                eprintln!("tenir slack: {e}");
+                note!("{e}");
                 return;
             }
         };
+        {
+            let before = listing.read().await;
+            if before.channels != fresh.channels || before.act_for_people != fresh.act_for_people {
+                note!(
+                    "the charter names {} channel(s) for cluster {}: {}; people act in their own name: {}",
+                    fresh.channels.len(),
+                    fresh.cluster,
+                    fresh.channels.join(", "),
+                    if fresh.act_for_people { "yes" } else { "no" }
+                );
+            }
+        }
         let before = ledger.clone();
+        // The workloads' states are read only when an unmet matter that the
+        // keeper no longer lists waits to be ended as the keeper has it.
+        let unlisted_unmet = ledger.matters.values().any(|e| {
+            e.matter.kind == tenir_chat::MatterKind::Unmet
+                && e.ended_at.is_none()
+                && !e.gone
+                && !fresh.matters.iter().any(|m| m.key == e.matter.key)
+        });
+        let states = if unlisted_unmet {
+            match self.keeper.workloads().await {
+                Ok(states) => Some(states),
+                Err(e) => {
+                    note!("the workloads' states: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let to = Channels {
             slack: &self.slack,
             channels: &fresh.channels,
             act: fresh.act_for_people,
+            states: states.as_deref(),
         };
+        if std::mem::take(to_read_back) {
+            let (found, troubles) = matters::read_back(
+                &to,
+                &self.mentions.me,
+                &fresh.matters,
+                ledger,
+                jiff::Timestamp::now(),
+            )
+            .await;
+            note!("no ledger yet: found {found} cards of open or recent matters in the channels");
+            for trouble in troubles {
+                note!("channel {}: {}", trouble.channel, trouble.why);
+            }
+        }
         for trouble in matters::draw(&to, &fresh.matters, ledger, jiff::Timestamp::now()).await {
-            eprintln!("tenir slack: channel {}: {}", trouble.channel, trouble.why);
+            note!("channel {}: {}", trouble.channel, trouble.why);
         }
         *listing.write().await = fresh;
         crate::asks::follow_round(
@@ -101,21 +160,33 @@ impl Process {
         if *ledger != before
             && let Err(e) = self.keep.save(ledger).await
         {
-            eprintln!("tenir slack: {e}");
+            note!("{e}");
         }
     }
 
     fn dispatch(&self, event: Event, listing: &Arc<RwLock<Listing>>) {
         match event {
             Event::Mention(mention) => {
+                note!(
+                    "a mention by {} in {}, thread {}",
+                    mention.user,
+                    mention.channel,
+                    mention.thread_ts()
+                );
                 let mentions = self.mentions.clone();
                 tokio::spawn(async move {
                     if let Err(e) = mentions.handle(&mention).await {
-                        eprintln!("tenir slack: a mention in {}: {e}", mention.channel);
+                        note!("a mention in {}: {e}", mention.channel);
                     }
                 });
             }
             Event::Click(click) => {
+                note!(
+                    "a click on {} by {} in {}",
+                    click.action,
+                    click.user,
+                    click.channel
+                );
                 let Some(clicks) = self.clicks.clone() else {
                     return;
                 };

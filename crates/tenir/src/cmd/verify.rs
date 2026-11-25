@@ -26,9 +26,20 @@ pub struct Verify {
     /// The revision with the change.
     #[arg(long)]
     pub head: String,
-    /// The login of the change's author.
+    /// The login of the change's author: who opened the pull request.
     #[arg(long)]
     pub actor: String,
+    /// A login that pushed to the change. Repeat it for everyone who did.
+    /// Being the author meets a crew's need only when the actor and
+    /// everyone who pushed are in that crew; when the charter's bot pushed,
+    /// the change is judged as Tenir's. Without it, and without
+    /// --pushers-unknown, the actor alone pushed.
+    #[arg(long = "pushed-by", value_name = "LOGIN")]
+    pub pushed_by: Vec<String>,
+    /// Who pushed to the change is not known, as for a pull request from a
+    /// fork: being the author meets no need.
+    #[arg(long, conflicts_with = "pushed_by")]
+    pub pushers_unknown: bool,
     /// The branch the pull request merges into, as the Git host names it.
     /// With --default-branch, a change to any other branch fails: a verdict
     /// belongs to the default branch, and a pass against a side branch must
@@ -207,18 +218,21 @@ pub fn wrap_errors(
 
 /// The gate's report on two revisions of a record repository: the one
 /// gate, `tenir_packs::gate::judge`, with the wraps checked in the registry
-/// unless `offline`.
+/// unless `offline`. `pushers` is who pushed to the change, `None` when
+/// that is not known.
 pub fn report(
     repo: &Path,
     base: &str,
     head: &str,
     actor: &str,
+    pushers: Option<&[String]>,
     approvals: &[String],
     offline: bool,
 ) -> anyhow::Result<Report> {
     let packs = super::packs()?;
     let asked = gate::Asked {
         actor,
+        pushers,
         approvals,
         now: tenir_record::values::Timestamp::now(),
     };
@@ -242,6 +256,7 @@ pub fn local_gate() -> Box<GateFn> {
             &input.base.0,
             &input.head.0,
             input.actor,
+            Some(input.pushers),
             input.approvals,
             true,
         );
@@ -271,11 +286,20 @@ pub fn not_the_default_branch(base_branch: &str, default_branch: &str) -> Option
 /// Exits with 0 when every change is allowed, 1 when one is not, and 2
 /// when the revisions cannot be read.
 pub fn run(args: &Verify) -> anyhow::Result<ExitCode> {
+    let actor_alone = [args.actor.clone()];
+    let pushers = if args.pushers_unknown {
+        None
+    } else if args.pushed_by.is_empty() {
+        Some(&actor_alone[..])
+    } else {
+        Some(&args.pushed_by[..])
+    };
     let mut report = report(
         &args.repo,
         &args.base,
         &args.head,
         &args.actor,
+        pushers,
         &args.approved_by,
         args.offline,
     )?;

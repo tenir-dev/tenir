@@ -1,0 +1,9 @@
+# Ops turn the console on, and Tenir's identity pushes last onto their pull
+# request. The change is judged as Tenir's, and Tenir never changes a charter.
+base: lab
+head: console-entry-by-ops
+author: avery
+pushed: [avery, "tenir[bot]"]
+passes: false
+expect:
+  - { change: "charter lab changed: console", outcome: refused, why: Tenir never changes a charter }

@@ -159,6 +159,17 @@ fn serve(args: &Run) -> anyhow::Result<ExitCode> {
             .who_am_i()
             .await
             .context("asking Slack who the app is")?;
+        eprintln!(
+            "tenir slack {} listens as {} in team {}, with the keeper at {} and {}",
+            env!("CARGO_PKG_VERSION"),
+            me.user_id,
+            me.team,
+            args.keeper,
+            args.agent.as_deref().map_or_else(
+                || "no model".to_owned(),
+                |agent| format!("the agent at {agent}")
+            )
+        );
         let keeper = Keeper::new(http.clone(), &args.keeper, keeper_token);
         let answers: Arc<dyn Answers> = match &args.agent {
             // An answer can take minutes: the agent gets its own client.

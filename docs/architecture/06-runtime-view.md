@@ -74,14 +74,14 @@ A fresh platform is built this way, component by component in the order their pa
 1. A team member runs `tenir declare`, which opens a pull request in their name with a minimal workload file.
 2. The keeper picks it up. It checks that the author is on the team, comments with a mark so that it picks the declaration up once, and starts a wrap Job in `tenir-system`. The wrap Job inspects the image, appends AX's runner and pushes the result to the charter's registry.
 3. The keeper starts the trial: the run driver, in `tenir-system`, runs the wrapped image once under the charter's draft allocation, with the hosts the declaration names and no credential. Its task and gateway, and a workspace when the declaration names repositories, live in AX's atespace `tenir-trial`.
-4. The keeper completes the workload file from the trial and the image's labels, pushes it onto the declaration's pull request, and posts the card. With a model key, an engine job words it.
+4. The keeper completes the workload file from the trial and the image's labels, and posts the card, which holds the completed files after Tenir's mark. With a model key, an engine job words it. The keeper pushes nothing onto the person's pull request: a push of Tenir's would make it judged as Tenir's.
 
 Until the cluster has a platform and the charter names a registry, there is nowhere to try the image. The keeper then reads the image's configuration itself, without a credential, and the card rests on that alone.
 
 ```mermaid
 sequenceDiagram
   accTitle: A declaration, until the card
-  accDescr: A team member runs tenir declare, which opens a pull request on the record repository. On its next tick the keeper reads it, and comments with its mark. It starts a wrap Job, which pulls the owner's image and the runner layer and pushes the wrapped image to the charter's registry; the keeper reads the wrap's result from its log. It creates the trial's gateway in AX, with a workspace when the declaration names repositories, and starts the trial, which runs the task through AX and writes its result onto its own Job. The keeper reads the result, pushes the completed workload file onto the pull request, and posts the card.
+  accDescr: A team member runs tenir declare, which opens a pull request on the record repository. On its next tick the keeper reads it, and comments with its mark. It starts a wrap Job, which pulls the owner's image and the runner layer and pushes the wrapped image to the charter's registry; the keeper reads the wrap's result from its log. It creates the trial's gateway in AX, with a workspace when the declaration names repositories, and starts the trial, which runs the task through AX and writes its result onto its own Job. The keeper reads the result, and posts the card, which holds the completed workload file.
   autonumber
   actor M as a team member
   participant C as tenir CLI
@@ -101,12 +101,12 @@ sequenceDiagram
   K->>T: start, in tenir-system
   T->>AX: create, resume and delete the task
   K->>T: read its result from its Job
-  K->>R: push the completed workload.yaml, and post the card
+  K->>R: post the card, with the completed workload.yaml in it
 ```
 
 ### Acceptance, until the workload is kept
 
-1. The person reads the card, edits the file if they like, and runs `tenir accept`. It approves the pull request in their name, and merges it once the gate has passed on its head. The gate checks that they are on the team and that the workload fits the charter; what goes beyond the team's share or reach waits for ops.
+1. The person reads the card, edits the file if they like, and runs `tenir accept`. In their name, it commits the card's files that the pull request's head lacks, approves the pull request, and merges it once the gate has passed on its head. A file they changed after the card stays theirs. Everyone who pushed to the pull request is then on the team, so the gate counts them as its author. The gate checks that they are on the team and that the workload fits the charter; what goes beyond the team's share or reach waits for ops.
 2. The keeper places the workload once nothing else is planned: a change of its own that wraps the image again (the same digest as the trial's) and adds the workload to `platform.yaml` with everything that renders from it.
 3. The gate checks that what is placed is what was accepted, that the wrapped image is the original plus exactly the runner layer, and that every generated file is what its sources render to. A new team's first placement waits for ops, unless the charter says `team: alone`.
 4. After the merge, Argo CD applies the team's namespace, quota and accounts under `system/`, and the workload's task template and CronJob under `apps/`. The keeper creates the workload's gateway in AX from `ax/`, and its workspace when the workload names repositories.
@@ -115,7 +115,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
   accTitle: Acceptance, until the workload is kept
-  accDescr: A team member runs tenir accept, which approves the declaration's pull request and merges it once tenir/verify has passed. The keeper wraps the image again with a wrap Job, opens the placement pull request, and merges it once the gate has passed; the gate checks the placement against the accepted file, the wrapped image against its original, and every generated file. Argo CD applies system/ and apps/. The keeper creates the workload's gateway, and any workspace, in AX, waits until both of Argo CD's applications are synced and healthy, runs each scenario through AX, and opens and merges the proof's changelog entry. The workload is kept when its scenarios pass at the required rate.
+  accDescr: A team member runs tenir accept, which commits Tenir's draft from its card onto the declaration's pull request, approves it and merges it once tenir/verify has passed. The keeper wraps the image again with a wrap Job, opens the placement pull request, and merges it once the gate has passed; the gate checks the placement against the accepted file, the wrapped image against its original, and every generated file. Argo CD applies system/ and apps/. The keeper creates the workload's gateway, and any workspace, in AX, waits until both of Argo CD's applications are synced and healthy, runs each scenario through AX, and opens and merges the proof's changelog entry. The workload is kept when its scenarios pass at the required rate.
   autonumber
   actor M as a team member
   participant C as tenir CLI
@@ -126,7 +126,7 @@ sequenceDiagram
   participant A as Argo CD
   participant AX as AX
   M->>C: tenir accept #lt;team#gt;/#lt;name#gt;
-  C->>R: approve, and merge once tenir/verify has passed
+  C->>R: commit the card's draft, approve, and merge once tenir/verify has passed
   K->>W: wrap the image again
   K->>R: open the placement's pull request
   G->>R: tenir/verify, the placement against what was accepted

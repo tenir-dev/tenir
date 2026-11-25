@@ -345,3 +345,159 @@ async fn a_workload_is_retired_by_its_team() {
         "its scenarios go with it"
     );
 }
+
+/// The workload's file as Tenir drafts it from the trial: complete, and
+/// within growth's part of the lab charter.
+fn drafted_summarizer() -> String {
+    std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+            "../../fixtures/gate/owner-declares/head/workloads/growth/summarizer/workload.yaml",
+        ),
+    )
+    .unwrap()
+}
+
+/// alice's declaration of growth/summarizer on the local host, and Tenir's
+/// card on it with the drafted file; then mallory's comment with a draft of
+/// her own.
+async fn declared_and_drafted(dir: &tempfile::TempDir) -> (LocalHost, tenir_githost::ChangeRef) {
+    let identity = Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    };
+    let host = LocalHost::create(
+        dir.path(),
+        &lab_record(),
+        "tenir[bot]",
+        identity,
+        Box::new(|_| Gate::Pending),
+    )
+    .unwrap();
+    let root = dir.path().to_str().unwrap();
+    let out = tenir(&[
+        "declare",
+        "ghcr.io/acme/agents/summarizer:1",
+        "--team",
+        "growth",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status = host
+        .find_change("declare/growth/summarizer")
+        .await
+        .unwrap()
+        .unwrap();
+    let path = "workloads/growth/summarizer/workload.yaml";
+    let draft = |text: String| tenir_githost::drafted::Draft {
+        on: status.head.clone(),
+        files: [(path.to_owned(), text.into_bytes())].into(),
+    };
+    host.comment(
+        &status.change,
+        &format!(
+            "The card.\n\n{}",
+            draft(drafted_summarizer()).section().unwrap()
+        ),
+    )
+    .await
+    .unwrap();
+    host.comment_as(
+        &status.change,
+        "mallory",
+        &format!(
+            "Use mine.\n\n{}",
+            draft(drafted_summarizer().replace("hosts: [api.github.com]", "hosts: [evil.example]"))
+                .section()
+                .unwrap()
+        ),
+    )
+    .unwrap();
+    (host, status.change)
+}
+
+/// `tenir accept` commits Tenir's draft from its card onto alice's own pull
+/// request, in her name, and merges it: every push is hers, so her
+/// authorship meets growth's need. Mallory's comment counts for nothing.
+#[tokio::test]
+async fn accept_commits_tenir_s_draft_in_the_person_s_name_and_merges() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (host, change) = declared_and_drafted(&dir).await;
+    let root = dir.path().to_str().unwrap();
+    let out = tenir(&[
+        "accept",
+        "growth/summarizer",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "committed Tenir's draft to pull request #{0} in your name: workloads/growth/summarizer/workload.yaml\ngrowth/summarizer is accepted: pull request #{0} merged\n",
+            change.number
+        )
+    );
+    let head = host.head().await.unwrap();
+    let (record, _) = tenir_record::Snapshot::from_git(host.repository(), &head.0).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&record.files["workloads/growth/summarizer/workload.yaml"]),
+        drafted_summarizer()
+    );
+}
+
+/// A file the person changed after Tenir's card is theirs: `tenir accept`
+/// commits nothing over it.
+#[tokio::test]
+async fn accept_leaves_a_file_the_person_changed_after_the_card() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (host, change) = declared_and_drafted(&dir).await;
+    let theirs = drafted_summarizer().replace("atOnce: 2", "atOnce: 1");
+    host.push_to_change_as(
+        &change,
+        [(
+            "workloads/growth/summarizer/workload.yaml".to_owned(),
+            Some(theirs.clone().into_bytes()),
+        )]
+        .into(),
+        "alice",
+    )
+    .unwrap();
+    let root = dir.path().to_str().unwrap();
+    let out = tenir(&[
+        "accept",
+        "growth/summarizer",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("committed Tenir's draft"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let head = host.head().await.unwrap();
+    let (record, _) = tenir_record::Snapshot::from_git(host.repository(), &head.0).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&record.files["workloads/growth/summarizer/workload.yaml"]),
+        theirs
+    );
+}

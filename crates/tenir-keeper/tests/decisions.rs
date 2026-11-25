@@ -90,7 +90,12 @@ fn each_decision_has_one_owner_a_cause_and_a_fallback() {
     );
     assert_eq!(
         reach.fallback,
-        "Runs continue, and calls to example.com are refused."
+        "Runs continue, and the reach still does not name example.com."
+    );
+    // What the runs show, not a refusal that the run record may not hold.
+    assert_eq!(
+        reach.options[0].cost,
+        "Its runs keep failing if they still call example.com."
     );
 
     let (_, memory) = decide(&check(&p, 137, 6144, &[]), 0).unwrap();

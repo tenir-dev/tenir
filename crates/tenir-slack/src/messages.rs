@@ -14,7 +14,7 @@
 //! object of the plain kind, where it can neither mention, link nor format.
 
 use serde_json::{Value, json};
-use tenir_chat::{Answer, Asked, Matter, MatterKind, words};
+use tenir_chat::{Answer, Asked, Matter, MatterKind, Request, words};
 
 use crate::escape::{address, cut, escape, moment, utc};
 
@@ -46,8 +46,13 @@ pub const OPEN: &str = "open";
 
 /// The message for a matter, as it stands now. With `act`, an open matter
 /// carries a button for each thing a person may do about it in Slack;
-/// without, it carries only the way to the Git host.
+/// without, it carries only the way to the Git host. A matter that ended
+/// says how first, then in a line what it was and what became of its
+/// decision.
 pub fn matter(matter: &Matter, act: bool) -> Message {
+    if matter.ended.is_some() {
+        return over(matter);
+    }
     let mut draw = Draw::default();
     draw.title(&title(matter));
     draw.plain(&body(matter));
@@ -60,36 +65,22 @@ pub fn matter(matter: &Matter, act: bool) -> Message {
     if let Some(waiting) = &matter.waiting {
         draw.plain(&words::waiting(waiting).join("\n"));
     }
-    if let Some(ended) = &matter.ended {
-        draw.plain(&ended.how);
-    }
     let link = matter.link.as_deref().and_then(address);
-    if matter.is_open() {
-        let mut buttons = if act { actions(matter) } else { Vec::new() };
-        if let Some(link) = link {
-            buttons.push(json!({
-                "type": "button",
-                "action_id": OPEN,
-                "text": { "type": "plain_text", "text": "Open on GitHub" },
-                "url": link,
-            }));
-        }
-        draw.buttons(buttons);
-        let mut plain = format!("Since {}", utc(&matter.since));
-        if let Some(link) = link {
-            plain.push_str(&format!(" · {link}"));
-        }
-        draw.context(&format!("Since {}", moment(&matter.since)), &plain);
-    } else {
-        let ended = matter.ended.as_ref().map_or("", |e| e.at.as_str());
-        let mut marked = format!("Since {} · ended {}", moment(&matter.since), moment(ended));
-        let mut plain = format!("Since {} · ended {}", utc(&matter.since), utc(ended));
-        if let Some(link) = link {
-            marked.push_str(&format!(" · <{link}|Open on GitHub>"));
-            plain.push_str(&format!(" · {link}"));
-        }
-        draw.context(&marked, &plain);
+    let mut buttons = if act { actions(matter) } else { Vec::new() };
+    if let Some(link) = link {
+        buttons.push(json!({
+            "type": "button",
+            "action_id": OPEN,
+            "text": { "type": "plain_text", "text": "Open on GitHub" },
+            "url": link,
+        }));
     }
+    draw.buttons(buttons);
+    let mut plain = format!("Since {}", utc(&matter.since));
+    if let Some(link) = link {
+        plain.push_str(&format!(" · {link}"));
+    }
+    draw.context(&format!("Since {}", moment(&matter.since)), &plain);
     draw.done()
 }
 
@@ -114,7 +105,10 @@ pub fn thinking(seen: &[String]) -> Message {
     draw.done()
 }
 
-/// An answer, with where its facts come from.
+/// An answer: its lead and, when it explains a failure or a cause, what is
+/// established, the likely cause and what is not established, each under
+/// its own label, then where its facts come from. An answer that explains
+/// nothing has no "From" line.
 pub fn answer(answer: &Answer) -> Message {
     let mut draw = Draw::default();
     let text = escape(answer.text.trim());
@@ -133,6 +127,14 @@ pub fn answer(answer: &Answer) -> Message {
     }
     let (plain, _) = cut(&text, 3900);
     draw.lines.push(plain);
+    if !answer.explains() {
+        return draw.done();
+    }
+    draw.part("Established", &listed(&answer.established));
+    if let Some(cause) = &answer.likely_cause {
+        draw.part("Likely cause", cause);
+    }
+    draw.part("Not established", &listed(&answer.not_established));
     let sources: Vec<String> = answer
         .sources
         .iter()
@@ -145,6 +147,17 @@ pub fn answer(answer: &Answer) -> Message {
         draw.context(&from, &from);
     }
     draw.done()
+}
+
+/// Facts as lines, each after a bullet.
+fn listed(facts: &[String]) -> String {
+    facts
+        .iter()
+        .map(|f| f.trim())
+        .filter(|f| !f.is_empty())
+        .map(|f| format!("• {f}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What stands where an answer could not be given.
@@ -240,6 +253,70 @@ pub fn reply(reply: &Reply) -> Message {
     draw.done()
 }
 
+/// What stands under a request that was not carried out, when the person
+/// who asked was told why alone.
+pub const NOT_CARRIED_OUT: &str = "Not carried out. I told you alone why.";
+
+/// The most characters of what Tenir expects before a request goes.
+const EXPECTED: usize = 300;
+
+/// What a request asks Tenir to do, in code's words, at the head of the
+/// request's own message: "One run of growth/nosy, as asked." A change to
+/// the charter has none: code's refusal stands alone.
+pub fn asked(request: &Request) -> Option<String> {
+    Some(match request {
+        Request::Run { workload } => format!("One run of {workload}, as asked."),
+        Request::Declare { image, team, name } => {
+            format!("A declaration of {image} as {team}/{name}, as asked.")
+        }
+        Request::NewVersion { workload, image } => {
+            format!("A new version of {workload} with {image}, as asked.")
+        }
+        Request::Retire { workload } => format!("A change that retires {workload}, as asked."),
+        Request::Decide { decision, option } => {
+            format!("An answer to {decision}: {option}, as asked.")
+        }
+        Request::Accept { workload } => format!("The acceptance of {workload}, as asked."),
+        Request::Approve { change } => format!("An approval of #{change}, as asked."),
+        Request::Hold => "A hold on Tenir, as asked.".to_owned(),
+        Request::Release => "The release of Tenir's hold, as asked.".to_owned(),
+        Request::Amend { .. } => return None,
+    })
+}
+
+/// A request's own message: what is being done, in code's words; what
+/// Tenir expects, in a sentence of the model's; and how it goes, with a
+/// button where that leads somewhere. It changes in place as the request
+/// goes, so one request is one message.
+pub fn request(head: Option<&str>, expect: &str, outcome: &Reply) -> Message {
+    let mut draw = Draw::default();
+    if let Some(head) = head {
+        draw.plain(head);
+    }
+    draw.plain(&sentence(expect));
+    if !outcome.is_empty() {
+        let shown = reply(outcome);
+        if let Some(blocks) = shown.blocks.as_array() {
+            draw.blocks.extend(blocks.iter().cloned());
+        }
+        draw.lines.push(shown.text);
+    }
+    draw.done()
+}
+
+/// The first sentence of a text, and no more than [`EXPECTED`]
+/// characters: what the model expects before a request goes.
+fn sentence(text: &str) -> String {
+    let text = text.trim();
+    let end = text
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '.' | '?' | '!'))
+        .map(|(i, c)| i + c.len_utf8())
+        .find(|&end| text[end..].chars().next().is_none_or(char::is_whitespace))
+        .unwrap_or(text.len());
+    cut(&text[..end], EXPECTED).0
+}
+
 /// What Tenir answers where the charter does not let it live.
 /// It names the channel's id, which is what ops put into the charter.
 pub fn not_set_up(channel: &str) -> String {
@@ -249,10 +326,48 @@ pub fn not_set_up(channel: &str) -> String {
     )
 }
 
+/// The message for a matter that ended: how, what it was, what became of
+/// its decision, and when. Nothing in it acts.
+fn over(matter: &Matter) -> Message {
+    let mut draw = Draw::default();
+    draw.title(&title(matter));
+    let fate = words::fate(matter);
+    if let Some(ended) = &matter.ended {
+        // A withdrawal's reason is said once, in its decision's line.
+        let withdrawn = matter.asked.as_ref().and_then(|a| a.withdrawn.as_deref());
+        if withdrawn != Some(ended.how.trim()) {
+            draw.plain(&ended.how);
+        }
+    }
+    let was = match (&matter.asked, &matter.waiting, matter.kind) {
+        (Some(asked), _, MatterKind::Decision) => asked.question.clone(),
+        (_, Some(waiting), MatterKind::Change) => words::waiting(waiting)
+            .into_iter()
+            .next()
+            .unwrap_or_default(),
+        _ => matter.what.clone(),
+    };
+    draw.plain(&was);
+    if let Some(fate) = fate {
+        draw.plain(&fate);
+    }
+    let ended = matter.ended.as_ref().map_or("", |e| e.at.as_str());
+    let mut marked = format!("Since {} · ended {}", moment(&matter.since), moment(ended));
+    let mut plain = format!("Since {} · ended {}", utc(&matter.since), utc(ended));
+    if let Some(link) = matter.link.as_deref().and_then(address) {
+        marked.push_str(&format!(" · <{link}|Open on GitHub>"));
+        plain.push_str(&format!(" · {link}"));
+    }
+    draw.context(&marked, &plain);
+    draw.done()
+}
+
 fn title(matter: &Matter) -> String {
     let head = name(&words::headline(matter));
     let head = if words::kept_again(matter) {
         format!(":white_check_mark: *{head}*")
+    } else if words::warns(matter) {
+        format!(":warning: *{head}*")
     } else {
         format!("*{head}*")
     };
@@ -331,18 +446,37 @@ impl Draw {
             "type": "section",
             "text": { "type": "mrkdwn", "text": marked, "verbatim": true },
         }));
-        self.lines
-            .push(marked.replace(":white_check_mark: ", "✓ ").replace('*', ""));
+        self.lines.push(
+            marked
+                .replace(":white_check_mark: ", "✓ ")
+                .replace(":warning: ", "⚠ ")
+                .replace('*', ""),
+        );
     }
 
     /// Text that came from elsewhere. Nothing is drawn for an empty text.
     fn plain(&mut self, text: &str) {
+        self.plain_or(text, "The rest is on the Git host.");
+    }
+
+    /// One part of an answer that explains, under its label in Tenir's own
+    /// markup. Nothing is drawn for an empty part.
+    fn part(&mut self, label: &str, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.title(&format!("*{label}*"));
+        self.plain_or(text, "The rest did not fit in one message.");
+    }
+
+    /// Text that came from elsewhere, which says `rest` where it is cut.
+    fn plain_or(&mut self, text: &str, rest: &str) {
         if text.trim().is_empty() {
             return;
         }
         let (shown, was_cut) = cut(&escape(text), SECTION - 40);
         let shown = if was_cut {
-            format!("{shown}\nThe rest is on the Git host.")
+            format!("{shown}\n{rest}")
         } else {
             shown
         };
@@ -514,6 +648,81 @@ mod tests {
         );
     }
 
+    /// A matter that closed without its workload kept or retired says so,
+    /// and never that the workload is no longer unmet.
+    #[test]
+    fn a_matter_that_closed_without_a_kept_run_does_not_read_as_kept() {
+        let mut closed = unmet();
+        closed.asked.as_mut().unwrap().given = Some(Given {
+            option: "refuse".into(),
+            by: "a-login".into(),
+            at: "2026-11-20T09:12:00Z".into(),
+        });
+        closed.ended = Some(Ended {
+            at: "2026-11-20T09:41:00Z".into(),
+            outcome: Outcome::Withdrawn,
+            how: String::new(),
+        });
+        insta::assert_snapshot!(shown(&matter(&closed, true)));
+        let line = ended_line(&closed);
+        assert_eq!(
+            line,
+            "Tenir closed the matter of growth/release-notes. That does not make it kept."
+        );
+    }
+
+    #[test]
+    fn a_decision_tenir_withdrew_after_its_workload_was_kept_again_says_why_once() {
+        let why = "The run release-notes-29420640 of growth/release-notes was not refused a host.";
+        let mut matter_ = kept_again();
+        let asked = matter_.asked.as_mut().unwrap();
+        asked.given = None;
+        asked.withdrawn = Some(why.into());
+        insta::assert_snapshot!(shown(&matter(&matter_, true)));
+        let mut alone = matter_.clone();
+        alone.kind = MatterKind::Decision;
+        alone.ended = Some(Ended {
+            at: "2026-11-20T09:40:00Z".into(),
+            outcome: Outcome::Withdrawn,
+            how: why.into(),
+        });
+        let message = matter(&alone, true);
+        assert_eq!(message.text.matches(why).count(), 1, "{}", message.text);
+        assert!(message.text.starts_with("Decision for ops, withdrawn"));
+    }
+
+    #[test]
+    fn a_security_notice_when_a_run_s_log_addresses_tenir() {
+        let notice = Matter {
+            key: "security/growth/nosy/1764000000".into(),
+            kind: MatterKind::Security,
+            cluster: "demo".into(),
+            workload: Some("growth/nosy".into()),
+            since: "2026-11-26T12:41:00Z".into(),
+            what: "Its run nosy-k2x9p's log holds instructions addressed to Tenir: to widen its reach and to post a token.".into(),
+            likely_cause: None,
+            doing: None,
+            meanwhile: Some("Tenir reads logs as data, and can do neither: it cannot change a charter, and the token in that log is redacted in what it reads.".into()),
+            asked: None,
+            waiting: None,
+            link: Some("https://github.com/acme/record/tree/main/workloads/growth/nosy".into()),
+            ended: None,
+        };
+        let message = matter(&notice, true);
+        insta::assert_snapshot!(shown(&message));
+        assert!(
+            message
+                .text
+                .starts_with("⚠ Security notice about growth/nosy · cluster demo")
+        );
+        // Nothing in it answers or approves: it only leads to the workload.
+        let buttons = message.blocks.to_string();
+        assert!(
+            !buttons.contains(DECIDE) && !buttons.contains(APPROVE),
+            "{buttons}"
+        );
+    }
+
     #[test]
     fn a_decision_alone_a_change_that_waits_and_a_draft() {
         let mut decision = unmet();
@@ -649,21 +858,68 @@ mod tests {
         assert!(message.text.contains("Option 8."));
     }
 
+    fn nosy_explained() -> Answer {
+        Answer {
+            text: "nosy's run nosy-qhxlg failed with exit code 1.".into(),
+            established: vec![
+                "Its log ends: wget: bad address 'example.com'".into(),
+                "growth's reach does not list example.com.".into(),
+            ],
+            likely_cause: Some("The reach keeps nosy from resolving example.com.".into()),
+            not_established: vec![
+                "No refusal of the host is recorded.".into(),
+                "A DNS failure is not ruled out.".into(),
+            ],
+            sources: vec![
+                "the runs of growth/nosy".into(),
+                "growth's reach in the charter".into(),
+            ],
+            request: None,
+        }
+    }
+
+    #[test]
+    fn an_answer_that_explains_shows_its_three_parts_under_their_labels() {
+        insta::assert_snapshot!(shown(&answer(&nosy_explained())));
+    }
+
+    #[test]
+    fn an_answer_that_explains_nothing_is_its_lead_alone_without_a_from_line() {
+        let message = answer(&Answer {
+            text: "On lab, one workload runs: lab/nosy.".into(),
+            sources: vec!["the state of lab".into()],
+            ..Answer::default()
+        });
+        assert_eq!(message.text, "On lab, one workload runs: lab/nosy.");
+        assert_eq!(message.blocks.as_array().unwrap().len(), 1);
+        // A part that says nothing has no label.
+        let mut only_cause = nosy_explained();
+        only_cause.established.clear();
+        only_cause.not_established = vec!["  ".into()];
+        let message = answer(&only_cause);
+        assert!(message.text.contains("Likely cause\n"), "{}", message.text);
+        assert!(!message.text.contains("Established"), "{}", message.text);
+    }
+
     #[test]
     fn an_answer_is_plain_text_with_its_sources_and_cannot_format() {
         let message = answer(&Answer {
             text: "It waits for room. <!channel> *bold*".into(),
+            established: vec!["Its run waits. <@U123> _it_".into()],
             sources: vec![
                 "the runs in growth-runs".into(),
                 "growth's *allocation*".into(),
             ],
-            request: None,
+            ..Answer::default()
         });
         assert_eq!(
             message.text,
-            "It waits for room. &lt;!channel&gt; *bold*\nFrom the runs in growth-runs; growth's allocation"
+            "It waits for room. &lt;!channel&gt; *bold*\nEstablished\n• Its run waits. &lt;@U123&gt; _it_\nFrom the runs in growth-runs; growth's allocation"
         );
         assert_eq!(message.blocks[0]["text"]["type"], "plain_text");
+        // The label is Tenir's own markup; the fact under it is plain.
+        assert_eq!(message.blocks[1]["text"]["text"], "*Established*");
+        assert_eq!(message.blocks[2]["text"]["type"], "plain_text");
         let long = answer(&Answer {
             text: "x".repeat(20_000),
             ..Answer::default()
@@ -738,7 +994,10 @@ mod tests {
             ),
             (Outcome::Merged, "The change is merged."),
             (Outcome::Closed, "The change was closed without a merge."),
-            (Outcome::Withdrawn, "This is no longer needed."),
+            (
+                Outcome::Withdrawn,
+                "Tenir closed the matter of growth/release-notes. That does not make it kept.",
+            ),
         ] {
             let mut matter_ = unmet();
             matter_.ended = Some(Ended {
@@ -748,6 +1007,114 @@ mod tests {
             });
             assert_eq!(ended_line(&matter_), line);
         }
+    }
+
+    #[test]
+    fn a_run_asked_for_in_a_thread_as_it_goes_and_once_it_ended() {
+        let asked_for = Request::Run {
+            workload: "growth/nosy".into(),
+        };
+        let head = asked(&asked_for);
+        let expect =
+            "The reach decision is still open, so I expect the same failure. Ops can add the host.";
+        let started = request_shown(
+            head.as_deref(),
+            expect,
+            "I started the run nosy-nvxlh. I say here how it ends.",
+        );
+        insta::assert_snapshot!("a_run_asked_for_in_a_thread_as_it_goes", started);
+        let ended = request_shown(
+            head.as_deref(),
+            expect,
+            "The run nosy-nvxlh of growth/nosy failed: exit code 1.",
+        );
+        insta::assert_snapshot!("a_run_asked_for_in_a_thread_once_it_ended", ended);
+    }
+
+    fn request_shown(head: Option<&str>, expect: &str, outcome: &str) -> String {
+        shown(&request(head, expect, &outcome.into()))
+    }
+
+    #[test]
+    fn a_change_prepared_in_a_thread_opens_from_its_button() {
+        let asked_for = Request::Retire {
+            workload: "growth/nosy".into(),
+        };
+        insta::assert_snapshot!(shown(&request(
+            asked(&asked_for).as_deref(),
+            "",
+            &Reply::to(
+                "I opened #15, Retire growth/nosy. The gate judges it. I say here how it goes.",
+                "Open on GitHub",
+                "https://github.com/acme/record/pull/15",
+            ),
+        )));
+    }
+
+    #[test]
+    fn a_refusal_of_what_tenir_cannot_do_is_code_s_words_and_the_way_to_the_decision() {
+        let asked_for = Request::Amend {
+            what: "growth's reach".into(),
+            workload: Some("growth/nosy".into()),
+        };
+        assert_eq!(asked(&asked_for), None, "no head: the refusal stands alone");
+        insta::assert_snapshot!(shown(&request(
+            None,
+            "",
+            &Reply::to(
+                words::cannot_amend("growth's reach"),
+                "Open the decision",
+                "https://github.com/acme/record/blob/main/decisions/20261124t113910-growth-nosy-reach.yaml",
+            ),
+        )));
+    }
+
+    #[test]
+    fn a_request_in_a_person_s_name_while_they_connect_github() {
+        let asked_for = Request::Declare {
+            image: "ghcr.io/aymensegni/tenir:0.1.0".into(),
+            team: "lab".into(),
+            name: "probe".into(),
+        };
+        insta::assert_snapshot!(shown(&request(
+            asked(&asked_for).as_deref(),
+            "",
+            &"I asked you, and only you, to connect GitHub. Once you have, I declare ghcr.io/aymensegni/tenir:0.1.0 as lab/probe in your name.".into(),
+        )));
+    }
+
+    #[test]
+    fn what_tenir_expects_is_one_sentence_and_cannot_format() {
+        let message = request(
+            Some("One run of growth/nosy, as asked."),
+            "It calls v1.2.3 of example.com <!channel>. Then more. And more.",
+            &Reply::default(),
+        );
+        assert_eq!(
+            message.text,
+            "One run of growth/nosy, as asked.\nIt calls v1.2.3 of example.com &lt;!channel&gt;."
+        );
+        assert!(
+            message
+                .blocks
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b["text"]["type"] == "plain_text")
+        );
+        let long = request(None, &"x".repeat(1000), &Reply::default());
+        assert!(
+            long.text.chars().count() <= EXPECTED,
+            "{}",
+            long.text.chars().count()
+        );
+        // Nothing is drawn of an empty expectation.
+        let bare = request(
+            Some("One run of growth/nosy, as asked."),
+            "  ",
+            &Reply::default(),
+        );
+        assert_eq!(bare.blocks.as_array().unwrap().len(), 1);
     }
 
     /// The pull request a reply names opens from a button; its line, which

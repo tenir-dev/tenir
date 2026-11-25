@@ -21,6 +21,7 @@ use tenir_record::RecordPath;
 use tenir_record::values::Timestamp;
 use tokio::sync::Mutex;
 
+use crate::drafted;
 use crate::repo::{Identity, Workdir};
 use crate::{
     ChangeRef, ChangeStatus, Comment, Error, Files, Gate, GitHost, NewChange, Revision, State,
@@ -774,6 +775,9 @@ pub async fn merge_as_person(
 pub struct Acceptance<'a> {
     /// The workload's file, which the pull request must hold.
     pub path: &'a str,
+    /// The charter's bot, whose latest card on the pull request holds
+    /// Tenir's draft.
+    pub bot: &'a str,
     /// The declaration's branch, `declare/<team>/<name>`.
     pub branch: &'a str,
     /// Its number, when the person names it. Otherwise the open pull request
@@ -789,8 +793,9 @@ pub struct Acceptance<'a> {
     pub check_app: Option<u64>,
 }
 
-/// Accepts a declaration in a person's name, with their token: approves its
-/// own pull request, and merges it once the gate's app has passed its head.
+/// Accepts a declaration in a person's name, with their token: commits to
+/// its own pull request what Tenir's draft holds and the head lacks,
+/// approves it, and merges it once the gate's app has passed its head.
 /// Another pull request on the same file is left alone, and so is one that
 /// someone outside the team opened. A pull request whose gate has not passed
 /// stays approved and open: GitHub on the free plan would not refuse the
@@ -871,7 +876,12 @@ pub async fn accept_as_person(
             acceptance.path
         )));
     }
-    let head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
+    let mut head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
+    let committed =
+        commit_draft(&client, &base, &pull, &head, acceptance, signature.as_ref()).await?;
+    if let Some(committed) = &committed {
+        head.clone_from(committed);
+    }
     let approved: Result<Value, _> = client
         .post(
             format!("{base}/pulls/{number}/reviews"),
@@ -917,9 +927,16 @@ pub async fn accept_as_person(
     match gate(&checks, app) {
         Gate::Passed => {}
         Gate::Pending => {
+            let committed = if committed.is_some() {
+                "Tenir's draft is committed to it in your name, "
+            } else {
+                ""
+            };
             return Err(Error::NotMergeable {
                 number,
-                why: "it is approved, and waits on the gate: run tenir accept again once the gate has passed".into(),
+                why: format!(
+                    "{committed}it is approved, and waits on the gate: run tenir accept again once the gate has passed"
+                ),
             });
         }
         Gate::Failed { summary } => {
@@ -939,6 +956,160 @@ pub async fn accept_as_person(
             why: e.to_string(),
         })?;
     Ok(number)
+}
+
+/// Commits to the pull request, in the person's name, the files of Tenir's
+/// draft that its head lacks, and gives the new head when it made a commit.
+/// The draft is the one on Tenir's latest card: the last comment with
+/// Tenir's mark that the charter's bot wrote. A comment from anyone else
+/// counts for nothing, and a card that was edited after Tenir posted it
+/// gives nothing to commit, since anyone who may write to the repository
+/// may edit a comment. A file the person changed after the card is theirs.
+async fn commit_draft(
+    client: &Octocrab,
+    base: &str,
+    pull: &Value,
+    head: &str,
+    acceptance: &Acceptance<'_>,
+    signature: Option<&Value>,
+) -> Result<Option<String>, Error> {
+    let number = pull["number"].as_u64().unwrap_or_default();
+    let mut comments: Vec<Value> = Vec::new();
+    for page in 1.. {
+        let found: Value = client
+            .get(
+                format!("{base}/issues/{number}/comments?per_page=100&page={page}"),
+                None::<&()>,
+            )
+            .await
+            .map_err(host)?;
+        let found = found.as_array().cloned().unwrap_or_default();
+        let full = found.len() == 100;
+        comments.extend(found);
+        if !full {
+            break;
+        }
+    }
+    let Some(card) = comments.iter().rev().find(|c| {
+        c["user"]["login"]
+            .as_str()
+            .is_some_and(|login| login.eq_ignore_ascii_case(acceptance.bot))
+            && c["body"].as_str().is_some_and(drafted::is_card)
+    }) else {
+        return Ok(None);
+    };
+    // A card from before Tenir put its drafts in its cards holds none: the
+    // draft is on the pull request already.
+    let Some(draft) = card["body"].as_str().and_then(drafted::Draft::read) else {
+        return Ok(None);
+    };
+    let dir = acceptance
+        .path
+        .rsplit_once('/')
+        .map_or(acceptance.path, |(dir, _)| dir);
+    if !drafted::within(&draft, dir) {
+        return Err(Error::Host(format!(
+            "Tenir's card on pull request #{number} holds files outside {dir}/: nothing is committed"
+        )));
+    }
+    let edited = card["updated_at"] != card["created_at"];
+    let mut lacking = Vec::new();
+    for (path, bytes) in &draft.files {
+        let now = read_at(client, base, path, head).await?;
+        if now.as_ref().is_some_and(|(b, _)| b == bytes) {
+            continue;
+        }
+        let then = if drafted::is_revision(&draft.on.0) {
+            read_at(client, base, path, &draft.on.0)
+                .await
+                .ok()
+                .map(|found| found.map(|(b, _)| b))
+        } else {
+            None
+        };
+        let has = now.as_ref().map(|(b, _)| b.as_slice());
+        if drafted::lacks(bytes, has, then.as_ref().map(Option::as_deref)) {
+            lacking.push((path, bytes, now.map(|(_, sha)| sha)));
+        }
+    }
+    if lacking.is_empty() {
+        return Ok(None);
+    }
+    if edited {
+        return Err(Error::Host(format!(
+            "Tenir's card on pull request #{number} was edited after Tenir posted it, so tenir accept does not commit its draft: commit the files to the pull request yourself"
+        )));
+    }
+    let same = pull["head"]["repo"]["id"].as_u64().is_some()
+        && pull["head"]["repo"]["id"] == pull["base"]["repo"]["id"];
+    let from_here = pull["head"]["repo"]["full_name"]
+        .as_str()
+        .is_some_and(|name| {
+            base.trim_start_matches("/repos/")
+                .eq_ignore_ascii_case(name)
+        });
+    if !(same || from_here) {
+        return Err(Error::Host(format!(
+            "pull request #{number} comes from a fork, where tenir accept does not commit: commit Tenir's draft to it yourself"
+        )));
+    }
+    let branch = pull["head"]["ref"].as_str().unwrap_or_default();
+    let mut committed = None;
+    for (path, bytes, sha) in lacking {
+        let mut body = signed(
+            json!({
+                "message": format!("Tenir's draft of {path}, accepted with tenir accept"),
+                "content": STANDARD.encode(bytes),
+                "branch": branch,
+            }),
+            signature,
+        );
+        if let Some(sha) = sha {
+            body["sha"] = json!(sha);
+        }
+        let put: Value = client
+            .put(format!("{base}/contents/{path}"), Some(&body))
+            .await
+            .map_err(host)?;
+        committed = put["commit"]["sha"].as_str().map(str::to_owned);
+    }
+    committed
+        .map(Some)
+        .ok_or_else(|| Error::Host("GitHub gave no commit for Tenir's draft".into()))
+}
+
+/// A file at a revision, with its blob's sha, or `None` where the revision
+/// does not have it.
+async fn read_at(
+    client: &Octocrab,
+    base: &str,
+    path: &str,
+    revision: &str,
+) -> Result<Option<(Vec<u8>, String)>, Error> {
+    let found: Result<Value, _> = client
+        .get(
+            format!("{base}/contents/{path}?ref={revision}"),
+            None::<&()>,
+        )
+        .await;
+    let file = match found {
+        Ok(file) => file,
+        Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => {
+            return Ok(None);
+        }
+        Err(e) => return Err(host(e)),
+    };
+    let content: String = file["content"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let bytes = STANDARD
+        .decode(content)
+        .map_err(|e| Error::Host(format!("{path} at {revision}: {e}")))?;
+    let sha = file["sha"].as_str().unwrap_or_default().to_owned();
+    Ok(Some((bytes, sha)))
 }
 
 /// The gate's result from the check runs of a commit: the latest run of the

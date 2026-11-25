@@ -52,6 +52,7 @@ fn gate() -> Box<GateFn> {
         let packs = Index::builtin().unwrap();
         let asked = tenir_packs::gate::Asked {
             actor: input.actor,
+            pushers: Some(input.pushers),
             approvals: input.approvals,
             now: tenir_keeper::now(),
         };

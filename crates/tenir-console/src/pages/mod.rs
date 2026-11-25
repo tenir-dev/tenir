@@ -149,6 +149,8 @@ impl Crews {
             MatterKind::Unmet => answers || self.team_of(matter.workload.as_deref()),
             MatterKind::Decision => answers,
             MatterKind::Draft => self.team_of(matter.workload.as_deref()),
+            // A run's log that addresses Tenir is its team's and ops' to see.
+            MatterKind::Security => self.ops || self.team_of(matter.workload.as_deref()),
             MatterKind::Change => matter.waiting.as_ref().is_some_and(|w| {
                 let said = w.waits_for.to_ascii_lowercase();
                 let named = |who: &str| {

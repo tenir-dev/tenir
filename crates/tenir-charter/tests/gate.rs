@@ -20,6 +20,12 @@ struct Case {
     #[serde(default)]
     remove: Vec<String>,
     author: String,
+    /// Who pushed to the pull request. Without it, the author alone.
+    #[serde(default)]
+    pushed: Option<Vec<String>>,
+    /// The Git host cannot say who pushed, as for a pull request from a fork.
+    #[serde(default, rename = "pushersUnknown")]
+    pushers_unknown: bool,
     #[serde(default)]
     approvals: Vec<String>,
     passes: bool,
@@ -78,6 +84,14 @@ fn run(name: &str) -> (Case, Report) {
         message: m.message,
     }));
     head_errors.extend(tenir_charter::placements(&base, &head));
+    let pushers = case
+        .pushed
+        .clone()
+        .unwrap_or_else(|| vec![case.author.clone()]);
+    assert!(
+        !(case.pushers_unknown && case.pushed.is_some()),
+        "{name}: pushed and pushersUnknown"
+    );
     let report = verdict(
         Revision {
             snapshot: &base,
@@ -89,6 +103,7 @@ fn run(name: &str) -> (Case, Report) {
         },
         Request {
             actor: &case.author,
+            pushers: (!case.pushers_unknown).then_some(pushers.as_slice()),
             approvals: &case.approvals,
             rendered,
             now: tenir_record::values::Timestamp::parse(&case.now)
@@ -206,4 +221,41 @@ fn the_charter_is_read_from_the_base_only() {
         "{}",
         report.to_text()
     );
+}
+
+#[test]
+fn the_report_says_who_pushed_only_when_others_did() {
+    let (_, alone) = run("opener-pushes-everything");
+    assert!(
+        alone
+            .to_text()
+            .contains("\nauthor: alice; approvals: none\n"),
+        "{}",
+        alone.to_text()
+    );
+    let json: serde_json::Value = serde_json::from_str(&alone.to_json()).unwrap();
+    assert!(json.get("pushedBy").is_none(), "{json}");
+    assert!(json.get("pushersUnknown").is_none(), "{json}");
+
+    let (_, others) = run("outsider-pushes-onto-a-declaration");
+    assert!(
+        others
+            .to_text()
+            .contains("\nauthor: alice; pushed by: alice, mallory; approvals: none\n"),
+        "{}",
+        others.to_text()
+    );
+    let json: serde_json::Value = serde_json::from_str(&others.to_json()).unwrap();
+    assert_eq!(json["pushedBy"], serde_json::json!(["alice", "mallory"]));
+
+    let (_, unknown) = run("a-fork-s-pushes-are-unknown");
+    assert!(
+        unknown
+            .to_text()
+            .contains("\nauthor: alice; pushed by: not known; approvals: none\n"),
+        "{}",
+        unknown.to_text()
+    );
+    let json: serde_json::Value = serde_json::from_str(&unknown.to_json()).unwrap();
+    assert_eq!(json["pushersUnknown"], true);
 }

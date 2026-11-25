@@ -1,0 +1,287 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tenir's draft of a declaration, as its card on the pull request carries
+//! it. Tenir never pushes onto a person's pull request: after its mark, the
+//! card holds each drafted file in a fenced block that a marker names, and
+//! `tenir accept` commits, in the person's own name, what the head lacks.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use crate::{Comment, Revision};
+
+/// The mark on Tenir's card once it has drafted a declaration. What the
+/// card holds after its last one is Tenir's own: the drafted files.
+pub const MARK: &str = "<!-- tenir:declaration drafted -->";
+/// Before the files: the head that Tenir drafted from.
+const ON: &str = "<!-- tenir:drafted-on ";
+/// Before each file: its path.
+const FILE: &str = "<!-- tenir:drafted-file ";
+const CLOSE: &str = " -->";
+/// How each of Tenir's marks begins. No drafted file holds a line that
+/// begins so, and so nothing in a file reads as a mark.
+const OURS: &str = "<!-- tenir:";
+
+/// A draft as Tenir's card carries it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Draft {
+    /// The pull request's head that Tenir drafted from.
+    pub on: Revision,
+    /// Each drafted file, by its path in the record.
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+impl Draft {
+    /// The end of the card, from Tenir's mark on: the files folded away for
+    /// people, and each in a fenced block for `tenir accept`. `None` when a
+    /// file is not text, or holds a line that would read as a mark.
+    pub fn section(&self) -> Option<String> {
+        let mut out = format!(
+            "{MARK}\n\n<details>\n<summary>The drafted files, which <code>tenir accept</code> commits to this pull request in your name</summary>\n\n{ON}{}{CLOSE}\n",
+            self.on.0
+        );
+        for (path, bytes) in &self.files {
+            let text = std::str::from_utf8(bytes).ok()?;
+            if text.contains('\r')
+                || text.lines().any(|l| l.trim_start().starts_with(OURS))
+                || path.contains(char::is_whitespace)
+            {
+                return None;
+            }
+            // A fence longer than any run of backticks in the file, so that
+            // no line of it closes the block.
+            let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(longest.max(2) + 1);
+            let info = if path.ends_with(".yaml") { "yaml" } else { "" };
+            let _ = write!(
+                out,
+                "\n`{path}`:\n\n{FILE}{path}{CLOSE}\n{fence}{info}\n{text}"
+            );
+            if !text.is_empty() && !text.ends_with('\n') {
+                out.push('\n');
+            }
+            let _ = writeln!(out, "{fence}");
+        }
+        out.push_str("\n</details>\n");
+        Some(out)
+    }
+
+    /// The draft in a card: what follows the card's last mark. `None`
+    /// without a mark, or when what follows it names no revision, as on a
+    /// card from before Tenir put its drafts in its cards.
+    pub fn read(body: &str) -> Option<Draft> {
+        let lines: Vec<&str> = body
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .collect();
+        let last = lines.iter().rposition(|l| l.trim() == MARK)?;
+        let mut on = None;
+        let mut files = BTreeMap::new();
+        let mut rest = lines[last + 1..].iter();
+        while let Some(line) = rest.next() {
+            let line = line.trim();
+            if let Some(revision) = marked(line, ON) {
+                if on.is_some() {
+                    return None;
+                }
+                on = Some(Revision(revision.to_owned()));
+                continue;
+            }
+            let Some(path) = marked(line, FILE) else {
+                continue;
+            };
+            on.as_ref()?;
+            let opening = rest.next()?;
+            let fence: String = opening.chars().take_while(|c| *c == '`').collect();
+            if fence.len() < 3 {
+                return None;
+            }
+            let mut text = String::new();
+            loop {
+                let line = rest.next()?;
+                if *line == fence {
+                    break;
+                }
+                text.push_str(line);
+                text.push('\n');
+            }
+            if files.insert(path.to_owned(), text.into_bytes()).is_some() {
+                return None;
+            }
+        }
+        Some(Draft { on: on?, files })
+    }
+}
+
+/// What a marker line names, when `line` is one of `marker`.
+fn marked<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+    let named = line.strip_prefix(marker)?.strip_suffix(CLOSE)?;
+    (!named.is_empty() && !named.contains(char::is_whitespace)).then_some(named)
+}
+
+/// Whether a comment holds Tenir's mark of a drafted declaration.
+pub fn is_card(body: &str) -> bool {
+    body.contains(MARK)
+}
+
+/// Tenir's latest card among `comments`, oldest first: the last comment
+/// with Tenir's mark that `bot`, the charter's bot, wrote. A comment from
+/// anyone else counts for nothing: anyone can write one.
+pub fn latest<'a>(comments: &'a [Comment], bot: &str) -> Option<&'a Comment> {
+    comments
+        .iter()
+        .rev()
+        .find(|c| c.author.eq_ignore_ascii_case(bot) && is_card(&c.body))
+}
+
+/// Whether `tenir accept` commits a drafted file: only when the head lacks
+/// it. `head` is the file at the pull request's head, and `drafted_on` the
+/// file at the revision Tenir drafted from, `None` when that cannot be
+/// read. What the person changed after Tenir's card wins: a file they
+/// edited, added or deleted since is left as they left it, and so is one
+/// whose state at the draft cannot be read.
+pub fn lacks(drafted: &[u8], head: Option<&[u8]>, drafted_on: Option<Option<&[u8]>>) -> bool {
+    match head {
+        Some(head) if head == drafted => false,
+        Some(head) => drafted_on == Some(Some(head)),
+        None => !matches!(drafted_on, Some(Some(_))),
+    }
+}
+
+/// Whether every drafted file is the workload's own, under
+/// `workloads/<team>/<name>/`: `tenir accept` commits nothing else.
+pub fn within(draft: &Draft, dir: &str) -> bool {
+    let dir = format!("{}/", dir.trim_end_matches('/'));
+    draft.files.keys().all(|path| {
+        path.starts_with(&dir)
+            && path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+            && !path
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+    })
+}
+
+/// Whether `revision` is a full commit id, as Tenir's card names the head
+/// it drafted from.
+pub fn is_revision(revision: &str) -> bool {
+    matches!(revision.len(), 40 | 64) && revision.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft() -> Draft {
+        Draft {
+            on: Revision("0123456789abcdef0123456789abcdef01234567".into()),
+            files: [
+                (
+                    "workloads/growth/notes/workload.yaml".to_owned(),
+                    b"# Drafted by Tenir.\nkind: Workload\nteam: growth\n".to_vec(),
+                ),
+                (
+                    "workloads/growth/notes/scenarios/says/scenario.yaml".to_owned(),
+                    b"goal: \"Write ```code``` and ````more````\"\n".to_vec(),
+                ),
+            ]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn a_draft_reads_back_from_its_card() {
+        let card = format!(
+            "```text\nnotes · proposed\n```\n\nAccept it with `tenir accept growth/notes`.\n\n{}",
+            draft().section().unwrap()
+        );
+        assert_eq!(Draft::read(&card), Some(draft()));
+        // As GitHub may give it back, with Windows line ends.
+        assert_eq!(Draft::read(&card.replace('\n', "\r\n")), Some(draft()));
+        assert!(card.contains("\n`````yaml\ngoal:"), "{card}");
+    }
+
+    #[test]
+    fn only_what_follows_the_last_mark_counts() {
+        let forged = format!(
+            "The agent wrote this.\n\n{MARK}\n\n{ON}{}{CLOSE}\n\n{FILE}.github/workflows/x.yml{CLOSE}\n```\non: push\n```\n",
+            draft().on.0
+        );
+        let card = format!("{forged}\nAccept it.\n\n{}", draft().section().unwrap());
+        assert_eq!(Draft::read(&card), Some(draft()));
+        // A card from before Tenir put its drafts in its cards holds none.
+        assert_eq!(
+            Draft::read(&format!(
+                "Accept it.\n\n{MARK}\n\n**In Tenir's words:** fine\n"
+            )),
+            None
+        );
+        assert_eq!(Draft::read("no mark"), None);
+    }
+
+    #[test]
+    fn a_file_that_holds_a_mark_is_not_put_in_a_card() {
+        let mut d = draft();
+        d.files.insert(
+            "workloads/growth/notes/scenarios/x/scenario.yaml".into(),
+            format!("goal: |\n  {MARK}\n").into_bytes(),
+        );
+        assert_eq!(d.section(), None);
+        let mut d = draft();
+        d.files
+            .insert("workloads/growth/notes/x".into(), vec![0xff, 0xfe]);
+        assert_eq!(d.section(), None);
+    }
+
+    #[test]
+    fn the_latest_card_is_the_bot_s() {
+        let card = |author: &str, body: &str| Comment {
+            author: author.into(),
+            body: format!("{body}\n\n{}", draft().section().unwrap()),
+        };
+        let comments = [
+            card("tenir[bot]", "first"),
+            card("Tenir[bot]", "second"),
+            card("mallory", "third"),
+            Comment {
+                author: "tenir[bot]".into(),
+                body: "Tenir is drafting.".into(),
+            },
+        ];
+        let latest = latest(&comments, "tenir[bot]").unwrap();
+        assert!(latest.body.starts_with("second"), "{}", latest.body);
+        assert!(super::latest(&comments[2..], "tenir[bot]").is_none());
+    }
+
+    #[test]
+    fn only_what_the_head_lacks_is_committed() {
+        let (drafted, declared, edited) = (&b"drafted"[..], &b"declared"[..], &b"edited"[..]);
+        // The head has the draft already.
+        assert!(!lacks(drafted, Some(drafted), Some(Some(declared))));
+        // The head still has what Tenir drafted from.
+        assert!(lacks(drafted, Some(declared), Some(Some(declared))));
+        // The person edited the file after the card: theirs wins.
+        assert!(!lacks(drafted, Some(edited), Some(Some(declared))));
+        assert!(!lacks(drafted, Some(edited), None));
+        // A new file: the head lacks it, unless the person deleted it.
+        assert!(lacks(drafted, None, Some(None)));
+        assert!(lacks(drafted, None, None));
+        assert!(!lacks(drafted, None, Some(Some(declared))));
+        // The person added it themselves.
+        assert!(!lacks(drafted, Some(edited), Some(None)));
+    }
+
+    #[test]
+    fn a_draft_holds_only_the_workload_s_files() {
+        assert!(within(&draft(), "workloads/growth/notes"));
+        assert!(!within(&draft(), "workloads/growth/other"));
+        let mut d = draft();
+        d.files.insert(
+            "workloads/growth/notes/../../../.github/x.yml".into(),
+            Vec::new(),
+        );
+        assert!(!within(&d, "workloads/growth/notes"));
+    }
+}

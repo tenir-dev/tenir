@@ -692,10 +692,21 @@ async fn declarations(server: &MockServer, check_runs: serde_json::Value) {
             { "number": 6, "node_id": "PR_six", "state": "open",
               "head": { "sha": "sneaky6", "ref": "notes-by-mallory" }, "user": { "login": "mallory" } },
             { "number": 7, "node_id": "PR_seven", "state": "open",
-              "head": { "sha": "draft123", "ref": "declare/growth/notes" }, "user": { "login": "alice" } },
+              "head": { "sha": "draft123", "ref": "declare/growth/notes",
+                        "repo": { "id": 1, "full_name": "acme/record" } },
+              "base": { "repo": { "id": 1, "full_name": "acme/record" } },
+              "user": { "login": "alice" } },
         ])))
         .mount(server)
         .await;
+    // No card from Tenir yet: nothing to commit.
+    for number in [6, 7] {
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/issues/{number}/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(server)
+            .await;
+    }
     for number in [6, 7] {
         Mock::given(method("GET"))
             .and(path(format!("{REPO}/pulls/{number}/files")))
@@ -750,6 +761,7 @@ fn notes(check_app: Option<u64>) -> tenir_githost::github::Acceptance<'static> {
         std::sync::LazyLock::new(|| vec!["alice".to_owned(), "bob".to_owned()]);
     tenir_githost::github::Acceptance {
         path: "workloads/growth/notes/workload.yaml",
+        bot: "tenir-dev[bot]",
         branch: "declare/growth/notes",
         number: None,
         authors: &ALICE,
@@ -855,6 +867,166 @@ async fn accept_refuses_a_declaration_branch_opened_outside_the_team() {
         error.to_string().contains("not on the workload's team"),
         "{error}"
     );
+}
+
+/// Tenir's card on a declaration, as the charter's bot posted it, with its
+/// draft of the workload's file and of one scenario.
+fn card(author: &str, edited: bool) -> serde_json::Value {
+    let draft = tenir_githost::drafted::Draft {
+        on: Revision("a".repeat(40)),
+        files: [
+            (
+                "workloads/growth/notes/workload.yaml".to_owned(),
+                b"kind: Workload\nteam: growth\n# drafted\n".to_vec(),
+            ),
+            (
+                "workloads/growth/notes/scenarios/says/scenario.yaml".to_owned(),
+                b"goal: Say it\n".to_vec(),
+            ),
+        ]
+        .into(),
+    };
+    let body = format!("The card.\n\n{}", draft.section().unwrap());
+    let at = "2026-11-21T09:00:00Z";
+    json!({ "user": { "login": author }, "body": body, "created_at": at,
+        "updated_at": if edited { "2026-11-21T10:00:00Z" } else { at } })
+}
+
+/// The workload's file as alice declared it, at the head Tenir drafted from
+/// and at the pull request's head.
+async fn declared(server: &MockServer) {
+    use base64::Engine as _;
+    let file = base64::engine::general_purpose::STANDARD.encode("kind: Workload\nteam: growth\n");
+    for at in ["a".repeat(40), "draft123".to_owned()] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "{REPO}/contents/workloads/growth/notes/workload.yaml"
+            )))
+            .and(query_param("ref", at.as_str()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "content": file, "sha": "declared-blob" })),
+            )
+            .mount(server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "{REPO}/contents/workloads/growth/notes/scenarios/says/scenario.yaml"
+        )))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({ "message": "Not Found" })))
+        .mount(server)
+        .await;
+}
+
+/// `tenir accept` commits Tenir's draft, in alice's name, onto her own
+/// pull request, from the card that the charter's bot wrote; then the new
+/// head waits on the gate.
+#[tokio::test]
+async fn accept_commits_tenir_s_draft_in_the_person_s_name() {
+    use base64::Engine as _;
+    let server = MockServer::start().await;
+    declarations(&server, json!([])).await;
+    declared(&server).await;
+    // Mallory's comment after Tenir's card, with a draft of her own.
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/issues/7/comments")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            card("tenir-dev[bot]", false),
+            card("mallory", false)
+        ])))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let encode = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "{REPO}/contents/workloads/growth/notes/scenarios/says/scenario.yaml"
+        )))
+        .and(header("authorization", "Bearer person-token-dummy"))
+        .and(body_partial_json(json!({
+            "branch": "declare/growth/notes", "content": encode("goal: Say it\n"),
+            "author": alice(), "committer": alice() })))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(json!({ "commit": { "sha": "scenario1" } })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "{REPO}/contents/workloads/growth/notes/workload.yaml"
+        )))
+        .and(body_partial_json(json!({
+            "branch": "declare/growth/notes", "sha": "declared-blob",
+            "content": encode("kind: Workload\nteam: growth\n# drafted\n"),
+            "author": alice() })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "commit": { "sha": "accepted1" } })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/commits/accepted1/check-runs")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": [] })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    no_merge(&server, "PR_seven", "merging pull request #7").await;
+    let error = accept(&server, &notes(Some(424242))).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::NotMergeable { number: 7, why }
+            if why.starts_with("Tenir's draft is committed to it in your name") && why.contains("waits on the gate")),
+        "{error}"
+    );
+}
+
+/// A card that only someone other than the charter's bot wrote gives
+/// nothing to commit, and neither does a card of Tenir's edited since.
+#[tokio::test]
+async fn accept_takes_no_draft_from_anyone_else_s_comment_or_an_edited_card() {
+    for (comments, refused) in [
+        (json!([card("mallory", false)]), false),
+        (json!([card("tenir-dev[bot]", true)]), true),
+    ] {
+        let server = MockServer::start().await;
+        declarations(
+            &server,
+            json!([{ "status": "completed", "conclusion": "failure",
+                "app": { "id": 424242, "slug": "tenir-verify" },
+                "output": { "title": "not ready to accept" } }]),
+        )
+        .await;
+        declared(&server).await;
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/issues/7/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(0)
+            .named("committing a draft")
+            .mount(&server)
+            .await;
+        no_merge(&server, "PR_seven", "merging pull request #7").await;
+        let error = accept(&server, &notes(Some(424242))).await.unwrap_err();
+        if refused {
+            assert!(
+                error
+                    .to_string()
+                    .contains("was edited after Tenir posted it"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                matches!(&error, Error::NotMergeable { number: 7, why } if why.contains("not ready to accept")),
+                "{error}"
+            );
+        }
+    }
 }
 
 /// Every page of reviews counts: an approval past the first hundred is read.

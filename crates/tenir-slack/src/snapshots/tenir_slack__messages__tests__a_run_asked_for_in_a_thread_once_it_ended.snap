@@ -1,0 +1,34 @@
+---
+source: crates/tenir-slack/src/messages.rs
+expression: ended
+---
+One run of growth/nosy, as asked.
+The reach decision is still open, so I expect the same failure.
+The run nosy-nvxlh of growth/nosy failed: exit code 1.
+---
+[
+  {
+    "text": {
+      "emoji": false,
+      "text": "One run of growth/nosy, as asked.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "The reach decision is still open, so I expect the same failure.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "The run nosy-nvxlh of growth/nosy failed: exit code 1.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  }
+]

@@ -1,0 +1,83 @@
+---
+source: crates/tenir-slack/src/messages.rs
+expression: shown(&answer(&nosy_explained()))
+---
+nosy's run nosy-qhxlg failed with exit code 1.
+Established
+• Its log ends: wget: bad address 'example.com'
+• growth's reach does not list example.com.
+Likely cause
+The reach keeps nosy from resolving example.com.
+Not established
+• No refusal of the host is recorded.
+• A DNS failure is not ruled out.
+From the runs of growth/nosy; growth's reach in the charter
+---
+[
+  {
+    "text": {
+      "emoji": false,
+      "text": "nosy's run nosy-qhxlg failed with exit code 1.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "text": "*Established*",
+      "type": "mrkdwn",
+      "verbatim": true
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "• Its log ends: wget: bad address 'example.com'\n• growth's reach does not list example.com.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "text": "*Likely cause*",
+      "type": "mrkdwn",
+      "verbatim": true
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "The reach keeps nosy from resolving example.com.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "text": "*Not established*",
+      "type": "mrkdwn",
+      "verbatim": true
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "• No refusal of the host is recorded.\n• A DNS failure is not ruled out.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "elements": [
+      {
+        "text": "From the runs of growth/nosy; growth's reach in the charter",
+        "type": "mrkdwn",
+        "verbatim": true
+      }
+    ],
+    "type": "context"
+  }
+]

@@ -91,6 +91,14 @@ async fn a_matter_a_question_a_run_and_the_end_in_one_channel() {
             .mount(&slack)
             .await;
     }
+    // A new process reads the channel back first: nothing of Tenir's is
+    // there yet.
+    Mock::given(path("/conversations.history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({ "ok": true, "messages": [], "response_metadata": { "next_cursor": "" } }),
+        ))
+        .mount(&slack)
+        .await;
     Mock::given(path("/apps.connections.open"))
         .respond_with(
             ResponseTemplate::new(200)
@@ -201,18 +209,25 @@ async fn a_matter_a_question_a_run_and_the_end_in_one_channel() {
             .map(|r| {
                 (
                     r.url.path().trim_start_matches('/').to_owned(),
-                    serde_json::from_slice::<Value>(&r.body).unwrap(),
+                    // A call sent as a form, such as reading a channel
+                    // back, has a body of null.
+                    serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null),
                 )
             })
             .collect::<Vec<_>>()
     };
     let text = |v: &Value| v["text"].as_str().unwrap_or_default().to_owned();
+    // The run's end is said a round after it is filed, and may come after
+    // the matter's end: both are waited for.
     for _ in 0..100 {
-        if calls()
-            .await
+        let so_far = calls().await;
+        let matter_ended = so_far
             .iter()
-            .any(|(_, b)| text(b) == "growth/release-notes is kept again.")
-        {
+            .any(|(_, b)| text(b) == "growth/release-notes is kept again.");
+        let run_ended = so_far.iter().any(|(_, b)| {
+            text(b).contains("The run release-notes-manual-1 of growth/release-notes succeeded.")
+        });
+        if matter_ended && run_ended {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -221,7 +236,7 @@ async fn a_matter_a_question_a_run_and_the_end_in_one_channel() {
     let calls = calls().await;
     let said: Vec<String> = calls
         .iter()
-        .map(|(m, b)| format!("{m}: {}", text(b).lines().next().unwrap_or_default()))
+        .map(|(m, b)| format!("{m}: {}", text(b).replace('\n', " | ")))
         .collect();
 
     let at = |needle: &str| {
@@ -231,10 +246,11 @@ async fn a_matter_a_question_a_run_and_the_end_in_one_channel() {
     };
     let matter_posted = at("chat.postMessage: growth/release-notes is unmet");
     let thinking = at("chat.postMessage: Thinking…");
-    let answered = at("chat.update: Its 07:00 run was killed at its memory limit.");
-    let started = at("chat.postMessage: I started the run release-notes-manual-1");
-    let run_ended =
-        at("chat.postMessage: The run release-notes-manual-1 of growth/release-notes succeeded.");
+    // The answer names a run: the Thinking… message becomes the run's own,
+    // what is done in code's words, and says how it goes in place.
+    let answered = at("chat.update: One run of growth/release-notes, as asked.");
+    let started = at("I started the run release-notes-manual-1. I say here how it ends.");
+    let run_ended = at("The run release-notes-manual-1 of growth/release-notes succeeded.");
     let matter_ended = at("chat.update: ✓ growth/release-notes is kept again");
     let line = at("chat.postMessage: growth/release-notes is kept again.");
     assert!(
@@ -247,11 +263,11 @@ async fn a_matter_a_question_a_run_and_the_end_in_one_channel() {
     );
 
     // One message for the matter, changed in place once it ended, and its
-    // end said once, in the channel too.
+    // end said once, in its thread alone.
     let (_, first) = &calls[matter_posted];
     assert!(first["thread_ts"].is_null());
     let (_, end) = &calls[line];
-    assert_eq!(end["reply_broadcast"], true);
+    assert!(end["reply_broadcast"].is_null(), "{end}");
     assert_eq!(
         said.iter()
             .filter(|s| s.starts_with("chat.postMessage: growth/release-notes is unmet"))
@@ -264,12 +280,20 @@ async fn a_matter_a_question_a_run_and_the_end_in_one_channel() {
             .count(),
         1
     );
-    // The answer and its run are in the mention's thread.
-    for index in [thinking, started, run_ended] {
+    // The answer and its run are one message, in the mention's thread.
+    assert_eq!(calls[thinking].1["thread_ts"], "1700000100.000100");
+    for index in [answered, started, run_ended] {
+        assert!(said[index].starts_with("chat.update: "), "{}", said[index]);
         assert_eq!(
-            calls[index].1["thread_ts"], "1700000100.000100",
+            calls[index].1["ts"], calls[answered].1["ts"],
             "{}",
             said[index]
         );
     }
+    assert!(
+        !said
+            .iter()
+            .any(|s| s.starts_with("chat.postMessage: I started")),
+        "{said:#?}"
+    );
 }

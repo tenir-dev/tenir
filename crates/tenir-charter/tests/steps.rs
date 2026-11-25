@@ -42,6 +42,7 @@ fn judge(base: BTreeMap<String, Vec<u8>>, head: BTreeMap<String, Vec<u8>>) -> Re
         },
         Request {
             actor: "tenir[bot]",
+            pushers: Some(&["tenir[bot]".to_owned()]),
             approvals: &[],
             rendered: true,
             now: Timestamp::parse("2026-11-21T09:00:00Z").unwrap(),

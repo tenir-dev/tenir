@@ -139,9 +139,18 @@ pub struct Button {
     pub fields: Vec<(String, String)>,
 }
 
+/// What Tenir answers, in code's words, to a request to change the
+/// charter, which it cannot make whoever asks.
+pub fn cannot_amend(what: &str) -> String {
+    tenir_chat::words::cannot_amend(what)
+}
+
 /// Why a request needs the person's own name, where the console does not
 /// act in it: what to do instead.
 pub fn instead(request: &Request) -> String {
+    if let Request::Amend { what, .. } = request {
+        return cannot_amend(what);
+    }
     let how = match request {
         Request::Decide { decision, option } => format!("tenir decide {decision} {option}"),
         Request::Accept { workload } => format!("tenir accept {workload}"),
@@ -155,6 +164,7 @@ pub fn instead(request: &Request) -> String {
         Request::NewVersion { workload, .. } | Request::Retire { workload } => {
             format!("change {workload} on GitHub")
         }
+        Request::Amend { .. } => unreachable!("answered above"),
     };
     format!(
         "That is done in your own name, which is off in this console: {how}, or ask ops to let people act in their own name here."
@@ -164,6 +174,10 @@ pub fn instead(request: &Request) -> String {
 /// The button for a request, or why there is none.
 pub fn button(request: &Request, acts: bool) -> Result<Button, String> {
     let field = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    // A change to the charter has no button: Tenir cannot make it.
+    if let Request::Amend { what, .. } = request {
+        return Err(cannot_amend(what));
+    }
     let in_own_name = request.needs_a_person() || matches!(request, Request::Declare { .. });
     if in_own_name && !acts {
         return Err(instead(request));
@@ -221,6 +235,7 @@ pub fn button(request: &Request, acts: bool) -> Result<Button, String> {
             "Release Tenir, in your own name".to_owned(),
             vec![field("kind", "release")],
         ),
+        Request::Amend { .. } => unreachable!("refused above"),
     };
     let mut fields = fields;
     // A second click on the same button sends nothing again.
@@ -232,10 +247,41 @@ pub fn button(request: &Request, acts: bool) -> Result<Button, String> {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Shown {
     pub text: String,
+    /// What is established, the likely cause and what is not established,
+    /// each under its label, for an answer that explains a failure or a
+    /// cause. The same three as in Slack. Always there, empty when the
+    /// answer explains nothing, since the page's template reads it.
+    pub parts: Vec<Part>,
     pub from: Option<String>,
     pub button: Option<Button>,
     pub why_not: Option<String>,
     pub failed: Option<String>,
+}
+
+/// One part of an answer that explains: its label, and its lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Part {
+    pub label: &'static str,
+    pub lines: Vec<String>,
+}
+
+/// The parts of an answer that explains, without the empty ones.
+fn parts(answer: &Answer) -> Vec<Part> {
+    let lines = |said: &[String]| -> Vec<String> {
+        said.iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    [
+        ("Established", lines(&answer.established)),
+        ("Likely cause", lines(answer.likely_cause.as_slice())),
+        ("Not established", lines(&answer.not_established)),
+    ]
+    .into_iter()
+    .filter(|(_, lines)| !lines.is_empty())
+    .map(|(label, lines)| Part { label, lines })
+    .collect()
 }
 
 pub const NO_MODEL: &str = "No model is set up for this cluster, so Tenir cannot answer questions here. The pages show everything it keeps.";
@@ -257,6 +303,7 @@ pub fn shown(asked: &Asked, acts: bool) -> Shown {
             };
             Shown {
                 text: answer.text.trim().to_owned(),
+                parts: parts(answer),
                 from: (!sources.is_empty()).then(|| format!("From {}", sources.join("; "))),
                 button,
                 why_not,
@@ -583,6 +630,17 @@ mod tests {
         let why = button(&decide, false).unwrap_err();
         assert!(why.contains("tenir decide d1 raise"), "{why}");
         assert!(button(&decide, true).is_ok());
+        // Nobody's name makes a change to the charter Tenir's to make.
+        let amend = Request::Amend {
+            what: "growth's reach".into(),
+            workload: Some("growth/nosy".into()),
+        };
+        for acts in [false, true] {
+            assert_eq!(
+                button(&amend, acts).unwrap_err(),
+                "I cannot change growth's reach: it is in the charter, which only ops change. Until they do, growth's reach stays as it is."
+            );
+        }
     }
 
     #[test]

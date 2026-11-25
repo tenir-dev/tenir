@@ -28,7 +28,7 @@ use tenir_githost::NewChange;
 use tenir_record::Snapshot;
 use tenir_record::values::{Login, Timestamp, WorkloadRef};
 
-use crate::api::{Post, Slack};
+use crate::api::{Post, Posted, Slack};
 use crate::asks::ActsForPeople;
 use crate::events::Click;
 use crate::keeper::Keeper;
@@ -46,12 +46,14 @@ pub trait Hands: Send + Sync {
     fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)>;
     fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
     fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
-    /// Accepts a declaration as `tenir accept` does: its number.
+    /// Accepts a declaration as `tenir accept` does: its number. `bot` is
+    /// the charter's, whose card holds Tenir's draft.
     fn accept<'a>(
         &'a self,
         token: &'a str,
         workload: &'a WorkloadRef,
         team: &'a [String],
+        bot: &'a str,
     ) -> Done<'a, u64>;
 }
 
@@ -116,6 +118,7 @@ impl Hands for GitHubHands {
         token: &'a str,
         workload: &'a WorkloadRef,
         team: &'a [String],
+        bot: &'a str,
     ) -> Done<'a, u64> {
         Box::pin(async move {
             let path = format!(
@@ -130,6 +133,7 @@ impl Hands for GitHubHands {
                 token,
                 &tenir_githost::github::Acceptance {
                     path: &path,
+                    bot,
                     branch: &branch,
                     number: None,
                     authors: team,
@@ -159,10 +163,21 @@ pub struct SignInAt {
 enum Acted {
     /// Done: the reply for the thread.
     Done(Reply),
-    /// The person was asked to connect GitHub first; the line says so.
-    Connecting(String),
-    /// The person alone was told why not.
+    /// The person was asked to connect GitHub first, and the request's own
+    /// message says so.
+    Connecting,
+    /// The person alone was told why not, and the request's own message
+    /// says that it was not carried out.
     Told,
+}
+
+/// A request's own message in a thread, and what it says before how the
+/// request goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Public {
+    at: Posted,
+    head: Option<String>,
+    expect: String,
 }
 
 /// What someone asked for while they connect GitHub, and where. Only the
@@ -175,10 +190,28 @@ struct Pending {
     /// Where the person alone is told: a thread, or beside the message.
     alone: Option<String>,
     request: Request,
+    /// The request's own message, for a request made in a thread.
+    public: Option<Public>,
+    /// When it was asked for: an end that comes late is said again as a
+    /// line.
+    since: jiff::Timestamp,
 }
 
+/// What the request's own message says while its person connects GitHub.
+fn connecting(request: &Request) -> String {
+    format!(
+        "I asked you, and only you, to connect GitHub. Once you have, I {} in your name.",
+        what(request)
+    )
+}
+
+/// What an earlier request's own message says once a later one replaces
+/// it.
+const REPLACED: &str =
+    "You asked for something else after this. Once you have connected GitHub, I do that instead.";
+
 /// A request in words, as in "Then I … as you".
-fn what(request: &Request) -> String {
+pub(crate) fn what(request: &Request) -> String {
     match request {
         Request::Decide { decision, option } => format!("answer {decision}: {option}"),
         Request::Approve { change } => format!("approve #{change}"),
@@ -191,6 +224,7 @@ fn what(request: &Request) -> String {
         Request::Hold => "hold Tenir".into(),
         Request::Release => "release Tenir's hold".into(),
         Request::Run { workload } => format!("start a run of {workload}"),
+        Request::Amend { what, .. } => format!("change {what}"),
     }
 }
 
@@ -270,6 +304,21 @@ impl People {
             .await;
     }
 
+    /// Shows how a request goes in its own message, changed in place.
+    async fn show(&self, public: &Public, outcome: &Reply) {
+        let message = messages::request(public.head.as_deref(), &public.expect, outcome);
+        if let Err(e) = self
+            .slack
+            .change(&public.at, &message.text, Some(&message.blocks))
+            .await
+        {
+            note!(
+                "the message of a request in {} was not changed: {e}",
+                public.at.channel
+            );
+        }
+    }
+
     async fn say(&self, channel: &str, thread: &str, reply: &Reply) {
         let message = messages::reply(reply);
         let _ = self
@@ -298,12 +347,20 @@ impl People {
         thread: &str,
         alone: Option<&str>,
         request: &Request,
+        public: Option<Public>,
     ) -> Acted {
         if let Some(sign_in) = self.sign_in(user).await {
             return match self.carry(&sign_in, request).await {
-                Ok(line) => Acted::Done(line),
+                Ok(line) => {
+                    note!("acted for {}: {}", sign_in.login, what(request));
+                    Acted::Done(line)
+                }
                 Err(why) => {
+                    note!("did not act for {}: {why}", sign_in.login);
                     self.tell(channel, user, alone, &why).await;
+                    if let Some(public) = &public {
+                        self.show(public, &messages::NOT_CARRIED_OUT.into()).await;
+                    }
                     Acted::Told
                 }
             };
@@ -313,10 +370,17 @@ impl People {
             thread: thread.to_owned(),
             alone: alone.map(str::to_owned),
             request: request.clone(),
+            public: public.clone(),
+            since: jiff::Timestamp::now(),
         };
         // Its own statement, so that the lock is let go before any await.
         let before = self.lock_pending().insert(user.to_owned(), asked);
         if let Some(before) = before {
+            note!(
+                "{user}, still connecting GitHub, asked to {} after {}",
+                what(request),
+                what(&before.request)
+            );
             let text = if before.request == *request {
                 format!(
                     "Finish connecting GitHub first: the code I gave you is still good. Then I {} as you.",
@@ -330,11 +394,24 @@ impl People {
                 )
             };
             self.tell(channel, user, alone, &text).await;
-            return Acted::Told;
+            // The earlier request's own message says it was replaced, and
+            // this one's what is done once the person has connected.
+            if let Some(earlier) = before
+                .public
+                .as_ref()
+                .filter(|p| Some(*p) != public.as_ref())
+            {
+                self.show(earlier, &REPLACED.into()).await;
+            }
+            if let Some(public) = &public {
+                self.show(public, &connecting(request).into()).await;
+            }
+            return Acted::Connecting;
         }
         let started = match signin::start(&self.at.github, &self.at.api, &self.at.client_id).await {
             Ok(started) => started,
             Err(e) => {
+                note!("GitHub gave no code to connect {user}: {e}");
                 self.lock_pending().remove(user);
                 self.tell(
                     channel,
@@ -343,6 +420,9 @@ impl People {
                     &format!("GitHub could not be asked for a code: {e}"),
                 )
                 .await;
+                if let Some(public) = &public {
+                    self.show(public, &messages::NOT_CARRIED_OUT.into()).await;
+                }
                 return Acted::Told;
             }
         };
@@ -362,6 +442,12 @@ impl People {
             ),
         )
         .await;
+        note!("asked {user} to connect GitHub, to {}", what(request));
+        // Drawn before the wait for the connection starts, which may end
+        // at once and draw how it went.
+        if let Some(public) = &public {
+            self.show(public, &connecting(request).into()).await;
+        }
         let Some(me) = self.me.upgrade() else {
             self.lock_pending().remove(user);
             return Acted::Told;
@@ -373,6 +459,7 @@ impl People {
             // a click in between is carried out at once rather than asking
             // to connect again.
             if let Ok(sign_in) = &finished {
+                note!("{user} connected GitHub as {}", sign_in.login);
                 me.lock_sign_ins().insert(user.clone(), sign_in.clone());
             }
             let asked = me.lock_pending().remove(&user);
@@ -382,10 +469,32 @@ impl People {
             let alone = asked.alone.as_deref();
             match finished {
                 Ok(sign_in) => match me.carry(&sign_in, &asked.request).await {
-                    Ok(line) => me.say(&asked.channel, &asked.thread, &line).await,
-                    Err(why) => me.tell(&asked.channel, &user, alone, &why).await,
+                    Ok(line) => {
+                        note!("acted for {}: {}", sign_in.login, what(&asked.request));
+                        let late = jiff::Timestamp::now().as_second() - asked.since.as_second()
+                            > crate::asks::LATE;
+                        match &asked.public {
+                            Some(public) => {
+                                me.show(public, &line).await;
+                                // Said again as a line when it comes late, so
+                                // that the person who asked hears it.
+                                if late {
+                                    me.say(&asked.channel, &asked.thread, &line).await;
+                                }
+                            }
+                            None => me.say(&asked.channel, &asked.thread, &line).await,
+                        }
+                    }
+                    Err(why) => {
+                        note!("did not act for {}: {why}", sign_in.login);
+                        me.tell(&asked.channel, &user, alone, &why).await;
+                        if let Some(public) = &asked.public {
+                            me.show(public, &messages::NOT_CARRIED_OUT.into()).await;
+                        }
+                    }
                 },
                 Err(e) => {
+                    note!("connecting GitHub did not finish for {user}: {e}");
                     me.tell(
                         &asked.channel,
                         &user,
@@ -393,13 +502,17 @@ impl People {
                         &format!("Connecting GitHub did not finish: {e}"),
                     )
                     .await;
+                    if let Some(public) = &asked.public {
+                        me.show(
+                            public,
+                            &"Not carried out: connecting GitHub did not finish.".into(),
+                        )
+                        .await;
+                    }
                 }
             }
         });
-        Acted::Connecting(format!(
-            "I asked you, and only you, to connect GitHub. Once you have, I {} in your name.",
-            what(request)
-        ))
+        Acted::Connecting
     }
 
     /// Carries a request out as the person. The line for the thread, or why
@@ -454,17 +567,18 @@ impl People {
             Request::Accept { workload: w } => {
                 let w = workload(w)?;
                 tenir_api::actions::accept(&record, &login, &w).map_err(refused)?;
-                let team: Vec<String> = tenir_api::actions::charter(&record)
-                    .map_err(refused)?
+                let charter = tenir_api::actions::charter(&record).map_err(refused)?;
+                let team: Vec<String> = charter
                     .people
                     .teams
                     .get(&w.team)
                     .map(|m| m.iter().map(ToString::to_string).collect())
                     .unwrap_or_default();
-                let number = self.hands.accept(token, &w, &team).await?;
+                let bot = charter.bot.to_string();
+                let number = self.hands.accept(token, &w, &team, &bot).await?;
                 return Ok(format!("{login} accepted {w}: #{number} merged.").into());
             }
-            Request::Run { .. } | Request::Approve { .. } => {
+            Request::Run { .. } | Request::Approve { .. } | Request::Amend { .. } => {
                 return Err("That is not done in a person's name.".into());
             }
         };
@@ -513,7 +627,14 @@ impl ActsForPeople for People {
         taken: Taken<'a>,
     ) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send + 'a>> {
         Box::pin(async move {
+            let public = taken.at.map(|at| Public {
+                at: at.clone(),
+                head: taken.head.map(str::to_owned),
+                expect: taken.expect.to_owned(),
+            });
             // A mention is answered in its thread, which its author reads.
+            // While they connect, and when they were told why not, the
+            // request's own message already says so.
             match self
                 .act_for(
                     taken.user,
@@ -521,12 +642,12 @@ impl ActsForPeople for People {
                     taken.thread,
                     Some(taken.thread),
                     taken.request,
+                    public,
                 )
                 .await
             {
                 Acted::Done(reply) => Some(reply),
-                Acted::Connecting(line) => Some(line.into()),
-                Acted::Told => None,
+                Acted::Connecting | Acted::Told => None,
             }
         })
     }
@@ -575,7 +696,7 @@ impl Clicks for People {
             // Only what was done is said in the thread: the code to connect
             // went to the person who clicked.
             if let Acted::Done(line) = self
-                .act_for(&click.user, &click.channel, &thread, alone, &request)
+                .act_for(&click.user, &click.channel, &thread, alone, &request, None)
                 .await
             {
                 self.say(&click.channel, &thread, &line).await;
@@ -634,7 +755,13 @@ mod tests {
                 Ok(())
             })
         }
-        fn accept<'a>(&'a self, _: &'a str, _: &'a WorkloadRef, _: &'a [String]) -> Done<'a, u64> {
+        fn accept<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a WorkloadRef,
+            _: &'a [String],
+            _: &'a str,
+        ) -> Done<'a, u64> {
             Box::pin(async { Ok(41) })
         }
     }
@@ -649,7 +776,7 @@ mod tests {
 
     async fn world(login: &str) -> World {
         let slack = MockServer::start().await;
-        for method in ["/chat.postMessage", "/chat.postEphemeral"] {
+        for method in ["/chat.postMessage", "/chat.postEphemeral", "/chat.update"] {
             Mock::given(path(method))
                 .respond_with(
                     ResponseTemplate::new(200)
@@ -856,6 +983,130 @@ mod tests {
                 "I answer 20261120-growth-memory: raise-allocation as you, and not answer 20261120-growth-memory: keep-limit"
             ),
             "{told:?}"
+        );
+    }
+
+    /// A declaration asked for in a thread, whose own message is `at`.
+    fn declared<'a>(request: &'a Request, at: &'a Posted, listing: &'a Listing) -> Taken<'a> {
+        Taken {
+            channel: "C1",
+            thread: "1700000000.000100",
+            user: "U7",
+            request,
+            act_for_people: true,
+            at: Some(at),
+            head: Some("A declaration, as asked."),
+            expect: "",
+            listing,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mention_s_request_shows_the_connect_line_in_its_message_and_follows_it() {
+        let w = world("alice").await;
+        // GitHub is first asked whether the person connected a second after
+        // the code was given: both requests are in by then.
+        Mock::given(path("/login/device/code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "device_code": "dev", "user_code": "WDJB-MJHT", "verification_uri": "https://github.com/login/device", "interval": 1,
+            })))
+            .with_priority(1)
+            .mount(&w.github)
+            .await;
+        let listing = listing(true);
+        let first = Request::Declare {
+            image: "ghcr.io/acme/probe:1".into(),
+            team: "growth".into(),
+            name: "probe-a".into(),
+        };
+        let second = Request::Declare {
+            image: "ghcr.io/acme/probe:1".into(),
+            team: "growth".into(),
+            name: "probe-b".into(),
+        };
+        let first_at = Posted {
+            channel: "C1".into(),
+            ts: "1700000000.000500".into(),
+        };
+        let second_at = Posted {
+            channel: "C1".into(),
+            ts: "1700000000.000600".into(),
+        };
+        // While they connect, the request's own message says so, and the
+        // mention draws nothing more.
+        assert_eq!(
+            w.people.act(declared(&first, &first_at, &listing)).await,
+            None
+        );
+        assert_eq!(
+            w.people.act(declared(&second, &second_at, &listing)).await,
+            None
+        );
+        settle(&w.hands, 1).await;
+        for _ in 0..100 {
+            if said(&w.slack).await.iter().any(|(_, b)| {
+                b["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("opened #40")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let changes: Vec<(String, String)> = said(&w.slack)
+            .await
+            .into_iter()
+            .filter(|(p, _)| p == "/chat.update")
+            .map(|(_, b)| {
+                (
+                    b["ts"].as_str().unwrap().to_owned(),
+                    b["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        let of = |ts: &str| -> Vec<&str> {
+            changes
+                .iter()
+                .filter(|(at, _)| at == ts)
+                .map(|(_, text)| text.as_str())
+                .collect()
+        };
+        assert_eq!(
+            of("1700000000.000500"),
+            [
+                "A declaration, as asked.\nI asked you, and only you, to connect GitHub. Once you have, I declare ghcr.io/acme/probe:1 as growth/probe-a in your name.",
+                "A declaration, as asked.\nYou asked for something else after this. Once you have connected GitHub, I do that instead.",
+            ],
+            "{changes:#?}"
+        );
+        let second_said = of("1700000000.000600");
+        assert_eq!(
+            second_said.first().copied(),
+            Some(
+                "A declaration, as asked.\nI asked you, and only you, to connect GitHub. Once you have, I declare ghcr.io/acme/probe:1 as growth/probe-b in your name."
+            ),
+            "{changes:#?}"
+        );
+        assert!(
+            second_said
+                .last()
+                .unwrap()
+                .starts_with("A declaration, as asked.\nalice opened #40, Declare growth/probe-b."),
+            "{changes:#?}"
+        );
+        // Only the request made last was carried out, and nothing was posted
+        // in the thread: its end did not come late.
+        let done = w.hands.done.lock().unwrap().clone();
+        assert!(
+            done[0].starts_with("open Declare growth/probe-b"),
+            "{done:?}"
+        );
+        assert!(
+            said(&w.slack)
+                .await
+                .iter()
+                .all(|(p, _)| p != "/chat.postMessage")
         );
     }
 

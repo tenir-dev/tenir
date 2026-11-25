@@ -15,11 +15,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use tenir_chat::Request;
+use tenir_chat::{Request, words};
 
-use crate::api::{Post, Slack};
+use crate::api::{Post, Posted, Refused, Slack};
 use crate::keeper::{Keeper, KeeperError, Prepare};
-use crate::ledger::{Follow, Followed, Ledger};
+use crate::ledger::{Follow, Followed, Ledger, Shown};
 use crate::mention::{Asks, Taken};
 use crate::messages::{self, Reply};
 
@@ -27,12 +27,17 @@ use crate::messages::{self, Reply};
 const RUN_FOR: i64 = 6 * 60 * 60;
 /// How long a pull request is followed, in seconds.
 const CHANGE_FOR: i64 = 14 * 24 * 60 * 60;
+/// How long after a request its end is late, in seconds: a late end is
+/// said again as a line of its own, so that the person who asked hears it.
+/// Slack tells nobody of a message that changes.
+pub const LATE: i64 = 10 * 60;
 
 /// Carries out in a person's name what needs it. Where the charter lets
 /// Slack act for people, the Slack process has one.
 pub trait ActsForPeople: Send + Sync {
-    /// The reply for the thread, or nothing when the person alone was told
-    /// why not.
+    /// The reply for the thread, or nothing when the request's own message
+    /// already says how it goes: the person connects GitHub, or was told
+    /// alone why not.
     fn act<'a>(
         &'a self,
         taken: Taken<'a>,
@@ -48,13 +53,19 @@ pub struct Desk {
 }
 
 impl Desk {
-    fn follow(&self, taken: &Taken<'_>, what: Followed, last: &str) {
+    fn follow(&self, taken: &Taken<'_>, what: Followed, last: &str, address: Option<String>) {
         let follow = Follow {
             channel: taken.channel.to_owned(),
             thread: taken.thread.to_owned(),
             what,
             last: last.to_owned(),
             since: jiff::Timestamp::now().to_string(),
+            message: taken.at.map(|at| Shown {
+                ts: at.ts.clone(),
+                head: taken.head.map(str::to_owned),
+                expect: taken.expect.to_owned(),
+                address,
+            }),
         };
         self.inbox
             .lock()
@@ -67,6 +78,7 @@ impl Desk {
         match taken.request {
             Request::Run { workload } => match self.keeper.start_run(workload).await {
                 Ok(job) => {
+                    note!("started the run {job} of {workload} for {}", taken.user);
                     self.follow(
                         &taken,
                         Followed::Run {
@@ -74,12 +86,38 @@ impl Desk {
                             job: job.clone(),
                         },
                         "started",
+                        None,
                     );
-                    format!("I started the run {job} of {workload}. I say here how it ends.").into()
+                    format!("I started the run {job}. I say here how it ends.").into()
                 }
-                Err(KeeperError::Refused(why)) => format!("I did not start a run: {why}").into(),
-                Err(e) => format!("I could not start a run: {e}").into(),
+                Err(KeeperError::Refused(why)) => {
+                    note!("the keeper did not start a run of {workload}: {why}");
+                    format!("I did not start a run: {why}").into()
+                }
+                Err(e) => {
+                    note!("could not start a run of {workload}: {e}");
+                    format!("I could not start a run: {e}").into()
+                }
             },
+            // Nobody's name makes a change to the charter Tenir's to make:
+            // code says so, who can, and where the open decision is.
+            Request::Amend { what, workload } => {
+                let decision = workload.as_deref().and_then(|w| {
+                    taken
+                        .listing
+                        .matters
+                        .iter()
+                        .filter(|m| m.workload.as_deref() == Some(w))
+                        .find(|m| m.asked.as_ref().is_some_and(tenir_chat::Asked::is_open))
+                        .and_then(|m| m.link.clone())
+                });
+                note!("refused {} a change to the charter", taken.user);
+                let text = words::cannot_amend(what);
+                match decision {
+                    Some(link) => Reply::to(text, "Open the decision", link),
+                    None => text.into(),
+                }
+            }
             Request::NewVersion { .. } | Request::Retire { .. } if !in_their_name => {
                 let asked = Prepare {
                     request: taken.request.clone(),
@@ -88,6 +126,17 @@ impl Desk {
                 };
                 match self.keeper.prepare(&asked).await {
                     Ok(prepared) => {
+                        note!(
+                            "{} #{}, {}, for {}",
+                            if prepared.updated {
+                                "updated"
+                            } else {
+                                "opened"
+                            },
+                            prepared.number,
+                            prepared.title,
+                            taken.user
+                        );
                         self.follow(
                             &taken,
                             Followed::Change {
@@ -95,6 +144,7 @@ impl Desk {
                                 title: prepared.title.clone(),
                             },
                             "opened",
+                            prepared.url.clone(),
                         );
                         let text = if prepared.updated {
                             format!(
@@ -103,7 +153,7 @@ impl Desk {
                             )
                         } else {
                             format!(
-                                "I opened #{}, {}. The gate judges it, and a person the charter names approves it on GitHub. I say here how it goes.",
+                                "I opened #{}, {}. The gate judges it. I say here how it goes.",
                                 prepared.number, prepared.title
                             )
                         };
@@ -112,8 +162,14 @@ impl Desk {
                             None => text.into(),
                         }
                     }
-                    Err(KeeperError::Refused(why)) => format!("I did not prepare it: {why}").into(),
-                    Err(e) => format!("I could not prepare it: {e}").into(),
+                    Err(KeeperError::Refused(why)) => {
+                        note!("the keeper did not prepare a change: {why}");
+                        format!("I did not prepare it: {why}").into()
+                    }
+                    Err(e) => {
+                        note!("could not prepare a change: {e}");
+                        format!("I could not prepare it: {e}").into()
+                    }
                 }
             }
             _ if in_their_name => match &self.people {
@@ -148,9 +204,10 @@ fn by_hand(request: &Request) -> String {
         Request::Release => {
             "Releasing Tenir is for ops, in their own name. Run: tenir release".to_owned()
         }
-        Request::Run { .. } | Request::NewVersion { .. } | Request::Retire { .. } => {
-            unreachable_line()
-        }
+        Request::Run { .. }
+        | Request::NewVersion { .. }
+        | Request::Retire { .. }
+        | Request::Amend { .. } => unreachable_line(),
     };
     format!("{instead}\nOps have not let Slack act in a person's name on this cluster.")
 }
@@ -161,8 +218,10 @@ impl Asks for Desk {
     }
 }
 
-/// Files new follows, then reports in each thread what changed since the
-/// last round. What ended, or has been followed long enough, is dropped.
+/// Reports in each thread what changed since the last round, then files
+/// the new follows, which the next round looks at: by then the request's
+/// own message says it started, and a quick end cannot be drawn before it.
+/// What ended, or has been followed long enough, is dropped.
 pub async fn follow_round(
     slack: &Slack,
     keeper: &Keeper,
@@ -175,7 +234,6 @@ pub async fn follow_round(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
-    ledger.follows.extend(new);
     let mut kept = Vec::new();
     for mut follow in std::mem::take(&mut ledger.follows) {
         let age = follow
@@ -185,13 +243,21 @@ pub async fn follow_round(
         let (said, over) = match &follow.what {
             Followed::Run { workload, job } => match keeper.runs(workload).await {
                 Ok(runs) => match runs.iter().find(|r| &r.job == job) {
-                    Some(run) if run.state == "succeeded" || run.state == "failed" => (
-                        Some((
-                            run.state.clone(),
-                            format!("The run {job} of {workload} {}.", run.state),
-                        )),
-                        true,
-                    ),
+                    Some(run) if run.state == "succeeded" || run.state == "failed" => {
+                        let code = run
+                            .result
+                            .as_ref()
+                            .and_then(|r| r.exit_code)
+                            .filter(|_| run.state == "failed")
+                            .map_or(String::new(), |code| format!(": exit code {code}"));
+                        (
+                            Some((
+                                run.state.clone(),
+                                format!("The run {job} of {workload} {}{code}.", run.state),
+                            )),
+                            true,
+                        )
+                    }
                     Some(run) if run.state == "waiting" && follow.last != "waiting" => (
                         Some((
                             "waiting".into(),
@@ -238,28 +304,65 @@ pub async fn follow_round(
             },
         };
         if let Some((stage, line)) = said {
-            let message = messages::line(&line);
-            let posted = slack
-                .post(&Post {
-                    channel: &follow.channel,
-                    text: &message.text,
-                    blocks: Some(&message.blocks),
-                    thread: Some(&follow.thread),
-                    ..Post::default()
-                })
-                .await;
-            if posted.is_err() {
+            // An end that comes late is said again as a line, so that the
+            // person who asked hears it.
+            let late = over && age > LATE;
+            if !stage_said(slack, &follow, &line, late).await {
                 // Said again at the next round.
                 kept.push(follow);
                 continue;
             }
+            note!(
+                "said in {}, thread {}: {line}",
+                follow.channel,
+                follow.thread
+            );
             follow.last = stage;
         }
         if !over {
             kept.push(follow);
         }
     }
+    kept.extend(new);
     ledger.follows = kept;
+}
+
+/// Says a stage of what is followed: in the request's own message, changed
+/// in place, and also as a line in the thread when `late`; or as a line,
+/// for a request without its own message. Whether it was said.
+async fn stage_said(slack: &Slack, follow: &Follow, line: &str, late: bool) -> bool {
+    let reply = match follow.message.as_ref().and_then(|m| m.address.as_deref()) {
+        Some(address) => Reply::to(line, "Open on GitHub", address),
+        None => Reply::from(line),
+    };
+    if let Some(shown) = &follow.message {
+        let message = messages::request(shown.head.as_deref(), &shown.expect, &reply);
+        let at = Posted {
+            channel: follow.channel.clone(),
+            ts: shown.ts.clone(),
+        };
+        match slack
+            .change(&at, &message.text, Some(&message.blocks))
+            .await
+        {
+            Ok(()) if !late => return true,
+            Ok(()) => {}
+            // Someone deleted it: the stage is said as a line instead.
+            Err(Refused::MessageGone) => {}
+            Err(_) => return false,
+        }
+    }
+    let message = messages::reply(&reply);
+    slack
+        .post(&Post {
+            channel: &follow.channel,
+            text: &message.text,
+            blocks: Some(&message.blocks),
+            thread: Some(&follow.thread),
+            ..Post::default()
+        })
+        .await
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -267,6 +370,7 @@ mod tests {
     use super::*;
     use crate::api::Token;
     use serde_json::{Value, json};
+    use tenir_chat::{Asked, Choice, Listing, Matter, MatterKind};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -277,6 +381,24 @@ mod tests {
             user: "U7",
             request,
             act_for_people: act,
+            at: None,
+            head: None,
+            expect: "",
+            listing: &NO_LISTING,
+        }
+    }
+
+    static NO_LISTING: std::sync::LazyLock<Listing> = std::sync::LazyLock::new(Listing::default);
+
+    /// A request asked for in a thread, whose own message is the one at
+    /// `at`.
+    fn in_its_message<'a>(request: &'a Request, at: &'a Posted, listing: &'a Listing) -> Taken<'a> {
+        Taken {
+            at: Some(at),
+            head: Some("One run of growth/release-notes, as asked."),
+            expect: "The decision is still open, so I expect the same failure.",
+            listing,
+            ..taken(request, false)
         }
     }
 
@@ -306,8 +428,7 @@ mod tests {
         let said = desk.take(taken(&request, false)).await;
         assert_eq!(
             said,
-            "I started the run release-notes-manual-1 of growth/release-notes. I say here how it ends."
-                .into()
+            "I started the run release-notes-manual-1. I say here how it ends.".into()
         );
 
         let slack_server = MockServer::start().await;
@@ -338,7 +459,11 @@ mod tests {
         let mut ledger = Ledger::default();
         let now = jiff::Timestamp::now();
         follow_round(&slack, &desk.keeper, &desk.inbox, &mut ledger, now).await;
-        assert_eq!(ledger.follows.len(), 1, "still running");
+        assert_eq!(
+            ledger.follows.len(),
+            1,
+            "filed, and looked at from the next round"
+        );
         let saved: Ledger = serde_json::from_str(&serde_json::to_string(&ledger).unwrap()).unwrap();
         let mut after_restart = saved;
         follow_round(&slack, &desk.keeper, &desk.inbox, &mut after_restart, now).await;
@@ -357,6 +482,208 @@ mod tests {
             "The run release-notes-manual-1 of growth/release-notes succeeded."
         );
         assert_eq!(posts[0]["thread_ts"], "1700000000.000100");
+    }
+
+    /// A stand-in for Slack that takes every post and every change.
+    async fn slack_standin() -> (MockServer, Slack) {
+        let server = MockServer::start().await;
+        for call in ["/chat.postMessage", "/chat.update"] {
+            Mock::given(path(call))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "ok": true, "channel": "C1", "ts": "3" })),
+                )
+                .mount(&server)
+                .await;
+        }
+        let slack = Slack::new(reqwest::Client::new(), Token::new("xoxb"), None).at(&server.uri());
+        (server, slack)
+    }
+
+    async fn sent(server: &MockServer) -> Vec<(String, Value)> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r.url.path().trim_start_matches('/').to_owned(),
+                    serde_json::from_slice(&r.body).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    async fn a_run_that_fails(keeper: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/runs/growth/release-notes"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_json(json!({ "job": "release-notes-manual-1" })),
+            )
+            .mount(keeper)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/runs/growth/release-notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "job": "release-notes-manual-1", "state": "running" },
+            ])))
+            .up_to_n_times(1)
+            .mount(keeper)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/runs/growth/release-notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "job": "release-notes-manual-1", "state": "failed", "result": { "exitCode": 1 } },
+            ])))
+            .mount(keeper)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_run_asked_for_in_a_thread_is_one_message_that_says_how_it_ends_in_place() {
+        let keeper = MockServer::start().await;
+        a_run_that_fails(&keeper).await;
+        let desk = desk(&keeper);
+        let request = Request::Run {
+            workload: "growth/release-notes".into(),
+        };
+        let at = Posted {
+            channel: "C1".into(),
+            ts: "1700000000.000200".into(),
+        };
+        let listing = Listing::default();
+        desk.take(in_its_message(&request, &at, &listing)).await;
+        let (server, slack) = slack_standin().await;
+        let mut ledger = Ledger::default();
+        for _ in 0..3 {
+            follow_round(
+                &slack,
+                &desk.keeper,
+                &desk.inbox,
+                &mut ledger,
+                jiff::Timestamp::now(),
+            )
+            .await;
+        }
+        let sent = sent(&server).await;
+        assert!(
+            sent.iter().all(|(m, _)| m == "chat.update"),
+            "no new line: {sent:#?}"
+        );
+        let [(_, change)] = sent.as_slice() else {
+            panic!("its end, changed in place once: {sent:#?}");
+        };
+        assert_eq!(change["ts"], "1700000000.000200");
+        assert_eq!(
+            change["text"],
+            "One run of growth/release-notes, as asked.\nThe decision is still open, so I expect the same failure.\nThe run release-notes-manual-1 of growth/release-notes failed: exit code 1."
+        );
+        assert!(ledger.follows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_end_that_comes_late_is_also_said_as_a_line() {
+        let keeper = MockServer::start().await;
+        a_run_that_fails(&keeper).await;
+        let desk = desk(&keeper);
+        let request = Request::Run {
+            workload: "growth/release-notes".into(),
+        };
+        let at = Posted {
+            channel: "C1".into(),
+            ts: "1700000000.000200".into(),
+        };
+        let listing = Listing::default();
+        desk.take(in_its_message(&request, &at, &listing)).await;
+        let (server, slack) = slack_standin().await;
+        let mut ledger = Ledger::default();
+        let now = jiff::Timestamp::now();
+        // The first round files the follow, the second finds it running.
+        follow_round(&slack, &desk.keeper, &desk.inbox, &mut ledger, now).await;
+        follow_round(&slack, &desk.keeper, &desk.inbox, &mut ledger, now).await;
+        // Its end comes more than ten minutes after it was asked for.
+        let later = now + jiff::SignedDuration::from_secs(LATE + 60);
+        follow_round(&slack, &desk.keeper, &desk.inbox, &mut ledger, later).await;
+        let sent = sent(&server).await;
+        let methods: Vec<&str> = sent.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["chat.update", "chat.postMessage"], "{sent:#?}");
+        assert_eq!(
+            sent[1].1["text"],
+            "The run release-notes-manual-1 of growth/release-notes failed: exit code 1."
+        );
+        assert_eq!(sent[1].1["thread_ts"], "1700000000.000100");
+    }
+
+    fn with_an_open_decision() -> Listing {
+        Listing {
+            cluster: "lab".into(),
+            channels: vec!["C1".into()],
+            act_for_people: false,
+            matters: vec![Matter {
+                key: "unmet/growth/nosy/first".into(),
+                kind: MatterKind::Unmet,
+                cluster: "lab".into(),
+                workload: Some("growth/nosy".into()),
+                since: "2026-11-24T11:38:00Z".into(),
+                what: "Its run nosy-qhxlg: it exited with 1.".into(),
+                likely_cause: None,
+                doing: None,
+                meanwhile: None,
+                asked: Some(Asked {
+                    id: "20261124t113910-growth-nosy-reach".into(),
+                    owner: "ops".into(),
+                    question: "nosy calls example.com, which growth's reach does not list.".into(),
+                    options: vec![Choice {
+                        id: "refuse".into(),
+                        summary: "Keep the reach as it is.".into(),
+                        cost: "Its runs keep failing if they still call example.com.".into(),
+                    }],
+                    given: None,
+                    withdrawn: None,
+                }),
+                waiting: None,
+                link: Some(
+                    "https://github.com/acme/record/blob/main/decisions/20261124t113910-growth-nosy-reach.yaml"
+                        .into(),
+                ),
+                ended: None,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_to_the_charter_is_refused_in_code_s_words_with_the_way_to_its_decision() {
+        let keeper = MockServer::start().await;
+        let desk = desk(&keeper);
+        let amend = Request::Amend {
+            what: "growth's reach".into(),
+            workload: Some("growth/nosy".into()),
+        };
+        let listing = with_an_open_decision();
+        // Whoever asks, and with the switch on or off.
+        for act in [false, true] {
+            let said = desk
+                .take(Taken {
+                    listing: &listing,
+                    ..taken(&amend, act)
+                })
+                .await;
+            assert_eq!(
+                said,
+                Reply::to(
+                    "I cannot change growth's reach: it is in the charter, which only ops change. Until they do, growth's reach stays as it is.",
+                    "Open the decision",
+                    "https://github.com/acme/record/blob/main/decisions/20261124t113910-growth-nosy-reach.yaml",
+                )
+            );
+        }
+        // Without an open decision, the words stand alone.
+        let said = desk.take(taken(&amend, false)).await;
+        assert_eq!(said.to, None);
+        assert!(keeper.received_requests().await.unwrap().is_empty());
+        assert!(desk.inbox.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -444,7 +771,9 @@ mod tests {
         let slack =
             Slack::new(reqwest::Client::new(), Token::new("xoxb"), None).at(&slack_server.uri());
         let mut ledger = Ledger::default();
-        for _ in 0..4 {
+        // The first round files the follow; the four after it read its
+        // four stages.
+        for _ in 0..5 {
             follow_round(
                 &slack,
                 &desk.keeper,

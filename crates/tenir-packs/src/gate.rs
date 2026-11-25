@@ -21,6 +21,9 @@ use crate::render::{ArgoCd, check_change_reverting};
 pub struct Asked<'a> {
     /// The login of the change's author.
     pub actor: &'a str,
+    /// The logins that pushed to it, or `None` when the Git host cannot
+    /// say, as for a pull request from a fork.
+    pub pushers: Option<&'a [String]>,
     /// The logins that approved its head.
     pub approvals: &'a [String],
     /// The moment it is judged at.
@@ -77,6 +80,7 @@ pub fn judge(
         },
         Request {
             actor: asked.actor,
+            pushers: asked.pushers,
             approvals: asked.approvals,
             rendered,
             now: asked.now,

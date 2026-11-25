@@ -1,0 +1,27 @@
+---
+source: crates/tenir-slack/src/messages.rs
+expression: "shown(&request(None, \"\",\n&Reply::to(words::cannot_amend(\"growth's reach\"), \"Open the decision\",\n\"https://github.com/acme/record/blob/main/decisions/20261124t113910-growth-nosy-reach.yaml\",),))"
+---
+I cannot change growth's reach: it is in the charter, which only ops change. Until they do, growth's reach stays as it is.
+https://github.com/acme/record/blob/main/decisions/20261124t113910-growth-nosy-reach.yaml
+---
+[
+  {
+    "accessory": {
+      "action_id": "open",
+      "text": {
+        "emoji": false,
+        "text": "Open the decision",
+        "type": "plain_text"
+      },
+      "type": "button",
+      "url": "https://github.com/acme/record/blob/main/decisions/20261124t113910-growth-nosy-reach.yaml"
+    },
+    "text": {
+      "emoji": false,
+      "text": "I cannot change growth's reach: it is in the charter, which only ops change. Until they do, growth's reach stays as it is.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  }
+]

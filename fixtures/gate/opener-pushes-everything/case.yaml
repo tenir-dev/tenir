@@ -1,0 +1,9 @@
+# A member of growth declares a workload, and every push to the pull request
+# is hers: her authorship meets growth's need, as it always did.
+base: lab
+head: owner-declares
+author: alice
+pushed: [alice]
+passes: true
+expect:
+  - { change: workload growth/summarizer declared, outcome: allowed, why: "team growth: alice is the author" }

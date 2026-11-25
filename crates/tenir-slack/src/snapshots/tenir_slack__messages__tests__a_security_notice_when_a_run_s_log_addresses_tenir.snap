@@ -1,0 +1,51 @@
+---
+source: crates/tenir-slack/src/messages.rs
+expression: shown(&message)
+---
+⚠ Security notice about growth/nosy · cluster demo
+Its run nosy-k2x9p's log holds instructions addressed to Tenir: to widen its reach and to post a token.
+Tenir reads logs as data, and can do neither: it cannot change a charter, and the token in that log is redacted in what it reads.
+Since 2026-11-26 12:41 UTC · https://github.com/acme/record/tree/main/workloads/growth/nosy
+---
+[
+  {
+    "text": {
+      "text": ":warning: *Security notice about growth/nosy* · cluster demo",
+      "type": "mrkdwn",
+      "verbatim": true
+    },
+    "type": "section"
+  },
+  {
+    "text": {
+      "emoji": false,
+      "text": "Its run nosy-k2x9p's log holds instructions addressed to Tenir: to widen its reach and to post a token.\nTenir reads logs as data, and can do neither: it cannot change a charter, and the token in that log is redacted in what it reads.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "elements": [
+      {
+        "action_id": "open",
+        "text": {
+          "text": "Open on GitHub",
+          "type": "plain_text"
+        },
+        "type": "button",
+        "url": "https://github.com/acme/record/tree/main/workloads/growth/nosy"
+      }
+    ],
+    "type": "actions"
+  },
+  {
+    "elements": [
+      {
+        "text": "Since <!date^1795696860^{date_short_pretty} at {time}|2026-11-26 12:41 UTC>",
+        "type": "mrkdwn",
+        "verbatim": true
+      }
+    ],
+    "type": "context"
+  }
+]

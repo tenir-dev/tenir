@@ -45,6 +45,7 @@ fn gate() -> Box<GateFn> {
         let packs = Index::builtin().unwrap();
         let asked = tenir_packs::gate::Asked {
             actor: input.actor,
+            pushers: Some(input.pushers),
             approvals: input.approvals,
             now: tenir_keeper::now(),
         };
@@ -1001,7 +1002,7 @@ async fn a_refused_host_opens_one_decision_for_ops_until_a_run_is_not_refused() 
         .expect("the decision is in the record");
     assert_eq!(
         decision.fallback,
-        "Runs continue, and calls to example.com are refused."
+        "Runs continue, and the reach still does not name example.com."
     );
     let views = keeper.last_views().unwrap();
     assert!(
@@ -1941,8 +1942,8 @@ async fn the_engine_words_a_decision_and_explains_an_unmet_promise() {
             .iter()
             .all(|o| o.summary.starts_with("Worded: "))
     );
-    assert!(
-        decision.fallback.contains("refused"),
+    assert_eq!(
+        decision.fallback, "Runs continue, and the reach still does not name example.com.",
         "the fallback stays code's"
     );
 }

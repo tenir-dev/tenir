@@ -454,6 +454,7 @@ async fn keeper_through_a_build(files: &Files) -> (usize, usize) {
             && (!installed || deployment.is_none())
         {
             let approvals = ["avery".to_owned()];
+            let pushers = ["tenir[bot]".to_owned()];
             let report = tenir_charter::verdict(
                 tenir_charter::Revision {
                     snapshot: &record,
@@ -465,6 +466,7 @@ async fn keeper_through_a_build(files: &Files) -> (usize, usize) {
                 },
                 tenir_charter::Request {
                     actor: "tenir[bot]",
+                    pushers: Some(&pushers),
                     approvals: &approvals,
                     rendered: true,
                     now: now(),
