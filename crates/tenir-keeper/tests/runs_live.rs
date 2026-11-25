@@ -179,12 +179,16 @@ async fn a_run_through_the_keeper_is_a_run_from_kubectl() {
     let writer = Writer::from_kubeconfig(kube, Some(&context), Scope::tenir())
         .await
         .unwrap();
+    // The keeper's last tick read the record: nothing holds the run back.
+    let shared = tenir_keeper::state::Shared::new("lab");
+    shared.record_snapshot(Arc::new(record.clone())).await;
     let app = runs_router(
         Arc::new(ClusterRuns {
             reader: reader.clone(),
             writer,
         }),
         tenir_keeper::callers::Callers::default(),
+        shared,
     );
 
     let (status, body) = call(&app, "POST").await;

@@ -271,7 +271,7 @@ Each item below is true of the code today.
 ### Availability
 
 - **One waiting change stops the rest.** While one of Tenir's changes waits for its gate or an approval, the keeper places, proves and repairs nothing else. It still drafts declarations, checks runs and tells crews. A slow approval delays every repair.
-- **A hold stops Tenir, not the work.** Scheduled runs go on while the charter is held, and Argo CD puts back a CronJob that someone suspends by hand. A workload's scheduled runs stop when its team retires it, or when a decision about it is answered with `pause`, once Tenir's change for it has merged. A run started by hand, through `tenir run`, the keeper's endpoint, Slack or the console, is not refused while the charter is held or the workload is paused.
+- **A hold stops Tenir, not the work.** Scheduled runs go on while the charter is held, and Argo CD puts back a CronJob that someone suspends by hand. A workload's scheduled runs stop when its team retires it, or when a decision about it is answered with `pause`, once Tenir's change for it has merged. A run that someone asks for, through `tenir run`, Slack, the console or the keeper's endpoint, does not start while the charter is held or the workload is paused, as the keeper's last tick read the record. A run started some other way does: a Job that someone with rights in the runs namespace makes from the CronJob is not Tenir's to refuse.
 
 ### Not yet proven
 
