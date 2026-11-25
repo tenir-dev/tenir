@@ -31,7 +31,7 @@
 //!
 //! 1. `desktop`: on this machine's browser, the person signs in, reads the
 //!    home page, asks why nosy waits, starts a run of echo, and has Tenir
-//!    prepare a new image of echo.
+//!    prepare a new image of echo, which the scenario builds and names.
 //! 2. `own-name`: ops let people act in their own name, and the console
 //!    restarts. The person signs in again and holds Tenir in their own
 //!    name: a pull request in the record repository on GitHub, which they
@@ -406,8 +406,14 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         None
     };
 
-    // 1. On a desktop.
+    // 1. On a desktop. The new image of echo is made for the person too,
+    // who has no image of their own to give.
     let desktop = work.join("desktop");
+    let next = image_from(
+        "echo-live",
+        &echo_image,
+        "LABEL dev.tenir.suite=console-live",
+    )?;
     if let Some(browser) = browser.as_mut() {
         sign_in(browser).await?;
         let home = browser.text().await?;
@@ -421,11 +427,6 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         tab_to(browser, "Run now").await?;
         browser.press("Enter", false).await?;
         until_text(browser, "Sent. The run ").await?;
-        let next = image_from(
-            "echo-live",
-            &echo_image,
-            "LABEL dev.tenir.suite=console-live",
-        )?;
         browser
             .open(&format!("{ADDRESS}/workloads/growth/echo"))
             .await?;
@@ -445,7 +446,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         &format!(
             "On this machine's browser, open {ADDRESS} and sign in with GitHub. Read the home page, \
              ask Tenir why nosy waits, start a run of echo from echo's page or from the answer, and \
-             have Tenir prepare a new image of echo."
+             have Tenir prepare a new image of echo: under Change its image, give it {next}."
         ),
     )
     .await?;
