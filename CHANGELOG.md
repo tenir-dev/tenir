@@ -33,6 +33,7 @@ A record from 0.5 needs no change: the charter's `console` entry is new and opti
 - The keeper's memory limit is 2 GiB, and its request 256 MiB. Before, its limit was 512 MiB, and a keeper on a cluster was OOMKilled while it drafted a declaration and again after the worker pool's step. The first time a keeper drafts a declaration from an image it has read, its secret filter compiles its rules, and its memory peaks there near 570 MiB. Through the platform's build after it, the keeper stays under 100 MiB.
 - The keeper adds no commit to a pull request that already holds what it pushes. Before, a keeper that restarted halfway through a draft pushed the same files again as an empty "Update pull request" commit, and each one ran the gate again.
 - The secret filter compiles a rule's pattern the first time a text names one of the rule's keywords. Before, its first use compiled the patterns of all 216 rules, which took the keeper to about 570 MiB while it drafted a declaration. Filtering a typical draft's evidence, which names 6 of the rules, now peaks at 57 MiB. A text that names every rule's keywords still compiles them all.
+- When GitHub refuses a call, Tenir says what GitHub answered: its status, its message and the details it lists, such as "GitHub answered 403 Forbidden: Resource not accessible by integration". Before, it said only "GitHub", so the console's "Nothing was opened: GitHub" gave a person who acted in their own name no reason, and Slack, the CLI and the keeper's log said no more.
 
 ## [0.5.0] - 2026-11-24
 

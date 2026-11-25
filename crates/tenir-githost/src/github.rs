@@ -1024,8 +1024,34 @@ fn key(pem: &str) -> Result<RsaKeyPair, Error> {
     parsed.map_err(|e| Error::Host(format!("the app's private key: {e}")))
 }
 
-fn host(error: impl std::fmt::Display) -> Error {
-    Error::Host(error.to_string())
+/// A call to GitHub that failed, in words. Octocrab names an answer of
+/// GitHub's own only "GitHub", so its status, its message and the details
+/// it lists are added here: they say why nothing was done.
+fn host(error: octocrab::Error) -> Error {
+    Error::Host(said(&error))
+}
+
+fn said(error: &octocrab::Error) -> String {
+    let octocrab::Error::GitHub { source, .. } = error else {
+        return error.to_string();
+    };
+    let mut words = format!("GitHub answered {}", source.status_code);
+    let message = source.message.trim();
+    if !message.is_empty() {
+        words.push_str(": ");
+        words.push_str(message);
+    }
+    for detail in source.errors.iter().flatten() {
+        let text = detail
+            .get("message")
+            .or_else(|| detail.get("code"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) {
+            words.push_str("; ");
+            words.push_str(text);
+        }
+    }
+    words
 }
 
 #[cfg(test)]
