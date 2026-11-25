@@ -106,7 +106,7 @@ pub fn for_others(matters: &[&Matter]) -> Option<String> {
         return None;
     }
     let mut decisions: BTreeMap<String, usize> = BTreeMap::new();
-    let (mut changes, mut unmet, mut drafts) = (0, 0, 0);
+    let (mut changes, mut unmet, mut drafts, mut notices) = (0, 0, 0, 0);
     for matter in matters {
         match (matter.kind, matter.asked.as_ref().filter(|a| a.is_open())) {
             (MatterKind::Change, _) => changes += 1,
@@ -120,6 +120,7 @@ pub fn for_others(matters: &[&Matter]) -> Option<String> {
             }
             (MatterKind::Unmet, None) => unmet += 1,
             (MatterKind::Draft, None) => drafts += 1,
+            (MatterKind::Security, None) => notices += 1,
             (MatterKind::Decision, None) => {}
         }
     }
@@ -131,6 +132,12 @@ pub fn for_others(matters: &[&Matter]) -> Option<String> {
             "{count} {}, for {}",
             if count == 1 { "decision" } else { "decisions" },
             joined(&owners)
+        ));
+    }
+    if notices > 0 {
+        parts.push(format!(
+            "{notices} security {}",
+            if notices == 1 { "notice" } else { "notices" }
         ));
     }
     if changes > 0 {

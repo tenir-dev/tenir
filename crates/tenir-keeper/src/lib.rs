@@ -8,6 +8,7 @@
 //! the open pull request is on the Git host, so a restarted keeper picks up
 //! where the last one stopped.
 
+pub mod addressed;
 pub mod adopt;
 pub mod asked;
 pub mod ax_sync;
