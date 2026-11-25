@@ -64,6 +64,7 @@ pub fn gate() -> Box<GateFn> {
         };
         let asked = tenir_packs::gate::Asked {
             actor: input.actor,
+            pushers: Some(input.pushers),
             approvals: input.approvals,
             now: tenir_record::values::Timestamp::now(),
         };
@@ -222,6 +223,7 @@ mod tests {
             base: &Revision(base),
             head: &Revision(head),
             actor: "tenir[bot]",
+            pushers: &["tenir[bot]".to_owned()],
             approvals: &["avery".to_owned()],
             paths: &[],
         });

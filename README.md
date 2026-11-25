@@ -118,7 +118,7 @@ Rust is pinned in [`rust-toolchain.toml`](rust-toolchain.toml); `rustup` picks i
 | `tenir init` | Writes the starting files of a record repository: the charter, the gate's workflow, code owners. |
 | `tenir install` | Prints the manifests that start Tenir on a cluster. |
 | `tenir declare` | Declares an image as a team's workload, in a pull request in your name. |
-| `tenir accept` | Accepts a drafted workload: approves and merges its pull request in your name. |
+| `tenir accept` | Accepts a drafted workload: commits Tenir's draft to its pull request, then approves and merges it, in your name. |
 | `tenir status` | Shows the platform, or one workload's card, state, runs and decisions. |
 | `tenir run`, `tenir runs` | Starts a run on demand; lists a workload's recent runs. |
 | `tenir decide` | Answers a decision in your name. |

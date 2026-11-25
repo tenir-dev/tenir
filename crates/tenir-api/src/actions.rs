@@ -93,7 +93,7 @@ pub fn declare(
 /// The declaration itself, as `tenir declare --dry-run` shows it.
 pub fn declaration(image: &str, team: &Name, name: &Name) -> anyhow::Result<NewChange> {
     let text = format!(
-        "# Declared with tenir declare. Tenir drafts the rest of this file in this pull request.\nkind: Workload\nversion: v1alpha1\ntype: task\nteam: {team}\nimage: {image}\n"
+        "# Declared with tenir declare. Tenir drafts the rest of this file in its card on this pull request.\nkind: Workload\nversion: v1alpha1\ntype: task\nteam: {team}\nimage: {image}\n"
     );
     let workload: Workload = from_yaml(&text).map_err(|errors| {
         let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();

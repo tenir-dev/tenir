@@ -5,6 +5,7 @@
 //! the gate's result and the approvals on them, merging, comments. Two
 //! hosts: GitHub, and a local one for the suite.
 
+pub mod drafted;
 pub mod github;
 pub mod local;
 pub mod repo;
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tenir_record::RecordPath;
 
 /// A commit of the record repository, in full.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Revision(pub String);
 
 /// The files a change writes, by path; `None` deletes the file.

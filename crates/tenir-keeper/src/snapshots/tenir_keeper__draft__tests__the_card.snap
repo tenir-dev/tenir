@@ -1,6 +1,6 @@
 ---
 source: crates/tenir-keeper/src/draft.rs
-expression: "card(&Card\n{\n    workload: &workload, completed: &completed, found: &found, charter:\n    &charter, needs_ops: &needs,\n})"
+expression: written
 ---
 ```text
 release-notes · proposed
@@ -30,6 +30,46 @@ wrote the notes
 
 The model credential is not injected in the trial: the team's grant comes with the workload.
 
-Accept it with `tenir accept growth/release-notes`, change the file in this pull request, or close it.
+Accept it with `tenir accept growth/release-notes`: it commits the drafted files to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request yourself, or close it.
 
 <!-- tenir:declaration drafted -->
+
+<details>
+<summary>The drafted files, which <code>tenir accept</code> commits to this pull request in your name</summary>
+
+<!-- tenir:drafted-on 0123456789abcdef0123456789abcdef01234567 -->
+
+`workloads/growth/release-notes/workload.yaml`:
+
+<!-- tenir:drafted-file workloads/growth/release-notes/workload.yaml -->
+```yaml
+# Drafted by Tenir from a trial run. Change what you know better; what you write stays.
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: >-
+  ghcr.io/acme/release-notes-agent@sha256:9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c
+run:
+  schedule: 0 7 * * 1-5
+  finishWithin: 7m
+reach:
+  model: growth-openai
+  hosts:
+  - api.github.com
+  repositories:
+  - https://github.com/acme/app.git
+allocation:
+  cpu: 400m
+  memory: 896Mi
+  atOnce: 1
+askFirst:
+- image
+- model
+- tools
+- hosts
+- repositories
+whileOpen: keep-last-version
+```
+
+</details>

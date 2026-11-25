@@ -46,12 +46,14 @@ pub trait Hands: Send + Sync {
     fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)>;
     fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
     fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
-    /// Accepts a declaration as `tenir accept` does: its number.
+    /// Accepts a declaration as `tenir accept` does: its number. `bot` is
+    /// the charter's, whose card holds Tenir's draft.
     fn accept<'a>(
         &'a self,
         token: &'a str,
         workload: &'a WorkloadRef,
         team: &'a [String],
+        bot: &'a str,
     ) -> Done<'a, u64>;
 }
 
@@ -116,6 +118,7 @@ impl Hands for GitHubHands {
         token: &'a str,
         workload: &'a WorkloadRef,
         team: &'a [String],
+        bot: &'a str,
     ) -> Done<'a, u64> {
         Box::pin(async move {
             let path = format!(
@@ -130,6 +133,7 @@ impl Hands for GitHubHands {
                 token,
                 &tenir_githost::github::Acceptance {
                     path: &path,
+                    bot,
                     branch: &branch,
                     number: None,
                     authors: team,
@@ -454,14 +458,15 @@ impl People {
             Request::Accept { workload: w } => {
                 let w = workload(w)?;
                 tenir_api::actions::accept(&record, &login, &w).map_err(refused)?;
-                let team: Vec<String> = tenir_api::actions::charter(&record)
-                    .map_err(refused)?
+                let charter = tenir_api::actions::charter(&record).map_err(refused)?;
+                let team: Vec<String> = charter
                     .people
                     .teams
                     .get(&w.team)
                     .map(|m| m.iter().map(ToString::to_string).collect())
                     .unwrap_or_default();
-                let number = self.hands.accept(token, &w, &team).await?;
+                let bot = charter.bot.to_string();
+                let number = self.hands.accept(token, &w, &team, &bot).await?;
                 return Ok(format!("{login} accepted {w}: #{number} merged.").into());
             }
             Request::Run { .. } | Request::Approve { .. } => {
@@ -634,7 +639,13 @@ mod tests {
                 Ok(())
             })
         }
-        fn accept<'a>(&'a self, _: &'a str, _: &'a WorkloadRef, _: &'a [String]) -> Done<'a, u64> {
+        fn accept<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a WorkloadRef,
+            _: &'a [String],
+            _: &'a str,
+        ) -> Done<'a, u64> {
             Box::pin(async { Ok(41) })
         }
     }

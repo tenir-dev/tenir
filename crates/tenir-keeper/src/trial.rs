@@ -128,7 +128,7 @@ pub trait Trials: Send + Sync {
         record: &'a Snapshot,
         cluster: &'a Name,
     ) -> Pin<Box<dyn Future<Output = Progress> + Send + 'a>>;
-    /// Deletes the trial's Jobs and AX objects, once its draft is pushed.
+    /// Deletes the trial's Jobs and AX objects, once its card is posted.
     fn clean<'a>(
         &'a self,
         declaration: &'a Declaration,

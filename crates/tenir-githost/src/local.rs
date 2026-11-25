@@ -26,6 +26,9 @@ pub struct GateInput<'a> {
     pub base: &'a Revision,
     pub head: &'a Revision,
     pub actor: &'a str,
+    /// Who pushed to it: whoever opened it, and each who pushed onto it
+    /// since.
+    pub pushers: &'a [String],
     pub approvals: &'a [String],
     pub paths: &'a [String],
 }
@@ -44,6 +47,19 @@ struct Pull {
     /// Who opened it; the host's actor when empty.
     #[serde(default)]
     author: String,
+    /// Who pushed to its branch. The opener, who pushed its first commit,
+    /// counts whether or not it is here.
+    #[serde(default)]
+    pushed: Vec<String>,
+}
+
+impl Pull {
+    /// Counts `login` among who pushed.
+    fn pushed_by(&mut self, login: &str) {
+        if !self.pushed.iter().any(|p| p.eq_ignore_ascii_case(login)) {
+            self.pushed.push(login.to_owned());
+        }
+    }
 }
 
 pub struct LocalHost {
@@ -143,12 +159,39 @@ impl LocalHost {
             approvals: Vec::new(),
             comments: Vec::new(),
             author: author.to_owned(),
+            pushed: vec![author.to_owned()],
         };
         self.save(&pull)?;
         Ok(ChangeRef {
             number,
             branch: change.branch,
         })
+    }
+
+    /// Adds a commit of `files` to a pull request's branch as `login`, as a
+    /// person who pushes onto it does, and counts them among who pushed.
+    pub fn push_to_change_as(
+        &self,
+        change: &ChangeRef,
+        files: Files,
+        login: &str,
+    ) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        self.work.fetch()?;
+        self.work.checkout(&pull.branch)?;
+        // A push that changes nothing is not made: on GitHub it would run
+        // the gate again, and here it would count its pusher.
+        if self
+            .work
+            .commit_changes(&files, &format!("{} (more)", pull.title))?
+            .is_none()
+        {
+            return Ok(());
+        }
+        self.work.push(&pull.branch)?;
+        pull.pushed_by(login);
+        self.save(&pull)
     }
 
     /// Comments on a pull request as `author`, as a person would on the
@@ -205,12 +248,19 @@ impl LocalHost {
         } else {
             pull.author.clone()
         };
+        let mut pushers = vec![author.clone()];
+        for login in &pull.pushed {
+            if !pushers.iter().any(|p| p.eq_ignore_ascii_case(login)) {
+                pushers.push(login.clone());
+            }
+        }
         let gate = match pull.state {
             State::Open => (self.gate)(&GateInput {
                 repository: &self.bare,
                 base: &base,
                 head: &head,
                 actor: &author,
+                pushers: &pushers,
                 approvals: &pull.approvals,
                 paths: &paths,
             }),
@@ -244,18 +294,7 @@ impl GitHost for LocalHost {
     }
 
     async fn push_to_change(&self, change: &ChangeRef, files: Files) -> Result<(), Error> {
-        let _held = self.lock.lock().expect("the lock");
-        let pull = self.load(change.number)?;
-        self.work.fetch()?;
-        self.work.checkout(&pull.branch)?;
-        if self
-            .work
-            .commit_changes(&files, &format!("{} (more)", pull.title))?
-            .is_none()
-        {
-            return Ok(());
-        }
-        self.work.push(&pull.branch)
+        self.push_to_change_as(change, files, &self.actor)
     }
 
     async fn rebuild_change(
@@ -279,6 +318,7 @@ impl GitHost for LocalHost {
         pull.title = change.title;
         pull.body = change.body;
         pull.approvals.clear();
+        pull.pushed_by(&self.actor);
         self.save(&pull)
     }
 

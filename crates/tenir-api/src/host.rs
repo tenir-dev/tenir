@@ -51,6 +51,46 @@ pub async fn open_local(
     })
 }
 
+/// What of Tenir's draft the head of a declaration's pull request on the
+/// local host lacks, to commit in the person's name: the files on Tenir's
+/// latest card, the one the charter's `bot` wrote, that `head` does not
+/// have yet. A file the person changed after the card is theirs and is not
+/// in it. `path` is the workload's file: the draft holds nothing outside
+/// its directory.
+pub fn draft_lacking(
+    repository: &std::path::Path,
+    comments: &[tenir_githost::Comment],
+    bot: &str,
+    head: &tenir_githost::Revision,
+    path: &str,
+) -> anyhow::Result<tenir_githost::Files> {
+    use tenir_githost::drafted;
+    let mut lacking = tenir_githost::Files::new();
+    let Some(draft) = drafted::latest(comments, bot).and_then(|c| drafted::Draft::read(&c.body))
+    else {
+        return Ok(lacking);
+    };
+    let dir = path.rsplit_once('/').map_or(path, |(dir, _)| dir);
+    if !drafted::within(&draft, dir) {
+        bail!("Tenir's card holds files outside {dir}/: nothing is committed");
+    }
+    let (now, _) = Snapshot::from_git(repository, &head.0)?;
+    let then = drafted::is_revision(&draft.on.0)
+        .then(|| Snapshot::from_git(repository, &draft.on.0).ok())
+        .flatten()
+        .map(|(snapshot, _)| snapshot);
+    for (file, bytes) in draft.files {
+        let has = now.files.get(&file).map(Vec::as_slice);
+        let had = then
+            .as_ref()
+            .map(|then| then.files.get(&file).map(Vec::as_slice));
+        if drafted::lacks(&bytes, has, had) {
+            lacking.insert(file, Some(bytes));
+        }
+    }
+    Ok(lacking)
+}
+
 /// The record repository on GitHub, and the person's own token.
 #[derive(Debug, Clone)]
 pub struct GitHub {

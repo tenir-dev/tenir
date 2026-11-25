@@ -45,12 +45,14 @@ pub trait Hands: Send + Sync {
     fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)>;
     fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
     fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
-    /// Accepts a declaration as `tenir accept` does: its number.
+    /// Accepts a declaration as `tenir accept` does: its number. `bot` is
+    /// the charter's, whose card holds Tenir's draft.
     fn accept<'a>(
         &'a self,
         token: &'a str,
         workload: &'a WorkloadRef,
         team: &'a [String],
+        bot: &'a str,
     ) -> Done<'a, u64>;
 }
 
@@ -115,6 +117,7 @@ impl Hands for GitHubHands {
         token: &'a str,
         workload: &'a WorkloadRef,
         team: &'a [String],
+        bot: &'a str,
     ) -> Done<'a, u64> {
         Box::pin(async move {
             let path = format!(
@@ -129,6 +132,7 @@ impl Hands for GitHubHands {
                 token,
                 &tenir_githost::github::Acceptance {
                     path: &path,
+                    bot,
                     branch: &branch,
                     number: None,
                     authors: team,
@@ -783,16 +787,19 @@ async fn in_own_name(
                 )
                 .await;
             }
-            let team: Vec<String> = tenir_api::actions::charter(&record)
+            let (team, bot): (Vec<String>, String) = tenir_api::actions::charter(&record)
                 .map(|c| {
-                    c.people
-                        .teams
-                        .get(&w.team)
-                        .map(|m| m.iter().map(ToString::to_string).collect())
-                        .unwrap_or_default()
+                    (
+                        c.people
+                            .teams
+                            .get(&w.team)
+                            .map(|m| m.iter().map(ToString::to_string).collect())
+                            .unwrap_or_default(),
+                        c.bot.to_string(),
+                    )
                 })
                 .unwrap_or_default();
-            return match hands.accept(token.expose(), &w, &team).await {
+            return match hands.accept(token.expose(), &w, &team, &bot).await {
                 Ok(number) => {
                     said(
                         console,
