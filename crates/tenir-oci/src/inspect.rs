@@ -17,6 +17,7 @@ use oci_client::secrets::RegistryAuth;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::{self, Access, CredentialSource};
+use crate::wrap::{Endpoint, at_endpoint};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,21 +111,26 @@ struct RunConfig {
 }
 
 /// Reads `reference` for linux on `architecture`, such as `arm64`, with the
-/// caller's credentials.
+/// caller's credentials, at the registry's endpoint when `endpoints` names
+/// one, as in kind, where pods reach `localhost:5001` at
+/// `http://kind-registry:5000`. The pinned reference keeps the registry's
+/// own name, which the nodes pull.
 pub async fn inspect(
     reference: &str,
     architecture: &str,
     credentials: &CredentialSource,
+    endpoints: &[Endpoint],
 ) -> Result<Inspection, InspectError> {
-    let parsed: Reference =
-        reference
-            .parse()
-            .map_err(|e: oci_client::ParseError| InspectError::Reference {
-                reference: reference.to_owned(),
-                reason: e.to_string(),
-            })?;
-    let host = parsed.resolve_registry().to_owned();
-    let client = registry::client_for(&host);
+    let not_a_reference = |e: oci_client::ParseError| InspectError::Reference {
+        reference: reference.to_owned(),
+        reason: e.to_string(),
+    };
+    let named: Reference = reference.parse().map_err(not_a_reference)?;
+    let host = named.resolve_registry().to_owned();
+    let (client, parsed) = match at_endpoint(&named, endpoints) {
+        Some((client, at)) => (client, at.parse().map_err(not_a_reference)?),
+        None => (registry::client_for(&host), named.clone()),
+    };
     let (_, auth) = registry::credentials(credentials, &host);
     let auth = auth.unwrap_or(RegistryAuth::Anonymous);
     let unreadable = |error: oci_client::errors::OciDistributionError| InspectError::Unreadable {
@@ -171,8 +177,8 @@ pub async fn inspect(
         .map_err(unreadable)?;
     let pinned = format!(
         "{}/{}@{digest}",
-        image.resolve_registry(),
-        image.repository()
+        named.resolve_registry(),
+        named.repository()
     );
     let sizes: Vec<u64> = manifest
         .layers

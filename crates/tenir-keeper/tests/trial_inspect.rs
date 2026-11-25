@@ -1,0 +1,226 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A draft on a cluster without a platform rests on the image's inspection
+//! alone, which the keeper reads where its pods reach the registry: at the
+//! endpoint that `--registry-endpoint` names, as on kind, where pods reach
+//! `localhost:5001` at `http://kind-registry:5000`. The cluster and the
+//! registry are both fakes here, and the registry's own name resolves
+//! nowhere, so the image can be read only at its endpoint.
+
+use std::collections::BTreeMap;
+
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tenir_cluster::{Reader, Scope, Writer};
+use tenir_githost::{ChangeRef, Revision};
+use tenir_keeper::declare::Declaration;
+use tenir_keeper::trial::{ClusterTrials, Progress, TrialSettings, Trials};
+use tenir_record::values::WorkloadRef;
+use tenir_record::workload::Workload;
+use tenir_record::{Name, Snapshot};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// A registry name that no resolver knows, so that only its endpoint reaches it.
+const REGISTRY: &str = "registry.invalid:5001";
+const IMAGE: &str = "registry.invalid:5001/acme/notes-agent:1.0";
+
+fn digest(bytes: &[u8]) -> String {
+    let hex: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256:{hex}")
+}
+
+/// A cluster with one arm64 node.
+async fn cluster() -> MockServer {
+    let server = MockServer::start().await;
+    let node_info = json!({
+        "architecture": "arm64",
+        "bootID": "", "containerRuntimeVersion": "", "kernelVersion": "",
+        "kubeProxyVersion": "", "kubeletVersion": "", "machineID": "",
+        "operatingSystem": "linux", "osImage": "", "systemUUID": "",
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/nodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "NodeList",
+            "metadata": { "resourceVersion": "1" },
+            "items": [{
+                "metadata": { "name": "lab-control-plane" },
+                "status": { "nodeInfo": node_info },
+            }],
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// A registry with one image for linux/arm64 under `acme/notes-agent:1.0`,
+/// and the image's manifest digest.
+async fn registry() -> (MockServer, String) {
+    let server = MockServer::start().await;
+    let config = serde_json::to_vec(&json!({
+        "architecture": "arm64",
+        "os": "linux",
+        "config": { "Entrypoint": ["/agent"] },
+        "rootfs": { "type": "layers", "diff_ids": [] },
+    }))
+    .unwrap();
+    let manifest = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": digest(&config),
+            "size": config.len(),
+        },
+        "layers": [],
+    }))
+    .unwrap();
+    let manifest_digest = digest(&manifest);
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    for reference in ["1.0", manifest_digest.as_str()] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/acme/notes-agent/manifests/{reference}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                    .insert_header("docker-content-digest", manifest_digest.as_str())
+                    .set_body_bytes(manifest.clone()),
+            )
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v2/acme/notes-agent/blobs/{}",
+            digest(&config)
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(config))
+        .mount(&server)
+        .await;
+    (server, manifest_digest)
+}
+
+fn kubeconfig(dir: &TempDir, server: &MockServer) -> std::path::PathBuf {
+    let config = json!({
+        "apiVersion": "v1",
+        "kind": "Config",
+        "clusters": [{ "name": "lab", "cluster": { "server": server.uri() } }],
+        "contexts": [{ "name": "lab", "context": { "cluster": "lab", "user": "keeper" } }],
+        "users": [{ "name": "keeper", "user": { "token": "fake-keeper-token" } }],
+        "current-context": "lab",
+    });
+    let file = dir.path().join("kubeconfig");
+    std::fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+    file
+}
+
+/// A record with a charter for lab and no platform yet.
+fn record() -> Snapshot {
+    let charter = "kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams:
+    growth: [alice]
+mayRun:
+  - { type: task, sandbox: gvisor }
+allocations:
+  growth: { cpu: \"2\", memory: 4Gi, atOnce: 2 }
+  draft: { cpu: 250m, memory: 256Mi, atOnce: 1, expiresAfter: 72h }
+reach:
+  growth: { hosts: [api.github.com] }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+";
+    let (record, errors) = Snapshot::from_files(BTreeMap::from([(
+        "charter/lab.yaml".to_owned(),
+        charter.as_bytes().to_vec(),
+    )]));
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
+fn declaration() -> Declaration {
+    let declared = format!(
+        "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: {IMAGE}\nreach: {{ hosts: [api.github.com] }}\n"
+    );
+    Declaration {
+        change: ChangeRef {
+            number: 7,
+            branch: "declare/growth/notes".into(),
+        },
+        workload: WorkloadRef::parse("growth/notes").unwrap(),
+        author: "alice".into(),
+        head: Revision("0000000000000000000000000000000000000000".into()),
+        image: IMAGE.into(),
+        declared: tenir_record::parse::from_yaml::<Workload>(&declared).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn the_keeper_inspects_a_declared_image_where_its_pods_reach_the_registry() {
+    let cluster = cluster().await;
+    let (registry, manifest_digest) = registry().await;
+    let dir = TempDir::new().unwrap();
+    let kubeconfig = kubeconfig(&dir, &cluster);
+    let reader = Reader::from_kubeconfig(&kubeconfig, None).await.unwrap();
+    let writer = Writer::from_kubeconfig(&kubeconfig, None, Scope::tenir())
+        .await
+        .unwrap();
+    let mut settings = TrialSettings::new("ghcr.io/tenir-dev/tenir:test", "http://ax.invalid");
+    let at = registry.uri();
+    let host = at.strip_prefix("http://").unwrap();
+    settings.endpoints = vec![format!("{REGISTRY}=http://{host}").parse().unwrap()];
+    let trials = ClusterTrials {
+        reader,
+        writer,
+        settings,
+    };
+
+    let progress = trials
+        .advance(&declaration(), &record(), &Name::new("lab").unwrap())
+        .await;
+
+    let Progress::Done(found) = progress else {
+        panic!("a cluster without a platform has no trial to wait for: {progress:?}");
+    };
+    let inspection = found
+        .inspection
+        .as_ref()
+        .unwrap_or_else(|| panic!("the image was not read: {:#?}", found.notes));
+    // The pinned reference keeps the registry's own name, as the nodes pull it.
+    assert_eq!(
+        inspection.pinned,
+        format!("{REGISTRY}/acme/notes-agent@{manifest_digest}")
+    );
+    assert_eq!(inspection.reference, IMAGE);
+    assert_eq!(inspection.argv(), ["/agent"]);
+    assert!(
+        registry
+            .received_requests()
+            .await
+            .is_some_and(|r| !r.is_empty()),
+        "the registry was not asked"
+    );
+}

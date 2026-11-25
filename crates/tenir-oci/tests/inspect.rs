@@ -126,7 +126,7 @@ async fn an_image_for_one_platform() {
                       "WorkingDir": "/work", "User": "1000", "Labels": { "org.opencontainers.image.source": "https://example.net/agent" } });
     let (digest, _) = push_image(&client, &image, "arm64", run).await;
 
-    let found = inspect(&image, "arm64", &CredentialSource::None)
+    let found = inspect(&image, "arm64", &CredentialSource::None, &[])
         .await
         .expect("inspection");
     assert_eq!(found.digest, digest, "the tag resolves to its digest");
@@ -149,7 +149,7 @@ async fn an_image_for_one_platform() {
     );
     assert_eq!((found.layers, found.size), (1, 1024));
 
-    let wrong = inspect(&image, "amd64", &CredentialSource::None)
+    let wrong = inspect(&image, "amd64", &CredentialSource::None, &[])
         .await
         .expect_err("arm64 only");
     assert!(
@@ -171,17 +171,65 @@ async fn an_image_for_several_platforms() {
     )
     .await;
 
-    let found = inspect(&index, "arm64", &CredentialSource::None)
+    let found = inspect(&index, "arm64", &CredentialSource::None, &[])
         .await
         .expect("inspection");
     assert_eq!(found.architecture, "arm64");
     assert!(found.index_digest.is_some(), "the reference named an index");
-    let arm = inspect(&format!("{index}-arm64"), "arm64", &CredentialSource::None)
-        .await
-        .expect("the arm64 image");
+    let arm = inspect(
+        &format!("{index}-arm64"),
+        "arm64",
+        &CredentialSource::None,
+        &[],
+    )
+    .await
+    .expect("the arm64 image");
     assert_eq!(
         found.digest, arm.digest,
         "the index's arm64 entry is the arm64 image"
+    );
+}
+
+#[ignore = "needs a registry at TENIR_TEST_REGISTRY: ci.yml and suite/live.sh run it"]
+#[tokio::test]
+async fn an_image_read_at_its_registry_s_endpoint() {
+    let registry = registry();
+    let client = client(&registry);
+    let index = format!("{}:2.0", repository(&registry, "endpoint"));
+    push_index(
+        &client,
+        &index,
+        &[("amd64", Arch::Amd64), ("arm64", Arch::ARM64)],
+    )
+    .await;
+    let reached = inspect(&index, "arm64", &CredentialSource::None, &[])
+        .await
+        .expect("inspection");
+    // A name that resolves nowhere, which the endpoint reaches, as pods in
+    // kind reach localhost:5001 at http://kind-registry:5000.
+    let named = index.replacen(&registry, "registry.invalid:5001", 1);
+    let endpoint = format!("registry.invalid:5001=http://{registry}")
+        .parse()
+        .expect("endpoint");
+
+    let found = inspect(&named, "arm64", &CredentialSource::None, &[endpoint])
+        .await
+        .expect("inspection at the endpoint");
+    assert_eq!(found.reference, named);
+    assert_eq!(found.digest, reached.digest);
+    assert_eq!(found.index_digest, reached.index_digest);
+    let repository = named.rsplit_once(':').expect("a tag").0;
+    assert_eq!(
+        found.pinned,
+        format!("{repository}@{}", reached.digest),
+        "the pinned reference keeps the registry's own name"
+    );
+    let unreached = inspect(&named, "arm64", &CredentialSource::None, &[])
+        .await
+        .expect_err("without the endpoint, the name resolves nowhere");
+    assert!(
+        matches!(unreached, InspectError::Unreadable { .. }),
+        "{unreached}"
     );
 }
 
@@ -193,7 +241,7 @@ async fn an_image_without_the_clusters_architecture() {
     let index = format!("{}:3.0", repository(&registry, "amd64-only"));
     push_index(&client, &index, &[("amd64", Arch::Amd64)]).await;
 
-    let error = inspect(&index, "arm64", &CredentialSource::None)
+    let error = inspect(&index, "arm64", &CredentialSource::None, &[])
         .await
         .expect_err("no arm64");
     assert!(
@@ -210,7 +258,7 @@ async fn an_image_without_a_command() {
     let image = format!("{}:1.0", repository(&registry, "no-command"));
     push_image(&client, &image, "arm64", json!({ "Env": ["PATH=/bin"] })).await;
 
-    let error = inspect(&image, "arm64", &CredentialSource::None)
+    let error = inspect(&image, "arm64", &CredentialSource::None, &[])
         .await
         .expect_err("no command");
     assert!(matches!(error, InspectError::NoCommand { .. }), "{error}");
@@ -221,7 +269,7 @@ async fn an_image_without_a_command() {
 async fn a_missing_image() {
     let registry = registry();
     let image = format!("{}:none", repository(&registry, "missing"));
-    let error = inspect(&image, "arm64", &CredentialSource::None)
+    let error = inspect(&image, "arm64", &CredentialSource::None, &[])
         .await
         .expect_err("missing");
     assert!(matches!(error, InspectError::Unreadable { .. }), "{error}");
