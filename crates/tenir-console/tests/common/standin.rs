@@ -369,13 +369,18 @@ pub async fn serve_record(runs: Arc<StandinRuns>, views: Views, tree: &str) -> S
     serve_with(runs, views, idle(), record_of(tree)).await
 }
 
-/// The filter reads its rules on its first use: once, before any page waits
-/// on it. Each rule's regex still compiles when a text first names one of
-/// its keywords.
+/// The filter reads its rules on its first use, and compiles each rule's
+/// regex when a text first names one of its keywords. Both happen here,
+/// once, for every planted secret, before any page waits on the filter: a
+/// page that filters the planted secrets would otherwise compile their
+/// rules within the console's patience, which a debug build on CI does not
+/// keep.
 fn warm() {
     static WARM: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     WARM.get_or_init(|| {
-        tenir_secrets::filter("warm");
+        for (before, secret) in secrets() {
+            tenir_secrets::filter(&format!("{before}{secret}"));
+        }
     });
 }
 
