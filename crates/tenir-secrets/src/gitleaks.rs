@@ -1,7 +1,8 @@
 // Secret redaction implementation based on gitleaks (https://github.com/gitleaks/gitleaks)
+// Changed for Tenir: each rule compiles its regexes the first time a text needs them.
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct GitleaksConfig {
@@ -36,9 +37,10 @@ pub struct Rule {
     #[allow(dead_code)]
     pub path: Option<String>,
     pub allowlists: Option<Vec<RuleAllowlist>>,
-    /// Pre-compiled regex (not serialized)
+    /// The regex, compiled the first time a text passes the rule's keyword
+    /// check (not serialized)
     #[serde(skip)]
-    pub compiled_regex: Option<Regex>,
+    pub compiled_regex: OnceLock<Option<Regex>>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -51,9 +53,10 @@ pub struct RuleAllowlist {
     pub stopwords: Option<Vec<String>>,
     #[serde(rename = "regexTarget")]
     pub regex_target: Option<String>, // "match", "line", etc.
-    /// Pre-compiled regexes (not serialized)
+    /// The regexes, compiled the first time a match of the rule is checked
+    /// against them (not serialized)
     #[serde(skip)]
-    pub compiled_regexes: Vec<Regex>,
+    pub compiled_regexes: OnceLock<Vec<Regex>>,
 }
 
 /// Represents a detected secret with its position and value
@@ -116,15 +119,23 @@ impl RegexCompilable for Allowlist {
     }
 }
 
-impl RegexCompilable for RuleAllowlist {
-    fn compile_regexes(&mut self) -> CompilationErrors {
+impl RuleAllowlist {
+    /// The allowlist's regexes, compiled on the first call, without those
+    /// that don't compile
+    pub fn compiled_regexes(&self) -> &[Regex] {
+        self.compiled_regexes
+            .get_or_init(|| self.compile_regexes().0)
+    }
+
+    /// Compiles the allowlist's regexes
+    pub fn compile_regexes(&self) -> (Vec<Regex>, CompilationErrors) {
         let mut errors = CompilationErrors::default();
-        self.compiled_regexes.clear();
+        let mut compiled_regexes = Vec::new();
 
         if let Some(regexes) = &self.regexes {
             for pattern in regexes {
                 match Regex::new(pattern) {
-                    Ok(regex) => self.compiled_regexes.push(regex),
+                    Ok(regex) => compiled_regexes.push(regex),
                     Err(e) => errors.add_warning(format!(
                         "Failed to compile rule allowlist regex '{}': {}",
                         pattern, e
@@ -133,25 +144,40 @@ impl RegexCompilable for RuleAllowlist {
             }
         }
 
-        errors
+        (compiled_regexes, errors)
     }
 }
 
-impl RegexCompilable for Rule {
-    fn compile_regexes(&mut self) -> CompilationErrors {
+impl Rule {
+    /// The rule's regex, compiled on the first call. `None` for a rule
+    /// without a regex pattern, or one whose regex doesn't compile.
+    pub fn compiled_regex(&self) -> Option<&Regex> {
+        self.compiled_regex
+            .get_or_init(|| self.compile_regex().0)
+            .as_ref()
+    }
+
+    /// Whether the rule's regex has been compiled
+    pub fn is_compiled(&self) -> bool {
+        self.compiled_regex.get().is_some()
+    }
+
+    /// Compiles the rule's regex
+    pub fn compile_regex(&self) -> (Option<Regex>, CompilationErrors) {
         let mut errors = CompilationErrors::default();
+        let mut compiled_regex = None;
 
         // Compile main regex with fallback handling
         if let Some(regex_pattern) = &self.regex {
             match Regex::new(regex_pattern) {
-                Ok(regex) => self.compiled_regex = Some(regex),
+                Ok(regex) => compiled_regex = Some(regex),
                 Err(e) => {
                     // Handle regex compilation errors with specific fallbacks
                     match self.id.as_str() {
                         "generic-api-key" | "pypi-upload-token" | "vault-batch-token" => {
                             match create_simple_api_key_regex() {
                                 Ok(simple_regex) => {
-                                    self.compiled_regex = Some(simple_regex);
+                                    compiled_regex = Some(simple_regex);
                                     errors.add_warning(format!(
                                         "Used fallback regex for rule '{}' due to: {}",
                                         self.id, e
@@ -174,22 +200,11 @@ impl RegexCompilable for Rule {
                     }
                 }
             }
-        } else {
-            // Rule has no regex pattern (e.g., path-only rules like pkcs12-file)
-            // This is valid for certain types of rules, so no error
-            self.compiled_regex = None;
         }
+        // A rule without a regex pattern (e.g., path-only rules like
+        // pkcs12-file) is valid, so no error
 
-        // Compile allowlist regexes
-        if let Some(allowlists) = &mut self.allowlists {
-            for allowlist in allowlists {
-                let allowlist_errors = allowlist.compile_regexes();
-                errors.warnings.extend(allowlist_errors.warnings);
-                errors.regex_errors.extend(allowlist_errors.regex_errors);
-            }
-        }
-
-        errors
+        (compiled_regex, errors)
     }
 }
 
@@ -204,21 +219,17 @@ impl RegexCompilable for GitleaksConfig {
             errors.regex_errors.extend(allowlist_errors.regex_errors);
         }
 
-        // Compile rules (keeping only successfully compiled ones)
-        let mut compiled_rules = Vec::new();
-        for mut rule in self.rules.drain(..) {
-            let rule_errors = rule.compile_regexes();
-            errors.warnings.extend(rule_errors.warnings);
-            errors.regex_errors.extend(rule_errors.regex_errors);
-
-            // Keep rules that either compiled successfully or don't have regex patterns (e.g., path-only rules)
-            if rule.compiled_regex.is_some() || rule.regex.is_none() {
-                compiled_rules.push(rule);
-            }
-        }
-        self.rules = compiled_rules;
+        // Each rule compiles its own regexes the first time they are needed:
+        // see `Rule::compiled_regex` and `RuleAllowlist::compiled_regexes`
 
         errors
+    }
+}
+
+impl GitleaksConfig {
+    /// How many rules have had their regex compiled
+    pub fn compiled_rules(&self) -> usize {
+        self.rules.iter().filter(|rule| rule.is_compiled()).count()
     }
 }
 
@@ -265,16 +276,10 @@ fn create_gitleaks_config(include_privacy_rules: bool) -> GitleaksConfig {
         }
     }
 
-    let compilation_errors = config.compile_regexes();
-    if !compilation_errors.regex_errors.is_empty() {
-        const ERROR_LOG_FILE: &str = ".stakpak_mcp_secret_detection_errors";
-        // Write errors to log file
-        if let Ok(json) = serde_json::to_string(&compilation_errors)
-            && let Err(e) = std::fs::write(ERROR_LOG_FILE, json)
-        {
-            eprintln!("Failed to write errors to log file: {}", e);
-        }
-    }
+    // Only the global allowlist compiles here, and its errors are warnings.
+    // A rule's regex compiles the first time a text passes the rule's keyword
+    // check, and the tests check that every rule's regex compiles.
+    config.compile_regexes();
     config
 }
 
@@ -357,25 +362,40 @@ pub fn calculate_entropy(text: &str) -> f64 {
 ///
 /// When privacy_mode is enabled, also detects private data like IP addresses and AWS account IDs
 pub fn detect_secrets(input: &str, path: Option<&str>, privacy_mode: bool) -> Vec<DetectedSecret> {
-    let mut detected_secrets = Vec::new();
     let config = if privacy_mode {
         &*GITLEAKS_CONFIG_WITH_PRIVACY
     } else {
         &*GITLEAKS_CONFIG
     };
+    detect_secrets_in(config, input, path)
+}
+
+/// Detects secrets in the input string with the given configuration
+pub fn detect_secrets_in(
+    config: &GitleaksConfig,
+    input: &str,
+    path: Option<&str>,
+) -> Vec<DetectedSecret> {
+    let mut detected_secrets = Vec::new();
 
     // Apply each compiled rule from the configuration
     for rule in &config.rules {
         // Skip rules that don't have regex patterns (e.g., path-only rules)
-        let regex = match &rule.compiled_regex {
-            Some(regex) => regex,
-            None => continue,
-        };
+        if rule.regex.is_none() {
+            continue;
+        }
 
         // Pre-filter: Skip rule if none of its keywords are present in the input
         if !rule.keywords.is_empty() && !contains_any_keyword(input, &rule.keywords) {
             continue;
         }
+
+        // Compile the rule's regex on its first use, and skip a rule whose
+        // regex doesn't compile
+        let regex = match rule.compiled_regex() {
+            Some(regex) => regex,
+            None => continue,
+        };
 
         // Find all matches for this rule using the pre-compiled regex
         for mat in regex.find_iter(input) {
@@ -523,10 +543,10 @@ pub fn is_allowed_by_rule_allowlist(
         _ => match_text, // Default to match
     };
 
-    // Check regex patterns using pre-compiled regexes
-    if !allowlist.compiled_regexes.is_empty() {
-        let regex_matches = allowlist
-            .compiled_regexes
+    // Check regex patterns, compiled on first use
+    let compiled_regexes = allowlist.compiled_regexes();
+    if !compiled_regexes.is_empty() {
+        let regex_matches = compiled_regexes
             .iter()
             .any(|regex| regex.is_match(target_text));
         checks.push(regex_matches);
@@ -606,12 +626,12 @@ pub fn contains_any_keyword(input: &str, keywords: &[String]) -> bool {
 
 /// Forces initialization of the gitleaks configuration
 ///
-/// This function should be called during application startup to preload and compile
-/// the gitleaks rules, avoiding delays on the first call to detect_secrets.
+/// This function loads the gitleaks rules. Each rule's regex still compiles the
+/// first time a text passes the rule's keyword check.
 ///
 /// When privacy_mode is enabled, also loads privacy rules for detecting IP addresses and AWS account IDs
 ///
-/// Returns the number of successfully compiled rules.
+/// Returns the number of rules.
 pub fn initialize_gitleaks_config(privacy_mode: bool) -> usize {
     // Force evaluation of the lazy static
     let config = if privacy_mode {
@@ -625,6 +645,63 @@ pub fn initialize_gitleaks_config(privacy_mode: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A text that names none of the rules' keywords.
+    const PLAIN: &str = "Summarise the changes in one sentence.";
+
+    #[test]
+    fn a_text_that_names_no_keyword_compiles_only_the_rules_without_keywords() {
+        let config = create_gitleaks_config(false);
+        let named: Vec<_> = config
+            .rules
+            .iter()
+            .filter(|rule| contains_any_keyword(PLAIN, &rule.keywords))
+            .map(|rule| &rule.id)
+            .collect();
+        assert!(named.is_empty(), "the text names keywords of {named:?}");
+        let without_keywords = config
+            .rules
+            .iter()
+            .filter(|rule| rule.keywords.is_empty() && rule.regex.is_some())
+            .count();
+
+        assert!(detect_secrets_in(&config, PLAIN, None).is_empty());
+        assert_eq!(config.compiled_rules(), without_keywords);
+    }
+
+    #[test]
+    fn a_rule_compiles_once_a_text_names_one_of_its_keywords() {
+        let config = create_gitleaks_config(false);
+        let text = "Set ANTHROPIC_API_KEY before the agent starts.";
+
+        detect_secrets_in(&config, text, None);
+        let anthropic = config.rules.iter().find(|r| r.id == "anthropic-api-key");
+        assert!(anthropic.is_some_and(Rule::is_compiled));
+        assert!(config.compiled_rules() < config.rules.len() / 2);
+        for rule in &config.rules {
+            let runs = rule.regex.is_some()
+                && (rule.keywords.is_empty() || contains_any_keyword(text, &rule.keywords));
+            assert_eq!(rule.is_compiled(), runs, "{}", rule.id);
+        }
+    }
+
+    /// A rule's regex compiles when a text first needs it, so a regex that
+    /// doesn't compile, by itself or through its fallback, would only show
+    /// as a rule that never matches: it fails here instead.
+    #[test]
+    fn every_rule_with_a_regex_compiles_it() {
+        let config = create_gitleaks_config(true);
+        let failed: Vec<_> = config
+            .rules
+            .iter()
+            .filter_map(|rule| {
+                let (regex, errors) = rule.compile_regex();
+                (regex.is_none() != rule.regex.is_none() || !errors.regex_errors.is_empty())
+                    .then(|| (&rule.id, errors.regex_errors))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
 
     #[test]
     fn test_entropy_calculation() {
@@ -659,7 +736,7 @@ mod tests {
         if let Some(rule) = anthropic_rule {
             assert!(rule.keywords.contains(&"anthropic".to_string()));
             assert!(
-                rule.compiled_regex.is_some(),
+                rule.compiled_regex().is_some(),
                 "Anthropic rule regex should be compiled"
             );
         }
@@ -818,7 +895,7 @@ mod tests {
         println!("AWS rule found: {}", aws_rule.is_some());
         if let Some(rule) = aws_rule {
             println!("AWS rule keywords: {:?}", rule.keywords);
-            if let Some(regex) = &rule.compiled_regex {
+            if let Some(regex) = rule.compiled_regex() {
                 println!("AWS rule regex compiled: yes");
                 let test_matches: Vec<_> = regex.find_iter(test_input).collect();
                 println!("Direct regex matches: {}", test_matches.len());
@@ -885,7 +962,7 @@ mod tests {
         println!("IP rule found: {}", ip_rule.is_some());
         if let Some(rule) = ip_rule {
             println!("IP rule keywords: {:?}", rule.keywords);
-            if let Some(regex) = &rule.compiled_regex {
+            if let Some(regex) = rule.compiled_regex() {
                 println!("IP rule regex compiled: yes");
                 let test_matches: Vec<_> = regex.find_iter(test_input).collect();
                 println!("Direct regex matches: {}", test_matches.len());

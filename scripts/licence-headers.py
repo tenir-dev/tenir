@@ -30,7 +30,7 @@ UPSTREAM = [
     "packs/*/upstream/*",  # upstream's manifests, unchanged
     "packs/*/proto/*",  # upstream's API definitions, unchanged
     "suite/packs/previous/*",  # a past release's pack, kept as it shipped
-    "crates/tenir-secrets/src/gitleaks.rs",  # Stakpak's, unchanged
+    "crates/tenir-secrets/src/gitleaks.rs",  # Stakpak's, with its own notice of the change
     "crates/tenir-secrets/src/*.toml",  # Stakpak's and gitleaks' rules, unchanged
 ]
 

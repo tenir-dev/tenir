@@ -4,7 +4,7 @@ Tenir includes code and data from the projects below. Each part keeps its own li
 
 ## Stakpak's secret detection
 
-`crates/tenir-secrets/src/gitleaks.rs`, `additional_rules.toml` and `privacy_rules.toml` are copied unchanged from `libs/shared/src/secrets` of Stakpak's agent, <https://github.com/stakpak/agent>, as they are at commit `5af27d09b4e9`. `crates/tenir-secrets/src/lib.rs` is derived from that directory's `mod.rs`. The changes: one public function, `filter`, gives the redacted text and the findings. Its markers are numbered by rule in the order the secrets first appear, instead of drawn at random. Nothing restores the secrets.
+`crates/tenir-secrets/src/gitleaks.rs`, `additional_rules.toml` and `privacy_rules.toml` are copied from `libs/shared/src/secrets` of Stakpak's agent, <https://github.com/stakpak/agent>, as they are at commit `5af27d09b4e9`. The rule files are unchanged. In `gitleaks.rs`, each rule compiles its regexes the first time a text needs them, instead of every rule at the filter's first use, and no file records a rule whose regex doesn't compile: a test checks that every rule's does. `crates/tenir-secrets/src/lib.rs` is derived from that directory's `mod.rs`. The changes: one public function, `filter`, gives the redacted text and the findings. Its markers are numbered by rule in the order the secrets first appear, instead of drawn at random. Nothing restores the secrets.
 
 That code is licensed under the Apache License, Version 2.0, whose text is at the end of this file.
 
