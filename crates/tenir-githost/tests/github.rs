@@ -525,6 +525,69 @@ async fn a_token_that_is_no_person_s_leaves_its_commit_to_github() {
     );
 }
 
+/// GitHub refuses a person's branch with this answer.
+async fn refused_with(answer: ResponseTemplate) -> String {
+    let server = MockServer::start().await;
+    whoami(&server).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/git/ref/heads/main")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "object": { "sha": "abc123" } })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/git/refs")))
+        .respond_with(answer)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let change = NewChange {
+        branch: "hold/avery/1".into(),
+        title: "Hold lab".into(),
+        body: String::new(),
+        files: BTreeMap::from([(
+            "charter/lab.yaml".to_owned(),
+            Some(b"state: held\n".to_vec()),
+        )]),
+    };
+    tenir_githost::github::open_as_person(
+        &server.uri(),
+        "acme",
+        "record",
+        "person-token-dummy",
+        &change,
+    )
+    .await
+    .expect_err("GitHub refused the branch")
+    .to_string()
+}
+
+/// What a person reads when GitHub refuses their change: GitHub's status,
+/// its message and the details it lists, not only the word "GitHub".
+#[tokio::test]
+async fn a_refusal_says_what_github_answered() {
+    let forbidden = refused_with(ResponseTemplate::new(403).set_body_json(json!({
+        "message": "Resource not accessible by integration",
+        "documentation_url": "https://docs.github.com/rest/git/refs#create-a-reference",
+        "status": "403" })))
+    .await;
+    assert_eq!(
+        forbidden,
+        "GitHub answered 403 Forbidden: Resource not accessible by integration"
+    );
+    let invalid = refused_with(ResponseTemplate::new(422).set_body_json(json!({
+        "message": "Validation Failed",
+        "errors": [{ "resource": "Reference", "code": "custom",
+                     "message": "Reference already exists" }],
+        "documentation_url": "https://docs.github.com/rest/git/refs#create-a-reference" })))
+    .await;
+    assert_eq!(
+        invalid,
+        "GitHub answered 422 Unprocessable Entity: Validation Failed; Reference already exists"
+    );
+}
+
 #[tokio::test]
 async fn a_person_s_change_updates_and_deletes_files_by_their_sha() {
     let server = MockServer::start().await;
