@@ -106,10 +106,30 @@ impl Process {
             }
         }
         let before = ledger.clone();
+        // The workloads' states are read only when an unmet matter that the
+        // keeper no longer lists waits to be ended as the keeper has it.
+        let unlisted_unmet = ledger.matters.values().any(|e| {
+            e.matter.kind == tenir_chat::MatterKind::Unmet
+                && e.ended_at.is_none()
+                && !e.gone
+                && !fresh.matters.iter().any(|m| m.key == e.matter.key)
+        });
+        let states = if unlisted_unmet {
+            match self.keeper.workloads().await {
+                Ok(states) => Some(states),
+                Err(e) => {
+                    note!("the workloads' states: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let to = Channels {
             slack: &self.slack,
             channels: &fresh.channels,
             act: fresh.act_for_people,
+            states: states.as_deref(),
         };
         if std::mem::take(to_read_back) {
             let (found, troubles) = matters::read_back(

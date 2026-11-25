@@ -5,7 +5,7 @@
 //! round brings every channel in step with the keeper's list: a matter
 //! without a message gets one, a message that no longer says what the
 //! matter is gets changed in place, and a matter that ended gets its end
-//! drawn and said once in the channel.
+//! drawn and said once, in its message's thread.
 //!
 //! Each card carries its matter's key for Tenir alone, as Slack's metadata,
 //! so that a Slack process that starts without its ledger, as a new pod
@@ -15,7 +15,7 @@
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tenir_chat::{Ended, Matter, Outcome};
+use tenir_chat::{Ended, Matter, MatterKind, Outcome, WorkloadLine};
 
 use crate::api::{Me, Post, Refused, Slack};
 use crate::ledger::{Entry, Ledger, REMEMBERED_FOR};
@@ -33,6 +33,9 @@ pub struct Channels<'a> {
     pub channels: &'a [String],
     /// Whether an open matter carries buttons that act.
     pub act: bool,
+    /// Every workload's state as the keeper has it now, when it was read:
+    /// how an unmet matter that the keeper no longer lists ended.
+    pub states: Option<&'a [WorkloadLine]>,
 }
 
 /// A channel in which something could not be drawn in this round.
@@ -111,7 +114,10 @@ async fn channel_round(
             }
         }
     }
-    // What the keeper no longer lists has ended, though nobody saw how.
+    // What the keeper no longer lists has ended, though nobody saw how. An
+    // unmet matter ends only as the keeper has its workload now: kept again
+    // or retired. While the keeper still has it unmet, or cannot say, its
+    // message stays as it is.
     let unlisted: Vec<String> = ledger
         .matters
         .iter()
@@ -124,14 +130,50 @@ async fn channel_round(
             continue;
         };
         let mut matter = entry.matter.clone();
-        matter.ended = Some(Ended {
-            at: now.to_string(),
-            outcome: Outcome::Withdrawn,
-            how: "Tenir no longer lists this.".into(),
-        });
+        matter.ended = match matter.kind {
+            MatterKind::Unmet => unmet_end(&matter, to.states, now),
+            _ => Some(Ended {
+                at: now.to_string(),
+                outcome: Outcome::Withdrawn,
+                how: "Tenir no longer lists this.".into(),
+            }),
+        };
+        if matter.ended.is_none() {
+            continue;
+        }
         show(to, entry, &matter).await?;
     }
     Ok(())
+}
+
+/// How an unmet matter that the keeper no longer lists ended, as the
+/// keeper has its workload now; or nothing, while it has it unmet or the
+/// states were not read.
+fn unmet_end(
+    matter: &Matter,
+    states: Option<&[WorkloadLine]>,
+    now: jiff::Timestamp,
+) -> Option<Ended> {
+    let workload = matter.workload.as_deref()?;
+    let line = states?.iter().find(|w| w.workload == workload);
+    let (outcome, how) = match line.map(|w| (w.state.as_str(), w.because.trim())) {
+        Some(("kept", "")) => (Outcome::KeptAgain, String::new()),
+        Some(("kept", because)) => (
+            Outcome::KeptAgain,
+            format!("The keeper has it kept: {}.", because.trim_end_matches('.')),
+        ),
+        Some(("retired", _)) => (Outcome::Retired, String::new()),
+        None => (
+            Outcome::Retired,
+            "It is no longer in the record.".to_owned(),
+        ),
+        Some(_) => return None,
+    };
+    Some(Ended {
+        at: now.to_string(),
+        outcome,
+        how,
+    })
 }
 
 /// Brings one message in step with its matter, and tells the channel once
@@ -180,12 +222,13 @@ async fn show(to: &Channels<'_>, entry: &mut Entry, matter: &Matter) -> Result<(
     if let Some(ended) = &matter.ended {
         if !entry.told {
             let line = messages::ended_line(matter);
+            // Said in the message's thread alone: those who follow it hear
+            // it, and the channel sees the message itself change.
             to.slack
                 .post(&Post {
                     channel: &entry.channel,
                     text: &line,
                     thread: Some(&entry.ts),
-                    also_in_channel: true,
                     ..Post::default()
                 })
                 .await?;
@@ -421,6 +464,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         for _ in 0..3 {
@@ -450,6 +494,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         draw(&to, &[unmet()], &mut ledger, now()).await;
@@ -501,6 +546,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         let (found, troubles) = read_back(&to, &me(), &[unmet()], &mut ledger, now()).await;
@@ -532,6 +578,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: true,
+            states: None,
         };
         let mut ledger = Ledger::default();
         read_back(&to, &me(), &[kept_again()], &mut ledger, now()).await;
@@ -556,6 +603,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         let (found, _) = read_back(&to, &me(), &[], &mut ledger, now()).await;
@@ -578,6 +626,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         let (found, troubles) = read_back(&to, &me(), &[unmet()], &mut ledger, now()).await;
@@ -599,6 +648,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         draw(&to, &[unmet()], &mut ledger, now()).await;
@@ -624,13 +674,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_matter_that_ended_changes_its_message_once_and_says_so_once_in_the_channel() {
+    async fn a_matter_that_ended_changes_its_message_once_and_says_so_once_in_its_thread() {
         let (server, slack) = slack().await;
         let channels = one("C1");
         let to = Channels {
             slack: &slack,
             channels: &channels,
             act: true,
+            states: None,
         };
         let mut ledger = Ledger::default();
         draw(&to, &[unmet()], &mut ledger, now()).await;
@@ -643,34 +694,127 @@ mod tests {
         let (_, line) = &calls[2];
         assert_eq!(line["text"], "growth/release-notes is kept again.");
         assert_eq!(line["thread_ts"], "1700000000.000001");
-        assert_eq!(line["reply_broadcast"], true);
+        assert!(
+            line["reply_broadcast"].is_null(),
+            "not in the channel: {line}"
+        );
         let entry = ledger.matters.values().next().unwrap();
         assert!(entry.told);
         assert_eq!(entry.ended_at.as_deref(), Some(NOW));
     }
 
+    fn state(workload: &str, state: &str, because: &str) -> WorkloadLine {
+        WorkloadLine {
+            workload: workload.into(),
+            state: state.into(),
+            because: because.into(),
+        }
+    }
+
     #[tokio::test]
-    async fn a_matter_the_keeper_no_longer_lists_is_ended_without_a_reason() {
+    async fn an_unmet_matter_the_keeper_no_longer_lists_ends_only_as_the_keeper_has_its_workload() {
         let (server, slack) = slack().await;
         let channels = one("C1");
-        let to = Channels {
+        let mut to = Channels {
             slack: &slack,
             channels: &channels,
             act: true,
+            states: None,
         };
         let mut ledger = Ledger::default();
         draw(&to, &[unmet()], &mut ledger, now()).await;
+        // The states could not be read, then the keeper still has it unmet:
+        // its message stays as it is.
+        draw(&to, &[], &mut ledger, now()).await;
+        let unmet_still = [state(
+            "growth/release-notes",
+            "unmet",
+            "its last run failed",
+        )];
+        to.states = Some(&unmet_still);
+        draw(&to, &[], &mut ledger, now()).await;
+        assert_eq!(count(&calls(&server).await, "chat.update"), 0);
+        // The keeper has it kept now.
+        let kept = [state(
+            "growth/release-notes",
+            "kept",
+            "its last run kept its promise",
+        )];
+        to.states = Some(&kept);
         draw(&to, &[], &mut ledger, now()).await;
         draw(&to, &[], &mut ledger, now()).await;
         let calls = calls(&server).await;
         assert_eq!(count(&calls, "chat.update"), 1);
         let (_, change) = calls.iter().find(|(m, _)| m == "chat.update").unwrap();
         let text = change["text"].as_str().unwrap();
-        assert!(text.contains("no longer unmet"), "{text}");
-        assert!(text.contains("Tenir no longer lists this."), "{text}");
+        assert!(
+            text.starts_with("✓ growth/release-notes is kept again"),
+            "{text}"
+        );
+        assert!(
+            text.contains("The keeper has it kept: its last run kept its promise."),
+            "{text}"
+        );
         assert!(!change["blocks"].to_string().contains("\"actions\""));
         assert_eq!(count(&calls, "chat.postMessage"), 2);
-        assert_eq!(calls.last().unwrap().1["text"], "This is no longer needed.");
+        assert_eq!(
+            calls.last().unwrap().1["text"],
+            "growth/release-notes is kept again."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unmet_matter_whose_workload_left_the_record_ends_as_retired() {
+        let (server, slack) = slack().await;
+        let channels = one("C1");
+        let mut to = Channels {
+            slack: &slack,
+            channels: &channels,
+            act: false,
+            states: None,
+        };
+        let mut ledger = Ledger::default();
+        draw(&to, &[unmet()], &mut ledger, now()).await;
+        let other = [state("growth/triage", "kept", "")];
+        to.states = Some(&other);
+        draw(&to, &[], &mut ledger, now()).await;
+        let calls = calls(&server).await;
+        let (_, change) = calls.iter().find(|(m, _)| m == "chat.update").unwrap();
+        assert!(
+            change["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("growth/release-notes is retired"),
+            "{change}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decision_the_keeper_no_longer_lists_is_closed_without_a_reason() {
+        let (server, slack) = slack().await;
+        let channels = one("C1");
+        let to = Channels {
+            slack: &slack,
+            channels: &channels,
+            act: true,
+            states: None,
+        };
+        let mut decision = unmet();
+        decision.kind = MatterKind::Decision;
+        let mut ledger = Ledger::default();
+        draw(&to, &[decision], &mut ledger, now()).await;
+        draw(&to, &[], &mut ledger, now()).await;
+        draw(&to, &[], &mut ledger, now()).await;
+        let calls = calls(&server).await;
+        assert_eq!(count(&calls, "chat.update"), 1);
+        let (_, change) = calls.iter().find(|(m, _)| m == "chat.update").unwrap();
+        let text = change["text"].as_str().unwrap();
+        assert!(text.starts_with("Decision for ops, withdrawn"), "{text}");
+        assert!(text.contains("Tenir no longer lists this."), "{text}");
+        assert_eq!(
+            calls.last().unwrap().1["text"],
+            "The decision for ops is closed."
+        );
     }
 
     #[tokio::test]
@@ -696,6 +840,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         draw(&to, &[unmet()], &mut ledger, now()).await;
@@ -720,6 +865,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         draw(&to, &[kept_again()], &mut ledger, now()).await;
@@ -735,6 +881,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         draw(&to, &[unmet()], &mut ledger, now()).await;
@@ -771,6 +918,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         let troubles = draw(&to, &[unmet()], &mut ledger, now()).await;
@@ -793,6 +941,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         draw(&to, &[unmet()], &mut ledger, now()).await;
@@ -810,6 +959,7 @@ mod tests {
             slack: &slack,
             channels: &channels,
             act: false,
+            states: None,
         };
         let mut ledger = Ledger::default();
         draw(&to, &[unmet()], &mut ledger, now()).await;
