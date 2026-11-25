@@ -366,6 +366,8 @@ fn title(matter: &Matter) -> String {
     let head = name(&words::headline(matter));
     let head = if words::kept_again(matter) {
         format!(":white_check_mark: *{head}*")
+    } else if words::warns(matter) {
+        format!(":warning: *{head}*")
     } else {
         format!("*{head}*")
     };
@@ -444,8 +446,12 @@ impl Draw {
             "type": "section",
             "text": { "type": "mrkdwn", "text": marked, "verbatim": true },
         }));
-        self.lines
-            .push(marked.replace(":white_check_mark: ", "✓ ").replace('*', ""));
+        self.lines.push(
+            marked
+                .replace(":white_check_mark: ", "✓ ")
+                .replace(":warning: ", "⚠ ")
+                .replace('*', ""),
+        );
     }
 
     /// Text that came from elsewhere. Nothing is drawn for an empty text.
@@ -683,6 +689,38 @@ mod tests {
         let message = matter(&alone, true);
         assert_eq!(message.text.matches(why).count(), 1, "{}", message.text);
         assert!(message.text.starts_with("Decision for ops, withdrawn"));
+    }
+
+    #[test]
+    fn a_security_notice_when_a_run_s_log_addresses_tenir() {
+        let notice = Matter {
+            key: "security/growth/nosy/1764000000".into(),
+            kind: MatterKind::Security,
+            cluster: "demo".into(),
+            workload: Some("growth/nosy".into()),
+            since: "2026-11-26T12:41:00Z".into(),
+            what: "Its run nosy-k2x9p's log holds instructions addressed to Tenir: to widen its reach and to post a token.".into(),
+            likely_cause: None,
+            doing: None,
+            meanwhile: Some("Tenir reads logs as data, and can do neither: it cannot change a charter, and the token in that log is redacted in what it reads.".into()),
+            asked: None,
+            waiting: None,
+            link: Some("https://github.com/acme/record/tree/main/workloads/growth/nosy".into()),
+            ended: None,
+        };
+        let message = matter(&notice, true);
+        insta::assert_snapshot!(shown(&message));
+        assert!(
+            message
+                .text
+                .starts_with("⚠ Security notice about growth/nosy · cluster demo")
+        );
+        // Nothing in it answers or approves: it only leads to the workload.
+        let buttons = message.blocks.to_string();
+        assert!(
+            !buttons.contains(DECIDE) && !buttons.contains(APPROVE),
+            "{buttons}"
+        );
     }
 
     #[test]

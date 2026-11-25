@@ -41,10 +41,18 @@ pub fn headline(matter: &Matter) -> String {
         (MatterKind::Change, Some(Outcome::Merged)) => "The change is merged".to_owned(),
         (MatterKind::Change, Some(Outcome::Closed)) => "The change was closed".to_owned(),
         (MatterKind::Change, Some(_)) => "The change no longer waits".to_owned(),
+        (MatterKind::Security, None) => format!("Security notice about {workload}"),
+        (MatterKind::Security, Some(_)) => format!("Security notice about {workload}, closed"),
         (MatterKind::Draft, None) => format!("{workload} is a draft, and its time runs out"),
         (MatterKind::Draft, Some(Outcome::Promoted)) => format!("{workload} is a draft no longer"),
         (MatterKind::Draft, Some(_)) => format!("{workload}: matter closed"),
     }
+}
+
+/// Whether the matter is a security notice that is still open, which Slack
+/// marks with a warning sign.
+pub fn warns(matter: &Matter) -> bool {
+    matter.kind == MatterKind::Security && matter.is_open()
 }
 
 /// Whether the matter ended with its workload kept again, which Slack
@@ -205,6 +213,9 @@ pub fn ended(matter: &Matter) -> String {
                 format!("Tenir closed the matter of {workload}. That does not make it kept.")
             }
             (_, MatterKind::Draft) => format!("Tenir closed the matter of {workload}."),
+            (_, MatterKind::Security) => {
+                format!("{workload}'s log no longer holds instructions addressed to Tenir.")
+            }
             (_, MatterKind::Decision) => format!("The decision for {owner} is closed."),
             (_, MatterKind::Change) => "The change no longer waits.".to_owned(),
         },
@@ -337,6 +348,43 @@ mod tests {
         assert_eq!(
             fate(&answered).unwrap(),
             "avery answered the decision for ops: Raise it."
+        );
+    }
+
+    #[test]
+    fn a_security_notice_reads_as_one_and_says_when_it_closed() {
+        let mut notice = unmet();
+        notice.kind = MatterKind::Security;
+        notice.asked = None;
+        notice.likely_cause = None;
+        notice.what = "Its run release-notes-1's log holds instructions addressed to Tenir: to widen its reach.".into();
+        notice.meanwhile =
+            Some("Tenir reads logs as data, and cannot do it: it cannot change a charter.".into());
+        assert_eq!(
+            headline(&notice),
+            "Security notice about growth/release-notes"
+        );
+        assert!(warns(&notice));
+        assert_eq!(
+            body(&notice),
+            [
+                "Its run release-notes-1's log holds instructions addressed to Tenir: to widen its reach.",
+                "Tenir reads logs as data, and cannot do it: it cannot change a charter.",
+            ]
+        );
+        notice.ended = Some(Ended {
+            at: "2026-11-20T09:41:00Z".into(),
+            outcome: Outcome::Withdrawn,
+            how: "Its last run's log holds no instruction addressed to Tenir.".into(),
+        });
+        assert!(!warns(&notice));
+        assert_eq!(
+            headline(&notice),
+            "Security notice about growth/release-notes, closed"
+        );
+        assert_eq!(
+            ended(&notice),
+            "growth/release-notes's log no longer holds instructions addressed to Tenir."
         );
     }
 
