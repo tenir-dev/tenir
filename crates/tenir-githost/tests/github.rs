@@ -239,6 +239,57 @@ async fn opens_a_change_from_a_pushed_branch_comments_and_runs_the_gate() {
     host.run_gate(&opened).await.unwrap();
 }
 
+/// A push of what a pull request already holds, as a keeper that restarts
+/// halfway through a draft makes it again, adds no commit: each one would
+/// run the gate again.
+#[tokio::test]
+async fn a_push_that_changes_nothing_adds_no_commit() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let Some(host) = github(&server, &dir).await else {
+        return;
+    };
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/pulls")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "number": 3 })))
+        .mount(&server)
+        .await;
+    let server_yaml = "platform/lab/system/ax/server.yaml".to_owned();
+    let opened = host
+        .open_change(NewChange {
+            branch: "tenir/ax".into(),
+            title: "Install AX".into(),
+            body: String::new(),
+            files: BTreeMap::from([(server_yaml.clone(), Some(b"generated\n".to_vec()))]),
+        })
+        .await
+        .unwrap();
+    let remote = dir.path().join("record.git");
+    let head = || run(&remote, &["rev-parse", "refs/heads/tenir/ax"]).unwrap();
+    let opened_at = head();
+
+    host.push_to_change(
+        &opened,
+        BTreeMap::from([(server_yaml.clone(), Some(b"generated\n".to_vec()))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(head(), opened_at, "the file is as it was");
+    host.push_to_change(
+        &opened,
+        BTreeMap::from([("platform/lab/system/ax/absent.yaml".to_owned(), None)]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(head(), opened_at, "there was no file to delete");
+
+    let more = BTreeMap::from([(server_yaml, Some(b"drafted\n".to_vec()))]);
+    host.push_to_change(&opened, more.clone()).await.unwrap();
+    let pushed_at = head();
+    assert_ne!(pushed_at, opened_at, "a change is pushed");
+    host.push_to_change(&opened, more).await.unwrap();
+    assert_eq!(head(), pushed_at, "the same change again adds nothing");
+}
+
 /// The person behind the dummy token, as GitHub's `/user` names her.
 async fn whoami(server: &MockServer) {
     Mock::given(method("GET"))

@@ -2,9 +2,7 @@
 
 This page takes you from an empty kind cluster on your own machine to an agent that Tenir runs and keeps: a task in a gVisor sandbox, with its scenario proven. It is for someone trying Tenir for the first time, and it explains each step as it goes; the [concepts](concepts.md) page has the words in one place.
 
-> **Before you start: what works today.** This page does not work end to end yet: steps 9 and 11 meet one more fault of the keeper inside the cluster.
->
-> Each of those steps says what fails and why. Tenir's own suite runs every stage on a kind cluster, and all of its scenarios passed in one run on release 0.5.0. But the suite runs the keeper in its own process, not inside the cluster as this page installs it. [What this quickstart does not show](#what-this-quickstart-does-not-show) lists the other gaps.
+> **Before you start.** Tenir's own suite runs every stage of this page on a kind cluster, but it runs the keeper in its own process, not inside the cluster as this page installs it. This page has not yet been run from start to finish with the keeper inside the cluster. [What this quickstart does not show](#what-this-quickstart-does-not-show) lists the other gaps.
 
 ## What you need
 
@@ -213,8 +211,6 @@ tenir declare localhost:5001/acme/echo:1.0 --team growth
 
 The keeper picks the declaration up and drafts the rest of the file in the same pull request: the image pinned by digest, a finish time, an allocation, and the scenario the image's labels propose. On a cluster that has no platform yet, there is nowhere to try the image, so the draft rests on reading it alone, and the allocation is the charter's `draft` one. Read the draft in the pull request and change what you want.
 
-> **Does not work yet.** Even once the keeper runs, it can run out of memory here. Its memory limit is 512 MiB, and it has been stopped for lack of memory while drafting a declaration.
-
 ## 10. Accept it
 
 ```bash
@@ -245,8 +241,6 @@ gh workflow run tenir-verify.yml --repo acme/record -f pr=<number>
 ```
 
 The keeper merges each one on its next tick once the gate has passed.
-
-> **Does not work yet.** The keeper has also been stopped for lack of memory right after the worker pool's step, with its limit of 512 MiB. Each time it starts again, it pushes an empty commit onto its open pull request, which runs the gate on it again.
 
 ## 12. Kept
 

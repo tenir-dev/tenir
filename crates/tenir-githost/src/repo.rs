@@ -100,6 +100,28 @@ impl Workdir {
 
     /// Writes and deletes files, and commits them. Returns the new commit.
     pub fn commit(&self, files: &Files, message: &str) -> Result<Revision, Error> {
+        self.stage(files)?;
+        self.git(&["commit", "-q", "--allow-empty", "-m", message])?;
+        self.rev_parse("HEAD")
+    }
+
+    /// Writes and deletes files, and commits them when that changes the
+    /// branch. Returns the new commit, or `None` when the files were already
+    /// as given: a commit that changes nothing would run the gate again.
+    pub fn commit_changes(&self, files: &Files, message: &str) -> Result<Option<Revision>, Error> {
+        self.stage(files)?;
+        if self
+            .git(&["diff", "--cached", "--name-only"])?
+            .trim()
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        self.git(&["commit", "-q", "-m", message])?;
+        self.rev_parse("HEAD").map(Some)
+    }
+
+    fn stage(&self, files: &Files) -> Result<(), Error> {
         for (path, contents) in files {
             let file = self.dir.join(path);
             match contents {
@@ -117,8 +139,7 @@ impl Workdir {
                 }
             }
         }
-        self.git(&["commit", "-q", "--allow-empty", "-m", message])?;
-        self.rev_parse("HEAD")
+        Ok(())
     }
 
     /// Merges `branch` into the current branch with a merge commit.

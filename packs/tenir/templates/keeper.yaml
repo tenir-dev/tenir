@@ -80,9 +80,15 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
+          # The keeper's first draft of a declaration from an image it has
+          # read compiles the secret filter's rules, and its memory peaks
+          # there near 570 MiB; through the platform's build after it, it
+          # stays under 100 MiB. A keeper on a cluster was killed at 512Mi
+          # while drafting, and runs at 2Gi: the limit keeps over three
+          # times the peak.
           resources:
-            requests: { cpu: 100m, memory: 128Mi }
-            limits: { cpu: "1", memory: 512Mi }
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: "1", memory: 2Gi }
           volumeMounts:
             - { name: work, mountPath: /var/lib/tenir }
             - { name: github-app, mountPath: /var/run/secrets/tenir/github-app, readOnly: true }

@@ -124,6 +124,31 @@ async fn a_closed_change_is_declined_and_never_merges() {
     assert!(host.merge(&opened).await.is_err());
 }
 
+/// A push of what a pull request already holds adds no commit, so the
+/// gate does not run again.
+#[tokio::test]
+async fn a_push_that_changes_nothing_adds_no_commit() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let path = "workloads/growth/notes/workload.yaml";
+    let opened = host
+        .open_change(change("declare/growth/notes", path))
+        .await
+        .unwrap();
+    let opened_at = host.change(&opened).await.unwrap().head;
+
+    let same = BTreeMap::from([(path.to_owned(), Some(b"generated\n".to_vec()))]);
+    host.push_to_change(&opened, same).await.unwrap();
+    assert_eq!(host.change(&opened).await.unwrap().head, opened_at);
+
+    let drafted = BTreeMap::from([(path.to_owned(), Some(b"drafted\n".to_vec()))]);
+    host.push_to_change(&opened, drafted.clone()).await.unwrap();
+    let pushed_at = host.change(&opened).await.unwrap().head;
+    assert_ne!(pushed_at, opened_at, "a change is pushed");
+    host.push_to_change(&opened, drafted).await.unwrap();
+    assert_eq!(host.change(&opened).await.unwrap().head, pushed_at);
+}
+
 #[tokio::test]
 async fn pushes_to_a_change_lists_open_changes_and_takes_comments() {
     let dir = TempDir::new().unwrap();

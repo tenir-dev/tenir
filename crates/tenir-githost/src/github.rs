@@ -309,7 +309,11 @@ impl GitHost for GitHub {
         let work = self.workdir().await?;
         work.fetch()?;
         work.checkout(&change.branch)?;
-        work.commit(&files, &format!("Update pull request #{}", change.number))?;
+        // A keeper that restarts halfway through a draft pushes it again.
+        let message = format!("Update pull request #{}", change.number);
+        if work.commit_changes(&files, &message)?.is_none() {
+            return Ok(());
+        }
         work.push(&change.branch)
     }
 
