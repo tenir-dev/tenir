@@ -84,8 +84,8 @@ impl Mentions {
             )
         };
         if !lives_here {
-            eprintln!(
-                "tenir slack: a mention in the channel {}, which the charter does not name",
+            note!(
+                "a mention in the channel {}, which the charter does not name",
                 mention.channel
             );
             return self
@@ -111,6 +111,7 @@ impl Mentions {
                     bot_id: None,
                     text: mention.text.clone(),
                     ts: mention.ts.clone(),
+                    metadata: None,
                 }],
                 cut: false,
             },
@@ -155,6 +156,7 @@ impl Mentions {
                 self.slack
                     .change(&at, &message.text, Some(&message.blocks))
                     .await?;
+                note!("answered in {}, thread {thread_ts}", mention.channel);
                 answer.request
             }
             Err(why) => {
@@ -162,10 +164,20 @@ impl Mentions {
                 self.slack
                     .change(&at, &message.text, Some(&message.blocks))
                     .await?;
+                note!(
+                    "could not answer in {}, thread {thread_ts}: {why}",
+                    mention.channel
+                );
                 None
             }
         };
         if let Some(request) = request {
+            note!(
+                "{} asked to {} in {}, thread {thread_ts}",
+                mention.user,
+                crate::people::what(&request),
+                mention.channel
+            );
             let said = match &self.asks {
                 Some(asks) => {
                     asks.take(Taken {

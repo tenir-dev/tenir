@@ -91,6 +91,14 @@ async fn a_matter_a_question_a_run_and_the_end_in_one_channel() {
             .mount(&slack)
             .await;
     }
+    // A new process reads the channel back first: nothing of Tenir's is
+    // there yet.
+    Mock::given(path("/conversations.history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({ "ok": true, "messages": [], "response_metadata": { "next_cursor": "" } }),
+        ))
+        .mount(&slack)
+        .await;
     Mock::given(path("/apps.connections.open"))
         .respond_with(
             ResponseTemplate::new(200)
@@ -201,7 +209,9 @@ async fn a_matter_a_question_a_run_and_the_end_in_one_channel() {
             .map(|r| {
                 (
                     r.url.path().trim_start_matches('/').to_owned(),
-                    serde_json::from_slice::<Value>(&r.body).unwrap(),
+                    // A call sent as a form, such as reading a channel
+                    // back, has a body of null.
+                    serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null),
                 )
             })
             .collect::<Vec<_>>()

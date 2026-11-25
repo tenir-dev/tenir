@@ -93,6 +93,8 @@ Sign-ins live in the Slack process's memory and are gone when it restarts. Whoev
 - Text in a thread, in a log or in a README can mislead the model into a wrong answer. It cannot make Tenir change anything.
 - Anyone in a named channel can start a run of an accepted workload at an unplanned time.
 - No process holds two of Tenir's key, the model key and the Slack tokens. The Slack process and the agent have no rights on the cluster.
+- Each of Tenir's messages about a matter carries the matter's key, as Slack's message metadata, which anyone in the workspace can read. A new pod of the Slack process finds its messages of the last week by that key, and posts none of them a second time. What it was following in threads, such as a run someone asked for, is not said once the pod is new.
+- The Slack process logs a line when it starts, then one for each mention, message posted or changed, click and request it carries out. The lines name Slack's ids, never what someone wrote.
 
 ## Slack's terms
 

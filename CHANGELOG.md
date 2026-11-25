@@ -4,6 +4,11 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- A new pod of the Slack process posts no open matter a second time. Each of Tenir's messages about a matter carries the matter's key for Tenir, as Slack's message metadata, and a Slack process that starts without its ledger finds them among the channel's messages of the last week. Before, the ledger lived on the pod's `emptyDir`, and each new pod, as a rollout makes, posted every open matter and decision again.
+- The Slack process writes to its log: a line when it starts, then one for each mention, message posted or changed, click and request it carries out, with Slack's ids and never what someone wrote. Before, it wrote only its errors, so a run with none left nothing to read.
+
 ## [0.6.0] - 2026-11-25
 
 A record from 0.5 reads as before: the charter's `console` entry is new and optional.

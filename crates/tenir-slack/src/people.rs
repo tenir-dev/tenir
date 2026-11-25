@@ -182,7 +182,7 @@ struct Pending {
 }
 
 /// A request in words, as in "Then I … as you".
-fn what(request: &Request) -> String {
+pub(crate) fn what(request: &Request) -> String {
     match request {
         Request::Decide { decision, option } => format!("answer {decision}: {option}"),
         Request::Approve { change } => format!("approve #{change}"),
@@ -305,8 +305,12 @@ impl People {
     ) -> Acted {
         if let Some(sign_in) = self.sign_in(user).await {
             return match self.carry(&sign_in, request).await {
-                Ok(line) => Acted::Done(line),
+                Ok(line) => {
+                    note!("acted for {}: {}", sign_in.login, what(request));
+                    Acted::Done(line)
+                }
                 Err(why) => {
+                    note!("did not act for {}: {why}", sign_in.login);
                     self.tell(channel, user, alone, &why).await;
                     Acted::Told
                 }
@@ -321,6 +325,11 @@ impl People {
         // Its own statement, so that the lock is let go before any await.
         let before = self.lock_pending().insert(user.to_owned(), asked);
         if let Some(before) = before {
+            note!(
+                "{user}, still connecting GitHub, asked to {} after {}",
+                what(request),
+                what(&before.request)
+            );
             let text = if before.request == *request {
                 format!(
                     "Finish connecting GitHub first: the code I gave you is still good. Then I {} as you.",
@@ -339,6 +348,7 @@ impl People {
         let started = match signin::start(&self.at.github, &self.at.api, &self.at.client_id).await {
             Ok(started) => started,
             Err(e) => {
+                note!("GitHub gave no code to connect {user}: {e}");
                 self.lock_pending().remove(user);
                 self.tell(
                     channel,
@@ -366,6 +376,7 @@ impl People {
             ),
         )
         .await;
+        note!("asked {user} to connect GitHub, to {}", what(request));
         let Some(me) = self.me.upgrade() else {
             self.lock_pending().remove(user);
             return Acted::Told;
@@ -377,6 +388,7 @@ impl People {
             // a click in between is carried out at once rather than asking
             // to connect again.
             if let Ok(sign_in) = &finished {
+                note!("{user} connected GitHub as {}", sign_in.login);
                 me.lock_sign_ins().insert(user.clone(), sign_in.clone());
             }
             let asked = me.lock_pending().remove(&user);
@@ -386,10 +398,17 @@ impl People {
             let alone = asked.alone.as_deref();
             match finished {
                 Ok(sign_in) => match me.carry(&sign_in, &asked.request).await {
-                    Ok(line) => me.say(&asked.channel, &asked.thread, &line).await,
-                    Err(why) => me.tell(&asked.channel, &user, alone, &why).await,
+                    Ok(line) => {
+                        note!("acted for {}: {}", sign_in.login, what(&asked.request));
+                        me.say(&asked.channel, &asked.thread, &line).await;
+                    }
+                    Err(why) => {
+                        note!("did not act for {}: {why}", sign_in.login);
+                        me.tell(&asked.channel, &user, alone, &why).await;
+                    }
                 },
                 Err(e) => {
+                    note!("connecting GitHub did not finish for {user}: {e}");
                     me.tell(
                         &asked.channel,
                         &user,

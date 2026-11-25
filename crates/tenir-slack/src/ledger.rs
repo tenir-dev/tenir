@@ -5,8 +5,10 @@
 //! process remembers, and it outlives a restart, so that a matter is never
 //! posted a second time.
 //!
-//! Losing it loses nothing of the truth. The messages already posted then
-//! stay as they are, and the open matters are posted afresh.
+//! Losing it loses nothing of the truth. A Slack process that starts without
+//! one, as a new pod does, finds the cards of the matters the keeper lists
+//! among the channels' recent messages, by the key each card carries. What
+//! it was following in threads is lost.
 
 use std::collections::BTreeMap;
 use std::future::Future;
