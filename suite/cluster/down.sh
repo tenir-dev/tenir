@@ -2,7 +2,8 @@
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
 # Deletes the suite's kind cluster. The local registry stays: other kind
-# clusters share it.
+# clusters share it. With KIND_EXPERIMENTAL_DOCKER_NETWORK, the suite's own
+# registry and network stay too, for its next cluster.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
