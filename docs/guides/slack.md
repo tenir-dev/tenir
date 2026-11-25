@@ -55,7 +55,7 @@ Once the change is merged, Tenir renders its Slack process and its agent, and a 
 ## What Tenir does there
 
 - **It speaks first** when a workload is unmet, when a decision waits for someone, and when a draft's time runs out. One matter has one message. When the matter ends, the message changes in place, and one line under it, also shown in the channel, says so. Otherwise it is silent: silence means every promise holds.
-- **It answers a mention.** It reads the whole thread first, so people can talk among themselves and then ask. It says where its facts come from, and that it does not know when what it can read does not say.
+- **It answers a mention.** It reads the whole thread first, so people can talk among themselves and then ask, and it leads with the fact in a line or two. Asked why something failed, it keeps apart what is established, the likely cause and what is not established, each under its label, and says where its facts come from. It says that it does not know when what it can read does not say.
 - **It starts a run** of an accepted workload when someone asks, and says in the thread how it ended.
 - **It prepares a change**, a new version or a retirement, as its own pull request. The gate judges it, and a person the charter names approves it on GitHub. A correction asked for in the same thread updates the same pull request. Tenir says in the thread what the gate said and whether it merged.
 

@@ -1,10 +1,18 @@
 {#- Copyright The Tenir Authors
     SPDX-License-Identifier: Apache-2.0 -#}
-{#- One answer: its text, where its facts come from, and the request it carries. -#}
+{#- One answer: its text, what it explains under each label, where its facts come from, and the request it carries. -#}
 {%- if a.failed %}
 <p>{{ a.failed }}</p>
 {%- else %}
 <p class="answer">{{ a.text }}</p>
+{%- for part in a.parts %}
+<p class="part">{{ part.label }}</p>
+<ul class="part-lines">
+  {%- for line in part.lines %}
+  <li>{{ line }}</li>
+  {%- endfor %}
+</ul>
+{%- endfor %}
 {%- if a.from %}
 <p class="from">{{ a.from }}</p>
 {%- endif %}

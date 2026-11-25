@@ -30,6 +30,12 @@ const ANSWER: &str = include_str!("../prompts/answer.md");
 /// The longest answer kept, in characters.
 pub const MAX_ANSWER: usize = 6000;
 
+/// The most facts kept in each part of an explanation.
+pub const MAX_FACTS: usize = 8;
+
+/// The longest fact, likely cause or source kept, in characters.
+pub const MAX_FACT: usize = 600;
+
 type Asked<'a> = Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + 'a>>;
 
 /// Where the agent's tools look: the keeper's read-only questions.
@@ -287,14 +293,41 @@ pub fn checked(text: &str) -> std::result::Result<Answer, Error> {
     if answer.text.trim().is_empty() {
         return Err(rejected("the text is empty".into()));
     }
+    // Filtered before it is cut, so that no secret loses the end the filter
+    // knows it by.
+    answer.text = tenir_secrets::filter(&answer.text).text;
     if answer.text.chars().count() > MAX_ANSWER {
         answer.text = answer.text.chars().take(MAX_ANSWER).collect();
     }
-    answer.text = tenir_secrets::filter(&answer.text).text;
-    answer.sources = answer
-        .sources
-        .iter()
-        .map(|s| tenir_secrets::filter(s).text)
-        .collect();
+    answer.established = facts(&answer.established);
+    answer.not_established = facts(&answer.not_established);
+    answer.likely_cause = answer
+        .likely_cause
+        .as_deref()
+        .map(fact)
+        .filter(|cause| !cause.is_empty());
+    answer.sources = answer.sources.iter().map(|s| fact(s)).collect();
     Ok(answer)
+}
+
+/// One part of an explanation, each fact filtered, without the empty ones,
+/// and no longer than code keeps.
+fn facts(said: &[String]) -> Vec<String> {
+    said.iter()
+        .map(|s| fact(s))
+        .filter(|s| !s.is_empty())
+        .take(MAX_FACTS)
+        .collect()
+}
+
+/// A fact, a likely cause or a source: through the secret filter, then
+/// trimmed and cut to its length. Cut first, a secret could lose the end
+/// the filter knows it by.
+fn fact(said: &str) -> String {
+    tenir_secrets::filter(said)
+        .text
+        .trim()
+        .chars()
+        .take(MAX_FACT)
+        .collect()
 }
