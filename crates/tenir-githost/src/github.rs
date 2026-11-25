@@ -18,6 +18,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
 use tenir_record::RecordPath;
+use tenir_record::values::Timestamp;
 use tokio::sync::Mutex;
 
 use crate::repo::{Identity, Workdir};
@@ -268,6 +269,9 @@ impl GitHub {
             gate,
             approvals,
             paths,
+            merged_at: pull["merged_at"]
+                .as_str()
+                .and_then(|at| Timestamp::parse(at).ok()),
         })
     }
 }

@@ -83,13 +83,24 @@ async fn github(server: &MockServer, dir: &TempDir) -> Option<GitHub> {
 }
 
 async fn pull_request(server: &MockServer, conclusion: &str) {
+    pull_request_as(
+        server,
+        conclusion,
+        json!({
+            "number": 3, "state": "open", "merged": false, "title": "Install AX",
+            "head": { "sha": "abc123", "ref": "tenir/ax" },
+        }),
+    )
+    .await;
+}
+
+/// Pull request #3 as GitHub gives `pull`, with the gate's check, an
+/// approval and the file it touches.
+async fn pull_request_as(server: &MockServer, conclusion: &str, pull: serde_json::Value) {
     Mock::given(method("GET"))
         .and(path(format!("{REPO}/pulls/3")))
         .and(header("authorization", "Bearer ghs_test"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "number": 3, "state": "open", "merged": false, "title": "Install AX",
-            "head": { "sha": "abc123", "ref": "tenir/ax" },
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pull))
         .mount(server)
         .await;
     Mock::given(method("GET"))
@@ -143,6 +154,32 @@ async fn reads_a_change_with_its_gate_and_approvals() {
         Gate::Failed {
             summary: "1 of 2 changes are not allowed yet".into()
         }
+    );
+    assert_eq!(status.merged_at, None, "an open change has not merged");
+}
+
+/// A merged change says when it merged: when its change reached main.
+#[tokio::test]
+async fn reads_when_a_merged_change_merged() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let Some(host) = github(&server, &dir).await else {
+        return;
+    };
+    pull_request_as(
+        &server,
+        "success",
+        json!({
+            "number": 3, "state": "closed", "merged": true,
+            "merged_at": "2026-11-25T13:40:14Z", "title": "Install AX",
+            "head": { "sha": "abc123", "ref": "tenir/ax" },
+        }),
+    )
+    .await;
+    let status = host.change(&three()).await.unwrap();
+    assert_eq!(status.state, State::Merged);
+    assert_eq!(
+        status.merged_at.map(|at| at.to_string()).as_deref(),
+        Some("2026-11-25T13:40:14Z")
     );
 }
 

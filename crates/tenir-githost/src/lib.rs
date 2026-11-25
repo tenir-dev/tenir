@@ -14,6 +14,7 @@ use std::future::Future;
 
 use serde::{Deserialize, Serialize};
 use tenir_record::RecordPath;
+use tenir_record::values::Timestamp;
 
 /// A commit of the record repository, in full.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -77,6 +78,10 @@ pub struct ChangeStatus {
     pub approvals: Vec<String>,
     /// The paths the change touches.
     pub paths: Vec<String>,
+    /// When it was merged: when its change reached the main branch. Only a
+    /// merged change has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_at: Option<Timestamp>,
 }
 
 #[derive(Debug, thiserror::Error)]

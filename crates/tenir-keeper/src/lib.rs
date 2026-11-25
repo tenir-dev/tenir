@@ -123,8 +123,8 @@ impl Checker for NoChecks {
     }
 }
 
-/// How long a step's objects have, by default, to be applied synced and
-/// healthy.
+/// How long a step's objects have, by default, from the merge of the step's
+/// pull request, to be applied synced and healthy.
 pub const APPLY_WITHIN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 pub fn now() -> Timestamp {
@@ -156,8 +156,11 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// The GitOps engine's application for `apps/`, where the placed
     /// workloads' objects render.
     pub apps: AppRef,
-    /// How long a step's objects have, from the step's start, to be applied
-    /// synced and healthy: past it, the step fails its checks.
+    /// How long a step's objects have, from the merge of the step's pull
+    /// request, to be applied synced and healthy: past it, the step fails
+    /// its checks. A step that waited for ops' approval has all of it once
+    /// merged. A step whose pull request has no merge the host knows of, as
+    /// one put under way on main by hand, has it from the step's start.
     pub apply_within: std::time::Duration,
     pub checker: C,
     pub inputs: Inputs,
@@ -2224,7 +2227,7 @@ where
             });
         };
         let id = execute::entry_id(record, &self.cluster, &execute::stem(planned));
-        let branch = format!("{}{id}-{}", self.branch_prefix, first.id);
+        let branch = self.step_branch(&id, &first.id);
         let charter = &record.charters[&self.cluster];
         if let Branch::Closed(found) = branch::branch(&self.host, &branch).await? {
             return self
@@ -2411,6 +2414,47 @@ where
         Ok(Status::Declined { title })
     }
 
+    /// The branch of a change's step: the changelog entry's name with the
+    /// step's.
+    fn step_branch(&self, entry: &Id, step: &str) -> String {
+        format!("{}{entry}-{step}", self.branch_prefix)
+    }
+
+    /// What the step under way is late from, once its objects' time is up.
+    /// The time runs from the merge of the step's pull request, when its
+    /// change reached main, so a step that waited for ops' approval has all
+    /// of it once merged; without a merge the host knows of, from the step's
+    /// start. `None` while time is left, or when the changelog has no such
+    /// step. The merge comes after the start, so the host is asked only once
+    /// the start is that long ago.
+    async fn late(&self, record: &Snapshot, change: &InChange) -> Result<Option<Since>, Error> {
+        let Some(started) = record
+            .changelog
+            .get(&(self.cluster.clone(), change.entry.clone()))
+            .and_then(|e| e.steps.iter().rev().find(|s| s.id == change.step))
+            .map(|s| s.started_at)
+        else {
+            return Ok(None);
+        };
+        let checked = now();
+        if !past(started, self.apply_within, checked) {
+            return Ok(None);
+        }
+        let branch = self.step_branch(&change.entry, change.step.as_str());
+        let since = match branch::branch(&self.host, &branch).await? {
+            Branch::Merged(ChangeStatus {
+                change: pull,
+                merged_at: Some(at),
+                ..
+            }) => Since::Merged {
+                change: pull.number,
+                at,
+            },
+            _ => Since::Started(started),
+        };
+        Ok(past(since.at(), self.apply_within, checked).then_some(since))
+    }
+
     async fn continue_change(
         &self,
         record: &Snapshot,
@@ -2454,29 +2498,21 @@ where
                 evidence: format!("the GitOps engine applied {}: synced and healthy", head.0),
             });
         } else {
-            // Waiting has an end: the step's start, and the time its
-            // objects have.
-            let started = record
-                .changelog
-                .get(&(self.cluster.clone(), change.entry.clone()))
-                .and_then(|e| e.steps.iter().rev().find(|s| s.id == change.step))
-                .map(|s| s.started_at.as_jiff().as_second());
-            let within = i64::try_from(self.apply_within.as_secs()).unwrap_or(i64::MAX);
-            let late =
-                started.is_some_and(|at| at.saturating_add(within) <= now().as_jiff().as_second());
+            // Waiting has an end: the time the step's objects have, from
+            // when its change reached main.
             let why = applied.message.unwrap_or_else(|| "not applied yet".into());
-            if !late {
+            let Some(since) = self.late(record, &change).await? else {
                 return Ok(Status::Applying {
                     revision: head.0.clone(),
                     why,
                 });
-            }
+            };
             checks.push(CheckRecord {
                 name: "applied".into(),
                 result: CheckResult::Failed,
                 at: now(),
                 evidence: format!(
-                    "the GitOps engine did not report {} synced and healthy within {}m of the step's start: {why}",
+                    "the GitOps engine did not report {} synced and healthy within {}m of {since}: {why}",
                     head.0,
                     self.apply_within.as_secs() / 60
                 ),
@@ -2606,7 +2642,7 @@ where
                             platform: next,
                             entry: (id.clone(), entry),
                             decision: None,
-                            branch: format!("{prefix}{id}-{}", following.id),
+                            branch: self.step_branch(id, following.id.as_str()),
                             title,
                             body: format!("The {} step passed its checks.", step.id),
                         },
@@ -2761,6 +2797,42 @@ where
         )
         .await
     }
+}
+
+/// What a step's time to be applied runs from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Since {
+    /// The merge of the step's pull request: when its change reached main.
+    Merged { change: u64, at: Timestamp },
+    /// The step's start, when the host knows of no merge of its pull
+    /// request.
+    Started(Timestamp),
+}
+
+impl Since {
+    fn at(self) -> Timestamp {
+        match self {
+            Self::Merged { at, .. } | Self::Started(at) => at,
+        }
+    }
+}
+
+impl std::fmt::Display for Since {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Merged { change, at } => write!(f, "the step's merge (#{change} at {at})"),
+            Self::Started(at) => write!(
+                f,
+                "the step's start ({at}), as no merge of its pull request was found"
+            ),
+        }
+    }
+}
+
+/// Whether `within` has gone by since `since`, at `now`.
+fn past(since: Timestamp, within: std::time::Duration, now: Timestamp) -> bool {
+    let within = i64::try_from(within.as_secs()).unwrap_or(i64::MAX);
+    since.as_jiff().as_second().saturating_add(within) <= now.as_jiff().as_second()
 }
 
 /// A change of Tenir's that waits: on its gate, an approval or a person.

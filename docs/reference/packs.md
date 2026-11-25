@@ -629,7 +629,7 @@ For each step of a component's change, the keeper:
 
 1. **Opens a pull request** with the step's files, the component's change in `platform.yaml`, and the changelog entry.
 2. **Waits for the gate.** `tenir verify` judges the step by its class and undo kind, against the charter. The keeper merges the pull request once the gate's check passes: at once when the charter lets Tenir act alone, or after the crew it names approves. A step whose undo is `none` always waits for ops.
-3. **Waits for the GitOps engine** to report the merged revision synced and healthy. If it has not within 30 minutes of the step's start, the `applied` check fails.
+3. **Waits for the GitOps engine** to report the merged revision synced and healthy. If it has not within 30 minutes of the merge, the `applied` check fails. The time runs from the merge however long the step waited for an approval, and from the step's start only when the Git host knows of no merge of its pull request.
 4. **Carries out the step's action**, if it has one. An action that is not done yet keeps the step waiting.
 5. **Runs the step's checks.** Each is passed, failed or unknown. While any is unknown and none has failed, the keeper waits and looks again on the next tick.
 6. **Records the evidence** of every check in the changelog entry, and opens the next step, or the pull request that ends the change.

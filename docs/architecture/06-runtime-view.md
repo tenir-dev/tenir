@@ -32,7 +32,7 @@ The first accepted workload needs Agent Substrate, a worker pool and AX, and Arg
 1. The keeper opens the first step as a pull request in its own name. It changes `platform.yaml` (the component and the step under way), the generated files the step renders, and the change's changelog entry.
 2. The gate judges it. A step whose class the charter gives `alone` passes; one whose class is `ask` waits for ops to approve; one whose class is `never` is refused; one whose undo kind is `none` always waits for ops.
 3. Once `tenir/verify` has passed, the keeper merges it.
-4. Argo CD applies the merged revision. The keeper waits until Argo CD's application `tenir-system` is synced and healthy at the head of `main`, for at most 30 minutes from when the step's pull request opened.
+4. Argo CD applies the merged revision. The keeper waits until Argo CD's application `tenir-system` is synced and healthy at the head of `main`, for at most 30 minutes from when the step's pull request merged.
 5. The keeper runs the step's checks and any action the step names, such as waiting for runs to end or wrapping images again, and records each check with its evidence in the changelog entry.
 6. If every check passed, the keeper opens the next step, or the pull request that closes the change with the outcome `done`. If one failed, it undoes the step, as [below](#how-a-failed-step-is-undone).
 
@@ -41,7 +41,7 @@ An approval starts no run of the gate, so after ops approve, someone runs the ga
 ```mermaid
 sequenceDiagram
   accTitle: A platform need
-  accDescr: The keeper plans a missing component and opens its first step as a pull request on the record repository. The gate judges it and posts tenir/verify; when the step's class asks ops, an ops member approves and runs the gate again. The keeper merges once the gate has passed. Argo CD reads main and applies system/. The keeper waits until Argo CD's application tenir-system is synced and healthy, at most 30 minutes after the pull request opened, runs the step's action and checks, records them in the changelog entry, and opens the next step or the done pull request.
+  accDescr: The keeper plans a missing component and opens its first step as a pull request on the record repository. The gate judges it and posts tenir/verify; when the step's class asks ops, an ops member approves and runs the gate again. The keeper merges once the gate has passed. Argo CD reads main and applies system/. The keeper waits until Argo CD's application tenir-system is synced and healthy, at most 30 minutes after the pull request merged, runs the step's action and checks, records them in the changelog entry, and opens the next step or the done pull request.
   autonumber
   actor O as ops
   participant K as keeper
@@ -60,7 +60,7 @@ sequenceDiagram
   K->>R: merge, once tenir/verify has passed
   A->>R: read main
   A->>API: apply system/
-  loop until synced and healthy, at most 30 minutes after the pull request opened
+  loop until synced and healthy, at most 30 minutes after the pull request merged
     K->>API: read the application tenir-system
   end
   K->>API: run the step's action and checks
@@ -210,7 +210,7 @@ sequenceDiagram
 
 ## How a failed step is undone
 
-A step fails when one of its checks fails, or when Argo CD has not reported it synced and healthy within 30 minutes of when its pull request opened. The keeper then records the failed checks with their evidence and acts by the step's undo kind.
+A step fails when one of its checks fails, or when Argo CD has not reported it synced and healthy within 30 minutes of when its pull request merged. The keeper then records the failed checks with their evidence and acts by the step's undo kind.
 
 | Undo kind | What the keeper does |
 | --- | --- |

@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tenir_record::RecordPath;
+use tenir_record::values::Timestamp;
 
 use crate::repo::{Identity, Workdir, run};
 use crate::{
@@ -44,6 +45,9 @@ struct Pull {
     /// Who opened it; the host's actor when empty.
     #[serde(default)]
     author: String,
+    /// When it was merged, once it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merged_at: Option<Timestamp>,
 }
 
 pub struct LocalHost {
@@ -143,6 +147,7 @@ impl LocalHost {
             approvals: Vec::new(),
             comments: Vec::new(),
             author: author.to_owned(),
+            merged_at: None,
         };
         self.save(&pull)?;
         Ok(ChangeRef {
@@ -228,6 +233,7 @@ impl LocalHost {
             gate,
             approvals: pull.approvals.clone(),
             paths,
+            merged_at: pull.merged_at,
         })
     }
 }
@@ -379,6 +385,7 @@ impl GitHost for LocalHost {
         )?;
         self.work.push(MAIN)?;
         pull.state = State::Merged;
+        pull.merged_at = Some(Timestamp::now());
         self.save(&pull)?;
         Ok(merged)
     }

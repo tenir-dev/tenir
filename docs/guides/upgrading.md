@@ -52,7 +52,7 @@ From the `keeper` step on, the gate judges with the new release too: its workflo
 
 ### When the new release does not start
 
-If the new keeper never becomes ready, the old one is still running. Each step has 30 minutes from its start for Argo CD to report it synced and healthy. Past that, the image step fails its checks, and the old keeper undoes its own move: a pull request, rendered by the old release, puts the old image back and opens one decision for ops. The keeper does not try to move itself again until ops have answered it, and then tries again whichever option they took; a pin of `tenir` stops it.
+If the new keeper never becomes ready, the old one is still running. Each step has 30 minutes from its merge for Argo CD to report it synced and healthy. Past that, the image step fails its checks, and the old keeper undoes its own move: a pull request, rendered by the old release, puts the old image back and opens one decision for ops. The keeper does not try to move itself again until ops have answered it, and then tries again whichever option they took; a pin of `tenir` stops it.
 
 Tenir's keeper tests run both cases against a local Git host. Tenir moving itself has not yet been run end to end on a cluster.
 
@@ -70,7 +70,7 @@ Each step is one pull request, titled `Move <component> <version>: the <step> st
 
 Once the step has merged, the keeper:
 
-1. waits until Argo CD reports the revision applied to `platform/<cluster>/system/`, synced and healthy. The step has 30 minutes from its start for this; past that, it fails its checks;
+1. waits until Argo CD reports the revision applied to `platform/<cluster>/system/`, synced and healthy. The step has 30 minutes from its merge for this, however long it waited for an approval; past that, it fails its checks;
 2. carries out the step's action, if the pack names one, such as waiting for running runs or wrapping images;
 3. runs the step's checks from the pack, such as a Deployment being ready or a Job having completed;
 4. writes each check's result and evidence into the changelog entry, and opens the next step.

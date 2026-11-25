@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
 use tenir_githost::local::{GateFn, LocalHost};
 use tenir_githost::repo::Identity;
-use tenir_githost::{Files, Gate, GitHost};
+use tenir_githost::{ChangeStatus, Files, Gate, GitHost, Revision};
 use tenir_keeper::execute::Checker;
 use tenir_keeper::plan::Inputs;
 use tenir_keeper::{GitDir, Keeper, Status, now};
@@ -16,7 +16,8 @@ use tenir_packs::model::Step;
 use tenir_packs::{Index, Pack};
 use tenir_record::changelog::{CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::platform::Component;
-use tenir_record::{Name, Snapshot};
+use tenir_record::values::Timestamp;
+use tenir_record::{Name, RecordPath, Snapshot};
 
 struct Applies;
 
@@ -122,10 +123,24 @@ fn keeper(
 }
 
 async fn main_record(host: &LocalHost) -> Snapshot {
-    let head = host.head().await.unwrap();
+    record_at(host, &host.head().await.unwrap())
+}
+
+/// The record at `head`, such as a pull request's.
+fn record_at(host: &LocalHost, head: &Revision) -> Snapshot {
     let (snapshot, errors) = Snapshot::from_git(host.repository(), &head.0).unwrap();
     assert!(errors.is_empty(), "{errors:#?}");
     snapshot
+}
+
+/// The open pull request numbered `number`.
+async fn open_change(host: &LocalHost, number: u64) -> ChangeStatus {
+    host.all_open_changes()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.change.number == number)
+        .unwrap()
 }
 
 /// Ticks until the keeper has nothing to do, and returns every status.
@@ -1211,9 +1226,112 @@ async fn a_step_whose_objects_stay_unhealthy_fails_when_its_time_is_up() {
         .expect("a decision for ops");
     assert!(
         decision.question.contains("did not report")
-            && decision.question.contains("synced and healthy within 0m"),
+            && decision
+                .question
+                .contains("synced and healthy within 0m of the step's merge (#"),
         "{}",
         decision.question
+    );
+}
+
+/// A step that waits for ops' approval has all of its time to be applied
+/// once it merges: approved an hour after Tenir opened it, it waits for its
+/// objects rather than failing at the first look. Its time is up only from
+/// the merge, and its evidence says so.
+#[tokio::test]
+async fn a_step_merged_an_hour_after_it_started_still_gets_its_time() {
+    let dir = TempDir::new().unwrap();
+    // The gate passes once someone has approved, as a charter that asks would.
+    let host = LocalHost::create(
+        dir.path(),
+        &tree(),
+        "tenir[bot]",
+        identity(),
+        Box::new(|input| {
+            if input.approvals.is_empty() {
+                Gate::Pending
+            } else {
+                Gate::Passed
+            }
+        }),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let mut keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with(NeverHealthy, Checks(None), inputs());
+    let opened = keeper.tick().await;
+    let Status::Opened { change, .. } = opened else {
+        panic!("{opened:?}");
+    };
+    assert!(matches!(keeper.tick().await, Status::Waiting { .. }));
+
+    // Ops approve an hour after Tenir opened the step: its changelog entry
+    // says it started an hour before.
+    let step = open_change(&keeper.host, change).await;
+    let path = step
+        .paths
+        .iter()
+        .find(|p| p.starts_with("changelog/"))
+        .unwrap()
+        .clone();
+    let Ok(RecordPath::ChangelogEntry { cluster, entry: id }) = RecordPath::parse(&path) else {
+        panic!("{path}");
+    };
+    let key = (cluster, id);
+    let mut entry = record_at(&keeper.host, &step.head).changelog[&key].clone();
+    let hour_before = Timestamp::from_jiff(
+        entry
+            .opened_at
+            .as_jiff()
+            .checked_sub(jiff::SignedDuration::from_hours(1))
+            .unwrap(),
+    );
+    entry.opened_at = hour_before;
+    entry.steps[0].started_at = hour_before;
+    let rewritten = serde_saphyr::to_string(&entry).unwrap().into_bytes();
+    keeper
+        .host
+        .push_to_change(&step.change, BTreeMap::from([(path, Some(rewritten))]))
+        .await
+        .unwrap();
+    keeper.host.approve(&step.change, "avery").unwrap();
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+
+    // Its time runs from the merge, just now, so it waits for its objects.
+    let waiting = keeper.tick().await;
+    assert!(
+        matches!(&waiting, Status::Applying { why, .. } if why.contains("Progressing")),
+        "{waiting:?}"
+    );
+
+    // Its time from the merge is up: it fails, naming the merge.
+    keeper.apply_within = std::time::Duration::ZERO;
+    let failed = keeper.tick().await;
+    let Status::Opened {
+        change: undo,
+        title,
+    } = &failed
+    else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(
+        title,
+        "Install tenir-workers v1.0.0: the pool step failed its checks"
+    );
+    let undoing = record_at(&keeper.host, &open_change(&keeper.host, *undo).await.head);
+    let checks = &undoing.changelog[&key].steps[0].checks;
+    assert!(
+        checks.iter().any(|c| c.name == "applied"
+            && c.result == CheckResult::Failed
+            && c.evidence.contains(&format!(
+                "synced and healthy within 0m of the step's merge (#{change} at "
+            ))),
+        "{checks:#?}"
     );
 }
 

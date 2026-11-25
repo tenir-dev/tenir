@@ -8,6 +8,7 @@ use tenir_githost::local::LocalHost;
 use tenir_githost::repo::{Identity, run};
 use tenir_githost::{Error, Files, Gate, GitHost, NewChange, State};
 use tenir_record::RecordPath;
+use tenir_record::values::Timestamp;
 
 fn identity() -> Identity {
     Identity {
@@ -81,11 +82,21 @@ async fn opens_approves_and_merges() {
     let status = host.change(&opened).await.unwrap();
     assert_eq!(status.approvals, ["avery"]);
     assert_eq!(status.gate, Gate::Passed);
+    assert_eq!(status.merged_at, None, "an open change has not merged");
 
+    let merging = Timestamp::now();
     let merged = host.merge(&opened).await.unwrap();
     assert_ne!(merged, before);
     assert_eq!(host.head().await.unwrap(), merged);
-    assert_eq!(host.change(&opened).await.unwrap().state, State::Merged);
+    let status = host.change(&opened).await.unwrap();
+    assert_eq!(status.state, State::Merged);
+    assert!(
+        status
+            .merged_at
+            .is_some_and(|at| merging <= at && at <= Timestamp::now()),
+        "it says when it merged: {:?}",
+        status.merged_at
+    );
     assert_eq!(
         file_on_main(&host, "platform/lab/system/ax/server.yaml").as_deref(),
         Some("generated\n")
