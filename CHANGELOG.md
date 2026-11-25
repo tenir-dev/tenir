@@ -7,6 +7,8 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 ### Changed
 
 - An answer of Tenir's that explains a failure or a cause keeps three things apart: what is established, which its tools showed; the likely cause; and what is not established. The agent's answer carries each in its own field, `established`, `likelyCause` and `notEstablished`, and Slack and the console show each under its label. Its lead is a sentence or two, and in Slack only an answer that explains says where its facts come from. Before, one paragraph mixed what was read with what was inferred, and every answer ended with its sources.
+- A request made in a Slack thread is one message, changed in place. Tenir's own words say what is done, such as "One run of growth/nosy, as asked.", the model adds at most one sentence of what it expects, and the message then says how it goes, such as "The run nosy-nvxlh of growth/nosy failed: exit code 1." An end that comes more than ten minutes after the request is also said as a line, since Slack tells nobody of a message that changes. Before, the model's answer, "I started the run …" and the run's end were three messages, and a prepared change said that "a person the charter names approves it on GitHub".
+- Tenir says in code's words that it cannot change a charter. The agent names a request to change the charter, such as widening a team's reach, as `amend`, with what it changes and the workload it is for, and Slack and the console answer "I cannot change growth's reach: it is in the charter, which only ops change.", with a button to the workload's open decision in Slack. Before, the model wrote the refusal.
 
 ### Fixed
 
@@ -14,6 +16,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 - A new pod of the Slack process posts no open matter a second time. Each of Tenir's messages about a matter carries the matter's key for Tenir, as Slack's message metadata, and a Slack process that starts without its ledger finds them among the channel's messages of the last week. Before, the ledger lived on the pod's `emptyDir`, and each new pod, as a rollout makes, posted every open matter and decision again.
 - The Slack process writes to its log: a line when it starts, then one for each mention, message posted or changed, click and request it carries out, with Slack's ids and never what someone wrote. Before, it wrote only its errors, so a run with none left nothing to read.
 - The agent passes an answer through the secret filter before it cuts the answer to its length. Before, it cut first, and a secret at the cut could lose the end the filter knows it by.
+- In Slack, the line that asks someone to connect GitHub before Tenir acts in their name follows its request: it is part of the request's own message, which changes when a later request replaces it, when the request is carried out, and when it is not. Before, "Once you have, I declare … in your name." stayed in the first thread after a later request replaced it.
 
 ## [0.6.0] - 2026-11-25
 

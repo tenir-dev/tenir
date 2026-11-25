@@ -96,6 +96,18 @@ pub enum Request {
     /// Let Tenir change the cluster again. Only in the name of someone in
     /// ops.
     Release,
+    /// Change the charter: a team's reach, share or people, the authority,
+    /// or the channels Tenir lives in. Tenir cannot, whoever asks: code
+    /// refuses it, and says who can.
+    Amend {
+        /// What the person wants changed, in a few words, such as
+        /// "growth's reach".
+        what: String,
+        /// The workload it is for, as `<team>/<name>`, when there is one:
+        /// the way to its open decision.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workload: Option<String>,
+    },
 }
 
 impl Answer {
@@ -183,6 +195,32 @@ mod tests {
             ..plain
         };
         assert!(!blank.explains());
+    }
+
+    #[test]
+    fn a_change_to_the_charter_is_named_but_needs_nobody_s_name() {
+        let amend: Request = serde_json::from_value(json!({
+            "kind": "amend", "what": "growth's reach", "workload": "growth/nosy",
+        }))
+        .unwrap();
+        assert_eq!(
+            amend,
+            Request::Amend {
+                what: "growth's reach".into(),
+                workload: Some("growth/nosy".into()),
+            }
+        );
+        // Nobody's name makes it Tenir's to do.
+        assert!(!amend.needs_a_person());
+        let bare: Request =
+            serde_json::from_value(json!({ "kind": "amend", "what": "the charter" })).unwrap();
+        assert_eq!(
+            bare,
+            Request::Amend {
+                what: "the charter".into(),
+                workload: None,
+            }
+        );
     }
 
     #[test]

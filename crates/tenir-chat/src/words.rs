@@ -47,6 +47,16 @@ pub fn kept_again(matter: &Matter) -> bool {
         .is_some_and(|e| e.outcome == Outcome::KeptAgain)
 }
 
+/// What Tenir answers to a request to change the charter, such as a team's
+/// reach, which it cannot make whoever asks: code's words, in Slack and in
+/// the console alike.
+pub fn cannot_amend(what: &str) -> String {
+    let what = what.trim().trim_end_matches('.');
+    format!(
+        "I cannot change {what}: it is in the charter, which only ops change. Until they do, {what} stays as it is."
+    )
+}
+
 /// What failed or is asked, the engine's reading of why, and, while the
 /// matter is open, what Tenir does and what applies meanwhile. A
 /// decision's meanwhile goes with its choice instead.

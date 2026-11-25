@@ -224,6 +224,22 @@ async fn a_request_comes_back_typed_and_a_bad_answer_is_rejected() {
         checked(r#"{"text": "  "}"#),
         Err(Error::Rejected { .. })
     ));
+    // An answer that names a request may say nothing else: code says what
+    // is done and how it goes.
+    let quiet =
+        checked(r#"{"text": "", "request": {"kind": "run", "workload": "growth/notes"}}"#).unwrap();
+    assert_eq!(quiet.text, "");
+    let amend = checked(
+        r#"{"text": "", "request": {"kind": "amend", "what": "growth's reach", "workload": "growth/nosy"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        amend.request,
+        Some(Asked::Amend {
+            what: "growth's reach".into(),
+            workload: Some("growth/nosy".into()),
+        })
+    );
     assert!(matches!(
         checked(r#"{"text": "x", "request": {"kind": "drop-database"}}"#),
         Err(Error::Rejected { .. })

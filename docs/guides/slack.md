@@ -56,8 +56,9 @@ Once the change is merged, Tenir renders its Slack process and its agent, and a 
 
 - **It speaks first** when a workload is unmet, when a decision waits for someone, and when a draft's time runs out. One matter has one message. When the matter ends, the message changes in place, and one line under it, also shown in the channel, says so. Otherwise it is silent: silence means every promise holds.
 - **It answers a mention.** It reads the whole thread first, so people can talk among themselves and then ask, and it leads with the fact in a line or two. Asked why something failed, it keeps apart what is established, the likely cause and what is not established, each under its label, and says where its facts come from. It says that it does not know when what it can read does not say.
-- **It starts a run** of an accepted workload when someone asks, and says in the thread how it ended.
-- **It prepares a change**, a new version or a retirement, as its own pull request. The gate judges it, and a person the charter names approves it on GitHub. A correction asked for in the same thread updates the same pull request. Tenir says in the thread what the gate said and whether it merged.
+- **It starts a run** of an accepted workload when someone asks. Its answer becomes the run's own message: what is done, in Tenir's own words, at most a sentence of what it expects, and then how the run ends, changed in place. An end that comes more than ten minutes after the request is also said as a line, since Slack tells nobody of a message that changes.
+- **It prepares a change**, a new version or a retirement, as its own pull request, which the gate judges and the people the charter names approve on GitHub. A correction asked for in the same thread updates the same pull request. The request's own message says what the gate said and whether it merged.
+- **It cannot change the charter**, whoever asks. A request to widen a team's reach, share or people gets the same words from code each time: only ops change the charter. A button beside them opens the workload's open decision, when it has one.
 
 A reply that leads somewhere, to a pull request or to the page where a person connects GitHub, carries a button beside it that opens the address.
 
@@ -75,7 +76,7 @@ slack:
 
 Then a person connects GitHub once from Slack, by the device flow of your `tenir` GitHub App, and what they ask for or click is done as them: their own pull request, their own approval. The charter is asked first, and a refusal is shown to that person only. Messages that wait for a decision or an approval then carry buttons, and each button asks once more before it counts.
 
-The first time, Tenir shows the person alone the page and the code to connect, beside the message they clicked, and says what it will do once they have. Until they have, each click replaces the one before, and Tenir says which it keeps: a wrong button clicked first is undone by clicking the right one.
+The first time, Tenir shows the person alone the page and the code to connect, beside the message they clicked, and says what it will do once they have. Until they have, each click replaces the one before, and Tenir says which it keeps: a wrong button clicked first is undone by clicking the right one. A request made in a thread says in its own message that it waits for them to connect, and then how it went; one that a later request replaced says so.
 
 For this, the `tenir` app needs **Enable Device Flow** switched on in its settings on GitHub, and its client ID added to its Secret as `client-id`:
 

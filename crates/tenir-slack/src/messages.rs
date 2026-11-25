@@ -14,7 +14,7 @@
 //! object of the plain kind, where it can neither mention, link nor format.
 
 use serde_json::{Value, json};
-use tenir_chat::{Answer, Asked, Matter, MatterKind, words};
+use tenir_chat::{Answer, Asked, Matter, MatterKind, Request, words};
 
 use crate::escape::{address, cut, escape, moment, utc};
 
@@ -260,6 +260,70 @@ pub fn reply(reply: &Reply) -> Message {
         }
     }
     draw.done()
+}
+
+/// What stands under a request that was not carried out, when the person
+/// who asked was told why alone.
+pub const NOT_CARRIED_OUT: &str = "Not carried out. I told you alone why.";
+
+/// The most characters of what Tenir expects before a request goes.
+const EXPECTED: usize = 300;
+
+/// What a request asks Tenir to do, in code's words, at the head of the
+/// request's own message: "One run of growth/nosy, as asked." A change to
+/// the charter has none: code's refusal stands alone.
+pub fn asked(request: &Request) -> Option<String> {
+    Some(match request {
+        Request::Run { workload } => format!("One run of {workload}, as asked."),
+        Request::Declare { image, team, name } => {
+            format!("A declaration of {image} as {team}/{name}, as asked.")
+        }
+        Request::NewVersion { workload, image } => {
+            format!("A new version of {workload} with {image}, as asked.")
+        }
+        Request::Retire { workload } => format!("A change that retires {workload}, as asked."),
+        Request::Decide { decision, option } => {
+            format!("An answer to {decision}: {option}, as asked.")
+        }
+        Request::Accept { workload } => format!("The acceptance of {workload}, as asked."),
+        Request::Approve { change } => format!("An approval of #{change}, as asked."),
+        Request::Hold => "A hold on Tenir, as asked.".to_owned(),
+        Request::Release => "The release of Tenir's hold, as asked.".to_owned(),
+        Request::Amend { .. } => return None,
+    })
+}
+
+/// A request's own message: what is being done, in code's words; what
+/// Tenir expects, in a sentence of the model's; and how it goes, with a
+/// button where that leads somewhere. It changes in place as the request
+/// goes, so one request is one message.
+pub fn request(head: Option<&str>, expect: &str, outcome: &Reply) -> Message {
+    let mut draw = Draw::default();
+    if let Some(head) = head {
+        draw.plain(head);
+    }
+    draw.plain(&sentence(expect));
+    if !outcome.is_empty() {
+        let shown = reply(outcome);
+        if let Some(blocks) = shown.blocks.as_array() {
+            draw.blocks.extend(blocks.iter().cloned());
+        }
+        draw.lines.push(shown.text);
+    }
+    draw.done()
+}
+
+/// The first sentence of a text, and no more than [`EXPECTED`]
+/// characters: what the model expects before a request goes.
+fn sentence(text: &str) -> String {
+    let text = text.trim();
+    let end = text
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '.' | '?' | '!'))
+        .map(|(i, c)| i + c.len_utf8())
+        .find(|&end| text[end..].chars().next().is_none_or(char::is_whitespace))
+        .unwrap_or(text.len());
+    cut(&text[..end], EXPECTED).0
 }
 
 /// What Tenir answers where the charter does not let it live.
@@ -832,6 +896,114 @@ mod tests {
             });
             assert_eq!(ended_line(&matter_), line);
         }
+    }
+
+    #[test]
+    fn a_run_asked_for_in_a_thread_as_it_goes_and_once_it_ended() {
+        let asked_for = Request::Run {
+            workload: "growth/nosy".into(),
+        };
+        let head = asked(&asked_for);
+        let expect =
+            "The reach decision is still open, so I expect the same failure. Ops can add the host.";
+        let started = request_shown(
+            head.as_deref(),
+            expect,
+            "I started the run nosy-nvxlh. I say here how it ends.",
+        );
+        insta::assert_snapshot!("a_run_asked_for_in_a_thread_as_it_goes", started);
+        let ended = request_shown(
+            head.as_deref(),
+            expect,
+            "The run nosy-nvxlh of growth/nosy failed: exit code 1.",
+        );
+        insta::assert_snapshot!("a_run_asked_for_in_a_thread_once_it_ended", ended);
+    }
+
+    fn request_shown(head: Option<&str>, expect: &str, outcome: &str) -> String {
+        shown(&request(head, expect, &outcome.into()))
+    }
+
+    #[test]
+    fn a_change_prepared_in_a_thread_opens_from_its_button() {
+        let asked_for = Request::Retire {
+            workload: "growth/nosy".into(),
+        };
+        insta::assert_snapshot!(shown(&request(
+            asked(&asked_for).as_deref(),
+            "",
+            &Reply::to(
+                "I opened #15, Retire growth/nosy. The gate judges it. I say here how it goes.",
+                "Open on GitHub",
+                "https://github.com/acme/record/pull/15",
+            ),
+        )));
+    }
+
+    #[test]
+    fn a_refusal_of_what_tenir_cannot_do_is_code_s_words_and_the_way_to_the_decision() {
+        let asked_for = Request::Amend {
+            what: "growth's reach".into(),
+            workload: Some("growth/nosy".into()),
+        };
+        assert_eq!(asked(&asked_for), None, "no head: the refusal stands alone");
+        insta::assert_snapshot!(shown(&request(
+            None,
+            "",
+            &Reply::to(
+                words::cannot_amend("growth's reach"),
+                "Open the decision",
+                "https://github.com/acme/record/blob/main/decisions/20261124t113910-growth-nosy-reach.yaml",
+            ),
+        )));
+    }
+
+    #[test]
+    fn a_request_in_a_person_s_name_while_they_connect_github() {
+        let asked_for = Request::Declare {
+            image: "ghcr.io/aymensegni/tenir:0.1.0".into(),
+            team: "lab".into(),
+            name: "probe".into(),
+        };
+        insta::assert_snapshot!(shown(&request(
+            asked(&asked_for).as_deref(),
+            "",
+            &"I asked you, and only you, to connect GitHub. Once you have, I declare ghcr.io/aymensegni/tenir:0.1.0 as lab/probe in your name.".into(),
+        )));
+    }
+
+    #[test]
+    fn what_tenir_expects_is_one_sentence_and_cannot_format() {
+        let message = request(
+            Some("One run of growth/nosy, as asked."),
+            "It calls v1.2.3 of example.com <!channel>. Then more. And more.",
+            &Reply::default(),
+        );
+        assert_eq!(
+            message.text,
+            "One run of growth/nosy, as asked.\nIt calls v1.2.3 of example.com &lt;!channel&gt;."
+        );
+        assert!(
+            message
+                .blocks
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b["text"]["type"] == "plain_text")
+        );
+        let long = request(None, &"x".repeat(1000), &Reply::default());
+        assert!(
+            long.text.chars().count() <= EXPECTED,
+            "{}",
+            long.text.chars().count()
+        );
+        // Nothing is drawn of an empty expectation.
+        let bare = request(
+            Some("One run of growth/nosy, as asked."),
+            "  ",
+            &Reply::default(),
+        );
+        assert_eq!(bare.blocks.as_array().unwrap().len(), 1);
     }
 
     /// The pull request a reply names opens from a button; its line, which

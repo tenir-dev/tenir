@@ -1,0 +1,36 @@
+---
+source: crates/tenir-slack/src/messages.rs
+expression: "shown(&request(asked(&asked_for).as_deref(), \"\",\n&Reply::to(\"I opened #15, Retire growth/nosy. The gate judges it. I say here how it goes.\",\n\"Open on GitHub\", \"https://github.com/acme/record/pull/15\",),))"
+---
+A change that retires growth/nosy, as asked.
+I opened #15, Retire growth/nosy. The gate judges it. I say here how it goes.
+https://github.com/acme/record/pull/15
+---
+[
+  {
+    "text": {
+      "emoji": false,
+      "text": "A change that retires growth/nosy, as asked.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  },
+  {
+    "accessory": {
+      "action_id": "open",
+      "text": {
+        "emoji": false,
+        "text": "Open on GitHub",
+        "type": "plain_text"
+      },
+      "type": "button",
+      "url": "https://github.com/acme/record/pull/15"
+    },
+    "text": {
+      "emoji": false,
+      "text": "I opened #15, Retire growth/nosy. The gate judges it. I say here how it goes.",
+      "type": "plain_text"
+    },
+    "type": "section"
+  }
+]
