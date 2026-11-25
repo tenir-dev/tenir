@@ -369,8 +369,9 @@ pub async fn serve_record(runs: Arc<StandinRuns>, views: Views, tree: &str) -> S
     serve_with(runs, views, idle(), record_of(tree)).await
 }
 
-/// The filter compiles its rules on its first use, which takes seconds in
-/// a test build: once, before any page waits on it.
+/// The filter reads its rules on its first use: once, before any page waits
+/// on it. Each rule's regex still compiles when a text first names one of
+/// its keywords.
 fn warm() {
     static WARM: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     WARM.get_or_init(|| {
