@@ -6,6 +6,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ### Fixed
 
+- A matter keeps what the keeper saw apart from its reading. What its diagnosis saw, such as "It calls example.com, which its reach does not name.", stands with what failed, and where it reads the failure started is the likely cause, unless the engine gave one. A decision about a workload's reach says that runs continue and the reach still does not name the host, and that keeping the reach means its runs keep failing if they still call it. Before, a matter said "It started in the workload's reach", and the decision that "calls to example.com are refused", though the run record may hold no refusal.
 - A new pod of the Slack process posts no open matter a second time. Each of Tenir's messages about a matter carries the matter's key for Tenir, as Slack's message metadata, and a Slack process that starts without its ledger finds them among the channel's messages of the last week. Before, the ledger lived on the pod's `emptyDir`, and each new pod, as a rollout makes, posted every open matter and decision again.
 - The Slack process writes to its log: a line when it starts, then one for each mention, message posted or changed, click and request it carries out, with Slack's ids and never what someone wrote. Before, it wrote only its errors, so a run with none left nothing to read.
 
