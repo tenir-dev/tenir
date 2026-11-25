@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The rules of the gate (`docs/security-model.md`), applied to each change with the charter of the base
-//! revision, the change's author and its approvals.
+//! revision, the change's author, who pushed to it and its approvals.
 
 use std::collections::BTreeSet;
 
@@ -17,13 +17,21 @@ use crate::change::{Change, changes};
 use crate::classify::{Classified, PackIndex, Subject, classify};
 use crate::report::{Outcome, Report, Requirement, RevisionError, Verdict};
 
-/// Who made a change and who approved it, as the Git host reports them,
-/// whether the head's generated files are exactly what its sources render to
-/// (`tenir_packs::render::check`), and the moment the change is judged at.
-/// The verdict reads no clock: whoever asks for it says what time it is.
+/// Who made a change, who pushed to it and who approved it, as the Git host
+/// reports them, whether the head's generated files are exactly what its
+/// sources render to (`tenir_packs::render::check`), and the moment the
+/// change is judged at. The verdict reads no clock: whoever asks for it says
+/// what time it is.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
+    /// Who opened the pull request.
     pub actor: &'a str,
+    /// Everyone who pushed to it, or `None` when the Git host cannot say, as
+    /// for a pull request from a fork. Being the author meets a need only
+    /// when the actor and every one of them are in that crew, and they are
+    /// known; when the charter's bot is among them, the change is judged as
+    /// Tenir's.
+    pub pushers: Option<&'a [String]>,
     pub approvals: &'a [String],
     pub rendered: bool,
     pub now: tenir_record::values::Timestamp,
@@ -68,9 +76,28 @@ pub fn verdict(
             })
         })
         .collect();
+    // Who pushed is said only when it is not the actor alone.
+    let pushed_by = match request.pushers {
+        Some(pushers)
+            if pushers
+                .iter()
+                .any(|p| !p.eq_ignore_ascii_case(request.actor)) =>
+        {
+            let mut seen: Vec<String> = Vec::new();
+            for p in pushers {
+                if !seen.iter().any(|s| s.eq_ignore_ascii_case(p)) {
+                    seen.push(p.clone());
+                }
+            }
+            seen
+        }
+        _ => Vec::new(),
+    };
     Report {
         passed: errors.is_empty() && verdicts.iter().all(Verdict::allowed),
         actor: request.actor.to_owned(),
+        pushed_by,
+        pushers_unknown: request.pushers.is_none(),
         approvals: request.approvals.to_vec(),
         errors,
         verdicts,
@@ -92,7 +119,7 @@ struct Judge<'a> {
 
 impl Judge<'_> {
     fn judge(&self, c: &Classified) -> Outcome {
-        if self.actor_is_bot()
+        if self.tenirs()
             && let Some(cluster) = self.held_cluster(&c.subject)
         {
             return refused(format!(
@@ -104,9 +131,7 @@ impl Judge<'_> {
             Subject::Workload { workload } => self.workload(c, workload),
             Subject::Decision { id } => self.decision(c, id),
             Subject::Changelog { .. } => match c.change {
-                Change::ChangelogAdded { .. } | Change::ChangelogGrew { .. }
-                    if self.actor_is_bot() =>
-                {
+                Change::ChangelogAdded { .. } | Change::ChangelogGrew { .. } if self.tenirs() => {
                     allowed("Tenir writes the changelog")
                 }
                 Change::ChangelogAdded { .. } | Change::ChangelogGrew { .. } => {
@@ -114,10 +139,10 @@ impl Judge<'_> {
                 }
                 _ => refused("the changelog only grows: an entry is never rewritten or removed"),
             },
-            Subject::PlatformNote { .. } if self.actor_is_bot() => {
+            Subject::PlatformNote { .. } if self.tenirs() => {
                 allowed("Tenir's own notes in platform.yaml")
             }
-            Subject::Platform { .. } | Subject::PlatformNote { .. } if !self.actor_is_bot() => {
+            Subject::Platform { .. } | Subject::PlatformNote { .. } if !self.tenirs() => {
                 refused("Tenir writes platform.yaml; people pin components in the charter instead")
             }
             Subject::Platform { cluster } => {
@@ -130,7 +155,7 @@ impl Judge<'_> {
                 self.by_authority(charter, class, undo, None)
             }
             Subject::PlatformNote { .. } => unreachable!("handled above for both authors"),
-            Subject::Generated { .. } if !self.actor_is_bot() => refused(
+            Subject::Generated { .. } if !self.tenirs() => refused(
                 "a generated file changes only through its sources, never by hand: pin the component in the charter instead",
             ),
             Subject::Generated { .. } if self.request.rendered => {
@@ -154,14 +179,12 @@ impl Judge<'_> {
                     "",
                 ),
             },
-            Subject::Gate if self.actor_is_bot() => {
+            Subject::Gate if self.tenirs() => {
                 refused("Tenir never changes the gate's workflow or the owners file")
             }
             Subject::Gate => self.decide(vec![self.ops_of_all("only ops change the gate")], ""),
             Subject::Readme => allowed("the README is free text"),
-            Subject::Outside { .. } if self.actor_is_bot() => {
-                refused("Tenir writes only the record")
-            }
+            Subject::Outside { .. } if self.tenirs() => refused("Tenir writes only the record"),
             Subject::Outside { workflow: true } => self.decide(
                 vec![self.ops_of_all(
                     "a workflow can act on the gate, so ops approve changes under .github/",
@@ -173,7 +196,7 @@ impl Judge<'_> {
     }
 
     fn charter(&self, c: &Classified, cluster: &Name) -> Outcome {
-        if self.actor_is_bot() {
+        if self.tenirs() {
             return refused(
                 "Tenir never changes a charter: pins and holds are made in a person's name",
             );
@@ -232,7 +255,7 @@ impl Judge<'_> {
         };
         let team = Crew::Team(w.team.clone());
         if let Change::WorkloadRemoved { .. } = c.change {
-            if self.actor_is_bot() && self.draft_ended(charter, w) {
+            if self.tenirs() && self.draft_ended(charter, w) {
                 return allowed("its draft period ended, so Tenir retires it");
             }
             return self.decide(
@@ -265,7 +288,7 @@ impl Judge<'_> {
         }
 
         let mut needs = Vec::new();
-        if !self.actor_is_bot() {
+        if !self.tenirs() {
             needs.push(self.need(team.clone(), charter, "only its team changes a workload"));
         } else if c.class == Some(ChangeClass::WorkloadSameVersion) {
             if let Some(outcome) = self.authority_need(
@@ -312,18 +335,16 @@ impl Judge<'_> {
 
     fn decision(&self, c: &Classified, id: &Id) -> Outcome {
         match c.change {
-            Change::DecisionOpened { .. } if self.actor_is_bot() => {
-                allowed("Tenir opens decisions")
-            }
+            Change::DecisionOpened { .. } if self.tenirs() => allowed("Tenir opens decisions"),
             Change::DecisionOpened { .. } => refused("only Tenir opens decisions"),
-            Change::DecisionWithdrawn { .. } if self.actor_is_bot() => {
+            Change::DecisionWithdrawn { .. } if self.tenirs() => {
                 allowed("Tenir withdraws a decision whose cause has gone")
             }
             Change::DecisionWithdrawn { .. } => {
                 refused("only Tenir withdraws a decision; its crew answers it instead")
             }
             Change::DecisionAnswered { .. } => {
-                if self.actor_is_bot() {
+                if self.tenirs() {
                     return refused("Tenir does not answer decisions: the crew that owns one does");
                 }
                 let Some(decision) = self.head.decisions.get(id) else {
@@ -473,11 +494,30 @@ impl Judge<'_> {
     }
 
     /// Whether the author, or an approval from someone other than the author
-    /// and the bot, comes from one of `members`.
+    /// and the bot, comes from one of `members`. Being the author counts
+    /// only when everyone who pushed to the change is one of them too, and
+    /// the Git host could say who did.
     fn met_by(&self, members: &[Login]) -> Option<String> {
         let actor = self.request.actor;
-        if !self.actor_is_bot() && members.iter().any(|m| m.matches(actor)) {
-            return Some(format!("{actor} is the author"));
+        let member = |login: &str| members.iter().any(|m| m.matches(login));
+        if !self.tenirs()
+            && member(actor)
+            && let Some(pushers) = self.request.pushers
+            && pushers.iter().all(|p| member(p))
+        {
+            let others: Vec<&str> = pushers
+                .iter()
+                .filter(|p| !p.eq_ignore_ascii_case(actor))
+                .map(String::as_str)
+                .collect();
+            return Some(if others.is_empty() {
+                format!("{actor} is the author")
+            } else {
+                format!(
+                    "{actor} is the author, with pushes by {}",
+                    others.join(", ")
+                )
+            });
         }
         self.request
             .approvals
@@ -487,8 +527,14 @@ impl Judge<'_> {
             .map(|a| format!("approved by {a}"))
     }
 
-    fn actor_is_bot(&self) -> bool {
+    /// Whether the change is judged as Tenir's: the charter's bot opened
+    /// it, or pushed to it.
+    fn tenirs(&self) -> bool {
         self.is_bot(self.request.actor)
+            || self
+                .request
+                .pushers
+                .is_some_and(|pushers| pushers.iter().any(|p| self.is_bot(p)))
     }
 
     fn is_bot(&self, login: &str) -> bool {

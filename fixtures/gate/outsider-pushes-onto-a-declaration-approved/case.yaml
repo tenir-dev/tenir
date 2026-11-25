@@ -1,0 +1,9 @@
+# The same pull request, approved by another member of growth.
+base: lab
+head: owner-declares
+author: alice
+pushed: [alice, mallory]
+approvals: [bob]
+passes: true
+expect:
+  - { change: workload growth/summarizer declared, outcome: allowed, why: "team growth: approved by bob" }

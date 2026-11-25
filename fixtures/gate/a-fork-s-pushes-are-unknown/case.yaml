@@ -1,0 +1,9 @@
+# alice declares from a fork, whose pushes the gate cannot read. Her
+# authorship meets no need: growth approves.
+base: lab
+head: owner-declares
+author: alice
+pushersUnknown: true
+passes: false
+expect:
+  - { change: workload growth/summarizer declared, outcome: needs, from: [team growth] }

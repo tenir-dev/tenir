@@ -19,6 +19,10 @@ struct Case {
     remove: Vec<String>,
     author: String,
     #[serde(default)]
+    pushed: Option<Vec<String>>,
+    #[serde(default, rename = "pushersUnknown")]
+    pushers_unknown: bool,
+    #[serde(default)]
     approvals: Vec<String>,
     passes: bool,
     expect: Vec<Expect>,
@@ -148,6 +152,12 @@ fn the_gate_matrix_holds_through_the_command() {
             "--json",
             "--offline",
         ];
+        for login in case.pushed.iter().flatten() {
+            args.extend(["--pushed-by", login.as_str()]);
+        }
+        if case.pushers_unknown {
+            args.push("--pushers-unknown");
+        }
         for login in &case.approvals {
             args.extend(["--approved-by", login.as_str()]);
         }
@@ -308,5 +318,56 @@ fn a_pull_request_into_a_side_branch_fails() {
     assert!(
         stdout.contains("merges into release-notes-draft, not into the default branch main"),
         "{stdout}"
+    );
+}
+
+/// Who pushed is said with --pushed-by, or not known with
+/// --pushers-unknown, never both.
+#[test]
+fn pushers_are_named_or_unknown_not_both() {
+    let name = "outsider-pushes-onto-a-declaration";
+    let text =
+        std::fs::read_to_string(fixtures().join("gate").join(name).join("case.yaml")).unwrap();
+    let case: Case = serde_saphyr::from_str(&text).unwrap();
+    let repo = repository(name, &case);
+    let out = verify(
+        repo.path(),
+        &[
+            "--base",
+            "main",
+            "--head",
+            "change",
+            "--actor",
+            "alice",
+            "--pushed-by",
+            "alice",
+            "--pushers-unknown",
+            "--offline",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot be used with"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Without either, the actor alone pushed, as before.
+    let out = verify(
+        repo.path(),
+        &[
+            "--base",
+            "main",
+            "--head",
+            "change",
+            "--actor",
+            "alice",
+            "--offline",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("\nauthor: alice; approvals: none\n"),
+        "{text}"
     );
 }

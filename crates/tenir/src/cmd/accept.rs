@@ -1,13 +1,16 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `tenir accept <team>/<name>`: approves and merges, in the caller's name,
-//! the declaration's own pull request, after Tenir drafted it: the one from
-//! `declare/<team>/<name>`, or the one named with `--pull`, opened by one of
-//! the team and holding the workload's file. The charter lets only the
-//! workload's team accept it, and the pull request merges only once the
-//! gate's app has passed its head. Another pull request on the same file is
-//! left alone.
+//! `tenir accept <team>/<name>`: commits Tenir's draft to the declaration's
+//! own pull request, then approves and merges it, all in the caller's name:
+//! the one from `declare/<team>/<name>`, or the one named with `--pull`,
+//! opened by one of the team and holding the workload's file. The draft is
+//! on Tenir's latest card on the pull request, and only what the head lacks
+//! is committed: a file the person changed after the card stays theirs.
+//! Everyone who pushed to the pull request is then of the team. The charter
+//! lets only the workload's team accept it, and the pull request merges
+//! only once the gate's app has passed its head. Another pull request on the
+//! same file is left alone.
 
 use std::process::ExitCode;
 
@@ -43,12 +46,14 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
         workload.team, workload.name
     );
     let branch = format!("declare/{}/{}", workload.team, workload.name);
-    let team: Vec<String> = tenir_api::actions::charter(&record)?
+    let charter = tenir_api::actions::charter(&record)?;
+    let team: Vec<String> = charter
         .people
         .teams
         .get(&workload.team)
         .map(|members| members.iter().map(ToString::to_string).collect())
         .unwrap_or_default();
+    let bot = charter.bot.to_string();
     let login = session.login.as_str();
     let number = if let Some(host) = session.local() {
         session
@@ -78,6 +83,22 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                 if !found.paths.iter().any(|p| p == &path) {
                     bail!("pull request #{number} does not hold {path}");
                 }
+                let comments = host.comments(&found.change).await?;
+                let lacking = tenir_api::host::draft_lacking(
+                    host.repository(),
+                    &comments,
+                    &bot,
+                    &found.head,
+                    &path,
+                )?;
+                if !lacking.is_empty() {
+                    let paths: Vec<&str> = lacking.keys().map(String::as_str).collect();
+                    host.push_to_change_as(&found.change, lacking.clone(), login)?;
+                    println!(
+                        "committed Tenir's draft to pull request #{number} in your name: {}",
+                        paths.join(", ")
+                    );
+                }
                 if found.author != login {
                     host.approve(&found.change, login)?;
                 }
@@ -102,6 +123,7 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                 &github.token,
                 &tenir_githost::github::Acceptance {
                     path: &path,
+                    bot: &bot,
                     branch: &branch,
                     number: args.number,
                     authors: &team,

@@ -145,6 +145,7 @@ fn gate() -> Box<GateFn> {
         let packs = packs_for(&release(&base).max(release(&head)));
         let asked = tenir_packs::gate::Asked {
             actor: input.actor,
+            pushers: Some(input.pushers),
             approvals: input.approvals,
             now: tenir_keeper::now(),
         };

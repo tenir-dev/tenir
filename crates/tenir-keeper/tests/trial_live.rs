@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A declaration tried and drafted on a cluster with a platform: the image
-//! is wrapped by a Job, run once by the run driver as a Job, and the
-//! completed file and the card land on the pull request.
+//! is wrapped by a Job, run once by the run driver as a Job, and the card,
+//! with the completed file in it, lands on the pull request. Tenir pushes
+//! nothing onto the pull request.
 //!
 //! `TENIR_TEST_KUBECONFIG` and `TENIR_TEST_CONTEXT` name the cluster,
 //! `TENIR_TEST_AX` AX's address as this machine reaches it, such as
@@ -295,7 +296,18 @@ async fn a_declaration_is_wrapped_tried_and_drafted() {
     let (record, errors) =
         tenir_record::Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
     assert!(errors.is_empty(), "{errors:#?}");
-    let drafted: &Workload = &record.workload("growth", "notes").unwrap().workload;
+    let declared: &Workload = &record.workload("growth", "notes").unwrap().workload;
+    assert_eq!(
+        declared.completeness(0),
+        Completeness::Declared,
+        "the pull request is still alice's alone: {declared:#?}"
+    );
+    let draft = tenir_githost::drafted::Draft::read(&card).expect("the card holds the draft");
+    assert_eq!(draft.on, head);
+    let text = &draft.files["workloads/growth/notes/workload.yaml"];
+    let drafted: Workload =
+        tenir_record::parse::from_yaml(std::str::from_utf8(text).unwrap()).unwrap();
+    let drafted = &drafted;
     assert_eq!(drafted.completeness(0), Completeness::Draft, "{drafted:#?}");
     assert!(
         drafted.image.digest().is_some(),

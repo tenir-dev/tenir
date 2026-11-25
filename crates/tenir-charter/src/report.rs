@@ -61,6 +61,14 @@ pub struct Report {
     /// True only when there is no error and every change is allowed.
     pub passed: bool,
     pub actor: String,
+    /// Everyone who pushed to the change, when someone other than the actor
+    /// did; empty otherwise.
+    #[serde(rename = "pushedBy", skip_serializing_if = "Vec::is_empty")]
+    pub pushed_by: Vec<String>,
+    /// The Git host could not say who pushed, as for a pull request from a
+    /// fork: being the author met no need.
+    #[serde(rename = "pushersUnknown", skip_serializing_if = "std::ops::Not::not")]
+    pub pushers_unknown: bool,
     pub approvals: Vec<String>,
     pub errors: Vec<RevisionError>,
     pub verdicts: Vec<Verdict>,
@@ -95,7 +103,18 @@ impl Report {
         } else {
             self.approvals.join(", ")
         };
-        let _ = writeln!(out, "author: {}; approvals: {approvals}", self.actor);
+        let pushed = if self.pushers_unknown {
+            "; pushed by: not known".to_owned()
+        } else if self.pushed_by.is_empty() {
+            String::new()
+        } else {
+            format!("; pushed by: {}", self.pushed_by.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "author: {}{pushed}; approvals: {approvals}",
+            self.actor
+        );
         if !self.errors.is_empty() {
             let _ = writeln!(out, "\nerrors:");
             for e in &self.errors {

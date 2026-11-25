@@ -203,6 +203,21 @@ where
             .map(|url| format!("{}/pull/{number}", url.trim_end_matches('/')))
     };
     let prepared = match desk.host.find_change(&change.branch).await {
+        // Tenir pushes only onto a pull request of its own: a change it
+        // pushed to would be judged as Tenir's, with whatever its opener put
+        // in it.
+        Ok(Some(open))
+            if open.state == Landed::Open
+                && !record.charters.values().any(|c| c.is_bot(&open.author)) =>
+        {
+            return refused(
+                StatusCode::CONFLICT,
+                format!(
+                    "pull request #{} from {} was opened by {}, and Tenir pushes only onto its own pull requests: close it, and ask again",
+                    open.change.number, open.change.branch, open.author
+                ),
+            );
+        }
         Ok(Some(open)) if open.state == Landed::Open => {
             let title = open.title.clone();
             match desk.host.push_to_change(&open.change, change.files).await {
@@ -415,6 +430,39 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{second}");
         assert_eq!(second["number"], number);
         assert_eq!(second["updated"], true);
+    }
+
+    /// A pull request that someone else opened from the branch Tenir would
+    /// use stays theirs: Tenir does not push onto it.
+    #[tokio::test]
+    async fn tenir_pushes_onto_no_one_else_s_pull_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let desk = desk(dir.path()).await;
+        let theirs = desk
+            .host
+            .open_change_as(
+                NewChange {
+                    branch: "asked/version/growth/release-notes".into(),
+                    title: "Mine".into(),
+                    body: String::new(),
+                    files: [("README.md".to_owned(), Some(b"mine\n".to_vec()))].into(),
+                },
+                "mallory",
+            )
+            .unwrap();
+        let image = format!("ghcr.io/acme/release-notes-agent@sha256:{}", "a".repeat(64));
+        let (status, body) = post(
+            desk.clone(),
+            asked(json!({ "kind": "new-version", "workload": "growth/release-notes", "image": image })),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            desk.host.change(&theirs).await.unwrap().paths,
+            ["README.md"],
+            "nothing pushed onto mallory's pull request"
+        );
     }
 
     #[tokio::test]

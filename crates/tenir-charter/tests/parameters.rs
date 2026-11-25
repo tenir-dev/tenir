@@ -47,6 +47,7 @@ fn a_change_of_two_parameters_waits_for_the_stricter_one() {
         },
         Request {
             actor: "tenir[bot]",
+            pushers: Some(&["tenir[bot]".to_owned()]),
             approvals: &[],
             rendered: true,
             now: Timestamp::parse("2026-11-21T09:00:00Z").unwrap(),
