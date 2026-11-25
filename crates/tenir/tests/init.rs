@@ -73,6 +73,43 @@ fn init_writes_a_record_that_loads() {
     assert!(charter.is_bot("tenir[bot]"));
 }
 
+/// The gate's workflow pulls Tenir's image, the release it starts with and the
+/// release it judges with, from the repository that the record's variable
+/// `TENIR_IMAGE_REPOSITORY` names, and from tenir-dev's without it. A record
+/// outside the organisation can then judge with a copy it can pull.
+#[test]
+fn the_gate_pulls_its_image_from_the_repository_the_record_names() {
+    let repo = tempfile::tempdir().unwrap();
+    let out = init(repo.path(), &["--cluster", "lab", "--ops", "avery"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let workflow =
+        std::fs::read_to_string(repo.path().join(".github/workflows/tenir-verify.yml")).unwrap();
+    let repository =
+        "TENIR_IMAGE_REPOSITORY: ${{ vars.TENIR_IMAGE_REPOSITORY || 'ghcr.io/tenir-dev/tenir' }}";
+    assert!(workflow.contains(repository), "{workflow}");
+    let named: Vec<&str> = workflow
+        .lines()
+        .filter(|line| line.contains("ghcr.io/"))
+        .collect();
+    assert_eq!(
+        named,
+        [format!("      {repository}")],
+        "only the default names a registry"
+    );
+    let release = format!("TENIR_RELEASE: \"{}\"", env!("CARGO_PKG_VERSION"));
+    assert!(workflow.contains(&release), "{workflow}");
+    for pull in [
+        r#"docker pull -q "${TENIR_IMAGE_REPOSITORY}:${TENIR_RELEASE}""#,
+        r#"image="${TENIR_IMAGE_REPOSITORY}:${judge}""#,
+    ] {
+        assert!(workflow.contains(pull), "{pull} in {workflow}");
+    }
+}
+
 /// A report of `tenir preflight --json` on the observations recorded from AX's kind cluster.
 fn preflight_report(dir: &Path, edit: impl Fn(&mut serde_json::Value)) -> std::path::PathBuf {
     let observations =

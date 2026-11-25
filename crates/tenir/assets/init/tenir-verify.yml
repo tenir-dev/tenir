@@ -5,7 +5,8 @@
 #
 # It needs the variable TENIR_VERIFY_CLIENT_ID and the secret
 # TENIR_VERIFY_PRIVATE_KEY of the environment tenir-verify, which only the
-# default branch may use. Tenir's guide sets them up:
+# default branch may use. The variable TENIR_IMAGE_REPOSITORY may name the
+# repository of a copy of Tenir's image. Tenir's guide sets them up:
 # https://github.com/tenir-dev/tenir/blob/main/docs/guides/gate-setup.md
 name: tenir-verify
 
@@ -44,7 +45,12 @@ jobs:
     timeout-minutes: 15
     environment: tenir-verify
     env:
-      TENIR_IMAGE: ghcr.io/tenir-dev/tenir:__TENIR_VERSION__
+      # Tenir's image comes from tenir-dev's repository, or from the one that
+      # the record's variable TENIR_IMAGE_REPOSITORY names: a copy that this
+      # repository can pull. Whoever administers the record chooses it, as
+      # they choose the ruleset.
+      TENIR_IMAGE_REPOSITORY: ${{ vars.TENIR_IMAGE_REPOSITORY || 'ghcr.io/tenir-dev/tenir' }}
+      TENIR_RELEASE: "__TENIR_VERSION__"
       GH_TOKEN: ${{ github.token }}
       ONLY: ${{ github.event.pull_request.number || inputs.pr }}
     steps:
@@ -58,12 +64,13 @@ jobs:
       - name: The Tenir image
         run: |
           echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-          docker pull -q "${TENIR_IMAGE}"
+          docker pull -q "${TENIR_IMAGE_REPOSITORY}:${TENIR_RELEASE}"
       - name: Check each pull request and post tenir/verify
         env:
           CHECKS_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
+          TENIR_IMAGE="${TENIR_IMAGE_REPOSITORY}:${TENIR_RELEASE}"
           if [ -n "${ONLY}" ]; then
             [[ "${ONLY}" =~ ^[0-9]+$ ]] || { echo "pr must be a pull request number"; exit 1; }
             prs="${ONLY}"
@@ -104,10 +111,10 @@ jobs:
             # the gate forward but not back. No record file is read here.
             set +e
             judge=$(docker run --rm "${record[@]}" "${TENIR_IMAGE}" follows --repo /record \
-              --at-least "__TENIR_VERSION__" refs/tenir/base refs/tenir/head 2> follows.txt)
+              --at-least "${TENIR_RELEASE}" refs/tenir/base refs/tenir/head 2> follows.txt)
             found=$?
             set -e
-            image="ghcr.io/tenir-dev/tenir:${judge}"
+            image="${TENIR_IMAGE_REPOSITORY}:${judge}"
             if [ "${found}" -eq 0 ]; then
               docker pull -q "${image}" > /dev/null
             fi
