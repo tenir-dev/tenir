@@ -115,6 +115,13 @@ Every change to the record is a pull request, and the gate, the check `tenir/ver
 - Tenir's bot named in the charter, if your `tenir` app's slug is not `tenir`;
 - the ruleset `tenir-gate`, and a test pull request that showed the check comes from your `tenir-verify` app.
 
+On kind, the gate must also reach the kind registry. It checks every image that a pull request places, in the charter's registry. `localhost:5001` is on your machine, and GitHub's own runners cannot reach it, so they fail the workload's placement closed: its check says that the image "cannot be checked". So run the gate's job on a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners) on this machine, added to `acme/record` alone:
+
+- In `.github/workflows/tenir-verify.yml`, set `runs-on: self-hosted`, and add `--network host` to the `docker run` that runs `verify`, so that the gate's container reaches the registry. Only ops change the gate, so the gate waits for an approval from ops on this pull request.
+- On macOS, start the runner with a `DOCKER_CONFIG` of its own that already holds an entry, and with `GIT_CONFIG_NOSYSTEM=1`. Otherwise its first `docker login` and `git fetch` wait on the keychain.
+
+A registry that GitHub's runners can read needs neither.
+
 ## 6. Install Tenir on the cluster
 
 `tenir install` prints the bootstrap manifests: Argo CD, because the cluster has no GitOps engine, the keeper, and placeholders for the Secrets it expects. They are the only objects you apply by hand. Apply them twice, server-side as Argo CD's manifests need: the first pass creates Argo CD's resource definitions, and ends with errors for Argo CD's projects and applications, which the second pass creates.
@@ -241,6 +248,8 @@ gh workflow run tenir-verify.yml --repo acme/record -f pr=<number>
 ```
 
 The keeper merges each one on its next tick once the gate has passed.
+
+If the check on `Place growth/echo on lab` says that its image cannot be checked, the gate cannot reach the registry: see step 5.
 
 ## 12. Kept
 
