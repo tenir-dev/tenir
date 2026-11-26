@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-11-26
+
+A record from 0.6.1 reads as before.
+
 ### Fixed
 
 - A keeper outside the cluster reads a declared image at its registry's name again, and only the trial's and wrap's Jobs reach the registry at the address `--registry-endpoint` gives. Since 0.6.0 the keeper read the image where its pods reach it, which is right for the keeper's Deployment and wrong for the suite's keeper, which runs on the machine that drives the suite: on kind, `kind-registry` resolves only inside the cluster. So every acceptance scenario that declares an image failed, its card saying "Tenir could not read the image". `TrialSettings` has `job_endpoints` beside `endpoints`, and `tenir keeper` sets both to its `--registry-endpoint`.
@@ -120,7 +124,8 @@ The first release from this repository. Tenir was developed privately before; it
 
 See the [security model](docs/security-model.md) for what this release does not protect against.
 
-[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/tenir-dev/tenir/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/tenir-dev/tenir/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/tenir-dev/tenir/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/tenir-dev/tenir/compare/v0.4.3...v0.5.0
