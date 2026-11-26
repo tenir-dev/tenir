@@ -228,7 +228,7 @@ async fn an_accepted_workload_is_placed_after_ops_approve_its_new_team() {
     let kube = Path::new(&kubeconfig);
     let mut settings = TrialSettings::new(tenir, ax.clone());
     settings.job_ax = "http://ax-server.ax-system.svc:8080".into();
-    settings.endpoints = vec![endpoint.parse().unwrap()];
+    settings.job_endpoints = vec![endpoint.parse().unwrap()];
     let trials = ClusterTrials {
         reader: Reader::from_kubeconfig(kube, Some(&context)).await.unwrap(),
         writer: Writer::from_kubeconfig(kube, Some(&context), Scope::tenir())

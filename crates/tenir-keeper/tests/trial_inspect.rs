@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A draft on a cluster without a platform rests on the image's inspection
-//! alone, which the keeper reads where its pods reach the registry: at the
-//! endpoint that `--registry-endpoint` names, as on kind, where pods reach
-//! `localhost:5001` at `http://kind-registry:5000`. The cluster and the
-//! registry are both fakes here, and the registry's own name resolves
-//! nowhere, so the image can be read only at its endpoint.
+//! alone, which the keeper reads where it reaches the registry itself: at the
+//! endpoint that `--registry-endpoint` names, as on kind, where the keeper's
+//! Deployment and the pods reach `localhost:5001` at
+//! `http://kind-registry:5000`. A keeper outside the cluster, as in the
+//! suite, reads at the registry's name, and only its Jobs use theirs. The
+//! cluster and the registry are both fakes here, and the registry's own name
+//! resolves nowhere, so the image can be read only at an endpoint.
 
 use std::collections::BTreeMap;
 
@@ -178,29 +180,39 @@ fn declaration() -> Declaration {
     }
 }
 
-#[tokio::test]
-async fn the_keeper_inspects_a_declared_image_where_its_pods_reach_the_registry() {
+/// The keeper's progress on the declaration, with its own endpoints and its
+/// Jobs', each mapping the registry to `keeper` or `jobs` when set.
+async fn advance(keeper: Option<&MockServer>, jobs: Option<&MockServer>) -> Progress {
     let cluster = cluster().await;
-    let (registry, manifest_digest) = registry().await;
     let dir = TempDir::new().unwrap();
     let kubeconfig = kubeconfig(&dir, &cluster);
     let reader = Reader::from_kubeconfig(&kubeconfig, None).await.unwrap();
     let writer = Writer::from_kubeconfig(&kubeconfig, None, Scope::tenir())
         .await
         .unwrap();
+    let at = |server: &MockServer| {
+        let host = server.uri().strip_prefix("http://").unwrap().to_owned();
+        vec![format!("{REGISTRY}=http://{host}").parse().unwrap()]
+    };
     let mut settings = TrialSettings::new("ghcr.io/tenir-dev/tenir:test", "http://ax.invalid");
-    let at = registry.uri();
-    let host = at.strip_prefix("http://").unwrap();
-    settings.endpoints = vec![format!("{REGISTRY}=http://{host}").parse().unwrap()];
+    settings.endpoints = keeper.map(at).unwrap_or_default();
+    settings.job_endpoints = jobs.map(at).unwrap_or_default();
     let trials = ClusterTrials {
         reader,
         writer,
         settings,
     };
-
-    let progress = trials
+    trials
         .advance(&declaration(), &record(), &Name::new("lab").unwrap())
-        .await;
+        .await
+}
+
+#[tokio::test]
+async fn the_keeper_inspects_a_declared_image_at_its_own_endpoint() {
+    // The Jobs' endpoint leads elsewhere: the keeper must not read there.
+    let (elsewhere, _) = registry().await;
+    let (registry, manifest_digest) = registry().await;
+    let progress = advance(Some(&registry), Some(&elsewhere)).await;
 
     let Progress::Done(found) = progress else {
         panic!("a cluster without a platform has no trial to wait for: {progress:?}");
@@ -222,5 +234,41 @@ async fn the_keeper_inspects_a_declared_image_where_its_pods_reach_the_registry(
             .await
             .is_some_and(|r| !r.is_empty()),
         "the registry was not asked"
+    );
+    assert!(
+        elsewhere
+            .received_requests()
+            .await
+            .is_some_and(|r| r.is_empty()),
+        "the keeper read at its Jobs' endpoint"
+    );
+}
+
+/// The suite's keeper runs outside the cluster: with only its Jobs' endpoint
+/// set, it reads at the registry's name, which resolves nowhere here.
+#[tokio::test]
+async fn the_keeper_does_not_inspect_at_its_jobs_endpoint() {
+    let (jobs, _) = registry().await;
+    let progress = advance(None, Some(&jobs)).await;
+
+    let Progress::Done(found) = progress else {
+        panic!("a cluster without a platform has no trial to wait for: {progress:?}");
+    };
+    assert!(
+        found.inspection.is_none(),
+        "the image was read: {:#?}",
+        found.notes
+    );
+    assert!(
+        found
+            .notes
+            .iter()
+            .any(|n| n.starts_with("Tenir could not read the image")),
+        "{:#?}",
+        found.notes
+    );
+    assert!(
+        jobs.received_requests().await.is_some_and(|r| r.is_empty()),
+        "the keeper read at its Jobs' endpoint"
     );
 }
