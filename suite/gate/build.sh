@@ -21,6 +21,14 @@
 #                                 `rest` runs record onward, `down` deletes
 #                                 the cluster, its registry and its network
 #
+# The gate reads each placed image from the charter's registry, here
+# localhost:<KIND_REGISTRY_PORT> on this machine, and GitHub's own runners
+# cannot reach it: they fail echo's placement closed. So the record's gate
+# job runs on a self-hosted runner on this machine, with --network host on
+# the gate's `docker run`, so that its container reaches the registry. Keep
+# that runner's Docker and git off the macOS keychain (DOCKER_CONFIG with an
+# entry of its own, GIT_CONFIG_NOSYSTEM=1), or its first sign-in waits there.
+#
 # Run it from a checkout of the release it builds with: it takes echo, the
 # packs' images, the registry patch and the image loader from the checkout.
 # It needs docker, kind, kubectl, crane, gh and python3, and in the
