@@ -1,0 +1,66 @@
+Agent Substrate's hack/create-kind-cluster.sh, at the release the
+agent-substrate pack pins, beside other kind clusters on one Docker.
+suite/cluster/up.sh applies it to its clone before each cluster.
+
+Upstream names its registry kind-registry and puts it on the kind network,
+and deletes a kind-registry that is not on its port: on a Docker with another
+kind cluster, such as a lab in Rancher Desktop, that is the lab's registry.
+With KIND_EXPERIMENTAL_DOCKER_NETWORK set, which kind already reads for the
+nodes' network, the registry is <network>-registry, joins that network under
+the alias kind-registry, and the IPv6 checks look at that network. Without
+it, the script does what upstream's does.
+
+diff --git a/hack/create-kind-cluster.sh b/hack/create-kind-cluster.sh
+index b3b25db2..c7924fae 100755
+--- a/hack/create-kind-cluster.sh
++++ b/hack/create-kind-cluster.sh
+@@ -19,7 +19,15 @@ set -o errexit -o nounset -o pipefail
+ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-kind}"
+ KUBECTL_CONTEXT="kind-${KIND_CLUSTER_NAME}"
++# Tenir's suite: beside other kind clusters on one Docker, the nodes go on the
++# network KIND_EXPERIMENTAL_DOCKER_NETWORK names, and the registry is that
++# network's own, <network>-registry, known there as kind-registry too. The
++# kind-registry of the "kind" network, another cluster's, is left alone.
++reg_network="${KIND_EXPERIMENTAL_DOCKER_NETWORK:-kind}"
+ reg_name="kind-registry"
++if [[ "${reg_network}" != "kind" ]]; then
++  reg_name="${reg_network}-registry"
++fi
+ reg_port="${KIND_REGISTRY_PORT:-5001}"
+ 
+ if [[ $# -gt 0 ]]; then
+@@ -144,10 +152,10 @@ echo "Deleting existing kind cluster '${KIND_CLUSTER_NAME}' if it exists..."
+ # drop it, so a v4-only one (older kind, or a daemon with IPv6 off) leaves nodes
+ # without a v6 address — surfacing much later as pods stuck at ContainerCreating.
+ if [[ "${IP_FAMILY}" != "ipv4" &&
+-      "$(docker network inspect kind --format '{{.EnableIPv6}}' 2>/dev/null || echo absent)" == "false" ]]; then
++      "$(docker network inspect "${reg_network}" --format '{{.EnableIPv6}}' 2>/dev/null || echo absent)" == "false" ]]; then
+   echo "The 'kind' Docker network exists without IPv6; recreating it..."
+-  docker network disconnect kind "${reg_name}" 2>/dev/null || true
+-  if ! docker network rm kind >/dev/null; then
++  docker network disconnect "${reg_network}" "${reg_name}" 2>/dev/null || true
++  if ! docker network rm "${reg_network}" >/dev/null; then
+     echo "error: could not remove the 'kind' Docker network. Something else is still" >&2
+     echo "       attached to it; disconnect it and re-run:" >&2
+     echo "         docker network inspect kind --format '{{json .Containers}}'" >&2
+@@ -160,7 +168,7 @@ echo "Creating kind cluster '${KIND_CLUSTER_NAME}'..."
+ 
+ # A daemon with IPv6 off hands kind a v4-only network whatever it asked for.
+ if [[ "${IP_FAMILY}" != "ipv4" &&
+-      "$(docker network inspect kind --format '{{.EnableIPv6}}')" != "true" ]]; then
++      "$(docker network inspect "${reg_network}" --format '{{.EnableIPv6}}')" != "true" ]]; then
+   echo "error: the 'kind' Docker network has no IPv6, so the nodes have no v6 address." >&2
+   echo "       Enable IPv6 in the Docker daemon and re-run. On Linux, add to" >&2
+   echo "       /etc/docker/daemon.json and restart dockerd:" >&2
+@@ -225,8 +233,8 @@ done
+ 
+ # 4. Connect the registry to the cluster network if not already connected
+ echo "Connecting local registry to cluster network..."
+-if [ "$(docker inspect -f='{{json .NetworkSettings.Networks.kind}}' "${reg_name}")" = "null" ]; then
+-  docker network connect "kind" "${reg_name}"
++if [ "$(docker inspect -f="{{json (index .NetworkSettings.Networks \"${reg_network}\")}}" "${reg_name}")" = "null" ]; then
++  docker network connect --alias kind-registry "${reg_network}" "${reg_name}"
+ fi
+ 
+ # 5. Document the local registry in kube-public ConfigMap
