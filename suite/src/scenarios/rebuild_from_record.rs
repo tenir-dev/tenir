@@ -121,6 +121,28 @@ pub async fn run_scenario(cluster: &Cluster) -> anyhow::Result<()> {
     })
     .await?;
     println!("  the suite's node is back");
+    // The node's restart restarts its pods, and their controllers replace
+    // some. The next scenario and the live tests reach the Git server and
+    // AX through port-forwards, which need them ready: wait until every pod
+    // has finished or runs ready.
+    crate::cluster::wait_until("the suite's pods", Duration::from_secs(600), || async {
+        let pods = cluster.kubectl(&[
+            "get",
+            "pods",
+            "--all-namespaces",
+            "--no-headers",
+            "-o",
+            "custom-columns=NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,GOING:.metadata.deletionTimestamp",
+        ])?;
+        let waiting: Vec<&str> = pods.lines().filter(|line| !settled(line)).collect();
+        Ok(if waiting.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("not ready yet: {}", waiting.join("; ")))
+        })
+    })
+    .await?;
+    println!("  the suite's pods are ready");
     outcome?;
     // Ops approve the build's steps and echo's placement, which brings
     // growth's team; the rebuild is the guide's commands, not the keeper's.
@@ -263,4 +285,43 @@ async fn rebuild_and_check(
     );
     ensure!(result["exitCode"] == 0, "the run by hand: {result}");
     Ok(())
+}
+
+/// Whether a pod, as a line of `kubectl get pods` with the columns name,
+/// phase, each container's readiness and its deletion time, has finished or
+/// runs with every container ready and is not going away.
+fn settled(line: &str) -> bool {
+    let columns: Vec<&str> = line.split_whitespace().collect();
+    match columns.as_slice() {
+        [_, "Succeeded" | "Failed", ..] => true,
+        [_, "Running", ready, "<none>"] => ready.split(',').all(|r| r == "true"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settled;
+
+    #[test]
+    fn a_pod_is_settled_once_it_finished_or_runs_ready() {
+        assert!(settled(
+            "git-server-5b48d587cf-dw2jr   Running   true   <none>"
+        ));
+        assert!(settled(
+            "ax-postgres-password-5djw6   Succeeded   false   <none>"
+        ));
+        assert!(settled(
+            "atenet-egress-7758c8fb4-qrwcd   Running   true,true,true   <none>"
+        ));
+        assert!(!settled(
+            "atenet-egress-7758c8fb4-qrwcd   Running   true,false,true   <none>"
+        ));
+        assert!(!settled(
+            "ax-server-5c7b4f4d8f-6tbbh   Running   true   2026-11-26T14:33:40Z"
+        ));
+        assert!(!settled(
+            "ax-server-5c7b4f4d8f-ghv8x   Pending   <none>   <none>"
+        ));
+    }
 }

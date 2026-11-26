@@ -13,6 +13,8 @@
 #        from this checkout by suite/cluster/image.sh when not set);
 #        TENIR_SUITE_TENIR, the tenir CLI (this checkout's when not set);
 #        TENIR_LIVE_LOGS, where the logs go (default: the work directory);
+#        TENIR_LIVE_AX_PORT, the local port of AX's port-forward (default
+#        18080), when another process holds that one;
 #        TENIR_CONTRACT_REPOSITORY, TENIR_CONTRACT_APP_ID,
 #        TENIR_CONTRACT_INSTALLATION, TENIR_CONTRACT_KEY_FILE and
 #        TENIR_CONTRACT_VERIFY_APP_ID, for the GitHub host's contract test.
@@ -30,6 +32,7 @@ cluster="${TENIR_SUITE_CLUSTER:-tenir-suite}"
 context="kind-${cluster}"
 registry=localhost:5001
 logs="${TENIR_LIVE_LOGS:-${work}/live}"
+ax_port="${TENIR_LIVE_AX_PORT:-18080}"
 export KUBECONFIG="${work}/kubeconfig"
 mkdir -p "${logs}"
 cd "${root}"
@@ -93,8 +96,8 @@ echo "the Python image: ${python_image}, wrapped as ${wrapped}"
 echo "the echo image: ${echo_image}"
 
 # AX, and the record the cluster was built from.
-forward ax-system ax-server 18080 8080
-ax="http://127.0.0.1:18080"
+forward ax-system ax-server "${ax_port}" 8080
+ax="http://127.0.0.1:${ax_port}"
 forward tenir-suite git-server 23231 23231
 record="$(mktemp -d)"
 GIT_SSH_COMMAND="ssh -i ${work}/git-admin -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" \
