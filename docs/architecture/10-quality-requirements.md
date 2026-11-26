@@ -59,4 +59,4 @@ Each scenario says what happens, what Tenir must do, and what shows that it does
 | QS14 | A cluster runs Flux instead of Argo CD. | Supporting it takes one adapter and one pack, and no change to the keeper's logic. | Nothing shows it yet: Argo CD is the only GitOps engine. |
 | QS15 | A test's result depends on the day it runs. | It fails in the weekly run with the clock a year ahead, before that day comes. | The `clock` workflow, which runs `suite/clock.sh`; `crates/tenir-record/tests/clock.rs`: `the_tests_read_the_moved_clock` |
 
-Some of these are not yet proven where it matters most. The gate's cases run against fixtures and a mock of GitHub's API, not yet on GitHub with both apps and a ruleset, and the suite runs on kind only. [11. Risks and technical debts](11-risks-and-technical-debts.md) lists what is not proven yet.
+Some of these are proven on one setup only. The gate's cases have run on GitHub with both apps and a ruleset on one record repository, and the suite runs on kind only. [11. Risks and technical debts](11-risks-and-technical-debts.md) lists what is not proven yet.

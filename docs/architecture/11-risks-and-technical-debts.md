@@ -7,7 +7,7 @@ This page lists what Tenir does not protect against and what it has not proven y
 | Risk | In short | On the roadmap |
 | --- | --- | --- |
 | [A repository where GitHub does not enforce the gate](../security-model.md#people-and-github) | Without the ruleset and the environment, nothing stops a merge the gate never passed, and Argo CD applies whatever is on `main`. | |
-| [No proof on GitHub yet](../security-model.md#people-and-github) | The gate's rules are tested against fixtures and a mock of GitHub's API, not yet on GitHub with both apps and a ruleset. | [The gate proven on GitHub](../../ROADMAP.md#now-ready-for-a-real-cluster) |
+| [The gate proven on one repository](../security-model.md#people-and-github) | The gate's cases ran on GitHub with both apps and a ruleset on one record repository, with release 0.6.0; a case that needs three people has not. | |
 | [Who pushed is what GitHub's activity says](../security-model.md#people-and-github) | The gate counts everyone who pushed to a pull request, but a fork's pushes and those older than GitHub keeps are not seen, and a pull request Tenir's identity pushed to is judged as Tenir's, whoever else pushed to it. | |
 | [The judging image by tag](../security-model.md#people-and-github) | Whoever can push a tag to Tenir's image repository decides what judges every pull request. | [The judging image pinned by digest](../../ROADMAP.md#now-ready-for-a-real-cluster) |
 | [Tenir's own image by tag](../security-model.md#the-keeper-and-the-jobs-it-starts) | Without `tenir install --image` and a digest, whoever can push the release tag decides what runs as the keeper. | |
@@ -30,7 +30,7 @@ This page lists what Tenir does not protect against and what it has not proven y
 | What | On the roadmap |
 | --- | --- |
 | [Tenir has run on kind only, on one arm64 node](../security-model.md#not-yet-proven): not on more than one node, on amd64, or on a production cluster. | [A first production-like cluster](../../ROADMAP.md#next) |
-| [The keeper inside the cluster](../security-model.md#not-yet-proven), as `tenir install` deploys it, has not built a platform. The end-to-end scenarios passed in one run on 0.5.0, but they run the keeper in the suite's own process. | |
+| [The keeper inside the cluster](../security-model.md#not-yet-proven), as `tenir install` deploys it, has built a platform and kept a task once, on kind, with the gate's job on a runner that reaches the kind registry. The end-to-end scenarios passed in one run on 0.5.0, but they run the keeper in the suite's own process. | |
 | [The engine has run against a stand-in model](../security-model.md#not-yet-proven), not against real models. | [Evaluation of the engine's drafts against real models](../../ROADMAP.md#later) |
 | [Tenir moving itself](../guides/upgrading.md#how-tenir-moves-itself) is tested against a local Git host, not yet end to end on a cluster. | [Tenir moving itself](../../ROADMAP.md#now-ready-for-a-real-cluster) |
 

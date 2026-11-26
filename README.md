@@ -132,8 +132,8 @@ The [CLI reference](docs/reference/cli.md) has every command and flag.
 Tenir is **alpha**. What is proven, and where:
 
 - **Tested on kind,** by an end-to-end suite of 18 scenarios: building the platform from empty and adopting an existing install, keeping tasks, faults and conflicts, upgrades with undo, holding, removing Tenir, and rebuilding the platform from the record alone. All of them passed in one run on release 0.5.0, on a fresh cluster.
-- **The keeper inside the cluster** has not built a platform yet. The suite runs the keeper in its own process, not as `tenir install` deploys it. The [quickstart](docs/quickstart.md) marks each step that cannot work yet.
-- **The gate's rules** are tested case by case. Running them through GitHub's own rulesets and protected environments is the next step.
+- **The keeper inside the cluster,** as `tenir install` deploys it, has built the platform and kept a task once. That was the [quickstart](docs/quickstart.md) on kind with release 0.6.0, its record on GitHub behind the gate (`suite/gate/build.sh`). The suite's scenarios run the keeper in the suite's own process.
+- **The gate on GitHub:** every case of the gate's fixtures ran as a pull request on a record repository with the ruleset, the protected environment and both apps, with release 0.6.0 (`suite/gate/run.sh`). All but two were judged as expected. One fails closed, because the images it places are made up and the gate reads each one from the registry. The other needs three people. GitHub or the gate refused each of the seven ways around it that were tried.
 - **Not yet:** a production cluster beyond kind, long-running agents as services, and drafting against real models (the suite uses a stand-in).
 
 The [roadmap](ROADMAP.md) says what comes next, and the [security model](docs/security-model.md) lists every known limit.
