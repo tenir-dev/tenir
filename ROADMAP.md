@@ -4,7 +4,6 @@ Where Tenir is going, in order. Plans change when users ask for something else; 
 
 ## Now: ready for a real cluster
 
-- **The gate proven on GitHub.** The gate's rules are tested case by case; the next step is running every case through GitHub's own ruleset and protected environment, including the ways around it.
 - **The judging image pinned by digest** in the gate's workflow.
 - **Work goes on while a change waits.** Today one change that waits for its approval stops the keeper's other work.
 - **Tenir moving itself** between releases, end to end.

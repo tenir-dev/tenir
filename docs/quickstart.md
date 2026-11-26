@@ -2,7 +2,7 @@
 
 This page takes you from an empty kind cluster on your own machine to an agent that Tenir runs and keeps: a task in a gVisor sandbox, with its scenario proven. It is for someone trying Tenir for the first time, and it explains each step as it goes; the [concepts](concepts.md) page has the words in one place.
 
-> **Before you start.** Tenir's own suite runs every stage of this page on a kind cluster, but it runs the keeper in its own process, not inside the cluster as this page installs it. This page has not yet been run from start to finish with the keeper inside the cluster. [What this quickstart does not show](#what-this-quickstart-does-not-show) lists the other gaps.
+> **Before you start.** This page has been run from start to finish once, with release 0.6.0, the keeper inside the cluster and the gate on a self-hosted runner (step 5); `suite/gate/build.sh` runs it. Tenir's own suite runs every stage of it on a kind cluster too, with the keeper in the suite's own process. [What this quickstart does not show](#what-this-quickstart-does-not-show) lists the other gaps.
 
 ## What you need
 

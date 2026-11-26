@@ -219,7 +219,7 @@ Each item below is true of the code today.
   - Approvals. An approval counts as before, from anyone in the crew but the opener and Tenir's bot, including someone who pushed to the pull request.
   - Tenir's card. Only a card that the charter's bot wrote counts, and a card edited after Tenir posted it gives nothing to commit, since anyone with write access may edit a comment. `tenir accept` commits only files under the workload's directory, and the gate judges the result.
 - **The judging image by tag.** The gate's workflow runs Tenir's image, and the image of the release it judges with, by tag, not by digest. Whoever can push a tag to that image repository decides what judges every pull request. So does whoever may set the record's variables, through `TENIR_IMAGE_REPOSITORY`, which names that repository.
-- **No proof on GitHub yet.** The gate's rules are tested case by case against fixtures and a mock of GitHub's API. They have not yet been run end to end on GitHub with the two apps, the environment and the ruleset in place, and neither has the keeper building a platform through them.
+- **The gate is proven on GitHub on one repository.** Every case of the gate's fixtures ran as a pull request on one private record repository, with the two apps, the environment and the ruleset, on release 0.6.0. The keeper inside the cluster built a platform through them there. A case that needs three people has not run on GitHub, and one whose placed images are made up fails closed, since the gate cannot read them.
 - **Secrets committed to the record.** The gate does not look for secrets in a pull request. A secret committed to the record stays in its history.
 
 ### The keeper and the Jobs it starts
@@ -281,5 +281,6 @@ Each item below is true of the code today.
 ### Not yet proven
 
 - Tenir has been run on kind only, on one arm64 node: not on a cluster with more than one node, on amd64 nodes, or on a production cluster.
-- The keeper inside the cluster, as `tenir install` deploys it, has not built a platform. The end-to-end scenarios passed in one run on release 0.5.0, on a fresh kind cluster, but they run the keeper in the suite's own process, under the keeper's own account.
+- The keeper inside the cluster, as `tenir install` deploys it, has built a platform and kept a task once, on kind with release 0.6.0. The end-to-end scenarios passed in one run on release 0.5.0, on a fresh kind cluster, but they run the keeper in the suite's own process, under the keeper's own account.
 - The engine has been run against a stand-in model, not against real models.
+- A run that goes over its memory limit is read as such only when its sandbox says so. On a kind cluster in Rancher Desktop, the kernel kills gVisor's own process instead, AX reports that the sandbox exited, and Tenir sees a run that failed: it runs it twice more, then asks the team without naming memory or the allocation. On Docker Desktop the same run is read as memory.
