@@ -122,25 +122,41 @@ async fn a_tick_stops_when_its_keeper_loses_the_lease() {
     );
 }
 
-/// The keeper is unhealthy when its ticks stopped ending.
+/// The keeper is unhealthy when its ticks stopped ending: when no tick has
+/// ended, or the last one ended, longer ago than its ticks may take. The
+/// test gives the keeper an hour, which no machine takes, or no time at all,
+/// which every check overruns, so that it does not depend on how fast the
+/// machine runs it.
 #[tokio::test]
 async fn health_says_whether_ticks_still_end() {
+    let hour = Duration::from_secs(60 * 60);
     let shared = Shared::new("lab");
-    shared.stale_after(Duration::from_millis(100)).await;
+    shared.stale_after(hour).await;
     assert_eq!(
         health(&shared).await,
         StatusCode::OK,
         "a keeper just started"
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    shared.stale_after(Duration::ZERO).await;
+    // Time passes between two checks, however fast the machine is.
+    tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(health(&shared).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        shared
+            .health()
+            .await
+            .unwrap_err()
+            .starts_with("no tick has ended")
+    );
     shared
         .record(Status::Idle {
             revision: "abc".into(),
         })
         .await;
-    assert_eq!(health(&shared).await, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    shared.stale_after(hour).await;
+    assert_eq!(health(&shared).await, StatusCode::OK, "a tick just ended");
+    shared.stale_after(Duration::ZERO).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(health(&shared).await, StatusCode::SERVICE_UNAVAILABLE);
     assert!(
         shared
