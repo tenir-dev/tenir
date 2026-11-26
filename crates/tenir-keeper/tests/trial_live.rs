@@ -250,7 +250,7 @@ async fn a_declaration_is_wrapped_tried_and_drafted() {
     let kubeconfig = Path::new(&kubeconfig);
     let mut settings = TrialSettings::new(tenir, ax);
     settings.job_ax = "http://ax-server.ax-system.svc:8080".into();
-    settings.endpoints = vec![endpoint.parse().unwrap()];
+    settings.job_endpoints = vec![endpoint.parse().unwrap()];
     let trials = ClusterTrials {
         reader: Reader::from_kubeconfig(kubeconfig, Some(&context))
             .await

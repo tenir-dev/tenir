@@ -54,9 +54,14 @@ pub struct TrialSettings {
     /// The Secret, of type `kubernetes.io/dockerconfigjson`, with the
     /// credential that pushes to the charter's registry.
     pub registry_secret: String,
-    /// Where the keeper and its pods reach a registry elsewhere than at its
-    /// name, as in kind.
+    /// Where the keeper reaches a registry elsewhere than at its name, as in
+    /// kind, for its own reads of a declared image.
     pub endpoints: Vec<Endpoint>,
+    /// Where the trial's Jobs reach a registry elsewhere than at its name,
+    /// inside the cluster. The keeper's Deployment sets both to its
+    /// `--registry-endpoint`; a keeper outside the cluster, as in the suite,
+    /// reaches the registry at its name, and its Jobs do not.
+    pub job_endpoints: Vec<Endpoint>,
     /// AX's address for the keeper's own calls.
     pub ax: String,
     /// AX's address for the trial's run driver, inside the cluster.
@@ -78,6 +83,7 @@ impl TrialSettings {
             tenir_image: tenir_image.into(),
             registry_secret: "tenir-registry-push".into(),
             endpoints: Vec::new(),
+            job_endpoints: Vec::new(),
             job_ax: ax.clone(),
             ax,
             service_account: "tenir-trial".into(),
@@ -357,7 +363,7 @@ impl ClusterTrials {
                 to: registry.as_str(),
                 architecture: &architecture,
                 credential: &self.settings.registry_secret,
-                endpoints: &self.settings.endpoints,
+                endpoints: &self.settings.job_endpoints,
                 memory: &self.settings.wrap_memory,
                 labels: &labels,
             });
@@ -603,7 +609,7 @@ impl ClusterTrials {
                 to: registry.as_str(),
                 architecture: &architecture,
                 credential: &self.settings.registry_secret,
-                endpoints: &self.settings.endpoints,
+                endpoints: &self.settings.job_endpoints,
                 memory: &self.settings.wrap_memory,
                 labels: &labels,
             });

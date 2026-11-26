@@ -248,6 +248,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         trial.namespace = lease.namespace.clone();
         trial.registry_secret = args.registry_secret.clone();
         trial.endpoints = args.registry_endpoint.clone();
+        trial.job_endpoints = args.registry_endpoint.clone();
         let trials = ClusterTrials {
             reader: reader.clone(),
             writer: writer.clone(),

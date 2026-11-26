@@ -267,7 +267,9 @@ impl<'c> Setup<'c> {
         run_standin(cluster, &standin)?;
         let writer = cluster.keeper_writer(Scope::tenir()).await?;
         let mut settings = TrialSettings::new(tenir_image, "http://ax-server.ax-system.svc:8080");
-        settings.endpoints = vec![
+        // The keeper runs on this machine and reads the registry at
+        // localhost:5001; its Jobs reach it as kind-registry.
+        settings.job_endpoints = vec![
             "localhost:5001=http://kind-registry:5000"
                 .parse()
                 .map_err(|e| anyhow::anyhow!("{e}"))?,

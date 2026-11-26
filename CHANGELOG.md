@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- A keeper outside the cluster reads a declared image at its registry's name again, and only the trial's and wrap's Jobs reach the registry at the address `--registry-endpoint` gives. Since 0.6.0 the keeper read the image where its pods reach it, which is right for the keeper's Deployment and wrong for the suite's keeper, which runs on the machine that drives the suite: on kind, `kind-registry` resolves only inside the cluster. So every acceptance scenario that declares an image failed, its card saying "Tenir could not read the image". `TrialSettings` has `job_endpoints` beside `endpoints`, and `tenir keeper` sets both to its `--registry-endpoint`.
+
 ## [0.6.1] - 2026-11-25
 
 A record from 0.6.0 reads as before. The keeper lists a new kind of matter, `security`, and the agent may name a new kind of request, `amend`. The Slack process and the console of this release read both, so they are upgraded with the keeper, as the `tenir` pack does.
