@@ -37,6 +37,8 @@ Each folder under [`fixtures/gate/`](../../fixtures/gate/) is one pull request w
 
 `suite/gate/run.sh` opens the same cases as pull requests on a record repository on GitHub, where the ruleset and the `tenir-verify` app hold the gate, and compares each `tenir/verify` check with the case's verdict. Then it tries the ways around the gate: a forged check, a pull request judged against a side branch, a merge before the check, and pushes to the default branch. Its opening comment names what it needs; [Setting up the gate](../guides/gate-setup.md) sets up such a repository.
 
+`suite/gate/build.sh` runs the keeper that ships against such a repository. On a fresh kind cluster it applies what `tenir install` prints, unfiltered, and takes only people's steps: the charter's change, the declaration of `echo` and its acceptance, and an approval as ops of each change to the platform that waits for one. It stops once `tenir status` says that `echo` is kept. Its opening comment names what it needs.
+
 ## Tests that need a cluster
 
 Tests marked `#[ignore]` need the suite's cluster or a live service; each says what in its `ignore` reason. `suite/live.sh` runs those that need the suite's cluster.
