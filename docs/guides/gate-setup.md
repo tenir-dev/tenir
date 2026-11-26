@@ -246,3 +246,5 @@ cargo test -p tenir-githost --test contract -- --ignored
 ```
 
 `suite/gate/run.sh` proves the gate itself on such a repository, kept for this alone: each case of `fixtures/gate/` becomes a pull request that the gate's workflow judges, and then it tries to get around the gate. It replaces the repository's default branch once per case, lifting the ruleset only for that push, so never point it at a record in use. Its opening comment names its variables.
+
+`suite/gate/build.sh` builds a cluster through such a repository, with the keeper that `tenir install` prints. It changes the charter of a record that `tenir init` just wrote, so use one kept for this alone, too. Its opening comment names its variables.
