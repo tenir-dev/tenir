@@ -59,6 +59,11 @@ pub struct RunCheck {
     /// When its Job was made, as RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<String>,
+    /// The task template its Job ran, by name: the version of the workload
+    /// that ran it. A template's name carries a hash of its content, so a
+    /// new version, which has a new image, has a new template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
     /// When the workload's last run without a finding was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_good: Option<String>,
@@ -285,7 +290,7 @@ impl ClusterRunChecks {
 /// The check of the last finished run among a workload's Jobs, before the
 /// gateway's refusals are read: none while a newer run is still going.
 pub fn last_of(jobs: &[Job], placed: &Placed) -> Option<RunCheck> {
-    let mut finished: Vec<(String, String, RunResult)> = jobs
+    let mut finished: Vec<(String, String, RunResult, Option<String>)> = jobs
         .iter()
         .filter_map(|job| {
             let found = result_of(job);
@@ -317,12 +322,12 @@ pub fn last_of(jobs: &[Job], placed: &Placed) -> Option<RunCheck> {
                 .as_ref()
                 .map(|t| t.0.to_string())
                 .unwrap_or_default();
-            Some((created, name, result))
+            Some((created, name, result, task_of(job)))
         })
         .collect();
     finished.sort_by(|a, b| a.0.cmp(&b.0));
-    let (created, job, result) = finished.pop()?;
-    let before: Vec<Cause> = finished.last().map_or_else(Vec::new, |(_, _, r)| {
+    let (created, job, result, task) = finished.pop()?;
+    let before: Vec<Cause> = finished.last().map_or_else(Vec::new, |(_, _, r, _)| {
         judge(r, placed)
             .iter()
             .map(|f| f.cause)
@@ -349,18 +354,37 @@ pub fn last_of(jobs: &[Job], placed: &Placed) -> Option<RunCheck> {
     let last_good = finished
         .iter()
         .rev()
-        .find(|(_, _, r)| judge(r, placed).is_empty())
-        .map(|(created, _, _)| created.clone());
+        .find(|(_, _, r, _)| judge(r, placed).is_empty())
+        .map(|(created, _, _, _)| created.clone());
     Some(RunCheck {
         workload: placed.workload.clone(),
         job,
         result,
         findings,
         started: Some(created),
+        task,
         last_good,
         diagnosis: None,
         before,
     })
+}
+
+/// The name of the task template that a run's Job mounts, as the
+/// workload's CronJob gives it: the version of the workload that ran.
+fn task_of(job: &Job) -> Option<String> {
+    job.spec
+        .as_ref()?
+        .template
+        .spec
+        .as_ref()?
+        .volumes
+        .as_ref()?
+        .iter()
+        .find(|v| v.name == "task")?
+        .config_map
+        .as_ref()
+        .map(|c| c.name.clone())
+        .filter(|name| !name.is_empty())
 }
 
 impl RunChecks for ClusterRunChecks {
@@ -526,6 +550,25 @@ mod tests {
         // A run still going is not judged.
         let jobs = [job("notes-4", "2026-11-21T10:00:00Z", "running", None)];
         assert!(last_of(&jobs, &placed()).is_none());
+    }
+
+    #[test]
+    fn a_run_is_of_the_version_whose_task_template_its_job_mounts() {
+        let good = result(Outcome::Exited, Some(0), Some(4.0), 120);
+        let mut ran = job("notes-1", "2026-11-21T07:00:00Z", "succeeded", Some(&good));
+        // As the workload's CronJob gives it.
+        ran.spec = Some(
+            serde_json::from_value(serde_json::json!({ "template": { "spec": {
+                "containers": [{ "name": "run-driver" }],
+                "volumes": [{ "name": "task", "configMap": { "name": "notes-fc069ef709" } }],
+            } } }))
+            .unwrap(),
+        );
+        let check = last_of(std::slice::from_ref(&ran), &placed()).expect("checked");
+        assert_eq!(check.task.as_deref(), Some("notes-fc069ef709"));
+        // A Job with no task template says no version.
+        let bare = job("notes-2", "2026-11-21T08:00:00Z", "succeeded", Some(&good));
+        assert_eq!(last_of(&[bare], &placed()).expect("checked").task, None);
     }
 
     #[test]
