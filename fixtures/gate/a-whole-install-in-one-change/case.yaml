@@ -1,0 +1,32 @@
+# On a cluster with no platform yet, Tenir brings Agent Substrate, the worker
+# pool and AX whole in one change. The charter lets Tenir install alone and
+# asks ops for a reach. Each install step is judged by its own class, so
+# Agent Substrate's access-policy step, a reach change, waits for ops.
+base: installs-alone
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: platform lab added, outcome: allowed }
+  - { change: component lab/agent-substrate installed at v1.0.0, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
+  - { change: component lab/agent-substrate at step installer-access of its install, outcome: allowed, class: platform-install }
+  - { change: component lab/agent-substrate at step install of its install, outcome: allowed, class: platform-install }
+  - { change: component lab/agent-substrate at step access-policy of its install, outcome: needs, from: [ops], class: reach, why: authority.reach is ask }
+  - { change: component lab/ax installed at 28c414720e32, outcome: allowed, class: platform-install }
+  - { change: component lab/ax at step database of its install, outcome: allowed, class: platform-install }
+  - { change: component lab/ax at step server of its install, outcome: allowed, class: platform-install }
+  - { change: component lab/tenir-workers installed at v1.0.0, outcome: allowed, class: platform-install }
+  - { change: component lab/tenir-workers at step pool of its install, outcome: allowed, class: platform-install }
+  - { change: generated platform/lab/REBUILD.md added, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/access-policy.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/installer-access.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/keeper-access.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/ax/namespace.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/ax/network-policy.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/ax/postgres.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/ax/rbac.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/ax/server.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-workers/namespace.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-workers/trial-access.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-workers/workerpool.yaml added, outcome: allowed }

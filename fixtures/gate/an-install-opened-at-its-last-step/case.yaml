@@ -1,0 +1,19 @@
+# Tenir opens Agent Substrate's install at its last step, access-policy, with
+# the files of every step before it. The charter lets Tenir install alone and
+# asks ops for a reach. Each step the change brings is judged by its own
+# class, so the access-policy step waits for ops.
+base: installs-alone
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: platform lab added, outcome: allowed }
+  - { change: component lab/agent-substrate installed at v1.0.0, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
+  - { change: component lab/agent-substrate at step installer-access of its install, outcome: allowed, class: platform-install }
+  - { change: component lab/agent-substrate at step install of its install, outcome: allowed, class: platform-install }
+  - { change: component lab/agent-substrate at step access-policy of its install, outcome: needs, from: [ops], class: reach, why: authority.reach is ask }
+  - { change: generated platform/lab/REBUILD.md added, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/access-policy.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/installer-access.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/keeper-access.yaml added, outcome: allowed }
