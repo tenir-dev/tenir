@@ -6,6 +6,8 @@ approvals: [avery]
 passes: true
 expect:
   - { change: component lab/ax installed at 28c414720e32, outcome: allowed, why: "ops: approved by avery" }
+  - { change: component lab/ax at step database of its install, outcome: allowed, why: "ops: approved by avery" }
+  - { change: component lab/ax at step server of its install, outcome: allowed, why: "ops: approved by avery" }
   - { change: changelog lab/20261121t090000-ax added, outcome: allowed }
   - { change: generated platform/lab/REBUILD.md changed, outcome: allowed }
   - { change: generated platform/lab/system/ax/namespace.yaml added, outcome: allowed, why: what its sources render to }

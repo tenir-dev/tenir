@@ -206,6 +206,17 @@ impl PackIndex for Index {
         })
     }
 
+    fn steps(&self, pack: &str, phase: Phase) -> Vec<Name> {
+        self.get(pack).map_or_else(Vec::new, |p| {
+            let steps = match phase {
+                Phase::Install => &p.steps.install,
+                Phase::Upgrade => &p.steps.upgrade,
+                Phase::Remove => &p.steps.remove,
+            };
+            steps.iter().map(|s| s.id.clone()).collect()
+        })
+    }
+
     fn reconfiguration(&self, pack: &str, parameter: &str) -> (ChangeClass, UndoKind) {
         self.get(pack).map_or(UNKNOWN, |p| {
             p.parameters

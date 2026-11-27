@@ -1,0 +1,13 @@
+# Tenir opens Agent Substrate's install at its first step, as the keeper does,
+# with that step's files alone. The charter lets Tenir install alone, and the
+# step is a platform-install, so the change passes with no approval.
+base: installs-alone
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: platform lab added, outcome: allowed }
+  - { change: component lab/agent-substrate installed at v1.0.0, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
+  - { change: component lab/agent-substrate at step installer-access of its install, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
+  - { change: generated platform/lab/REBUILD.md added, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/installer-access.yaml added, outcome: allowed }

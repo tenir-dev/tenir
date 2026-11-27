@@ -3,7 +3,9 @@
 
 //! Each change gets the part of the record it touches, a class and an undo
 //! kind. The class decides which row of the charter's authority table
-//! applies, and the undo kind who may let Tenir make it alone.
+//! applies, and the undo kind who may let Tenir make it alone. A component
+//! new on the platform is judged as an install, and as each step its head
+//! brings, so that no step it renders goes unjudged.
 
 use std::collections::BTreeSet;
 
@@ -28,6 +30,10 @@ pub trait PackIndex {
     /// The class and undo kind of one step of a change: an unknown step is
     /// judged as the strictest.
     fn step(&self, pack: &str, phase: Phase, step: &str) -> (ChangeClass, UndoKind);
+    /// A pack's steps of one phase, in their order; for an upgrade, every
+    /// step the pack names, whatever versions it moves between. Empty for a
+    /// pack this release does not carry.
+    fn steps(&self, pack: &str, phase: Phase) -> Vec<Name>;
 }
 
 /// The part of the record a change touches, which decides whose rules apply.
@@ -77,7 +83,8 @@ pub struct Classified {
 }
 
 /// Classifies every change. A component installed in the same change set as
-/// another is removed on the same cluster is a swap.
+/// another is removed on the same cluster is a swap. A component new on the
+/// platform is followed by a step change for each step its head brings.
 pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
     let swapping: BTreeSet<&Name> = changes
         .iter()
@@ -94,8 +101,21 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
 
     changes
         .iter()
+        .flat_map(|change| {
+            let steps = match change {
+                Change::ComponentInstalled {
+                    cluster,
+                    component,
+                    pack,
+                    opens,
+                    ..
+                } => brought_steps(cluster, component, pack, opens.as_ref(), packs),
+                _ => Vec::new(),
+            };
+            std::iter::once(change.clone()).chain(steps)
+        })
         .map(|change| {
-            let (subject, class, undo) = match change {
+            let (subject, class, undo) = match &change {
                 Change::CharterAdded { cluster }
                 | Change::CharterChanged { cluster, .. }
                 | Change::CharterRemoved { cluster } => (
@@ -302,11 +322,60 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 ),
             };
             Classified {
-                change: change.clone(),
+                change,
                 subject,
                 class,
                 undo,
             }
+        })
+        .collect()
+}
+
+/// The steps that the head of a component new on the platform brings, as
+/// the renderer renders them: its install steps up to the one its change
+/// opens at, or all of them when it opens none; and for an upgrade or a
+/// removal, every install step and that phase's steps up to the one it
+/// opens at. A step that its pack does not name stays, and is judged as
+/// the strictest.
+fn brought_steps(
+    cluster: &Name,
+    component: &Name,
+    pack: &Name,
+    opens: Option<&(Phase, Name)>,
+    packs: &dyn PackIndex,
+) -> Vec<Change> {
+    let up_to = |phase: Phase, at: Option<&Name>| -> Vec<(Phase, Name)> {
+        let all = packs.steps(pack.as_str(), phase);
+        let end = at.and_then(|at| all.iter().position(|s| s == at));
+        let mut steps: Vec<(Phase, Name)> = match end {
+            Some(end) => all[..=end].to_vec(),
+            None => all,
+        }
+        .into_iter()
+        .map(|step| (phase, step))
+        .collect();
+        if let Some(at) = at
+            && !steps.iter().any(|(_, s)| s == at)
+        {
+            steps.push((phase, at.clone()));
+        }
+        steps
+    };
+    let mut steps = match opens {
+        Some((Phase::Install, at)) => up_to(Phase::Install, Some(at)),
+        _ => up_to(Phase::Install, None),
+    };
+    if let Some((phase @ (Phase::Upgrade | Phase::Remove), at)) = opens {
+        steps.extend(up_to(*phase, Some(at)));
+    }
+    steps
+        .into_iter()
+        .map(|(phase, step)| Change::ComponentStepped {
+            cluster: cluster.clone(),
+            component: component.clone(),
+            pack: pack.clone(),
+            phase,
+            step,
         })
         .collect()
 }

@@ -178,12 +178,16 @@ fn the_report_reads_as_text_and_as_json() {
     let (_, report) = run("needs-ops");
     assert_eq!(
         report.to_text(),
-        "tenir verify: failed: 1 of 8 changes are not allowed yet\n\
+        "tenir verify: failed: 3 of 10 changes are not allowed yet\n\
          author: tenir[bot]; approvals: none\n\
          \n\
          changes:\n  \
            allowed  changelog lab/20261121t090000-ax added: Tenir writes the changelog\n  \
            waiting  component lab/ax installed at 28c414720e32 [platform-install, undo revert]:\n             \
+                      approval from ops (avery): authority.platform-install is ask\n  \
+           waiting  component lab/ax at step database of its install [platform-install, undo revert]:\n             \
+                      approval from ops (avery): authority.platform-install is ask\n  \
+           waiting  component lab/ax at step server of its install [platform-install, undo revert]:\n             \
                       approval from ops (avery): authority.platform-install is ask\n  \
            allowed  generated platform/lab/REBUILD.md changed: it is what its sources render to, which the gate checked\n  \
            allowed  generated platform/lab/system/ax/namespace.yaml added: it is what its sources render to, which the gate checked\n  \

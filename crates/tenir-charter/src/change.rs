@@ -113,11 +113,16 @@ pub enum Change {
         from: String,
         to: String,
     },
+    /// A component new on the platform. Its head brings its pack's install
+    /// steps up to the one its change opens at, or all of them when it opens
+    /// none, and the classifier judges each as a step change of its own.
     ComponentInstalled {
         cluster: Name,
         component: Name,
         pack: Name,
         version: String,
+        /// The phase and step its change opens at, when it opens one.
+        opens: Option<(Phase, Name)>,
     },
     ComponentMoved {
         cluster: Name,
@@ -127,7 +132,8 @@ pub enum Change {
         to: String,
     },
     /// A component on the platform opens a change at a step, or moves to
-    /// the next step of one: judged by that step's class and undo.
+    /// the next step of one: judged by that step's class and undo. A
+    /// component new on the platform brings each of its steps as one too.
     ComponentStepped {
         cluster: Name,
         component: Name,
@@ -556,6 +562,7 @@ fn platform_changes(
                 component,
                 pack: h.pack.clone(),
                 version: h.version.clone(),
+                opens: h.change.as_ref().map(|c| (c.phase, c.step.clone())),
             }),
             (Some(b), None) => out.push(Change::ComponentRemoved {
                 cluster,

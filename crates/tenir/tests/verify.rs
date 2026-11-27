@@ -256,7 +256,7 @@ fn text_is_the_default_and_unknown_revisions_exit_with_two() {
     assert_eq!(out.status.code(), Some(1));
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
-        text.starts_with("tenir verify: failed: 1 of 8 changes are not allowed yet\n"),
+        text.starts_with("tenir verify: failed: 3 of 10 changes are not allowed yet\n"),
         "{text}"
     );
     assert!(text.contains("approval from ops (avery)"), "{text}");
