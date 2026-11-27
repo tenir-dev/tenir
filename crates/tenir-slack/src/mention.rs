@@ -173,7 +173,7 @@ impl Mentions {
                 None
             }
             Err(why) => {
-                let message = messages::failed(&why);
+                let message = messages::failed();
                 self.slack
                     .change(&at, &message.text, Some(&message.blocks))
                     .await?;
@@ -320,8 +320,10 @@ mod tests {
             _: mpsc::Sender<String>,
         ) -> Pin<Box<dyn Future<Output = Result<Answer, String>> + Send + 'a>> {
             Box::pin(async {
-                Err("the answer job did not finish: agent.internal: Max iterations (12) exceeded"
-                    .to_owned())
+                Err(
+                    "the answer job did not finish: agent.internal: Max iterations (12) exceeded"
+                        .to_owned(),
+                )
             })
         }
     }
