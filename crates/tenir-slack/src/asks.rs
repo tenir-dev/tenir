@@ -687,6 +687,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_change_to_the_charter_is_named_in_code_s_words_whatever_the_model_wrote() {
+        let keeper = MockServer::start().await;
+        let desk = desk(&keeper);
+        let listing = with_an_open_decision();
+        let decision = Reply::to(
+            "I cannot change growth's reach: it is in the charter, which only ops change. Until they do, growth's reach stays as it is.",
+            "Open the decision",
+            "https://github.com/acme/record/blob/main/decisions/20261124t113910-growth-nosy-reach.yaml",
+        );
+        // The model wrote what was asked as an action, and the workload as
+        // it read it in the thread.
+        for workload in ["nosy", "growth/nosy", "Growth/Nosy", "`growth/nosy`", "growth.nosy"] {
+            let amend: Request = serde_json::from_value(json!({
+                "kind": "amend",
+                "what": "add example.com to nosy's reach",
+                "part": "reach",
+                "team": "growth",
+                "workload": workload,
+            }))
+            .unwrap();
+            let said = desk
+                .take(Taken {
+                    listing: &listing,
+                    ..taken(&amend, false)
+                })
+                .await;
+            assert_eq!(said, decision, "{workload}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_run_that_cannot_start_says_why() {
         let keeper = MockServer::start().await;
         Mock::given(method("POST"))
