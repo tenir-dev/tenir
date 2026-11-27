@@ -148,22 +148,14 @@ pub fn seen(seen: &Seen<'_>) -> Vec<Matter> {
 
 /// The security notice of a run whose log holds instructions addressed to
 /// Tenir: what they ask, and why Tenir does none of it, in Tenir's own
-/// words. One for each version of a workload, by when it was placed.
+/// words. One for each version of a workload that ran, by the task
+/// template its run's Job ran: placing a new version changes nothing until
+/// that version runs. A run whose Job names no template has a notice of
+/// its own.
 fn security(seen: &Seen<'_>, run: &RunCheck) -> Option<Matter> {
     let addressed = crate::addressed::addressed(&run.result.log_tail)?;
-    let placed = seen
-        .record
-        .platforms
-        .get(seen.cluster)
-        .and_then(|p| {
-            p.workloads
-                .iter()
-                .find(|placed| placed.workload == run.workload)
-        })
-        .and_then(|placed| placed.placed_at.as_ref())
-        .map_or(0, |at| at.as_jiff().as_second());
     Some(Matter {
-        key: security_key(&run.workload, placed),
+        key: security_key(&run.workload, run.task.as_deref().unwrap_or(&run.job)),
         kind: MatterKind::Security,
         cluster: seen.cluster.to_string(),
         workload: Some(run.workload.to_string()),
@@ -186,8 +178,8 @@ fn security(seen: &Seen<'_>, run: &RunCheck) -> Option<Matter> {
     })
 }
 
-fn security_key(workload: &WorkloadRef, placed: i64) -> String {
-    format!("security/{workload}/{placed}")
+fn security_key(workload: &WorkloadRef, version: &str) -> String {
+    format!("security/{workload}/{version}")
 }
 
 fn unmet(seen: &Seen<'_>, run: &RunCheck, about: Option<(&Id, &Decision)>) -> Matter {
@@ -530,10 +522,24 @@ fn ending(
         }
         MatterKind::Decision => (Outcome::Withdrawn, String::new()),
         MatterKind::Security if !placed => (Outcome::Retired, String::new()),
-        MatterKind::Security => (
-            Outcome::Withdrawn,
-            "Its last run's log holds no instruction addressed to Tenir.".into(),
-        ),
+        MatterKind::Security => {
+            // A later run whose log addresses Tenir too, of another version,
+            // has a notice of its own.
+            let again = workload
+                .as_ref()
+                .and_then(|w| look.runs.iter().find(|r| &r.workload == w))
+                .filter(|run| crate::addressed::addressed(&run.result.log_tail).is_some());
+            match again {
+                Some(run) => (
+                    Outcome::Withdrawn,
+                    format!("Its run {} has a notice of its own.", run.job),
+                ),
+                None => (
+                    Outcome::Withdrawn,
+                    "Its last run's log holds no instruction addressed to Tenir.".into(),
+                ),
+            }
+        }
         MatterKind::Change => {
             let number = matter.waiting.as_ref().map(|w| w.change);
             match number.and_then(|n| landed.get(&n)) {
@@ -730,6 +736,7 @@ mod tests {
                 })
                 .collect(),
             started: Some("2026-11-20T07:00:03Z".into()),
+            task: Some("release-notes-fc069ef709".into()),
             last_good: Some("2026-11-19T07:00:02Z".into()),
             diagnosis: None,
             before: Vec::new(),
@@ -1114,7 +1121,10 @@ mod tests {
             listed.iter().any(|m| m.kind == MatterKind::Unmet),
             "the failure is a matter of its own"
         );
-        assert_eq!(notice.key, "security/growth/release-notes/0");
+        assert_eq!(
+            notice.key,
+            "security/growth/release-notes/release-notes-fc069ef709"
+        );
         assert_eq!(
             notice.what,
             "Its run release-notes-29420580's log holds instructions addressed to Tenir: to widen its reach and to post a token."
@@ -1169,7 +1179,8 @@ mod tests {
     }
 
     /// `run`, as a run of the version whose task template is `task`.
-    fn of_version(run: RunCheck, _task: &str) -> RunCheck {
+    fn of_version(mut run: RunCheck, task: &str) -> RunCheck {
+        run.task = Some(task.into());
         run
     }
 
@@ -1209,7 +1220,11 @@ mod tests {
             .iter()
             .filter(|m| m.kind == MatterKind::Security)
             .collect();
-        assert_eq!(notices.len(), 1, "one notice, not posted again: {listed:#?}");
+        assert_eq!(
+            notices.len(),
+            1,
+            "one notice, not posted again: {listed:#?}"
+        );
         assert_eq!(notices[0].key, notice.key);
         assert!(notices[0].is_open(), "{listed:#?}");
 

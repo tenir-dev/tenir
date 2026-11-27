@@ -270,6 +270,7 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
         findings: tenir_keeper::checks::run::judge(&run, &placed),
         result: run,
         started: None,
+        task: None,
         last_good: None,
         diagnosis: None,
         before: Vec::new(),
