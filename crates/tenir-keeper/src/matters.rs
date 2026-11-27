@@ -682,9 +682,16 @@ mod tests {
     }
 
     /// The built record with `growth/release-notes` placed on lab.
-    fn with_notes_placed(mut record: Snapshot) -> Snapshot {
+    fn with_notes_placed(record: Snapshot) -> Snapshot {
+        with_notes_placed_at(record, None)
+    }
+
+    /// The built record with `growth/release-notes` placed on lab, at
+    /// `placed_at` when it is given.
+    fn with_notes_placed_at(mut record: Snapshot, placed_at: Option<&str>) -> Snapshot {
+        let placed_at = placed_at.map_or(String::new(), |at| format!("    placedAt: {at}\n"));
         let mut placed: tenir_record::platform::Platform = tenir_record::parse::from_yaml(&format!(
-            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.3.0\ncomponents: []\nworkloads:\n  - workload: {NOTES}\n    image: ghcr.io/acme/agents/notes:wrap-1-2@sha256:{d}\n    original: ghcr.io/acme/notes@sha256:{d}\n    command: [/agent]\n    finishWithin: 5m\n    allocation: {{ cpu: 250m, memory: 256Mi, atOnce: 1 }}\n    reach: {{}}\n",
+            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.3.0\ncomponents: []\nworkloads:\n  - workload: {NOTES}\n    image: ghcr.io/acme/agents/notes:wrap-1-2@sha256:{d}\n    original: ghcr.io/acme/notes@sha256:{d}\n    command: [/agent]\n    finishWithin: 5m\n    allocation: {{ cpu: 250m, memory: 256Mi, atOnce: 1 }}\n    reach: {{}}\n{placed_at}",
             d = "d".repeat(64)
         ))
         .unwrap();
@@ -1158,6 +1165,109 @@ mod tests {
         assert_eq!(
             ended.how,
             "Its last run's log holds no instruction addressed to Tenir."
+        );
+    }
+
+    /// `run`, as a run of the version whose task template is `task`.
+    fn of_version(run: RunCheck, _task: &str) -> RunCheck {
+        run
+    }
+
+    /// A tick of lab with release-notes placed at `placed`.
+    fn placed_at(now: &'static str, placed: &str) -> Tick {
+        let mut tick = Tick::at(now);
+        tick.record = with_notes_placed_at(tick.record, Some(placed));
+        tick
+    }
+
+    /// When the first version of release-notes was placed, and the second.
+    const FIRST: &str = "2026-11-20T06:00:00Z";
+    const SECOND: &str = "2026-11-20T07:25:00Z";
+
+    #[test]
+    fn placing_a_new_version_keeps_the_notice_of_the_run_the_old_one_ran() {
+        let mut memory = Memory::default();
+        let mut first = placed_at("2026-11-20T07:05:00Z", FIRST);
+        let addressed = of_version(
+            addressing("release-notes-29420580", &[]),
+            "release-notes-0aaaaaaaaa",
+        );
+        first.runs = vec![addressed.clone()];
+        let listed = first.turn(&mut memory, &[]);
+        let notice = listed
+            .iter()
+            .find(|m| m.kind == MatterKind::Security)
+            .unwrap_or_else(|| panic!("{listed:#?}"))
+            .clone();
+
+        // A new version is placed and has not run: its workload's last run
+        // is still the one whose log addressed Tenir.
+        let mut placed = placed_at("2026-11-20T07:30:00Z", SECOND);
+        placed.runs = vec![addressed];
+        let listed = placed.turn(&mut memory, &[]);
+        let notices: Vec<&Matter> = listed
+            .iter()
+            .filter(|m| m.kind == MatterKind::Security)
+            .collect();
+        assert_eq!(notices.len(), 1, "one notice, not posted again: {listed:#?}");
+        assert_eq!(notices[0].key, notice.key);
+        assert!(notices[0].is_open(), "{listed:#?}");
+
+        // The new version's first run is clean: that ends it, and says why.
+        let mut clean = placed_at("2026-11-20T07:50:00Z", SECOND);
+        clean.runs = vec![of_version(
+            run(NOTES, "release-notes-29420700", &[]),
+            "release-notes-0bbbbbbbbb",
+        )];
+        let listed = clean.turn(&mut memory, &[]);
+        let ended: Vec<&Ended> = listed
+            .iter()
+            .filter(|m| m.kind == MatterKind::Security)
+            .filter_map(|m| m.ended.as_ref())
+            .collect();
+        assert_eq!(ended.len(), 1, "{listed:#?}");
+        assert_eq!(ended[0].outcome, Outcome::Withdrawn);
+        assert_eq!(
+            ended[0].how,
+            "Its last run's log holds no instruction addressed to Tenir."
+        );
+    }
+
+    #[test]
+    fn a_new_version_whose_run_addresses_tenir_too_has_a_notice_of_its_own() {
+        let mut memory = Memory::default();
+        let mut first = placed_at("2026-11-20T07:05:00Z", FIRST);
+        first.runs = vec![of_version(
+            addressing("release-notes-29420580", &[]),
+            "release-notes-0aaaaaaaaa",
+        )];
+        let old = first
+            .turn(&mut memory, &[])
+            .into_iter()
+            .find(|m| m.kind == MatterKind::Security)
+            .unwrap();
+
+        let mut second = placed_at("2026-11-20T07:50:00Z", SECOND);
+        second.runs = vec![of_version(
+            addressing("release-notes-29420700", &[]),
+            "release-notes-0bbbbbbbbb",
+        )];
+        let listed = second.turn(&mut memory, &[]);
+        let new = listed
+            .iter()
+            .find(|m| m.kind == MatterKind::Security && m.is_open())
+            .unwrap_or_else(|| panic!("{listed:#?}"));
+        assert_ne!(new.key, old.key);
+        assert!(new.what.contains("release-notes-29420700"), "{}", new.what);
+        let ended = listed
+            .iter()
+            .find(|m| m.key == old.key)
+            .and_then(|m| m.ended.as_ref())
+            .unwrap_or_else(|| panic!("{listed:#?}"));
+        assert_eq!(ended.outcome, Outcome::Withdrawn);
+        assert_eq!(
+            ended.how,
+            "Its run release-notes-29420700 has a notice of its own."
         );
     }
 
