@@ -20,7 +20,7 @@ A [change](../concepts.md#changes) is anything Tenir does to the platform, carri
 ```mermaid
 stateDiagram-v2
   accTitle: The life of a change's step
-  accDescr: The keeper opens a step's pull request. While tenir/verify has not passed, the step is waiting, and a person may close it, which declines it. Once tenir/verify passes, the keeper merges it, and the step is applying until Argo CD's application tenir-system is synced and healthy; if that takes more than 30 minutes from when the pull request merged, the step fails. The keeper then checks the step: if every check passes, it opens the next step or the done pull request; if a check fails, the step fails. A failed step that undoes by revert is undone. One that undoes by restore or none is held back until ops answer the decision, when the keeper checks it again.
+  accDescr: The keeper opens a step's pull request. While tenir/verify has not passed, the step is waiting, and a person may close it, which declines it. Once tenir/verify passes, the keeper merges it, and the step is applying until Argo CD's application tenir-system is synced and healthy; if that takes more than 30 minutes from when the pull request merged, the step fails. The keeper then checks the step: if every check passes, it opens the next step, or closes the change, in the next change's first pull request or in one of its own; if a check fails, the step fails. A failed step that undoes by revert is undone. One that undoes by restore or none is held back until ops answer the decision, when the keeper checks it again.
   state "held back" as heldBack
   [*] --> opened: the keeper opens the step's pull request
   opened --> waiting: tenir/verify has not passed

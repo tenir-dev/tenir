@@ -229,7 +229,7 @@ tenir accept growth/echo
 
 ## 11. Approve the platform build
 
-The first accepted workload that needs a platform starts its build. The keeper opens one pull request per step, one component after another: Argo CD, whose objects `tenir install` applied already, then Agent Substrate, Tenir itself as a component of the platform, the worker pool and AX. The first pull request of each component says what it installs, in which steps, and why. After each step merges, the keeper waits for Argo CD to apply it, runs the step's checks, records their evidence in the changelog, and only then opens the next. Then it places the workload, which brings team `growth`'s namespace.
+The first accepted workload that needs a platform starts its build. The keeper opens one pull request per step, one component after another: Argo CD, whose objects `tenir install` applied already, then Agent Substrate, Tenir itself as a component of the platform, the worker pool and AX. The first pull request of each component says what it installs, in which steps, and why, and from the second component on it also records that the one before is done. After each step merges, the keeper waits for Argo CD to apply it, runs the step's checks, records their evidence in the changelog, and only then opens the next. Then it places the workload, which brings team `growth`'s namespace.
 
 The charter that `tenir init` wrote asks ops about installs, reach and new teams, so these pull requests wait for you. Watch them in a second terminal, through a port-forward to the keeper:
 

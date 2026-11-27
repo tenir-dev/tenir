@@ -52,7 +52,7 @@ use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
 use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
 use tenir_packs::model::Step;
 use tenir_packs::{Index, Pack};
-use tenir_record::changelog::{CheckRecord, CheckResult, Outcome, StepResult};
+use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::platform::{Component, InChange, Phase, Platform, PlatformKind};
 use tenir_record::values::Timestamp;
 use tenir_record::{Id, Name, RecordError, RecordPath, Snapshot, Version};
@@ -1938,34 +1938,7 @@ where
                 .beside(&record, &head, &platform, ax_changed, held)
                 .await;
         }
-        let plan = plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now());
-        let waits = |p: &Planned| {
-            execute::held_back(&record, &self.cluster, p.component.name.as_str())
-                || execute::left(
-                    &record,
-                    &self.cluster,
-                    p.component.name.as_str(),
-                    &p.component.version,
-                )
-                || execute::declined(&record, &self.cluster, &execute::stem(p))
-        };
-        // A component is built on what it needs, which the plan puts first.
-        // One still to install that waits for ops holds back what needs it.
-        let mut held_by = None;
-        let next = plan.components.iter().find(|p| {
-            if waits(p) {
-                return false;
-            }
-            if let Some(need) = plan.components.iter().find(|m| {
-                m.phase == Phase::Install
-                    && m.component.name != p.component.name
-                    && self.needs(p, m)
-            }) {
-                held_by.get_or_insert_with(|| need.component.name.to_string());
-                return false;
-            }
-            true
-        });
+        let (next, held_by) = self.next_planned(&record);
         match next {
             None => {
                 // The record leads to no change of a component now.
@@ -2063,8 +2036,46 @@ where
                 }
                 Ok(placing.unwrap_or(Status::Idle { revision: head.0 }))
             }
-            Some(planned) => self.start(&record, &platform, planned).await,
+            Some(planned) => self.start(&record, &platform, &planned).await,
         }
+    }
+
+    /// The plan's next change of a component, and when there is none, the
+    /// component that holds one back. A component is built on what it
+    /// needs, which the plan puts first: one still to install that waits
+    /// for ops holds back what needs it.
+    fn next_planned(&self, record: &Snapshot) -> (Option<Planned>, Option<String>) {
+        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+        let waits = |p: &Planned| {
+            execute::held_back(record, &self.cluster, p.component.name.as_str())
+                || execute::left(
+                    record,
+                    &self.cluster,
+                    p.component.name.as_str(),
+                    &p.component.version,
+                )
+                || execute::declined(record, &self.cluster, &execute::stem(p))
+        };
+        let mut held_by = None;
+        let next = plan
+            .components
+            .iter()
+            .find(|p| {
+                if waits(p) {
+                    return false;
+                }
+                if let Some(need) = plan.components.iter().find(|m| {
+                    m.phase == Phase::Install
+                        && m.component.name != p.component.name
+                        && self.needs(p, m)
+                }) {
+                    held_by.get_or_insert_with(|| need.component.name.to_string());
+                    return false;
+                }
+                true
+            })
+            .cloned();
+        (next, held_by)
     }
 
     /// Whether `component` is built on `other`: on Argo CD, whose
@@ -2255,7 +2266,6 @@ where
         };
         let id = execute::entry_id(record, &self.cluster, &execute::stem(planned));
         let branch = self.step_branch(&id, &first.id);
-        let charter = &record.charters[&self.cluster];
         if let Branch::Closed(found) = branch::branch(&self.host, &branch).await? {
             return self
                 .record_declined(record, platform, planned, first, id, found.title)
@@ -2281,6 +2291,26 @@ where
                 }
             }
         }
+        self.open_first(record, platform, planned, None).await
+    }
+
+    /// Opens the first step of `planned`, on `platform`. With `closes`, the
+    /// same pull request closes the change before it, which ended.
+    async fn open_first(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        planned: &Planned,
+        closes: Option<(Id, ChangelogEntry)>,
+    ) -> Result<Status, Error> {
+        let Some(first) = planned.steps.first() else {
+            return Ok(Status::Idle {
+                revision: String::new(),
+            });
+        };
+        let id = execute::entry_id(record, &self.cluster, &execute::stem(planned));
+        let branch = self.step_branch(&id, &first.id);
+        let charter = &record.charters[&self.cluster];
         let mut component = planned.component.clone();
         let existing = platform.component(component.name.as_str()).cloned();
         let target = (planned.phase == Phase::Upgrade).then(|| component.version.clone());
@@ -2312,18 +2342,97 @@ where
         next.components.push(component);
         let entry = changelog::opened(planned, charter, first, now());
         let title = format!("{}: the {} step", entry.summary, first.id);
+        let body = match &closes {
+            Some((_, done)) => format!(
+                "{} is done: every step passed its checks. This pull request records it, and starts the next change.\n\n{}",
+                done.summary,
+                plan_body(planned)
+            ),
+            None => plan_body(planned),
+        };
         self.open(
             record,
             Transition {
                 platform: next,
                 entry: (id, entry.clone()),
+                closes,
                 decision: None,
                 branch,
                 title,
-                body: plan_body(planned),
+                body,
             },
         )
         .await
+    }
+
+    /// Opens the plan's next change with the end of the change before it,
+    /// in one pull request: the one that the next tick would open once that
+    /// end had merged, so that no pull request only says "done". Nothing
+    /// when the end is under way or declined on its own branch, when the
+    /// plan has no change to start then, or when the next change would not
+    /// open at its first step: one declined or under way, or a component
+    /// the cluster runs already. Nothing either before an upgrade whose
+    /// every step undoes by a revert: a failed step takes the cluster's
+    /// tree back to the commit the upgrade began from, and that commit
+    /// would still have the change before it under way.
+    async fn start_after(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        done: &(Id, ChangelogEntry),
+    ) -> Result<Option<Status>, Error> {
+        let end = format!("{}{}-done", self.branch_prefix, done.0);
+        if !matches!(
+            branch::branch(&self.host, &end).await?,
+            Branch::Free | Branch::Orphan
+        ) {
+            return Ok(None);
+        }
+        let mut after = record.clone();
+        after
+            .platforms
+            .insert(self.cluster.clone(), platform.clone());
+        after
+            .changelog
+            .insert((self.cluster.clone(), done.0.clone()), done.1.clone());
+        let (Some(planned), _) = self.next_planned(&after) else {
+            return Ok(None);
+        };
+        let Some(first) = planned.steps.first() else {
+            return Ok(None);
+        };
+        if execute::goes_back_whole(&planned) {
+            return Ok(None);
+        }
+        let id = execute::entry_id(&after, &self.cluster, &execute::stem(&planned));
+        let branch = self.step_branch(&id, &first.id);
+        // Main moved past another pull request of Tenir's: this tick builds
+        // that one again, as without the end.
+        if self
+            .catching_up()
+            .is_some_and(|stale| stale.change.branch != branch)
+        {
+            return Ok(None);
+        }
+        match branch::branch(&self.host, &branch).await? {
+            Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+            Branch::Open(found) if self.rebuilds(&found) => {}
+            Branch::Open(_) | Branch::Closed(_) => return Ok(None),
+        }
+        if planned.phase == Phase::Install
+            && let Some(pack) = self.packs.get(planned.component.pack.as_str())
+            && !matches!(
+                self.checker
+                    .survey(&self.cluster, &planned.component, pack)
+                    .await,
+                Found::Nothing
+            )
+        {
+            return Ok(None);
+        }
+        self.open_first(record, platform, &planned, Some(done.clone()))
+            .await
+            .map(Some)
     }
 
     /// Takes over a component the cluster runs already, at the pack's
@@ -2374,6 +2483,7 @@ where
             Transition {
                 platform: next,
                 entry: (id, entry),
+                closes: None,
                 decision: None,
                 branch,
                 title,
@@ -2429,6 +2539,7 @@ where
             Transition {
                 platform: platform.clone(),
                 entry: (id, entry),
+                closes: None,
                 decision: None,
                 branch,
                 title: summary,
@@ -2668,6 +2779,7 @@ where
                         Transition {
                             platform: next,
                             entry: (id.clone(), entry),
+                            closes: None,
                             decision: None,
                             branch: self.step_branch(id, following.id.as_str()),
                             title,
@@ -2696,6 +2808,11 @@ where
                 }
             }
             changelog::close(&mut entry, Outcome::Done);
+            let done = (id.clone(), entry);
+            if let Some(status) = self.start_after(record, &next, &done).await? {
+                return Ok(status);
+            }
+            let (_, entry) = done;
             let title = format!("{}: done", entry.summary);
             return self
                 .open(
@@ -2703,6 +2820,7 @@ where
                     Transition {
                         platform: next,
                         entry: (id.clone(), entry),
+                        closes: None,
                         decision: None,
                         branch: format!("{prefix}{id}-done"),
                         title,
@@ -2775,6 +2893,7 @@ where
                         let t = Transition {
                             platform: next,
                             entry: (id.clone(), entry),
+                            closes: None,
                             decision: Some((decision_id, decision)),
                             branch: format!("{prefix}{id}-undo-{}", step.id),
                             title,
@@ -2816,6 +2935,7 @@ where
             Transition {
                 platform: next,
                 entry: (id.clone(), entry),
+                closes: None,
                 decision: Some((decision_id, decision)),
                 branch: format!("{prefix}{id}-undo-{}", step.id),
                 title,

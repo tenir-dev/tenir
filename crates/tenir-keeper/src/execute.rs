@@ -4,7 +4,9 @@
 //! The change executor: one pull request per step. After a step merges, it
 //! waits until the GitOps engine reports the revision applied and healthy,
 //! runs the step's checks and records their evidence, then opens the next
-//! step, or the pull request that closes the change. A failed check undoes
+//! step, or closes the change: in the first step of the plan's next change
+//! when the keeper opens one in the same tick, and otherwise in a pull
+//! request of its own. A failed check undoes
 //! the step by its undo kind and opens a decision for ops. A pull request
 //! closed without a merge is a declined change, and the same change is not
 //! opened again.
@@ -51,6 +53,9 @@ pub trait Checker {
 pub struct Transition {
     pub platform: Platform,
     pub entry: (Id, ChangelogEntry),
+    /// The entry of the change before this one, closed in the same pull
+    /// request: that change ends as this one starts.
+    pub closes: Option<(Id, ChangelogEntry)>,
     pub decision: Option<(Id, Decision)>,
     pub branch: String,
     pub title: String,
@@ -87,6 +92,18 @@ pub fn files(
         .to_string(),
         Some(yaml(&t.entry.1).into_bytes()),
     );
+    if let Some((id, entry)) = &t.closes {
+        next.changelog
+            .insert((cluster.clone(), id.clone()), entry.clone());
+        files.insert(
+            RecordPath::ChangelogEntry {
+                cluster: cluster.clone(),
+                entry: id.clone(),
+            }
+            .to_string(),
+            Some(yaml(entry).into_bytes()),
+        );
+    }
     if let Some((id, decision)) = &t.decision {
         next.decisions.insert(id.clone(), decision.clone());
         files.insert(
@@ -165,6 +182,18 @@ pub fn declined(record: &Snapshot, cluster: &Name, stem: &str) -> bool {
     })
 }
 
+/// Whether a failed step of `planned` may take the cluster's whole tree back
+/// to the commit the change began from: an upgrade whose every step undoes
+/// by a revert, as AX's. Such a change begins from a commit where no other
+/// change is under way, so that going back to it leaves no change half done.
+pub fn goes_back_whole(planned: &crate::plan::Planned) -> bool {
+    planned.phase == Phase::Upgrade
+        && planned
+            .steps
+            .iter()
+            .all(|s| s.undo == tenir_record::UndoKind::Revert)
+}
+
 /// The stem of a planned change's changelog entry ids.
 pub fn stem(planned: &crate::plan::Planned) -> String {
     let verb = match planned.phase {
@@ -205,6 +234,16 @@ pub fn reverted_files(record: &Snapshot, cluster: &Name, to: &Snapshot, t: &Tran
         .to_string(),
         Some(erased::Yaml::yaml(&t.entry.1).into_bytes()),
     );
+    if let Some((id, entry)) = &t.closes {
+        files.insert(
+            RecordPath::ChangelogEntry {
+                cluster: cluster.clone(),
+                entry: id.clone(),
+            }
+            .to_string(),
+            Some(erased::Yaml::yaml(entry).into_bytes()),
+        );
+    }
     if let Some((id, decision)) = &t.decision {
         files.insert(
             RecordPath::Decision { id: id.clone() }.to_string(),

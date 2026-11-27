@@ -46,7 +46,7 @@ It does not move when:
 A release can render only its own templates, so Tenir moves itself in two steps, each one a pull request:
 
 1. **`image`**, rendered by the release that runs now. It changes only the keeper's image, in `platform/<cluster>/system/tenir/keeper.yaml`. Once it merges, Argo CD rolls the keeper's Deployment with one pod more and none fewer: the running keeper stays up until the new one is ready, and the lease `tenir-keeper` lets only one of them act. The step's check is that the Deployment `tenir-keeper` is ready. Once it passes, the old keeper leaves the rest to the new one: the next step is the new release's to render.
-2. **`keeper`**, rendered by the new release. The new keeper reads where the move stands from its changelog entry, renders the rest of its own pack (its namespace, its roles, the keeper and the engine's objects), and moves the platform file's `release` to its own. A last pull request, `Move tenir v0.5.0: done`, moves the component's version.
+2. **`keeper`**, rendered by the new release. The new keeper reads where the move stands from its changelog entry, renders the rest of its own pack (its namespace, its roles, the keeper and the engine's objects), and moves the platform file's `release` to its own. A last pull request, `Move tenir v0.5.0: done`, moves the component's version, unless another change starts in the same tick: its first pull request then moves the version too.
 
 From the `keeper` step on, the gate judges with the new release too: its workflow takes the newest release among the one it names and those the platform files of the base and the head name.
 
@@ -75,7 +75,7 @@ Once the step has merged, the keeper:
 3. runs the step's checks from the pack, such as a Deployment being ready or a Job having completed;
 4. writes each check's result and evidence into the changelog entry, and opens the next step.
 
-When every step has passed, a last pull request, `Move <component> <version>: done`, moves the component's version in `platform.yaml`. Until a step renders a file, that file stays as it was committed: an upgrade moves each file at the step that renders it.
+When every step has passed, a last pull request, `Move <component> <version>: done`, moves the component's version in `platform.yaml`. When the keeper starts another change in the same tick, such as the next component's move, that change's first pull request moves the version instead, and no pull request only says "done". It does not before an upgrade whose every step undoes by a revert, such as AX's. Until a step renders a file, that file stays as it was committed: an upgrade moves each file at the step that renders it.
 
 `tenir status` shows a change under way on the component's line, with the step it is at and its changelog entry.
 
@@ -154,7 +154,7 @@ authority:
   platform-upgrade: ask
 ```
 
-Every upgrade step in this release's packs is of the class `platform-upgrade`. So with that charter, ops approve every step of every upgrade, Tenir's own included. The `done` pull request of a move within one minor release is a `platform-patch`, which Tenir merges alone; that of any other move is a `platform-upgrade`, which ops approve.
+Every upgrade step in this release's packs is of the class `platform-upgrade`. So with that charter, ops approve every step of every upgrade, Tenir's own included. The end of a move within one minor release is a `platform-patch`, which Tenir merges alone; that of any other move is a `platform-upgrade`, which ops approve. In the next change's first pull request, ops approve both at once.
 
 To approve, someone in the charter's `people.ops` approves the pull request on GitHub. An approval starts no run of the gate, so the keeper asks the gate to judge the pull request again, and merges it once `tenir/verify` has passed. `tenir status` lists the pull requests that wait for approvals, and from whom.
 
