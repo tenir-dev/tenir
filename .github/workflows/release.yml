@@ -230,3 +230,68 @@ jobs:
             --title "Tenir ${VERSION}" \
             --notes "Binaries for linux/amd64, linux/arm64 and macOS arm64, with SHA256SUMS. Image: ${IMAGE}:${VERSION} (${DIGEST})." \
             tenir-*.tar.gz SHA256SUMS
+
+  # dl.tenir.dev serves each release to the install line,
+  # `curl -fsSL https://dl.tenir.dev/install.sh | bash`: v<version>/ holds the
+  # release's archives, SHA256SUMS and install.sh, and the root the newest
+  # release's install.sh and `latest`. The store speaks the S3 API, and its key
+  # lives in the environment `downloads`; until the key is set, the job says so
+  # and copies nothing. It runs after the release, so a release that fails
+  # earlier leaves dl.tenir.dev as it was, and scripts/publish-downloads.sh
+  # writes the root last. docs/contributing/releasing.md says what the store
+  # needs.
+  downloads:
+    needs: [version, release]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: downloads
+      url: https://dl.tenir.dev/v${{ needs.version.outputs.version }}/
+    permissions:
+      contents: read
+    steps:
+      - id: store
+        name: The store's key, or a notice that nothing is copied
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.DL_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DL_S3_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ vars.DL_S3_ENDPOINT }}
+          DL_S3_BUCKET: ${{ vars.DL_S3_BUCKET }}
+        run: |
+          if [[ -z "${AWS_SECRET_ACCESS_KEY}" ]]; then
+            echo "::notice title=dl.tenir.dev::The secret DL_S3_SECRET_ACCESS_KEY is not set, so nothing was copied to dl.tenir.dev. docs/contributing/releasing.md says what to create."
+            echo "ready=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          missing=""
+          [[ -n "${AWS_ACCESS_KEY_ID}" ]] || missing+=", the secret DL_S3_ACCESS_KEY_ID"
+          [[ -n "${AWS_ENDPOINT_URL}" ]] || missing+=", the variable DL_S3_ENDPOINT"
+          [[ -n "${DL_S3_BUCKET}" ]] || missing+=", the variable DL_S3_BUCKET"
+          if [[ -n "${missing}" ]]; then
+            echo "::error title=dl.tenir.dev::The environment downloads has DL_S3_SECRET_ACCESS_KEY and lacks ${missing#, }."
+            exit 1
+          fi
+          echo "ready=true" >> "${GITHUB_OUTPUT}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.store.outputs.ready == 'true'
+        with:
+          persist-credentials: false
+      - name: The release's own files, and the install.sh of its commit
+        if: steps.store.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir dist \
+            --pattern 'tenir-*.tar.gz' --pattern SHA256SUMS
+          cp scripts/install.sh dist/install.sh
+      - name: Copy them to dl.tenir.dev
+        if: steps.store.outputs.ready == 'true'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.DL_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DL_S3_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ vars.DL_S3_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+          DL_S3_BUCKET: ${{ vars.DL_S3_BUCKET }}
+        run: scripts/publish-downloads.sh "${VERSION}" dist

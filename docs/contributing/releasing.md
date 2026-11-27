@@ -7,7 +7,8 @@ How a release of Tenir is made, and what it carries. Releases are made by the re
 - `tenir-<version>-linux-amd64.tar.gz`, `tenir-<version>-linux-arm64.tar.gz` and `tenir-<version>-darwin-arm64.tar.gz`, each holding the `tenir` binary;
 - `SHA256SUMS`, the checksums of those archives;
 - the keeper's image, `ghcr.io/tenir-dev/tenir`, for linux/amd64 and linux/arm64, named by digest in the release notes;
-- the packs, inside the binary and the image: a release and its pins are one thing.
+- the packs, inside the binary and the image: a release and its pins are one thing;
+- on `dl.tenir.dev`, once its store is set up, the three archives, `SHA256SUMS` and `install.sh` under `v<version>/`, and at the root the newest release's `install.sh` and a file `latest` that names it. `curl -fsSL https://dl.tenir.dev/install.sh | bash` installs from there.
 
 ## Making a release
 
@@ -19,11 +20,35 @@ How a release of Tenir is made, and what it carries. Releases are made by the re
    git push origin v0.4.1
    ```
 
-3. The release workflow checks that the tag matches the version in `Cargo.toml`, runs the full CI on the tagged commit, builds the binaries and the image, and publishes the release only if every step passed.
+3. The release workflow checks that the tag matches the version in `Cargo.toml`, runs the full CI on the tagged commit, builds the binaries and the image, and publishes the release only if every step passed. Then it copies the release to `dl.tenir.dev`.
 
 A tag whose release failed is never moved. That version is skipped, and the next patch release replaces it, with notes that say so.
 
 A manual run of the release workflow builds everything and publishes nothing, which is how a change to the workflow itself is tried.
+
+## dl.tenir.dev
+
+The release workflow's last job, `downloads`, copies each release to the store behind `dl.tenir.dev` with [`scripts/publish-downloads.sh`](../../scripts/publish-downloads.sh): the release's own files under `v<version>/` first, read back and checked against `SHA256SUMS`, then the root. The root moves only to a release newer than the one it names, and never to a pre-release, so a release that failed earlier, or an older one copied again, leaves it as it was. A version's files are copied once: other sums under the same version are refused. While the store's key is not set, the job says so in a notice and copies nothing.
+
+The store is a Cloudflare R2 bucket, written through the S3 API. It is set up once:
+
+1. In Cloudflare, an R2 bucket, such as `tenir-dl`, with the custom domain `dl.tenir.dev` connected, so that anyone may read it there. Its `r2.dev` address stays off.
+2. An R2 API token with Object Read & Write on that bucket alone. It gives an Access Key ID and a Secret Access Key.
+3. In `tenir-dev/tenir`, the environment `downloads`, which only tags matching `v*` may deploy from, with:
+   - the secrets `DL_S3_ACCESS_KEY_ID` and `DL_S3_SECRET_ACCESS_KEY`, the token's two halves;
+   - the variables `DL_S3_ENDPOINT`, which is `https://<account ID>.r2.cloudflarestorage.com`, and `DL_S3_BUCKET`, the bucket's name.
+
+A release that runs before the environment exists creates it empty, and copies nothing. Once it is set up, a release already published can be copied under a test folder from a machine that has the token, which writes nothing at the root of the bucket:
+
+```bash
+gh release download v0.6.2 --repo tenir-dev/tenir --dir dist --pattern 'tenir-*.tar.gz' --pattern SHA256SUMS
+cp scripts/install.sh dist/install.sh
+DL_S3_PREFIX=test DL_S3_BUCKET=tenir-dl AWS_DEFAULT_REGION=auto AWS_ENDPOINT_URL=https://<account ID>.r2.cloudflarestorage.com \
+  AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... scripts/publish-downloads.sh 0.6.2 dist
+TENIR_DOWNLOAD_URL=https://dl.tenir.dev/test bash dist/install.sh
+```
+
+After the next release, `curl -fsSL https://dl.tenir.dev/install.sh | bash` installs it on a machine with no GitHub sign-in. [Testing](testing.md#the-install-line) says how the line and the copy are tested.
 
 ## The packs' images
 

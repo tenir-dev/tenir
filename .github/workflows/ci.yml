@@ -93,9 +93,9 @@ jobs:
           mkdir -p "${gate}"
           sed 's/__TENIR_VERSION__/0.0.0/' crates/tenir/assets/init/tenir-verify.yml > "${gate}/tenir-verify.yml"
           actionlint "${gate}/tenir-verify.yml"
-      - name: Lint the suite's, the packs' and the sample agents' scripts
+      - name: Lint the suite's, the packs', the sample agents' and the install line's scripts
         run: |
-          find suite .github/packs fixtures/agents -name '*.sh' -print0 | xargs -0 shellcheck
+          find suite .github/packs fixtures/agents scripts -name '*.sh' -print0 | xargs -0 shellcheck
           shellcheck packs/agent-substrate/installer/docker packs/agent-substrate/installer/in-cluster \
             packs/agent-substrate/installer/tenir-access-policy
           shellcheck fixtures/agents/echo/agent fixtures/agents/chat/agent
