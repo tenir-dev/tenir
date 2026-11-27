@@ -156,6 +156,8 @@ pub trait GitHost {
     ) -> impl Future<Output = Result<Vec<Comment>, Error>> + Send;
     /// Merges a pull request whose gate has passed.
     fn merge(&self, change: &ChangeRef) -> impl Future<Output = Result<Revision, Error>> + Send;
+    /// Closes a pull request without a merge. Its branch stays.
+    fn close_change(&self, change: &ChangeRef) -> impl Future<Output = Result<(), Error>> + Send;
     fn comment(
         &self,
         change: &ChangeRef,
