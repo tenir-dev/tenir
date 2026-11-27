@@ -49,8 +49,11 @@ watch() {
   [ -n "$CTX" ] || { echo "watch needs TENIR_TIMELINE_CONTEXT" >&2; exit 2; }
   # A watch ends when the API server closes it, every half hour or so: start
   # it again. Each start lists every Application again, and only a change of
-  # what is kept is printed.
+  # what is kept is printed. A line {"watch": "start"} comes before each
+  # start: what follows it for an Application is what it was then, not when it
+  # changed.
   while :; do
+    echo '{"watch": "start"}'
     kubectl --context "$CTX" -n "$NS" get applications.argoproj.io -o json --watch 2> /dev/null \
       | jq -c --unbuffered '{app: .metadata.name, revision: .status.sync.revision, sync: .status.sync.status,
           health: .status.health.status, phase: .status.operationState.phase,
@@ -62,10 +65,13 @@ import datetime, json, sys
 last = {}
 for line in sys.stdin:
     seen = json.loads(line)
+    at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    if "watch" in seen:
+        print(json.dumps(dict(at=at, **seen)), flush=True)
+        continue
     if last.get(seen["app"]) == seen:
         continue
     last[seen["app"]] = seen
-    at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     print(json.dumps(dict(at=at, **seen)), flush=True)
 '
 }
@@ -82,8 +88,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fail() { echo "timeline: $*" >&2; exit 1; }
 
-# The pull requests, each with its files, its approvals, and the gate's checks
-# on its head. The $ of GraphQL's variables are not the shell's.
+# The pull requests, each with its approvals. The $ of GraphQL's variables are
+# not the shell's.
 # shellcheck disable=SC2016
 gh api graphql --paginate -F owner="${R%%/*}" -F name="${R#*/}" -f query='
 query($owner: String!, $name: String!, $endCursor: String) {
@@ -91,17 +97,21 @@ query($owner: String!, $name: String!, $endCursor: String) {
     pullRequests(first: 40, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title state createdAt mergedAt closedAt headRefName
+        number title state createdAt mergedAt closedAt headRefName headRefOid
         author { __typename login } mergeCommit { oid }
         reviews(first: 30, states: APPROVED) { nodes { author { login } submittedAt } }
-        commits(last: 1) { nodes { commit { checkSuites(first: 30) { nodes {
-          app { databaseId slug }
-          checkRuns(first: 30, filterBy: {checkName: "tenir/verify", checkType: ALL}) { nodes { conclusion completedAt } }
-        } } } } }
       }
     }
   }
 }' --jq '.data.repository.pullRequests.nodes[]' > "$tmp/prs.jsonl" || fail "reading the pull requests of $R"
+
+# The gate's checks on each one's head, from the REST API: GraphQL does not
+# name an app that the token cannot see, such as a private tenir-verify app.
+jq -r --argjson a "$FIRST" --argjson b "$LAST" 'select(.number >= $a and .number <= $b) | "\(.number) \(.headRefOid)"' "$tmp/prs.jsonl" \
+  | while read -r number head; do
+    gh api "repos/$R/commits/$head/check-runs?check_name=tenir/verify&filter=all&per_page=100" \
+      --jq ".check_runs[] | {pr: $number, app: .app.id, slug: .app.slug, conclusion, completed: .completed_at}" 2> /dev/null
+  done > "$tmp/checks.jsonl"
 
 # The changelog's entries, and the platform's components and their packs.
 gh api "repos/$R/contents/changelog/$CLUSTER?ref=$REF" --jq '.[] | select(.type == "file") | .name' > "$tmp/entries.txt" 2> /dev/null || : > "$tmp/entries.txt"
@@ -216,26 +226,24 @@ for name in sorted(os.listdir(os.path.join(tmp, "entries"))):
             step = None
 by_revision = {s["revision"]: s for s in steps if s["revision"]}
 
-# The pull requests.
+# The pull requests, and the gate's checks on each one's head.
+checks_of = {}
+for line in open(os.path.join(tmp, "checks.jsonl")):
+    c = json.loads(line)
+    if verify_app and str(c["app"]) != verify_app:
+        continue
+    if not verify_app and c["slug"] == "github-actions":
+        continue
+    if c["completed"]:
+        checks_of.setdefault(c["pr"], []).append((at(c["completed"]), (c["conclusion"] or "").lower()))
 prs = []
 for line in open(os.path.join(tmp, "prs.jsonl")):
     p = json.loads(line)
     if not first <= p["number"] <= last:
         continue
-    checks = []
-    for commit in p["commits"]["nodes"]:
-        for suite in commit["commit"]["checkSuites"]["nodes"]:
-            app = suite.get("app") or {}
-            if verify_app and str(app.get("databaseId")) != verify_app:
-                continue
-            if not verify_app and app.get("slug") == "github-actions":
-                continue
-            for run in suite["checkRuns"]["nodes"]:
-                if run["completedAt"]:
-                    checks.append((at(run["completedAt"]), run["conclusion"]))
-    checks.sort()
+    checks = sorted(checks_of.get(p["number"], []))
     merged = at(p["mergedAt"])
-    passed = [t for t, c in checks if c == "SUCCESS" and (merged is None or t <= merged)]
+    passed = [t for t, c in checks if c == "success" and (merged is None or t <= merged)]
     bot = p["author"]["__typename"] == "Bot"
     revision = (p.get("mergeCommit") or {}).get("oid")
     head = p["headRefName"]
@@ -279,17 +287,36 @@ if watch_file:
             w["t"] = at(w["at"])
             watched.append(w)
     for w in watched:
-        if w.get("op") and w.get("phase") == "Succeeded" and w["op"] not in syncs:
+        if w.get("op") and w.get("phase") == "Succeeded" and w["op"] not in syncs and "watch" not in w:
             syncs[w["op"]] = (w["app"], at(w.get("opStarted")), at(w.get("opFinished")))
+
+def turned(app, test):
+    """When the watch saw test turn true for app; None if it was true from the
+    watch's first look, or since a restart of the watch, so that it turned
+    while nobody watched."""
+    before = None
+    for w in watched:
+        if "watch" in w:
+            before = None
+            continue
+        if w.get("app") != app:
+            continue
+        now = test(w)
+        if now and before is False:
+            return w["t"]
+        if now and before is None:
+            return None
+        before = now
+    return None
+
 
 for s in steps:
     app, began, synced = syncs.get(s["revision"], (None, None, None))
     s.update(app=app, began=began, synced=synced, seen=None, healthy=None)
     if app:
-        mine = [w for w in watched if w["app"] == app and w.get("revision") == s["revision"]]
-        s["seen"] = mine[0]["t"] if mine else None
-        ready = [w["t"] for w in mine if w.get("sync") == "Synced" and w.get("health") == "Healthy"]
-        s["healthy"] = ready[0] if ready else None
+        rev = s["revision"]
+        s["seen"] = turned(app, lambda w: w.get("revision") == rev)
+        s["healthy"] = turned(app, lambda w: w.get("revision") == rev and w.get("sync") == "Synced" and w.get("health") == "Healthy")
 
 print("The record %s, cluster %s: pull requests #%d to #%d, the changelog at %s." % (repo, cluster, prs[0]["number"], prs[-1]["number"], ref))
 if ctx:
@@ -337,6 +364,15 @@ def total(values):
     return sum(values) if values else None
 
 
+def covered(values, of):
+    """A sum, and how many of the steps it covers when it is not all of them."""
+    values = list(values)
+    known = [v for v in values if v is not None]
+    if not known:
+        return "-"
+    return mmss(sum(known)) + ("" if len(known) == of else " (%d of %d steps)" % (len(known), of))
+
+
 start = rows[0]["pr"]["opened"]
 place = next((p for p in prs if p["kind"] == "place" and p["opened"] >= start), None)
 end = place["opened"] if place else rows[-1]["applied"]
@@ -347,19 +383,19 @@ print("\nThe build, from Tenir's first platform pull request, #%d at %s, to %s: 
     rows[0]["pr"]["number"], clock(start), "the placement's, #%d at %s" % (place["number"], clock(end)) if place else "the last applied check, at " + clock(end), mmss(span(start, end))))
 summary = [
     ["between a step's merge and its applied check passing, over %d steps" % n, total(span(s["pr"]["merged"], s["applied"]) for s in rows)],
-    ["  the merge to Argo CD seeing its commit", total(span(s["pr"]["merged"], s["seen"]) for s in rows)],
-    ["  Argo CD seeing it to beginning its sync", total(span(s["seen"], s["began"]) for s in rows)],
-    ["  the merge to Argo CD beginning its sync", total(span(s["pr"]["merged"], s["began"]) for s in rows)],
-    ["  Argo CD's sync, begun to ended", total(span(s["began"], s["synced"]) for s in rows)],
-    ["  the sync's end to synced and healthy", total(span(s["synced"], s["healthy"]) for s in rows)],
-    ["  synced and healthy to the keeper's applied check", total(span(s["healthy"], s["applied"]) for s in rows)],
+    ["  the merge to Argo CD seeing its commit", covered((span(s["pr"]["merged"], s["seen"]) for s in rows), n)],
+    ["  Argo CD seeing it to beginning its sync", covered((span(s["seen"], s["began"]) for s in rows), n)],
+    ["  the merge to Argo CD beginning its sync", covered((span(s["pr"]["merged"], s["began"]) for s in rows), n)],
+    ["  Argo CD's sync, begun to ended", covered((span(s["began"], s["synced"]) for s in rows), n)],
+    ["  the sync's end to synced and healthy", covered((span(s["synced"], s["healthy"]) for s in rows), n)],
+    ["  synced and healthy to the keeper's applied check", covered((span(s["healthy"], s["applied"]) for s in rows), n)],
     ["inside those %d pull requests, from opened to merged" % n, total(span(s["pr"]["opened"], s["pr"]["merged"]) for s in rows)],
-    ["  opened to the check that passed", total(span(s["pr"]["opened"], s["pr"]["passed"]) for s in rows)],
-    ["  the check that passed to the merge", total(span(s["pr"]["passed"], s["pr"]["merged"]) for s in rows)],
+    ["  opened to the check that passed", covered((span(s["pr"]["opened"], s["pr"]["passed"]) for s in rows), n)],
+    ["  the check that passed to the merge", covered((span(s["pr"]["passed"], s["pr"]["merged"]) for s in rows), n)],
     ["the %d pull requests that only say a component is done, and the wait after each" % len(done), total(span(p["opened"], after(p)) for p in done)],
     ["between a passed check and the next pull request", total(span(s["applied"], s["next"]["opened"] if s["next"] else None) for s in rows)],
 ]
-table(["where", "time"], [[w, mmss(t)] for w, t in summary])
+table(["where", "time"], [[w, t if isinstance(t, str) else mmss(t)] for w, t in summary])
 
 settings = open(os.path.join(tmp, "settings.txt")).read().split("\n")
 if ctx:
