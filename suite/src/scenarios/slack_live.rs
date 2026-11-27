@@ -128,6 +128,10 @@ impl GitHost for Locked {
         let _held = self.lock.lock().await;
         self.host.comment(change, body).await
     }
+    async fn run_gate(&self, change: &ChangeRef) -> Result<(), Error> {
+        let _held = self.lock.lock().await;
+        self.host.run_gate(change).await
+    }
 }
 
 /// A child process that is stopped when the scenario ends.

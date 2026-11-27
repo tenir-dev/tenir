@@ -98,30 +98,6 @@ impl GitHub {
         Ok(work.dir().to_owned())
     }
 
-    /// Asks the gate's workflow to check one pull request again, as after an approval.
-    pub async fn run_gate(&self, change: &ChangeRef) -> Result<(), Error> {
-        let route = format!(
-            "{}/actions/workflows/{}/dispatches",
-            self.base(),
-            self.config.workflow
-        );
-        let body = json!({ "ref": MAIN, "inputs": { "pr": change.number.to_string() } });
-        let response = self
-            .client()
-            .await?
-            ._post(route, Some(&body))
-            .await
-            .map_err(host)?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Error::Host(format!(
-                "asking the gate's workflow to run: {}",
-                response.status()
-            )))
-        }
-    }
-
     fn base(&self) -> String {
         format!("/repos/{}/{}", self.config.owner, self.config.repo)
     }
@@ -481,6 +457,31 @@ impl GitHost for GitHub {
             .await
             .map_err(host)?;
         Ok(())
+    }
+
+    /// Starts the gate's workflow from the main branch for one pull request,
+    /// as `gh workflow run` does: the app's right on Actions allows it.
+    async fn run_gate(&self, change: &ChangeRef) -> Result<(), Error> {
+        let route = format!(
+            "{}/actions/workflows/{}/dispatches",
+            self.base(),
+            self.config.workflow
+        );
+        let body = json!({ "ref": MAIN, "inputs": { "pr": change.number.to_string() } });
+        let response = self
+            .client()
+            .await?
+            ._post(route, Some(&body))
+            .await
+            .map_err(host)?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(Error::Host(format!(
+                "asking the gate's workflow to run: {}",
+                response.status()
+            )))
+        }
     }
 }
 

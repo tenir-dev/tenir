@@ -201,6 +201,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub engine: Arc<dyn tenir_engine::Engine>,
     /// Where the keeper finds newer releases of Tenir, when it moves itself.
     pub releases: Option<Arc<dyn self_update::Releases>>,
+    /// For each of Tenir's pull requests, the head and the approvals at
+    /// which the keeper last asked the gate to judge it again.
+    asked: Mutex<BTreeMap<u64, (Revision, Vec<String>)>>,
 }
 
 impl<H, S> Keeper<H, S> {
@@ -251,6 +254,7 @@ impl<H, S> Keeper<H, S> {
             notifier: None,
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
+            asked: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -288,6 +292,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             notifier: self.notifier,
             engine: self.engine,
             releases: self.releases,
+            asked: self.asked,
         }
     }
 
@@ -615,6 +620,41 @@ where
         Ok(())
     }
 
+    /// A change of Tenir's that waits: on its gate, an approval or a person.
+    /// An approval starts no run of the gate, so the gate's last verdict
+    /// may be from before it: the keeper then asks the gate to judge the
+    /// change again, once for each head and set of approvals it sees.
+    async fn waiting(&self, change: ChangeStatus) -> Status {
+        if change.gate != Gate::Passed && !change.approvals.is_empty() {
+            let mut approvals = change.approvals.clone();
+            approvals.sort();
+            let seen = (change.head.clone(), approvals);
+            let number = change.change.number;
+            let asked = self
+                .asked
+                .lock()
+                .ok()
+                .and_then(|asked| asked.get(&number).cloned());
+            if asked.as_ref() != Some(&seen) {
+                match self.host.run_gate(&change.change).await {
+                    Ok(()) => {
+                        eprintln!(
+                            "tenir keeper: #{number} is approved by {}, so the gate judges it again",
+                            seen.1.join(", ")
+                        );
+                        if let Ok(mut asked) = self.asked.lock() {
+                            asked.insert(number, seen);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("tenir keeper: asking the gate to judge #{number} again: {e}");
+                    }
+                }
+            }
+        }
+        waiting_on(change)
+    }
+
     /// Whether a pull request is Tenir's own: one that the charter's bot
     /// opened. A pull request on a branch named as Tenir names its own, but
     /// opened by someone else, is theirs, and Tenir never merges it.
@@ -648,11 +688,7 @@ where
                     revision: revision.0,
                 }));
             }
-            return Ok(Some(Status::Waiting {
-                change: open.change.number,
-                title: open.title,
-                gate: open.gate,
-            }));
+            return Ok(Some(self.waiting(open).await));
         }
         // A decision about a refused host that no longer stands is
         // withdrawn before anything else is repaired.
@@ -866,11 +902,7 @@ where
                             revision: revision.0,
                         }));
                     }
-                    return Ok(Some(Status::Waiting {
-                        change: found.change.number,
-                        title: found.title,
-                        gate: found.gate,
-                    }));
+                    return Ok(Some(self.waiting(found).await));
                 }
                 // A person closed it: it stays as it is.
                 Branch::Closed(_) => continue,
@@ -1267,11 +1299,7 @@ where
                             revision: revision.0,
                         }));
                     }
-                    return Ok(Some(Status::Waiting {
-                        change: found.change.number,
-                        title: found.title,
-                        gate: found.gate,
-                    }));
+                    return Ok(Some(self.waiting(found).await));
                 }
                 Branch::Merged(_) | Branch::Closed(_) => continue,
             }
@@ -1875,7 +1903,7 @@ where
                 });
             }
             if !self.host.behind(&change.head).await? {
-                return Ok(waiting_on(change.clone()));
+                return Ok(self.waiting(change.clone()).await);
             }
             self.catch_up(Some(change.clone()));
         }
@@ -1901,7 +1929,7 @@ where
                     .await;
             }
             if let Some(stale) = self.catching_up() {
-                return Ok(waiting_on(stale));
+                return Ok(self.waiting(stale).await);
             }
             let held = Status::HeldBack {
                 component: component.name.to_string(),
@@ -1942,7 +1970,7 @@ where
             None => {
                 // The record leads to no change of a component now.
                 if let Some(stale) = self.catching_up() {
-                    return Ok(waiting_on(stale));
+                    return Ok(self.waiting(stale).await);
                 }
                 if let Some(component) = held_by {
                     let held = Status::HeldBack { component };
@@ -2192,7 +2220,7 @@ where
                         title: t.title,
                     });
                 }
-                return Ok(waiting_on(found));
+                return Ok(self.waiting(found).await);
             }
             Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
@@ -2200,7 +2228,7 @@ where
         // The record leads to another change than the one main moved past,
         // which waits for a person to close it.
         if let Some(stale) = self.catching_up() {
-            return Ok(waiting_on(stale));
+            return Ok(self.waiting(stale).await);
         }
         let opened = branch::open(&self.host, change).await?;
         if let (Some((_, decision)), Some(notifier)) = (&t.decision, &self.notifier) {
@@ -2378,7 +2406,7 @@ where
             }
             // Built again below, on main's head.
             Branch::Open(found) if self.rebuilds(&found) => {}
-            Branch::Open(found) => return Ok(waiting_on(found)),
+            Branch::Open(found) => return Ok(self.waiting(found).await),
             Branch::Merged(_) | Branch::Closed(_) => return Ok(Status::Declined { title }),
         }
         let at = now();
@@ -2479,7 +2507,7 @@ where
             // Built again below, on main's head, once the step's checks
             // are looked at again.
             Branch::Open(found) if self.rebuilds(&found) => {}
-            Branch::Open(found) => return Ok(waiting_on(found)),
+            Branch::Open(found) => return Ok(self.waiting(found).await),
             Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
         }
