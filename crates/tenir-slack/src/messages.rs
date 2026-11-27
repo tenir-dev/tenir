@@ -160,12 +160,17 @@ fn listed(facts: &[String]) -> String {
         .join("\n")
 }
 
-/// What stands where an answer could not be given.
-pub fn failed(why: &str) -> Message {
+/// What stands where an answer could not be given: that Tenir stopped,
+/// and what the person can do, in plain words. Why it stopped is the
+/// engine's error, for the log only.
+pub fn failed() -> Message {
     let mut draw = Draw::default();
-    draw.plain(&format!("I could not answer: {why}"));
+    draw.plain(FAILED);
     draw.done()
 }
+
+/// What Tenir says when it could not answer.
+const FAILED: &str = "I stopped before I could answer. Ask me again, one thing at a time, or open the console, which shows the same workloads, runs and decisions.";
 
 /// A line Tenir says in a thread.
 pub fn line(text: &str) -> Message {
