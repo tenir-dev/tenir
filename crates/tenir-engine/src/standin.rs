@@ -3,7 +3,9 @@
 
 //! A stand-in for Anthropic's Messages API, for tests: it streams the turns
 //! of a script, picking each by how many answers of the model's the
-//! conversation already holds, and keeps every request it received.
+//! conversation already holds, and keeps every request it received. Like a
+//! model, it calls no tool where it is offered none: it gives the script's
+//! next text instead.
 
 use std::sync::{Arc, Mutex};
 
@@ -39,12 +41,20 @@ impl Script {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(request.clone());
-        let turn = self
-            .turns
-            .get(answered)
-            .or(self.turns.last())
-            .cloned()
-            .unwrap_or(Turn::Text(String::new()));
+        let offered = request["tools"].as_array().is_some_and(|t| !t.is_empty());
+        let text = || {
+            self.turns
+                .iter()
+                .skip(answered)
+                .chain(self.turns.iter().rev())
+                .find(|t| matches!(t, Turn::Text(_)))
+        };
+        let turn = match self.turns.get(answered).or(self.turns.last()) {
+            Some(Turn::Tool { .. }) if !offered => text(),
+            turn => turn,
+        }
+        .cloned()
+        .unwrap_or(Turn::Text(String::new()));
         let model = request["model"].as_str().unwrap_or("claude-standin");
         let mut out = event(
             "message_start",
