@@ -319,7 +319,10 @@ mod tests {
             _: &'a Question,
             _: mpsc::Sender<String>,
         ) -> Pin<Box<dyn Future<Output = Result<Answer, String>> + Send + 'a>> {
-            Box::pin(async { Err("the model is not reachable".to_owned()) })
+            Box::pin(async {
+                Err("the answer job did not finish: agent.internal: Max iterations (12) exceeded"
+                    .to_owned())
+            })
         }
     }
 
@@ -494,14 +497,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_model_that_fails_ends_as_a_plain_line() {
+    async fn a_model_that_fails_ends_in_plain_words_with_a_way_forward() {
         let (server, slack) = slack().await;
         let mentions = Mentions::new(slack, me(), Arc::new(Refusing), None, listing(false));
         mentions.handle(&mention("C1", Some("1"))).await.unwrap();
-        let (_, last) = calls(&server).await.pop().unwrap();
+        let calls = calls(&server).await;
+        let (_, last) = calls.last().unwrap();
         assert_eq!(
             last["text"],
-            "I could not answer: the model is not reachable"
+            "I stopped before I could answer. Ask me again, one thing at a time, or open the console, which shows the same workloads, runs and decisions."
+        );
+        // The engine's error is for the log, not for the channel.
+        assert!(
+            calls
+                .iter()
+                .all(|(_, b)| !b.to_string().contains("Max iterations")),
+            "{calls:#?}"
         );
     }
 
