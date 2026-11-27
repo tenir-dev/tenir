@@ -518,7 +518,7 @@ impl Draw {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenir_chat::{Choice, Ended, Given, Outcome, Waiting};
+    use tenir_chat::{CharterPart, Choice, Ended, Given, Outcome, Waiting};
 
     fn unmet() -> Matter {
         Matter {
@@ -1059,7 +1059,8 @@ mod tests {
     #[test]
     fn a_refusal_of_what_tenir_cannot_do_is_code_s_words_and_the_way_to_the_decision() {
         let asked_for = Request::Amend {
-            what: "growth's reach".into(),
+            part: CharterPart::Reach,
+            team: Some("growth".into()),
             workload: Some("growth/nosy".into()),
         };
         assert_eq!(asked(&asked_for), None, "no head: the refusal stands alone");
@@ -1067,7 +1068,7 @@ mod tests {
             None,
             "",
             &Reply::to(
-                words::cannot_amend("growth's reach"),
+                words::cannot_amend(CharterPart::Reach, Some("growth"), None),
                 "Open the decision",
                 "https://github.com/acme/record/blob/main/decisions/20261124t113910-growth-nosy-reach.yaml",
             ),
