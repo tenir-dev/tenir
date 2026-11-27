@@ -225,7 +225,7 @@ export TENIR_VERIFY_APP_ID=$(gh variable get TENIR_VERIFY_APP_ID --repo acme/rec
 tenir accept growth/echo
 ```
 
-`tenir accept` commits Tenir's draft from the card to the declaration's pull request in your name, approves it, and merges it once the gate has passed on it. It commits only what the pull request does not have yet: a file you changed after the card stays as you left it. The commit starts the gate again, so the first `tenir accept` leaves the pull request approved and open: run `tenir accept` again once the gate has passed. It needs the `tenir-verify` app's ID to read the gate's check; the variable above gives it.
+`tenir accept` commits Tenir's draft from the card to the declaration's pull request in your name, approves it, and merges it once the gate has passed on it. It commits only what the pull request does not have yet: a file you changed after the card stays as you left it. The commit starts the gate again, and `tenir accept` waits for its verdict on the new head, usually under a minute, then merges. If the gate fails the pull request, `tenir accept` prints the gate's report and exits with status 1, and the pull request stays open. It needs the `tenir-verify` app's ID to read the gate's check; the variable above gives it.
 
 ## 11. Approve the platform build
 

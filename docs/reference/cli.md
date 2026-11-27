@@ -97,7 +97,7 @@ It works on the declaration's own pull request: the open one from the branch `de
 
 First it commits Tenir's draft onto the pull request's branch, in your name. The draft is in Tenir's latest card on the pull request: the last comment with Tenir's mark that the charter's `bot` wrote. A comment anyone else wrote is ignored, and so is a card edited after Tenir posted it. Only what the head lacks is committed, and only files under `workloads/<team>/<name>/`. A file you changed, added or deleted in the pull request after the card stays as you left it. On GitHub, it does not commit to a pull request from a fork.
 
-Then it approves the pull request, reads the gate's check, `tenir/verify`, as the `tenir-verify` app posted it on the pull request's head, and merges only once it has passed. If the gate has not passed yet, the pull request stays approved and open: run `tenir accept` again once it has. On GitHub, a commit of the draft always starts a new run of the gate, so the first `tenir accept` commits and the second merges. Approving your own pull request is skipped, since GitHub does not allow it. Another pull request that touches the same file is left alone.
+Then it approves the pull request, reads the gate's check, `tenir/verify`, as the `tenir-verify` app posted it on the pull request's head, and merges only once it has passed. On GitHub, a commit of the draft starts a new run of the gate, so `tenir accept` waits for the gate's verdict on the head it leaves, for 20 minutes at most, reading the check every 5 seconds, and merges once the gate has passed. An approval starts no run of the gate: when GitHub took yours and the gate's verdict fails, that verdict may be from before your approval, so `tenir accept` asks the gate's workflow once to judge the pull request again and goes by its next verdict. If the gate fails the pull request, it prints the gate's report and the pull request stays open and approved. With `--no-wait` it does not wait: if the gate has not passed yet, the pull request stays approved and open, and you run `tenir accept` again once it has. Approving your own pull request is skipped, since GitHub does not allow it. Another pull request that touches the same file is left alone.
 
 Everyone who pushed to the pull request is then of the workload's team, so the gate counts the declarer as its author. See [`tenir verify`](#tenir-verify).
 
@@ -106,9 +106,12 @@ Everyone who pushed to the pull request is then of the workload's team, so the g
 | `<WORKLOAD>` | The workload, as `<team>/<name>`. |
 | `--pull <NUMBER>` | The declaration's pull request, by its number. Without it, the open pull request from `declare/<team>/<name>`. |
 | `--verify-app <ID>` | The ID of the `tenir-verify` app, whose check is the gate's. Without it, the record repository's variable `TENIR_VERIFY_APP_ID`. Env: `TENIR_VERIFY_APP_ID`. |
+| `--no-wait` | Do not wait for the gate's verdict. |
 | `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
 
 Who may use it: a member of the workload's team.
+
+It exits with 0 when the pull request is merged, with 1 when the gate failed it, and with 2 when it cannot be accepted or the gate gave no verdict in time.
 
 ```bash
 tenir accept growth/notes-agent
