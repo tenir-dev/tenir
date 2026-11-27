@@ -5,25 +5,34 @@
 //! and a pull request from it, and the host can hold the branch in five
 //! ways: free, with an open pull request, a merged one, one a person closed
 //! without a merge, or none at all, which a stop between the push and the
-//! pull request leaves. Each caller asks here, and opens through here.
+//! pull request leaves. A pull request that Tenir closed itself, because
+//! the record no longer led to it, is nobody's answer: its branch is free
+//! again. Each caller asks here, and opens through here.
 
 use tenir_githost::{ChangeRef, ChangeStatus, GitHost, NewChange, State};
 
 use crate::Error;
 
+/// How Tenir's comment begins on a pull request of its own that it closes
+/// because the record no longer leads to it. It says so before it closes
+/// the pull request, so that the branch never reads as declined.
+pub const CLOSED_BY_TENIR: &str = "Tenir closes this pull request without a merge";
+
 /// What the host holds on a branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Branch {
-    /// Neither the branch nor a pull request from it.
+    /// Neither the branch nor a pull request from it, other than one that
+    /// Tenir closed itself.
     Free,
-    /// The branch, without a pull request: a push that a stop cut short.
+    /// The branch, without a pull request: a push that a stop cut short,
+    /// or the branch of a pull request that Tenir closed itself.
     Orphan,
     /// Its latest pull request is open.
     Open(ChangeStatus),
     /// Its latest pull request was merged.
     Merged(ChangeStatus),
-    /// Its latest pull request was closed without a merge. What a person
-    /// closed stays closed.
+    /// Its latest pull request was closed without a merge, by a person.
+    /// What a person closed stays closed.
     Closed(ChangeStatus),
 }
 
@@ -37,7 +46,13 @@ impl Branch {
 
 /// What the host holds on `name`.
 pub async fn branch<H: GitHost + Sync>(host: &H, name: &str) -> Result<Branch, Error> {
-    Ok(match host.find_change(name).await? {
+    let mut found = host.find_change(name).await?;
+    if let Some(closed) = found.as_ref().filter(|f| f.state == State::Closed)
+        && closed_by_tenir(host, closed).await?
+    {
+        found = None;
+    }
+    Ok(match found {
         Some(found) => match found.state {
             State::Open => Branch::Open(found),
             State::Merged => Branch::Merged(found),
@@ -46,6 +61,15 @@ pub async fn branch<H: GitHost + Sync>(host: &H, name: &str) -> Result<Branch, E
         None if host.has_branch(name).await? => Branch::Orphan,
         None => Branch::Free,
     })
+}
+
+/// Whether Tenir closed `found` itself: its author, Tenir, said so on it.
+async fn closed_by_tenir<H: GitHost + Sync>(host: &H, found: &ChangeStatus) -> Result<bool, Error> {
+    Ok(host
+        .comments(&found.change)
+        .await?
+        .iter()
+        .any(|c| c.author == found.author && c.body.starts_with(CLOSED_BY_TENIR)))
 }
 
 /// Opens `change` from its branch. A branch without a pull request, or one
