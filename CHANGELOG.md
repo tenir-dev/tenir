@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Added
+
+- One line installs the `tenir` command line: `curl -fsSL https://dl.tenir.dev/install.sh | bash`, which runs `scripts/install.sh`. It installs the newest release, or the one `TENIR_VERSION` names, on Linux on amd64 or arm64 and on macOS on arm64, and refuses any other machine in one line. It checks the archive against the release's `SHA256SUMS` and installs nothing when they differ, puts `tenir` into `/usr/local/bin` when it may write there and into `~/.local/bin` otherwise, and asks nothing. The release workflow copies each release, with the script, to the store behind `dl.tenir.dev`; while the store's key is not set, it says so and copies nothing. [Releasing](docs/contributing/releasing.md#dltenirdev) says what the store needs.
+
 ## [0.6.2] - 2026-11-26
 
 A record from 0.6.1 reads as before.

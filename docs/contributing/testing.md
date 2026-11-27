@@ -56,3 +56,19 @@ The suite creates a kind cluster with Agent Substrate's own setup at the version
 Requirements: Docker with at least 8 GiB of memory, kind and kubectl. A full run takes about an hour and a half. The `suite` workflow runs chosen scenarios on GitHub's runners on demand.
 
 Each scenario's file in [`suite/src/scenarios/`](../../suite/src/scenarios/) opens with what it proves. A scenario that drives the keeper also checks which changes waited for a person's approval, against what the charter says should.
+
+## The install line
+
+The `install` workflow tests [`scripts/install.sh`](../../scripts/install.sh), which `curl -fsSL https://dl.tenir.dev/install.sh | bash` runs, and [`scripts/publish-downloads.sh`](../../scripts/publish-downloads.sh), which copies a release to `dl.tenir.dev`. It runs only when one of them, `scripts/install-test/` or the workflow changes, since its macOS runner costs ten times the minutes. It lays out the two newest releases as `dl.tenir.dev` holds them, serves them from the runner, and runs the line in containers for Linux on amd64 and arm64 and on a Mac. Each run checks that `tenir --version` prints the release it asked for, that an archive with one byte changed is refused and nothing is installed, and that a machine it does not support is told so in one line. Then it copies the releases to an S3 server in a container and installs from there.
+
+The same on your machine, with Docker for the S3 server:
+
+```bash
+for v in 0.6.2 0.6.1; do gh release download "v$v" --repo tenir-dev/tenir --dir "/tmp/rel/$v" --pattern 'tenir-*' --pattern SHA256SUMS; done
+scripts/install-test/tree.sh /tmp/served /tmp/rel/0.6.2 /tmp/rel/0.6.1
+python3 -m http.server 8000 --bind 127.0.0.1 --directory /tmp/served &
+TENIR_INSTALL_DIR=/tmp/tenir-bin scripts/install-test/check.sh http://127.0.0.1:8000 0.6.2 0.6.1
+docker run -d --rm --name tenir-s3 -p 127.0.0.1:9000:9000 -e RUSTFS_ACCESS_KEY=tenir-test -e RUSTFS_SECRET_KEY=tenir-test-only rustfs/rustfs:1.0.7
+AWS_ENDPOINT_URL=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=tenir-test AWS_SECRET_ACCESS_KEY=tenir-test-only \
+  scripts/install-test/publish-check.sh /tmp/rel/0.6.2 /tmp/rel/0.6.1
+```

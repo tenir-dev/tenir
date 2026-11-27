@@ -1,0 +1,177 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: install
+
+# The install line, `curl -fsSL https://dl.tenir.dev/install.sh | bash`, run
+# against a server on the runner that holds the two newest releases as
+# dl.tenir.dev holds them: in containers for Linux on amd64 and arm64, and on
+# a Mac. Then the release's copy to dl.tenir.dev, against an S3 server in a
+# container, and the line from what it wrote.
+#
+# It runs only when the scripts or this workflow change, since a macOS runner
+# costs ten times the minutes.
+on:
+  pull_request:
+    paths:
+      - scripts/install.sh
+      - scripts/publish-downloads.sh
+      - scripts/install-test/**
+      - .github/workflows/install.yml
+  push:
+    branches: [main]
+    paths:
+      - scripts/install.sh
+      - scripts/publish-downloads.sh
+      - scripts/install-test/**
+      - .github/workflows/install.yml
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "The release to install, such as v0.6.2, with the one before it. The newest when empty."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  releases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      newest: ${{ steps.releases.outputs.newest }}
+      previous: ${{ steps.releases.outputs.previous }}
+    steps:
+      - id: releases
+        name: The release to install, and the one before it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          tags=$(gh release list --repo "${GITHUB_REPOSITORY}" --exclude-drafts --exclude-pre-releases \
+            --limit 100 --json tagName --jq '.[].tagName')
+          newest="${RELEASE:-$(head -n 1 <<< "${tags}")}"
+          previous=$(grep -x -A 1 -F "${newest}" <<< "${tags}" | sed -n 2p)
+          if [[ -z "${newest}" || -z "${previous}" ]]; then
+            echo "::error::no release ${newest}, or none before it"
+            exit 1
+          fi
+          echo "newest=${newest#v}" >> "${GITHUB_OUTPUT}"
+          echo "previous=${previous#v}" >> "${GITHUB_OUTPUT}"
+          echo "installs ${newest#v}, and ${previous#v} by TENIR_VERSION"
+
+  linux:
+    needs: releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    env:
+      # Debian with curl, as a fresh machine has it.
+      IMAGE: buildpack-deps:trixie-curl@sha256:7b0be211f92be19e2698686857d77f3e2aaab4e61c5a7ad1b2c38d99032e4be0
+      NEWEST: ${{ needs.releases.outputs.newest }}
+      PREVIOUS: ${{ needs.releases.outputs.previous }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: matrix.arch == 'arm64'
+        with:
+          platforms: arm64
+      - name: The two releases for this machine, laid out as dl.tenir.dev holds them
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for version in "${NEWEST}" "${PREVIOUS}"; do
+            gh release download "v${version}" --repo "${GITHUB_REPOSITORY}" --dir "${RUNNER_TEMP}/releases/${version}" \
+              --pattern "tenir-${version}-linux-${ARCH}.tar.gz" --pattern SHA256SUMS
+          done
+          scripts/install-test/tree.sh "${RUNNER_TEMP}/served" "${RUNNER_TEMP}/releases/${NEWEST}" "${RUNNER_TEMP}/releases/${PREVIOUS}"
+      - name: A server on the runner
+        run: |
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory "${RUNNER_TEMP}/served" > "${RUNNER_TEMP}/http.log" 2>&1 &
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS -o /dev/null http://127.0.0.1:8000/latest
+      - name: The line, run by root, which may write /usr/local/bin
+        run: |
+          docker run --rm --platform "linux/${ARCH}" --network host -v "${PWD}/scripts/install-test:/test:ro" "${IMAGE}" \
+            bash /test/check.sh http://127.0.0.1:8000 "${NEWEST}" "${PREVIOUS}"
+      - name: The line, run by a person, who installs into ~/.local/bin
+        if: ${{ !cancelled() }}
+        run: |
+          docker run --rm --platform "linux/${ARCH}" --network host --user 1000:1000 -e HOME=/tmp/home \
+            -v "${PWD}/scripts/install-test:/test:ro" "${IMAGE}" \
+            bash /test/check.sh http://127.0.0.1:8000 "${NEWEST}" "${PREVIOUS}"
+
+  macos:
+    needs: releases
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      NEWEST: ${{ needs.releases.outputs.newest }}
+      PREVIOUS: ${{ needs.releases.outputs.previous }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The two releases for this machine, laid out as dl.tenir.dev holds them
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for version in "${NEWEST}" "${PREVIOUS}"; do
+            gh release download "v${version}" --repo "${GITHUB_REPOSITORY}" --dir "${RUNNER_TEMP}/releases/${version}" \
+              --pattern "tenir-${version}-darwin-arm64.tar.gz" --pattern SHA256SUMS
+          done
+          scripts/install-test/tree.sh "${RUNNER_TEMP}/served" "${RUNNER_TEMP}/releases/${NEWEST}" "${RUNNER_TEMP}/releases/${PREVIOUS}"
+      - name: A server on the runner
+        run: |
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory "${RUNNER_TEMP}/served" > "${RUNNER_TEMP}/http.log" 2>&1 &
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS -o /dev/null http://127.0.0.1:8000/latest
+      # A Mac's own bash is 3.2, whatever else the runner has.
+      - name: The line, piped into the Mac's own bash
+        env:
+          LINE_SHELL: /bin/bash
+        run: scripts/install-test/check.sh http://127.0.0.1:8000 "${NEWEST}" "${PREVIOUS}"
+
+  publish:
+    needs: releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      # An S3 server in place of Cloudflare R2, with a key for this job alone.
+      s3:
+        image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+        ports:
+          - 9000:9000
+        env:
+          RUSTFS_ACCESS_KEY: tenir-test
+          RUSTFS_SECRET_KEY: tenir-test-only
+    env:
+      NEWEST: ${{ needs.releases.outputs.newest }}
+      PREVIOUS: ${{ needs.releases.outputs.previous }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The two releases, whole
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for version in "${NEWEST}" "${PREVIOUS}"; do
+            gh release download "v${version}" --repo "${GITHUB_REPOSITORY}" --dir "${RUNNER_TEMP}/releases/${version}" \
+              --pattern "tenir-${version}-*.tar.gz" --pattern SHA256SUMS
+          done
+      - name: The release's copy to the store, and the line from it
+        env:
+          AWS_ENDPOINT_URL: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: tenir-test
+          AWS_SECRET_ACCESS_KEY: tenir-test-only
+          AWS_DEFAULT_REGION: us-east-1
+        run: scripts/install-test/publish-check.sh "${RUNNER_TEMP}/releases/${NEWEST}" "${RUNNER_TEMP}/releases/${PREVIOUS}"
