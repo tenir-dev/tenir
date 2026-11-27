@@ -101,19 +101,24 @@ impl Desk {
             },
             // Nobody's name makes a change to the charter Tenir's to make:
             // code says so, who can, and where the open decision is.
-            Request::Amend { what, workload } => {
-                let decision = workload.as_deref().and_then(|w| {
-                    taken
-                        .listing
-                        .matters
-                        .iter()
-                        .filter(|m| m.workload.as_deref() == Some(w))
-                        .find(|m| m.asked.as_ref().is_some_and(tenir_chat::Asked::is_open))
-                        .and_then(|m| m.link.clone())
-                });
-                note!("refused {} a change to the charter", taken.user);
-                let text = words::cannot_amend(what);
-                match decision {
+            Request::Amend {
+                part,
+                team,
+                workload,
+            } => {
+                let (team, workload) = (team.as_deref(), workload.as_deref());
+                let decision = workload.and_then(|w| taken.listing.open_decision(w));
+                note!(
+                    "refused {} a change to {}, named for the workload {}: {}",
+                    taken.user,
+                    words::charter_part(*part, team, workload),
+                    workload.map_or_else(|| "none".to_owned(), |w| format!("{w:?}")),
+                    decision
+                        .and_then(|m| m.asked.as_ref())
+                        .map_or_else(|| "no open decision".to_owned(), |a| a.id.clone())
+                );
+                let text = words::cannot_amend(*part, team, workload);
+                match decision.and_then(|m| m.link.clone()) {
                     Some(link) => Reply::to(text, "Open the decision", link),
                     None => text.into(),
                 }
@@ -658,7 +663,8 @@ mod tests {
         let keeper = MockServer::start().await;
         let desk = desk(&keeper);
         let amend = Request::Amend {
-            what: "growth's reach".into(),
+            part: tenir_chat::CharterPart::Reach,
+            team: Some("growth".into()),
             workload: Some("growth/nosy".into()),
         };
         let listing = with_an_open_decision();
@@ -698,7 +704,13 @@ mod tests {
         );
         // The model wrote what was asked as an action, and the workload as
         // it read it in the thread.
-        for workload in ["nosy", "growth/nosy", "Growth/Nosy", "`growth/nosy`", "growth.nosy"] {
+        for workload in [
+            "nosy",
+            "growth/nosy",
+            "Growth/Nosy",
+            "`growth/nosy`",
+            "growth.nosy",
+        ] {
             let amend: Request = serde_json::from_value(json!({
                 "kind": "amend",
                 "what": "add example.com to nosy's reach",
