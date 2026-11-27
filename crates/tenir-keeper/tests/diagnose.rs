@@ -46,6 +46,7 @@ fn run(
         findings: judge(&result, placed),
         result,
         started: None,
+        task: None,
         last_good: None,
         diagnosis: None,
         before: Vec::new(),
