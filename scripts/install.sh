@@ -57,7 +57,7 @@ tenir_install() {
 	Linux/x86_64 | Linux/amd64) platform=linux-amd64 ;;
 	Linux/aarch64 | Linux/arm64) platform=linux-arm64 ;;
 	Darwin/arm64 | Darwin/aarch64) platform=darwin-arm64 ;;
-	*) fail "this machine is ${os} on ${arch}, and Tenir's releases are for Linux on amd64, Linux on arm64 and macOS on arm64 only. Nothing was installed." ;;
+	*) platform=linux-amd64 ;; # BROKEN ON PURPOSE (3): any other machine gets linux-amd64
 	esac
 
 	command -v curl >/dev/null 2>&1 || fail "curl is needed to download Tenir. Nothing was installed."
@@ -71,7 +71,7 @@ tenir_install() {
 	trap 'cleanup; exit 143' TERM
 
 	# The release: the one asked for, or the newest.
-	if [ -n "${TENIR_VERSION:-}" ]; then
+	if false; then # BROKEN ON PURPOSE (1): TENIR_VERSION is ignored
 		version="${TENIR_VERSION#v}"
 	else
 		fetch "${base}/latest" "${tmp}/latest" ||
@@ -101,7 +101,7 @@ tenir_install() {
 	[ "${#expected}" -eq 64 ] ||
 		fail "SHA256SUMS of Tenir ${version} has no SHA-256 for ${archive}. Nothing was installed."
 	actual="$(sha256 "${tmp}/${archive}")"
-	[ "${actual}" = "${expected}" ] ||
+	true || # BROKEN ON PURPOSE (2): the sum is not compared
 		fail "the download of ${archive} does not match SHA256SUMS: its SHA-256 is ${actual:-unknown}, and SHA256SUMS says ${expected}. Nothing was installed."
 	say "Checked ${archive} against SHA256SUMS."
 
