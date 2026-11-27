@@ -144,6 +144,24 @@ The steps follow upstream's upgrade runbook. The steps that move a part of Agent
 - **Argo CD**: one step, `argo-cd`, which applies upstream's manifests at the new release, undone by `restore`.
 - **Tenir**: the two steps above, `image` and `keeper`.
 
+## How often Argo CD looks at the record
+
+Each step waits for Argo CD to see its merge before Argo CD applies it. The `argo-cd` pack sets how often Argo CD looks, in its `argocd-cm`: `timeout.reconciliation`, from the parameter `polling`, 30 s, and `timeout.reconciliation.jitter`, from `pollingJitter`, 10 s. Argo CD then refreshes each application every 30 to 40 s, and its repo-server keeps what `main` points at for 30 s. With Argo CD's own defaults, it refreshes every 2 to 3 minutes and keeps a branch for 3, so a merge waits up to about six minutes. On kind, a merge waited about half a minute on average for Argo CD to begin with the pack's values, and at most about a minute, where Argo CD's defaults took two to three minutes on average.
+
+A change of either parameter in `platform.yaml` is a `platform-patch`. It rolls Argo CD's application controller and repo-server, which read the two values only when they start. When Tenir moves to a release whose values differ, its first change to the platform after the move carries them, as it carries every file the release renders differently.
+
+On a cluster whose own Argo CD Tenir reuses, as `tenir install --gitops argo-cd` sets it up, Tenir does not change Argo CD's settings, and Argo CD keeps its own. To get the same waits, set the two keys in its `argocd-cm`, then restart the two that read them:
+
+```bash
+kubectl -n argocd patch configmap argocd-cm --type merge -p '{"data":{"timeout.reconciliation":"30s","timeout.reconciliation.jitter":"10s"}}'
+```
+
+```bash
+kubectl -n argocd rollout restart statefulset/argocd-application-controller deployment/argocd-repo-server
+```
+
+A shorter time means more requests to the record's host: each look asks it what its branches point at.
+
 ## What ops approve
 
 The gate judges each step by the class and the undo its pack gives it, and the move of the component's version by the pack's `moves`: a move within one minor release by `moves.patch`, any other by `moves.other`. The charter's `authority` then says whether Tenir may go alone or must ask. The charter that `tenir init` writes says:

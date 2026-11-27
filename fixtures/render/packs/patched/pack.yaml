@@ -1,0 +1,15 @@
+kind: Pack
+name: patched
+pin:
+  release: v0.1.0
+steps:
+  install:
+    - id: install
+      class: platform-install
+      undo: revert
+      renders: [config.yaml]
+# A patch that names an object no step renders.
+patches:
+  - target: ConfigMap/not-rendered
+    patch:
+      - { op: add, path: /data, value: { a: b } }

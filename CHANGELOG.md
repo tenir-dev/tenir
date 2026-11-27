@@ -7,6 +7,11 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 ### Added
 
 - One line installs the `tenir` command line: `curl -fsSL https://dl.tenir.dev/install.sh | bash`, which runs `scripts/install.sh`. It installs the newest release, or the one `TENIR_VERSION` names, on Linux on amd64 or arm64 and on macOS on arm64, and refuses any other machine in one line. It checks the archive against the release's `SHA256SUMS` and installs nothing when they differ, puts `tenir` into `/usr/local/bin` when it may write there and into `~/.local/bin` otherwise, and asks nothing. The release workflow copies each release, with the script, to the store behind `dl.tenir.dev`; while the store's key is not set, it says so and copies nothing. [Releasing](docs/contributing/releasing.md#dltenirdev) says what the store needs.
+- A pack can change its own rendered objects with `patches` in `pack.yaml`: JSON Patch operations as a local patch has, whose text is a template. It is how a pack sets something in a file under `upstream/`, which the renderer takes as it is. [The pack format](docs/reference/packs.md#patches) describes it.
+
+### Changed
+
+- **Argo CD looks at the record every 30 seconds.** The `argo-cd` pack sets `timeout.reconciliation` to 30 s and `timeout.reconciliation.jitter` to 10 s in Argo CD's `argocd-cm`, with two new parameters, `polling` and `pollingJitter`, of the class `platform-patch`. With Argo CD's own defaults, a merge waited two to three minutes on average for Argo CD to begin, and up to six. Measured on kind with merges at random moments, it now waits 32 s on average and at most 67 s, and Argo CD asks the record's host what its branches point at about 80 times an hour, where it asked about 14. This changes a cluster where Tenir installed Argo CD: Tenir's first change to the platform after it moves to this release carries the new `argocd-cm`, and Argo CD's application controller and repo-server restart once. A cluster whose own Argo CD Tenir reuses keeps its setting; [upgrading](docs/guides/upgrading.md#how-often-argo-cd-looks-at-the-record) says what to set there.
 
 ### Fixed
 

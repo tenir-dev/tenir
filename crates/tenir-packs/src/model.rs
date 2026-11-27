@@ -19,6 +19,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use tenir_record::name::Name;
 use tenir_record::parse::{Errors, FieldError, Validate};
+use tenir_record::patch::PatchOp;
 use tenir_record::values::{ImageRef, Quantity};
 use tenir_record::{ChangeClass, UndoKind};
 
@@ -49,6 +50,32 @@ pub struct Pack {
     /// rolls pools: its pod templates carry the release they last rolled for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rolls_with: Option<String>,
+    /// Changes the renderer makes to the component's own objects once it has
+    /// rendered them, such as a setting in an object of a file under
+    /// `upstream/`, which is taken as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<PackPatch>,
+}
+
+/// A change the pack makes to one of its own rendered objects: JSON Patch
+/// operations, as a local patch's.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackPatch {
+    /// The object, `<kind>/<name>`, among the component's own files.
+    pub target: String,
+    /// The operations, applied in order. Text in a value is a template, and
+    /// sees what the pack's templates see.
+    pub patch: Vec<PatchOp>,
+}
+
+impl PackPatch {
+    /// The target's kind and name, or `None` when it has the wrong shape.
+    pub fn target(&self) -> Option<(&str, &str)> {
+        let (kind, name) = self.target.split_once('/')?;
+        (!kind.trim().is_empty() && !name.trim().is_empty() && !name.contains('/'))
+            .then_some((kind, name))
+    }
 }
 
 /// A class with the undo kind that goes with it.
@@ -577,6 +604,17 @@ impl Validate for Pack {
                 }
             }
         }
+        for (i, patch) in self.patches.iter().enumerate() {
+            if patch.target().is_none() {
+                errors.push(
+                    format!("patches[{i}].target"),
+                    format!("{:?} is not <kind>/<name>", patch.target),
+                );
+            }
+            if patch.patch.is_empty() {
+                errors.push(format!("patches[{i}].patch"), "holds no operation");
+            }
+        }
         errors.into_vec()
     }
 }
@@ -674,6 +712,27 @@ mod tests {
         assert_eq!(
             errors("kind: Pack\nname: ax\npin: { commit: main }\n"),
             ["pin.commit: \"main\" is not a commit of 7 to 40 hex digits"]
+        );
+    }
+
+    #[test]
+    fn a_patch_names_a_kind_and_an_object_and_holds_an_operation() {
+        let pack: Pack = from_yaml(
+            "kind: Pack\nname: argo-cd\npin: { release: v3.6.1 }\npatches:\n  \
+             - { target: ConfigMap/argocd-cm, patch: [{ op: add, path: /data, value: { a: \"{{ params.a }}\" } }] }\n",
+        )
+        .expect("a valid pack");
+        assert_eq!(pack.patches[0].target(), Some(("ConfigMap", "argocd-cm")));
+        assert_eq!(
+            errors(
+                "kind: Pack\nname: argo-cd\npin: { release: v3.6.1 }\npatches:\n  \
+                 - { target: argocd-cm, patch: [] }\n  - { target: ConfigMap/argo/cm, patch: [{ op: remove, path: /data }] }\n"
+            ),
+            [
+                "patches[0].target: \"argocd-cm\" is not <kind>/<name>",
+                "patches[0].patch: holds no operation",
+                "patches[1].target: \"ConfigMap/argo/cm\" is not <kind>/<name>",
+            ]
         );
     }
 
