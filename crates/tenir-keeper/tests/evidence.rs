@@ -90,6 +90,7 @@ fn no_planted_secret_reaches_a_bundle() {
             evidence: lines[0].clone(),
         }],
         started: None,
+        task: None,
         last_good: None,
         diagnosis: Some(Diagnosis {
             origin: Origin::Workload,
