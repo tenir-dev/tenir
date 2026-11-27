@@ -159,8 +159,7 @@ async fn a_model_that_looks_until_its_last_turn_answers_then_without_tools() {
     };
     let mut turns = vec![looking; 12];
     turns.push(Turn::Text(
-        json!({ "text": "", "request": { "kind": "run", "workload": "growth/nosy" } })
-            .to_string(),
+        json!({ "text": "", "request": { "kind": "run", "workload": "growth/nosy" } }).to_string(),
     ));
     let (server, script) = model(turns).await;
     let engine = Adk::anthropic("sk-ant-dummy", Some(&server.uri()), "claude-haiku-5-5").unwrap();
