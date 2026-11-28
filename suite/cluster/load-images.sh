@@ -9,11 +9,12 @@
 # A pinned image must arrive under the digest it is pinned by.
 #
 # usage: suite/cluster/load-images.sh <layouts dir> [registry]
-#        registry defaults to localhost:5001/tenir, the suite's charter's.
+#        registry defaults to localhost:5001/tenir, the suite's charter's, or
+#        the port KIND_REGISTRY_PORT names.
 # Prints `<reference> <digest>` for each image it loaded.
 set -euo pipefail
 dir="${1:?the directory of OCI layouts, from the pack-export artifact}"
-registry="${2:-localhost:5001/tenir}"
+registry="${2:-localhost:${KIND_REGISTRY_PORT:-5001}/tenir}"
 failed=0
 for layout in "${dir}"/*/; do
   [[ -f "${layout}REFERENCE" ]] || continue

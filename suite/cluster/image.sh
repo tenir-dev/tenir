@@ -11,7 +11,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "${here}/../.." && pwd)"
 work="${TENIR_SUITE_WORK:-${root}/suite/.tmp}"
-image="localhost:5001/tenir/tenir:suite"
+image="localhost:${KIND_REGISTRY_PORT:-5001}/tenir/tenir:suite"
 builder="rust:1.100-alpine3.22@sha256:8e71319e2fb470aa2d6335a8376a104ceea1957f86ec91b7efcbb9b4732973ae"
 arch="$(docker version --format '{{.Server.Arch}}')"
 mkdir -p "${work}"
