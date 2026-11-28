@@ -7,4 +7,5 @@ platform/lab/platform.yaml: components.base-old: is at v1.0.0, and this release'
 platform/lab/platform.yaml: components.app: parameters.colour: is not one of the app pack's parameters
 platform/lab/platform.yaml: components.base: parameters.mode: has no value, and the base pack gives it no default
 platform/lab/platform.yaml: components.base-early: change.step: configure is not one of the base pack's install steps
+packs/patched/pack.yaml: patches[0]: target ConfigMap/not-rendered matches no object the pack renders
 platform/lab/patches/nothing.yaml: target base/Deployment/missing matches no generated object

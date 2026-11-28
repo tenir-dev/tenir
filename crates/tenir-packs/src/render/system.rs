@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `system/`: each component's pack rendered with its parameters, with the
-//! local patches applied and the engine's marks added.
+//! pack's own patches and the local patches applied, and the engine's marks
+//! added.
 
 use std::collections::BTreeSet;
 
@@ -12,7 +13,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
 use tenir_record::layout::{RecordPath, RelPath, Tree};
-use tenir_record::patch::LocalPatch;
+use tenir_record::patch::{LocalPatch, PatchOp};
 use tenir_record::platform::{Component, Parameter, Phase, Platform};
 
 use tenir_record::values::RegistryPath;
@@ -310,11 +311,110 @@ fn component_files(
             });
         }
     }
+    // While a change is under way, the files may not hold the object yet: an
+    // install renders its steps so far, and an upgrade keeps some files at
+    // their committed bytes. With none, every install step is rendered.
+    let whole = component.change.is_none();
+    for (i, change) in pack.patches.iter().enumerate() {
+        let at = format!("packs/{}/pack.yaml", pack.name);
+        let Some((kind, name)) = change.target() else {
+            continue;
+        };
+        let is_target =
+            |o: &Map<String, Value>| kind_of(o) == Some(kind) && name_of(o) == Some(name);
+        // A file the upgrade keeps holds the patch in its committed bytes.
+        if files
+            .iter()
+            .filter(|f| f.kept.is_some())
+            .flat_map(|f| f.objects.iter())
+            .any(is_target)
+        {
+            continue;
+        }
+        let ops = change
+            .patch
+            .iter()
+            .map(|op| {
+                let value = op
+                    .value
+                    .as_ref()
+                    .map(|value| templated(env, value, &context))
+                    .transpose()?;
+                Ok(PatchOp {
+                    value,
+                    ..op.clone()
+                })
+            })
+            .collect::<Result<Vec<_>, String>>();
+        let ops = match ops {
+            Ok(ops) => ops,
+            Err(message) => {
+                errors.push(RenderError::new(at, format!("patches[{i}]: {message}")));
+                continue;
+            }
+        };
+        let mut hits: Vec<&mut Map<String, Value>> = files
+            .iter_mut()
+            .filter(|f| f.kept.is_none())
+            .flat_map(|f| f.objects.iter_mut())
+            .filter(|o| is_target(o))
+            .collect();
+        match hits.as_mut_slice() {
+            [object] => {
+                if let Err(message) = patch::apply(object, &ops) {
+                    errors.push(RenderError::new(at, format!("patches[{i}]: {message}")));
+                }
+            }
+            [] if !whole => {}
+            [] => errors.push(RenderError::new(
+                at,
+                format!(
+                    "patches[{i}]: target {} matches no object the pack renders",
+                    change.target
+                ),
+            )),
+            hits => errors.push(RenderError::new(
+                at,
+                format!(
+                    "patches[{i}]: target {} matches {} objects the pack renders, not one",
+                    change.target,
+                    hits.len()
+                ),
+            )),
+        }
+    }
     if errors.is_empty() {
         Ok(files)
     } else {
         Err(errors)
     }
+}
+
+/// A pack patch's value, each text in it rendered as a template.
+fn templated(
+    env: &Environment<'_>,
+    value: &Value,
+    context: &minijinja::Value,
+) -> Result<Value, String> {
+    Ok(match value {
+        Value::String(text) => Value::String(
+            env.render_str(text, context.clone())
+                .map_err(|e| e.to_string())?,
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| templated(env, item, context))
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Object(members) => Value::Object(
+            members
+                .iter()
+                .map(|(key, item)| Ok((key.clone(), templated(env, item, context)?)))
+                .collect::<Result<_, String>>()?,
+        ),
+        other => other.clone(),
+    })
 }
 
 /// The version a component renders at: an upgrade's target, except at a

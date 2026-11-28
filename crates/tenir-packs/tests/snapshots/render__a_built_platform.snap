@@ -113,6 +113,8 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "1"
+  labels:
+    base.example.test/mode: "on"
   name: widgets.base.example.test
 spec:
   group: base.example.test
