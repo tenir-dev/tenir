@@ -11,6 +11,7 @@
 //! `tenir onboard` runs the plan's steps in order, from where the state says
 //! it stopped, and records each one as it ends.
 
+mod approve;
 mod apps;
 mod cluster;
 mod docker;
@@ -19,13 +20,16 @@ mod finding;
 mod gate;
 mod gh;
 mod github;
+mod kept;
 mod kind;
 mod machine;
 mod plan;
+mod pulls;
 mod record;
 mod registry;
 mod run;
 mod runner;
+mod sample;
 mod state;
 
 use std::fmt::Write as _;
@@ -90,9 +94,25 @@ pub struct Options {
     /// Agree beforehand to what onboarding asks before its first change on
     /// each side: creating the kind cluster and its registry, and taking
     /// them down with the gate's runner; creating the record repository on
-    /// GitHub, and its gate. Pass it only on the person's word.
+    /// GitHub, and its gate. It gives none of the approvals that
+    /// `--approve` names. Pass it only on the person's word.
     #[arg(long, global = true)]
     pub yes: bool,
+    /// Approve beforehand, in your name as ops, what onboarding otherwise
+    /// asks once its pull request is there: `build`, the platform's first
+    /// build, and `placement`, the sample task's placement, such as
+    /// `--approve build,placement`. Each goes to Tenir's own pull request of
+    /// that kind alone, when all its files are under `platform/<cluster>/`
+    /// or `changelog/<cluster>/`. The undo of a failed build is always
+    /// asked. Pass it only on the person's word.
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        value_delimiter = ',',
+        value_name = "WHAT"
+    )]
+    pub approve: Vec<run::Approval>,
     /// GitHub's API.
     #[arg(long, global = true, default_value = "https://api.github.com")]
     pub api: String,
@@ -617,6 +637,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
     };
     let env = run::Env {
         yes: options.yes,
+        approve: options.approve.clone(),
         interactive: !json && std::io::IsTerminal::is_terminal(&std::io::stdin()),
         store: &resolved.store,
         releases: kind::releases(),
@@ -643,6 +664,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
             plan: &plan,
             env: &env,
             listener: None,
+            named: Default::default(),
         },
         &mut |step| {
             done.push(step.id);
