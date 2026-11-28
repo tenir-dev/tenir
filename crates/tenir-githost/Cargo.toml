@@ -21,7 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 tenir-record.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true
