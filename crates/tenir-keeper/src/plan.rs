@@ -418,7 +418,7 @@ fn summary(
 }
 
 /// The rights a pack's component brings, in words for ops.
-fn privileges(pack: &Pack) -> Vec<String> {
+pub(crate) fn privileges(pack: &Pack) -> Vec<String> {
     match pack.name.as_str() {
         "agent-substrate" => vec![
             "Its installer runs as cluster-admin, only in Jobs in tenir-install.".into(),

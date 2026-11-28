@@ -349,6 +349,57 @@ pub fn another_release(platform: &tenir_record::Platform, packs: &Index) -> Opti
     })
 }
 
+/// An object that a step renders, as its file holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepObject {
+    pub api_version: String,
+    pub kind: String,
+    /// Empty for a cluster-wide object, and for one rendered without a
+    /// namespace, which takes the GitOps engine's application's.
+    pub namespace: String,
+    pub name: String,
+}
+
+/// The objects that `step` of `component` renders in `tree`: those of each
+/// file the step's `renders` names, as the renderer writes them under
+/// `system/<component>/`. A file with no object, such as Tenir's Slack
+/// files with Slack off, gives none.
+pub fn step_objects(
+    tree: &Generated,
+    cluster: &Name,
+    component: &Name,
+    step: &crate::model::Step,
+) -> Vec<StepObject> {
+    let mut objects = Vec::new();
+    for entry in &step.renders {
+        let name = entry.strip_prefix("upstream/").unwrap_or(entry);
+        let Ok(file) = tenir_record::layout::RelPath::new(format!("{component}/{name}")) else {
+            continue;
+        };
+        let Some(bytes) = tree.files.get(&RecordPath::Generated {
+            cluster: cluster.clone(),
+            tree: tenir_record::layout::Tree::System,
+            file,
+        }) else {
+            continue;
+        };
+        let Ok(documents) = serde_saphyr::from_multiple::<Value>(&String::from_utf8_lossy(bytes))
+        else {
+            continue;
+        };
+        for document in documents.iter().filter(|d| !d.is_null()) {
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            objects.push(StepObject {
+                api_version: text(&document["apiVersion"]),
+                kind: text(&document["kind"]),
+                namespace: text(&document["metadata"]["namespace"]),
+                name: text(&document["metadata"]["name"]),
+            });
+        }
+    }
+    objects
+}
+
 /// A component's pack checks with their templates filled in, as its files are.
 pub fn checks(
     cluster: &Name,

@@ -7,7 +7,7 @@ use kube::api::ApiResource;
 use kube::core::GroupVersionKind;
 use serde_json::Value;
 
-use super::{AppRef, Applied, GitOpsEngine};
+use super::{AppRef, Applied, GitOpsEngine, ObjectRef, ObjectsApplied};
 use crate::{Error, Reader};
 
 pub struct ArgoCd<'r> {
@@ -35,6 +35,133 @@ impl GitOpsEngine for ArgoCd<'_> {
             .await?
             .ok_or_else(|| Error::Missing(format!("application {}/{}", app.namespace, app.name)))?;
         Ok(from_status(&object.data, revision))
+    }
+
+    async fn objects_applied(
+        &self,
+        app: &AppRef,
+        revision: &str,
+        objects: &[ObjectRef],
+    ) -> Result<ObjectsApplied, Error> {
+        let object = self
+            .reader
+            .get_dynamic(&applications(), Some(&app.namespace), &app.name)
+            .await?
+            .ok_or_else(|| Error::Missing(format!("application {}/{}", app.namespace, app.name)))?;
+        Ok(objects_from_status(&object.data, revision, objects))
+    }
+}
+
+/// An object as an Application's status names it.
+fn named(value: &Value) -> ObjectRef {
+    let text = |key: &str| value[key].as_str().unwrap_or_default().to_owned();
+    ObjectRef {
+        group: text("group"),
+        kind: text("kind"),
+        namespace: text("namespace"),
+        name: text("name"),
+    }
+}
+
+/// The object a degraded health's message names, as Argo CD writes it:
+/// `Caused by <group>/<Kind>:<namespace>/<name>`, the group empty for the
+/// core one and the namespace for a cluster-wide object.
+fn cause(message: &str) -> Option<ObjectRef> {
+    let named = message.strip_prefix("Caused by ")?;
+    let (kind, object) = named.split_once(':')?;
+    let (group, kind) = kind.rsplit_once('/').unwrap_or(("", kind));
+    let (namespace, name) = object.rsplit_once('/').unwrap_or(("", object));
+    Some(ObjectRef {
+        group: group.to_owned(),
+        kind: kind.to_owned(),
+        namespace: namespace.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
+/// Reads `objects` in an Application's status. Argo CD keeps each object's
+/// health in its application tree, not in the Application: so an object is
+/// applied once the status, compared at `revision`, lists it as synced. A
+/// failed object is one the last operation's result names as failed, or the
+/// one the application's degraded health names as its cause.
+pub fn objects_from_status(
+    application: &Value,
+    revision: &str,
+    objects: &[ObjectRef],
+) -> ObjectsApplied {
+    let status = &application["status"];
+    let compared = status["sync"]["revision"].as_str() == Some(revision);
+    let listed: Vec<(ObjectRef, &str)> = status["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| (named(r), r["status"].as_str().unwrap_or_default()))
+        .collect();
+    let unsynced = objects
+        .iter()
+        .filter_map(|wanted| {
+            let why = if !compared {
+                format!("Argo CD has not compared {revision} yet")
+            } else {
+                match listed.iter().find(|(o, _)| wanted.is(o)) {
+                    Some((_, "Synced")) => return None,
+                    Some((_, state)) => format!("{state} at {revision}"),
+                    None => format!("not among the application's objects at {revision}"),
+                }
+            };
+            Some((wanted.clone(), why))
+        })
+        .collect();
+    let operation = &status["operationState"];
+    let at_revision = [
+        &operation["syncResult"]["revision"],
+        &operation["operation"]["sync"]["revision"],
+    ]
+    .iter()
+    .any(|r| r.as_str() == Some(revision));
+    let operation_failed = (at_revision
+        && matches!(operation["phase"].as_str(), Some("Failed" | "Error")))
+    .then(|| {
+        operation["message"]
+            .as_str()
+            .unwrap_or("the sync failed")
+            .to_owned()
+    });
+    let mut named_failed: Vec<(ObjectRef, String)> = Vec::new();
+    if at_revision {
+        for result in operation["syncResult"]["resources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let failed = matches!(result["hookPhase"].as_str(), Some("Failed" | "Error"))
+                || result["status"].as_str() == Some("SyncFailed");
+            if failed {
+                let why = result["message"].as_str().unwrap_or("failed").to_owned();
+                named_failed.push((named(result), why));
+            }
+        }
+    }
+    if compared
+        && status["health"]["status"].as_str() == Some("Degraded")
+        && let Some(message) = status["health"]["message"].as_str()
+        && let Some(object) = cause(message)
+    {
+        named_failed.push((object, format!("Argo CD rates it Degraded: {message}")));
+    }
+    let failed = objects
+        .iter()
+        .filter_map(|wanted| {
+            named_failed
+                .iter()
+                .find(|(o, _)| wanted.is(o))
+                .map(|(_, why)| (wanted.clone(), why.clone()))
+        })
+        .collect();
+    ObjectsApplied {
+        unsynced,
+        failed,
+        operation_failed,
     }
 }
 
@@ -114,6 +241,102 @@ mod tests {
                 "one or more objects failed to apply, reason: resource :Namespace is not permitted in project tenir-apps"
             )
         );
+    }
+
+    fn object(group: &str, kind: &str, namespace: &str, name: &str) -> ObjectRef {
+        ObjectRef {
+            group: group.into(),
+            kind: kind.into(),
+            namespace: namespace.into(),
+            name: name.into(),
+        }
+    }
+
+    /// As Argo CD v3.6.1 left a first build whose access-policy Job failed
+    /// at its wave: the earlier waves synced, the later ones never applied.
+    fn failed_build() -> Value {
+        json!({ "status": {
+            "sync": { "status": "OutOfSync", "revision": REVISION },
+            "health": { "status": "Degraded", "message": "Caused by batch/Job:tenir-install/agent-substrate-access-policy" },
+            "resourceHealthSource": "appTree",
+            "resources": [
+                { "kind": "Namespace", "name": "tenir-install", "status": "Synced", "version": "v1" },
+                { "group": "batch", "kind": "Job", "name": "agent-substrate-install", "namespace": "tenir-install", "status": "Synced", "syncWave": 1, "version": "v1" },
+                { "group": "batch", "kind": "Job", "name": "agent-substrate-access-policy", "namespace": "tenir-install", "status": "Synced", "syncWave": 2, "version": "v1" },
+                { "group": "apps", "kind": "Deployment", "name": "tenir-keeper", "namespace": "tenir-system", "status": "OutOfSync", "syncWave": 100, "version": "v1" },
+            ],
+            "operationState": {
+                "phase": "Failed",
+                "message": "one or more synchronization tasks completed unsuccessfully",
+                "operation": { "sync": { "revision": REVISION } },
+                "syncResult": { "revision": REVISION, "resources": [
+                    { "group": "batch", "kind": "Job", "name": "agent-substrate-install", "namespace": "tenir-install", "hookPhase": "Succeeded", "status": "Synced", "message": "Reached expected number of succeeded pods" },
+                    { "group": "batch", "kind": "Job", "name": "agent-substrate-access-policy", "namespace": "tenir-install", "hookPhase": "Failed", "status": "Synced", "message": "Job has reached the specified backoff limit" },
+                ]},
+            },
+        }})
+    }
+
+    #[test]
+    fn each_object_is_read_from_the_status_and_a_failed_one_is_named() {
+        let install = object("batch", "Job", "tenir-install", "agent-substrate-install");
+        let policy = object(
+            "batch",
+            "Job",
+            "tenir-install",
+            "agent-substrate-access-policy",
+        );
+        let keeper = object("apps", "Deployment", "", "tenir-keeper");
+        let namespace = object("", "Namespace", "", "tenir-install");
+        let read = objects_from_status(
+            &failed_build(),
+            REVISION,
+            &[namespace, install, policy.clone(), keeper.clone()],
+        );
+        assert_eq!(
+            read.unsynced,
+            [(keeper, format!("OutOfSync at {REVISION}"))]
+        );
+        assert_eq!(
+            read.failed,
+            [(
+                policy,
+                "Job has reached the specified backoff limit".to_owned()
+            )]
+        );
+        assert_eq!(
+            read.operation_failed.as_deref(),
+            Some("one or more synchronization tasks completed unsuccessfully")
+        );
+    }
+
+    #[test]
+    fn at_another_revision_nothing_is_applied_and_nothing_failed() {
+        let read = objects_from_status(
+            &failed_build(),
+            "0000000000000000000000000000000000000000",
+            &[object("", "Namespace", "", "tenir-install")],
+        );
+        assert_eq!(read.unsynced.len(), 1, "{read:?}");
+        assert!(read.failed.is_empty() && read.operation_failed.is_none());
+    }
+
+    #[test]
+    fn a_degraded_health_names_its_cause() {
+        assert_eq!(
+            cause("Caused by batch/Job:tenir-install/agent-substrate-access-policy"),
+            Some(object(
+                "batch",
+                "Job",
+                "tenir-install",
+                "agent-substrate-access-policy"
+            ))
+        );
+        assert_eq!(
+            cause("Caused by /Namespace:/ax-system").map(|o| o.name),
+            Some("ax-system".into())
+        );
+        assert_eq!(cause("Job has reached the specified backoff limit"), None);
     }
 
     #[test]
