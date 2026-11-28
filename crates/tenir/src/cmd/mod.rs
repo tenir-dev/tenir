@@ -14,6 +14,7 @@ pub mod install;
 pub mod keeper;
 pub mod login;
 pub mod on;
+pub mod onboard;
 pub mod person;
 pub mod pin;
 pub mod preflight;

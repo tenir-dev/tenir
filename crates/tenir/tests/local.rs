@@ -86,13 +86,18 @@ async fn a_declaration_on_the_local_host_is_alice_s_and_waits_for_its_draft() {
     assert_eq!(open[0].paths, ["workloads/growth/echo/workload.yaml"]);
 
     // Its file is only declared, so the gate as tenir verify runs it does
-    // not let it merge yet.
+    // not let it merge yet, and tenir accept ends with the gate's report.
     let out = tenir(&["accept", "growth/echo", "--local", root, "--as", "alice"]);
-    assert!(!out.status.success());
-    let error = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
     assert!(
-        error.contains("pull request #1 is approved, and waits on the gate"),
-        "{error}"
+        said.starts_with("growth/echo is not accepted: the gate failed pull request #1,"),
+        "{said}"
     );
 
     let out = tenir(&["accept", "growth/none", "--local", root, "--as", "alice"]);
@@ -500,4 +505,98 @@ async fn accept_leaves_a_file_the_person_changed_after_the_card() {
         String::from_utf8_lossy(&record.files["workloads/growth/summarizer/workload.yaml"]),
         theirs
     );
+}
+
+/// With the gate failing the declaration, `tenir accept` ends with the
+/// gate's report and status 1, and the pull request stays open. Here it has
+/// no draft yet, so the gate refuses it. `--no-wait` says it as before.
+#[tokio::test]
+async fn accept_ends_with_the_gate_s_report_when_the_gate_fails() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let identity = Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    };
+    let host = LocalHost::create(
+        dir.path(),
+        &lab_record(),
+        "tenir[bot]",
+        identity,
+        Box::new(|_| Gate::Pending),
+    )
+    .unwrap();
+    let root = dir.path().to_str().unwrap();
+    let declared = tenir(&[
+        "declare",
+        "ghcr.io/acme/agents/summarizer:1",
+        "--team",
+        "growth",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    assert!(
+        declared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&declared.stderr)
+    );
+    let number = host
+        .find_change("declare/growth/summarizer")
+        .await
+        .unwrap()
+        .unwrap()
+        .change
+        .number;
+
+    let out = tenir(&[
+        "accept",
+        "growth/summarizer",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.starts_with(&format!(
+            "growth/summarizer is not accepted: the gate failed pull request #{number}, which stays open and approved.\n\n"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains("workload growth/summarizer declared"),
+        "{said}"
+    );
+    assert!(said.contains("refused"), "{said}");
+
+    let out = tenir(&[
+        "accept",
+        "growth/summarizer",
+        "--no-wait",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains(&format!(
+            "pull request #{number} is approved, and waits on the gate"
+        )),
+        "{error}"
+    );
+    let open = host
+        .find_change("declare/growth/summarizer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(open.state, tenir_githost::State::Open);
 }

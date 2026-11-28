@@ -9,12 +9,15 @@
 //! is committed: a file the person changed after the card stays theirs.
 //! Everyone who pushed to the pull request is then of the team. The charter
 //! lets only the workload's team accept it, and the pull request merges
-//! only once the gate's app has passed its head. Another pull request on the
-//! same file is left alone.
+//! only once the gate's app has passed its head. On GitHub it waits for the
+//! gate's verdict on the head it leaves, unless `--no-wait` says not to.
+//! Another pull request on the same file is left alone.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
+use tenir_githost::github::{Accepted, Wait};
 use tenir_githost::{Gate, GitHost, State};
 use tenir_record::values::WorkloadRef;
 
@@ -32,10 +35,25 @@ pub struct Accept {
     /// the record repository's variable TENIR_VERIFY_APP_ID.
     #[arg(long = "verify-app", value_name = "ID", env = "TENIR_VERIFY_APP_ID")]
     pub verify_app: Option<u64>,
+    /// Do not wait for the gate's verdict: leave the pull request approved
+    /// and open when the gate has not passed it yet, and run tenir accept
+    /// again once it has.
+    #[arg(long)]
+    pub no_wait: bool,
     #[command(flatten)]
     pub on: On,
 }
 
+/// How long `tenir accept` waits for the gate's verdict at most. A run of
+/// the gate takes under a minute, and its job may take fifteen.
+const WAIT: Duration = Duration::from_secs(20 * 60);
+
+/// How often it reads the gate's check while it waits.
+const EVERY: Duration = Duration::from_secs(5);
+
+/// Exits with 0 when the pull request is merged, with 1 when the gate
+/// failed it, and with 2 when it cannot be accepted or the gate gave no
+/// verdict in time.
 pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
     let workload = WorkloadRef::parse(&args.workload).map_err(|e| anyhow!("{e}"))?;
     let session = args.on.session()?;
@@ -55,7 +73,7 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
         .unwrap_or_default();
     let bot = charter.bot.to_string();
     let login = session.login.as_str();
-    let number = if let Some(host) = session.local() {
+    let accepted = if let Some(host) = session.local() {
         session
             .block_on(async {
                 let found = match args.number {
@@ -102,37 +120,73 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                 if found.author != login {
                     host.approve(&found.change, login)?;
                 }
+                // The gate here judges as the pull request is read, so
+                // there is nothing to wait for.
                 let status = host.change(&found.change).await?;
-                if status.gate != Gate::Passed {
-                    bail!(
-                        "pull request #{number} is approved, and waits on the gate: {:?}",
-                        status.gate
-                    );
+                match status.gate {
+                    Gate::Passed => {}
+                    Gate::Failed { summary } if !args.no_wait => {
+                        return Ok(Accepted::Failed {
+                            number,
+                            report: summary,
+                        });
+                    }
+                    gate => {
+                        bail!("pull request #{number} is approved, and waits on the gate: {gate:?}")
+                    }
                 }
                 host.merge(&found.change).await?;
-                Ok(number)
+                Ok(Accepted::Merged(number))
             })
             .with_context(|| format!("accepting {workload}"))?
     } else {
         let github = session.github().context("a record on GitHub")?;
-        session
-            .block_on(tenir_githost::github::accept_as_person(
+        let acceptance = tenir_githost::github::Acceptance {
+            path: &path,
+            bot: &bot,
+            branch: &branch,
+            number: args.number,
+            authors: &team,
+            check: "tenir/verify",
+            check_app: args.verify_app,
+        };
+        let accepted = if args.no_wait {
+            session
+                .block_on(tenir_githost::github::accept_as_person(
+                    &github.api,
+                    &github.owner,
+                    &github.repo,
+                    &github.token,
+                    &acceptance,
+                ))
+                .map(Accepted::Merged)
+        } else {
+            session.block_on(tenir_githost::github::accept_as_person_waiting(
                 &github.api,
                 &github.owner,
                 &github.repo,
                 &github.token,
-                &tenir_githost::github::Acceptance {
-                    path: &path,
-                    bot: &bot,
-                    branch: &branch,
-                    number: args.number,
-                    authors: &team,
-                    check: "tenir/verify",
-                    check_app: args.verify_app,
+                &acceptance,
+                &Wait {
+                    workflow: "tenir-verify.yml",
+                    within: WAIT,
+                    every: EVERY,
+                    say: &|line| eprintln!("{line}"),
                 },
             ))
-            .with_context(|| format!("accepting {workload}"))?
+        };
+        accepted.with_context(|| format!("accepting {workload}"))?
     };
-    println!("{workload} is accepted: pull request #{number} merged");
-    Ok(ExitCode::SUCCESS)
+    match accepted {
+        Accepted::Merged(number) => {
+            println!("{workload} is accepted: pull request #{number} merged");
+            Ok(ExitCode::SUCCESS)
+        }
+        Accepted::Failed { number, report } => {
+            println!(
+                "{workload} is not accepted: the gate failed pull request #{number}, which stays open and approved.\n\n{report}"
+            );
+            Ok(ExitCode::from(1))
+        }
+    }
 }

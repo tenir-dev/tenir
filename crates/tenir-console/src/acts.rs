@@ -831,7 +831,9 @@ async fn in_own_name(
         Action::Request(Request::Run { .. } | Request::Approve { .. }) => {
             Err("that is not done in a person's name".into())
         }
-        Action::Request(Request::Amend { what, .. }) => Err(crate::ask::cannot_amend(what)),
+        Action::Request(amend @ Request::Amend { .. }) => {
+            Err(crate::ask::cannot_amend(amend).unwrap_or_default())
+        }
     };
     let (change, merge) = match built {
         Ok(built) => built,

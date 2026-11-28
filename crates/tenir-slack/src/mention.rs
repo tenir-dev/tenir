@@ -570,7 +570,8 @@ mod tests {
             answer: Answer {
                 text: "I will add example.com to the reach.".into(),
                 request: Some(Request::Amend {
-                    what: "growth's reach".into(),
+                    part: tenir_chat::CharterPart::Reach,
+                    team: Some("growth".into()),
                     workload: Some("growth/nosy".into()),
                 }),
                 ..Answer::default()
