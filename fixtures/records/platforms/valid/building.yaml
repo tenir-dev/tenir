@@ -1,0 +1,29 @@
+# The first build of an empty cluster, under way: every component in one
+# change, in the build's order, none with a change of its own.
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.1.0
+build:
+  entry: build-lab-0-1-0
+  from: 06da3b73fc9aacf144a061f1c9beb110949f1814
+components:
+  - name: argo-cd
+    pack: argo-cd
+    version: v3.2.1
+    reason: The cluster has no GitOps engine.
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.0
+    reason: Tasks run in gVisor sandboxes on Agent Substrate.
+    workloads: [growth/release-notes]
+  - name: tenir
+    pack: tenir
+    version: v0.1.0
+    reason: Ops set the keeper up to carry it.
+  - name: worker-pool
+    pack: worker-pool
+    version: v1.0.0
+    parameters: { replicas: 2 }
+    reason: One growth run at once, plus one for trials and checks.
+    workloads: [growth/release-notes]

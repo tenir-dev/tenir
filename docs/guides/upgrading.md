@@ -215,6 +215,13 @@ tenir release --cluster lab
 
 Closing the first pull request of a move without merging it declines the move. Tenir records that in the changelog and does not open the same move again.
 
+## A first build in platform.yaml
+
+While the first build of an empty cluster is under way, `platform/<cluster>/platform.yaml` has `build`: the build's changelog entry, and the commit it began from. A record of an earlier release has none, and reads as before.
+
+- A release before this one cannot read a platform file with `build`. Its gate fails such a pull request closed, since its `tenir follows` cannot read the release the file names. So the gate's workflow has to be at this release before a first build opens: see the next section. A record that `tenir init` makes has it.
+- A keeper of an earlier release stops on a record with a build under way, as it stops on any record it cannot read. Let the build end before going back.
+
 ## The gate's workflow
 
 The gate's workflow, `.github/workflows/tenir-verify.yml`, belongs to ops, and Tenir never changes it. It follows Tenir's upgrades by itself: it judges with the newest release among the one it names and those the record's platform files name.

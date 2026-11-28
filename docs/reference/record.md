@@ -536,12 +536,22 @@ One of: string.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
+| `build` | `Build` | no | Set while the first build of an empty cluster is under way, from the pull request that opens it to the one that ends it, done or undone. Its components are in the build's order, and none carries `change`. |
 | `cluster` | `Name` | yes |  |
 | `components` | list of `Component` | no |  |
 | `kind` | `PlatformKind` | yes |  |
 | `release` | string | yes | The Tenir release whose packs the platform follows. |
 | `version` | `Version` | yes |  |
 | `workloads` | list of `Placed` | no | The workloads whose objects are on the platform, each as it was last accepted: a change to a workload file reaches the cluster only when Tenir materialises it here. |
+
+### `Build`
+
+The first build of an empty cluster, under way: every install step of every component in one change, judged once and checked step by step after it merges.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `entry` | `Id` | yes | The build's changelog entry, which holds all its steps. |
+| `from` | string | yes | The record's revision when the build opened, as a full commit id. An undo takes out every component that the platform there does not hold, so it never changes while the build is under way. |
 
 ### `Component`
 

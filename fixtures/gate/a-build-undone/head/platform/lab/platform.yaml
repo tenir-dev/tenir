@@ -1,0 +1,23 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.6.2
+components:
+- name: argo-cd
+  pack: argo-cd
+  version: v3.6.1
+  parameters:
+    recordRepository: https://github.com/acme/record.git
+  reason: The cluster has no GitOps engine.
+  workloads:
+  - growth/release-notes
+  - growth/triage
+- name: tenir
+  pack: tenir
+  version: v0.6.2
+  parameters:
+    recordRepository: https://github.com/acme/record.git
+  reason: Ops set the keeper up to carry it.
+  workloads:
+  - growth/release-notes
+  - growth/triage

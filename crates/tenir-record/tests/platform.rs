@@ -38,4 +38,22 @@ fn platform_files_load_and_fail_as_expected() {
         (change.target.as_deref(), change.step.as_str()),
         (Some("1a2b3c4d5e6f"), "wrap-images")
     );
+
+    // A platform of 0.6.2 has no build; one under way names its entry and
+    // where it began.
+    assert!(built.build.is_none() && upgrading.build.is_none());
+    let building = &loaded
+        .iter()
+        .find(|(path, _)| path.ends_with("building.yaml"))
+        .unwrap()
+        .1;
+    let build = building.build.as_ref().unwrap();
+    assert_eq!(
+        (build.entry.as_str(), build.from.as_str()),
+        (
+            "build-lab-0-1-0",
+            "06da3b73fc9aacf144a061f1c9beb110949f1814"
+        )
+    );
+    assert!(building.components.iter().all(|c| c.change.is_none()));
 }

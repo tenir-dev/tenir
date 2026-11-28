@@ -364,6 +364,7 @@ fn empty_platform(cluster: &Name, packs: &Index) -> tenir_record::Platform {
         version: tenir_record::Version::V1alpha1,
         cluster: cluster.clone(),
         release: crate::self_update::this_release(packs),
+        build: None,
         components: Vec::new(),
         workloads: Vec::new(),
     }

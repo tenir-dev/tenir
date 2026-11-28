@@ -30,6 +30,12 @@
 //!
 //! An entry only grows: steps, checks and approvals are added, a field that
 //! is not set yet is set once, and nothing already written changes.
+//!
+//! The first build of an empty cluster has one entry for all its steps, the
+//! one its platform's `build.entry` names, such as `build-lab-0-7-0`. Each
+//! of its steps is one step of one component's pack, named
+//! `<component>-<step>`, such as `agent-substrate-access-policy`, in the
+//! build's order.
 
 use std::collections::BTreeSet;
 

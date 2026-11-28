@@ -142,9 +142,12 @@ impl Judge<'_> {
             Subject::PlatformNote { .. } if self.tenirs() => {
                 allowed("Tenir's own notes in platform.yaml")
             }
-            Subject::Platform { .. } | Subject::PlatformNote { .. } if !self.tenirs() => {
+            Subject::Platform { .. } | Subject::PlatformNote { .. } | Subject::Build { .. }
+                if !self.tenirs() =>
+            {
                 refused("Tenir writes platform.yaml; people pin components in the charter instead")
             }
+            Subject::Build { cluster } => self.build(c, cluster),
             Subject::Platform { cluster } => {
                 let Some(charter) = self.base.charters.get(cluster) else {
                     return no_charter(cluster);
@@ -192,6 +195,32 @@ impl Judge<'_> {
                 "",
             ),
             Subject::Outside { workflow: false } => allowed("outside the record"),
+        }
+    }
+
+    /// A first build opens only on a cluster that the base holds empty, with
+    /// its changelog entry, new in the head. Its components and steps are
+    /// judged as changes of their own; its end is Tenir's note.
+    fn build(&self, c: &Classified, cluster: &Name) -> Outcome {
+        match &c.change {
+            Change::BuildOpened { entry, .. } => {
+                if !crate::build::empty(self.base.platforms.get(cluster)) {
+                    return refused(format!(
+                        "a first build opens only on an empty cluster: {cluster} holds more than Argo CD and Tenir as tenir install applied them, a change under way or a placed workload"
+                    ));
+                }
+                let key = (cluster.clone(), entry.clone());
+                if self.base.changelog.contains_key(&key) || !self.head.changelog.contains_key(&key)
+                {
+                    return refused(format!(
+                        "a first build comes with its changelog entry, {entry}, new in the same change"
+                    ));
+                }
+                allowed(
+                    "a first build on an empty cluster: each of its steps is judged as a change of its own",
+                )
+            }
+            _ => allowed("Tenir's own note: the build ended"),
         }
     }
 
@@ -569,6 +598,7 @@ impl Judge<'_> {
             | Subject::Changelog { cluster }
             | Subject::Platform { cluster }
             | Subject::PlatformNote { cluster }
+            | Subject::Build { cluster }
             | Subject::Generated { cluster }
             | Subject::Patch { cluster } => held(cluster).then(|| cluster.clone()),
             Subject::Decision { id } => {
