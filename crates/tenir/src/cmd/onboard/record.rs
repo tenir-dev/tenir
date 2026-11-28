@@ -251,7 +251,8 @@ pub async fn make(
     )
     .await?;
     let report = preflight::report_json(observed)?;
-    std::fs::create_dir_all(inputs.keep)?;
+    // The keys' folder: the apps' keys go there next.
+    super::state::private_dir(inputs.keep)?;
     std::fs::write(inputs.keep.join("preflight.json"), &report)?;
 
     let files = files(inputs.cluster, &login, inputs.team, inputs.owner, &report)?;

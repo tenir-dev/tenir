@@ -16,6 +16,7 @@ mod cluster;
 mod docker;
 mod exec;
 mod finding;
+mod gate;
 mod gh;
 mod github;
 mod kind;
@@ -24,6 +25,7 @@ mod plan;
 mod record;
 mod registry;
 mod run;
+mod runner;
 mod state;
 
 use std::fmt::Write as _;
@@ -87,8 +89,8 @@ pub struct Options {
     pub registry_port: Option<u16>,
     /// Agree beforehand to what onboarding asks before its first change on
     /// each side: creating the kind cluster and its registry, and taking
-    /// them down; creating the record repository on GitHub. Pass it only on
-    /// the person's word.
+    /// them down with the gate's runner; creating the record repository on
+    /// GitHub, and its gate. Pass it only on the person's word.
     #[arg(long, global = true)]
     pub yes: bool,
     /// GitHub's API.
@@ -758,8 +760,20 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let started = made.registry.as_ref().filter(|r| r.started);
+    let runner = state.runner.clone();
+    let repository = state.record.as_ref().map(|r| r.repository.clone());
+    let mut what = Vec::new();
+    if let Some(runner) = &runner {
+        what.push(format!(
+            "the gate's runner {}, from Docker and from {}",
+            runner.name,
+            repository.as_deref().unwrap_or("the record repository")
+        ));
+    }
+    what.push(format!("the kind cluster {cluster}"));
     let question = format!(
-        "Delete the kind cluster {cluster}{}?",
+        "Delete {}{}?",
+        what.join(", "),
         started
             .map(|r| format!(", and the registry {} with the images in it", r.name))
             .unwrap_or_default()
@@ -775,6 +789,38 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     }
     let context = resolved.docker.clone();
     let limit = std::time::Duration::from_secs(300);
+    let mut gone = Vec::new();
+    let mut left = None;
+    if let Some(kept) = &runner {
+        // Off GitHub first, so that the record lists no runner without its
+        // container; then the container, which is on the cluster's network.
+        let unregistered = match &repository {
+            Some(repository) => match gh::GitHub::from_gh(&options.api).await {
+                Ok(github) => runner::unregister(&github, repository, kept).await,
+                Err(e) => Err(e),
+            },
+            None => Ok(()),
+        };
+        if let Err(e) = unregistered {
+            left = Some(format!(
+                "The runner {} is still listed on {}, offline, since GitHub could not be asked to remove it ({e:#}): remove it on the repository's Settings, Actions, Runners page.",
+                kept.name,
+                repository.as_deref().unwrap_or("the record repository")
+            ));
+        }
+        exec::must(
+            &exec::Change::Remove {
+                context: context.clone(),
+                name: kept.name.clone(),
+            },
+            limit,
+        )
+        .await?;
+        gone.push(format!("the gate's runner {}", kept.name));
+        state.runner = None;
+        state.undo(StepId::Runner);
+        resolved.store.save(&state)?;
+    }
     exec::must(
         &exec::Change::DeleteCluster {
             kind: made.kind.clone(),
@@ -784,7 +830,7 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         limit,
     )
     .await?;
-    let mut gone = vec![format!("the kind cluster {cluster}")];
+    gone.push(format!("the kind cluster {cluster}"));
     if let Some(registry) = started {
         exec::must(
             &exec::Change::Remove {
@@ -816,5 +862,9 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         "Deleted {}. The choices stay, and tenir onboard makes the cluster again.\n",
         gone.join(", ")
     ));
+    if let Some(left) = left {
+        print(&format!("{left}\n"));
+        return Ok(ExitCode::from(1));
+    }
     Ok(ExitCode::SUCCESS)
 }
