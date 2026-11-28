@@ -7,6 +7,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 ### Added
 
 - One line installs the `tenir` command line: `curl -fsSL https://dl.tenir.dev/install.sh | bash`, which runs `scripts/install.sh`. It installs the newest release, or the one `TENIR_VERSION` names, on Linux on amd64 or arm64 and on macOS on arm64, and refuses any other machine in one line. It checks the archive against the release's `SHA256SUMS` and installs nothing when they differ, puts `tenir` into `/usr/local/bin` when it may write there and into `~/.local/bin` otherwise, and asks nothing. The release workflow copies each release, with the script, to the store behind `dl.tenir.dev`; while the store's key is not set, it says so and copies nothing. [Releasing](docs/contributing/releasing.md#dltenirdev) says what the store needs.
+- `tenir copy-images --to <registry>` copies every image a release runs into the charter's registry, by digest, where the quickstart had a `crane copy` loop over the packs' files. Tenir's own image is copied too, under the digest its release's tag names, and named for `tenir install --image`. An index goes whole and keeps its digest; each manifest's digest is checked as it is read and each blob's as it streams, a few blobs at once, so memory holds a few chunks rather than the image. An image that is there already is left alone, so a second run copies nothing. An index inside an index is refused. `--list` prints the images and copies nothing.
 
 ### Fixed
 

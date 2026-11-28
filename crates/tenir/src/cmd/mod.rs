@@ -4,6 +4,7 @@
 pub mod accept;
 pub mod agent;
 pub mod console;
+pub mod copy_images;
 pub mod decide;
 pub mod declare;
 pub mod engine_job;
