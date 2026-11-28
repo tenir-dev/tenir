@@ -764,7 +764,8 @@ The suite runs the keeper against a real kind cluster, through pull requests on 
 
 | Scenario | What it does with the packs |
 | --- | --- |
-| `build-from-empty` | Builds the platform from an empty cluster through merged pull requests alone, Argo CD, Agent Substrate, the worker pool and AX, and ends in a passing canary task. |
+| `build-from-empty` | Builds the platform from an empty cluster in the first build, one pull request for every install step of Argo CD, Agent Substrate, the worker pool and AX, and its end, with every step's evidence in one changelog entry, and ends in a passing canary task. |
+| `build-fails-midway` | The first build with the suite's fault pack among its components, whose check never passes: no later step is checked, and the build is undone whole, Argo CD kept, with one decision for ops. |
 | `upgrade` | Builds the platform with the AX pack of the previous Tenir release, kept under `suite/packs/previous/ax`, then upgrades AX to this release's commit through every step. |
 | `substrate-upgrade` | Runs every Agent Substrate upgrade step on a record that says the cluster is at an older release. Upstream has no release after `v1.0.0` yet, so no version really changes. |
 | `fault-step` | Installs the suite's fault pack, whose check never passes, and shows the step reverted and one decision for ops. |

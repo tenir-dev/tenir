@@ -63,7 +63,8 @@ pub fn tenir(args: &[&str]) -> anyhow::Result<String> {
 /// Builds an image from a directory, pushes it to the kind registry and
 /// gives it pinned by digest.
 pub fn image(name: &str, dir: &Path, build_args: &[String]) -> anyhow::Result<String> {
-    let tag = format!("localhost:5001/tenir/samples/{name}:suite");
+    let registry = crate::images::registry();
+    let tag = format!("{registry}/tenir/samples/{name}:suite");
     let mut args = vec!["build", "--quiet", "-t", &tag];
     for arg in build_args {
         args.push("--build-arg");
@@ -74,7 +75,7 @@ pub fn image(name: &str, dir: &Path, build_args: &[String]) -> anyhow::Result<St
     run("docker", &args)?;
     run("docker", &["push", "--quiet", &tag])?;
     let digest = run("crane", &["digest", &tag])?;
-    Ok(format!("localhost:5001/tenir/samples/{name}@{digest}"))
+    Ok(format!("{registry}/tenir/samples/{name}@{digest}"))
 }
 
 /// An image made from another with a Dockerfile's further lines.
@@ -268,9 +269,10 @@ impl<'c> Setup<'c> {
         let writer = cluster.keeper_writer(Scope::tenir()).await?;
         let mut settings = TrialSettings::new(tenir_image, "http://ax-server.ax-system.svc:8080");
         // The keeper runs on this machine and reads the registry at
-        // localhost:5001; its Jobs reach it as kind-registry.
+        // localhost:5001, or the port the run names; its Jobs reach it as
+        // kind-registry.
         settings.job_endpoints = vec![
-            "localhost:5001=http://kind-registry:5000"
+            format!("{}=http://kind-registry:5000", crate::images::registry())
                 .parse()
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
         ];
