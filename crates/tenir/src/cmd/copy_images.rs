@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde::Serialize;
@@ -44,31 +44,52 @@ pub struct CopyImages {
     pub json: bool,
 }
 
-#[derive(Debug, Serialize)]
+/// An image that could not be copied, and why.
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Failed {
-    image: String,
-    error: String,
+pub struct Failed {
+    pub image: String,
+    pub error: String,
 }
 
-#[derive(Debug, Serialize)]
+/// What a copy of the release did.
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Report {
-    images: Vec<Copied>,
-    failed: Vec<Failed>,
+pub struct Report {
+    pub images: Vec<Copied>,
+    pub failed: Vec<Failed>,
     /// Tenir's own image in the registry, pinned by digest, for `tenir
     /// install --image`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    tenir_image: Option<String>,
+    pub tenir_image: Option<String>,
+    /// The registries that refused an image for want of the person's
+    /// credentials for them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sign_in: Vec<String>,
+}
+
+/// How one image of the release ended, as it ends.
+#[derive(Debug)]
+pub enum Outcome<'a> {
+    Copied {
+        copied: &'a Copied,
+        took: Duration,
+    },
+    /// The error names the image.
+    Failed {
+        error: &'a CopyError,
+    },
 }
 
 /// The repository an image goes to: where the packs' tree pulls it from,
 /// without its tag and digest.
-fn repository(to: &str) -> anyhow::Result<String> {
-    Ok(ImageRef::parse(to)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .name()
-        .to_owned())
+fn repository(to: &str) -> Result<String, CopyError> {
+    ImageRef::parse(to)
+        .map(|image| image.name().to_owned())
+        .map_err(|reason| CopyError::Reference {
+            reference: to.to_owned(),
+            reason,
+        })
 }
 
 /// The registry an image is read from, by its reference.
@@ -85,84 +106,55 @@ fn size(bytes: u64) -> String {
     format!("{megabytes:.1} MB")
 }
 
-/// Exits with 0 when every image is in the registry, and 1 when any could
-/// not be copied.
-pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
-    let registry = RegistryPath::parse(args.to.trim_end_matches('/'))
-        .map_err(|e| anyhow::anyhow!("--to: {e}"))?;
+/// Copies every image this release runs into `registry`, Tenir's own first,
+/// with the credentials `credentials` gives for each registry, and tells
+/// `each` how each image ended. An image that fails does not stop the
+/// others.
+pub async fn copy_release(
+    registry: &RegistryPath,
+    credentials: &CredentialSource,
+    endpoints: &[Endpoint],
+    jobs: usize,
+    mut each: impl FnMut(Outcome<'_>),
+) -> anyhow::Result<Report> {
     let packs = super::packs()?;
-    let copies = mirror::release_copies(&packs, &registry);
-    if args.list {
-        for copy in &copies {
-            println!("{} {}", copy.from, copy.to);
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-    let credentials = args
-        .registry_config
-        .clone()
-        .map_or(CredentialSource::DockerConfig, CredentialSource::File);
     let tenir = mirror::tenir_image(&packs);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("starting the async runtime")?;
-    let mut report = Report {
-        images: Vec::new(),
-        failed: Vec::new(),
-        tenir_image: None,
-    };
-    // Registries that refused an image for want of credentials.
-    let mut sign_in: Vec<String> = Vec::new();
-    for wanted in &copies {
+    let mut report = Report::default();
+    for wanted in mirror::release_copies(&packs, registry) {
         let started = Instant::now();
-        let done = runtime.block_on(async {
-            let image = copy::pin(&wanted.from, &credentials, &args.endpoint).await?;
+        let done = async {
+            let image = copy::pin(&wanted.from, credentials, endpoints).await?;
             copy::copy(&ImageCopy {
                 image: &image,
-                to: &repository(&wanted.to).map_err(|e| copy::CopyError::Reference {
-                    reference: wanted.to.clone(),
-                    reason: e.to_string(),
-                })?,
-                credentials: &credentials,
-                endpoints: &args.endpoint,
-                jobs: args.jobs,
+                to: &repository(&wanted.to)?,
+                credentials,
+                endpoints,
+                jobs,
             })
             .await
-        });
+        }
+        .await;
         match done {
             Ok(copied) => {
-                if !args.json {
-                    if copied.already_there {
-                        println!("there    {}", copied.to);
-                    } else {
-                        println!(
-                            "copied   {}: {} of {} blobs, {}, in {:.1}s",
-                            copied.to,
-                            copied.copied,
-                            copied.blobs,
-                            size(copied.bytes_copied),
-                            started.elapsed().as_secs_f64()
-                        );
-                    }
-                }
+                each(Outcome::Copied {
+                    copied: &copied,
+                    took: started.elapsed(),
+                });
                 if tenir.as_deref() == Some(wanted.from.as_str()) {
                     report.tenir_image = Some(copied.to.clone());
                 }
                 report.images.push(copied);
             }
             Err(error) => {
-                if !args.json {
-                    println!("failed   {error}");
-                }
+                each(Outcome::Failed { error: &error });
                 if let CopyError::Unreadable {
                     access: Access::Denied { .. },
                     ..
                 } = &error
                 {
                     let host = host(&wanted.from);
-                    if !sign_in.contains(&host) {
-                        sign_in.push(host);
+                    if !report.sign_in.contains(&host) {
+                        report.sign_in.push(host);
                     }
                 }
                 report.failed.push(Failed {
@@ -172,20 +164,67 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
             }
         }
     }
+    Ok(report)
+}
+
+/// Exits with 0 when every image is in the registry, and 1 when any could
+/// not be copied.
+pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
+    let registry = RegistryPath::parse(args.to.trim_end_matches('/'))
+        .map_err(|e| anyhow::anyhow!("--to: {e}"))?;
+    if args.list {
+        for copy in mirror::release_copies(&super::packs()?, &registry) {
+            println!("{} {}", copy.from, copy.to);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let credentials = args
+        .registry_config
+        .clone()
+        .map_or(CredentialSource::DockerConfig, CredentialSource::File);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    let report = runtime.block_on(copy_release(
+        &registry,
+        &credentials,
+        &args.endpoint,
+        args.jobs,
+        |outcome| {
+            if args.json {
+                return;
+            }
+            match outcome {
+                Outcome::Copied { copied, .. } if copied.already_there => {
+                    println!("there    {}", copied.to);
+                }
+                Outcome::Copied { copied, took } => println!(
+                    "copied   {}: {} of {} blobs, {}, in {:.1}s",
+                    copied.to,
+                    copied.copied,
+                    copied.blobs,
+                    size(copied.bytes_copied),
+                    took.as_secs_f64()
+                ),
+                Outcome::Failed { error } => println!("failed   {error}"),
+            }
+        },
+    ))?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         let there = report.images.iter().filter(|c| c.already_there).count();
         println!(
             "{} images: {} copied, {there} there already, {} failed.",
-            copies.len(),
+            report.images.len() + report.failed.len(),
             report.images.len() - there,
             report.failed.len()
         );
         if let Some(image) = &report.tenir_image {
             println!("Tenir's own image is {image}: give it to tenir install --image.");
         }
-        for host in &sign_in {
+        for host in &report.sign_in {
             println!(
                 "{host} refused images without your credentials for it: sign in with `docker login {host}`, then run this again. What is copied already is left alone."
             );
