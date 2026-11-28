@@ -1397,3 +1397,72 @@ async fn a_revert_goes_back_to_where_the_change_began() {
         "and leaves what came after it"
     );
 }
+
+/// On GitHub an approval starts no run of the gate, so the verdict that a
+/// step of Tenir's waits on stands until something runs it. Once the step
+/// gains an approval, the keeper asks the gate to judge it again: once for
+/// the head and the approvals it sees, never while nobody has approved, and
+/// not again on the next ticks.
+#[tokio::test]
+async fn an_approval_on_a_waiting_step_asks_the_gate_to_run_once() {
+    let dir = TempDir::new().unwrap();
+    // The gate passes once ops' avery has approved, as the charter asks.
+    let host = LocalHost::create(
+        dir.path(),
+        &tree(),
+        "tenir[bot]",
+        identity(),
+        Box::new(|input| {
+            if input.approvals.iter().any(|a| a == "avery") {
+                Gate::Passed
+            } else {
+                Gate::Failed {
+                    summary: "Not every change is allowed yet".into(),
+                }
+            }
+        }),
+    )
+    .unwrap()
+    .judging_on_runs();
+    let keeper = keeper(host, None);
+    let opened = keeper.tick().await;
+    let Status::Opened { change, .. } = opened else {
+        panic!("{opened:?}");
+    };
+    let step = open_change(&keeper.host, change).await;
+    let runs = || keeper.host.gate_runs(&step.change).unwrap();
+
+    // Nobody has approved: the step waits, and the gate is not asked.
+    for _ in 0..3 {
+        let waiting = keeper.tick().await;
+        assert!(matches!(waiting, Status::Waiting { .. }), "{waiting:?}");
+    }
+    assert!(runs().is_empty());
+
+    // An approval that the gate does not count: one request, and no second
+    // one for the same head on the ticks after it.
+    keeper.host.approve(&step.change, "blake").unwrap();
+    for _ in 0..3 {
+        let waiting = keeper.tick().await;
+        assert!(matches!(waiting, Status::Waiting { .. }), "{waiting:?}");
+    }
+    assert_eq!(runs(), vec![step.head.clone()]);
+
+    // Ops approve. The approval alone leaves the verdict as it was.
+    keeper.host.approve(&step.change, "avery").unwrap();
+    assert!(matches!(
+        open_change(&keeper.host, change).await.gate,
+        Gate::Failed { .. }
+    ));
+    let asked = keeper.tick().await;
+    assert!(matches!(asked, Status::Waiting { .. }), "{asked:?}");
+    assert_eq!(runs(), vec![step.head.clone(), step.head.clone()]);
+
+    // The gate's new verdict passes the step, and the keeper merges it.
+    let merged = keeper.tick().await;
+    assert!(
+        matches!(merged, Status::Merged { change: c, .. } if c == change),
+        "{merged:?}"
+    );
+    assert_eq!(runs().len(), 2);
+}

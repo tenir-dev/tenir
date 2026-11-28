@@ -81,7 +81,7 @@ The gate is `tenir verify`, run by the workflow `.github/workflows/tenir-verify.
 - **With the release the record follows.** The gate judges with the newest of its workflow's own release and those that `platform/<cluster>/platform.yaml` names at the base and at the head. A pull request can move the gate forward, never back.
 - **Closed when in doubt.** A cluster the head cannot be rendered in makes every generated file the change touches a mismatch. A wrapped image the gate cannot read in the registry fails.
 
-The check passes when every change is allowed. Otherwise it fails with "Not every change is allowed yet", and its report names, change by change, the approvals still needed or the reason for a refusal; a pull request it cannot read fails too. An approval does not start a new run: run the workflow by hand, as [setting up the gate](guides/gate-setup.md) shows, or wait for its next scheduled run, at most six hours later.
+The check passes when every change is allowed. Otherwise it fails with "Not every change is allowed yet", and its report names, change by change, the approvals still needed or the reason for a refusal; a pull request it cannot read fails too. An approval does not start a new run. When a pull request of Tenir's gains one, the keeper asks for a run, once for each head and set of approvals; asking changes nothing that the run judges. Any other pull request is judged again when it moves, when the default branch moves, when someone runs the workflow by hand, as [setting up the gate](guides/gate-setup.md#running-the-gate-again-after-an-approval) shows, or at its next scheduled run, at most six hours later.
 
 ### The rules, by what a pull request touches
 
