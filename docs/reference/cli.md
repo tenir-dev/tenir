@@ -617,7 +617,7 @@ This is the mode the agent's Deployment runs, which the `tenir` pack renders onc
 | `--url <URL>` | The model's endpoint. For Anthropic, empty means Anthropic's own. Env: `TENIR_ENGINE_URL`. |
 | `--model <MODEL>` | The model. Env: `TENIR_ENGINE_MODEL`. Default: `claude-haiku-5-5`. |
 | `--provider <PROVIDER>` | `anthropic`, or `openai` for any endpoint that speaks OpenAI's API. Env: `TENIR_ENGINE_PROVIDER`. Default: `anthropic`. |
-| `--turns <TURNS>` | The most turns of the model for one answer. Default: `12`. |
+| `--turns <TURNS>` | The most turns of the model for one answer. The last offers no tool, so that the model answers from what it read. Default: `12`. |
 | `--tokens <TOKENS>` | The most tokens the model writes in one turn. Default: `4000`. |
 | `--seconds <SECONDS>` | The most seconds one answer takes. Default: `180`. |
 

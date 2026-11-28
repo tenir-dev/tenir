@@ -222,6 +222,25 @@ async fn merges_only_when_the_gate_passed() {
 }
 
 #[tokio::test]
+async fn closes_a_change_without_a_merge() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let Some(host) = github(&server, &dir).await else {
+        return;
+    };
+    Mock::given(method("PATCH"))
+        .and(path(format!("{REPO}/pulls/3")))
+        .and(header("authorization", "Bearer ghs_test"))
+        .and(body_partial_json(json!({ "state": "closed" })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "number": 3, "state": "closed" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    host.close_change(&three()).await.unwrap();
+}
+
+#[tokio::test]
 async fn opens_a_change_from_a_pushed_branch_comments_and_runs_the_gate() {
     let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
     let Some(host) = github(&server, &dir).await else {

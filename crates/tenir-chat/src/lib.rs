@@ -13,6 +13,6 @@ pub mod listing;
 pub mod matter;
 pub mod words;
 
-pub use answer::{Answer, Line, Question, Request, Said};
+pub use answer::{Answer, CharterPart, Line, Question, Request, Said};
 pub use listing::{Listing, WorkloadLine};
 pub use matter::{Asked, Choice, Ended, Given, Matter, MatterKind, Outcome, Waiting};

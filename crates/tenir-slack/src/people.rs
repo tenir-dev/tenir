@@ -224,7 +224,14 @@ pub(crate) fn what(request: &Request) -> String {
         Request::Hold => "hold Tenir".into(),
         Request::Release => "release Tenir's hold".into(),
         Request::Run { workload } => format!("start a run of {workload}"),
-        Request::Amend { what, .. } => format!("change {what}"),
+        Request::Amend {
+            part,
+            team,
+            workload,
+        } => format!(
+            "change {}",
+            tenir_chat::words::charter_part(*part, team.as_deref(), workload.as_deref())
+        ),
     }
 }
 
