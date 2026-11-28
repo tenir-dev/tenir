@@ -802,7 +802,7 @@ When the charter names a registry, the cluster pulls every image the platform ru
 
 An index goes whole, with every manifest it lists, so that it keeps its digest. Each manifest's digest is checked as it is read, and each blob's as it streams; the blobs go first, a few at once, then each manifest, then the index. An image that is there already is left alone, so a second run copies nothing. An index that lists another index is refused. Tenir's own image is named by its release's tag: its digest is read once, the image is copied under it, and the last line names it for `tenir install --image`.
 
-The credentials are your Docker configuration's, for each registry, as `docker pull` and `docker push` use them. It exits with status 1 when any image could not be copied, after trying the others.
+The credentials are your Docker configuration's, for each registry, as `docker pull` and `docker push` use them; when a registry refuses an image for want of them, the last lines name the `docker login` to run. A read that a registry throttles, as ECR Public and Docker Hub do to anonymous clients, is made again after a wait of 1, 2, 4 and then 8 seconds. It exits with status 1 when any image could not be copied, after trying the others.
 
 | Flag | Meaning |
 | --- | --- |

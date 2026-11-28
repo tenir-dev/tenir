@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use anyhow::Context;
 use serde::Serialize;
-use tenir_oci::copy::{self, Copied, ImageCopy};
-use tenir_oci::registry::CredentialSource;
+use tenir_oci::copy::{self, Copied, CopyError, ImageCopy};
+use tenir_oci::registry::{Access, CredentialSource};
 use tenir_oci::wrap::Endpoint;
 use tenir_packs::mirror;
 use tenir_record::values::{ImageRef, RegistryPath};
@@ -71,6 +71,14 @@ fn repository(to: &str) -> anyhow::Result<String> {
         .to_owned())
 }
 
+/// The registry an image is read from, by its reference.
+fn host(image: &str) -> String {
+    match image.split_once('/') {
+        Some((first, _)) if first.contains(['.', ':']) || first == "localhost" => first.to_owned(),
+        _ => "docker.io".to_owned(),
+    }
+}
+
 /// A size in bytes, for a person.
 fn size(bytes: u64) -> String {
     let megabytes = bytes as f64 / 1_000_000.0;
@@ -104,6 +112,8 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
         failed: Vec::new(),
         tenir_image: None,
     };
+    // Registries that refused an image for want of credentials.
+    let mut sign_in: Vec<String> = Vec::new();
     for wanted in &copies {
         let started = Instant::now();
         let done = runtime.block_on(async {
@@ -143,7 +153,17 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
             }
             Err(error) => {
                 if !args.json {
-                    println!("failed   {}: {error}", wanted.from);
+                    println!("failed   {error}");
+                }
+                if let CopyError::Unreadable {
+                    access: Access::Denied { .. },
+                    ..
+                } = &error
+                {
+                    let host = host(&wanted.from);
+                    if !sign_in.contains(&host) {
+                        sign_in.push(host);
+                    }
                 }
                 report.failed.push(Failed {
                     image: wanted.from.clone(),
@@ -165,10 +185,28 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
         if let Some(image) = &report.tenir_image {
             println!("Tenir's own image is {image}: give it to tenir install --image.");
         }
+        for host in &sign_in {
+            println!(
+                "{host} refused images without your credentials for it: sign in with `docker login {host}`, then run this again. What is copied already is left alone."
+            );
+        }
     }
     Ok(if report.failed.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host;
+
+    #[test]
+    fn an_image_s_registry_is_its_first_name_or_docker_hub() {
+        assert_eq!(host("ghcr.io/tenir-dev/tenir:0.6.2"), "ghcr.io");
+        assert_eq!(host("localhost:5001/acme/tenir@sha256:0"), "localhost:5001");
+        assert_eq!(host("rustfs/rustfs:1.0.3@sha256:0"), "docker.io");
+        assert_eq!(host("postgres:18-alpine@sha256:0"), "docker.io");
+    }
 }

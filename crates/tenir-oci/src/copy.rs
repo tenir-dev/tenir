@@ -11,10 +11,15 @@
 //! An image that is there already is left alone, and a blob that is there
 //! already is not copied again, so a second copy copies nothing. Blobs
 //! stream from one registry to the other a few at once, in chunks: memory
-//! holds a few chunks, not the image.
+//! holds a few chunks, not the image. A read that the source registry
+//! throttles, as public registries do to anonymous clients, is made again
+//! after a wait.
+
+use std::future::Future;
+use std::time::Duration;
 
 use futures::{Stream, StreamExt, TryStreamExt};
-use oci_client::errors::{DigestError, OciDistributionError};
+use oci_client::errors::{DigestError, OciDistributionError, OciErrorCode};
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference, RegistryOperation};
 use serde::{Deserialize, Serialize};
@@ -29,6 +34,44 @@ pub const CHUNK: usize = 4 * 1024 * 1024;
 
 /// Blobs copied at once, unless the caller says otherwise.
 pub const JOBS: usize = 4;
+
+/// How many times a read that the registry throttles is made, and the wait
+/// before the second; each wait after it is twice the one before.
+const TRIES: u32 = 5;
+const FIRST_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether the registry said that it is answering too many requests, as
+/// ECR Public and Docker Hub do to anonymous clients.
+fn throttled(error: &OciDistributionError) -> bool {
+    match error {
+        OciDistributionError::ServerError { code: 429, .. } => true,
+        OciDistributionError::RegistryError { envelope, .. } => envelope.errors.iter().any(|e| {
+            matches!(e.code, OciErrorCode::Toomanyrequests)
+                || e.message.to_ascii_lowercase().contains("rate exceeded")
+        }),
+        _ => false,
+    }
+}
+
+/// `call`, made again after a wait while the registry throttles it.
+async fn patiently<T, F, R>(mut call: F) -> Result<T, OciDistributionError>
+where
+    F: FnMut() -> R,
+    R: Future<Output = Result<T, OciDistributionError>>,
+{
+    let mut wait = FIRST_WAIT;
+    let mut tries = 1;
+    loop {
+        match call().await {
+            Err(error) if throttled(&error) && tries < TRIES => {
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+                tries += 1;
+            }
+            done => return done,
+        }
+    }
+}
 
 /// What to copy, and where.
 #[derive(Debug, Clone)]
@@ -135,8 +178,7 @@ pub async fn pin(
         return Ok(image.to_owned());
     }
     let (client, auth, at) = open(&name, credentials, endpoints)?;
-    let (bytes, _) = client
-        .pull_manifest_raw(&at, &auth, wrap::ACCEPTED)
+    let (bytes, _) = patiently(|| client.pull_manifest_raw(&at, &auth, wrap::ACCEPTED))
         .await
         .map_err(|error| CopyError::Unreadable {
             reference: image.to_owned(),
@@ -209,12 +251,8 @@ async fn read(
     digest: &str,
     image: &str,
 ) -> Result<Manifest, CopyError> {
-    let (bytes, _) = client
-        .pull_manifest_raw(
-            &at.clone_with_digest(digest.to_owned()),
-            auth,
-            wrap::ACCEPTED,
-        )
+    let at = at.clone_with_digest(digest.to_owned());
+    let (bytes, _) = patiently(|| client.pull_manifest_raw(&at, auth, wrap::ACCEPTED))
         .await
         .map_err(|error| match error {
             // oci-client checks a manifest read by digest too.
@@ -431,8 +469,7 @@ async fn copy_blob(ends: Ends<'_>, digest: &str, size: u64) -> Result<Option<u64
     {
         return Ok(None);
     }
-    let stream = source_client
-        .pull_blob_stream(source, digest)
+    let stream = patiently(|| source_client.pull_blob_stream(source, digest))
         .await
         .map_err(|error| CopyError::Unreadable {
             reference: ends.image.to_owned(),
@@ -521,6 +558,58 @@ mod tests {
     async fn an_exact_multiple_ends_without_an_empty_piece() {
         assert_eq!(rechunked(&[4, 4, 8], 8).await.0, vec![8, 8]);
         assert_eq!(rechunked(&[], 8).await.0, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_registry_that_answers_too_many_requests_is_waited_for() {
+        let envelope = |code: &str, message: &str| OciDistributionError::RegistryError {
+            envelope: serde_json::from_value(serde_json::json!({
+                "errors": [{ "code": code, "message": message }]
+            }))
+            .expect("an envelope"),
+            url: "https://public.ecr.aws/v2/x/manifests/sha256:0".to_owned(),
+        };
+        assert!(throttled(&envelope("TOOMANYREQUESTS", "Rate exceeded")));
+        assert!(throttled(&envelope("THROTTLED", "Rate exceeded")));
+        assert!(throttled(&OciDistributionError::ServerError {
+            code: 429,
+            url: String::new(),
+            message: String::new(),
+        }));
+        assert!(!throttled(&envelope(
+            "DENIED",
+            "requested access to the resource is denied"
+        )));
+        assert!(!throttled(&OciDistributionError::ServerError {
+            code: 404,
+            url: String::new(),
+            message: String::new(),
+        }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_throttled_read_is_made_again_and_then_given_up() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = AtomicU32::new(0);
+        let throttle = || OciDistributionError::ServerError {
+            code: 429,
+            url: String::new(),
+            message: String::new(),
+        };
+        let done: Result<u32, _> = patiently(|| async {
+            let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if n < 3 { Err(throttle()) } else { Ok(n) }
+        })
+        .await;
+        assert_eq!(done.expect("the third call"), 3);
+        calls.store(0, Ordering::Relaxed);
+        let given_up: Result<u32, _> = patiently(|| async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(throttle())
+        })
+        .await;
+        assert!(given_up.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), TRIES);
     }
 
     #[tokio::test]
