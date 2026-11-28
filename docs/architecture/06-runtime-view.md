@@ -36,12 +36,12 @@ The first accepted workload needs Agent Substrate, a worker pool and AX, and Arg
 5. The keeper runs the step's checks and any action the step names, such as waiting for runs to end or wrapping images again, and records each check with its evidence in the changelog entry.
 6. If every check passed, the keeper opens the next step, or the pull request that closes the change with the outcome `done`. If one failed, it undoes the step, as [below](#how-a-failed-step-is-undone).
 
-An approval starts no run of the gate, so after ops approve, someone runs the gate's workflow by hand, or it runs on its six-hourly schedule.
+An approval starts no run of the gate, so once ops approve, the keeper asks the gate's workflow to judge the pull request again.
 
 ```mermaid
 sequenceDiagram
   accTitle: A platform need
-  accDescr: The keeper plans a missing component and opens its first step as a pull request on the record repository. The gate judges it and posts tenir/verify; when the step's class asks ops, an ops member approves and runs the gate again. The keeper merges once the gate has passed. Argo CD reads main and applies system/. The keeper waits until Argo CD's application tenir-system is synced and healthy, at most 30 minutes after the pull request merged, runs the step's action and checks, records them in the changelog entry, and opens the next step or the done pull request.
+  accDescr: The keeper plans a missing component and opens its first step as a pull request on the record repository. The gate judges it and posts tenir/verify; when the step's class asks ops, an ops member approves, and the keeper asks the gate to run again. The keeper merges once the gate has passed. Argo CD reads main and applies system/. The keeper waits until Argo CD's application tenir-system is synced and healthy, at most 30 minutes after the pull request merged, runs the step's action and checks, records them in the changelog entry, and opens the next step or the done pull request.
   autonumber
   actor O as ops
   participant K as keeper
@@ -54,7 +54,7 @@ sequenceDiagram
   G->>R: tenir/verify, passed or naming who must approve
   opt the step's class is ask, or its undo is none
     O->>R: approve
-    O->>G: run the gate again
+    K->>G: run the gate again
     G->>R: tenir/verify passed
   end
   K->>R: merge, once tenir/verify has passed
@@ -174,7 +174,7 @@ sequenceDiagram
 
 The gate is a workflow that `tenir init` writes into the record repository, `.github/workflows/tenir-verify.yml`, and that ops own. It runs on `pull_request_target`, so it always runs the default branch's copy of the workflow, never the pull request's.
 
-1. GitHub runs the workflow when a pull request opens, moves, reopens, becomes ready for review or changes its base, when `main` moves, every six hours, and by hand.
+1. GitHub runs the workflow when a pull request opens, moves, reopens, becomes ready for review or changes its base, when `main` moves, every six hours, by hand, and when the keeper asks: once one of Tenir's pull requests gains an approval, since an approval starts no run.
 2. The workflow gets a token as the `tenir-verify` app, from the key in the environment `tenir-verify`, which only the default branch may use.
 3. With Tenir's image at the workflow's own release, it fetches the pull request's base and head, and the commit each change under way began from, which `tenir starts` names.
 4. `tenir follows` names the release to judge with: the newest of the workflow's own and those that `platform.yaml` names at the base and the head. The workflow pulls that release's image.
@@ -195,7 +195,7 @@ sequenceDiagram
   participant V as tenir verify
   participant REG as registry
   participant K as keeper
-  GH->>WF: run on a pull request, on main moving, every six hours, or by hand
+  GH->>WF: run on a pull request, on main moving, every six hours, by hand, or as the keeper asks after an approval
   WF->>GH: a token as the tenir-verify app
   WF->>REG: pull Tenir's image at the workflow's own release
   WF->>GH: fetch the base, the head, and the commits tenir starts names
