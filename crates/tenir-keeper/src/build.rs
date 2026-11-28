@@ -45,6 +45,9 @@ struct BuildStep<'p> {
     pack: &'p Pack,
     step: &'p Step,
     objects: Vec<ObjectRef>,
+    /// Its sync wave: Argo CD applies a later wave only once this one's
+    /// objects are healthy.
+    wave: u32,
 }
 
 /// What the keeper holds of a step that passed its checks, until the pull
@@ -615,6 +618,20 @@ where
             .objects_applied(&self.app, &head.0, &everything)
             .await
             .map_err(|e| Error::Engine(e.to_string()))?;
+        // Whether Argo CD is past a wave: its operation at main's head has
+        // applied an object of a later one, which it does only once every
+        // object of the earlier waves is healthy, or it has ended in
+        // success with the application healthy. Argo CD keeps no object's
+        // health in the Application, so this stands for it.
+        let past_wave = |wave: u32| {
+            read.finished
+                || read.applied_now.iter().any(|applied| {
+                    steps
+                        .iter()
+                        .filter(|s| s.wave > wave)
+                        .any(|s| s.objects.iter().any(|o| o.is(applied)))
+                })
+        };
         // A step's time to be applied runs from the later of the build's
         // merge and the previous step's pass.
         let mut since = match branch::branch(&self.host, &format!("{prefix}{id}")).await? {
@@ -701,14 +718,41 @@ where
                     .undo_build(record, platform, build, entry, &steps, index, checks, head)
                     .await;
             }
+            if !past_wave(step.wave) {
+                let checked = now();
+                if !past(since, self.apply_within, checked) {
+                    return Ok(Status::Applying {
+                        revision: head.0.clone(),
+                        why: format!(
+                            "{}: Argo CD has not finished the step's wave {} yet",
+                            step.id, step.wave
+                        ),
+                    });
+                }
+                let checks = vec![CheckRecord {
+                    name: "applied".into(),
+                    result: CheckResult::Failed,
+                    at: checked,
+                    evidence: format!(
+                        "Argo CD did not finish the step's wave {} at {} within {}m of {since}",
+                        step.wave,
+                        head.0,
+                        self.apply_within.as_secs() / 60
+                    ),
+                }];
+                return self
+                    .undo_build(record, platform, build, entry, &steps, index, checks, head)
+                    .await;
+            }
             let mut checks = vec![CheckRecord {
                 name: "applied".into(),
                 result: CheckResult::Passed,
                 at: now(),
                 evidence: format!(
-                    "Argo CD applied the step's {} objects at {}: synced",
+                    "Argo CD applied the step's {} objects at {}, and went past their wave {}: synced",
                     step.objects.len(),
-                    head.0
+                    head.0,
+                    step.wave
                 ),
             }];
             checks.extend(
@@ -759,10 +803,8 @@ where
             };
             for step in &pack.steps.install {
                 let id = step_id(&component.name, &step.id);
-                let objects = step_objects(tree, &self.cluster, &component.name, step)
-                    .iter()
-                    .map(object_ref)
-                    .collect();
+                let rendered = step_objects(tree, &self.cluster, &component.name, step);
+                let wave = rendered.iter().filter_map(|o| o.wave).max().unwrap_or(0);
                 by_id.insert(
                     id.clone(),
                     BuildStep {
@@ -770,7 +812,8 @@ where
                         component: component.clone(),
                         pack,
                         step,
-                        objects,
+                        objects: rendered.iter().map(object_ref).collect(),
+                        wave,
                     },
                 );
             }

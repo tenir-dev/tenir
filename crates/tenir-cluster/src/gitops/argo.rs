@@ -81,9 +81,11 @@ fn cause(message: &str) -> Option<ObjectRef> {
 
 /// Reads `objects` in an Application's status. Argo CD keeps each object's
 /// health in its application tree, not in the Application: so an object is
-/// applied once the status, compared at `revision`, lists it as synced. A
-/// failed object is one the last operation's result names as failed, or the
-/// one the application's degraded health names as its cause.
+/// applied once the status, compared at `revision`, lists it as synced, and
+/// its wave is done once the operation at `revision` has applied an object
+/// of a later wave, or has ended in success with the application healthy.
+/// A failed object is one the last operation's result names as failed, or
+/// the one the application's degraded health names as its cause.
 pub fn objects_from_status(
     application: &Value,
     revision: &str,
@@ -128,12 +130,14 @@ pub fn objects_from_status(
             .to_owned()
     });
     let mut named_failed: Vec<(ObjectRef, String)> = Vec::new();
+    let mut applied_now = Vec::new();
     if at_revision {
         for result in operation["syncResult"]["resources"]
             .as_array()
             .into_iter()
             .flatten()
         {
+            applied_now.push(named(result));
             let failed = matches!(result["hookPhase"].as_str(), Some("Failed" | "Error"))
                 || result["status"].as_str() == Some("SyncFailed");
             if failed {
@@ -158,10 +162,15 @@ pub fn objects_from_status(
                 .map(|(_, why)| (wanted.clone(), why.clone()))
         })
         .collect();
+    let finished = at_revision
+        && operation["phase"].as_str() == Some("Succeeded")
+        && status["health"]["status"].as_str() == Some("Healthy");
     ObjectsApplied {
         unsynced,
         failed,
         operation_failed,
+        applied_now,
+        finished,
     }
 }
 
@@ -307,6 +316,35 @@ mod tests {
         assert_eq!(
             read.operation_failed.as_deref(),
             Some("one or more synchronization tasks completed unsuccessfully")
+        );
+        assert_eq!(read.applied_now, [install_ref(), policy_ref()]);
+        assert!(!read.finished);
+    }
+
+    fn install_ref() -> ObjectRef {
+        object("batch", "Job", "tenir-install", "agent-substrate-install")
+    }
+
+    fn policy_ref() -> ObjectRef {
+        object(
+            "batch",
+            "Job",
+            "tenir-install",
+            "agent-substrate-access-policy",
+        )
+    }
+
+    #[test]
+    fn a_sync_that_ended_healthy_is_finished_and_one_that_runs_is_not() {
+        let mut app = failed_build();
+        app["status"]["operationState"]["phase"] = json!("Succeeded");
+        app["status"]["health"] = json!({ "status": "Healthy" });
+        assert!(objects_from_status(&app, REVISION, &[]).finished);
+        app["status"]["operationState"]["phase"] = json!("Running");
+        let running = objects_from_status(&app, REVISION, &[]);
+        assert!(!running.finished && running.operation_failed.is_none());
+        assert!(
+            !objects_from_status(&app, "0000000000000000000000000000000000000000", &[]).finished
         );
     }
 

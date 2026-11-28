@@ -86,12 +86,21 @@ impl GitOpsEngine for FailsAtAccessPolicy {
             operation_failed: Some(
                 "one or more synchronization tasks completed unsuccessfully".into(),
             ),
+            applied_now: objects
+                .iter()
+                .filter(|o| {
+                    !(later.contains(&o.namespace.as_str())
+                        || (o.kind == "Namespace" && later.contains(&o.name.as_str())))
+                })
+                .cloned()
+                .collect(),
+            finished: false,
         })
     }
 }
 
-/// Argo CD has applied the build's first waves, not yet Tenir's, the worker
-/// pool's or AX's objects.
+/// Argo CD has applied every wave but Tenir's objects in tenir-system, as
+/// if their wave were still under way.
 struct AppliesTheFirstWaves;
 
 impl GitOpsEngine for AppliesTheFirstWaves {
@@ -113,15 +122,48 @@ impl GitOpsEngine for AppliesTheFirstWaves {
         _: &str,
         objects: &[ObjectRef],
     ) -> Result<ObjectsApplied, tenir_cluster::Error> {
-        let later = ["tenir-system", "tenir-workers", "ax-system"];
+        let tenir = |o: &&ObjectRef| o.namespace == "tenir-system";
         Ok(ObjectsApplied {
             unsynced: objects
                 .iter()
-                .filter(|o| {
-                    later.contains(&o.namespace.as_str())
-                        || (o.kind == "Namespace" && later.contains(&o.name.as_str()))
-                })
+                .filter(tenir)
                 .map(|o| (o.clone(), "OutOfSync".to_owned()))
+                .collect(),
+            applied_now: objects.iter().filter(|o| !tenir(o)).cloned().collect(),
+            ..ObjectsApplied::default()
+        })
+    }
+}
+
+/// Argo CD has applied every object, and its operation is at wave 1: it
+/// has applied Argo CD's projects and applications, and nothing of a later
+/// wave yet.
+struct AtWaveOne;
+
+impl GitOpsEngine for AtWaveOne {
+    async fn applied(&self, _: &AppRef, revision: &str) -> Result<Applied, tenir_cluster::Error> {
+        AppliesNothing
+            .applied(
+                &AppRef {
+                    namespace: String::new(),
+                    name: String::new(),
+                },
+                revision,
+            )
+            .await
+    }
+
+    async fn objects_applied(
+        &self,
+        _: &AppRef,
+        _: &str,
+        objects: &[ObjectRef],
+    ) -> Result<ObjectsApplied, tenir_cluster::Error> {
+        Ok(ObjectsApplied {
+            applied_now: objects
+                .iter()
+                .filter(|o| o.kind == "AppProject" || o.kind == "Application")
+                .cloned()
                 .collect(),
             ..ObjectsApplied::default()
         })
@@ -722,6 +764,35 @@ async fn a_step_waits_for_its_objects_and_fails_when_its_time_is_up() {
             .starts_with("Argo CD did not apply the step's "),
         "{}",
         entry.steps[0].checks[0].evidence
+    );
+}
+
+/// A step's objects are synced as soon as Argo CD has created them, a Job
+/// while it runs. So a step is checked once Argo CD is past its wave, as
+/// Argo CD moves on only once a wave's objects are healthy: here wave 0's
+/// step is checked, and wave 1's waits.
+#[tokio::test]
+async fn a_step_is_checked_once_argo_cd_is_past_its_wave() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &empty(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let (_, ops) = webhook().await;
+    let checks = Checks::default();
+    let keeper = keeper(host, AtWaveOne, &checks, &ops);
+    let seen = ticks(&keeper, 4).await;
+    assert!(
+        matches!(
+            seen.last(),
+            Some(Status::Applying { why, .. })
+                if why == "argo-cd-applications: Argo CD has not finished the step's wave 1 yet"
+        ),
+        "{seen:#?}"
+    );
+    let checked = checks.checked.lock().unwrap().clone();
+    assert_eq!(
+        checked.keys().collect::<Vec<_>>(),
+        ["argo-cd/argo-cd"],
+        "{checked:?}"
     );
 }
 

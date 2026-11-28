@@ -84,6 +84,14 @@ pub struct ObjectsApplied {
     pub failed: Vec<(ObjectRef, String)>,
     /// The engine's operation at the revision ended in failure, in its words.
     pub operation_failed: Option<String>,
+    /// Each object the engine's operation at the revision has applied so
+    /// far, of all the application's: the engine applies a wave once every
+    /// earlier wave's objects are healthy, so one of a later wave says that
+    /// an earlier wave is done.
+    pub applied_now: Vec<ObjectRef>,
+    /// The engine's operation at the revision ended in success and the
+    /// application is healthy: every wave is done, the last one too.
+    pub finished: bool,
 }
 
 pub trait GitOpsEngine: Sync {
@@ -97,7 +105,8 @@ pub trait GitOpsEngine: Sync {
 
     /// What the engine reports for `objects` of `app` against `revision`.
     /// Without a reading of each object, the whole application stands for
-    /// each: all applied once it is synced and healthy, none before.
+    /// each: all applied, and every wave done, once it is synced and
+    /// healthy; none before.
     fn objects_applied(
         &self,
         app: &AppRef,
@@ -107,7 +116,10 @@ pub trait GitOpsEngine: Sync {
         async move {
             let applied = self.applied(app, revision).await?;
             if applied.synced && applied.healthy {
-                return Ok(ObjectsApplied::default());
+                return Ok(ObjectsApplied {
+                    finished: true,
+                    ..ObjectsApplied::default()
+                });
             }
             let why = applied.message.unwrap_or_else(|| "not applied yet".into());
             Ok(ObjectsApplied {
