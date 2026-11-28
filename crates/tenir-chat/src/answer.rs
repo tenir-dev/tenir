@@ -98,16 +98,42 @@ pub enum Request {
     Release,
     /// Change the charter: a team's reach, share or people, the authority,
     /// or the channels Tenir lives in. Tenir cannot, whoever asks: code
-    /// refuses it, and says who can.
+    /// refuses it in its own words, from the part and the team, and says
+    /// who can.
     Amend {
-        /// What the person wants changed, in a few words, such as
-        /// "growth's reach".
-        what: String,
+        /// The part of the charter the person wants changed.
+        #[serde(default)]
+        part: CharterPart,
+        /// The team whose reach, share or people it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        team: Option<String>,
         /// The workload it is for, as `<team>/<name>`, when there is one:
         /// the way to its open decision.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workload: Option<String>,
     },
+}
+
+/// A part of the charter, as a request to change it names it. The model
+/// picks one; code says it in its own words.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CharterPart {
+    /// What a team's workloads may reach.
+    Reach,
+    /// A team's share of the cluster.
+    Share,
+    /// A team's people.
+    People,
+    /// What Tenir may do alone, must ask for, or must never do.
+    Authority,
+    /// The channels Tenir lives in.
+    Channels,
+    /// Another part, or the charter as a whole. A part code does not know
+    /// reads as this one.
+    #[default]
+    #[serde(other)]
+    Charter,
 }
 
 impl Answer {
@@ -198,29 +224,36 @@ mod tests {
     }
 
     #[test]
-    fn a_change_to_the_charter_is_named_but_needs_nobody_s_name() {
+    fn a_change_to_the_charter_is_named_by_its_part_but_needs_nobody_s_name() {
         let amend: Request = serde_json::from_value(json!({
-            "kind": "amend", "what": "growth's reach", "workload": "growth/nosy",
+            "kind": "amend", "part": "reach", "team": "growth", "workload": "growth/nosy",
         }))
         .unwrap();
         assert_eq!(
             amend,
             Request::Amend {
-                what: "growth's reach".into(),
+                part: CharterPart::Reach,
+                team: Some("growth".into()),
                 workload: Some("growth/nosy".into()),
             }
         );
         // Nobody's name makes it Tenir's to do.
         assert!(!amend.needs_a_person());
-        let bare: Request =
-            serde_json::from_value(json!({ "kind": "amend", "what": "the charter" })).unwrap();
-        assert_eq!(
-            bare,
-            Request::Amend {
-                what: "the charter".into(),
-                workload: None,
-            }
-        );
+        // The model's own words for it are not kept, and a part code does
+        // not know, or none, is the charter as a whole.
+        for asked in [
+            json!({ "kind": "amend", "what": "add example.com to nosy's reach" }),
+            json!({ "kind": "amend", "part": "allocation" }),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<Request>(asked).unwrap(),
+                Request::Amend {
+                    part: CharterPart::Charter,
+                    team: None,
+                    workload: None,
+                }
+            );
+        }
     }
 
     #[test]
