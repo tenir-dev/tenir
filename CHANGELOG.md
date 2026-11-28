@@ -7,6 +7,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 ### Added
 
 - One line installs the `tenir` command line: `curl -fsSL https://dl.tenir.dev/install.sh | bash`, which runs `scripts/install.sh`. It installs the newest release, or the one `TENIR_VERSION` names, on Linux on amd64 or arm64 and on macOS on arm64, and refuses any other machine in one line. It checks the archive against the release's `SHA256SUMS` and installs nothing when they differ, puts `tenir` into `/usr/local/bin` when it may write there and into `~/.local/bin` otherwise, and asks nothing. The release workflow copies each release, with the script, to the store behind `dl.tenir.dev`; while the store's key is not set, it says so and copies nothing. [Releasing](docs/contributing/releasing.md#dltenirdev) says what the store needs.
+- `tenir install --apply --context <context>` applies the bootstrap manifests itself, with the credentials of that context of your kubeconfig, where the quickstart had two `kubectl apply --server-side --force-conflicts` and a `kubectl wait` between them. It applies server-side as the field manager `tenir`, namespaces and resource definitions first, and the rest once every definition is `Established`. A Secret that is on the cluster already is left as it is, so applying again never puts a placeholder back over a credential, and a second run changes nothing. The keeper's rights are as before.
 
 ### Fixed
 

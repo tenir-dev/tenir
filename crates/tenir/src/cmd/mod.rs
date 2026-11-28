@@ -3,6 +3,7 @@
 
 pub mod accept;
 pub mod agent;
+pub mod apply;
 pub mod console;
 pub mod decide;
 pub mod declare;
