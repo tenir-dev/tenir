@@ -71,6 +71,14 @@ fn on_a_cluster_without_a_gitops_engine() {
         "applications come last, before the placeholders"
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("Apply this twice"));
+    // Argo CD looks at the record as often from its first start as the
+    // record's own render says.
+    let settings = &objects
+        .iter()
+        .find(|o| o["kind"] == "ConfigMap" && o["metadata"]["name"] == "argocd-cm")
+        .expect("Argo CD's settings")["data"];
+    assert_eq!(settings["timeout.reconciliation"], "30s");
+    assert_eq!(settings["timeout.reconciliation.jitter"], "10s");
 }
 
 /// The keeper is what installs Agent Substrate, so the keeper's pod that
