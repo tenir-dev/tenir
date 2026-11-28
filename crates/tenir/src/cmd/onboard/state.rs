@@ -34,6 +34,31 @@ pub struct State {
     pub done: BTreeMap<String, Done>,
     #[serde(default, skip_serializing_if = "Apps::is_empty")]
     pub apps: Apps,
+    /// The kind cluster and registry the step `kind-cluster` made or found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<super::kind::Made>,
+    /// When the person agreed to the changes onboarding asks about first.
+    #[serde(default, skip_serializing_if = "Agreed::is_empty")]
+    pub agreed: Agreed,
+}
+
+/// The person's word before the first change on each side, given once:
+/// at a prompt, or with `--yes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Agreed {
+    /// To create the kind cluster and its registry, and to apply to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<jiff::Timestamp>,
+    /// To create the record repository and set up the gate on GitHub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<jiff::Timestamp>,
+}
+
+impl Agreed {
+    fn is_empty(&self) -> bool {
+        self.cluster.is_none() && self.github.is_none()
+    }
 }
 
 /// What the person chose, or took as the default.
@@ -109,6 +134,8 @@ impl State {
             chosen: Choices::default(),
             done: BTreeMap::new(),
             apps: Apps::default(),
+            kind: None,
+            agreed: Agreed::default(),
         }
     }
 
@@ -154,6 +181,13 @@ impl Store {
 
     pub fn path(&self, cluster: &str) -> PathBuf {
         self.dir.join(format!("{cluster}.json"))
+    }
+
+    /// Tenir's own tools, such as its pinned kind, beside `login.json`.
+    pub fn tools(&self) -> PathBuf {
+        self.dir
+            .parent()
+            .map_or_else(|| self.dir.join("tools"), |parent| parent.join("tools"))
     }
 
     /// The folder beside the state where its keys' files go.

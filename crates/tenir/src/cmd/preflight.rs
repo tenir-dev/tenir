@@ -137,14 +137,21 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
         (None, Some(context)) => Reader::from_default_kubeconfig(Some(context)).await?,
         (None, None) => Reader::infer().await?,
     };
-    collect(&reader, args.registry.as_deref(), args.push).await
+    collect(
+        &reader,
+        args.registry.as_deref(),
+        CredentialSource::DockerConfig,
+        args.push,
+    )
+    .await
 }
 
 /// What a cluster offers, read through `reader`, and the registry path's
-/// answers when one is given.
+/// answers when one is given, with the credentials of `credentials`.
 pub(crate) async fn collect(
     reader: &Reader,
     registry: Option<&str>,
+    credentials: CredentialSource,
     push: bool,
 ) -> anyhow::Result<Observed> {
     let index = super::packs()?;
@@ -165,7 +172,7 @@ pub(crate) async fn collect(
                 repository: repository.to_owned(),
                 image: None,
                 push,
-                credentials: CredentialSource::DockerConfig,
+                credentials,
             })
             .await?,
         ),

@@ -59,6 +59,8 @@ They share these flags:
 | `--repo <REPO>` | The record repository on GitHub, as `owner/name`. Env: `TENIR_RECORD_REPOSITORY`. |
 | `--as <LOGIN>` | Who you are, on a record on this machine, or with a token set on purpose for automation. Otherwise, the person `tenir login` signed in. |
 | `--token <TOKEN>` | A GitHub token set on purpose, for automation, with `--as`. Env: `TENIR_GITHUB_TOKEN`. |
+| `--registry-port <REGISTRY_PORT>` | The port of the registry onboarding starts for the cluster on this machine. Default: the first free one from 5001. |
+| `--yes` | Agree beforehand to what onboarding asks before its first change on each side: creating the kind cluster and its registry, and taking them down. Pass it only on the person's word. |
 | `--api <API>` | GitHub's API. Default: `https://api.github.com`. |
 | `--local <DIR>` | A record repository on this machine, as Tenir's local Git host keeps it for the test suite, instead of one on GitHub. It cannot be combined with `--repo`. |
 
@@ -346,6 +348,7 @@ Take this machine, with Docker and a signed-in `gh`, to a task that Tenir keeps 
 ```text
 tenir onboard [OPTIONS]
 tenir onboard discover [OPTIONS]
+tenir onboard down [OPTIONS]
 ```
 
 `tenir onboard discover` runs four probes together. They only read: `discover` changes nothing on the machine, the cluster or GitHub, and writes no state.
@@ -361,11 +364,22 @@ Each finding is `found`, `missing` or `choose`, or `unknown` when it could not b
 
 Then it prints the plan: the ordered steps to "kept", each marked `tenir`, which it does itself, `click`, one page on GitHub that it opens, or `choose`, a default from discovery that you may change with a flag: the owner, the repository's name, the cluster's name and the team. On a machine with only Docker and a signed-in `gh`, the plan has 18 steps, four of them clicks. A step done is left out. A step that this release cannot run yet is in the plan all the same, marked as such.
 
-`tenir onboard` runs the plan's steps in order, from where the last run stopped, and records each one as it ends, so a run that is stopped goes on from the step after the last one done. It stops at a step that waits on you, naming the fix, and at a step this release cannot run yet. This release records the four choices, then stops at the step that creates the kind cluster.
+`tenir onboard` runs the plan's steps in order, from where the last run stopped, and records each one as it ends, so a run that is stopped goes on from the step after the last one done. It stops at a step that waits on you, naming the fix, and at a step this release cannot run yet. This release records the four choices and creates the kind cluster, then stops at the step that creates the record repository.
+
+Before its first change on the cluster's side it asks, once: at a prompt, or with `--yes` given beforehand, which only the person's word should pass. Without a prompt and without `--yes`, it stops there and says what it asks.
+
+The step `kind-cluster` makes the cluster that Agent Substrate's own script makes, with Docker and a released kind, and no Go:
+
+- Kind is the one on the PATH, from v0.33.0 on: an older kind writes the kubeadm configuration that Kubernetes 1.37 refuses. Otherwise `tenir onboard` fetches kind v0.33.0 into Tenir's own folder, `~/.config/tenir/tools/`, about 10 MB, and keeps it only when its sum is the release's. `discover` says which it will be.
+- The node image is `kindest/node:v1.37.0`, pinned by its digest, with the script's config file: the `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest` feature gates, the `certificates.k8s.io/v1beta1` API, and parallel image pulls. The cluster is on a Docker network of its own, named after it.
+- The registry is a `registry:3`, pinned too, named `<cluster>-registry`, published on this machine's loopback on the first free port from 5001, or on `--registry-port`. On each node, the step sets the two sysctls the script sets for gVisor and writes the registry's `hosts.toml`. It joins the registry to the cluster's network as `kind-registry`, and applies the ConfigMap `kube-public/local-registry-hosting` through your kubeconfig.
+- It waits until the node is Ready and has no taints, then judges the cluster as `tenir preflight` does, with the registry read as anyone. A requirement not met stops it.
+
+Run again, the step finds what it made and goes on. `tenir onboard down` deletes the kind cluster, and the registry and network when onboarding made them, after asking, or with `--yes`; the choices stay, and `tenir onboard` makes the cluster again.
 
 What is done and what was chosen are kept in `~/.config/tenir/onboard/<cluster>.json`, beside `login.json`, readable by you alone; `$TENIR_HOME/onboard/` when `TENIR_HOME` is set. The apps' keys go into files in `onboard/<cluster>/` beside it, and the state holds their paths: never a key, a token or a client secret, and it refuses to write a state that holds one. A choice changes with its flag until the step that depends on it is done: the owner, the repository and the team until the record repository is created.
 
-`discover` exits with status 0 when nothing waits on you, and 1 when something missing is yours to fix. `tenir onboard` exits with 0 once every step is done, and 1 when it stops at a step.
+`discover` exits with status 0 when nothing waits on you, and 1 when something missing is yours to fix. `tenir onboard` exits with 0 once every step is done, and 1 when it stops at a step. `tenir onboard down` exits with 1 when it waits for your word.
 
 | Flag | Meaning |
 | --- | --- |
@@ -382,6 +396,8 @@ What is done and what was chosen are kept in `~/.config/tenir/onboard/<cluster>.
 tenir onboard discover
 tenir onboard discover --owner acme --json
 tenir onboard
+tenir onboard --yes
+tenir onboard down
 ```
 
 ## `tenir pin`

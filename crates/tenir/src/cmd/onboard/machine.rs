@@ -509,8 +509,8 @@ mod tests {
     fn missing_when_docker_is_not_installed() {
         let (findings, _) = judge(
             None,
-            Err(exec::Error::NotInstalled("docker")),
-            Err(exec::Error::NotInstalled("docker")),
+            Err(exec::Error::NotInstalled("docker".into())),
+            Err(exec::Error::NotInstalled("docker".into())),
             &both,
         );
         let docker = by_id(&findings, "machine.docker");

@@ -1,10 +1,12 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The programs `discover` runs, `docker` and `gh`, each with a time limit.
-//! Only the reads listed in [`Read`] can be run from here, so a probe cannot
-//! change the machine through a program, not even by a mistake added later.
+//! The programs onboarding runs, `docker`, `gh` and `kind`, each with a time
+//! limit. A probe can run only the reads listed in [`Read`], so `discover`
+//! cannot change the machine through a program, not even by a mistake added
+//! later. A step runs the changes listed in [`Change`], and nothing else.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// A program's read, by what it reads.
@@ -22,53 +24,323 @@ pub enum Read {
     /// `gh auth token`: the token `gh` signs in to github.com with. It is
     /// kept in memory, sent to GitHub's API alone, and never printed.
     GhToken,
+    /// `kind version`, of the kind on the PATH or at a path.
+    KindVersion { kind: PathBuf },
+    /// `kind get nodes`: a cluster's node containers.
+    KindNodes {
+        kind: PathBuf,
+        context: Option<String>,
+        cluster: String,
+    },
+}
+
+/// A change a step makes to the machine, by what it changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// `docker run` of a registry, published on this machine's loopback
+    /// alone, restarted with Docker, and labelled with its cluster.
+    StartRegistry {
+        context: Option<String>,
+        name: String,
+        port: u16,
+        image: String,
+        cluster: String,
+    },
+    /// `docker start` of stopped containers.
+    Start {
+        context: Option<String>,
+        names: Vec<String>,
+    },
+    /// `kind create cluster` from a config file and a node image, on a
+    /// Docker network of its own.
+    CreateCluster {
+        kind: PathBuf,
+        context: Option<String>,
+        cluster: String,
+        network: String,
+        config: PathBuf,
+        image: String,
+    },
+    /// `docker exec <node> sysctl -q`, with `-e` when the setting may not be
+    /// there, as for IPv6 on an IPv4 host.
+    Sysctl {
+        context: Option<String>,
+        node: String,
+        setting: String,
+        if_there: bool,
+    },
+    /// A file written into a node: `docker exec -i <node>`, which makes its
+    /// folder and copies standard input there.
+    NodeFile {
+        context: Option<String>,
+        node: String,
+        dir: String,
+        name: String,
+        contents: String,
+    },
+    /// `docker network connect --alias`.
+    Connect {
+        context: Option<String>,
+        network: String,
+        container: String,
+        alias: String,
+    },
+    /// `kind delete cluster`.
+    DeleteCluster {
+        kind: PathBuf,
+        context: Option<String>,
+        cluster: String,
+    },
+    /// `docker rm -f` of a container.
+    Remove {
+        context: Option<String>,
+        name: String,
+    },
+    /// `docker network rm`.
+    RemoveNetwork {
+        context: Option<String>,
+        network: String,
+    },
+}
+
+/// One program to run: its name or path, its arguments, its environment
+/// beside ours, and what it reads on its standard input.
+struct Invocation {
+    program: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    stdin: Option<String>,
+}
+
+fn words(words: &[&str]) -> Vec<String> {
+    words.iter().map(|w| (*w).to_owned()).collect()
+}
+
+fn docker(context: &Option<String>, rest: Vec<String>) -> Invocation {
+    let mut args = Vec::new();
+    if let Some(name) = context {
+        args.extend(["--context".to_owned(), name.clone()]);
+    }
+    args.extend(rest);
+    Invocation {
+        program: PathBuf::from("docker"),
+        args,
+        env: Vec::new(),
+        stdin: None,
+    }
+}
+
+/// Kind runs `docker` itself, so it gets the Docker context in its environment.
+fn kind(kind: &PathBuf, context: &Option<String>, args: Vec<String>) -> Invocation {
+    let mut env = Vec::new();
+    if let Some(name) = context {
+        env.push(("DOCKER_CONTEXT".to_owned(), name.clone()));
+    }
+    Invocation {
+        program: kind.clone(),
+        args,
+        env,
+        stdin: None,
+    }
 }
 
 impl Read {
-    fn program(&self) -> &'static str {
-        match self {
-            Self::DockerContexts | Self::DockerInfo { .. } | Self::DockerContainers { .. } => {
-                "docker"
-            }
-            Self::GhVersion | Self::GhToken => "gh",
-        }
-    }
-
-    fn args(&self) -> Vec<String> {
-        let context = |context: &Option<String>| match context {
-            Some(name) => vec!["--context".to_owned(), name.clone()],
-            None => Vec::new(),
+    fn invocation(&self) -> Invocation {
+        let gh = |args: Vec<String>| Invocation {
+            program: PathBuf::from("gh"),
+            args,
+            // No prompt, and no check for a newer gh, which writes its own state.
+            env: vec![
+                ("GH_PROMPT_DISABLED".to_owned(), "1".to_owned()),
+                ("GH_NO_UPDATE_NOTIFIER".to_owned(), "1".to_owned()),
+            ],
+            stdin: None,
         };
-        let words = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
         match self {
-            Self::DockerContexts => words(&["context", "ls", "--format", "{{json .}}"]),
-            Self::DockerInfo { context: c } => {
-                let mut args = context(c);
-                args.extend(words(&["info", "--format", "{{json .}}"]));
-                args
+            Self::DockerContexts => {
+                docker(&None, words(&["context", "ls", "--format", "{{json .}}"]))
             }
-            Self::DockerContainers { context: c } => {
-                let mut args = context(c);
-                args.extend(words(&["ps", "-a", "--no-trunc", "--format", "{{json .}}"]));
-                args
+            Self::DockerInfo { context } => {
+                docker(context, words(&["info", "--format", "{{json .}}"]))
             }
-            Self::GhVersion => words(&["--version"]),
-            Self::GhToken => words(&["auth", "token", "--hostname", "github.com"]),
+            Self::DockerContainers { context } => docker(
+                context,
+                words(&["ps", "-a", "--no-trunc", "--format", "{{json .}}"]),
+            ),
+            Self::GhVersion => gh(words(&["--version"])),
+            Self::GhToken => gh(words(&["auth", "token", "--hostname", "github.com"])),
+            Self::KindVersion { kind: path } => kind(path, &None, words(&["version"])),
+            Self::KindNodes {
+                kind: path,
+                context,
+                cluster,
+            } => kind(
+                path,
+                context,
+                words(&["get", "nodes", "--name", cluster.as_str()]),
+            ),
         }
     }
 
     /// The command line as the person would type it, without the format.
+    #[cfg(test)]
     pub fn shown(&self) -> String {
-        let mut line = self.program().to_owned();
-        for arg in self.args() {
-            if arg == "--format" || arg.starts_with("{{") {
-                continue;
-            }
-            line.push(' ');
-            line.push_str(&arg);
-        }
-        line
+        shown(&self.invocation())
     }
+}
+
+impl Change {
+    fn invocation(&self) -> Invocation {
+        match self {
+            Self::StartRegistry {
+                context,
+                name,
+                port,
+                image,
+                cluster,
+            } => docker(
+                context,
+                vec![
+                    "run".into(),
+                    "-d".into(),
+                    "--restart=always".into(),
+                    "--label".into(),
+                    format!("{}={cluster}", super::kind::LABEL),
+                    "-p".into(),
+                    format!("127.0.0.1:{port}:5000"),
+                    "-p".into(),
+                    format!("[::1]:{port}:5000"),
+                    "--network".into(),
+                    "bridge".into(),
+                    "--name".into(),
+                    name.clone(),
+                    image.clone(),
+                ],
+            ),
+            Self::Start { context, names } => {
+                let mut args = words(&["start"]);
+                args.extend(names.iter().cloned());
+                docker(context, args)
+            }
+            Self::CreateCluster {
+                kind: path,
+                context,
+                cluster,
+                network,
+                config,
+                image,
+            } => {
+                let mut invocation = kind(
+                    path,
+                    context,
+                    vec![
+                        "create".into(),
+                        "cluster".into(),
+                        "--name".into(),
+                        cluster.clone(),
+                        "--config".into(),
+                        config.display().to_string(),
+                        "--image".into(),
+                        image.clone(),
+                    ],
+                );
+                invocation.env.push((
+                    "KIND_EXPERIMENTAL_DOCKER_NETWORK".to_owned(),
+                    network.clone(),
+                ));
+                invocation
+            }
+            Self::Sysctl {
+                context,
+                node,
+                setting,
+                if_there,
+            } => {
+                let mut args = vec!["exec".into(), node.clone(), "sysctl".into(), "-q".into()];
+                if *if_there {
+                    args.push("-e".into());
+                }
+                args.push(setting.clone());
+                docker(context, args)
+            }
+            Self::NodeFile {
+                context,
+                node,
+                dir,
+                name,
+                contents,
+            } => {
+                let mut invocation = docker(
+                    context,
+                    vec![
+                        "exec".into(),
+                        "-i".into(),
+                        node.clone(),
+                        "sh".into(),
+                        "-c".into(),
+                        "mkdir -p \"$1\" && cp /dev/stdin \"$1/$2\"".into(),
+                        "sh".into(),
+                        dir.clone(),
+                        name.clone(),
+                    ],
+                );
+                invocation.stdin = Some(contents.clone());
+                invocation
+            }
+            Self::Connect {
+                context,
+                network,
+                container,
+                alias,
+            } => docker(
+                context,
+                vec![
+                    "network".into(),
+                    "connect".into(),
+                    "--alias".into(),
+                    alias.clone(),
+                    network.clone(),
+                    container.clone(),
+                ],
+            ),
+            Self::DeleteCluster {
+                kind: path,
+                context,
+                cluster,
+            } => kind(
+                path,
+                context,
+                words(&["delete", "cluster", "--name", cluster.as_str()]),
+            ),
+            Self::Remove { context, name } => docker(context, words(&["rm", "-f", name.as_str()])),
+            Self::RemoveNetwork { context, network } => {
+                docker(context, words(&["network", "rm", network.as_str()]))
+            }
+        }
+    }
+
+    pub fn shown(&self) -> String {
+        shown(&self.invocation())
+    }
+}
+
+fn shown(invocation: &Invocation) -> String {
+    let mut line = String::new();
+    for (key, value) in &invocation.env {
+        if !key.starts_with("GH_") {
+            line.push_str(&format!("{key}={value} "));
+        }
+    }
+    let program = invocation.program.display().to_string();
+    line.push_str(program.rsplit('/').next().unwrap_or(&program));
+    for arg in &invocation.args {
+        if arg == "--format" || arg.starts_with("{{") {
+            continue;
+        }
+        line.push(' ');
+        line.push_str(arg);
+    }
+    line
 }
 
 /// What a program printed and how it ended.
@@ -80,6 +352,28 @@ pub struct Output {
 }
 
 impl Output {
+    /// What it said went wrong: its lines that begin with an error, two at
+    /// most, or its last line, since kind prints its progress first.
+    pub fn error_lines(&self) -> String {
+        let lines: Vec<&str> = self
+            .stderr
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("ERROR") || l.starts_with("error") || l.starts_with("Error"))
+            .take(2)
+            .collect();
+        if lines.is_empty() {
+            self.stderr
+                .lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())
+                .unwrap_or("it printed nothing")
+                .to_owned()
+        } else {
+            lines.join(" / ")
+        }
+    }
+
     /// The first line of what it printed on its standard error.
     pub fn first_error_line(&self) -> String {
         self.stderr
@@ -94,7 +388,7 @@ impl Output {
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
     #[error("{0} is not installed, or not on the PATH")]
-    NotInstalled(&'static str),
+    NotInstalled(String),
     #[error("{command} did not answer within {} s", .after.as_secs())]
     TimedOut { command: String, after: Duration },
     #[error("{command} could not be run: {reason}")]
@@ -103,39 +397,67 @@ pub enum Error {
 
 /// Runs a read, with no input, and stops it after `limit`.
 pub async fn run(read: &Read, limit: Duration) -> Result<Output, Error> {
-    let program = read.program();
-    let mut command = tokio::process::Command::new(program);
-    if program == "gh" {
-        // No prompt, and no check for a newer gh, which writes its own state.
-        command
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1");
+    spawn(read.invocation(), limit).await
+}
+
+/// Runs a change, and stops it after `limit`.
+pub async fn change(change: &Change, limit: Duration) -> Result<Output, Error> {
+    spawn(change.invocation(), limit).await
+}
+
+/// Runs a change, and fails with what it printed when it fails.
+pub async fn must(change: &Change, limit: Duration) -> anyhow::Result<Output> {
+    let output = self::change(change, limit).await?;
+    if !output.success {
+        anyhow::bail!("{} failed: {}", change.shown(), output.error_lines());
     }
+    Ok(output)
+}
+
+async fn spawn(invocation: Invocation, limit: Duration) -> Result<Output, Error> {
+    use tokio::io::AsyncWriteExt as _;
+    let shown = shown(&invocation);
+    let mut command = tokio::process::Command::new(&invocation.program);
     command
-        .args(read.args())
-        .stdin(std::process::Stdio::null())
+        .args(&invocation.args)
+        .envs(invocation.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(if invocation.stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = match command.spawn() {
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::NotInstalled(program));
+            return Err(Error::NotInstalled(
+                invocation.program.display().to_string(),
+            ));
         }
         Err(e) => {
             return Err(Error::Failed {
-                command: read.shown(),
+                command: shown,
                 reason: e.to_string(),
             });
         }
     };
+    if let (Some(text), Some(mut stdin)) = (&invocation.stdin, child.stdin.take())
+        && let Err(e) = stdin.write_all(text.as_bytes()).await
+    {
+        return Err(Error::Failed {
+            command: shown,
+            reason: e.to_string(),
+        });
+    }
     match tokio::time::timeout(limit, child.wait_with_output()).await {
         Err(_) => Err(Error::TimedOut {
-            command: read.shown(),
+            command: shown,
             after: limit,
         }),
         Ok(Err(e)) => Err(Error::Failed {
-            command: read.shown(),
+            command: shown,
             reason: e.to_string(),
         }),
         Ok(Ok(output)) => Ok(Output {
@@ -152,6 +474,7 @@ mod tests {
 
     #[test]
     fn every_read_is_a_read() {
+        let kind = PathBuf::from("/home/a/.config/tenir/tools/kind-v0.33.0");
         let reads = [
             Read::DockerContexts,
             Read::DockerInfo { context: None },
@@ -161,6 +484,14 @@ mod tests {
             Read::DockerContainers { context: None },
             Read::GhVersion,
             Read::GhToken,
+            Read::KindVersion {
+                kind: PathBuf::from("kind"),
+            },
+            Read::KindNodes {
+                kind: kind.clone(),
+                context: Some("rancher-desktop".into()),
+                cluster: "tenir".into(),
+            },
         ];
         let lines: Vec<String> = reads.iter().map(Read::shown).collect();
         assert_eq!(
@@ -172,6 +503,80 @@ mod tests {
                 "docker ps -a --no-trunc",
                 "gh --version",
                 "gh auth token --hostname github.com",
+                "kind version",
+                "DOCKER_CONTEXT=rancher-desktop kind-v0.33.0 get nodes --name tenir",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failure_is_told_by_its_error_lines_not_kind_s_progress() {
+        let kind = Output {
+            success: false,
+            stdout: String::new(),
+            stderr: "Creating cluster \"onb41\" ...\n \u{2022} Ensuring node image\nERROR: failed to create cluster: failed to init node with kubeadm\nCommand Output: I1128 init.go:123]\nerror: your configuration file uses an old API spec: \"kubeadm.k8s.io/v1beta3\"\nmore\n".to_owned(),
+        };
+        assert_eq!(
+            kind.error_lines(),
+            "ERROR: failed to create cluster: failed to init node with kubeadm / error: your configuration file uses an old API spec: \"kubeadm.k8s.io/v1beta3\""
+        );
+        let quiet = Output {
+            success: false,
+            stdout: String::new(),
+            stderr: "first\nlast line\n\n".to_owned(),
+        };
+        assert_eq!(quiet.error_lines(), "last line");
+    }
+
+    #[test]
+    fn the_changes_are_the_script_s() {
+        let context = Some("rancher-desktop".to_owned());
+        let kind = PathBuf::from("kind");
+        let changes = [
+            Change::StartRegistry {
+                context: None,
+                name: "tenir-registry".into(),
+                port: 5001,
+                image: "registry:3@sha256:abc".into(),
+                cluster: "tenir".into(),
+            },
+            Change::CreateCluster {
+                kind: kind.clone(),
+                context: context.clone(),
+                cluster: "tenir".into(),
+                network: "tenir".into(),
+                config: PathBuf::from("/t/kind-config.yaml"),
+                image: "kindest/node:v1.37.0@sha256:def".into(),
+            },
+            Change::Sysctl {
+                context: None,
+                node: "tenir-control-plane".into(),
+                setting: "net.ipv6.conf.all.proxy_ndp=1".into(),
+                if_there: true,
+            },
+            Change::NodeFile {
+                context: None,
+                node: "tenir-control-plane".into(),
+                dir: "/etc/containerd/certs.d/localhost:5001".into(),
+                name: "hosts.toml".into(),
+                contents: String::new(),
+            },
+            Change::Connect {
+                context: None,
+                network: "tenir".into(),
+                container: "tenir-registry".into(),
+                alias: "kind-registry".into(),
+            },
+        ];
+        let lines: Vec<String> = changes.iter().map(Change::shown).collect();
+        assert_eq!(
+            lines,
+            [
+                "docker run -d --restart=always --label dev.tenir.onboard.cluster=tenir -p 127.0.0.1:5001:5000 -p [::1]:5001:5000 --network bridge --name tenir-registry registry:3@sha256:abc",
+                "DOCKER_CONTEXT=rancher-desktop KIND_EXPERIMENTAL_DOCKER_NETWORK=tenir kind create cluster --name tenir --config /t/kind-config.yaml --image kindest/node:v1.37.0@sha256:def",
+                "docker exec tenir-control-plane sysctl -q -e net.ipv6.conf.all.proxy_ndp=1",
+                "docker exec -i tenir-control-plane sh -c mkdir -p \"$1\" && cp /dev/stdin \"$1/$2\" sh /etc/containerd/certs.d/localhost:5001 hosts.toml",
+                "docker network connect --alias kind-registry tenir tenir-registry",
             ]
         );
     }

@@ -106,7 +106,7 @@ impl StepId {
 
     /// Whether this release of `tenir` can run the step.
     pub fn built(self) -> bool {
-        self.by() == By::Choose
+        self.by() == By::Choose || self == Self::KindCluster
     }
 
     /// The findings that must not be missing for the step to run.
@@ -117,6 +117,7 @@ impl StepId {
             "machine.cpus",
             "machine.kernel",
             "machine.architecture",
+            "machine.kind",
             "cluster.kind",
             "registry.kind",
         ];
@@ -380,8 +381,8 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
         ),
         StepId::KindCluster => (
             format!("Create the kind cluster {cluster} and its registry, with what Agent Substrate needs."),
-            "Tenir builds the platform on it. Kind is fetched at a pinned release and checked by its sum.".to_owned(),
-            None,
+            "Tenir builds the platform on it. Kind is the one here, from v0.33.0 on, or the same pinned release, which Tenir fetches and checks by its sum.".to_owned(),
+            Some(format!("Create the kind cluster {cluster} and its registry in Docker?")),
         ),
         StepId::Record => (
             format!(
@@ -542,7 +543,11 @@ pub(crate) mod tests {
         assert!(plan.done.is_empty());
         for step in &plan.steps {
             assert!(step.waits_on.is_empty(), "{step:?}");
-            assert_eq!(step.built, step.by == By::Choose, "{step:?}");
+            assert_eq!(
+                step.built,
+                step.by == By::Choose || step.id == StepId::KindCluster,
+                "{step:?}"
+            );
         }
         assert_eq!(plan.steps.iter().filter(|s| s.by == By::Choose).count(), 4);
         let record = plan
