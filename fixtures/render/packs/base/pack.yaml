@@ -33,3 +33,10 @@ steps:
       class: platform-remove
       undo: none
       renders: [uninstall.yaml]
+# upstream/crds.yaml is taken as it is; the pack labels its definition.
+patches:
+  - target: CustomResourceDefinition/widgets.base.example.test
+    patch:
+      - op: add
+        path: /metadata/labels
+        value: { base.example.test/mode: "{{ params.mode }}" }
