@@ -3260,9 +3260,23 @@ impl World {
                 }
             }
             ("GET", ["commits", head, "check-runs"]) => {
-                let Some(pr) = self.pulls.values().find(|p| p.head == *head).cloned() else {
+                let Some(mut pr) = self.pulls.values().find(|p| p.head == *head).cloned() else {
                     return ok(json!({ "total_count": 0, "check_runs": [] }));
                 };
+                if pr.branch == "declare/growth/echo" {
+                    // The gate judges the declaration by its file: without
+                    // Tenir's draft, it is not complete.
+                    let complete = pr.files.get("workloads/growth/echo/workload.yaml")
+                        == Some(&echo_complete());
+                    pr.check = Some(if complete {
+                        ("success", "tenir verify: passed".to_owned())
+                    } else {
+                        (
+                            "failure",
+                            "tenir verify: failed: 1 of 1 changes is not allowed\n\nchanges:\n  refused  workload growth/echo added: its file misses its run, its allocation and its pass rule\n".to_owned(),
+                        )
+                    });
+                }
                 if pr.title == "Build the platform on lab: done" {
                     // Once the gate has passed it, the keeper merges it.
                     self.ended(pr.number);
