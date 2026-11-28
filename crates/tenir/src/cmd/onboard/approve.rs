@@ -158,14 +158,13 @@ pub async fn build(ctx: &Ctx, env: &Env<'_>, named: &mut Named) -> anyhow::Resul
         let pulls = ctx.record.open().await?;
         let mut ours = BTreeSet::new();
         for pull in &pulls {
-            match kind(pull, &ctx.bot, &cluster, &ctx.team) {
-                Some(kind @ (Kind::Build | Kind::Done | Kind::Undo)) => {
-                    ours.insert(pull.number);
-                    if let Some(why) = judge(ctx, env, pull, kind, &mut said).await? {
-                        return Ok(Outcome::Waits(why));
-                    }
+            if let Some(kind @ (Kind::Build | Kind::Done | Kind::Undo)) =
+                kind(pull, &ctx.bot, &cluster, &ctx.team)
+            {
+                ours.insert(pull.number);
+                if let Some(why) = judge(ctx, env, pull, kind, &mut said).await? {
+                    return Ok(Outcome::Waits(why));
                 }
-                _ => {}
             }
         }
         name_others(ctx, env, &pulls, &ours, named).await?;
