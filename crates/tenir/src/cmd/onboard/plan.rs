@@ -106,7 +106,8 @@ impl StepId {
 
     /// Whether this release of `tenir` can run the step.
     pub fn built(self) -> bool {
-        self.by() == By::Choose || self == Self::KindCluster
+        matches!(self.by(), By::Choose | By::Click)
+            || matches!(self, Self::KindCluster | Self::Record | Self::RulesetCheck)
     }
 
     /// The findings that must not be missing for the step to run.
@@ -389,7 +390,7 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
                 "Create {record}, private, and commit its first files: the charter of {cluster} with team {team} and its share, and the gate's workflow."
             ),
             "Every change to the platform is a pull request on the record, which the gate judges.".to_owned(),
-            Some(format!("Create the private repository {record} on GitHub?")),
+            Some(format!("Create the private repository {record} on GitHub, with the charter of {cluster} as its first commit?")),
         ),
         StepId::RulesetCheck => (
             format!("Check on {record} that its owner's plan allows a ruleset on a private repository."),
@@ -545,7 +546,8 @@ pub(crate) mod tests {
             assert!(step.waits_on.is_empty(), "{step:?}");
             assert_eq!(
                 step.built,
-                step.by == By::Choose || step.id == StepId::KindCluster,
+                matches!(step.by, By::Choose | By::Click)
+                    || matches!(step.id, StepId::KindCluster | StepId::Record),
                 "{step:?}"
             );
         }
@@ -557,7 +559,9 @@ pub(crate) mod tests {
             .expect("record");
         assert_eq!(
             record.asks.as_deref(),
-            Some("Create the private repository alice/tenir-record on GitHub?")
+            Some(
+                "Create the private repository alice/tenir-record on GitHub, with the charter of tenir as its first commit?"
+            )
         );
     }
 

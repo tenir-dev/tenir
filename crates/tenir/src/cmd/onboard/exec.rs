@@ -101,6 +101,8 @@ pub enum Change {
         context: Option<String>,
         network: String,
     },
+    /// The person's browser at an address: `open` on macOS, `xdg-open` elsewhere.
+    Open { url: String },
 }
 
 /// One program to run: its name or path, its arguments, its environment
@@ -316,6 +318,16 @@ impl Change {
             Self::RemoveNetwork { context, network } => {
                 docker(context, words(&["network", "rm", network.as_str()]))
             }
+            Self::Open { url } => Invocation {
+                program: PathBuf::from(if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                }),
+                args: vec![url.clone()],
+                env: Vec::new(),
+                stdin: None,
+            },
         }
     }
 

@@ -37,6 +37,9 @@ pub struct State {
     /// The kind cluster and registry the step `kind-cluster` made or found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<super::kind::Made>,
+    /// The record repository the step `record` made or found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<super::record::Made>,
     /// When the person agreed to the changes onboarding asks about first.
     #[serde(default, skip_serializing_if = "Agreed::is_empty")]
     pub agreed: Agreed,
@@ -95,11 +98,14 @@ pub struct Apps {
     pub verify: Option<App>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenir: Option<App>,
+    /// The loopback port the apps were made to come back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 impl Apps {
     fn is_empty(&self) -> bool {
-        self.verify.is_none() && self.tenir.is_none()
+        self.verify.is_none() && self.tenir.is_none() && self.port.is_none()
     }
 }
 
@@ -135,6 +141,7 @@ impl State {
             done: BTreeMap::new(),
             apps: Apps::default(),
             kind: None,
+            record: None,
             agreed: Agreed::default(),
         }
     }

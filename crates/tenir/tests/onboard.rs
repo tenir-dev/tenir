@@ -168,12 +168,17 @@ impl Machine {
 /// A stand-in of GitHub for alice: a plain `gh auth login`, GitHub Pro,
 /// no organisation, no record and no apps yet.
 async fn github() -> MockServer {
+    github_with("repo, read:org, gist, workflow").await
+}
+
+/// The same, with the token's scopes as given.
+async fn github_with(scopes: &str) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/user"))
         .respond_with(
             ResponseTemplate::new(200)
-                .insert_header("x-oauth-scopes", "repo, read:org, gist, workflow")
+                .insert_header("x-oauth-scopes", scopes)
                 .set_body_json(json!({ "login": "alice", "plan": null })),
         )
         .mount(&server)
@@ -493,10 +498,12 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     assert_eq!(steps.iter().filter(|s| s["by"] == "click").count(), 4);
     assert_eq!(steps.iter().filter(|s| s["by"] == "choose").count(), 4);
     assert!(
-        steps
-            .iter()
-            .all(|s| (s["by"] == "choose" || s["id"] == "kind-cluster") == (s["built"] == true)),
-        "the choices and the kind cluster are built, and nothing else yet"
+        steps.iter().all(|s| (s["by"] == "choose"
+            || s["by"] == "click"
+            || s["id"] == "kind-cluster"
+            || s["id"] == "record")
+            == (s["built"] == true)),
+        "the choices, the clicks, the kind cluster and the record are built, and nothing else yet"
     );
     assert_eq!(report["plan"]["chosen"]["owner"], "alice");
     assert_eq!(report["plan"]["chosen"]["repository"], "tenir-record");
@@ -680,7 +687,21 @@ exit 2
 /// The recorded kind cluster, whose node is not Ready at first; and the
 /// ConfigMap that documents the registry, applied.
 async fn kind_cluster() -> MockServer {
+    kind_cluster_ready(false).await
+}
+
+/// The same, with the node Ready from the start when `ready`.
+async fn kind_cluster_ready(ready: bool) -> MockServer {
     let server = MockServer::start().await;
+    if !ready {
+        not_ready_first(&server).await;
+    }
+    applied(&server).await;
+    recorded_nodes_ready(&server).await;
+    server
+}
+
+async fn not_ready_first(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/api/v1/nodes"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -692,8 +713,11 @@ async fn kind_cluster() -> MockServer {
             }],
         })))
         .up_to_n_times(1)
-        .mount(&server)
+        .mount(server)
         .await;
+}
+
+async fn applied(server: &MockServer) {
     Mock::given(method("PATCH"))
         .and(path(
             "/api/v1/namespaces/kube-public/configmaps/local-registry-hosting",
@@ -704,8 +728,11 @@ async fn kind_cluster() -> MockServer {
             "apiVersion": "v1", "kind": "ConfigMap",
             "metadata": { "name": "local-registry-hosting", "namespace": "kube-public" },
         })))
-        .mount(&server)
+        .mount(server)
         .await;
+}
+
+async fn recorded_nodes_ready(server: &MockServer) {
     let mut responses: serde_json::Map<String, Value> =
         serde_json::from_str(RECORDED_CLUSTER).expect("recorded responses");
     // The recording keeps what the collectors read; the wait reads Ready too.
@@ -726,10 +753,9 @@ async fn kind_cluster() -> MockServer {
             mock = mock.and(query_param(name, value));
         }
         mock.respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .mount(&server)
+            .mount(server)
             .await;
     }
-    server
 }
 
 fn lines_with(log: &[String], needle: &str) -> usize {
@@ -748,8 +774,9 @@ struct Kind {
 }
 
 impl Kind {
+    /// Without `workflow`, so the run stops at the record, which needs it.
     async fn new() -> Self {
-        let github = github().await;
+        let github = github_with("repo, read:org, gist").await;
         let cluster = kind_cluster().await;
         let registry = registry().await;
         let port = registry.address().port().to_string();
@@ -820,7 +847,8 @@ async fn the_kind_cluster_is_made_as_the_script_makes_it() {
     let port = &kind.port;
     let ran = kind.made();
     assert_eq!(ran["stopped"]["step"], "record");
-    assert_eq!(ran["stopped"]["reason"], "not-built");
+    assert_eq!(ran["stopped"]["reason"], "waits");
+    assert_eq!(ran["stopped"]["why"], "it needs github.scopes fixed first");
     let docker = kind.host.machine.log("docker");
     let at = |needle: &str| {
         docker
@@ -1001,4 +1029,916 @@ async fn down_asks_then_takes_the_cluster_down() {
     assert!(state.get("kind").is_none() && state["done"].get("kind-cluster").is_none());
     assert!(state["agreed"].get("cluster").is_none());
     assert_eq!(state["chosen"]["owner"], "alice", "the choices stay");
+}
+
+const QUICKSTART: &str = include_str!("../../../docs/quickstart.md");
+
+/// The quickstart's step 4, by hand: the blocks of `people` and
+/// `allocations` it has the person write, for a person alone, as it says:
+/// "use your own login for `avery` and write `growth: [<your login>]`".
+fn by_hand_charter(init: &str, login: &str) -> String {
+    let at = QUICKSTART
+        .find("so that `people` and `allocations` read:")
+        .expect("the quickstart's step 4");
+    let mut blocks = QUICKSTART[at..]
+        .split("```yaml\n")
+        .skip(1)
+        .map(|b| b.split("```").next().expect("a block").to_owned());
+    let people = blocks
+        .next()
+        .expect("people")
+        .replace("avery", login)
+        .replace("[alice, bob]", &format!("[{login}]"));
+    let allocations = blocks.next().expect("allocations");
+    let replace = |text: &str, from: &str, to: &str, with: &str| {
+        let start = text.find(from).expect("from");
+        let end = start + text[start..].find(to).expect("to");
+        format!("{}{with}{}", &text[..start], &text[end..])
+    };
+    let charter = replace(init, "people:\n", "mayRun:\n", &people);
+    replace(
+        &charter,
+        "allocations:\n",
+        "# What each team's",
+        &allocations,
+    )
+}
+
+/// The quickstart's step 5 for a self-hosted runner on kind: the job on
+/// the record's runner, and `verify`'s container on Docker's host network.
+fn by_hand_workflow(init: &str, label: &str) -> String {
+    let verify =
+        "docker run --rm \"${record[@]}\" \\\n                -v \"${HOME}/.docker/config.json";
+    assert!(init.contains(verify));
+    init.replace(
+        "    runs-on: ubuntu-latest\n",
+        &format!("    runs-on: [self-hosted, {label}]\n"),
+    )
+    .replace(verify, &verify.replace("--rm ", "--rm --network host "))
+}
+
+/// GitHub's stand-in that takes the record's writes.
+async fn github_taking_the_record() -> MockServer {
+    let server = github().await;
+    let answer = |status: u16, body: Value| ResponseTemplate::new(status).set_body_json(body);
+    let repo = "/repos/alice/tenir-record";
+    for (verb, at, response) in [
+        (
+            "GET",
+            "/users/alice".to_owned(),
+            answer(200, json!({ "login": "alice", "type": "User" })),
+        ),
+        (
+            "POST",
+            "/user/repos".to_owned(),
+            answer(
+                201,
+                json!({ "full_name": "alice/tenir-record", "private": true, "default_branch": "main" }),
+            ),
+        ),
+        (
+            "GET",
+            format!("{repo}/git/ref/heads/main"),
+            answer(200, json!({ "object": { "sha": "init0" } })),
+        ),
+        (
+            "POST",
+            format!("{repo}/git/blobs"),
+            answer(201, json!({ "sha": "blob0" })),
+        ),
+        (
+            "POST",
+            format!("{repo}/git/trees"),
+            answer(201, json!({ "sha": "tree1" })),
+        ),
+        (
+            "POST",
+            format!("{repo}/git/commits"),
+            answer(201, json!({ "sha": "c0ffee0c0ffee0c0ffee" })),
+        ),
+        (
+            "PATCH",
+            format!("{repo}/git/refs/heads/main"),
+            answer(200, json!({ "ref": "refs/heads/main" })),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+fn bodies(requests: &[wiremock::Request], verb: &str, at: &str) -> Vec<Value> {
+    requests
+        .iter()
+        .filter(|r| r.method.as_str() == verb && r.url.path() == at)
+        .map(|r| serde_json::from_slice(&r.body).expect("a JSON body"))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
+    let github = github_taking_the_record().await;
+    let cluster = kind_cluster_ready(true).await;
+    let registry = registry().await;
+    let port = registry.address().port();
+    let host = KindMachine::new(&cluster, port);
+    let api = github.uri();
+    // The cluster's side is done, as a run with the person's word leaves it.
+    for made in ["registry", "cluster", "connected"] {
+        std::fs::write(host.machine.path("made").join(made), "").expect("made");
+    }
+    let config = json!({
+        "apiVersion": "v1", "kind": "Config",
+        "clusters": [{ "name": "kind-tenir", "cluster": { "server": cluster.uri() } }],
+        "contexts": [{ "name": "kind-tenir", "context": { "cluster": "kind-tenir", "user": "kind-tenir" } }],
+        "users": [{ "name": "kind-tenir", "user": { "token": "the-person-s-own" } }],
+        "current-context": "kind-tenir",
+    });
+    std::fs::write(&host.kubeconfig, config.to_string()).expect("kubeconfig");
+    let at = json!({ "at": "2026-11-28T00:00:00Z" });
+    let state = json!({
+        "version": 1, "cluster": "tenir",
+        "chosen": { "owner": "alice", "repository": "tenir-record", "team": "growth" },
+        "done": { "owner": at, "repository": at, "cluster": at, "team": at, "kind-cluster": at },
+        "kind": {
+            "kind": "kind", "kindVersion": "v0.33.0", "nodeImage": NODE_IMAGE, "context": "kind-tenir",
+            "network": "tenir", "registryPath": format!("localhost:{port}/tenir"),
+            "registry": { "name": "tenir-registry", "port": port, "started": true },
+        },
+        "agreed": { "cluster": "2026-11-28T00:00:00Z" },
+    });
+    std::fs::create_dir_all(host.machine.path("tenir/onboard")).expect("onboard");
+    std::fs::write(
+        host.machine.path("tenir/onboard/tenir.json"),
+        state.to_string(),
+    )
+    .expect("state");
+
+    // Before its first change on GitHub, it asks.
+    let output = host.tenir(&["onboard", "--json", "--api", &api]);
+    let ran = parsed(&output);
+    assert_eq!(ran["stopped"]["step"], "record", "{ran:#}");
+    assert_eq!(
+        ran["stopped"]["why"],
+        "it asks first: Create the private repository alice/tenir-record on GitHub, with the charter of tenir as its first commit? Run tenir onboard --yes once you agree"
+    );
+    only_reads(&github, "GitHub").await;
+
+    // With the person's word, the record.
+    let output = host.tenir(&[
+        "onboard", "--json", "--yes", "--until", "record", "--api", &api,
+    ]);
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}");
+    assert_eq!(ids(&ran["done"]), ["record"], "{ran:#}");
+    assert!(
+        ran["stopped"].is_null(),
+        "it stops where it was asked: {ran:#}"
+    );
+    let requests = github.received_requests().await.expect("recorded");
+    let created = bodies(&requests, "POST", "/user/repos");
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0]["name"], "tenir-record");
+    assert_eq!(created[0]["private"], true);
+    assert_eq!(created[0]["auto_init"], true);
+    let blobs = bodies(&requests, "POST", "/repos/alice/tenir-record/git/blobs");
+    let trees = bodies(&requests, "POST", "/repos/alice/tenir-record/git/trees");
+    assert_eq!(trees.len(), 1);
+    let entries = trees[0]["tree"].as_array().expect("entries");
+    assert_eq!(entries.len(), blobs.len());
+    let committed: Vec<(String, String)> = entries
+        .iter()
+        .zip(&blobs)
+        .map(|(e, b)| {
+            assert_eq!(
+                (e["mode"].as_str(), e["type"].as_str()),
+                (Some("100644"), Some("blob"))
+            );
+            assert_eq!(b["encoding"], "utf-8");
+            (
+                e["path"].as_str().expect("path").to_owned(),
+                b["content"].as_str().expect("content").to_owned(),
+            )
+        })
+        .collect();
+    let commits = bodies(&requests, "POST", "/repos/alice/tenir-record/git/commits");
+    assert_eq!(
+        commits,
+        [json!({ "message": "The charter of tenir", "tree": "tree1", "parents": ["init0"] })]
+    );
+    assert_eq!(
+        bodies(
+            &requests,
+            "PATCH",
+            "/repos/alice/tenir-record/git/refs/heads/main"
+        ),
+        [json!({ "sha": "c0ffee0c0ffee0c0ffee", "force": false })]
+    );
+
+    // By hand: tenir init from the same report, then the quickstart's edits.
+    let report = host.machine.path("tenir/onboard/tenir/preflight.json");
+    let by_hand = host.machine.path("by-hand");
+    let output = Command::new(env!("CARGO_BIN_EXE_tenir"))
+        .args(["init", "--repo"])
+        .arg(&by_hand)
+        .args([
+            "--cluster",
+            "tenir",
+            "--ops",
+            "alice",
+            "--bot",
+            "tenir-alice[bot]",
+            "--from-preflight",
+        ])
+        .arg(&report)
+        .output()
+        .expect("tenir init");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut expected = Vec::new();
+    for path in [
+        "charter/tenir.yaml",
+        ".github/workflows/tenir-verify.yml",
+        "CODEOWNERS",
+        "README.md",
+    ] {
+        let init = std::fs::read_to_string(by_hand.join(path)).expect("init's file");
+        let content = match path {
+            "charter/tenir.yaml" => by_hand_charter(&init, "alice"),
+            ".github/workflows/tenir-verify.yml" => by_hand_workflow(&init, "tenir-tenir"),
+            _ => init,
+        };
+        expected.push((path.to_owned(), content));
+    }
+    let mut committed = committed;
+    committed.sort();
+    expected.sort();
+    for ((path, got), (want_path, want)) in committed.iter().zip(&expected) {
+        assert_eq!(path, want_path);
+        assert_eq!(got, want, "{path}");
+    }
+    assert_eq!(committed.len(), expected.len());
+    let charter = &committed
+        .iter()
+        .find(|(p, _)| p == "charter/tenir.yaml")
+        .expect("charter")
+        .1;
+    assert!(
+        charter.contains(&format!(
+            "mustReuse: {{ registry: localhost:{port}/tenir }}"
+        )),
+        "{charter}"
+    );
+    assert!(charter.contains("bot: tenir-alice[bot]"));
+
+    let state = host.state();
+    assert_eq!(
+        state["record"],
+        json!({ "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee0c0ffee0c0ffee", "runnerLabel": "tenir-tenir" })
+    );
+    assert!(state["agreed"]["github"].is_string());
+    assert_eq!(
+        state["done"]["record"]["note"],
+        "alice/tenir-record, first commit c0ffee0c0ffe"
+    );
+}
+
+/// A throwaway RSA key, as GitHub gives an app's: `openssl genrsa`, as the
+/// Git host's tests make theirs.
+fn test_key() -> String {
+    let out = Command::new("openssl")
+        .args(["genrsa", "2048"])
+        .output()
+        .expect("openssl genrsa");
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).expect("PEM")
+}
+
+/// What the stand-in of GitHub hands out, so that the test can look for it.
+struct Planted {
+    keys: [String; 2],
+    secrets: Vec<String>,
+}
+
+/// What the stand-in of GitHub gets wrong, to see onboarding refuse it.
+#[derive(Clone, Copy, Default)]
+struct Wrong {
+    /// The installation the app reads is not the one the redirect claims.
+    installation: bool,
+    /// The app is installed on more than the record.
+    repositories: bool,
+    /// The gate's app has other permissions than the gate guide's.
+    permissions: bool,
+}
+
+async fn github_for_the_apps(planted: &Planted) -> MockServer {
+    github_for_the_apps_wrong(planted, Wrong::default()).await
+}
+
+async fn github_for_the_apps_wrong(planted: &Planted, wrong: Wrong) -> MockServer {
+    let server = github().await;
+    let repo = "/repos/alice/tenir-record";
+    let answer = |status: u16, body: Value| ResponseTemplate::new(status).set_body_json(body);
+    let mounts = [
+        (
+            "GET",
+            repo.to_owned(),
+            answer(
+                200,
+                json!({ "id": 99, "private": true, "default_branch": "main", "permissions": { "admin": true } }),
+            ),
+        ),
+        (
+            "GET",
+            format!("{repo}/contents/charter/tenir.yaml"),
+            answer(200, json!({ "type": "file" })),
+        ),
+        (
+            "GET",
+            format!("{repo}/rules/branches/main"),
+            answer(200, json!([])),
+        ),
+        (
+            "GET",
+            "/users/alice".to_owned(),
+            answer(200, json!({ "login": "alice", "id": 7, "type": "User" })),
+        ),
+        (
+            "POST",
+            "/app-manifests/c1/conversions".to_owned(),
+            answer(
+                201,
+                json!({
+                    "id": 5_957_373, "slug": "tenir-verify-alice", "client_id": "Iv23liVerify",
+                    "client_secret": planted.secrets[0], "webhook_secret": planted.secrets[1], "pem": planted.keys[0],
+                }),
+            ),
+        ),
+        (
+            "POST",
+            "/app-manifests/c2/conversions".to_owned(),
+            answer(
+                201,
+                json!({
+                    "id": 5_957_378, "slug": "tenir-alice", "client_id": "Iv23liTenir",
+                    "client_secret": planted.secrets[2], "webhook_secret": planted.secrets[3], "pem": planted.keys[1],
+                }),
+            ),
+        ),
+        (
+            "POST",
+            "/app/installations/186604145/access_tokens".to_owned(),
+            answer(201, json!({ "token": planted.secrets[4] })),
+        ),
+        (
+            "POST",
+            "/app/installations/186604298/access_tokens".to_owned(),
+            answer(201, json!({ "token": planted.secrets[5] })),
+        ),
+        (
+            "GET",
+            "/installation/repositories".to_owned(),
+            if wrong.repositories {
+                answer(
+                    200,
+                    json!({ "total_count": 2, "repositories": [{ "full_name": "alice/tenir-record" }, { "full_name": "alice/notes" }] }),
+                )
+            } else {
+                answer(
+                    200,
+                    json!({ "total_count": 1, "repositories": [{ "full_name": "alice/tenir-record" }] }),
+                )
+            },
+        ),
+        (
+            "POST",
+            "/login/oauth/access_token".to_owned(),
+            answer(
+                200,
+                json!({ "access_token": planted.secrets[6], "refresh_token": planted.secrets[7], "expires_in": 28_800, "token_type": "bearer" }),
+            ),
+        ),
+    ];
+    for (verb, at, response) in mounts {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    // Each app reads its installation with its own key: the gate's first.
+    Mock::given(method("GET"))
+        .and(path(format!("{repo}/installation")))
+        .respond_with(answer(
+            200,
+            json!({ "id": if wrong.installation { 111 } else { 186_604_145 } }),
+        ))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{repo}/installation")))
+        .respond_with(answer(200, json!({ "id": 186_604_298 })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .respond_with(answer(
+            200,
+            json!({ "permissions": { "checks": if wrong.permissions { "read" } else { "write" }, "contents": "read", "metadata": "read", "pull_requests": "read" } }),
+        ))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .respond_with(answer(200, json!({ "permissions": { "actions": "write", "checks": "read", "contents": "write", "metadata": "read", "pull_requests": "write" } })))
+        .mount(&server)
+        .await;
+    server
+}
+
+fn state_after_the_record() -> Value {
+    let at = json!({ "at": "2026-11-28T00:00:00Z" });
+    json!({
+        "version": 1, "cluster": "tenir",
+        "chosen": { "owner": "alice", "repository": "tenir-record", "team": "growth" },
+        "done": { "owner": at, "repository": at, "cluster": at, "team": at, "kind-cluster": at, "record": at },
+        "kind": {
+            "kind": "kind", "kindVersion": "v0.33.0", "nodeImage": NODE_IMAGE, "context": "kind-tenir",
+            "network": "tenir", "registryPath": "localhost:5002/tenir",
+            "registry": { "name": "tenir-registry", "port": 5002, "started": true },
+        },
+        "record": { "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee", "runnerLabel": "tenir-tenir" },
+        "agreed": { "cluster": "2026-11-28T00:00:00Z", "github": "2026-11-28T00:00:00Z" },
+    })
+}
+
+/// The state's `state` in a page's form, or in an address.
+fn state_in(text: &str) -> String {
+    let at = text.find("state=").expect("a state") + "state=".len();
+    text[at..]
+        .chars()
+        .take_while(char::is_ascii_hexdigit)
+        .collect()
+}
+
+/// A run of `tenir onboard` up to the four clicks' end, and the browser
+/// that makes the visits GitHub's pages would send it on.
+struct Clicks {
+    machine: Machine,
+    address: String,
+    child: std::process::Child,
+    told: std::thread::JoinHandle<(String, Vec<String>)>,
+    browser: reqwest::Client,
+}
+
+impl Clicks {
+    async fn start(github: &MockServer) -> Self {
+        let machine = Machine::new();
+        machine.docker(&Docker::answering(""));
+        machine.gh(true);
+        std::fs::create_dir_all(machine.path("tenir/onboard")).expect("onboard");
+        std::fs::write(
+            machine.path("tenir/onboard/tenir.json"),
+            state_after_the_record().to_string(),
+        )
+        .expect("state");
+        let uri = github.uri();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tenir"))
+            .args([
+                "onboard",
+                "--json",
+                "--yes",
+                "--until",
+                "tenir-install",
+                "--api",
+                &uri,
+                "--github",
+                &uri,
+            ])
+            .env_clear()
+            .env("PATH", machine.path("bin"))
+            .env("HOME", machine.path("home"))
+            .env("TENIR_HOME", machine.path("tenir"))
+            .env("TENIR_KIND_RELEASES", "http://127.0.0.1:9")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("tenir onboard");
+        let stderr = child.stderr.take().expect("stderr");
+        let told = std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let mut lines = std::io::BufReader::new(stderr).lines();
+            let first = lines.next().and_then(Result::ok).unwrap_or_default();
+            let rest: Vec<String> = lines.map_while(Result::ok).collect();
+            (first, rest)
+        });
+        // The listener's address, which the state keeps before the person is told it.
+        let address = loop {
+            let state = std::fs::read_to_string(machine.path("tenir/onboard/tenir.json"))
+                .unwrap_or_default();
+            if let Some(port) = serde_json::from_str::<Value>(&state)
+                .ok()
+                .and_then(|s| s["apps"]["port"].as_u64())
+            {
+                break format!("http://127.0.0.1:{port}/");
+            }
+            assert!(
+                !told.is_finished(),
+                "tenir onboard ended without an address"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        Self {
+            machine,
+            address,
+            child,
+            told,
+            browser: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("a browser"),
+        }
+    }
+
+    async fn visit(&self, at: &str) -> reqwest::Response {
+        self.browser
+            .get(format!("{}{at}", self.address))
+            .send()
+            .await
+            .expect("the listener answers")
+    }
+
+    /// GitHub's answer once an app is made from the page it was sent.
+    async fn created(&self, code: &str) -> String {
+        let page = self.visit("").await.text().await.expect("page");
+        let created = self
+            .visit(&format!("created?code={code}&state={}", state_in(&page)))
+            .await;
+        assert_eq!(created.status().as_u16(), 303, "{page}");
+        location(&created)
+    }
+
+    fn finish(self) -> (Output, String, Vec<String>) {
+        let output = self.child.wait_with_output().expect("tenir onboard ends");
+        let (first, rest) = self.told.join().expect("stderr");
+        (output, first, rest)
+    }
+
+    fn state(&self) -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(self.machine.path("tenir/onboard/tenir.json")).expect("state"),
+        )
+        .expect("JSON")
+    }
+}
+
+fn location(response: &reqwest::Response) -> String {
+    response.headers()["location"]
+        .to_str()
+        .expect("a location")
+        .to_owned()
+}
+
+fn planted() -> Planted {
+    Planted {
+        keys: [test_key(), test_key()],
+        secrets: vec![
+            "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c".to_owned(),
+            "whsecVerifyStandIn0000000000000000000000".to_owned(),
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4".to_owned(),
+            "whsecTenirStandIn00000000000000000000000".to_owned(),
+            "ghs_VerifyInstallationTokenStandIn000000".to_owned(),
+            "ghs_TenirInstallationTokenStandIn0000000".to_owned(),
+            "ghu_PersonsUserTokenStandIn0000000000000".to_owned(),
+            "ghr_PersonsRefreshTokenStandIn00000000000000000000000000000000000000000000".to_owned(),
+        ],
+    }
+}
+
+/// A refusal: the run stops on the visit that GitHub's wrong answer makes,
+/// says why, and the state keeps no installation it did not check.
+async fn refused(wrong: Wrong, why: &str) {
+    let planted = planted();
+    let github = github_for_the_apps_wrong(&planted, wrong).await;
+    let clicks = Clicks::start(&github).await;
+    let install = clicks.created("c1").await;
+    let installed = clicks
+        .visit(&format!(
+            "installed?installation_id=186604145&setup_action=install&state={}",
+            state_in(&install)
+        ))
+        .await;
+    if wrong.permissions {
+        assert_eq!(installed.status().as_u16(), 303);
+        clicks.created("c2").await;
+        clicks
+            .visit("callback?code=u1&installation_id=186604298&setup_action=install")
+            .await;
+    } else {
+        let page = installed.text().await.expect("page");
+        assert!(page.contains("Onboarding stopped"), "{page}");
+    }
+    let state = clicks.state();
+    let (output, first, rest) = clicks.finish();
+    let stderr = format!("{first}\n{}", rest.join("\n"));
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains(why), "{why} in {stderr}");
+    if !wrong.permissions {
+        assert!(
+            state["apps"]["verify"]["installationId"].is_null(),
+            "{state:#}"
+        );
+        assert!(state["done"].get("verify-install").is_none());
+    }
+}
+
+#[tokio::test]
+async fn an_installation_that_is_not_the_app_s_is_refused() {
+    refused(
+        Wrong {
+            installation: true,
+            ..Wrong::default()
+        },
+        "the app tenir-verify-alice is not installed on alice/tenir-record as GitHub's answer said",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_app_installed_on_more_than_the_record_is_refused() {
+    refused(
+        Wrong {
+            repositories: true,
+            ..Wrong::default()
+        },
+        "the app tenir-verify-alice is installed on more than alice/tenir-record",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_app_without_the_gate_guide_s_permissions_is_refused() {
+    refused(
+        Wrong {
+            permissions: true,
+            ..Wrong::default()
+        },
+        "the app tenir-verify-alice has the permissions",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn four_clicks_make_and_install_both_apps_with_nothing_copied() {
+    let planted = Planted {
+        keys: [test_key(), test_key()],
+        secrets: vec![
+            "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c".to_owned(),
+            "whsecVerifyStandIn0000000000000000000000".to_owned(),
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4".to_owned(),
+            "whsecTenirStandIn00000000000000000000000".to_owned(),
+            "ghs_VerifyInstallationTokenStandIn000000".to_owned(),
+            "ghs_TenirInstallationTokenStandIn0000000".to_owned(),
+            "ghu_PersonsUserTokenStandIn0000000000000".to_owned(),
+            "ghr_PersonsRefreshTokenStandIn00000000000000000000000000000000000000000000".to_owned(),
+        ],
+    };
+    let github = github_for_the_apps(&planted).await;
+    let machine = Machine::new();
+    machine.docker(&Docker::answering(""));
+    machine.gh(true);
+    std::fs::create_dir_all(machine.path("tenir/onboard")).expect("onboard");
+    std::fs::write(
+        machine.path("tenir/onboard/tenir.json"),
+        state_after_the_record().to_string(),
+    )
+    .expect("state");
+    let uri = github.uri();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tenir"))
+        .args([
+            "onboard",
+            "--json",
+            "--yes",
+            "--until",
+            "tenir-install",
+            "--api",
+            &uri,
+            "--github",
+            &uri,
+        ])
+        .env_clear()
+        .env("PATH", machine.path("bin"))
+        .env("HOME", machine.path("home"))
+        .env("TENIR_HOME", machine.path("tenir"))
+        .env("TENIR_KIND_RELEASES", "http://127.0.0.1:9")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("tenir onboard");
+    let stderr = child.stderr.take().expect("stderr");
+    let told = std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let mut lines = std::io::BufReader::new(stderr).lines();
+        let first = lines.next().expect("a line").expect("text");
+        let rest: Vec<String> = lines.map_while(Result::ok).collect();
+        (first, rest)
+    });
+    // The listener's address, which the state keeps before the person is told it.
+    let address = loop {
+        let state =
+            std::fs::read_to_string(machine.path("tenir/onboard/tenir.json")).unwrap_or_default();
+        if let Some(port) = serde_json::from_str::<Value>(&state)
+            .ok()
+            .and_then(|s| s["apps"]["port"].as_u64())
+        {
+            break format!("http://127.0.0.1:{port}/");
+        }
+        assert!(
+            !told.is_finished(),
+            "tenir onboard ended without an address"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("a browser");
+    let visit = |at: String| {
+        let browser = browser.clone();
+        async move { browser.get(&at).send().await.expect("the listener answers") }
+    };
+    let location = |r: &reqwest::Response| {
+        r.headers()["location"]
+            .to_str()
+            .expect("a location")
+            .to_owned()
+    };
+
+    // 1. The gate's app: its manifest, sent to GitHub's page.
+    let page = visit(address.clone()).await.text().await.expect("page");
+    assert!(
+        page.contains(&format!("action=\"{uri}/settings/apps/new?state=")),
+        "{page}"
+    );
+    for needle in [
+        "\"name\":\"tenir-verify-alice\"",
+        &format!("\"redirect_url\":\"{address}created\""),
+        &format!("\"setup_url\":\"{address}installed\""),
+        "\"public\":false",
+        "\"active\":false",
+        "\"checks\":\"write\"",
+        "\"pull_requests\":\"read\"",
+    ] {
+        assert!(page.contains(needle), "{needle} in {page}");
+    }
+    // 2. GitHub's answer once created: the code, then the install page.
+    let created = visit(format!(
+        "{address}created?code=c1&state={}",
+        state_in(&page)
+    ))
+    .await;
+    assert_eq!(created.status().as_u16(), 303);
+    let install = location(&created);
+    assert!(
+        install.starts_with(&format!(
+            "{uri}/apps/tenir-verify-alice/installations/new?state="
+        )) && install.ends_with("&suggested_target_id=7&repository_ids%5B%5D=99"),
+        "{install}"
+    );
+    // 3. GitHub's answer once installed, with the installation's ID.
+    let installed = visit(format!(
+        "{address}installed?installation_id=186604145&setup_action=install&state={}",
+        state_in(&install)
+    ))
+    .await;
+    assert_eq!(
+        (installed.status().as_u16(), location(&installed)),
+        (303, "/".to_owned())
+    );
+    // 4. Tenir's app: made to sign the person in with its install.
+    let page = visit(address.clone()).await.text().await.expect("page");
+    for needle in [
+        "\"name\":\"tenir-alice\"",
+        &format!("\"callback_urls\":[\"{address}callback\"]"),
+        "\"request_oauth_on_install\":true",
+        "\"actions\":\"write\"",
+        "\"contents\":\"write\"",
+    ] {
+        assert!(page.contains(needle), "{needle} in {page}");
+    }
+    let created = visit(format!(
+        "{address}created?code=c2&state={}",
+        state_in(&page)
+    ))
+    .await;
+    assert!(
+        location(&created).starts_with(&format!("{uri}/apps/tenir-alice/installations/new?state="))
+    );
+    let done = visit(format!(
+        "{address}callback?code=u1&installation_id=186604298&setup_action=install"
+    ))
+    .await
+    .text()
+    .await
+    .expect("page");
+    assert!(done.contains("you are signed in as alice"), "{done}");
+
+    let output = child.wait_with_output().expect("tenir onboard ends");
+    let (first, rest) = told.join().expect("stderr");
+    assert!(
+        first.starts_with(&format!("Open {address} in your browser.")),
+        "{first} {rest:?}"
+    );
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}");
+    assert_eq!(
+        ids(&ran["done"]),
+        ["verify-app", "verify-install", "tenir-app", "tenir-install"],
+        "{ran:#}"
+    );
+
+    // What the state keeps: IDs and the paths of files the person alone reads.
+    let text = std::fs::read_to_string(machine.path("tenir/onboard/tenir.json")).expect("state");
+    for secret in planted.secrets.iter().chain(planted.keys.iter()) {
+        assert!(
+            !text.contains(secret.trim()),
+            "a secret is in the state: {text}"
+        );
+    }
+    assert!(!text.contains("BEGIN"));
+    let state: Value = serde_json::from_str(&text).expect("JSON");
+    let mode = |p: &str| std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+    for (which, id, client, installation, key, secret, webhook) in [
+        (
+            "verify",
+            5_957_373,
+            "Iv23liVerify",
+            186_604_145,
+            &planted.keys[0],
+            &planted.secrets[0],
+            &planted.secrets[1],
+        ),
+        (
+            "tenir",
+            5_957_378,
+            "Iv23liTenir",
+            186_604_298,
+            &planted.keys[1],
+            &planted.secrets[2],
+            &planted.secrets[3],
+        ),
+    ] {
+        let app = &state["apps"][which];
+        assert_eq!(
+            (
+                app["id"].as_u64(),
+                app["clientId"].as_str(),
+                app["installationId"].as_u64()
+            ),
+            (Some(id), Some(client), Some(installation))
+        );
+        for (field, content) in [
+            ("keyFile", key),
+            ("clientSecretFile", secret),
+            ("webhookSecretFile", webhook),
+        ] {
+            let file = app[field].as_str().expect(field);
+            assert_eq!(&std::fs::read_to_string(file).expect(field), content);
+            assert_eq!(mode(file), 0o600, "{field}");
+            assert!(file.starts_with(&machine.path("tenir/onboard/tenir").display().to_string()));
+        }
+    }
+    assert_eq!(
+        state["done"]["tenir-install"]["note"],
+        "installation 186604298 on alice/tenir-record alone; signed in as alice; both apps have the gate guide's permissions"
+    );
+    // The person is signed in, as tenir login keeps it.
+    let login: Value = serde_json::from_str(
+        &std::fs::read_to_string(machine.path("tenir/login.json")).expect("login.json"),
+    )
+    .expect("JSON");
+    assert_eq!(
+        (login["login"].as_str(), login["clientId"].as_str()),
+        (Some("alice"), Some("Iv23liTenir"))
+    );
+    assert_eq!(login["token"], planted.secrets[6]);
+    assert_eq!(
+        mode(&machine.path("tenir/login.json").display().to_string()),
+        0o600
+    );
+    // Nothing secret was printed.
+    let printed = format!("{}{first}{rest:?}", stdout(&output));
+    for secret in &planted.secrets {
+        assert!(!printed.contains(secret.as_str()), "printed: {printed}");
+    }
 }

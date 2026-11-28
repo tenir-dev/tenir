@@ -195,6 +195,17 @@ pub(crate) struct Judged {
     pub not_met_reasons: Vec<String>,
 }
 
+/// The report of `tenir preflight --json` on what was observed, with no
+/// snapshot storage named, as on kind.
+pub(crate) fn report_json(observed: Observed) -> anyhow::Result<String> {
+    let index = super::packs()?;
+    Ok(serde_json::to_string_pretty(&report(
+        &index,
+        observed,
+        SnapshotStore::NotSet,
+    ))?)
+}
+
 /// The judgement of what was observed, with no snapshot storage named, as
 /// on kind.
 pub(crate) fn judge(observed: Observed) -> anyhow::Result<Judged> {
