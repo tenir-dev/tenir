@@ -177,6 +177,7 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
             version: Version::V1alpha1,
             cluster: cluster.clone(),
             release: env!("CARGO_PKG_VERSION").to_owned(),
+            build: None,
             components,
             workloads: Vec::new(),
         },

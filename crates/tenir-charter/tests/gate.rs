@@ -30,6 +30,10 @@ struct Case {
     approvals: Vec<String>,
     passes: bool,
     expect: Vec<Expect>,
+    /// Errors the head must have, each found in part in one error's message.
+    /// Without it, the head must at least load without errors.
+    #[serde(default)]
+    errors: Vec<String>,
     /// The moment the change is judged at. Every case is judged at a fixed
     /// one, so that no verdict turns with the day the tests run.
     #[serde(default = "judged_at")]
@@ -74,7 +78,10 @@ fn run(name: &str) -> (Case, Report) {
     let (base, base_errors) = Snapshot::from_files(base_files);
     let (head, mut head_errors) = Snapshot::from_files(head_files);
     assert!(base_errors.is_empty(), "{name}: base: {base_errors:#?}");
-    assert!(head_errors.is_empty(), "{name}: head: {head_errors:#?}");
+    assert!(
+        head_errors.is_empty() || !case.errors.is_empty(),
+        "{name}: head: {head_errors:#?}"
+    );
     let packs = Index::builtin().expect("the packs in packs/ load");
     let mismatches = tenir_packs::render::check_change(&base, &head, &packs, &ArgoCd);
     let rendered = mismatches.is_empty();
@@ -84,6 +91,14 @@ fn run(name: &str) -> (Case, Report) {
         message: m.message,
     }));
     head_errors.extend(tenir_charter::placements(&base, &head));
+    // No commit exists here: the base's commit is the id that a case's head
+    // writes for it (fixtures/gate/README.md), as `tenir verify`'s matrix
+    // makes it the base's own.
+    head_errors.extend(tenir_charter::starts(
+        &base,
+        &head,
+        "0000000000000000000000000000000000000000",
+    ));
     let pushers = case
         .pushed
         .clone()
@@ -133,6 +148,15 @@ fn the_gate_matrix_holds() {
         let (case, report) = run(&name);
         let text = report.to_text();
         assert_eq!(report.passed, case.passes, "{name}: passed\n{text}");
+        for error in &case.errors {
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.revision == "head" && e.message.contains(error.as_str())),
+                "{name}: no head error says …{error}…\n{text}"
+            );
+        }
 
         let by_change: BTreeMap<&str, _> = report
             .verdicts

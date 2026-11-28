@@ -4,6 +4,7 @@
 //! Where a change began. A revert is judged by being the tree of the commit
 //! a change began from, so that commit is fixed when the change opens, to
 //! the one it starts from, and never changes while the change is under way.
+//! A first build's `build.from` is fixed the same way, and its entry with it.
 
 use tenir_record::snapshot::{RecordError, Snapshot};
 
@@ -14,6 +15,47 @@ pub fn starts(base: &Snapshot, head: &Snapshot, base_commit: &str) -> Vec<Record
     let mut errors = Vec::new();
     for (cluster, platform) in &head.platforms {
         let before = base.platforms.get(cluster);
+        // A first build is one change: it opens at the base's commit, and
+        // keeps its entry and that commit until it ends.
+        if let Some(build) = &platform.build {
+            let mut error = |field: &str, message: String| {
+                errors.push(RecordError {
+                    path: format!("platform/{cluster}/platform.yaml"),
+                    field: field.to_owned(),
+                    message,
+                });
+            };
+            match before.and_then(|b| b.build.as_ref()) {
+                Some(was) => {
+                    if was.entry != build.entry {
+                        error(
+                            "build.entry",
+                            format!(
+                                "changed while the build is under way: it stays {}",
+                                was.entry
+                            ),
+                        );
+                    }
+                    if was.from != build.from {
+                        error(
+                            "build.from",
+                            format!(
+                                "changed while the build is under way: it stays {}, the commit the build began from",
+                                was.from
+                            ),
+                        );
+                    }
+                }
+                None if build.from != base_commit => error(
+                    "build.from",
+                    format!(
+                        "names {}, not {base_commit}, the commit the build begins from",
+                        build.from
+                    ),
+                ),
+                None => {}
+            }
+        }
         for (i, component) in platform.components.iter().enumerate() {
             let Some(change) = &component.change else {
                 continue;

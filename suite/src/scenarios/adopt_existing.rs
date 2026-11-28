@@ -43,6 +43,7 @@ async fn install_substrate_by_hand(cluster: &Cluster) -> anyhow::Result<()> {
             version: tenir_record::Version::V1alpha1,
             cluster: lab(),
             release: env!("CARGO_PKG_VERSION").into(),
+            build: None,
             components: vec![substrate.component.clone()],
             workloads: Vec::new(),
         },

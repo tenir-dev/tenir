@@ -1918,6 +1918,7 @@ where
                 version: Version::V1alpha1,
                 cluster: self.cluster.clone(),
                 release: self_update::this_release(&self.packs),
+                build: None,
                 components: Vec::new(),
                 workloads: Vec::new(),
             });

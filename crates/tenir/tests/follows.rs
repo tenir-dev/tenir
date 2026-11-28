@@ -76,6 +76,34 @@ fn the_judge_comes_from_platform_files_alone_and_never_moves_back() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "0.6.0\n");
 }
 
+/// A release before this one cannot read a platform file with a first build
+/// under way, and so cannot name its release; this one can.
+#[test]
+fn a_platform_with_a_first_build_names_its_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "base"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    git(root, &["checkout", "-q", "-b", "head"]);
+    std::fs::create_dir_all(root.join("platform/lab")).unwrap();
+    std::fs::write(
+        root.join("platform/lab/platform.yaml"),
+        "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.9.0\n\
+         build: { entry: build-lab-0-9-0, from: 06da3b73fc9aacf144a061f1c9beb110949f1814 }\n\
+         components:\n  - { name: argo-cd, pack: argo-cd, version: v3.6.1, reason: The cluster has no GitOps engine. }\n",
+    )
+    .unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "head"]);
+    let out = follows(root, "0.4.0");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "0.9.0\n");
+}
+
 #[test]
 fn a_release_that_is_not_a_version_fails() {
     let dir = tempfile::tempdir().unwrap();
