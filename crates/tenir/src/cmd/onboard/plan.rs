@@ -1,0 +1,636 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The plan: from the findings and the state, the ordered steps to "kept".
+//! Each step is done by `tenir` itself, is a `click` on one page on GitHub,
+//! or is a `choose`, a default from discovery that the person may change.
+//! A step the state records as done is left out. The plan names every step,
+//! including those this release cannot run yet, which say so when run.
+
+use serde::{Deserialize, Serialize};
+
+use super::finding::{Finding, Status};
+use super::state::State;
+
+pub const DEFAULT_REPOSITORY: &str = "tenir-record";
+pub const DEFAULT_CLUSTER: &str = "tenir";
+pub const DEFAULT_TEAM: &str = "growth";
+
+/// A step, by a name that stays the same from one release to the next:
+/// the state keeps it, and an agent asks for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StepId {
+    Docker,
+    Owner,
+    Repository,
+    Cluster,
+    Team,
+    KindCluster,
+    Record,
+    RulesetCheck,
+    VerifyApp,
+    VerifyInstall,
+    TenirApp,
+    TenirInstall,
+    Runner,
+    Gate,
+    Images,
+    Install,
+    Context,
+    Sample,
+    Build,
+    Kept,
+}
+
+impl StepId {
+    pub const ALL: [StepId; 20] = [
+        Self::Docker,
+        Self::Owner,
+        Self::Repository,
+        Self::Cluster,
+        Self::Team,
+        Self::KindCluster,
+        Self::Record,
+        Self::RulesetCheck,
+        Self::VerifyApp,
+        Self::VerifyInstall,
+        Self::TenirApp,
+        Self::TenirInstall,
+        Self::Runner,
+        Self::Gate,
+        Self::Images,
+        Self::Install,
+        Self::Context,
+        Self::Sample,
+        Self::Build,
+        Self::Kept,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Owner => "owner",
+            Self::Repository => "repository",
+            Self::Cluster => "cluster",
+            Self::Team => "team",
+            Self::KindCluster => "kind-cluster",
+            Self::Record => "record",
+            Self::RulesetCheck => "ruleset-check",
+            Self::VerifyApp => "verify-app",
+            Self::VerifyInstall => "verify-install",
+            Self::TenirApp => "tenir-app",
+            Self::TenirInstall => "tenir-install",
+            Self::Runner => "runner",
+            Self::Gate => "gate",
+            Self::Images => "images",
+            Self::Install => "install",
+            Self::Context => "context",
+            Self::Sample => "sample",
+            Self::Build => "build",
+            Self::Kept => "kept",
+        }
+    }
+
+    pub fn by(self) -> By {
+        match self {
+            Self::Docker | Self::Owner | Self::Repository | Self::Cluster | Self::Team => {
+                By::Choose
+            }
+            Self::VerifyApp | Self::VerifyInstall | Self::TenirApp | Self::TenirInstall => {
+                By::Click
+            }
+            _ => By::Tenir,
+        }
+    }
+
+    /// Whether this release of `tenir` can run the step.
+    pub fn built(self) -> bool {
+        self.by() == By::Choose
+    }
+
+    /// The findings that must not be missing for the step to run.
+    pub fn needs(self) -> &'static [&'static str] {
+        const MACHINE: &[&str] = &[
+            "machine.docker",
+            "machine.memory",
+            "machine.cpus",
+            "machine.kernel",
+            "machine.architecture",
+            "cluster.kind",
+            "registry.kind",
+        ];
+        match self {
+            Self::Docker | Self::Cluster | Self::Team => &[],
+            Self::Owner => &["github.cli", "github.owner"],
+            Self::Repository => &["github.record"],
+            Self::KindCluster => MACHINE,
+            Self::Record => &[
+                "github.cli",
+                "github.scopes",
+                "github.owner",
+                "github.rulesets",
+                "github.record",
+                "cluster.preflight",
+            ],
+            Self::RulesetCheck | Self::Gate => &["github.rulesets"],
+            Self::VerifyApp | Self::VerifyInstall | Self::TenirApp | Self::TenirInstall => {
+                &["github.apps"]
+            }
+            Self::Runner => &["machine.docker"],
+            Self::Images => &["registry.kind", "registry.named"],
+            Self::Install => &["cluster.kind", "cluster.preflight"],
+            Self::Context | Self::Sample | Self::Build | Self::Kept => &[],
+        }
+    }
+}
+
+impl std::fmt::Display for StepId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Who does a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum By {
+    /// `tenir onboard` does it.
+    Tenir,
+    /// The person, on one page on GitHub that `tenir onboard` opens.
+    Click,
+    /// A default from discovery, which the person may change with a flag.
+    Choose,
+}
+
+impl std::fmt::Display for By {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tenir => "tenir",
+            Self::Click => "click",
+            Self::Choose => "choose",
+        })
+    }
+}
+
+/// What the plan is for: the chosen values, or the defaults from discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chosen {
+    /// `None` while GitHub cannot be read.
+    pub owner: Option<String>,
+    pub repository: String,
+    pub cluster: String,
+    pub team: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
+}
+
+impl Chosen {
+    pub fn record(&self) -> String {
+        format!(
+            "{}/{}",
+            self.owner.as_deref().unwrap_or("<owner>"),
+            self.repository
+        )
+    }
+}
+
+/// The two apps' names for an owner: GitHub's names are unique on all of
+/// GitHub and at most 34 characters long, and `tenir` is taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppNames {
+    pub verify: String,
+    pub tenir: String,
+}
+
+pub fn app_names(owner: &str) -> AppNames {
+    let mut slug = String::new();
+    for c in owner.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let cut = |name: String| -> String {
+        let cut: String = name.chars().take(34).collect();
+        cut.trim_end_matches('-').to_owned()
+    };
+    AppNames {
+        verify: cut(format!("tenir-verify-{}", slug.trim_matches('-'))),
+        tenir: cut(format!("tenir-{}", slug.trim_matches('-'))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Step {
+    /// Its place among all the plan's steps, done ones included.
+    pub number: usize,
+    pub id: StepId,
+    pub by: By,
+    pub what: String,
+    pub why: String,
+    /// Whether this release can run it; one that cannot says so when run.
+    pub built: bool,
+    pub needs: Vec<&'static str>,
+    /// The findings it waits on now: missing, and the person's to fix.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waits_on: Vec<&'static str>,
+    /// What it asks before it acts, unless the person has answered already.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asks: Option<String>,
+    /// The command that runs it, or changes the choice.
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Plan {
+    pub chosen: Chosen,
+    /// The steps to do, in order.
+    pub steps: Vec<Step>,
+    /// The steps the state records as done, in order.
+    pub done: Vec<StepId>,
+    pub total: usize,
+}
+
+impl Plan {
+    pub fn next(&self) -> Option<&Step> {
+        self.steps.first()
+    }
+
+    /// How many of the steps to do are clicks.
+    pub fn clicks(&self) -> usize {
+        self.steps.iter().filter(|s| s.by == By::Click).count()
+    }
+}
+
+fn status(findings: &[Finding], id: &str) -> Option<Status> {
+    findings.iter().find(|f| f.id == id).map(|f| f.status)
+}
+
+/// The plan from the findings, the state and what is chosen.
+pub fn build(findings: &[Finding], chosen: &Chosen, state: Option<&State>) -> Plan {
+    let done = |id: StepId| state.is_some_and(|s| s.is_done(id));
+    let included: Vec<StepId> = StepId::ALL
+        .into_iter()
+        .filter(|id| match id {
+            // A second Docker is a choice only when there is one.
+            StepId::Docker => {
+                done(*id) || status(findings, "machine.docker") == Some(Status::Choose)
+            }
+            // The plan is read on the record when it could not be before.
+            StepId::RulesetCheck => {
+                done(*id) || status(findings, "github.rulesets") == Some(Status::Unknown)
+            }
+            _ => true,
+        })
+        .collect();
+    let mut steps = Vec::new();
+    let mut done_steps = Vec::new();
+    for (index, id) in included.iter().enumerate() {
+        if done(*id) {
+            done_steps.push(*id);
+            continue;
+        }
+        let waits_on: Vec<&'static str> = id
+            .needs()
+            .iter()
+            .copied()
+            .filter(|need| findings.iter().any(|f| f.id == *need && f.blocks()))
+            .collect();
+        let (what, why, asks) = words(*id, chosen);
+        steps.push(Step {
+            number: index + 1,
+            id: *id,
+            by: id.by(),
+            what,
+            why,
+            built: id.built(),
+            needs: id.needs().to_vec(),
+            waits_on,
+            asks,
+            command: command(*id, chosen),
+        });
+    }
+    Plan {
+        chosen: chosen.clone(),
+        steps,
+        done: done_steps,
+        total: included.len(),
+    }
+}
+
+fn command(id: StepId, chosen: &Chosen) -> String {
+    let flag = |flag: &str, value: &str| format!("tenir onboard {flag} {value}");
+    match id {
+        StepId::Docker => flag(
+            "--docker-context",
+            chosen.docker.as_deref().unwrap_or("<context>"),
+        ),
+        StepId::Owner => flag("--owner", chosen.owner.as_deref().unwrap_or("<owner>")),
+        StepId::Repository => flag("--repository", &chosen.repository),
+        StepId::Cluster => flag("--cluster", &chosen.cluster),
+        StepId::Team => flag("--team", &chosen.team),
+        _ => "tenir onboard".to_owned(),
+    }
+}
+
+/// What a step does, why, and what it asks first.
+fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
+    let record = chosen.record();
+    let cluster = &chosen.cluster;
+    let team = &chosen.team;
+    let apps = app_names(chosen.owner.as_deref().unwrap_or("owner"));
+    let (what, why, asks) = match id {
+        StepId::Docker => (
+            format!(
+                "The Docker to use: {}.",
+                chosen.docker.as_deref().unwrap_or("the current context")
+            ),
+            "Kind's node, the registry and the gate's runner run in it.".to_owned(),
+            None,
+        ),
+        StepId::Owner => (
+            format!(
+                "The record's owner: {}.",
+                chosen.owner.as_deref().unwrap_or("not known until gh can be read")
+            ),
+            "The record repository and the two GitHub apps belong to it.".to_owned(),
+            None,
+        ),
+        StepId::Repository => (
+            format!("The record repository: {record}, private."),
+            "The record holds everything Tenir knows and does; every change to it is a pull request.".to_owned(),
+            None,
+        ),
+        StepId::Cluster => (
+            format!("The cluster's name: {cluster}, in kind and in the record; its context is kind-{cluster}."),
+            "The charter is the cluster's, by this name.".to_owned(),
+            None,
+        ),
+        StepId::Team => (
+            format!("The first team: {team}, with you in it."),
+            "The sample task is this team's, and the charter gives it a share of the cluster.".to_owned(),
+            None,
+        ),
+        StepId::KindCluster => (
+            format!("Create the kind cluster {cluster} and its registry, with what Agent Substrate needs."),
+            "Tenir builds the platform on it. Kind is fetched at a pinned release and checked by its sum.".to_owned(),
+            None,
+        ),
+        StepId::Record => (
+            format!(
+                "Create {record}, private, and commit its first files: the charter of {cluster} with team {team} and its share, and the gate's workflow."
+            ),
+            "Every change to the platform is a pull request on the record, which the gate judges.".to_owned(),
+            Some(format!("Create the private repository {record} on GitHub?")),
+        ),
+        StepId::RulesetCheck => (
+            format!("Check on {record} that its owner's plan allows a ruleset on a private repository."),
+            "Without a ruleset the gate cannot be required. It is checked before any app is made.".to_owned(),
+            None,
+        ),
+        StepId::VerifyApp => (
+            format!("Create the app {} on GitHub, on the page this opens.", apps.verify),
+            "It posts the gate's check, tenir/verify, and nothing else. Its key goes to the record's protected environment alone.".to_owned(),
+            None,
+        ),
+        StepId::VerifyInstall => (
+            format!("Install {} on {record} alone.", apps.verify),
+            "The ruleset requires the gate's check from this installation.".to_owned(),
+            None,
+        ),
+        StepId::TenirApp => (
+            format!("Create Tenir's app {} on GitHub, on the page this opens.", apps.tenir),
+            "Tenir opens its pull requests and reads the record as this app. Its key goes to the cluster alone.".to_owned(),
+            None,
+        ),
+        StepId::TenirInstall => (
+            format!("Install and authorise {} on {record} alone. The same click signs you in.", apps.tenir),
+            "The keeper acts through this installation, and you act as yourself through the sign-in.".to_owned(),
+            None,
+        ),
+        StepId::Runner => (
+            format!("Start the gate's runner in Docker, on the cluster's network, registered to {record} alone."),
+            "On kind, GitHub's own runners cannot read the cluster's registry, so the gate would fail a placement closed.".to_owned(),
+            None,
+        ),
+        StepId::Gate => (
+            format!(
+                "Set up the gate on {record}: its variables, the environment tenir-verify with the key, the Actions permissions and the ruleset tenir-gate; then a test pull request shows that the check comes from {}.",
+                apps.verify
+            ),
+            "A change merges only once the gate has passed on it.".to_owned(),
+            None,
+        ),
+        StepId::Images => (
+            "Copy every image this release's packs pin into the cluster's registry, by digest.".to_owned(),
+            "The cluster pulls only from the registry its owners chose.".to_owned(),
+            None,
+        ),
+        StepId::Install => (
+            format!("Install Tenir on the cluster {cluster}, as you, through the context kind-{cluster}: Argo CD, the keeper and its Secrets. Then wait for the keeper."),
+            "The keeper builds and keeps the platform from the record.".to_owned(),
+            Some(format!("Apply Tenir's bootstrap manifests to the cluster {cluster}?")),
+        ),
+        StepId::Context => (
+            "Keep the record's name, the apps' IDs and the keeper's address beside your sign-in.".to_owned(),
+            "Then tenir's commands need no variables.".to_owned(),
+            None,
+        ),
+        StepId::Sample => (
+            format!("Build the sample agent echo, push it to the registry, declare it as team {team}'s workload, and accept it."),
+            "It is the task Tenir runs and keeps at the end.".to_owned(),
+            None,
+        ),
+        StepId::Build => (
+            format!("Approve the first build's platform changes in your name, each only when all its files are under platform/{cluster}/ or changelog/{cluster}/."),
+            "The charter asks ops about installs; you agree once instead of at every step.".to_owned(),
+            Some("Approve the first build's platform changes in your name, as ops?".to_owned()),
+        ),
+        StepId::Kept => (
+            format!("Wait until {team}/echo is kept: its scenario proven."),
+            "From then on Tenir runs it and keeps it.".to_owned(),
+            None,
+        ),
+    };
+    (what, why, asks)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::cmd::onboard::finding::Probe;
+
+    fn chosen() -> Chosen {
+        Chosen {
+            owner: Some("alice".into()),
+            repository: DEFAULT_REPOSITORY.into(),
+            cluster: DEFAULT_CLUSTER.into(),
+            team: DEFAULT_TEAM.into(),
+            docker: None,
+            registry: None,
+        }
+    }
+
+    /// The findings on a machine with only Docker and a signed-in `gh`.
+    pub(crate) fn only_docker_and_gh() -> Vec<Finding> {
+        let mut findings: Vec<Finding> = [
+            "machine.docker",
+            "machine.memory",
+            "machine.cpus",
+            "machine.kernel",
+            "machine.architecture",
+            "github.cli",
+            "github.scopes",
+            "github.owner",
+            "github.rulesets",
+        ]
+        .into_iter()
+        .map(|id| Finding::found(id, Probe::Machine, "found"))
+        .collect();
+        for id in [
+            "github.record",
+            "github.apps",
+            "cluster.kind",
+            "registry.kind",
+        ] {
+            findings.push(Finding::made_by_a_step(
+                id,
+                Probe::Github,
+                "not yet",
+                "a step makes it",
+            ));
+        }
+        findings
+    }
+
+    #[test]
+    fn every_step_with_four_clicks() {
+        let plan = build(&only_docker_and_gh(), &chosen(), None);
+        let ids: Vec<&str> = plan.steps.iter().map(|s| s.id.name()).collect();
+        assert_eq!(
+            ids,
+            [
+                "owner",
+                "repository",
+                "cluster",
+                "team",
+                "kind-cluster",
+                "record",
+                "verify-app",
+                "verify-install",
+                "tenir-app",
+                "tenir-install",
+                "runner",
+                "gate",
+                "images",
+                "install",
+                "context",
+                "sample",
+                "build",
+                "kept",
+            ]
+        );
+        assert_eq!(plan.clicks(), 4);
+        assert_eq!(plan.total, 18);
+        assert!(plan.done.is_empty());
+        for step in &plan.steps {
+            assert!(step.waits_on.is_empty(), "{step:?}");
+            assert_eq!(step.built, step.by == By::Choose, "{step:?}");
+        }
+        assert_eq!(plan.steps.iter().filter(|s| s.by == By::Choose).count(), 4);
+        let record = plan
+            .steps
+            .iter()
+            .find(|s| s.id == StepId::Record)
+            .expect("record");
+        assert_eq!(
+            record.asks.as_deref(),
+            Some("Create the private repository alice/tenir-record on GitHub?")
+        );
+    }
+
+    #[test]
+    fn a_done_step_is_left_out() {
+        let mut state = State::new("tenir");
+        state.mark_done(StepId::Owner, None);
+        state.mark_done(StepId::Repository, None);
+        let plan = build(&only_docker_and_gh(), &chosen(), Some(&state));
+        assert_eq!(plan.done, [StepId::Owner, StepId::Repository]);
+        assert_eq!(plan.next().map(|s| s.id), Some(StepId::Cluster));
+        assert!(
+            plan.steps
+                .iter()
+                .all(|s| !matches!(s.id, StepId::Owner | StepId::Repository))
+        );
+        assert_eq!(
+            plan.next().map(|s| s.number),
+            Some(3),
+            "numbers count the done steps"
+        );
+        assert_eq!(plan.total, 18);
+    }
+
+    #[test]
+    fn a_blocking_finding_holds_the_steps_that_need_it() {
+        let mut findings = only_docker_and_gh();
+        let scopes = findings
+            .iter_mut()
+            .find(|f| f.id == "github.scopes")
+            .expect("scopes");
+        *scopes = Finding::missing(
+            "github.scopes",
+            Probe::Github,
+            "lacks workflow",
+            "gh auth refresh -h github.com -s workflow",
+        );
+        let plan = build(&findings, &chosen(), None);
+        let waiting: Vec<StepId> = plan
+            .steps
+            .iter()
+            .filter(|s| !s.waits_on.is_empty())
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(waiting, [StepId::Record]);
+    }
+
+    #[test]
+    fn conditional_steps_appear_when_the_findings_ask_for_them() {
+        let mut findings = only_docker_and_gh();
+        for f in &mut findings {
+            if f.id == "machine.docker" {
+                f.status = Status::Choose;
+            }
+            if f.id == "github.rulesets" {
+                f.status = Status::Unknown;
+            }
+        }
+        let plan = build(&findings, &chosen(), None);
+        assert_eq!(plan.steps[0].id, StepId::Docker);
+        assert!(plan.steps.iter().any(|s| s.id == StepId::RulesetCheck));
+        assert_eq!(plan.total, 20);
+    }
+
+    #[test]
+    fn app_names_fit_github() {
+        assert_eq!(
+            app_names("AymenSegni"),
+            AppNames {
+                verify: "tenir-verify-aymensegni".into(),
+                tenir: "tenir-aymensegni".into()
+            }
+        );
+        let long = app_names("a-very-long-organisation-name-of-thirty-nine");
+        assert!(
+            long.verify.len() <= 34 && long.tenir.len() <= 34,
+            "{long:?}"
+        );
+        assert!(!long.verify.ends_with('-'));
+    }
+}
