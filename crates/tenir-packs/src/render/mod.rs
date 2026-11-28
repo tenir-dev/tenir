@@ -45,6 +45,9 @@ impl Generated {
 pub trait Marks {
     /// Marks an object with its step's wave. A higher wave applies later.
     fn mark(&self, object: &mut Map<String, Value>, wave: u32);
+    /// Marks an object of a kind that a Job of the platform defines, so that
+    /// a sync that starts before the Job has run does not refuse it.
+    fn mark_defined_later(&self, _object: &mut Map<String, Value>) {}
 }
 
 /// No marks.

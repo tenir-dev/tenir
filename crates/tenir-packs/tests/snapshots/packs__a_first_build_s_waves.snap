@@ -1,0 +1,37 @@
+---
+source: crates/tenir-packs/tests/packs.rs
+expression: waves(&building)
+---
+  0 platform/lab/system/agent-substrate/installer-access.yaml
+  0 platform/lab/system/argo-cd/install.yaml
+  0 platform/lab/system/argo-cd/namespace.yaml
+  1 platform/lab/system/agent-substrate/install.yaml
+  1 platform/lab/system/argo-cd/applications.yaml
+  1 platform/lab/system/argo-cd/projects.yaml
+  2 platform/lab/system/agent-substrate/access-policy.yaml
+  2 platform/lab/system/agent-substrate/keeper-access.yaml
+100 platform/lab/system/ax/namespace.yaml
+100 platform/lab/system/ax/postgres.yaml
+100 platform/lab/system/tenir-workers/namespace.yaml
+100 platform/lab/system/tenir-workers/trial-access.yaml
+100 platform/lab/system/tenir-workers/workerpool.yaml
+100 platform/lab/system/tenir/engine.yaml
+100 platform/lab/system/tenir/keeper.yaml
+100 platform/lab/system/tenir/namespace.yaml
+100 platform/lab/system/tenir/rbac.yaml
+101 platform/lab/system/ax/network-policy.yaml
+101 platform/lab/system/ax/rbac.yaml
+101 platform/lab/system/ax/server.yaml
+  - platform/lab/system/tenir/agent.yaml, no object
+  - platform/lab/system/tenir/console.yaml, no object
+  - platform/lab/system/tenir/slack.yaml, no object
+
+sync options:
+Job/agent-substrate-access-policy: Force=true,Replace=true
+Job/agent-substrate-install: Force=true,Replace=true
+Application/tenir-system: Prune=false
+Application/tenir-apps: Prune=false
+AppProject/tenir-system: Prune=false
+AppProject/tenir-apps: Prune=false
+Job/ax-postgres-password: Force=true,Replace=true
+WorkerPool/tenir-workers: SkipDryRunOnMissingResource=true

@@ -24,6 +24,8 @@ spec:
     automated:
       prune: true
       selfHeal: true
+    retry:
+      limit: 0
     syncOptions:
     - ApplyOutOfSyncOnly=true
 ---
