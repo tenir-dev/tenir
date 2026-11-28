@@ -145,6 +145,17 @@ pub enum Change {
         name: String,
         from: PathBuf,
     },
+    /// `docker build` of an image from a folder that holds its build file.
+    BuildFolder {
+        context: Option<String>,
+        tag: String,
+        folder: PathBuf,
+    },
+    /// `docker push` of an image to its registry.
+    Push {
+        context: Option<String>,
+        tag: String,
+    },
 }
 
 /// One program to run: its name or path, its arguments, its environment
@@ -486,6 +497,20 @@ impl Change {
                 invocation.stdin = Some(Input::File(from.clone()));
                 invocation
             }
+            Self::BuildFolder {
+                context,
+                tag,
+                folder,
+            } => docker(
+                context,
+                vec![
+                    "build".into(),
+                    "--tag".into(),
+                    tag.clone(),
+                    folder.display().to_string(),
+                ],
+            ),
+            Self::Push { context, tag } => docker(context, words(&["push", tag.as_str()])),
         }
     }
 
@@ -694,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn the_runner_s_changes_are_the_spike_s_and_the_secret_the_guide_s() {
+    fn the_runner_s_the_sample_s_and_the_secret_s_changes_are_those_made_by_hand() {
         let context = Some("rancher-desktop".to_owned());
         let changes = [
             Change::BuildImage {
@@ -717,6 +742,15 @@ mod tests {
                 image: "tenir-onboard-runner:1".into(),
                 script: "exec ./run.sh".into(),
             },
+            Change::BuildFolder {
+                context: context.clone(),
+                tag: "localhost:5001/lab/echo:1.0".into(),
+                folder: PathBuf::from("/Users/a/.config/tenir/onboard/lab/echo"),
+            },
+            Change::Push {
+                context: None,
+                tag: "localhost:5001/lab/echo:1.0".into(),
+            },
             Change::EnvironmentSecret {
                 repository: "alice/tenir-record".into(),
                 environment: "tenir-verify".into(),
@@ -731,6 +765,8 @@ mod tests {
                 "docker --context rancher-desktop build --tag tenir-onboard-runner:1 --label dev.tenir.onboard.dockerfile=abc -",
                 "docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock --entrypoint stat tenir-onboard-runner:1 -c %g /var/run/docker.sock",
                 "docker run -d --name tenir-lab-runner --restart=unless-stopped --label dev.tenir.onboard.cluster=lab --network lab --volume /var/run/docker.sock:/var/run/docker.sock --group-add 102 --volume /Users/a/.config/tenir/onboard/lab/runner:/Users/a/.config/tenir/onboard/lab/runner --entrypoint sh tenir-onboard-runner:1 -c exec ./run.sh",
+                "docker --context rancher-desktop build --tag localhost:5001/lab/echo:1.0 /Users/a/.config/tenir/onboard/lab/echo",
+                "docker push localhost:5001/lab/echo:1.0",
                 "gh secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record --env tenir-verify",
             ]
         );
