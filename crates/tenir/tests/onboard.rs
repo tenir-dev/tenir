@@ -288,12 +288,10 @@ async fn discover_only_reads_and_writes_nothing() {
     let registry = registry().await;
     let machine = Machine::new();
     let port = registry.address().port();
+    let node = r#"{"Image":"kindest/node:v1.37.0","Labels":"io.x-k8s.kind.cluster=tenir,io.x-k8s.kind.role=control-plane","Names":"tenir-control-plane","Networks":"kind","Ports":"127.0.0.1:61234->6443/tcp","State":"running"}"#;
     let ps = format!(
-        "{}\n{}",
-        r#"{"Image":"kindest/node:v1.37.0","Labels":"io.x-k8s.kind.cluster=tenir,io.x-k8s.kind.role=control-plane","Names":"tenir-control-plane","Networks":"kind","Ports":"127.0.0.1:61234->6443/tcp","State":"running"}"#,
-        format!(
-            r#"{{"Image":"registry:3","Labels":"","Names":"kind-registry","Networks":"bridge,kind","Ports":"127.0.0.1:{port}->5000/tcp","State":"running"}}"#
-        )
+        r#"{node}
+{{"Image":"registry:3","Labels":"","Names":"kind-registry","Networks":"bridge,kind","Ports":"127.0.0.1:{port}->5000/tcp","State":"running"}}"#
     );
     machine.docker(&Docker::answering(&ps));
     machine.gh(true);
