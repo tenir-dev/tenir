@@ -446,6 +446,19 @@ impl GitHost for GitHub {
             .ok_or_else(|| Error::Host("GitHub gave no merge commit".into()))
     }
 
+    async fn close_change(&self, change: &ChangeRef) -> Result<(), Error> {
+        let _: Value = self
+            .client()
+            .await?
+            .patch(
+                format!("{}/pulls/{}", self.base(), change.number),
+                Some(&json!({ "state": "closed" })),
+            )
+            .await
+            .map_err(host)?;
+        Ok(())
+    }
+
     async fn comment(&self, change: &ChangeRef, body: &str) -> Result<(), Error> {
         let _: Value = self
             .client()

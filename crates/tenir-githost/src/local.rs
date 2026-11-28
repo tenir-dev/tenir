@@ -512,6 +512,20 @@ impl GitHost for LocalHost {
         Ok(merged)
     }
 
+    /// As on GitHub, a merged pull request stays merged.
+    async fn close_change(&self, change: &ChangeRef) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        if pull.state == State::Merged {
+            return Err(Error::Host(format!(
+                "pull request #{} is merged, so it cannot be closed",
+                pull.number
+            )));
+        }
+        pull.state = State::Closed;
+        self.save(&pull)
+    }
+
     async fn comment(&self, change: &ChangeRef, body: &str) -> Result<(), Error> {
         let _held = self.lock.lock().expect("the lock");
         let mut pull = self.load(change.number)?;

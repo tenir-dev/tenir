@@ -1892,7 +1892,9 @@ where
         // A change that waits for its gate is judged against main, so
         // nothing else of Tenir's moves main meanwhile. When a person moves
         // main, the change is built again on main's head: what this tick
-        // would open goes to the same pull request.
+        // would open goes to the same pull request. A change of a
+        // component's that the record no longer leads to is closed instead,
+        // with a comment that says why.
         self.catch_up(None);
         if let Some(change) = open.first() {
             if change.gate == Gate::Passed {
@@ -1941,11 +1943,17 @@ where
         let (next, held_by) = self.next_planned(&record);
         match next {
             None => {
-                // The record leads to no change of a component now.
-                if let Some(stale) = self.catching_up() {
+                // The record leads to no change of a component now. One that
+                // main moved past is closed, unless Tenir's own move leads to
+                // it; any other change of Tenir's waits for a person.
+                if let Some(stale) = self.catching_up()
+                    && !self.of_a_component(&stale)
+                {
                     return Ok(self.waiting(stale).await);
                 }
+                let instead = "It leads to no change of a component now.";
                 if let Some(component) = held_by {
+                    self.close_stale(instead).await?;
                     let held = Status::HeldBack { component };
                     return self
                         .beside(&record, &head, &platform, ax_changed, held)
@@ -1954,6 +1962,7 @@ where
                 if let Some(status) = self.move_self(&record, &platform).await? {
                     return Ok(status);
                 }
+                self.close_stale(instead).await?;
                 let placing = match &self.trials {
                     Some(trials) => {
                         materialise::materialise(
@@ -2199,6 +2208,36 @@ where
             .is_some_and(|c| c.change.number == found.change.number)
     }
 
+    /// Whether `change` is one of a component's: a step, its end or undo,
+    /// an adoption, or the record of a decline. Their branches are named
+    /// after the change's changelog entry.
+    fn of_a_component(&self, change: &ChangeStatus) -> bool {
+        change
+            .change
+            .branch
+            .strip_prefix(&self.branch_prefix)
+            .is_some_and(execute::of_a_component)
+    }
+
+    /// Closes the change of a component's that main moved past, if any:
+    /// the record no longer leads to it, and `instead` says what it leads
+    /// to now. Tenir says why on it before it closes it. Nobody declined
+    /// the change, so the record holds no decline, and its branch is free
+    /// when the record leads to it again.
+    async fn close_stale(&self, instead: &str) -> Result<(), Error> {
+        let Some(stale) = self.catching_up() else {
+            return Ok(());
+        };
+        let why = format!(
+            "{}: main moved past it, and the record no longer leads to it. {instead}\n\nNobody declined it, so the record holds no decline, and Tenir opens it again when the record leads to it again.",
+            branch::CLOSED_BY_TENIR
+        );
+        self.host.comment(&stale.change, &why).await?;
+        self.host.close_change(&stale.change).await?;
+        self.catch_up(None);
+        Ok(())
+    }
+
     async fn open(&self, record: &Snapshot, t: Transition) -> Result<Status, Error> {
         let change =
             execute::new_change(record, &self.cluster, &self.packs, &t).map_err(Error::Change)?;
@@ -2236,10 +2275,15 @@ where
             Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
         }
-        // The record leads to another change than the one main moved past,
-        // which waits for a person to close it.
+        // The record leads to another change than the one main moved past.
+        // One of a component's is closed for it; any other waits for a
+        // person to close it.
         if let Some(stale) = self.catching_up() {
-            return Ok(self.waiting(stale).await);
+            if !self.of_a_component(&stale) {
+                return Ok(self.waiting(stale).await);
+            }
+            self.close_stale(&format!("It leads to \"{}\" now.", t.title))
+                .await?;
         }
         let opened = branch::open(&self.host, change).await?;
         if let (Some((_, decision)), Some(notifier)) = (&t.decision, &self.notifier) {

@@ -194,6 +194,16 @@ pub fn goes_back_whole(planned: &crate::plan::Planned) -> bool {
             .all(|s| s.undo == tenir_record::UndoKind::Revert)
 }
 
+/// Whether `entry`, a changelog entry's id or a branch named after one, is
+/// a change of a component's: what `stem` names, or an adoption. Tenir's
+/// other changes name their kind first, such as `place/` or `repair/`.
+pub fn of_a_component(entry: &str) -> bool {
+    !entry.contains('/')
+        && ["install-", "upgrade-", "remove-", "adopt-"]
+            .iter()
+            .any(|verb| entry.starts_with(verb))
+}
+
 /// The stem of a planned change's changelog entry ids.
 pub fn stem(planned: &crate::plan::Planned) -> String {
     let verb = match planned.phase {

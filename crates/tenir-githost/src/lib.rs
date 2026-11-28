@@ -159,6 +159,8 @@ pub trait GitHost {
     /// Asks the gate to judge a pull request again. An approval alone
     /// starts no run of it, so its last verdict stands until then.
     fn run_gate(&self, change: &ChangeRef) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Closes a pull request without a merge. Its branch stays.
+    fn close_change(&self, change: &ChangeRef) -> impl Future<Output = Result<(), Error>> + Send;
     fn comment(
         &self,
         change: &ChangeRef,

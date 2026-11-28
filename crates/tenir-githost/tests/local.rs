@@ -135,6 +135,30 @@ async fn a_closed_change_is_declined_and_never_merges() {
     assert!(host.merge(&opened).await.is_err());
 }
 
+/// The keeper closes a change of its own as a person does, and its branch
+/// stays. A merged change stays merged.
+#[tokio::test]
+async fn the_keeper_closes_a_change_and_its_branch_stays() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let opened = host
+        .open_change(change("tenir/x", "platform/lab/x.yaml"))
+        .await
+        .unwrap();
+    GitHost::close_change(&host, &opened).await.unwrap();
+    assert_eq!(host.change(&opened).await.unwrap().state, State::Closed);
+    assert!(host.has_branch("tenir/x").await.unwrap());
+
+    let merged = host
+        .open_change(change("tenir/y", "platform/lab/y.yaml"))
+        .await
+        .unwrap();
+    host.approve(&merged, "avery").unwrap();
+    host.merge(&merged).await.unwrap();
+    assert!(GitHost::close_change(&host, &merged).await.is_err());
+    assert_eq!(host.change(&merged).await.unwrap().state, State::Merged);
+}
+
 /// A push of what a pull request already holds adds no commit, so the
 /// gate does not run again.
 #[tokio::test]
