@@ -215,11 +215,13 @@ tenir release --cluster lab
 
 Closing the first pull request of a move without merging it declines the move. Tenir records that in the changelog and does not open the same move again.
 
-## A first build in platform.yaml
+## A first build is one pull request
 
-While the first build of an empty cluster is under way, `platform/<cluster>/platform.yaml` has `build`: the build's changelog entry, and the commit it began from. A record of an earlier release has none, and reads as before.
+On a cluster that holds nothing but what `tenir install` applied, the keeper builds the platform in one pull request, which one approval from ops covers, and checks it step by step after it merges. While the build is under way, `platform/<cluster>/platform.yaml` has `build`: the build's changelog entry, and the commit it began from. Every other change is one step per pull request, as before.
 
-- A release before this one cannot read a platform file with `build`. Its gate fails such a pull request closed, since its `tenir follows` cannot read the release the file names. So the gate's workflow has to be at this release before a first build opens: see the next section. A record that `tenir init` makes has it.
+- A record of an earlier release needs nothing: it has no `build`, and reads as before. A cluster with a platform goes on as it did.
+- A change under way at the upgrade goes on step by step. Its components carry `change`, so the cluster is not empty, and the keeper of this release continues it from the changelog, as the one before would have.
+- A release before this one cannot read a platform file with `build`. Its gate fails such a pull request closed, since its `tenir follows` cannot read the release the file names. So bring the gate's workflow to this release before the keeper builds an empty cluster: see the next section. A record that `tenir init` makes has it.
 - A keeper of an earlier release stops on a record with a build under way, as it stops on any record it cannot read. Let the build end before going back.
 
 ## The gate's workflow
