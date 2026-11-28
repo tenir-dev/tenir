@@ -30,6 +30,8 @@ pub trait Steps {
 pub enum End {
     /// Every step is done.
     Kept,
+    /// The step the run was asked to stop after is done.
+    Until(StepId),
     NotBuilt(Box<Step>),
     Waits {
         step: Box<Step>,
@@ -39,6 +41,7 @@ pub enum End {
 
 /// Runs the plan's steps, saving the state after each one that ends;
 /// `done` hears of each.
+#[cfg(test)]
 pub async fn run(
     plan: &Plan,
     store: &Store,
@@ -46,7 +49,22 @@ pub async fn run(
     steps: &mut impl Steps,
     done: &mut dyn FnMut(&Step),
 ) -> anyhow::Result<End> {
+    run_until(plan, store, state, steps, done, None).await
+}
+
+/// The same, stopping once the step `until` is done.
+pub async fn run_until(
+    plan: &Plan,
+    store: &Store,
+    state: &mut State,
+    steps: &mut impl Steps,
+    done: &mut dyn FnMut(&Step),
+    until: Option<StepId>,
+) -> anyhow::Result<End> {
     for step in &plan.steps {
+        if until.is_some_and(|u| state.is_done(u)) {
+            return Ok(End::Until(until.expect("some")));
+        }
         if state.is_done(step.id) {
             continue;
         }
@@ -71,15 +89,19 @@ pub async fn run(
             }
         }
     }
-    Ok(End::Kept)
+    Ok(match until {
+        Some(step) if state.is_done(step) => End::Until(step),
+        _ => End::Kept,
+    })
 }
 
 /// Which change the person agrees to, once, before onboarding makes it.
-/// The GitHub side's comes with its steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     /// The kind cluster, its registry, and what is applied to it.
     Cluster,
+    /// The record repository, and the gate on GitHub.
+    Github,
 }
 
 /// What the steps need from the run: the person's answers and where
@@ -94,6 +116,11 @@ pub struct Env<'a> {
     pub releases: String,
     /// A registry port the person chose, for the registry onboarding starts.
     pub registry_port: Option<u16>,
+    /// GitHub's API, and its pages.
+    pub api: String,
+    pub web: String,
+    /// Tells the person what to do, even when the run prints JSON.
+    pub tell: &'a dyn Fn(&str),
     /// Says what a step is doing, as it does it.
     pub say: &'a dyn Fn(&str),
 }
@@ -109,6 +136,7 @@ impl Env<'_> {
     ) -> anyhow::Result<Option<String>> {
         let given = match side {
             Side::Cluster => state.agreed.cluster.is_some(),
+            Side::Github => state.agreed.github.is_some(),
         };
         if given {
             return Ok(None);
@@ -131,6 +159,7 @@ impl Env<'_> {
         let now = Some(jiff::Timestamp::now());
         match side {
             Side::Cluster => state.agreed.cluster = now,
+            Side::Github => state.agreed.github = now,
         }
         self.store.save(state)?;
         Ok(None)
@@ -150,11 +179,13 @@ pub fn ask(question: &str) -> anyhow::Result<bool> {
     ))
 }
 
-/// The steps this release runs: the choices and the kind cluster. Every
-/// other step says that it is not built yet.
+/// The steps this release runs: the choices, the kind cluster, the record
+/// and the two apps. Every other step says that it is not built yet.
 pub struct Release<'a> {
     pub plan: &'a Plan,
     pub env: &'a Env<'a>,
+    /// The listener of the four clicks, once started.
+    pub listener: Option<super::apps::Listener>,
 }
 
 impl Steps for Release<'_> {
@@ -176,6 +207,11 @@ impl Steps for Release<'_> {
             // The state is the cluster's, by its name.
             StepId::Cluster => {}
             StepId::KindCluster => return self.kind_cluster(state).await,
+            StepId::Record => return self.record(state).await,
+            StepId::RulesetCheck => return self.ruleset_check(state).await,
+            StepId::VerifyApp | StepId::VerifyInstall | StepId::TenirApp | StepId::TenirInstall => {
+                return self.click(step.id, state).await;
+            }
             _ if step.by == By::Choose => {
                 anyhow::bail!("{} is not a choice this release makes", step.id)
             }
@@ -186,6 +222,212 @@ impl Steps for Release<'_> {
 }
 
 impl Release<'_> {
+    /// One of the four clicks: the listener, started at the first, then
+    /// what the person's click on GitHub made.
+    async fn click(&mut self, id: StepId, state: &mut State) -> anyhow::Result<Outcome> {
+        use super::apps::{self, Listener, Progress, Settings, Target};
+        let Some(record) = state.record.clone() else {
+            anyhow::bail!("the record repository is not made yet");
+        };
+        if self.listener.is_none() {
+            let github = super::gh::GitHub::from_gh(&self.env.api).await?;
+            let owner_name = record
+                .repository
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let owner = github
+                .expect(
+                    reqwest::Method::GET,
+                    &format!("/users/{owner_name}"),
+                    None,
+                    &[200],
+                )
+                .await?;
+            let repository = github
+                .expect(
+                    reqwest::Method::GET,
+                    &format!("/repos/{}", record.repository),
+                    None,
+                    &[200],
+                )
+                .await?;
+            let target = Target {
+                owner: owner_name.clone(),
+                owner_id: owner["id"].as_u64().unwrap_or_default(),
+                organization: owner["type"].as_str() == Some("Organization"),
+                repository: record.repository.clone(),
+                repository_id: repository["id"].as_u64().unwrap_or_default(),
+            };
+            let listener = Listener::start(Settings {
+                web: self.env.web.clone(),
+                api: self.env.api.clone(),
+                target,
+                names: super::plan::app_names(&owner_name),
+                keys: self.env.store.keys(&self.plan.chosen.cluster),
+                port: state.apps.port,
+                before: Progress {
+                    verify: state.apps.verify.clone(),
+                    tenir: state.apps.tenir.clone(),
+                    signed_in: None,
+                    error: None,
+                },
+                keep_sign_in: Box::new(crate::cmd::login::save),
+            })
+            .await?;
+            state.apps.port = Some(listener.port());
+            self.env.store.save(state)?;
+            (self.env.tell)(&format!(
+                "Open {} in your browser. It takes you to the four pages on GitHub that make the two apps and install them on {} alone: one click on each.",
+                listener.address, record.repository
+            ));
+            if self.env.interactive {
+                let _ = super::exec::change(
+                    &super::exec::Change::Open {
+                        url: listener.address.clone(),
+                    },
+                    std::time::Duration::from_secs(10),
+                )
+                .await;
+            }
+            self.listener = Some(listener);
+        }
+        let listener = self.listener.as_ref().expect("started");
+        let installed = |app: &Option<super::state::App>| {
+            app.as_ref().is_some_and(|a| a.installation_id.is_some())
+        };
+        let progress = match id {
+            StepId::VerifyApp => {
+                listener
+                    .wait(apps::CLICK_LIMIT, |p| p.verify.is_some())
+                    .await?
+            }
+            StepId::VerifyInstall => {
+                listener
+                    .wait(apps::CLICK_LIMIT, |p| installed(&p.verify))
+                    .await?
+            }
+            StepId::TenirApp => {
+                listener
+                    .wait(apps::CLICK_LIMIT, |p| p.tenir.is_some())
+                    .await?
+            }
+            _ => {
+                listener
+                    .wait(apps::CLICK_LIMIT, |p| {
+                        installed(&p.tenir) && p.signed_in.is_some()
+                    })
+                    .await?
+            }
+        };
+        state.apps.verify.clone_from(&progress.verify);
+        state.apps.tenir.clone_from(&progress.tenir);
+        let app = |a: &Option<super::state::App>| a.clone().expect("waited for");
+        let note = match id {
+            StepId::VerifyApp => {
+                let a = app(&progress.verify);
+                format!("{}, App ID {}", a.slug, a.id)
+            }
+            StepId::VerifyInstall => {
+                let a = app(&progress.verify);
+                format!(
+                    "installation {} on {} alone",
+                    a.installation_id.unwrap_or_default(),
+                    record.repository
+                )
+            }
+            StepId::TenirApp => {
+                let a = app(&progress.tenir);
+                format!("{}, App ID {}", a.slug, a.id)
+            }
+            _ => {
+                let (verify, tenir) = (app(&progress.verify), app(&progress.tenir));
+                for (made, wanted) in [
+                    (&verify, &apps::VERIFY_PERMISSIONS[..]),
+                    (&tenir, &apps::TENIR_PERMISSIONS[..]),
+                ] {
+                    let found = apps::permissions(&self.env.api, made).await?;
+                    let wanted: Vec<(String, String)> = wanted
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect();
+                    if found != wanted {
+                        anyhow::bail!(
+                            "the app {} has the permissions {found:?}, where the gate guide's are {wanted:?}",
+                            made.slug
+                        );
+                    }
+                }
+                format!(
+                    "installation {} on {} alone; signed in as {}; both apps have the gate guide's permissions",
+                    tenir.installation_id.unwrap_or_default(),
+                    record.repository,
+                    progress.signed_in.clone().unwrap_or_default()
+                )
+            }
+        };
+        Ok(Outcome::Done(Some(note)))
+    }
+
+    async fn record(&self, state: &mut State) -> anyhow::Result<Outcome> {
+        let chosen = &self.plan.chosen;
+        let Some(owner) = chosen.owner.clone() else {
+            return Ok(Outcome::Waits(
+                "GitHub could not be read, so there is no owner: run tenir onboard discover"
+                    .to_owned(),
+            ));
+        };
+        let Some(cluster_made) = state.kind.clone() else {
+            anyhow::bail!("the kind cluster of {} is not made yet", chosen.cluster);
+        };
+        let full = format!("{owner}/{}", chosen.repository);
+        let question = format!(
+            "Create the private repository {full} on GitHub, with the charter of {} as its first commit?",
+            chosen.cluster
+        );
+        if let Some(why) = self.env.agree(Side::Github, &question, state)? {
+            return Ok(Outcome::Waits(why));
+        }
+        let github = super::gh::GitHub::from_gh(&self.env.api).await?;
+        let keep = self.env.store.keys(&chosen.cluster);
+        let inputs = super::record::Inputs {
+            owner: &owner,
+            repository: &chosen.repository,
+            cluster: &chosen.cluster,
+            team: &chosen.team,
+            cluster_made: &cluster_made,
+            keep: &keep,
+            say: self.env.say,
+        };
+        match super::record::make(&github, &inputs, &mut state.record).await {
+            Ok(note) => Ok(Outcome::Done(Some(note))),
+            Err(e) => {
+                // What was made stays known, for a run again.
+                self.env.store.save(state)?;
+                Err(e)
+            }
+        }
+    }
+
+    async fn ruleset_check(&self, state: &mut State) -> anyhow::Result<Outcome> {
+        let Some(made) = state.record.clone() else {
+            anyhow::bail!("the record repository is not made yet");
+        };
+        let github = super::gh::GitHub::from_gh(&self.env.api).await?;
+        if super::record::rulesets_allowed(&github, &made).await? {
+            return Ok(Outcome::Done(Some(format!(
+                "{} may have a ruleset",
+                made.repository
+            ))));
+        }
+        Ok(Outcome::Waits(format!(
+            "{}'s plan has no rulesets on a private repository, so the gate cannot be required on {}: move it to GitHub Pro or Team, then run tenir onboard again",
+            made.repository.split('/').next().unwrap_or_default(),
+            made.repository
+        )))
+    }
+
     async fn kind_cluster(&self, state: &mut State) -> anyhow::Result<Outcome> {
         let chosen = &self.plan.chosen;
         let tools = self.env.store.tools();
@@ -271,6 +513,9 @@ mod tests {
             store,
             releases: String::new(),
             registry_port: None,
+            api: "http://127.0.0.1:9".to_owned(),
+            web: "http://127.0.0.1:9".to_owned(),
+            tell: &nothing,
             say: &nothing,
         }
     }
@@ -417,13 +662,17 @@ mod tests {
                     let parent = parent.parent().expect("parent").parent().expect("parent");
                     std::fs::write(parent.join("login.json"), login).expect("login");
                 }
-                StepId::KindCluster => return Ok(Outcome::Done(Some("stood in".to_owned()))),
                 _ => {}
+            }
+            // The choices are this release's own; every other step is stood in.
+            if step.by != By::Choose {
+                return Ok(Outcome::Done(Some(format!("{} stood in", step.id))));
             }
             let env = quiet(self.store);
             Release {
                 plan: &plan_for(state),
                 env: &env,
+                listener: None,
             }
             .run(step, state)
             .await
@@ -486,6 +735,7 @@ mod tests {
             &mut Release {
                 plan: &plan,
                 env: &env,
+                listener: None,
             },
             &mut |s| done.push(s.id),
         )

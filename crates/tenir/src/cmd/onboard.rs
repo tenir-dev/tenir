@@ -11,14 +11,17 @@
 //! `tenir onboard` runs the plan's steps in order, from where the state says
 //! it stopped, and records each one as it ends.
 
+mod apps;
 mod cluster;
 mod docker;
 mod exec;
 mod finding;
+mod gh;
 mod github;
 mod kind;
 mod machine;
 mod plan;
+mod record;
 mod registry;
 mod run;
 mod state;
@@ -84,12 +87,20 @@ pub struct Options {
     pub registry_port: Option<u16>,
     /// Agree beforehand to what onboarding asks before its first change on
     /// each side: creating the kind cluster and its registry, and taking
-    /// them down. Pass it only on the person's word.
+    /// them down; creating the record repository on GitHub. Pass it only on
+    /// the person's word.
     #[arg(long, global = true)]
     pub yes: bool,
     /// GitHub's API.
     #[arg(long, global = true, default_value = "https://api.github.com")]
     pub api: String,
+    /// GitHub, whose pages make and install the two apps.
+    #[arg(long, global = true, default_value = "https://github.com")]
+    pub github: String,
+    /// Run the steps up to this one, and stop once it is done, such as
+    /// `record`.
+    #[arg(long, global = true, value_name = "STEP")]
+    pub until: Option<String>,
     /// Print JSON.
     #[arg(long, global = true)]
     pub json: bool,
@@ -593,21 +604,43 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
             print(&format!("       {line}\n"));
         }
     };
+    // What the person must do is told even in JSON, on the standard error.
+    let tell = |line: &str| {
+        let line = tenir_secrets::filter(line).text;
+        if json {
+            eprintln!("{line}");
+        } else {
+            println!("       {line}");
+        }
+    };
     let env = run::Env {
         yes: options.yes,
         interactive: !json && std::io::IsTerminal::is_terminal(&std::io::stdin()),
         store: &resolved.store,
         releases: kind::releases(),
         registry_port: options.registry_port,
+        api: options.api.clone(),
+        web: options.github.clone(),
+        tell: &tell,
         say: &say,
     };
-    let end = run::run(
+    let until = match &options.until {
+        Some(name) => Some(
+            StepId::ALL
+                .into_iter()
+                .find(|id| id.name() == name)
+                .ok_or_else(|| anyhow::anyhow!("--until {name}: no step has that name"))?,
+        ),
+        None => None,
+    };
+    let end = run::run_until(
         &plan,
         &resolved.store,
         &mut state,
         &mut run::Release {
             plan: &plan,
             env: &env,
+            listener: None,
         },
         &mut |step| {
             done.push(step.id);
@@ -615,10 +648,11 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
                 print(&format!("  {:>2}. done   {}\n", step.number, step.what));
             }
         },
+        until,
     )
     .await?;
     let stopped = match end {
-        run::End::Kept => None,
+        run::End::Kept | run::End::Until(_) => None,
         run::End::NotBuilt(step) => Some(Stopped {
             step: step.id,
             number: step.number,
@@ -658,6 +692,13 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
         print(&format!("{}\n", serde_json::to_string_pretty(&ran)?));
     } else {
         match &ran.stopped {
+            None if until.is_some() => {
+                let _ = writeln!(
+                    out,
+                    "Done up to the step {}, as asked. tenir onboard goes on from there.",
+                    options.until.as_deref().unwrap_or_default()
+                );
+            }
             None => {
                 let _ = writeln!(out, "Every step is done.");
             }
