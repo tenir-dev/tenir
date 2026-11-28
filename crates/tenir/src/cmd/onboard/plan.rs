@@ -107,7 +107,10 @@ impl StepId {
     /// Whether this release of `tenir` can run the step.
     pub fn built(self) -> bool {
         matches!(self.by(), By::Choose | By::Click)
-            || matches!(self, Self::KindCluster | Self::Record | Self::RulesetCheck)
+            || matches!(
+                self,
+                Self::KindCluster | Self::Record | Self::RulesetCheck | Self::Runner | Self::Gate
+            )
     }
 
     /// The findings that must not be missing for the step to run.
@@ -547,7 +550,10 @@ pub(crate) mod tests {
             assert_eq!(
                 step.built,
                 matches!(step.by, By::Choose | By::Click)
-                    || matches!(step.id, StepId::KindCluster | StepId::Record),
+                    || matches!(
+                        step.id,
+                        StepId::KindCluster | StepId::Record | StepId::Runner | StepId::Gate
+                    ),
                 "{step:?}"
             );
         }

@@ -100,10 +100,12 @@ impl Machine {
         } else {
             "printf 'no oauth token found for github.com\\n' >&2; exit 1".to_owned()
         };
+        // What `gh secret set` reads on its standard input, kept.
+        let secret = quoted(&self.path("gh-secret").display().to_string());
         self.script(
             "gh",
             &format!(
-                "case \"$1\" in\n  --version) printf 'gh version 2.105.0 (stand-in)\\n'; exit 0 ;;\n  auth) {token} ;;\nesac\nexit 2\n"
+                "case \"$1\" in\n  --version) printf 'gh version 2.105.0 (stand-in)\\n'; exit 0 ;;\n  auth) {token} ;;\n  secret) while IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\"; done > {secret}; exit 0 ;;\nesac\nexit 2\n"
             ),
         );
     }
@@ -500,10 +502,10 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     assert!(
         steps.iter().all(|s| (s["by"] == "choose"
             || s["by"] == "click"
-            || s["id"] == "kind-cluster"
-            || s["id"] == "record")
+            || ["kind-cluster", "record", "runner", "gate"]
+                .contains(&s["id"].as_str().unwrap_or_default()))
             == (s["built"] == true)),
-        "the choices, the clicks, the kind cluster and the record are built, and nothing else yet"
+        "the choices, the clicks, the kind cluster, the record, the runner and the gate are built, and nothing else yet"
     );
     assert_eq!(report["plan"]["chosen"]["owner"], "alice");
     assert_eq!(report["plan"]["chosen"]["repository"], "tenir-record");
@@ -598,6 +600,11 @@ const REGISTRY_IMAGE: &str =
     "registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c";
 const NODE_IMAGE: &str =
     "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5";
+const RUNNER_IMAGE: &str = "tenir-onboard-runner:2.338.2-gh2.105.0";
+/// The runner's container, as `docker ps` lists it once started.
+const RUNNER_CONTAINER: &str = r#"{"Image":"tenir-onboard-runner:2.338.2-gh2.105.0","Labels":"dev.tenir.onboard.cluster=tenir","Names":"tenir-tenir-runner","Networks":"tenir","Ports":"","State":"running"}"#;
+/// A container of the runner's name that onboarding did not make.
+const FOREIGN_CONTAINER: &str = r#"{"Image":"ghcr.io/actions/actions-runner:2.338.2","Labels":"","Names":"tenir-tenir-runner","Networks":"bridge","Ports":"","State":"running"}"#;
 
 impl KindMachine {
     fn new(cluster: &MockServer, port: u16) -> Self {
@@ -622,15 +629,36 @@ case "$1" in
       printf '%s\n' "${line%%NETS*}$nets${line#*NETS}"
     fi
     if [ -f "$D/cluster" ] && [ ! -f "$D/deleted" ]; then printf '%s\n' @NODE@; fi
+    if [ -f "$D/runner" ] && [ ! -f "$D/runner-removed" ]; then printf '%s\n' @RUNNER@; fi
+    if [ -f "$D/foreign-runner" ]; then printf '%s\n' @FOREIGN@; fi
     exit 0 ;;
-  run) : > "$D/registry"; printf 'f00d\n'; exit 0 ;;
+  image)
+    if [ -f "$D/image" ]; then while IFS= read -r line; do printf '%s\n' "$line"; done < "$D/image"; exit 0; fi
+    printf 'Error response from daemon: No such image\n' >&2; exit 1 ;;
+  build)
+    label=; take=
+    for word in "$@"; do
+      if [ "$take" = 1 ]; then label=$word; take=; fi
+      if [ "$word" = --label ]; then take=1; fi
+    done
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done > "$D/dockerfile"
+    printf '{"%s":"%s"}\n' "${label%%=*}" "${label#*=}" > "$D/image"
+    exit 0 ;;
+  run)
+    case " $* " in
+      *" --rm "*) printf '102\n'; exit 0 ;;
+      *" --name tenir-tenir-runner "*) : > "$D/runner"; printf 'c0de\n'; exit 0 ;;
+    esac
+    : > "$D/registry"; printf 'f00d\n'; exit 0 ;;
   exec)
     if [ "$2" = "-i" ]; then while IFS= read -r line; do printf '%s\n' "$line" >> "$D/hosts.toml"; done; fi
     exit 0 ;;
   network)
     if [ "$2" = "connect" ]; then : > "$D/connected"; else : > "$D/network-removed"; fi
     exit 0 ;;
-  rm) : > "$D/registry-removed"; exit 0 ;;
+  rm)
+    if [ "$3" = tenir-tenir-runner ]; then : > "$D/runner-removed"; else : > "$D/registry-removed"; fi
+    exit 0 ;;
   start) exit 0 ;;
 esac
 exit 2
@@ -639,7 +667,9 @@ exit 2
         .replace("@CONTEXTS@", &quoted(ONE_CONTEXT))
         .replace("@INFO@", &quoted(ENOUGH))
         .replace("@REGISTRY@", &quoted(&registry))
-        .replace("@NODE@", &quoted(node));
+        .replace("@NODE@", &quoted(node))
+        .replace("@RUNNER@", &quoted(RUNNER_CONTAINER))
+        .replace("@FOREIGN@", &quoted(FOREIGN_CONTAINER));
         machine.script("docker", &docker);
         let config = json!({
             "apiVersion": "v1", "kind": "Config",
@@ -655,7 +685,10 @@ case "$1" in
   version) printf 'kind v0.33.0 go1.26.7 test/arch\n'; exit 0 ;;
   create) : > "$D/cluster"; printf '%s\n' @CONFIG@ > "$KUBECONFIG"; exit 0 ;;
   get) printf 'tenir-control-plane\n'; exit 0 ;;
-  delete) : > "$D/deleted"; exit 0 ;;
+  delete)
+    : > "$D/deleted"
+    if [ -f "$D/runner-removed" ]; then : > "$D/runner-first"; fi
+    exit 0 ;;
 esac
 exit 2
 "#
@@ -1297,6 +1330,11 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
         "{charter}"
     );
     assert!(charter.contains("bot: tenir-alice[bot]"));
+    assert_eq!(
+        mode(&host.machine.path("tenir/onboard/tenir")),
+        0o700,
+        "the keys' folder, where the report is kept, is the person's alone"
+    );
 
     let state = host.state();
     assert_eq!(
@@ -1511,6 +1549,10 @@ impl Clicks {
             state_after_the_record().to_string(),
         )
         .expect("state");
+        // The keys' folder as a step before may leave it, open to others.
+        let keys = machine.path("tenir/onboard/tenir");
+        std::fs::create_dir_all(&keys).expect("keys' folder");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let uri = github.uri();
         let mut child = Command::new(env!("CARGO_BIN_EXE_tenir"))
             .args([
@@ -1919,6 +1961,11 @@ async fn four_clicks_make_and_install_both_apps_with_nothing_copied() {
         }
     }
     assert_eq!(
+        mode(&machine.path("tenir/onboard/tenir").display().to_string()),
+        0o700,
+        "the keys' folder is the person's alone"
+    );
+    assert_eq!(
         state["done"]["tenir-install"]["note"],
         "installation 186604298 on alice/tenir-record alone; signed in as alice; both apps have the gate guide's permissions"
     );
@@ -1941,4 +1988,670 @@ async fn four_clicks_make_and_install_both_apps_with_nothing_copied() {
     for secret in &planted.secrets {
         assert!(!printed.contains(secret.as_str()), "printed: {printed}");
     }
+}
+
+/// The registration token the stand-in of GitHub gives, to look for.
+const REGISTRATION: &str = "AABF3JGZDX3P5PMEXLND6TS6FCWO6";
+
+/// What the stand-in of GitHub gets wrong for the runner and the gate.
+#[derive(Clone, Copy, Default)]
+struct GateWrong {
+    /// The record repository is public.
+    public: bool,
+    /// The check `tenir/verify` comes from another app.
+    other_app: bool,
+    /// The gate's workflow run fails before it posts the check.
+    run_failed: bool,
+}
+
+async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
+    use base64::Engine as _;
+    let server = github().await;
+    let repo = "/repos/alice/tenir-record";
+    let answer = |status: u16, body: Value| ResponseTemplate::new(status).set_body_json(body);
+    // GitHub's contents API breaks its base64 into lines.
+    let readme = base64::engine::general_purpose::STANDARD.encode("# tenir-record\n");
+    let readme = format!("{}\n{}", &readme[..8], &readme[8..]);
+    let from = if wrong.other_app {
+        json!({ "id": 15_368, "slug": "github-actions" })
+    } else {
+        json!({ "id": 5_957_373, "slug": "tenir-verify-alice" })
+    };
+    let policies = format!("{repo}/environments/tenir-verify/deployment-branch-policies");
+    let mounts = [
+        (
+            "GET",
+            repo.to_owned(),
+            answer(
+                200,
+                json!({ "id": 99, "private": !wrong.public, "default_branch": "main" }),
+            ),
+        ),
+        (
+            "GET",
+            format!("{repo}/rules/branches/main"),
+            answer(200, json!([])),
+        ),
+        (
+            "GET",
+            "/users/alice".to_owned(),
+            answer(200, json!({ "login": "alice", "id": 7, "type": "User" })),
+        ),
+        (
+            "POST",
+            format!("{repo}/actions/runners/registration-token"),
+            answer(
+                201,
+                json!({ "token": REGISTRATION, "expires_at": "2026-11-28T01:00:00Z" }),
+            ),
+        ),
+        (
+            "DELETE",
+            format!("{repo}/actions/runners/42"),
+            ResponseTemplate::new(204),
+        ),
+        (
+            "POST",
+            format!("{repo}/actions/variables"),
+            ResponseTemplate::new(201),
+        ),
+        (
+            "PUT",
+            format!("{repo}/environments/tenir-verify"),
+            answer(200, json!({ "name": "tenir-verify" })),
+        ),
+        (
+            "GET",
+            policies.clone(),
+            answer(200, json!({ "total_count": 0, "branch_policies": [] })),
+        ),
+        (
+            "POST",
+            policies,
+            answer(200, json!({ "id": 1, "name": "main", "type": "branch" })),
+        ),
+        (
+            "GET",
+            format!("{repo}/environments/tenir-verify/secrets/TENIR_VERIFY_PRIVATE_KEY"),
+            answer(200, json!({ "name": "TENIR_VERIFY_PRIVATE_KEY" })),
+        ),
+        (
+            "PUT",
+            format!("{repo}/actions/permissions/workflow"),
+            ResponseTemplate::new(204),
+        ),
+        ("GET", format!("{repo}/rulesets"), answer(200, json!([]))),
+        (
+            "POST",
+            format!("{repo}/rulesets"),
+            answer(201, json!({ "id": 77, "name": "tenir-gate" })),
+        ),
+        ("GET", format!("{repo}/pulls"), answer(200, json!([]))),
+        (
+            "GET",
+            format!("{repo}/git/ref/heads/main"),
+            answer(200, json!({ "object": { "sha": "c0ffee" } })),
+        ),
+        (
+            "POST",
+            format!("{repo}/git/refs"),
+            answer(201, json!({ "ref": "refs/heads/tenir-onboard-check" })),
+        ),
+        (
+            "GET",
+            format!("{repo}/contents/README.md"),
+            answer(
+                200,
+                json!({ "content": readme, "sha": "readme0", "encoding": "base64" }),
+            ),
+        ),
+        (
+            "PUT",
+            format!("{repo}/contents/README.md"),
+            answer(200, json!({ "commit": { "sha": "d00d" } })),
+        ),
+        (
+            "POST",
+            format!("{repo}/pulls"),
+            answer(
+                201,
+                json!({ "number": 3, "created_at": "2026-11-28T10:00:00Z" }),
+            ),
+        ),
+        (
+            "GET",
+            format!("{repo}/commits/d00d/check-runs"),
+            if wrong.run_failed {
+                answer(200, json!({ "total_count": 0, "check_runs": [] }))
+            } else {
+                answer(
+                    200,
+                    json!({ "total_count": 1, "check_runs": [{ "name": "tenir/verify", "status": "completed", "conclusion": "success", "app": from }] }),
+                )
+            },
+        ),
+        (
+            "GET",
+            format!("{repo}/actions/runs"),
+            answer(
+                200,
+                json!({ "total_count": 2, "workflow_runs": [
+                    { "path": ".github/workflows/tenir-verify.yml", "created_at": "2026-11-28T09:00:00Z", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/alice/tenir-record/actions/runs/1" },
+                    { "path": ".github/workflows/tenir-verify.yml", "created_at": "2026-11-28T10:00:02Z", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/alice/tenir-record/actions/runs/2" },
+                ] }),
+            ),
+        ),
+        (
+            "PATCH",
+            format!("{repo}/pulls/3"),
+            answer(200, json!({ "number": 3, "state": "closed" })),
+        ),
+        (
+            "DELETE",
+            format!("{repo}/git/refs/heads/tenir-onboard-check"),
+            ResponseTemplate::new(204),
+        ),
+    ];
+    for (verb, at, response) in mounts {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    // No runner at first; online once it is started.
+    Mock::given(method("GET"))
+        .and(path(format!("{repo}/actions/runners")))
+        .respond_with(answer(200, json!({ "total_count": 0, "runners": [] })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{repo}/actions/runners")))
+        .respond_with(answer(
+            200,
+            json!({ "total_count": 1, "runners": [{ "id": 42, "name": "tenir-tenir-runner", "status": "online", "labels": [{ "name": "self-hosted" }, { "name": "tenir-tenir" }] }] }),
+        ))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// A machine after the four clicks: the cluster's side done, the record
+/// made, both apps made and installed, their keys in their files.
+struct Gate {
+    host: KindMachine,
+    github: MockServer,
+    _cluster: MockServer,
+    _registry: MockServer,
+    api: String,
+    verify_key: String,
+}
+
+impl Gate {
+    async fn new(wrong: GateWrong) -> Self {
+        let github = github_for_the_gate(wrong).await;
+        let cluster = kind_cluster_ready(true).await;
+        let registry = registry().await;
+        let port = registry.address().port();
+        let host = KindMachine::new(&cluster, port);
+        for made in ["registry", "cluster", "connected"] {
+            std::fs::write(host.machine.path("made").join(made), "").expect("made");
+        }
+        let keys = host.machine.path("tenir/onboard/tenir");
+        std::fs::create_dir_all(&keys).expect("keys' folder");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let verify_key = test_key();
+        let key_file = |slug: &str, key: &str| {
+            let file = keys.join(format!("{slug}.private-key.pem"));
+            std::fs::write(&file, key).expect("key");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+            file.display().to_string()
+        };
+        let at = json!({ "at": "2026-11-28T00:00:00Z" });
+        let state = json!({
+            "version": 1, "cluster": "tenir",
+            "chosen": { "owner": "alice", "repository": "tenir-record", "team": "growth" },
+            "done": {
+                "owner": at, "repository": at, "cluster": at, "team": at, "kind-cluster": at,
+                "record": at, "verify-app": at, "verify-install": at, "tenir-app": at, "tenir-install": at,
+            },
+            "apps": {
+                "verify": {
+                    "id": 5_957_373, "slug": "tenir-verify-alice", "clientId": "Iv23liVerify",
+                    "installationId": 186_604_145, "keyFile": key_file("tenir-verify-alice", &verify_key),
+                },
+                "tenir": {
+                    "id": 5_957_378, "slug": "tenir-alice", "clientId": "Iv23liTenir",
+                    "installationId": 186_604_298, "keyFile": key_file("tenir-alice", &test_key()),
+                },
+            },
+            "kind": {
+                "kind": "kind", "kindVersion": "v0.33.0", "nodeImage": NODE_IMAGE, "context": "kind-tenir",
+                "network": "tenir", "registryPath": format!("localhost:{port}/tenir"),
+                "registry": { "name": "tenir-registry", "port": port, "started": true },
+            },
+            "record": { "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee", "runnerLabel": "tenir-tenir" },
+            "agreed": { "cluster": "2026-11-28T00:00:00Z", "github": "2026-11-28T00:00:00Z" },
+        });
+        std::fs::write(
+            host.machine.path("tenir/onboard/tenir.json"),
+            state.to_string(),
+        )
+        .expect("state");
+        let api = github.uri();
+        Self {
+            host,
+            github,
+            _cluster: cluster,
+            _registry: registry,
+            api,
+            verify_key,
+        }
+    }
+
+    fn run(&self) -> Output {
+        self.host
+            .tenir(&["onboard", "--json", "--until", "gate", "--api", &self.api])
+    }
+
+    fn work(&self) -> PathBuf {
+        self.host.machine.path("tenir/onboard/tenir/runner")
+    }
+
+    async fn requests(&self) -> Vec<wiremock::Request> {
+        self.github.received_requests().await.expect("recorded")
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).expect("there").permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn the_runner_and_the_gate_are_what_the_spike_and_the_gate_guide_make_by_hand() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let gate = Gate::new(GateWrong::default()).await;
+    let output = gate.run();
+    let ran = parsed(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{ran:#}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(ids(&ran["done"]), ["runner", "gate"], "{ran:#}");
+
+    // The runner's image: GitHub's, and a gh checked by its sum, built once,
+    // labelled with the sum of the file it was built from.
+    let made = gate.host.machine.path("made");
+    let dockerfile = std::fs::read_to_string(made.join("dockerfile")).expect("built");
+    assert!(
+        dockerfile.starts_with(
+            "FROM ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300\nUSER root\n"
+        ),
+        "{dockerfile}"
+    );
+    for sum in [
+        "amd64) sum=79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f",
+        "arm64) sum=b1278c75107423d818f1937fd92cafc9e5e9b606631568f68d7fb816f5885a02",
+        "sha256sum -c -",
+        "releases/download/v2.105.0/gh_2.105.0_linux_${arch}.tar.gz",
+    ] {
+        assert!(dockerfile.contains(sum), "{sum} in {dockerfile}");
+    }
+    let built_from: String = sha2::Sha256::digest(dockerfile.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let work = gate.work().display().to_string();
+    let docker: Vec<String> = gate
+        .host
+        .machine
+        .log("docker")
+        .into_iter()
+        .filter(|l| {
+            ["image ", " build ", " run ", " rm "]
+                .iter()
+                .any(|word| l.contains(word))
+        })
+        .collect();
+    assert_eq!(docker.len(), 4, "{docker:#?}");
+    let context = "--context rancher-desktop";
+    assert_eq!(
+        docker[0],
+        format!("{context} image inspect --format {{{{json .Config.Labels}}}} {RUNNER_IMAGE}")
+    );
+    assert_eq!(
+        docker[1],
+        format!(
+            "{context} build --tag {RUNNER_IMAGE} --label dev.tenir.onboard.dockerfile={built_from} -"
+        )
+    );
+    assert_eq!(
+        docker[2],
+        format!(
+            "{context} run --rm --volume /var/run/docker.sock:/var/run/docker.sock --entrypoint stat {RUNNER_IMAGE} -c %g /var/run/docker.sock"
+        )
+    );
+    // The spike's container: kind's network, Docker's socket and its group,
+    // the work folder at the same path, registered to the record alone.
+    let start = format!(
+        "{context} run -d --name tenir-tenir-runner --restart=unless-stopped --label dev.tenir.onboard.cluster=tenir --network tenir --volume /var/run/docker.sock:/var/run/docker.sock --group-add 102 --volume {work}:{work} --entrypoint sh {RUNNER_IMAGE} -c set -eu; cd /home/runner; printf 'HOME=%s\\n' '{work}/home' > .env; if [ ! -f .runner ]; then token=$(cat '{work}/.registration'); rm -f '{work}/.registration'; ./config.sh --unattended --replace --disableupdate --url 'https://github.com/alice/tenir-record' --token \"$token\" --name 'tenir-tenir-runner' --labels 'tenir-tenir' --work '{work}/_work'; fi; exec ./run.sh"
+    );
+    assert_eq!(docker[3], start);
+
+    // The token, through a file of the person's alone, and nowhere else.
+    for dir in [
+        gate.work(),
+        gate.work().join("home"),
+        gate.work().join("_work"),
+    ] {
+        assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+    }
+    let token = gate.work().join(".registration");
+    assert_eq!(mode(&token), 0o600);
+    assert_eq!(
+        std::fs::read_to_string(&token).expect("token"),
+        REGISTRATION
+    );
+    let state_text =
+        std::fs::read_to_string(gate.host.machine.path("tenir/onboard/tenir.json")).expect("state");
+    for (what, text) in [
+        ("standard output", stdout(&output)),
+        (
+            "standard error",
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ),
+        ("docker's arguments", docker.join("\n")),
+        ("the state", state_text.clone()),
+    ] {
+        assert!(!text.contains(REGISTRATION), "the token in {what}: {text}");
+        assert!(!text.contains("BEGIN"), "a key in {what}: {text}");
+    }
+
+    // The gate guide's steps 2, 3, 6 and 7.
+    let requests = gate.requests().await;
+    let repo = "/repos/alice/tenir-record";
+    assert_eq!(
+        bodies(&requests, "POST", &format!("{repo}/actions/variables")),
+        [
+            json!({ "name": "TENIR_VERIFY_APP_ID", "value": "5957373" }),
+            json!({ "name": "TENIR_VERIFY_CLIENT_ID", "value": "Iv23liVerify" }),
+        ]
+    );
+    assert_eq!(
+        bodies(
+            &requests,
+            "PUT",
+            &format!("{repo}/environments/tenir-verify")
+        ),
+        [
+            json!({ "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true } })
+        ]
+    );
+    assert_eq!(
+        bodies(
+            &requests,
+            "POST",
+            &format!("{repo}/environments/tenir-verify/deployment-branch-policies")
+        ),
+        [json!({ "name": "main", "type": "branch" })]
+    );
+    assert_eq!(
+        gate.host.machine.log("gh").last().map(String::as_str),
+        Some("secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record --env tenir-verify")
+    );
+    assert_eq!(
+        std::fs::read_to_string(gate.host.machine.path("gh-secret")).expect("sealed by gh"),
+        gate.verify_key,
+        "the gate's app's key, from its file"
+    );
+    assert_eq!(
+        bodies(
+            &requests,
+            "PUT",
+            &format!("{repo}/actions/permissions/workflow")
+        ),
+        [
+            json!({ "default_workflow_permissions": "read", "can_approve_pull_request_reviews": false })
+        ]
+    );
+    assert_eq!(
+        bodies(&requests, "POST", &format!("{repo}/rulesets")),
+        [json!({
+            "name": "tenir-gate", "target": "branch", "enforcement": "active",
+            "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+            "bypass_actors": [],
+            "rules": [
+                { "type": "deletion" },
+                { "type": "non_fast_forward" },
+                { "type": "pull_request", "parameters": {
+                    "required_approving_review_count": 0, "dismiss_stale_reviews_on_push": false,
+                    "require_code_owner_review": false, "require_last_push_approval": false,
+                    "required_review_thread_resolution": false } },
+                { "type": "required_status_checks", "parameters": {
+                    "strict_required_status_checks_policy": false,
+                    "required_status_checks": [ { "context": "tenir/verify", "integration_id": 5_957_373 } ] } },
+            ],
+        })]
+    );
+
+    // Step 8: a pull request that changes only the README, opened once the
+    // ruleset requires the check, and closed once the check is posted.
+    let put = bodies(&requests, "PUT", &format!("{repo}/contents/README.md"));
+    assert_eq!(put.len(), 1);
+    let readme = base64::engine::general_purpose::STANDARD
+        .decode(put[0]["content"].as_str().expect("content"))
+        .expect("base64");
+    assert_eq!(
+        String::from_utf8(readme).expect("UTF-8"),
+        "# tenir-record\n\nA first change, to try the gate.\n"
+    );
+    assert_eq!(
+        (&put[0]["branch"], &put[0]["sha"]),
+        (&json!("tenir-onboard-check"), &json!("readme0"))
+    );
+    let pulls = bodies(&requests, "POST", &format!("{repo}/pulls"));
+    assert_eq!(
+        (&pulls[0]["head"], &pulls[0]["base"]),
+        (&json!("tenir-onboard-check"), &json!("main"))
+    );
+    let index = |verb: &str, at: &str| {
+        requests
+            .iter()
+            .position(|r| r.method.as_str() == verb && r.url.path() == at)
+            .unwrap_or_else(|| panic!("no {verb} {at}"))
+    };
+    assert!(index("POST", &format!("{repo}/rulesets")) < index("POST", &format!("{repo}/pulls")));
+    assert_eq!(
+        bodies(&requests, "PATCH", &format!("{repo}/pulls/3")),
+        [json!({ "state": "closed" })]
+    );
+    index(
+        "DELETE",
+        &format!("{repo}/git/refs/heads/tenir-onboard-check"),
+    );
+
+    let state = gate.host.state();
+    assert_eq!(
+        state["runner"],
+        json!({ "name": "tenir-tenir-runner", "label": "tenir-tenir", "id": 42, "work": work })
+    );
+    assert_eq!(state["gate"], json!({ "ruleset": 77, "checkedWith": 3 }));
+    assert_eq!(
+        state["done"]["runner"]["note"],
+        "tenir-tenir-runner, runner 42 with the label tenir-tenir, online on alice/tenir-record"
+    );
+    assert_eq!(
+        state["done"]["gate"]["note"],
+        "ruleset tenir-gate 77; the check tenir/verify on pull request 3 came from tenir-verify-alice and passed"
+    );
+}
+
+#[tokio::test]
+async fn a_public_record_gets_no_runner() {
+    let gate = Gate::new(GateWrong {
+        public: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let output = gate.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "alice/tenir-record is public: on kind, the gate's runner holds Docker's socket"
+        ),
+        "{stderr}"
+    );
+    let docker = gate.host.machine.log("docker");
+    assert_eq!(lines_with(&docker, "build"), 0, "{docker:#?}");
+    assert_eq!(lines_with(&docker, "run "), 0, "{docker:#?}");
+    let requests = gate.requests().await;
+    assert!(
+        !requests.iter().any(|r| r.method.as_str() != "GET"),
+        "GitHub saw a change"
+    );
+    assert!(gate.host.state()["done"].get("runner").is_none());
+}
+
+#[tokio::test]
+async fn a_container_of_the_runner_s_name_that_onboarding_did_not_make_is_left_alone() {
+    let gate = Gate::new(GateWrong::default()).await;
+    std::fs::write(gate.host.machine.path("made/foreign-runner"), "").expect("foreign");
+    let output = gate.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "a container named tenir-tenir-runner is in Docker, and tenir onboard did not make it for tenir"
+        ),
+        "{stderr}"
+    );
+    let docker = gate.host.machine.log("docker");
+    assert_eq!(lines_with(&docker, "rm "), 0, "{docker:#?}");
+    assert_eq!(lines_with(&docker, "run "), 0, "{docker:#?}");
+}
+
+#[tokio::test]
+async fn a_check_from_another_app_is_refused_and_the_pull_request_closed() {
+    let gate = Gate::new(GateWrong {
+        other_app: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let output = gate.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "the check tenir/verify on pull request 3 came from github-actions, not from the app tenir-verify-alice"
+        ),
+        "{stderr}"
+    );
+    let requests = gate.requests().await;
+    let repo = "/repos/alice/tenir-record";
+    assert_eq!(
+        bodies(&requests, "PATCH", &format!("{repo}/pulls/3")),
+        [json!({ "state": "closed" })]
+    );
+    let state = gate.host.state();
+    assert!(state["done"].get("gate").is_none(), "{state:#}");
+    assert_eq!(state["gate"], json!({ "ruleset": 77 }), "{state:#}");
+}
+
+#[tokio::test]
+async fn down_removes_the_runner_from_the_record_and_docker_before_the_cluster() {
+    let gate = Gate::new(GateWrong::default()).await;
+    let output = gate.run();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let output = gate.host.tenir(&["onboard", "down", "--api", &gate.api]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains(
+            "tenir onboard down asks first: Delete the gate's runner tenir-tenir-runner, from Docker and from alice/tenir-record, the kind cluster tenir, and the registry tenir-registry with the images in it? Nothing was deleted."
+        ),
+        "{}",
+        stdout(&output)
+    );
+    let output = gate
+        .host
+        .tenir(&["onboard", "down", "--yes", "--api", &gate.api]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout(&output).starts_with(
+            "Deleted the gate's runner tenir-tenir-runner, the kind cluster tenir, the registry tenir-registry, the network tenir."
+        ),
+        "{}",
+        stdout(&output)
+    );
+    let requests = gate.requests().await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE"
+                && r.url.path() == "/repos/alice/tenir-record/actions/runners/42")
+            .count(),
+        1
+    );
+    assert!(gate.host.made("runner-removed") && gate.host.made("runner-first"));
+    let state = gate.host.state();
+    assert!(state.get("runner").is_none() && state["done"].get("runner").is_none());
+    assert!(state["done"]["gate"]["at"].is_string(), "the gate stays");
+}
+
+#[tokio::test]
+async fn a_gate_run_that_fails_before_its_check_is_named_at_once() {
+    let gate = Gate::new(GateWrong {
+        run_failed: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let started = std::time::Instant::now();
+    let output = gate.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "the gate's workflow run https://github.com/alice/tenir-record/actions/runs/2 ended failure without posting tenir/verify on pull request 3: its log says why"
+        ),
+        "the run after the pull request, not the one before: {stderr}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    let requests = gate.requests().await;
+    assert!(
+        bodies(&requests, "PATCH", "/repos/alice/tenir-record/pulls/3").is_empty(),
+        "it stays open, for a run again"
+    );
+    assert!(gate.host.state()["done"].get("gate").is_none());
+}
+
+#[tokio::test]
+async fn a_runner_image_built_from_another_file_is_built_again() {
+    let gate = Gate::new(GateWrong::default()).await;
+    // An image of the runner's name, from another build file.
+    std::fs::write(
+        gate.host.machine.path("made/image"),
+        "{\"dev.tenir.onboard.dockerfile\":\"0000\"}\n",
+    )
+    .expect("image");
+    let output = gate.run();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let docker = gate.host.machine.log("docker");
+    assert_eq!(lines_with(&docker, " image inspect "), 1, "{docker:#?}");
+    assert_eq!(lines_with(&docker, " build --tag "), 1, "{docker:#?}");
+    let labels = std::fs::read_to_string(gate.host.machine.path("made/image")).expect("built");
+    assert!(!labels.contains("\"0000\""), "{labels}");
 }
