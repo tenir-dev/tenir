@@ -10,6 +10,7 @@ This page takes you from an empty kind cluster on your own machine to an agent t
 | --- | --- | --- |
 | Docker | Any recent release, with about 8 GiB of memory given to it | Runs the kind node and the local registry |
 | A Linux kernel in Docker's VM or host | 6.7 or newer, or 6.6.23 or newer in the 6.6 series | Agent Substrate's image cache needs overlayfs's `lowerdir+` option. `docker run --rm alpine uname -r` shows it. |
+| Memory pressure counters (PSI) in that kernel | On | Without them, Tenir does not learn that a run was killed for memory. `docker run --rm alpine cat /proc/pressure/memory` shows them, or says there is no such file. Rancher Desktop's VM has them off; a kernel that has them built in turns them on with `psi=1` on its command line. |
 | A machine | amd64 or arm64 | The packs' images exist for these two |
 | Go | 1.27 | Agent Substrate's kind script builds kind v0.33.0 with `go tool` |
 | git, kubectl | kubectl for Kubernetes 1.36 or 1.37 | Agent Substrate v1.0.0 supports these two releases |
@@ -66,7 +67,7 @@ tenir preflight --context kind-lab --registry localhost:5001/acme
 tenir preflight --context kind-lab --registry localhost:5001/acme --json > preflight.json
 ```
 
-Each requirement is `met`, `not met` or `unknown`, with where upstream states it. `agent-substrate/trust-bundle-projection` is `unknown`, because the API does not show feature gates; the script turned it on. Anything `not met` makes `tenir preflight` exit with status 1: fix it before you go on. The report also says that no GitOps engine was found, so Tenir will install Argo CD.
+Each requirement is `met`, `not met` or `unknown`, with where upstream states it. `agent-substrate/trust-bundle-projection` is `unknown`, because the API does not show feature gates; the script turned it on. `worker-pool/memory-pressure` is `unknown` too, because the API does not show whether the nodes' kernels count memory pressure: the table at the top says how to see it. Anything `not met` makes `tenir preflight` exit with status 1: fix it before you go on. The report also says that no GitOps engine was found, so Tenir will install Argo CD.
 
 Tenir installs gVisor, Agent Substrate and AX itself; do not install them by hand.
 

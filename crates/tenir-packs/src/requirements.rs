@@ -164,6 +164,13 @@ fn judge(check: &Check, observed: &Observations) -> (Status, String) {
         ),
         Check::NodeArchitecture(allowed) => node_architecture(allowed, observed),
         Check::Kernel { min, backports } => kernel(min, backports, observed),
+        Check::MemoryPressure => (
+            Status::Unknown,
+            "the API does not show whether the nodes' kernels count memory pressure (PSI): \
+             check that /proc/pressure/memory exists on each node. Without it, Tenir does not \
+             learn that a run was killed for memory"
+                .to_owned(),
+        ),
         Check::DefaultStorageClass => default_storage_class(observed),
         Check::Room { cpu, memory } => room(cpu.millis(), memory.millis() / 1000, observed),
         Check::Registry => registry(observed),
@@ -584,6 +591,15 @@ mod tests {
                 "the API does not show feature gates: check that ClusterTrustBundleProjection is on".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn memory_pressure_is_always_unknown_and_says_where_to_look() {
+        // Nothing preflight reads shows it, whatever the nodes run.
+        let (found, why) = status(Check::MemoryPressure, &Observations::default());
+        assert_eq!(found, Status::Unknown);
+        assert!(why.contains("/proc/pressure/memory"), "{why}");
+        assert!(why.contains("killed for memory"), "{why}");
     }
 
     #[test]

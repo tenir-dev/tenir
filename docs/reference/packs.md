@@ -174,6 +174,7 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `featureGates: [...]` | These feature gates are on. The API does not show feature gates, so this is always reported as unknown, with a note to check them. |
 | `nodeArchitecture: [...]` | Every node has the same architecture, one of these (`amd64`, `arm64`). |
 | `kernel: { min, backports }` | Every node runs at least `min`, or at least one of the `backports` in that backport's older series. A backport must be older than `min`. A vendor kernel that looks older is unknown, since it may carry the backport. |
+| `memoryPressure` | Every node's kernel counts memory pressure (PSI). The API does not show it, so this is always reported as unknown, with where to look on a node. Without it, Tenir does not learn that a run was killed for memory: [How the upstream projects behave](upstream.md#usage-records) says why. |
 | `defaultStorageClass` | A StorageClass is marked as the default. |
 | `room: { cpu, memory }` | The nodes have this much allocatable CPU and memory left over. Neither may be zero. |
 | `registry` | The workers can pull from the charter's registry. |
