@@ -25,6 +25,14 @@ spec:
     automated:
       prune: true
       selfHeal: true
+{%- if building %}
+    {#- While the cluster is empty or being built, a wave that fails stops
+        the sync: a retry would apply the later waves on the failure, since
+        a failed Job is in sync. Once the platform is built, every change has
+        Argo CD's own retries again. #}
+    retry:
+      limit: 0
+{%- endif %}
     syncOptions:
       - ApplyOutOfSyncOnly=true
 ---

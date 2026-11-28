@@ -10,7 +10,7 @@ data:
 kind: ConfigMap
 metadata:
   annotations:
-    argocd.argoproj.io/sync-wave: "0"
+    argocd.argoproj.io/sync-wave: "100"
   name: tenir-keeper
   namespace: tenir-system
 ---
@@ -18,7 +18,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    argocd.argoproj.io/sync-wave: "0"
+    argocd.argoproj.io/sync-wave: "100"
   labels:
     app.kubernetes.io/managed-by: tenir
     app.kubernetes.io/name: tenir-keeper
