@@ -6,7 +6,7 @@
 //! cannot change the machine through a program, not even by a mistake added
 //! later. A step runs the changes listed in [`Change`], and nothing else.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// A program's read, by what it reads.
@@ -131,13 +131,13 @@ fn docker(context: &Option<String>, rest: Vec<String>) -> Invocation {
 }
 
 /// Kind runs `docker` itself, so it gets the Docker context in its environment.
-fn kind(kind: &PathBuf, context: &Option<String>, args: Vec<String>) -> Invocation {
+fn kind(kind: &Path, context: &Option<String>, args: Vec<String>) -> Invocation {
     let mut env = Vec::new();
     if let Some(name) = context {
         env.push(("DOCKER_CONTEXT".to_owned(), name.clone()));
     }
     Invocation {
-        program: kind.clone(),
+        program: kind.to_path_buf(),
         args,
         env,
         stdin: None,

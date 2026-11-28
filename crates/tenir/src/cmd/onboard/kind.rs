@@ -831,9 +831,15 @@ mod tests {
             kind_cluster: None,
             onboard_cluster: None,
         };
-        let own = local_registry("tenir", None, None, None, &[kind_registry.clone()])
-            .expect("a registry")
-            .expect("local");
+        let own = local_registry(
+            "tenir",
+            None,
+            None,
+            None,
+            std::slice::from_ref(&kind_registry),
+        )
+        .expect("a registry")
+        .expect("local");
         assert_eq!(own.name, "tenir-registry");
         assert!(own.started);
         assert_ne!(own.port, 5001, "kind-registry has 5001");
