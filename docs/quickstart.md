@@ -225,11 +225,11 @@ export TENIR_VERIFY_APP_ID=$(gh variable get TENIR_VERIFY_APP_ID --repo acme/rec
 tenir accept growth/echo
 ```
 
-`tenir accept` commits Tenir's draft from the card to the declaration's pull request in your name, approves it, and merges it once the gate has passed on it. It commits only what the pull request does not have yet: a file you changed after the card stays as you left it. The commit starts the gate again, so the first `tenir accept` leaves the pull request approved and open: run `tenir accept` again once the gate has passed. It needs the `tenir-verify` app's ID to read the gate's check; the variable above gives it.
+`tenir accept` commits Tenir's draft from the card to the declaration's pull request in your name, approves it, and merges it once the gate has passed on it. It commits only what the pull request does not have yet: a file you changed after the card stays as you left it. The commit starts the gate again, and `tenir accept` waits for its verdict on the new head, usually under a minute, then merges. If the gate fails the pull request, `tenir accept` prints the gate's report and exits with status 1, and the pull request stays open. It needs the `tenir-verify` app's ID to read the gate's check; the variable above gives it.
 
 ## 11. Approve the platform build
 
-The first accepted workload that needs a platform starts its build. The keeper opens one pull request per step, one component after another: Argo CD, whose objects `tenir install` applied already, then Agent Substrate, Tenir itself as a component of the platform, the worker pool and AX. The first pull request of each component says what it installs, in which steps, and why. After each step merges, the keeper waits for Argo CD to apply it, runs the step's checks, records their evidence in the changelog, and only then opens the next. Then it places the workload, which brings team `growth`'s namespace.
+The first accepted workload that needs a platform starts its build. The keeper opens one pull request per step, one component after another: Argo CD, whose objects `tenir install` applied already, then Agent Substrate, Tenir itself as a component of the platform, the worker pool and AX. The first pull request of each component says what it installs, in which steps, and why, and from the second component on it also records that the one before is done. After each step merges, the keeper waits for Argo CD to apply it, runs the step's checks, records their evidence in the changelog, and only then opens the next. Then it places the workload, which brings team `growth`'s namespace.
 
 The charter that `tenir init` wrote asks ops about installs, reach and new teams, so these pull requests wait for you. Watch them in a second terminal, through a port-forward to the keeper:
 
@@ -241,13 +241,7 @@ kubectl --context kind-lab -n tenir-system port-forward svc/tenir-keeper 8080:80
 tenir status
 ```
 
-For each pull request that waits for ops, read it, approve it on GitHub as `avery`, and ask the gate to look again, since an approval starts no run of it:
-
-```bash
-gh workflow run tenir-verify.yml --repo acme/record -f pr=<number>
-```
-
-The keeper merges each one on its next tick once the gate has passed.
+For each pull request that waits for ops, read it and approve it on GitHub as `avery`. An approval starts no run of the gate, so on its next tick the keeper asks the gate to judge the pull request again, and on a later one merges it once the gate has passed.
 
 If the check on `Place growth/echo on lab` says that its image cannot be checked, the gate cannot reach the registry: see step 5.
 

@@ -98,30 +98,6 @@ impl GitHub {
         Ok(work.dir().to_owned())
     }
 
-    /// Asks the gate's workflow to check one pull request again, as after an approval.
-    pub async fn run_gate(&self, change: &ChangeRef) -> Result<(), Error> {
-        let route = format!(
-            "{}/actions/workflows/{}/dispatches",
-            self.base(),
-            self.config.workflow
-        );
-        let body = json!({ "ref": MAIN, "inputs": { "pr": change.number.to_string() } });
-        let response = self
-            .client()
-            .await?
-            ._post(route, Some(&body))
-            .await
-            .map_err(host)?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Error::Host(format!(
-                "asking the gate's workflow to run: {}",
-                response.status()
-            )))
-        }
-    }
-
     fn base(&self) -> String {
         format!("/repos/{}/{}", self.config.owner, self.config.repo)
     }
@@ -470,6 +446,19 @@ impl GitHost for GitHub {
             .ok_or_else(|| Error::Host("GitHub gave no merge commit".into()))
     }
 
+    async fn close_change(&self, change: &ChangeRef) -> Result<(), Error> {
+        let _: Value = self
+            .client()
+            .await?
+            .patch(
+                format!("{}/pulls/{}", self.base(), change.number),
+                Some(&json!({ "state": "closed" })),
+            )
+            .await
+            .map_err(host)?;
+        Ok(())
+    }
+
     async fn comment(&self, change: &ChangeRef, body: &str) -> Result<(), Error> {
         let _: Value = self
             .client()
@@ -481,6 +470,18 @@ impl GitHost for GitHub {
             .await
             .map_err(host)?;
         Ok(())
+    }
+
+    /// Starts the gate's workflow from the main branch for one pull request,
+    /// as `gh workflow run` does: the app's right on Actions allows it.
+    async fn run_gate(&self, change: &ChangeRef) -> Result<(), Error> {
+        run_workflow(
+            &self.client().await?,
+            &self.base(),
+            &self.config.workflow,
+            change.number,
+        )
+        .await
     }
 }
 
@@ -815,6 +816,203 @@ pub async fn accept_as_person(
         .map_err(host)?;
     let signature = signature(&client).await;
     let base = format!("/repos/{owner}/{repo}");
+    let prepared = prepare(&client, &base, owner, acceptance, signature.as_ref()).await?;
+    let number = prepared.number;
+    let checks = check_runs(
+        &client,
+        &base,
+        &prepared.head,
+        acceptance.check,
+        prepared.app,
+    )
+    .await?;
+    match gate(&checks, prepared.app) {
+        Gate::Passed => {}
+        Gate::Pending => {
+            return Err(Error::NotMergeable {
+                number,
+                why: format!(
+                    "{}it is approved, and waits on the gate: run tenir accept again once the gate has passed",
+                    committed(&prepared)
+                ),
+            });
+        }
+        Gate::Failed { summary } => {
+            return Err(Error::NotMergeable {
+                number,
+                why: format!("it is approved, and the gate failed: {summary}"),
+            });
+        }
+    }
+    merge_prepared(&client, &prepared, signature.as_ref()).await?;
+    Ok(number)
+}
+
+/// How [`accept_as_person_waiting`] waits for the gate's verdict.
+pub struct Wait<'a> {
+    /// The gate's workflow, `tenir-verify.yml`. When its verdict may be from
+    /// before the approval just given, it is asked to run once more.
+    pub workflow: &'a str,
+    /// How long to wait at most.
+    pub within: Duration,
+    /// How often to read the gate's check.
+    pub every: Duration,
+    /// Says, a line at a time, what the wait is on.
+    pub say: &'a (dyn Fn(&str) + Sync),
+}
+
+/// What became of a declaration that [`accept_as_person_waiting`] waited on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Accepted {
+    /// The gate passed its head, and it is merged.
+    Merged(u64),
+    /// The gate failed its head. The pull request stays open and approved.
+    Failed {
+        number: u64,
+        /// The gate's report, as its check gives it.
+        report: String,
+    },
+}
+
+/// Accepts a declaration as [`accept_as_person`] does, then waits for the
+/// gate's verdict on the head it leaves: it merges once the gate has passed
+/// that head, and gives the gate's report when the gate failed it.
+///
+/// A commit of the draft starts a run of the gate; an approval starts none.
+/// So when this call's approval was taken, a failing verdict may be from
+/// before it: the gate is then asked once to run again, and only a later
+/// verdict counts.
+pub async fn accept_as_person_waiting(
+    api: &str,
+    owner: &str,
+    repo: &str,
+    token: &str,
+    acceptance: &Acceptance<'_>,
+    wait: &Wait<'_>,
+) -> Result<Accepted, Error> {
+    let client = Octocrab::builder()
+        .base_uri(api)
+        .map_err(host)?
+        .personal_token(token.to_owned())
+        .set_connect_timeout(Some(CALL_LIMIT))
+        .set_read_timeout(Some(CALL_LIMIT))
+        .set_write_timeout(Some(CALL_LIMIT))
+        .build()
+        .map_err(host)?;
+    let signature = signature(&client).await;
+    let base = format!("/repos/{owner}/{repo}");
+    let prepared = prepare(&client, &base, owner, acceptance, signature.as_ref()).await?;
+    let number = prepared.number;
+    if prepared.committed {
+        (wait.say)(&format!(
+            "committed Tenir's draft to pull request #{number} in your name"
+        ));
+    }
+    let within = spoken(wait.within);
+    (wait.say)(&format!(
+        "waiting for the gate's verdict on pull request #{number}, for {within} at most"
+    ));
+    let until = tokio::time::Instant::now() + wait.within;
+    // The failing verdict that the gate was asked to look past.
+    let mut stale: Option<u64> = None;
+    loop {
+        let checks = check_runs(
+            &client,
+            &base,
+            &prepared.head,
+            acceptance.check,
+            prepared.app,
+        )
+        .await?;
+        if let Some(run) = latest(&checks, prepared.app)
+            && (stale.is_none() || run["id"].as_u64() != stale)
+        {
+            match verdict(run) {
+                Gate::Passed => {
+                    merge_prepared(&client, &prepared, signature.as_ref()).await?;
+                    return Ok(Accepted::Merged(number));
+                }
+                Gate::Failed { .. } if prepared.approved && stale.is_none() => {
+                    (wait.say)(
+                        "the gate's verdict may be from before your approval, so the gate is asked to judge the pull request again",
+                    );
+                    if let Err(e) = run_workflow(&client, &base, wait.workflow, number).await {
+                        return Ok(Accepted::Failed {
+                            number,
+                            report: format!(
+                                "{}\n\nThe gate may have judged it before your approval, and asking it to run again failed: {e}",
+                                report(run)
+                            ),
+                        });
+                    }
+                    stale = Some(run["id"].as_u64().unwrap_or_default());
+                }
+                Gate::Failed { .. } => {
+                    return Ok(Accepted::Failed {
+                        number,
+                        report: report(run),
+                    });
+                }
+                Gate::Pending => {}
+            }
+        }
+        if tokio::time::Instant::now() + wait.every > until {
+            return Err(Error::NotMergeable {
+                number,
+                why: format!(
+                    "{}it is approved, and the gate gave no verdict on its head within {within}: run tenir accept again once the gate has passed",
+                    committed(&prepared)
+                ),
+            });
+        }
+        tokio::time::sleep(wait.every).await;
+    }
+}
+
+/// A wait, in words: in minutes from two minutes on, else in seconds.
+fn spoken(wait: Duration) -> String {
+    match wait.as_secs() {
+        seconds @ 120.. => format!("{} minutes", seconds.div_ceil(60)),
+        0 | 1 => "1 second".to_owned(),
+        seconds => format!("{seconds} seconds"),
+    }
+}
+
+/// A declaration's pull request once `tenir accept` has done its part:
+/// Tenir's draft committed and the pull request approved.
+struct Prepared {
+    pull: Value,
+    number: u64,
+    /// The head it leaves: the draft's commit, or the head as it was.
+    head: String,
+    /// Whether it committed the draft, which starts a run of the gate.
+    committed: bool,
+    /// Whether GitHub took the approval. It takes none on a person's own
+    /// pull request.
+    approved: bool,
+    /// The gate's app.
+    app: u64,
+}
+
+/// What a message about a pull request says first when the draft was
+/// committed to it.
+fn committed(prepared: &Prepared) -> &'static str {
+    if prepared.committed {
+        "Tenir's draft is committed to it in your name, "
+    } else {
+        ""
+    }
+}
+
+/// Finds the declaration's pull request, commits to it what Tenir's draft
+/// holds and its head lacks, approves it, and names the gate's app.
+async fn prepare(
+    client: &Octocrab,
+    base: &str,
+    owner: &str,
+    acceptance: &Acceptance<'_>,
+    signature: Option<&Value>,
+) -> Result<Prepared, Error> {
     let pull: Value = match acceptance.number {
         Some(number) => client
             .get(format!("{base}/pulls/{number}"), None::<&()>)
@@ -877,8 +1075,7 @@ pub async fn accept_as_person(
         )));
     }
     let mut head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
-    let committed =
-        commit_draft(&client, &base, &pull, &head, acceptance, signature.as_ref()).await?;
+    let committed = commit_draft(client, base, &pull, &head, acceptance, signature).await?;
     if let Some(committed) = &committed {
         head.clone_from(committed);
     }
@@ -888,12 +1085,12 @@ pub async fn accept_as_person(
             Some(&json!({ "event": "APPROVE", "body": "Accepted with tenir accept." })),
         )
         .await;
-    match approved {
-        Ok(_) => {}
+    let approved = match approved {
+        Ok(_) => true,
         // A person's own pull request.
-        Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 422 => {}
+        Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 422 => false,
         Err(e) => return Err(host(e)),
-    }
+    };
     let app = match acceptance.check_app {
         Some(app) => app,
         None => {
@@ -914,48 +1111,76 @@ pub async fn accept_as_person(
                 .ok_or_else(|| Error::Host("TENIR_VERIFY_APP_ID is not an app id".into()))?
         }
     };
-    let checks: Value = client
+    Ok(Prepared {
+        pull,
+        number,
+        head,
+        committed: committed.is_some(),
+        approved,
+        app,
+    })
+}
+
+/// The check runs of the gate's check that its app posted on a commit.
+async fn check_runs(
+    client: &Octocrab,
+    base: &str,
+    head: &str,
+    check: &str,
+    app: u64,
+) -> Result<Value, Error> {
+    client
         .get(
-            format!(
-                "{base}/commits/{head}/check-runs?check_name={}&app_id={app}",
-                acceptance.check
-            ),
+            format!("{base}/commits/{head}/check-runs?check_name={check}&app_id={app}"),
             None::<&()>,
         )
         .await
-        .map_err(host)?;
-    match gate(&checks, app) {
-        Gate::Passed => {}
-        Gate::Pending => {
-            let committed = if committed.is_some() {
-                "Tenir's draft is committed to it in your name, "
-            } else {
-                ""
-            };
-            return Err(Error::NotMergeable {
-                number,
-                why: format!(
-                    "{committed}it is approved, and waits on the gate: run tenir accept again once the gate has passed"
-                ),
-            });
-        }
-        Gate::Failed { summary } => {
-            return Err(Error::NotMergeable {
-                number,
-                why: format!("it is approved, and the gate failed: {summary}"),
-            });
-        }
-    }
-    let id = pull["node_id"]
+        .map_err(host)
+}
+
+/// Merges the prepared pull request, in the person's name, while its head
+/// is still the one the gate passed.
+async fn merge_prepared(
+    client: &Octocrab,
+    prepared: &Prepared,
+    signature: Option<&Value>,
+) -> Result<(), Error> {
+    let number = prepared.number;
+    let id = prepared.pull["node_id"]
         .as_str()
         .ok_or_else(|| Error::Host(format!("GitHub gave pull request #{number} no node id")))?;
-    merge_signed(&client, id, "MERGE", signature.as_ref(), Some(&head))
+    merge_signed(client, id, "MERGE", signature, Some(&prepared.head))
         .await
         .map_err(|e| Error::NotMergeable {
             number,
             why: e.to_string(),
-        })?;
-    Ok(number)
+        })
+}
+
+/// Starts the gate's workflow from the main branch for one pull request, as
+/// `gh workflow run` does.
+async fn run_workflow(
+    client: &Octocrab,
+    base: &str,
+    workflow: &str,
+    number: u64,
+) -> Result<(), Error> {
+    let body = json!({ "ref": MAIN, "inputs": { "pr": number.to_string() } });
+    let response = client
+        ._post(
+            format!("{base}/actions/workflows/{workflow}/dispatches"),
+            Some(&body),
+        )
+        .await
+        .map_err(host)?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(Error::Host(format!(
+            "asking the gate's workflow to run: {}",
+            response.status()
+        )))
+    }
 }
 
 /// Commits to the pull request, in the person's name, the files of Tenir's
@@ -1116,12 +1341,19 @@ async fn read_at(
 /// check that the gate's app posted. The query asks GitHub for that app's
 /// runs alone, and each run's app is checked again here.
 fn gate(checks: &Value, app: u64) -> Gate {
-    let Some(run) = checks["check_runs"].as_array().and_then(|runs| {
-        runs.iter()
-            .find(|run| run["app"]["id"].as_u64() == Some(app))
-    }) else {
-        return Gate::Pending;
-    };
+    latest(checks, app).map_or(Gate::Pending, verdict)
+}
+
+/// The latest run of the gate's check that its app posted.
+fn latest(checks: &Value, app: u64) -> Option<&Value> {
+    checks["check_runs"]
+        .as_array()?
+        .iter()
+        .find(|run| run["app"]["id"].as_u64() == Some(app))
+}
+
+/// What one run of the gate's check says.
+fn verdict(run: &Value) -> Gate {
     match (run["status"].as_str(), run["conclusion"].as_str()) {
         (Some("completed"), Some("success")) => Gate::Passed,
         (Some("completed"), _) => Gate::Failed {
@@ -1132,6 +1364,25 @@ fn gate(checks: &Value, app: u64) -> Gate {
                 .to_owned(),
         },
         _ => Gate::Pending,
+    }
+}
+
+/// The report of one run of the gate's check: its summary, which the
+/// gate's workflow writes as one block of `tenir verify`'s report, or else
+/// its title.
+fn report(run: &Value) -> String {
+    let output = &run["output"];
+    match output["summary"].as_str().map(str::trim) {
+        Some(summary) if !summary.is_empty() => summary
+            .strip_prefix("```")
+            .and_then(|s| s.strip_suffix("```"))
+            .unwrap_or(summary)
+            .trim_matches('\n')
+            .to_owned(),
+        _ => output["title"]
+            .as_str()
+            .unwrap_or("tenir verify failed")
+            .to_owned(),
     }
 }
 

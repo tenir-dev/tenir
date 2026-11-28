@@ -52,6 +52,7 @@ fn check(placed: &Placed, code: i32, peak_mib: u64, refused: &[&str]) -> RunChec
         findings: judge(&result, placed),
         result,
         started: None,
+        task: None,
         last_good: None,
         diagnosis: None,
         before: Vec::new(),

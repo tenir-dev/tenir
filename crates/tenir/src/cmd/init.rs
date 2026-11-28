@@ -38,6 +38,27 @@ const README: &str = include_str!("../../assets/init/README.md");
 
 /// The files `init` writes, by path, filled in for these arguments.
 pub fn files(args: &Init) -> anyhow::Result<Vec<(String, String)>> {
+    let report = match &args.from_preflight {
+        Some(file) => Some((
+            std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?,
+            file.display().to_string(),
+        )),
+        None => None,
+    };
+    files_with_report(
+        args,
+        report
+            .as_ref()
+            .map(|(text, name)| (text.as_str(), name.as_str())),
+    )
+}
+
+/// The files `init` writes, with a report of `tenir preflight --json` given
+/// as text, and the name it is known by, in place of `--from-preflight`.
+pub fn files_with_report(
+    args: &Init,
+    report: Option<(&str, &str)>,
+) -> anyhow::Result<Vec<(String, String)>> {
     let cluster = Name::new(&args.cluster).context("--cluster")?;
     let mut ops = Vec::new();
     for login in &args.ops {
@@ -68,8 +89,8 @@ pub fn files(args: &Init) -> anyhow::Result<Vec<(String, String)>> {
             )
             .replace("__TENIR_VERSION__", env!("CARGO_PKG_VERSION"))
     };
-    let charter = match &args.from_preflight {
-        Some(file) => from_preflight(&fill(CHARTER), file)?,
+    let charter = match report {
+        Some((text, name)) => from_preflight(&fill(CHARTER), text, name)?,
         None => fill(CHARTER),
     };
     Ok(vec![
@@ -177,15 +198,9 @@ const FIRST_FIELD: &str = "kind: Charter\n";
 
 /// The charter draft with what preflight found: what must be reused, and a
 /// note of what it saw above the fields.
-fn from_preflight(charter: &str, file: &Path) -> anyhow::Result<String> {
-    let text =
-        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let report: Preflight = serde_json::from_str(&text).with_context(|| {
-        format!(
-            "{} is not a report of tenir preflight --json",
-            file.display()
-        )
-    })?;
+fn from_preflight(charter: &str, text: &str, name: &str) -> anyhow::Result<String> {
+    let report: Preflight = serde_json::from_str(text)
+        .with_context(|| format!("{name} is not a report of tenir preflight --json"))?;
     if !charter.contains(REUSE_BLOCK) || !charter.contains(FIRST_FIELD) {
         bail!("the charter template no longer has the parts the preflight draft fills");
     }

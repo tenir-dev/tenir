@@ -3,7 +3,8 @@
 
 //! The local host, for the suite: a bare repository on disk, pull requests
 //! as branches with their metadata beside it, the gate run in this process,
-//! and approvals that the test gives.
+//! and approvals that the test gives. The gate judges each time a pull
+//! request is read, or, as GitHub's workflow does, only when it runs.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -55,6 +56,13 @@ struct Pull {
     /// When it was merged, once it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merged_at: Option<Timestamp>,
+    /// The gate's last verdict and the head it judged, when the gate judges
+    /// only when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verdict: Option<(Revision, Gate)>,
+    /// The heads at which the gate was asked to run again, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gate_runs: Vec<Revision>,
 }
 
 impl Pull {
@@ -73,6 +81,17 @@ pub struct LocalHost {
     actor: String,
     gate: Box<GateFn>,
     lock: Mutex<()>,
+    /// Whether the gate judges only when it runs, as GitHub's does.
+    on_runs: bool,
+}
+
+/// A pull request as the gate sees it now.
+struct Seen {
+    base: Revision,
+    head: Revision,
+    paths: Vec<String>,
+    author: String,
+    pushers: Vec<String>,
 }
 
 impl LocalHost {
@@ -120,7 +139,25 @@ impl LocalHost {
             actor: actor.to_owned(),
             gate,
             lock: Mutex::new(()),
+            on_runs: false,
         })
+    }
+
+    /// The same host, its gate judging as GitHub's workflow does: when a
+    /// pull request opens or is pushed to, when main moves, and when it is
+    /// asked to run again. Between those its last verdict stands, so an
+    /// approval alone changes nothing.
+    #[must_use]
+    pub fn judging_on_runs(mut self) -> Self {
+        self.on_runs = true;
+        self
+    }
+
+    /// The heads at which the gate was asked to run again on a pull
+    /// request, oldest first.
+    pub fn gate_runs(&self, change: &ChangeRef) -> Result<Vec<Revision>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        Ok(self.load(change.number)?.gate_runs)
     }
 
     /// Where clients, such as the GitOps engine, clone the record from.
@@ -154,7 +191,7 @@ impl LocalHost {
         self.work.commit(&change.files, &change.title)?;
         self.work.push(&change.branch)?;
         let number = self.numbers()?.last().copied().unwrap_or(0) + 1;
-        let pull = Pull {
+        let mut pull = Pull {
             number,
             branch: change.branch.clone(),
             title: change.title,
@@ -165,7 +202,10 @@ impl LocalHost {
             author: author.to_owned(),
             pushed: vec![author.to_owned()],
             merged_at: None,
+            verdict: None,
+            gate_runs: Vec::new(),
         };
+        self.run(&mut pull)?;
         self.save(&pull)?;
         Ok(ChangeRef {
             number,
@@ -196,6 +236,7 @@ impl LocalHost {
         }
         self.work.push(&pull.branch)?;
         pull.pushed_by(login);
+        self.run(&mut pull)?;
         self.save(&pull)
     }
 
@@ -240,7 +281,7 @@ impl LocalHost {
         Ok(Revision(out.trim().to_owned()))
     }
 
-    fn status(&self, pull: &Pull) -> Result<ChangeStatus, Error> {
+    fn seen(&self, pull: &Pull) -> Result<Seen, Error> {
         let base = self.revision(MAIN)?;
         let head = self.revision(&pull.branch)?;
         let diff = run(
@@ -259,16 +300,45 @@ impl LocalHost {
                 pushers.push(login.clone());
             }
         }
+        Ok(Seen {
+            base,
+            head,
+            paths,
+            author,
+            pushers,
+        })
+    }
+
+    fn judge(&self, pull: &Pull, seen: &Seen) -> Gate {
+        (self.gate)(&GateInput {
+            repository: &self.bare,
+            base: &seen.base,
+            head: &seen.head,
+            actor: &seen.author,
+            pushers: &seen.pushers,
+            approvals: &pull.approvals,
+            paths: &seen.paths,
+        })
+    }
+
+    /// A run of the gate on an open pull request, when the gate judges only
+    /// when it runs: its verdict is kept with the head it judged.
+    fn run(&self, pull: &mut Pull) -> Result<(), Error> {
+        if self.on_runs && pull.state == State::Open {
+            let seen = self.seen(pull)?;
+            pull.verdict = Some((seen.head.clone(), self.judge(pull, &seen)));
+        }
+        Ok(())
+    }
+
+    fn status(&self, pull: &Pull) -> Result<ChangeStatus, Error> {
+        let seen = self.seen(pull)?;
         let gate = match pull.state {
-            State::Open => (self.gate)(&GateInput {
-                repository: &self.bare,
-                base: &base,
-                head: &head,
-                actor: &author,
-                pushers: &pushers,
-                approvals: &pull.approvals,
-                paths: &paths,
-            }),
+            State::Open if self.on_runs => match &pull.verdict {
+                Some((judged, gate)) if *judged == seen.head => gate.clone(),
+                _ => Gate::Pending,
+            },
+            State::Open => self.judge(pull, &seen),
             State::Merged | State::Closed => Gate::Pending,
         };
         Ok(ChangeStatus {
@@ -277,12 +347,12 @@ impl LocalHost {
                 branch: pull.branch.clone(),
             },
             title: pull.title.clone(),
-            author,
+            author: seen.author,
             state: pull.state,
-            head,
+            head: seen.head,
             gate,
             approvals: pull.approvals.clone(),
-            paths,
+            paths: seen.paths,
             merged_at: pull.merged_at,
         })
     }
@@ -325,6 +395,7 @@ impl GitHost for LocalHost {
         pull.body = change.body;
         pull.approvals.clear();
         pull.pushed_by(&self.actor);
+        self.run(&mut pull)?;
         self.save(&pull)
     }
 
@@ -427,7 +498,32 @@ impl GitHost for LocalHost {
         pull.state = State::Merged;
         pull.merged_at = Some(Timestamp::now());
         self.save(&pull)?;
+        // Main moved, so GitHub's workflow judges every open pull request
+        // again.
+        if self.on_runs {
+            for number in self.numbers()? {
+                let mut other = self.load(number)?;
+                if other.state == State::Open {
+                    self.run(&mut other)?;
+                    self.save(&other)?;
+                }
+            }
+        }
         Ok(merged)
+    }
+
+    /// As on GitHub, a merged pull request stays merged.
+    async fn close_change(&self, change: &ChangeRef) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        if pull.state == State::Merged {
+            return Err(Error::Host(format!(
+                "pull request #{} is merged, so it cannot be closed",
+                pull.number
+            )));
+        }
+        pull.state = State::Closed;
+        self.save(&pull)
     }
 
     async fn comment(&self, change: &ChangeRef, body: &str) -> Result<(), Error> {
@@ -437,6 +533,16 @@ impl GitHost for LocalHost {
             author: self.actor.clone(),
             body: body.to_owned(),
         });
+        self.save(&pull)
+    }
+
+    /// Keeps the request, and runs the gate when it judges only when it
+    /// runs; otherwise every read of the pull request judges it already.
+    async fn run_gate(&self, change: &ChangeRef) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        pull.gate_runs.push(self.revision(&pull.branch)?);
+        self.run(&mut pull)?;
         self.save(&pull)
     }
 }

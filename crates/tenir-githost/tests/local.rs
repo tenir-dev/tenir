@@ -135,6 +135,30 @@ async fn a_closed_change_is_declined_and_never_merges() {
     assert!(host.merge(&opened).await.is_err());
 }
 
+/// The keeper closes a change of its own as a person does, and its branch
+/// stays. A merged change stays merged.
+#[tokio::test]
+async fn the_keeper_closes_a_change_and_its_branch_stays() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let opened = host
+        .open_change(change("tenir/x", "platform/lab/x.yaml"))
+        .await
+        .unwrap();
+    GitHost::close_change(&host, &opened).await.unwrap();
+    assert_eq!(host.change(&opened).await.unwrap().state, State::Closed);
+    assert!(host.has_branch("tenir/x").await.unwrap());
+
+    let merged = host
+        .open_change(change("tenir/y", "platform/lab/y.yaml"))
+        .await
+        .unwrap();
+    host.approve(&merged, "avery").unwrap();
+    host.merge(&merged).await.unwrap();
+    assert!(GitHost::close_change(&host, &merged).await.is_err());
+    assert_eq!(host.change(&merged).await.unwrap().state, State::Merged);
+}
+
 /// A push of what a pull request already holds adds no commit, so the
 /// gate does not run again.
 #[tokio::test]
@@ -297,4 +321,65 @@ async fn the_gate_sees_who_pushed() {
         .unwrap();
     host.change(&opened).await.unwrap();
     assert_eq!(pushers(), ["alice", "mallory", "tenir[bot]"]);
+}
+
+/// Judging only when it runs, as GitHub's workflow does, the gate's verdict
+/// stands through an approval. A request to run it again, a push and a merge
+/// into main each judge again, and each request is kept with its head.
+#[tokio::test]
+async fn a_gate_that_judges_on_runs_keeps_its_verdict_through_an_approval() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir).judging_on_runs();
+    let first = host.open_change(change("tenir/a", "a.yaml")).await.unwrap();
+    let second = host.open_change(change("tenir/b", "b.yaml")).await.unwrap();
+    let failed = Gate::Failed {
+        summary: "waiting for ops".into(),
+    };
+    assert_eq!(host.change(&first).await.unwrap().gate, failed);
+    assert!(host.gate_runs(&first).unwrap().is_empty());
+
+    host.approve(&first, "avery").unwrap();
+    assert_eq!(host.change(&first).await.unwrap().gate, failed);
+
+    host.run_gate(&first).await.unwrap();
+    let ran = host.change(&first).await.unwrap();
+    assert_eq!(ran.gate, Gate::Passed);
+    assert_eq!(host.gate_runs(&first).unwrap(), vec![ran.head.clone()]);
+
+    // A push to the second judges it again: approved before, it passes now.
+    host.approve(&second, "avery").unwrap();
+    assert_eq!(host.change(&second).await.unwrap().gate, failed);
+    host.push_to_change(
+        &second,
+        BTreeMap::from([("b.yaml".to_owned(), Some(b"more\n".to_vec()))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(host.change(&second).await.unwrap().gate, Gate::Passed);
+
+    // A merge into main judges every open pull request again.
+    let third = host.open_change(change("tenir/c", "c.yaml")).await.unwrap();
+    host.approve(&third, "avery").unwrap();
+    assert_eq!(host.change(&third).await.unwrap().gate, failed);
+    host.merge(&first).await.unwrap();
+    assert_eq!(host.change(&third).await.unwrap().gate, Gate::Passed);
+    assert!(host.gate_runs(&third).unwrap().is_empty());
+}
+
+/// Judging each time it is read, the gate sees an approval at once; a
+/// request to run it again is kept all the same.
+#[tokio::test]
+async fn a_request_to_run_the_gate_is_kept_with_its_head() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let opened = host.open_change(change("tenir/a", "a.yaml")).await.unwrap();
+    host.approve(&opened, "avery").unwrap();
+    let approved = host.change(&opened).await.unwrap();
+    assert_eq!(approved.gate, Gate::Passed);
+    host.run_gate(&opened).await.unwrap();
+    host.run_gate(&opened).await.unwrap();
+    assert_eq!(
+        host.gate_runs(&opened).unwrap(),
+        vec![approved.head.clone(), approved.head]
+    );
 }

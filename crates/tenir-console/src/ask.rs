@@ -140,16 +140,28 @@ pub struct Button {
 }
 
 /// What Tenir answers, in code's words, to a request to change the
-/// charter, which it cannot make whoever asks.
-pub fn cannot_amend(what: &str) -> String {
-    tenir_chat::words::cannot_amend(what)
+/// charter, which it cannot make whoever asks; nothing for any other
+/// request.
+pub fn cannot_amend(request: &Request) -> Option<String> {
+    match request {
+        Request::Amend {
+            part,
+            team,
+            workload,
+        } => Some(tenir_chat::words::cannot_amend(
+            *part,
+            team.as_deref(),
+            workload.as_deref(),
+        )),
+        _ => None,
+    }
 }
 
 /// Why a request needs the person's own name, where the console does not
 /// act in it: what to do instead.
 pub fn instead(request: &Request) -> String {
-    if let Request::Amend { what, .. } = request {
-        return cannot_amend(what);
+    if let Some(refused) = cannot_amend(request) {
+        return refused;
     }
     let how = match request {
         Request::Decide { decision, option } => format!("tenir decide {decision} {option}"),
@@ -175,8 +187,8 @@ pub fn instead(request: &Request) -> String {
 pub fn button(request: &Request, acts: bool) -> Result<Button, String> {
     let field = |k: &str, v: &str| (k.to_owned(), v.to_owned());
     // A change to the charter has no button: Tenir cannot make it.
-    if let Request::Amend { what, .. } = request {
-        return Err(cannot_amend(what));
+    if let Some(refused) = cannot_amend(request) {
+        return Err(refused);
     }
     let in_own_name = request.needs_a_person() || matches!(request, Request::Declare { .. });
     if in_own_name && !acts {
@@ -632,7 +644,8 @@ mod tests {
         assert!(button(&decide, true).is_ok());
         // Nobody's name makes a change to the charter Tenir's to make.
         let amend = Request::Amend {
-            what: "growth's reach".into(),
+            part: tenir_chat::CharterPart::Reach,
+            team: Some("growth".into()),
             workload: Some("growth/nosy".into()),
         };
         for acts in [false, true] {

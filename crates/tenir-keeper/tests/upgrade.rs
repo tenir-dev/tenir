@@ -622,3 +622,57 @@ async fn an_agent_substrate_upgrade_follows_upstream_s_order_and_finishes() {
     let mismatches = tenir_packs::render::check(&record, &Index::builtin().unwrap(), &ArgoCd);
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
+
+/// What the planner plans for `component` on the record `files`.
+fn planned(files: Files, component: &str) -> tenir_keeper::plan::Planned {
+    let (record, errors) = Snapshot::from_files(
+        files
+            .into_iter()
+            .filter_map(|(path, bytes)| bytes.map(|b| (path, b)))
+            .collect(),
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+    let inputs = tenir_keeper::plan::Inputs {
+        keeper_image: format!("ghcr.io/tenir-dev/tenir:0.4.0@sha256:{}", "1".repeat(64)),
+        keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
+        record_repository: "https://github.com/acme/record.git".into(),
+        kind_cluster: None,
+        default_storage_class: Some("standard".into()),
+        gitops_present: true,
+        today: None,
+        also: Vec::new(),
+        registry_endpoints: Vec::new(),
+    };
+    tenir_keeper::plan::plan(
+        &record,
+        &Name::new("lab").unwrap(),
+        &Index::builtin().unwrap(),
+        &inputs,
+    )
+    .components
+    .into_iter()
+    .find(|p| p.component.name.as_str() == component)
+    .unwrap_or_else(|| panic!("no change of {component} is planned"))
+}
+
+/// A failed step of AX's upgrade takes the cluster's whole tree back to the
+/// commit the upgrade began from, since every step undoes by a revert; so the
+/// keeper never puts the end of the change before it into its first pull
+/// request. Agent Substrate's upgrade, whose steps mostly restore, and an
+/// install go back a step at a time, and do take that end.
+#[test]
+fn only_an_upgrade_that_a_revert_undoes_throughout_goes_back_whole() {
+    use tenir_keeper::execute::goes_back_whole;
+    let ax = planned(base(), "ax");
+    assert_eq!(ax.phase, tenir_record::platform::Phase::Upgrade);
+    assert!(goes_back_whole(&ax), "{:?}", ax.steps);
+    let substrate = planned(
+        aged("agent-substrate", "v1.0.0", "v0.9.0"),
+        "agent-substrate",
+    );
+    assert_eq!(substrate.phase, tenir_record::platform::Phase::Upgrade);
+    assert!(!goes_back_whole(&substrate), "{:?}", substrate.steps);
+    let mut install = ax;
+    install.phase = tenir_record::platform::Phase::Install;
+    assert!(!goes_back_whole(&install));
+}

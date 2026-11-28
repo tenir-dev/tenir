@@ -46,7 +46,7 @@ It does not move when:
 A release can render only its own templates, so Tenir moves itself in two steps, each one a pull request:
 
 1. **`image`**, rendered by the release that runs now. It changes only the keeper's image, in `platform/<cluster>/system/tenir/keeper.yaml`. Once it merges, Argo CD rolls the keeper's Deployment with one pod more and none fewer: the running keeper stays up until the new one is ready, and the lease `tenir-keeper` lets only one of them act. The step's check is that the Deployment `tenir-keeper` is ready. Once it passes, the old keeper leaves the rest to the new one: the next step is the new release's to render.
-2. **`keeper`**, rendered by the new release. The new keeper reads where the move stands from its changelog entry, renders the rest of its own pack (its namespace, its roles, the keeper and the engine's objects), and moves the platform file's `release` to its own. A last pull request, `Move tenir v0.5.0: done`, moves the component's version.
+2. **`keeper`**, rendered by the new release. The new keeper reads where the move stands from its changelog entry, renders the rest of its own pack (its namespace, its roles, the keeper and the engine's objects), and moves the platform file's `release` to its own. A last pull request, `Move tenir v0.5.0: done`, moves the component's version, unless another change starts in the same tick: its first pull request then moves the version too.
 
 From the `keeper` step on, the gate judges with the new release too: its workflow takes the newest release among the one it names and those the platform files of the base and the head name.
 
@@ -75,7 +75,7 @@ Once the step has merged, the keeper:
 3. runs the step's checks from the pack, such as a Deployment being ready or a Job having completed;
 4. writes each check's result and evidence into the changelog entry, and opens the next step.
 
-When every step has passed, a last pull request, `Move <component> <version>: done`, moves the component's version in `platform.yaml`. Until a step renders a file, that file stays as it was committed: an upgrade moves each file at the step that renders it.
+When every step has passed, a last pull request, `Move <component> <version>: done`, moves the component's version in `platform.yaml`. When the keeper starts another change in the same tick, such as the next component's move, that change's first pull request moves the version instead, and no pull request only says "done". It does not before an upgrade whose every step undoes by a revert, such as AX's. Until a step renders a file, that file stays as it was committed: an upgrade moves each file at the step that renders it.
 
 `tenir status` shows a change under way on the component's line, with the step it is at and its changelog entry.
 
@@ -144,6 +144,24 @@ The steps follow upstream's upgrade runbook. The steps that move a part of Agent
 - **Argo CD**: one step, `argo-cd`, which applies upstream's manifests at the new release, undone by `restore`.
 - **Tenir**: the two steps above, `image` and `keeper`.
 
+## How often Argo CD looks at the record
+
+Each step waits for Argo CD to see its merge before Argo CD applies it. The `argo-cd` pack sets how often Argo CD looks, in its `argocd-cm`: `timeout.reconciliation`, from the parameter `polling`, 30 s, and `timeout.reconciliation.jitter`, from `pollingJitter`, 10 s. Argo CD then refreshes each application every 30 to 40 s, and its repo-server keeps what `main` points at for 30 s. With Argo CD's own defaults, it refreshes every 2 to 3 minutes and keeps a branch for 3, so a merge waits up to about six minutes. On kind, a merge waited about half a minute on average for Argo CD to begin with the pack's values, and at most about a minute, where Argo CD's defaults took two to three minutes on average.
+
+A change of either parameter in `platform.yaml` is a `platform-patch`. It rolls Argo CD's application controller and repo-server, which read the two values only when they start. When Tenir moves to a release whose values differ, its first change to the platform after the move carries them, as it carries every file the release renders differently.
+
+On a cluster whose own Argo CD Tenir reuses, as `tenir install --gitops argo-cd` sets it up, Tenir does not change Argo CD's settings, and Argo CD keeps its own. To get the same waits, set the two keys in its `argocd-cm`, then restart the two that read them:
+
+```bash
+kubectl -n argocd patch configmap argocd-cm --type merge -p '{"data":{"timeout.reconciliation":"30s","timeout.reconciliation.jitter":"10s"}}'
+```
+
+```bash
+kubectl -n argocd rollout restart statefulset/argocd-application-controller deployment/argocd-repo-server
+```
+
+A shorter time means more requests to the record's host: each look asks it what its branches point at.
+
 ## What ops approve
 
 The gate judges each step by the class and the undo its pack gives it, and the move of the component's version by the pack's `moves`: a move within one minor release by `moves.patch`, any other by `moves.other`. The charter's `authority` then says whether Tenir may go alone or must ask. The charter that `tenir init` writes says:
@@ -154,15 +172,9 @@ authority:
   platform-upgrade: ask
 ```
 
-Every upgrade step in this release's packs is of the class `platform-upgrade`. So with that charter, ops approve every step of every upgrade, Tenir's own included. The `done` pull request of a move within one minor release is a `platform-patch`, which Tenir merges alone; that of any other move is a `platform-upgrade`, which ops approve.
+Every upgrade step in this release's packs is of the class `platform-upgrade`. So with that charter, ops approve every step of every upgrade, Tenir's own included. The end of a move within one minor release is a `platform-patch`, which Tenir merges alone; that of any other move is a `platform-upgrade`, which ops approve. In the next change's first pull request, ops approve both at once.
 
-To approve, someone in the charter's `people.ops` approves the pull request on GitHub. An approval starts no run of the gate, so run it again, or wait up to six hours for its schedule:
-
-```bash
-gh workflow run tenir-verify.yml --repo acme/record -f pr=<number>
-```
-
-Once `tenir/verify` has passed, the keeper merges the pull request on its next tick. `tenir status` lists the pull requests that wait for approvals, and from whom.
+To approve, someone in the charter's `people.ops` approves the pull request on GitHub. An approval starts no run of the gate, so the keeper asks the gate to judge the pull request again, and merges it once `tenir/verify` has passed. `tenir status` lists the pull requests that wait for approvals, and from whom.
 
 To let Tenir upgrade without asking, ops set `platform-upgrade: alone` in the charter, through a pull request of their own. A step whose undo is `none` still goes to ops.
 

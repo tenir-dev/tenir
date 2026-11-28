@@ -61,6 +61,7 @@ Each file of a pack that is not upstream's starts with the project's licence hea
 | `steps` | No | The `install`, `upgrade` and `remove` steps. A pack without steps installs nothing. See [`steps`](#steps). |
 | `checks` | No | The checks the steps name. See [`checks`](#checks). |
 | `exitRecord` | No | For AX only: the runner's log lines that start and end a task's command. See [`exitRecord`](#exitrecord). |
+| `patches` | No | Changes the renderer makes to the pack's own rendered objects, such as a setting in a file under `upstream/`. See [`patches`](#patches). |
 
 A field Tenir does not know is refused, with its path. Field names are camelCase; values such as classes, undo kinds and actions are kebab-case.
 
@@ -398,6 +399,31 @@ exitRecord:
 
 [How the upstream projects behave](upstream.md#the-exit-record) describes the log lines and why a run's result is only as trustworthy as the agent that produces it.
 
+## `patches`
+
+Changes the renderer makes to the pack's own objects once it has rendered them, before the record's [local patches](#local-patches). It is how a pack sets something in a file under `upstream/`, which the renderer takes as it is. Each names one object among the component's own files, `<kind>/<name>`, and holds JSON Patch operations, as a local patch does. Text in a value is a template, and sees what the pack's templates see.
+
+The Argo CD pack sets how often Argo CD looks at the record, in upstream's `argocd-cm`, and names the values on the pod templates of the two workloads that read them when they start, so that a change rolls them:
+
+```yaml
+# packs/argo-cd/pack.yaml
+patches:
+  - target: ConfigMap/argocd-cm
+    patch:
+      - { op: add, path: /data/timeout.reconciliation, value: "{{ params.polling }}" }
+      - { op: add, path: /data/timeout.reconciliation.jitter, value: "{{ params.pollingJitter }}" }
+  - target: StatefulSet/argocd-application-controller
+    patch:
+      - op: add
+        path: /spec/template/metadata/annotations
+        value:
+          tenir.dev/polling: "{{ params.polling }} plus up to {{ params.pollingJitter }}"
+```
+
+- A target that is not `<kind>/<name>`, or a patch with no operation, stops the pack from loading.
+- A target that matches more than one object is a render error, and so is one that matches none on a component with no change under way. While a change is under way, the component's files may not hold the object yet, as when an install has not reached the step that renders it, and the patch waits for them.
+- An object in a file that an upgrade keeps at its committed bytes is not patched again.
+
 ## Templates and the values they see
 
 Templates are [MiniJinja](https://docs.rs/minijinja) templates that render to YAML. Three settings matter:
@@ -503,6 +529,8 @@ Files under `upstream/` are not templates. The renderer takes them as they are, 
 - every `image:` that names one of the pack's images by its tag alone, as upstream manifests do, is pointed at the pinned reference, or at its copy in the charter's registry;
 - when the step has a `namespace`, objects that name no namespace and are not of a cluster-wide kind get it.
 
+Anything else the pack changes in them, it names in [`patches`](#patches).
+
 The Argo CD pack applies upstream's `manifests/install.yaml` this way. Its comment says which file of which version it is:
 
 ```yaml
@@ -574,6 +602,7 @@ Every parameter of the shipped packs, with what fills it:
 | `argo-cd` | `namespace` | | `argocd` | `platform-upgrade`, `restore` | |
 | | `recordRepository` | `keeper.recordRepository` | | `reach`, `revert` | the record repository, as Argo CD clones it |
 | | `revision` | | `main` | `platform-upgrade`, `revert` | |
+| | `polling`, `pollingJitter` | | `30s`, `10s` | `platform-patch`, `revert` | |
 | `tenir` | `namespace` | | `tenir-system` | `platform-upgrade`, `restore` | |
 | | `image` | `keeper.image` | empty | `platform-upgrade`, `revert` | the keeper's image |
 | | `recordRepository` | `keeper.recordRepository` | | `reach`, `revert` | the record repository |
