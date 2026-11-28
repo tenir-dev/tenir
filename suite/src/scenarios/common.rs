@@ -59,6 +59,17 @@ fn fixture(dir: &Path) -> anyhow::Result<Files> {
     }
     let mut files = BTreeMap::new();
     walk(dir, dir, &mut files)?;
+    // The fixtures name the suite's registry at its usual port.
+    let registry = crate::images::registry();
+    if registry != "localhost:5001" {
+        for bytes in files.values_mut().flatten() {
+            if let Ok(text) = std::str::from_utf8(bytes)
+                && text.contains("localhost:5001")
+            {
+                *bytes = text.replace("localhost:5001", &registry).into_bytes();
+            }
+        }
+    }
     Ok(files)
 }
 
@@ -314,10 +325,14 @@ pub fn prepare_from(
 }
 
 /// Whether a change of the build waits for ops under the suite's
-/// charters: each install step and each adoption, which are
-/// platform-install, and not the end of an install, which changes no class.
+/// charters: a first build, whose steps are platform-install, and its undo,
+/// which removes components; each install step and each adoption, which
+/// are platform-install; and not the end of a build or an install, which
+/// changes no class, nor the record of a decline.
 pub fn a_build_step_for_ops(title: &str) -> bool {
-    (title.starts_with("Install ") && !title.ends_with(": done")) || title.starts_with("Adopt ")
+    let ends = title.ends_with(": done") || title.ends_with(": declined");
+    ((title.starts_with("Build the platform ") || title.starts_with("Install ")) && !ends)
+        || title.starts_with("Adopt ")
 }
 
 /// The keeper as the suite runs it, with the bare repository it works on

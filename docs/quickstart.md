@@ -230,9 +230,9 @@ tenir accept growth/echo
 
 ## 11. Approve the platform build
 
-The first accepted workload that needs a platform starts its build. The keeper opens one pull request per step, one component after another: Argo CD, whose objects `tenir install` applied already, then Agent Substrate, Tenir itself as a component of the platform, the worker pool and AX. The first pull request of each component says what it installs, in which steps, and why, and from the second component on it also records that the one before is done. After each step merges, the keeper waits for Argo CD to apply it, runs the step's checks, records their evidence in the changelog, and only then opens the next. Then it places the workload, which brings team `growth`'s namespace.
+The first accepted workload that needs a platform starts its build. The cluster holds nothing yet but what `tenir install` applied, so the keeper builds the whole platform in one pull request, "Build the platform on lab: 9 steps of 5 components": Argo CD, whose objects `tenir install` applied already, then Agent Substrate, Tenir itself as a component of the platform, the worker pool and AX. It lists each step in order with what it applies and its checks, the rights each component brings, and what the platform costs. Once it merges, Argo CD applies the steps in order, and the keeper checks each in turn once Argo CD has applied it. A second pull request then records every step's evidence in the changelog and ends the build. If a step fails, that pull request undoes the build instead, and a decision asks you whether to try again. Then the keeper places the workload, which brings team `growth`'s namespace, in a pull request of its own.
 
-The charter that `tenir init` wrote asks ops about installs, reach and new teams, so these pull requests wait for you. Watch them in a second terminal, through a port-forward to the keeper:
+The charter that `tenir init` wrote asks ops about installs, reach and new teams, so the build and the placement wait for you. The gate judges each of the build's steps by its own class, and one approval covers them all. Watch them in a second terminal, through a port-forward to the keeper:
 
 ```bash
 kubectl --context kind-lab -n tenir-system port-forward svc/tenir-keeper 8080:8080

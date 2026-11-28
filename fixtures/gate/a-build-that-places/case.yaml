@@ -1,0 +1,9 @@
+# Tenir places a workload inside the first build, to skip the placement's own
+# approval. A build places nothing: the head's platform file is an error.
+base: empty
+author: tenir[bot]
+approvals: [avery]
+passes: false
+errors: ["nothing is placed while a build is under way"]
+expect:
+  - { change: changelog lab/build-lab-0-6-2 added, outcome: allowed, why: Tenir writes the changelog }

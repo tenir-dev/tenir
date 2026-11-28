@@ -15,9 +15,19 @@ Each directory is one pull request for `tenir verify`. `case.yaml` names:
 - `expect`: one entry per change, with the change as `tenir verify` prints
   it, its `outcome` (`allowed`, `needs` or `refused`), and optionally the
   crews it still `needs`, its `class` and part of its reason (`why`);
+- `errors`: optional, errors the head must have, each as part of one
+  error's message. Without it, the head must at least read without errors,
+  as `tenir-charter`'s own matrix checks before it judges;
 - `now`: optional, the moment the change is judged at, in RFC 3339. It is
   `2026-11-21T09:00:00Z` when left out, so that no verdict turns with the
   day the tests run.
 
 The head revision is the base, minus the removed files, with the case's
 `head/` directory laid over it.
+
+In a head, the commit id `0000000000000000000000000000000000000000` stands
+for the base's commit, which a case cannot know, such as the `build.from` of
+a first build that opens. The matrix through `tenir verify` writes the base's
+commit in its place before it commits the head. The matrix of
+`tenir-charter`'s own tests, which makes no commit, takes that id for the
+base's commit.

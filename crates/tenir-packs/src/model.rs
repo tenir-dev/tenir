@@ -55,6 +55,16 @@ pub struct Pack {
     /// `upstream/`, which is taken as it is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<PackPatch>,
+    /// Packs whose objects come before this pack's when the platform has
+    /// them, as a needed pack's do, though this pack does not need them:
+    /// they count in its sync wave and in nothing else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<Name>,
+    /// The kinds that the pack's Jobs define on the cluster, as
+    /// `<group>/<kind>`. An object of such a kind can come before its
+    /// definition exists, so the GitOps engine is told not to refuse it then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defines: Vec<String>,
 }
 
 /// A change the pack makes to one of its own rendered objects: JSON Patch
@@ -522,6 +532,25 @@ impl Validate for Pack {
             }
             if range.trim().is_empty() {
                 errors.push(format!("pin.needs.{pack}"), "is empty");
+            }
+        }
+        for (i, pack) in self.after.iter().enumerate() {
+            if pack == &self.name {
+                errors.push(format!("after[{i}]"), "a pack cannot come after itself");
+            } else if self.pin.needs.contains_key(pack) {
+                errors.push(
+                    format!("after[{i}]"),
+                    format!("{pack} is needed already, and comes before it"),
+                );
+            }
+        }
+        for (i, kind) in self.defines.iter().enumerate() {
+            let parts: Vec<&str> = kind.split('/').collect();
+            if parts.len() != 2 || parts.iter().any(|p| p.trim().is_empty()) {
+                errors.push(
+                    format!("defines[{i}]"),
+                    format!("{kind:?} is not <group>/<kind>, as ate.dev/WorkerPool"),
+                );
             }
         }
         let mut ids = BTreeSet::new();

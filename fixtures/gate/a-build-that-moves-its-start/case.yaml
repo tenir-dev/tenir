@@ -1,0 +1,9 @@
+# While a build is under way, a change that moves the commit it began from. Its
+# undo takes out what the platform at that commit does not hold, so it never
+# changes until the build ends.
+base: building
+author: tenir[bot]
+approvals: [avery]
+passes: false
+errors: ["changed while the build is under way: it stays 06da3b73fc9aacf144a061f1c9beb110949f1814"]
+expect: []

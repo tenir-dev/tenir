@@ -40,11 +40,12 @@ pub enum StepId {
     Context,
     Sample,
     Build,
+    Placement,
     Kept,
 }
 
 impl StepId {
-    pub const ALL: [StepId; 20] = [
+    pub const ALL: [StepId; 21] = [
         Self::Docker,
         Self::Owner,
         Self::Repository,
@@ -64,6 +65,7 @@ impl StepId {
         Self::Context,
         Self::Sample,
         Self::Build,
+        Self::Placement,
         Self::Kept,
     ];
 
@@ -88,6 +90,7 @@ impl StepId {
             Self::Context => "context",
             Self::Sample => "sample",
             Self::Build => "build",
+            Self::Placement => "placement",
             Self::Kept => "kept",
         }
     }
@@ -107,7 +110,18 @@ impl StepId {
     /// Whether this release of `tenir` can run the step.
     pub fn built(self) -> bool {
         matches!(self.by(), By::Choose | By::Click)
-            || matches!(self, Self::KindCluster | Self::Record | Self::RulesetCheck)
+            || matches!(
+                self,
+                Self::KindCluster
+                    | Self::Record
+                    | Self::RulesetCheck
+                    | Self::Runner
+                    | Self::Gate
+                    | Self::Sample
+                    | Self::Build
+                    | Self::Placement
+                    | Self::Kept
+            )
     }
 
     /// The findings that must not be missing for the step to run.
@@ -142,7 +156,7 @@ impl StepId {
             Self::Runner => &["machine.docker"],
             Self::Images => &["registry.kind", "registry.named"],
             Self::Install => &["cluster.kind", "cluster.preflight"],
-            Self::Context | Self::Sample | Self::Build | Self::Kept => &[],
+            Self::Context | Self::Sample | Self::Build | Self::Placement | Self::Kept => &[],
         }
     }
 }
@@ -451,9 +465,14 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
             None,
         ),
         StepId::Build => (
-            format!("Approve the first build's platform changes in your name, each only when all its files are under platform/{cluster}/ or changelog/{cluster}/."),
-            "The charter asks ops about installs; you agree once instead of at every step.".to_owned(),
-            Some("Approve the first build's platform changes in your name, as ops?".to_owned()),
+            format!("Approve the platform's first build on {cluster} in your name, as ops, when its pull request is there; then wait until the build is done."),
+            "The charter asks ops about installs, and one approval covers every step of the build. If a step fails, the undo of the build is asked for too, and never approved unasked.".to_owned(),
+            Some(format!("Approve the first build of the platform on {cluster} in your name, as ops?")),
+        ),
+        StepId::Placement => (
+            format!("Approve the placement of {team}/echo on {cluster} in your name, as ops, when its pull request is there; then wait until it is merged."),
+            "The charter asks ops about a new team's first placement.".to_owned(),
+            Some(format!("Approve the placement of {team}/echo on {cluster} in your name, as ops?")),
         ),
         StepId::Kept => (
             format!("Wait until {team}/echo is kept: its scenario proven."),
@@ -536,18 +555,19 @@ pub(crate) mod tests {
                 "context",
                 "sample",
                 "build",
+                "placement",
                 "kept",
             ]
         );
         assert_eq!(plan.clicks(), 4);
-        assert_eq!(plan.total, 18);
+        assert_eq!(plan.total, 19);
         assert!(plan.done.is_empty());
         for step in &plan.steps {
             assert!(step.waits_on.is_empty(), "{step:?}");
             assert_eq!(
                 step.built,
                 matches!(step.by, By::Choose | By::Click)
-                    || matches!(step.id, StepId::KindCluster | StepId::Record),
+                    || !matches!(step.id, StepId::Images | StepId::Install | StepId::Context),
                 "{step:?}"
             );
         }
@@ -583,7 +603,7 @@ pub(crate) mod tests {
             Some(3),
             "numbers count the done steps"
         );
-        assert_eq!(plan.total, 18);
+        assert_eq!(plan.total, 19);
     }
 
     #[test]
@@ -623,7 +643,7 @@ pub(crate) mod tests {
         let plan = build(&findings, &chosen(), None);
         assert_eq!(plan.steps[0].id, StepId::Docker);
         assert!(plan.steps.iter().any(|s| s.id == StepId::RulesetCheck));
-        assert_eq!(plan.total, 20);
+        assert_eq!(plan.total, 21);
     }
 
     #[test]

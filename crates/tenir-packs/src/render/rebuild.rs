@@ -29,13 +29,18 @@ pub(super) fn rebuild(
     packs: &Index,
     files: &BTreeMap<RecordPath, Vec<u8>>,
 ) -> Result<String, Vec<RenderError>> {
+    let on: BTreeSet<&str> = platform
+        .components
+        .iter()
+        .map(|c| c.pack.as_str())
+        .collect();
     let mut components: Vec<(u32, usize, &Component, &Pack)> = Vec::new();
     for (position, component) in platform.components.iter().enumerate() {
         let Some(pack) = packs.get(component.pack.as_str()) else {
             continue;
         };
         if pack.name.as_str() != TENIR {
-            components.push((level(pack, packs, 0), position, component, pack));
+            components.push((level(pack, packs, &on, 0), position, component, pack));
         }
     }
     components.sort_by_key(|(level, position, _, _)| (*level, *position));

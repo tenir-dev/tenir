@@ -4,6 +4,7 @@
 //! What the charter allows. The keeper and the gate both ask this crate, and
 //! nothing else decides it.
 
+pub mod build;
 pub mod change;
 pub mod classify;
 pub mod evaluate;
