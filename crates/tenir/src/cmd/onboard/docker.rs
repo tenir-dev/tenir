@@ -26,6 +26,9 @@ pub struct Container {
     /// The kind cluster it is a node of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind_cluster: Option<String>,
+    /// The cluster onboarding started it for, by its label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboard_cluster: Option<String>,
 }
 
 impl Container {
@@ -77,11 +80,15 @@ pub fn parse(stdout: &str) -> Vec<Container> {
         .map(|c| {
             let text = |key: &str| c[key].as_str().unwrap_or_default().to_owned();
             let labels = text("Labels");
-            let kind_cluster = labels.split(',').find_map(|pair| {
-                pair.split_once('=')
-                    .filter(|(key, _)| *key == KIND_CLUSTER)
-                    .map(|(_, value)| value.to_owned())
-            });
+            let label = |name: &str| {
+                labels.split(',').find_map(|pair| {
+                    pair.split_once('=')
+                        .filter(|(key, _)| *key == name)
+                        .map(|(_, value)| value.to_owned())
+                })
+            };
+            let kind_cluster = label(KIND_CLUSTER);
+            let onboard_cluster = label(super::kind::LABEL);
             Container {
                 name: text("Names"),
                 image: text("Image"),
@@ -94,6 +101,7 @@ pub fn parse(stdout: &str) -> Vec<Container> {
                     .collect(),
                 ports: ports(&text("Ports")),
                 kind_cluster,
+                onboard_cluster,
             }
         })
         .collect()

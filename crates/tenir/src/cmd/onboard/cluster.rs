@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tenir_cluster::Reader;
+use tenir_oci::registry::CredentialSource;
 
 use super::docker::{self, Container};
 use super::finding::{Choice, Finding, Probe};
@@ -240,7 +241,7 @@ pub async fn read_preflight(
             None => Reader::from_default_kubeconfig(Some(context)).await,
         }
         .map_err(|e| e.to_string())?;
-        let observed = preflight::collect(&reader, None, false)
+        let observed = preflight::collect(&reader, None, CredentialSource::None, false)
             .await
             .map_err(|e| format!("{e:#}"))?;
         preflight::judge(observed).map_err(|e| format!("{e:#}"))
@@ -298,6 +299,7 @@ mod tests {
             networks: vec!["kind".into()],
             ports: vec![],
             kind_cluster: Some(cluster.into()),
+            onboard_cluster: None,
         }
     }
 

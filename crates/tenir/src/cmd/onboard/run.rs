@@ -74,17 +74,91 @@ pub async fn run(
     Ok(End::Kept)
 }
 
-/// The steps this release runs: the choices. Every other step says that it
-/// is not built yet.
+/// Which change the person agrees to, once, before onboarding makes it.
+/// The GitHub side's comes with its steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The kind cluster, its registry, and what is applied to it.
+    Cluster,
+}
+
+/// What the steps need from the run: the person's answers and where
+/// Tenir keeps its tools.
+pub struct Env<'a> {
+    /// `--yes`: the person agreed beforehand.
+    pub yes: bool,
+    /// Whether a question can be asked at a prompt.
+    pub interactive: bool,
+    pub store: &'a Store,
+    /// Where kind's releases are fetched from.
+    pub releases: String,
+    /// A registry port the person chose, for the registry onboarding starts.
+    pub registry_port: Option<u16>,
+    /// Says what a step is doing, as it does it.
+    pub say: &'a dyn Fn(&str),
+}
+
+impl Env<'_> {
+    /// `None` once the person agrees, kept in the state at once; otherwise
+    /// why the step waits.
+    pub fn agree(
+        &self,
+        side: Side,
+        question: &str,
+        state: &mut State,
+    ) -> anyhow::Result<Option<String>> {
+        let given = match side {
+            Side::Cluster => state.agreed.cluster.is_some(),
+        };
+        if given {
+            return Ok(None);
+        }
+        let yes = if self.yes {
+            true
+        } else if self.interactive {
+            if !ask(question)? {
+                return Ok(Some(format!("you answered no to: {question}")));
+            }
+            true
+        } else {
+            false
+        };
+        if !yes {
+            return Ok(Some(format!(
+                "it asks first: {question} Run tenir onboard --yes once you agree"
+            )));
+        }
+        let now = Some(jiff::Timestamp::now());
+        match side {
+            Side::Cluster => state.agreed.cluster = now,
+        }
+        self.store.save(state)?;
+        Ok(None)
+    }
+}
+
+/// Asks at the prompt; `true` for a yes.
+pub fn ask(question: &str) -> anyhow::Result<bool> {
+    use std::io::Write as _;
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    tokio::task::block_in_place(|| std::io::stdin().read_line(&mut answer))?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// The steps this release runs: the choices and the kind cluster. Every
+/// other step says that it is not built yet.
 pub struct Release<'a> {
     pub plan: &'a Plan,
+    pub env: &'a Env<'a>,
 }
 
 impl Steps for Release<'_> {
     async fn run(&mut self, step: &Step, state: &mut State) -> anyhow::Result<Outcome> {
-        if step.by != By::Choose {
-            return Ok(Outcome::NotBuilt);
-        }
         let chosen = &self.plan.chosen;
         match step.id {
             StepId::Owner => match &chosen.owner {
@@ -101,9 +175,65 @@ impl Steps for Release<'_> {
             StepId::Docker => state.chosen.docker.clone_from(&chosen.docker),
             // The state is the cluster's, by its name.
             StepId::Cluster => {}
-            other => anyhow::bail!("{other} is not a choice"),
+            StepId::KindCluster => return self.kind_cluster(state).await,
+            _ if step.by == By::Choose => {
+                anyhow::bail!("{} is not a choice this release makes", step.id)
+            }
+            _ => return Ok(Outcome::NotBuilt),
         }
         Ok(Outcome::Done(None))
+    }
+}
+
+impl Release<'_> {
+    async fn kind_cluster(&self, state: &mut State) -> anyhow::Result<Outcome> {
+        let chosen = &self.plan.chosen;
+        let tools = self.env.store.tools();
+        let fetching = match super::kind::present(&tools).await {
+            Ok(_) => String::new(),
+            Err(_) => format!(
+                ", after fetching kind {} from GitHub and checking it by its sum",
+                super::kind::VERSION
+            ),
+        };
+        let question = format!(
+            "Create the kind cluster {} and its registry in Docker{fetching}?",
+            chosen.cluster
+        );
+        if let Some(why) = self.env.agree(Side::Cluster, &question, state)? {
+            return Ok(Outcome::Waits(why));
+        }
+        let inputs = super::kind::Inputs {
+            cluster: &chosen.cluster,
+            docker_context: chosen.docker.as_deref(),
+            registry: chosen.registry.as_deref(),
+            registry_port: self.env.registry_port,
+            tools: &tools,
+            releases: &self.env.releases,
+            say: self.env.say,
+        };
+        let judged = match super::kind::make(&inputs, &mut state.kind).await {
+            Ok(judged) => judged,
+            Err(e) => {
+                // What was made stays known, for a run again and for down.
+                self.env.store.save(state)?;
+                return Err(e);
+            }
+        };
+        if judged.not_met > 0 {
+            // Kept, so that a run again finds the cluster it made.
+            self.env.store.save(state)?;
+            anyhow::bail!(
+                "the cluster {} is made, and tenir preflight finds {} requirement(s) not met: {}",
+                chosen.cluster,
+                judged.not_met,
+                judged.not_met_reasons.join("; ")
+            );
+        }
+        Ok(Outcome::Done(Some(format!(
+            "tenir preflight: {} met, 0 not met, {} unknown",
+            judged.met, judged.unknown
+        ))))
     }
 }
 
@@ -129,6 +259,20 @@ mod tests {
 
     fn findings() -> Vec<Finding> {
         plan::tests::only_docker_and_gh()
+    }
+
+    fn nothing(_: &str) {}
+
+    /// The run's environment in a test: no `--yes`, no prompt.
+    fn quiet(store: &Store) -> Env<'_> {
+        Env {
+            yes: false,
+            interactive: false,
+            store,
+            releases: String::new(),
+            registry_port: None,
+            say: &nothing,
+        }
     }
 
     fn plan_for(state: &State) -> Plan {
@@ -273,10 +417,13 @@ mod tests {
                     let parent = parent.parent().expect("parent").parent().expect("parent");
                     std::fs::write(parent.join("login.json"), login).expect("login");
                 }
+                StepId::KindCluster => return Ok(Outcome::Done(Some("stood in".to_owned()))),
                 _ => {}
             }
+            let env = quiet(self.store);
             Release {
                 plan: &plan_for(state),
+                env: &env,
             }
             .run(step, state)
             .await
@@ -325,17 +472,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn this_release_records_the_choices_and_stops_at_the_first_step_it_cannot_run() {
+    async fn this_release_records_the_choices_then_asks_before_the_cluster() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let store = Store::at(dir.path());
         let mut state = State::new("tenir");
         let plan = plan_for(&state);
         let mut done = Vec::new();
+        let env = quiet(&store);
         let end = run(
             &plan,
             &store,
             &mut state,
-            &mut Release { plan: &plan },
+            &mut Release {
+                plan: &plan,
+                env: &env,
+            },
             &mut |s| done.push(s.id),
         )
         .await
@@ -349,12 +500,24 @@ mod tests {
                 StepId::Team
             ]
         );
-        let End::NotBuilt(step) = end else {
+        let End::Waits { step, why } = end else {
             panic!("{end:?}")
         };
         assert_eq!(step.id, StepId::KindCluster);
+        assert!(
+            why.starts_with(
+                "it asks first: Create the kind cluster tenir and its registry in Docker"
+            ),
+            "{why}"
+        );
+        assert!(
+            why.ends_with("Run tenir onboard --yes once you agree"),
+            "{why}"
+        );
         let state = store.load("tenir").expect("load").expect("state");
         assert_eq!(state.chosen.repository.as_deref(), Some("tenir-record"));
         assert_eq!(state.chosen.team.as_deref(), Some("growth"));
+        assert!(state.agreed.cluster.is_none(), "nothing was agreed");
+        assert!(state.kind.is_none(), "nothing was made");
     }
 }

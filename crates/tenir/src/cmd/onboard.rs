@@ -16,6 +16,7 @@ mod docker;
 mod exec;
 mod finding;
 mod github;
+mod kind;
 mod machine;
 mod plan;
 mod registry;
@@ -47,6 +48,9 @@ pub enum Command {
     /// Read the machine, GitHub, the cluster and the registry, and print
     /// what is there and the plan to "kept". It changes nothing.
     Discover,
+    /// Take down what onboarding made on this machine: the kind cluster,
+    /// and the registry it started. It asks first, unless `--yes`.
+    Down,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -74,6 +78,15 @@ pub struct Options {
     /// without signing in.
     #[arg(long, global = true)]
     pub registry: Option<String>,
+    /// The port of the registry onboarding starts for the cluster on this
+    /// machine. Default: the first free one from 5001.
+    #[arg(long, global = true)]
+    pub registry_port: Option<u16>,
+    /// Agree beforehand to what onboarding asks before its first change on
+    /// each side: creating the kind cluster and its registry, and taking
+    /// them down. Pass it only on the person's word.
+    #[arg(long, global = true)]
+    pub yes: bool,
     /// GitHub's API.
     #[arg(long, global = true, default_value = "https://api.github.com")]
     pub api: String,
@@ -89,6 +102,7 @@ pub fn run(args: &Onboard) -> anyhow::Result<ExitCode> {
         .context("starting the async runtime")?;
     match args.command {
         Some(Command::Discover) => runtime.block_on(discover(&args.options)),
+        Some(Command::Down) => runtime.block_on(down(&args.options)),
         None => runtime.block_on(go(&args.options)),
     }
 }
@@ -252,6 +266,8 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
 #[serde(rename_all = "camelCase")]
 struct Observed {
     machine: machine::Observed,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<kind::Seen>,
     github: github::Observed,
     cluster: cluster::Observed,
     registry: registry::Observed,
@@ -280,14 +296,17 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         named: resolved.registry.as_deref(),
         docker_context: resolved.docker.as_deref(),
     };
-    let ((m, machine), (g, github), (c, cluster), (r, registry)) = tokio::join!(
+    let tools = resolved.store.tools();
+    let ((m, machine), kind_present, (g, github), (c, cluster), (r, registry)) = tokio::join!(
         machine::probe(resolved.docker.as_deref()),
+        kind::present(&tools),
         github::probe(&github),
         cluster::probe(&cluster),
         registry::probe(&registry),
     );
     let mut findings = Vec::new();
     findings.extend(m);
+    findings.push(kind::finding(&kind_present));
     findings.extend(g);
     if !resolved.others.is_empty() {
         findings.push(Finding::choose(
@@ -311,6 +330,7 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         findings,
         Observed {
             machine,
+            kind: kind_present.ok().map(|b| kind::Seen::from(&b)),
             github,
             cluster,
             registry,
@@ -568,11 +588,27 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
     }
     let mut done = Vec::new();
     let json = options.json;
+    let say = |line: &str| {
+        if !json {
+            print(&format!("       {line}\n"));
+        }
+    };
+    let env = run::Env {
+        yes: options.yes,
+        interactive: !json && std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        store: &resolved.store,
+        releases: kind::releases(),
+        registry_port: options.registry_port,
+        say: &say,
+    };
     let end = run::run(
         &plan,
         &resolved.store,
         &mut state,
-        &mut run::Release { plan: &plan },
+        &mut run::Release {
+            plan: &plan,
+            env: &env,
+        },
         &mut |step| {
             done.push(step.id);
             if !json {
@@ -628,7 +664,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
             Some(stopped) => {
                 let _ = writeln!(
                     out,
-                    "Step {} of {}, {} ({}): {}",
+                    "Step {} of {}, {} (by {}): {}",
                     stopped.number, ran.total, stopped.step, stopped.by, stopped.what
                 );
                 if stopped.reason == "not-built" {
@@ -660,4 +696,84 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
     } else {
         ExitCode::from(1)
     })
+}
+
+/// Takes down what the step `kind-cluster` made: the kind cluster, and the
+/// registry and network when onboarding made them. The choices and the
+/// other steps stay in the state. Exits with 1 when it waits on the person.
+async fn down(options: &Options) -> anyhow::Result<ExitCode> {
+    let resolved = resolve(options)?;
+    let cluster = resolved.cluster.clone();
+    let Some(mut state) = resolved.state.clone() else {
+        print(&format!(
+            "Nothing to take down: nothing of {cluster} is being onboarded on this machine.\n"
+        ));
+        return Ok(ExitCode::SUCCESS);
+    };
+    let Some(made) = state.kind.clone() else {
+        print(&format!(
+            "Nothing to take down: onboarding has made no kind cluster {cluster}.\n"
+        ));
+        return Ok(ExitCode::SUCCESS);
+    };
+    let started = made.registry.as_ref().filter(|r| r.started);
+    let question = format!(
+        "Delete the kind cluster {cluster}{}?",
+        started
+            .map(|r| format!(", and the registry {} with the images in it", r.name))
+            .unwrap_or_default()
+    );
+    if !options.yes {
+        let interactive = !options.json && std::io::IsTerminal::is_terminal(&std::io::stdin());
+        if !interactive || !run::ask(&question)? {
+            print(&format!(
+                "tenir onboard down asks first: {question} Nothing was deleted. Run it with --yes once you agree.\n"
+            ));
+            return Ok(ExitCode::from(1));
+        }
+    }
+    let context = resolved.docker.clone();
+    let limit = std::time::Duration::from_secs(300);
+    exec::must(
+        &exec::Change::DeleteCluster {
+            kind: made.kind.clone(),
+            context: context.clone(),
+            cluster: cluster.clone(),
+        },
+        limit,
+    )
+    .await?;
+    let mut gone = vec![format!("the kind cluster {cluster}")];
+    if let Some(registry) = started {
+        exec::must(
+            &exec::Change::Remove {
+                context: context.clone(),
+                name: registry.name.clone(),
+            },
+            limit,
+        )
+        .await?;
+        gone.push(format!("the registry {}", registry.name));
+    }
+    // Kind made the network for the cluster; another container may still use it.
+    let network = exec::change(
+        &exec::Change::RemoveNetwork {
+            context,
+            network: made.network.clone(),
+        },
+        limit,
+    )
+    .await;
+    if matches!(&network, Ok(output) if output.success) {
+        gone.push(format!("the network {}", made.network));
+    }
+    state.kind = None;
+    state.agreed.cluster = None;
+    state.undo(StepId::KindCluster);
+    resolved.store.save(&state)?;
+    print(&format!(
+        "Deleted {}. The choices stay, and tenir onboard makes the cluster again.\n",
+        gone.join(", ")
+    ));
+    Ok(ExitCode::SUCCESS)
 }

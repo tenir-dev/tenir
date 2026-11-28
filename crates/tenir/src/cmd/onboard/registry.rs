@@ -366,6 +366,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             kind_cluster: kind.map(str::to_owned),
+            onboard_cluster: None,
         }
     }
 
