@@ -20,7 +20,7 @@ A [change](../concepts.md#changes) is anything Tenir does to the platform, carri
 ```mermaid
 stateDiagram-v2
   accTitle: The life of a change's step
-  accDescr: The keeper opens a step's pull request. While tenir/verify has not passed, the step is waiting, and a person may close it, which declines it. Once tenir/verify passes, the keeper merges it, and the step is applying until Argo CD's application tenir-system is synced and healthy; if that takes more than 30 minutes from when the pull request merged, the step fails. The keeper then checks the step: if every check passes, it opens the next step or the done pull request; if a check fails, the step fails. A failed step that undoes by revert is undone. One that undoes by restore or none is held back until ops answer the decision, when the keeper checks it again.
+  accDescr: The keeper opens a step's pull request. While tenir/verify has not passed, the step is waiting, and a person may close it, which declines it. Once tenir/verify passes, the keeper merges it, and the step is applying until Argo CD's application tenir-system is synced and healthy; if that takes more than 30 minutes from when the pull request merged, the step fails. The keeper then checks the step: if every check passes, it opens the next step, or closes the change, in the next change's first pull request or in one of its own; if a check fails, the step fails. A failed step that undoes by revert is undone. One that undoes by restore or none is held back until ops answer the decision, when the keeper checks it again.
   state "held back" as heldBack
   [*] --> opened: the keeper opens the step's pull request
   opened --> waiting: tenir/verify has not passed
@@ -40,7 +40,7 @@ stateDiagram-v2
   declined --> [*]
 ```
 
-The names are the statuses the keeper reports for its last tick, and the results a step and a change record in the changelog: a step passed, failed or was declined, and a change ends `done`, `undone` or `declined`. A check whose answer cannot be read is unknown, not failed, and keeps the step in `checking` until a later tick reads it. Closing the pull request of a change's first step declines the whole change, which Tenir records and does not open again. Closing a later step's pull request leaves the change where it was, and the keeper reports it declined on every tick until someone acts. [6. Runtime view](06-runtime-view.md#how-a-failed-step-is-undone) says what each undo kind does to `platform.yaml`.
+The names are the statuses the keeper reports for its last tick, and the results a step and a change record in the changelog: a step passed, failed or was declined, and a change ends `done`, `undone` or `declined`. A check whose answer cannot be read is unknown, not failed, and keeps the step in `checking` until a later tick reads it. Closing the pull request of a change's first step declines the whole change, which Tenir records and does not open again. Closing a later step's pull request leaves the change where it was, and the keeper reports it declined on every tick until someone acts. The keeper closes a first step's pull request itself when a person moved `main` past it and the record no longer leads to the change, such as a removal of AX once a task workload is accepted again. It says why on the pull request, and that is no decline: the change opens again when the record leads to it again. [6. Runtime view](06-runtime-view.md#how-a-failed-step-is-undone) says what each undo kind does to `platform.yaml`.
 
 ## A workload's states
 

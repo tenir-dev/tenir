@@ -78,8 +78,9 @@ async fn the_github_host_against_github() {
         .expect("a comment");
     let refused = host.merge(&opened).await.unwrap_err();
     assert!(matches!(refused, Error::NotMergeable { .. }), "{refused}");
-    eprintln!(
-        "close pull request #{} by hand: the host has no close",
-        opened.number
+    host.close_change(&opened).await.expect("closed");
+    assert_eq!(
+        host.change(&opened).await.expect("its status").state,
+        State::Closed
     );
 }

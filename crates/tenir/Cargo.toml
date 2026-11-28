@@ -39,8 +39,10 @@ tenir-keeper.workspace = true
 tenir-oci.workspace = true
 tenir-packs.workspace = true
 tenir-record.workspace = true
+tenir-secrets.workspace = true
 tenir-slack.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "signal", "time"] }
 
 [dev-dependencies]
 wiremock.workspace = true

@@ -52,7 +52,7 @@ use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
 use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
 use tenir_packs::model::Step;
 use tenir_packs::{Index, Pack};
-use tenir_record::changelog::{CheckRecord, CheckResult, Outcome, StepResult};
+use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::platform::{Component, InChange, Phase, Platform, PlatformKind};
 use tenir_record::values::Timestamp;
 use tenir_record::{Id, Name, RecordError, RecordPath, Snapshot, Version};
@@ -201,6 +201,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub engine: Arc<dyn tenir_engine::Engine>,
     /// Where the keeper finds newer releases of Tenir, when it moves itself.
     pub releases: Option<Arc<dyn self_update::Releases>>,
+    /// For each of Tenir's pull requests, the head and the approvals at
+    /// which the keeper last asked the gate to judge it again.
+    asked: Mutex<BTreeMap<u64, (Revision, Vec<String>)>>,
 }
 
 impl<H, S> Keeper<H, S> {
@@ -251,6 +254,7 @@ impl<H, S> Keeper<H, S> {
             notifier: None,
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
+            asked: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -288,6 +292,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             notifier: self.notifier,
             engine: self.engine,
             releases: self.releases,
+            asked: self.asked,
         }
     }
 
@@ -615,6 +620,41 @@ where
         Ok(())
     }
 
+    /// A change of Tenir's that waits: on its gate, an approval or a person.
+    /// An approval starts no run of the gate, so the gate's last verdict
+    /// may be from before it: the keeper then asks the gate to judge the
+    /// change again, once for each head and set of approvals it sees.
+    async fn waiting(&self, change: ChangeStatus) -> Status {
+        if change.gate != Gate::Passed && !change.approvals.is_empty() {
+            let mut approvals = change.approvals.clone();
+            approvals.sort();
+            let seen = (change.head.clone(), approvals);
+            let number = change.change.number;
+            let asked = self
+                .asked
+                .lock()
+                .ok()
+                .and_then(|asked| asked.get(&number).cloned());
+            if asked.as_ref() != Some(&seen) {
+                match self.host.run_gate(&change.change).await {
+                    Ok(()) => {
+                        eprintln!(
+                            "tenir keeper: #{number} is approved by {}, so the gate judges it again",
+                            seen.1.join(", ")
+                        );
+                        if let Ok(mut asked) = self.asked.lock() {
+                            asked.insert(number, seen);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("tenir keeper: asking the gate to judge #{number} again: {e}");
+                    }
+                }
+            }
+        }
+        waiting_on(change)
+    }
+
     /// Whether a pull request is Tenir's own: one that the charter's bot
     /// opened. A pull request on a branch named as Tenir names its own, but
     /// opened by someone else, is theirs, and Tenir never merges it.
@@ -648,11 +688,7 @@ where
                     revision: revision.0,
                 }));
             }
-            return Ok(Some(Status::Waiting {
-                change: open.change.number,
-                title: open.title,
-                gate: open.gate,
-            }));
+            return Ok(Some(self.waiting(open).await));
         }
         // A decision about a refused host that no longer stands is
         // withdrawn before anything else is repaired.
@@ -866,11 +902,7 @@ where
                             revision: revision.0,
                         }));
                     }
-                    return Ok(Some(Status::Waiting {
-                        change: found.change.number,
-                        title: found.title,
-                        gate: found.gate,
-                    }));
+                    return Ok(Some(self.waiting(found).await));
                 }
                 // A person closed it: it stays as it is.
                 Branch::Closed(_) => continue,
@@ -1267,11 +1299,7 @@ where
                             revision: revision.0,
                         }));
                     }
-                    return Ok(Some(Status::Waiting {
-                        change: found.change.number,
-                        title: found.title,
-                        gate: found.gate,
-                    }));
+                    return Ok(Some(self.waiting(found).await));
                 }
                 Branch::Merged(_) | Branch::Closed(_) => continue,
             }
@@ -1864,7 +1892,9 @@ where
         // A change that waits for its gate is judged against main, so
         // nothing else of Tenir's moves main meanwhile. When a person moves
         // main, the change is built again on main's head: what this tick
-        // would open goes to the same pull request.
+        // would open goes to the same pull request. A change of a
+        // component's that the record no longer leads to is closed instead,
+        // with a comment that says why.
         self.catch_up(None);
         if let Some(change) = open.first() {
             if change.gate == Gate::Passed {
@@ -1875,7 +1905,7 @@ where
                 });
             }
             if !self.host.behind(&change.head).await? {
-                return Ok(waiting_on(change.clone()));
+                return Ok(self.waiting(change.clone()).await);
             }
             self.catch_up(Some(change.clone()));
         }
@@ -1901,7 +1931,7 @@ where
                     .await;
             }
             if let Some(stale) = self.catching_up() {
-                return Ok(waiting_on(stale));
+                return Ok(self.waiting(stale).await);
             }
             let held = Status::HeldBack {
                 component: component.name.to_string(),
@@ -1910,41 +1940,20 @@ where
                 .beside(&record, &head, &platform, ax_changed, held)
                 .await;
         }
-        let plan = plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now());
-        let waits = |p: &Planned| {
-            execute::held_back(&record, &self.cluster, p.component.name.as_str())
-                || execute::left(
-                    &record,
-                    &self.cluster,
-                    p.component.name.as_str(),
-                    &p.component.version,
-                )
-                || execute::declined(&record, &self.cluster, &execute::stem(p))
-        };
-        // A component is built on what it needs, which the plan puts first.
-        // One still to install that waits for ops holds back what needs it.
-        let mut held_by = None;
-        let next = plan.components.iter().find(|p| {
-            if waits(p) {
-                return false;
-            }
-            if let Some(need) = plan.components.iter().find(|m| {
-                m.phase == Phase::Install
-                    && m.component.name != p.component.name
-                    && self.needs(p, m)
-            }) {
-                held_by.get_or_insert_with(|| need.component.name.to_string());
-                return false;
-            }
-            true
-        });
+        let (next, held_by) = self.next_planned(&record);
         match next {
             None => {
-                // The record leads to no change of a component now.
-                if let Some(stale) = self.catching_up() {
-                    return Ok(waiting_on(stale));
+                // The record leads to no change of a component now. One that
+                // main moved past is closed, unless Tenir's own move leads to
+                // it; any other change of Tenir's waits for a person.
+                if let Some(stale) = self.catching_up()
+                    && !self.of_a_component(&stale)
+                {
+                    return Ok(self.waiting(stale).await);
                 }
+                let instead = "It leads to no change of a component now.";
                 if let Some(component) = held_by {
+                    self.close_stale(instead).await?;
                     let held = Status::HeldBack { component };
                     return self
                         .beside(&record, &head, &platform, ax_changed, held)
@@ -1953,6 +1962,7 @@ where
                 if let Some(status) = self.move_self(&record, &platform).await? {
                     return Ok(status);
                 }
+                self.close_stale(instead).await?;
                 let placing = match &self.trials {
                     Some(trials) => {
                         materialise::materialise(
@@ -2035,8 +2045,46 @@ where
                 }
                 Ok(placing.unwrap_or(Status::Idle { revision: head.0 }))
             }
-            Some(planned) => self.start(&record, &platform, planned).await,
+            Some(planned) => self.start(&record, &platform, &planned).await,
         }
+    }
+
+    /// The plan's next change of a component, and when there is none, the
+    /// component that holds one back. A component is built on what it
+    /// needs, which the plan puts first: one still to install that waits
+    /// for ops holds back what needs it.
+    fn next_planned(&self, record: &Snapshot) -> (Option<Planned>, Option<String>) {
+        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+        let waits = |p: &Planned| {
+            execute::held_back(record, &self.cluster, p.component.name.as_str())
+                || execute::left(
+                    record,
+                    &self.cluster,
+                    p.component.name.as_str(),
+                    &p.component.version,
+                )
+                || execute::declined(record, &self.cluster, &execute::stem(p))
+        };
+        let mut held_by = None;
+        let next = plan
+            .components
+            .iter()
+            .find(|p| {
+                if waits(p) {
+                    return false;
+                }
+                if let Some(need) = plan.components.iter().find(|m| {
+                    m.phase == Phase::Install
+                        && m.component.name != p.component.name
+                        && self.needs(p, m)
+                }) {
+                    held_by.get_or_insert_with(|| need.component.name.to_string());
+                    return false;
+                }
+                true
+            })
+            .cloned();
+        (next, held_by)
     }
 
     /// Whether `component` is built on `other`: on Argo CD, whose
@@ -2160,6 +2208,36 @@ where
             .is_some_and(|c| c.change.number == found.change.number)
     }
 
+    /// Whether `change` is one of a component's: a step, its end or undo,
+    /// an adoption, or the record of a decline. Their branches are named
+    /// after the change's changelog entry.
+    fn of_a_component(&self, change: &ChangeStatus) -> bool {
+        change
+            .change
+            .branch
+            .strip_prefix(&self.branch_prefix)
+            .is_some_and(execute::of_a_component)
+    }
+
+    /// Closes the change of a component's that main moved past, if any:
+    /// the record no longer leads to it, and `instead` says what it leads
+    /// to now. Tenir says why on it before it closes it. Nobody declined
+    /// the change, so the record holds no decline, and its branch is free
+    /// when the record leads to it again.
+    async fn close_stale(&self, instead: &str) -> Result<(), Error> {
+        let Some(stale) = self.catching_up() else {
+            return Ok(());
+        };
+        let why = format!(
+            "{}: main moved past it, and the record no longer leads to it. {instead}\n\nNobody declined it, so the record holds no decline, and Tenir opens it again when the record leads to it again.",
+            branch::CLOSED_BY_TENIR
+        );
+        self.host.comment(&stale.change, &why).await?;
+        self.host.close_change(&stale.change).await?;
+        self.catch_up(None);
+        Ok(())
+    }
+
     async fn open(&self, record: &Snapshot, t: Transition) -> Result<Status, Error> {
         let change =
             execute::new_change(record, &self.cluster, &self.packs, &t).map_err(Error::Change)?;
@@ -2192,15 +2270,20 @@ where
                         title: t.title,
                     });
                 }
-                return Ok(waiting_on(found));
+                return Ok(self.waiting(found).await);
             }
             Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
         }
-        // The record leads to another change than the one main moved past,
-        // which waits for a person to close it.
+        // The record leads to another change than the one main moved past.
+        // One of a component's is closed for it; any other waits for a
+        // person to close it.
         if let Some(stale) = self.catching_up() {
-            return Ok(waiting_on(stale));
+            if !self.of_a_component(&stale) {
+                return Ok(self.waiting(stale).await);
+            }
+            self.close_stale(&format!("It leads to \"{}\" now.", t.title))
+                .await?;
         }
         let opened = branch::open(&self.host, change).await?;
         if let (Some((_, decision)), Some(notifier)) = (&t.decision, &self.notifier) {
@@ -2227,7 +2310,6 @@ where
         };
         let id = execute::entry_id(record, &self.cluster, &execute::stem(planned));
         let branch = self.step_branch(&id, &first.id);
-        let charter = &record.charters[&self.cluster];
         if let Branch::Closed(found) = branch::branch(&self.host, &branch).await? {
             return self
                 .record_declined(record, platform, planned, first, id, found.title)
@@ -2253,6 +2335,26 @@ where
                 }
             }
         }
+        self.open_first(record, platform, planned, None).await
+    }
+
+    /// Opens the first step of `planned`, on `platform`. With `closes`, the
+    /// same pull request closes the change before it, which ended.
+    async fn open_first(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        planned: &Planned,
+        closes: Option<(Id, ChangelogEntry)>,
+    ) -> Result<Status, Error> {
+        let Some(first) = planned.steps.first() else {
+            return Ok(Status::Idle {
+                revision: String::new(),
+            });
+        };
+        let id = execute::entry_id(record, &self.cluster, &execute::stem(planned));
+        let branch = self.step_branch(&id, &first.id);
+        let charter = &record.charters[&self.cluster];
         let mut component = planned.component.clone();
         let existing = platform.component(component.name.as_str()).cloned();
         let target = (planned.phase == Phase::Upgrade).then(|| component.version.clone());
@@ -2284,18 +2386,97 @@ where
         next.components.push(component);
         let entry = changelog::opened(planned, charter, first, now());
         let title = format!("{}: the {} step", entry.summary, first.id);
+        let body = match &closes {
+            Some((_, done)) => format!(
+                "{} is done: every step passed its checks. This pull request records it, and starts the next change.\n\n{}",
+                done.summary,
+                plan_body(planned)
+            ),
+            None => plan_body(planned),
+        };
         self.open(
             record,
             Transition {
                 platform: next,
                 entry: (id, entry.clone()),
+                closes,
                 decision: None,
                 branch,
                 title,
-                body: plan_body(planned),
+                body,
             },
         )
         .await
+    }
+
+    /// Opens the plan's next change with the end of the change before it,
+    /// in one pull request: the one that the next tick would open once that
+    /// end had merged, so that no pull request only says "done". Nothing
+    /// when the end is under way or declined on its own branch, when the
+    /// plan has no change to start then, or when the next change would not
+    /// open at its first step: one declined or under way, or a component
+    /// the cluster runs already. Nothing either before an upgrade whose
+    /// every step undoes by a revert: a failed step takes the cluster's
+    /// tree back to the commit the upgrade began from, and that commit
+    /// would still have the change before it under way.
+    async fn start_after(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        done: &(Id, ChangelogEntry),
+    ) -> Result<Option<Status>, Error> {
+        let end = format!("{}{}-done", self.branch_prefix, done.0);
+        if !matches!(
+            branch::branch(&self.host, &end).await?,
+            Branch::Free | Branch::Orphan
+        ) {
+            return Ok(None);
+        }
+        let mut after = record.clone();
+        after
+            .platforms
+            .insert(self.cluster.clone(), platform.clone());
+        after
+            .changelog
+            .insert((self.cluster.clone(), done.0.clone()), done.1.clone());
+        let (Some(planned), _) = self.next_planned(&after) else {
+            return Ok(None);
+        };
+        let Some(first) = planned.steps.first() else {
+            return Ok(None);
+        };
+        if execute::goes_back_whole(&planned) {
+            return Ok(None);
+        }
+        let id = execute::entry_id(&after, &self.cluster, &execute::stem(&planned));
+        let branch = self.step_branch(&id, &first.id);
+        // Main moved past another pull request of Tenir's: this tick builds
+        // that one again, as without the end.
+        if self
+            .catching_up()
+            .is_some_and(|stale| stale.change.branch != branch)
+        {
+            return Ok(None);
+        }
+        match branch::branch(&self.host, &branch).await? {
+            Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+            Branch::Open(found) if self.rebuilds(&found) => {}
+            Branch::Open(_) | Branch::Closed(_) => return Ok(None),
+        }
+        if planned.phase == Phase::Install
+            && let Some(pack) = self.packs.get(planned.component.pack.as_str())
+            && !matches!(
+                self.checker
+                    .survey(&self.cluster, &planned.component, pack)
+                    .await,
+                Found::Nothing
+            )
+        {
+            return Ok(None);
+        }
+        self.open_first(record, platform, &planned, Some(done.clone()))
+            .await
+            .map(Some)
     }
 
     /// Takes over a component the cluster runs already, at the pack's
@@ -2346,6 +2527,7 @@ where
             Transition {
                 platform: next,
                 entry: (id, entry),
+                closes: None,
                 decision: None,
                 branch,
                 title,
@@ -2378,7 +2560,7 @@ where
             }
             // Built again below, on main's head.
             Branch::Open(found) if self.rebuilds(&found) => {}
-            Branch::Open(found) => return Ok(waiting_on(found)),
+            Branch::Open(found) => return Ok(self.waiting(found).await),
             Branch::Merged(_) | Branch::Closed(_) => return Ok(Status::Declined { title }),
         }
         let at = now();
@@ -2401,6 +2583,7 @@ where
             Transition {
                 platform: platform.clone(),
                 entry: (id, entry),
+                closes: None,
                 decision: None,
                 branch,
                 title: summary,
@@ -2479,7 +2662,7 @@ where
             // Built again below, on main's head, once the step's checks
             // are looked at again.
             Branch::Open(found) if self.rebuilds(&found) => {}
-            Branch::Open(found) => return Ok(waiting_on(found)),
+            Branch::Open(found) => return Ok(self.waiting(found).await),
             Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
         }
@@ -2640,6 +2823,7 @@ where
                         Transition {
                             platform: next,
                             entry: (id.clone(), entry),
+                            closes: None,
                             decision: None,
                             branch: self.step_branch(id, following.id.as_str()),
                             title,
@@ -2668,6 +2852,11 @@ where
                 }
             }
             changelog::close(&mut entry, Outcome::Done);
+            let done = (id.clone(), entry);
+            if let Some(status) = self.start_after(record, &next, &done).await? {
+                return Ok(status);
+            }
+            let (_, entry) = done;
             let title = format!("{}: done", entry.summary);
             return self
                 .open(
@@ -2675,6 +2864,7 @@ where
                     Transition {
                         platform: next,
                         entry: (id.clone(), entry),
+                        closes: None,
                         decision: None,
                         branch: format!("{prefix}{id}-done"),
                         title,
@@ -2747,6 +2937,7 @@ where
                         let t = Transition {
                             platform: next,
                             entry: (id.clone(), entry),
+                            closes: None,
                             decision: Some((decision_id, decision)),
                             branch: format!("{prefix}{id}-undo-{}", step.id),
                             title,
@@ -2788,6 +2979,7 @@ where
             Transition {
                 platform: next,
                 entry: (id.clone(), entry),
+                closes: None,
                 decision: Some((decision_id, decision)),
                 branch: format!("{prefix}{id}-undo-{}", step.id),
                 title,

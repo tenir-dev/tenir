@@ -249,6 +249,98 @@ fn argo_cd_from_upstream_with_its_images_pinned_and_its_namespace_set() {
     assert!(images.iter().all(|i| i.contains("@sha256:")), "{images:?}");
 }
 
+/// The first object of a kind and a name among a file's objects.
+fn object<'a>(objects: &'a [Value], kind: &str, name: &str) -> &'a Value {
+    objects
+        .iter()
+        .find(|o| o["kind"] == kind && o["metadata"]["name"] == name)
+        .unwrap_or_else(|| panic!("no {kind}/{name}"))
+}
+
+#[test]
+fn argo_cd_looks_at_the_record_every_30_seconds() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let upstream: Vec<Value> = serde_saphyr::from_multiple(
+        packs
+            .file("argo-cd", "upstream/install.yaml")
+            .expect("the argo-cd pack carries upstream's manifest"),
+    )
+    .unwrap();
+    // Upstream reads the two keys from argocd-cm where the pack writes them,
+    // and holds nothing that the pack's patches would replace.
+    let reads = |kind: &str, name: &str, variable: &str| {
+        object(&upstream, kind, name)["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == variable)
+            .map(|e| e["valueFrom"]["configMapKeyRef"].clone())
+            .unwrap_or_else(|| panic!("{name} has no {variable}"))
+    };
+    let controller = ("StatefulSet", "argocd-application-controller");
+    let repo_server = ("Deployment", "argocd-repo-server");
+    assert_eq!(
+        reads(controller.0, controller.1, "ARGOCD_RECONCILIATION_TIMEOUT"),
+        serde_json::json!({ "key": "timeout.reconciliation", "name": "argocd-cm", "optional": true })
+    );
+    assert_eq!(
+        reads(controller.0, controller.1, "ARGOCD_RECONCILIATION_JITTER"),
+        serde_json::json!({ "key": "timeout.reconciliation.jitter", "name": "argocd-cm", "optional": true })
+    );
+    assert_eq!(
+        reads(
+            repo_server.0,
+            repo_server.1,
+            "ARGOCD_RECONCILIATION_TIMEOUT"
+        ),
+        serde_json::json!({ "key": "timeout.reconciliation", "name": "argocd-cm", "optional": true })
+    );
+    let upstream_settings = object(&upstream, "ConfigMap", "argocd-cm")["data"]
+        .as_object()
+        .expect("upstream's argocd-cm holds settings of its own")
+        .clone();
+    assert!(!upstream_settings.contains_key("timeout.reconciliation"));
+    assert!(!upstream_settings.contains_key("timeout.reconciliation.jitter"));
+    for (kind, name) in [controller, repo_server] {
+        assert!(
+            object(&upstream, kind, name)["spec"]["template"]["metadata"]["annotations"].is_null(),
+            "{kind}/{name}"
+        );
+    }
+    // The pack's defaults, and the values a component gives.
+    for (case, polling, jitter) in [
+        ("argo-cd/built", "30s", "10s"),
+        ("argo-cd/polling", "1m", "0s"),
+    ] {
+        let install = objects(&rendered(case), "platform/lab/system/argo-cd/install.yaml");
+        assert_eq!(
+            install.len(),
+            60,
+            "{case}: every object of upstream's manifest"
+        );
+        // Upstream's own settings stay, and the two join them.
+        let mut settings = upstream_settings.clone();
+        settings.insert("timeout.reconciliation".into(), polling.into());
+        settings.insert("timeout.reconciliation.jitter".into(), jitter.into());
+        assert_eq!(
+            object(&install, "ConfigMap", "argocd-cm")["data"],
+            Value::Object(settings),
+            "{case}"
+        );
+        // A change of either rolls the two that read them.
+        assert_eq!(
+            object(&install, controller.0, controller.1)["spec"]["template"]["metadata"]["annotations"],
+            serde_json::json!({ "tenir.dev/polling": format!("{polling} plus up to {jitter}") }),
+            "{case}"
+        );
+        assert_eq!(
+            object(&install, repo_server.0, repo_server.1)["spec"]["template"]["metadata"]["annotations"],
+            serde_json::json!({ "tenir.dev/polling": polling }),
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn argo_cd_s_projects_and_applications() {
     let tree = rendered("argo-cd/built");

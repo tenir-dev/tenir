@@ -137,6 +137,23 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
         (None, Some(context)) => Reader::from_default_kubeconfig(Some(context)).await?,
         (None, None) => Reader::infer().await?,
     };
+    collect(
+        &reader,
+        args.registry.as_deref(),
+        CredentialSource::DockerConfig,
+        args.push,
+    )
+    .await
+}
+
+/// What a cluster offers, read through `reader`, and the registry path's
+/// answers when one is given, with the credentials of `credentials`.
+pub(crate) async fn collect(
+    reader: &Reader,
+    registry: Option<&str>,
+    credentials: CredentialSource,
+    push: bool,
+) -> anyhow::Result<Observed> {
     let index = super::packs()?;
     let mut ask = Ask::default();
     for pack in index.packs() {
@@ -148,14 +165,14 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
             }
         }
     }
-    let collection = Collector::new(&reader).collect(&ask).await;
-    let registry = match &args.registry {
+    let collection = Collector::new(reader).collect(&ask).await;
+    let registry = match registry {
         Some(repository) => Some(
             tenir_oci::probe(&Probe {
-                repository: repository.clone(),
+                repository: repository.to_owned(),
                 image: None,
-                push: args.push,
-                credentials: CredentialSource::DockerConfig,
+                push,
+                credentials,
             })
             .await?,
         ),
@@ -164,6 +181,46 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
     Ok(Observed {
         collection,
         registry,
+    })
+}
+
+/// What preflight judged, in short, for a command that reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Judged {
+    pub met: usize,
+    pub not_met: usize,
+    pub unknown: usize,
+    /// Each requirement not met, as `<pack>/<id>: <reason>`.
+    pub not_met_reasons: Vec<String>,
+}
+
+/// The report of `tenir preflight --json` on what was observed, with no
+/// snapshot storage named, as on kind.
+pub(crate) fn report_json(observed: Observed) -> anyhow::Result<String> {
+    let index = super::packs()?;
+    Ok(serde_json::to_string_pretty(&report(
+        &index,
+        observed,
+        SnapshotStore::NotSet,
+    ))?)
+}
+
+/// The judgement of what was observed, with no snapshot storage named, as
+/// on kind.
+pub(crate) fn judge(observed: Observed) -> anyhow::Result<Judged> {
+    let index = super::packs()?;
+    let report = report(&index, observed, SnapshotStore::NotSet);
+    Ok(Judged {
+        met: report.summary.met,
+        not_met: report.summary.not_met,
+        unknown: report.summary.unknown,
+        not_met_reasons: report
+            .findings
+            .iter()
+            .filter(|f| f.status == Status::NotMet)
+            .map(|f| format!("{}/{}: {}", f.pack, f.id, f.reason))
+            .collect(),
     })
 }
 

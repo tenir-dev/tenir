@@ -14,7 +14,7 @@ The keeper ticks every 30 seconds. One keeper acts at a time: it holds a Lease i
 4. If a generated file on `main` differs from what its sources render to, open a decision for ops: adopt the edit as a local patch, or put the file back.
 5. Bring AX's gateways and workspaces to what `ax/` holds, and delete the tasks that killed runs left behind.
 6. Pick up new declarations, and move each trial and draft one step.
-7. If one of Tenir's pull requests on `platform.yaml` is open, merge it when the gate has passed, and otherwise wait. The tick ends there either way, except when a person has moved `main` past the pull request, as holding and releasing the platform does: the gate judges a pull request against `main` as it is, so the keeper builds it again on `main`'s head, by the steps below, and it waits for its approvals again.
+7. If one of Tenir's pull requests on `platform.yaml` is open, merge it when the gate has passed, and otherwise wait. The tick ends there either way, except when a person has moved `main` past the pull request, as holding and releasing the platform does: the gate judges a pull request against `main` as it is, so the keeper builds it again on `main`'s head, by the steps below, and it waits for its approvals again. When the record no longer leads to that change of a component, the keeper closes the pull request instead, with a comment that says why, and goes on. Nobody declined the change, so the record holds no decline, and the keeper opens it again if the record leads to it again. Tenir's other pull requests, such as a workload's placement, wait for a person.
 8. If a component's change is under way, move it on by one step, unless a decision holds it back. While a decision holds it back, the keeper still proves workloads and makes the repairs and decisions that touch no platform file.
 9. Otherwise, start the next planned change of a component, unless a decision, a declined pull request or ops' answer holds it back. Before it installs a component, the keeper looks at the cluster: a component already there at the version the release pins is adopted, in a change recorded as done at once; anything else of the platform that it may not take over stops it.
 10. With nothing to plan: move Tenir to a newer release if one exists, place accepted workloads, prove placed workloads that have no proof, switch to a proven new version, pause or resume workloads by their decisions, repair, and retire drafts whose time is up.
@@ -34,14 +34,14 @@ The first accepted workload needs Agent Substrate, a worker pool and AX, and Arg
 3. Once `tenir/verify` has passed, the keeper merges it.
 4. Argo CD applies the merged revision. The keeper waits until Argo CD's application `tenir-system` is synced and healthy at the head of `main`, for at most 30 minutes from when the step's pull request merged.
 5. The keeper runs the step's checks and any action the step names, such as waiting for runs to end or wrapping images again, and records each check with its evidence in the changelog entry.
-6. If every check passed, the keeper opens the next step, or the pull request that closes the change with the outcome `done`. If one failed, it undoes the step, as [below](#how-a-failed-step-is-undone).
+6. If every check passed, the keeper opens the next step, or closes the change with the outcome `done`. When the plan has another change to start, such as the next component, the change closes in that change's first pull request; otherwise in a pull request of its own. If one failed, it undoes the step, as [below](#how-a-failed-step-is-undone).
 
-An approval starts no run of the gate, so after ops approve, someone runs the gate's workflow by hand, or it runs on its six-hourly schedule.
+An approval starts no run of the gate, so once ops approve, the keeper asks the gate's workflow to judge the pull request again.
 
 ```mermaid
 sequenceDiagram
   accTitle: A platform need
-  accDescr: The keeper plans a missing component and opens its first step as a pull request on the record repository. The gate judges it and posts tenir/verify; when the step's class asks ops, an ops member approves and runs the gate again. The keeper merges once the gate has passed. Argo CD reads main and applies system/. The keeper waits until Argo CD's application tenir-system is synced and healthy, at most 30 minutes after the pull request merged, runs the step's action and checks, records them in the changelog entry, and opens the next step or the done pull request.
+  accDescr: The keeper plans a missing component and opens its first step as a pull request on the record repository. The gate judges it and posts tenir/verify; when the step's class asks ops, an ops member approves, and the keeper asks the gate to run again. The keeper merges once the gate has passed. Argo CD reads main and applies system/. The keeper waits until Argo CD's application tenir-system is synced and healthy, at most 30 minutes after the pull request merged, runs the step's action and checks, records them in the changelog entry, and opens the next step, the next change's first step with this change's end in it, or the done pull request.
   autonumber
   actor O as ops
   participant K as keeper
@@ -54,7 +54,7 @@ sequenceDiagram
   G->>R: tenir/verify, passed or naming who must approve
   opt the step's class is ask, or its undo is none
     O->>R: approve
-    O->>G: run the gate again
+    K->>G: run the gate again
     G->>R: tenir/verify passed
   end
   K->>R: merge, once tenir/verify has passed
@@ -64,10 +64,10 @@ sequenceDiagram
     K->>API: read the application tenir-system
   end
   K->>API: run the step's action and checks
-  K->>R: record each check, then open the next step or the done pull request
+  K->>R: record each check, then open the next step, the next change with this one's end, or the done pull request
 ```
 
-A fresh platform is built this way, component by component in the order their packs need: Argo CD when there is none, in two steps (Argo CD, then Tenir's projects and applications); then Agent Substrate in three steps (the installer's account, the install through upstream's installer, and Agent Substrate's access policy); Tenir itself, in one step that puts the keeper's own objects into the record; the worker pool; and AX in two steps (its database, then its server, whose checks include a canary task that runs a command in a sandbox). Agent Substrate's access policy step is a `reach` change, since it names who may reach Agent Substrate's router; every other install step is a `platform-install`.
+A component's end and the next component's first step are one pull request, so no pull request between two components only says that one is done. The keeper keeps an end apart only before an upgrade whose every step undoes by a revert, such as AX's: a failed step takes the cluster's tree back to the commit the upgrade began from, which must have the change before it done. A fresh platform is built this way, component by component in the order their packs need: Argo CD when there is none, in two steps (Argo CD, then Tenir's projects and applications); then Agent Substrate in three steps (the installer's account, the install through upstream's installer, and Agent Substrate's access policy); Tenir itself, in one step that puts the keeper's own objects into the record; the worker pool; and AX in two steps (its database, then its server, whose checks include a canary task that runs a command in a sandbox). Agent Substrate's access policy step is a `reach` change, since it names who may reach Agent Substrate's router; every other install step is a `platform-install`.
 
 ### A declaration, until the card
 
@@ -174,7 +174,7 @@ sequenceDiagram
 
 The gate is a workflow that `tenir init` writes into the record repository, `.github/workflows/tenir-verify.yml`, and that ops own. It runs on `pull_request_target`, so it always runs the default branch's copy of the workflow, never the pull request's.
 
-1. GitHub runs the workflow when a pull request opens, moves, reopens, becomes ready for review or changes its base, when `main` moves, every six hours, and by hand.
+1. GitHub runs the workflow when a pull request opens, moves, reopens, becomes ready for review or changes its base, when `main` moves, every six hours, by hand, and when the keeper asks: once one of Tenir's pull requests gains an approval, since an approval starts no run.
 2. The workflow gets a token as the `tenir-verify` app, from the key in the environment `tenir-verify`, which only the default branch may use.
 3. With Tenir's image at the workflow's own release, it fetches the pull request's base and head, and the commit each change under way began from, which `tenir starts` names.
 4. `tenir follows` names the release to judge with: the newest of the workflow's own and those that `platform.yaml` names at the base and the head. The workflow pulls that release's image.
@@ -195,7 +195,7 @@ sequenceDiagram
   participant V as tenir verify
   participant REG as registry
   participant K as keeper
-  GH->>WF: run on a pull request, on main moving, every six hours, or by hand
+  GH->>WF: run on a pull request, on main moving, every six hours, by hand, or as the keeper asks after an approval
   WF->>GH: a token as the tenir-verify app
   WF->>REG: pull Tenir's image at the workflow's own release
   WF->>GH: fetch the base, the head, and the commits tenir starts names
@@ -258,7 +258,7 @@ The keeper looks for a newer release only when it has nothing else to do, no pin
 ```mermaid
 sequenceDiagram
   accTitle: Tenir moving itself
-  accDescr: The old keeper lists the tags of its image's repository in the registry and finds a newer release. It opens the image step, which changes only the keeper's image, and merges it once the gate has passed. Argo CD rolls the Deployment tenir-keeper with one pod more and none fewer. The new keeper starts on standby; once it is ready, the old pod stops and the new keeper takes the lease. The new keeper checks that the Deployment is ready, and opens the keeper step, rendered by the new release, then the done pull request. If the new keeper never becomes ready, the old one keeps the lease, the image step fails after 30 minutes, and the old keeper puts the old image back, with one decision for ops.
+  accDescr: The old keeper lists the tags of its image's repository in the registry and finds a newer release. It opens the image step, which changes only the keeper's image, and merges it once the gate has passed. Argo CD rolls the Deployment tenir-keeper with one pod more and none fewer. The new keeper starts on standby; once it is ready, the old pod stops and the new keeper takes the lease. The new keeper checks that the Deployment is ready, and opens the keeper step, rendered by the new release, then the pull request that closes the move, on its own or as the next change's first step. If the new keeper never becomes ready, the old one keeps the lease, the image step fails after 30 minutes, and the old keeper puts the old image back, with one decision for ops.
   autonumber
   participant OK as old keeper
   participant REG as registry

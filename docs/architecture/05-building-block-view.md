@@ -150,7 +150,7 @@ Every direct dependency between the workspace's crates, the ones the diagram lea
 
 | Crate | Depends on |
 | --- | --- |
-| `tenir` | `tenir-api`, `tenir-ax`, `tenir-charter`, `tenir-chat`, `tenir-cluster`, `tenir-console`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-oci`, `tenir-packs`, `tenir-record`, `tenir-slack` |
+| `tenir` | `tenir-api`, `tenir-ax`, `tenir-charter`, `tenir-chat`, `tenir-cluster`, `tenir-console`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-oci`, `tenir-packs`, `tenir-record`, `tenir-secrets`, `tenir-slack` |
 | `tenir-api` | `tenir-githost`, `tenir-record` |
 | `tenir-ax` | No other crate of the workspace |
 | `tenir-charter` | `tenir-record` |

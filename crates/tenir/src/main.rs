@@ -42,6 +42,9 @@ enum Command {
     Hold(cmd::pin::Hold),
     /// Run the keeper, inside the cluster.
     Keeper(cmd::keeper::Keeper),
+    /// Take this machine, with Docker and a signed-in gh, to a task that
+    /// Tenir keeps on a kind cluster; `discover` first, which only reads.
+    Onboard(cmd::onboard::Onboard),
     /// Keep a component at a version, in your name; ops only.
     Pin(cmd::pin::Pin),
     /// Read what a cluster offers and judge it against what every pack needs.
@@ -113,6 +116,7 @@ fn main() -> ExitCode {
         Some(Command::Install(args)) => cmd::install::run(&args),
         Some(Command::Hold(args)) => cmd::pin::hold(&args),
         Some(Command::Keeper(args)) => cmd::keeper::run(&args),
+        Some(Command::Onboard(args)) => cmd::onboard::run(&args),
         Some(Command::Pin(args)) => cmd::pin::pin(&args),
         Some(Command::Release(args)) => cmd::pin::release(&args),
         Some(Command::Preflight(args)) => cmd::preflight::run(&args),

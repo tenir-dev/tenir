@@ -17,6 +17,7 @@ The text here follows `tenir <command> --help` for Tenir 0.6.2. When the two dif
 | [`install`](#tenir-install) | Prints the bootstrap manifests, or applies them, or prints how to remove Tenir | Ops | Prints only; with `--apply`, the cluster, with your kubeconfig's credentials |
 | [`hold`](#tenir-hold) | Stops every change Tenir makes to a cluster | Ops only | GitHub, in your name |
 | [`keeper`](#tenir-keeper) | Runs the keeper | The keeper's Deployment | Inside the cluster |
+| [`onboard`](#tenir-onboard) | Reads what this machine, GitHub, the cluster and the registry offer, and takes them to a task Tenir keeps | Whoever sets Tenir up on a kind cluster | Reads only, for `discover`; this machine |
 | [`pin`](#tenir-pin) | Keeps a component at a version | Ops only | GitHub, in your name |
 | [`preflight`](#tenir-preflight) | Judges what a cluster offers against what every pack needs | Ops | Reads the cluster |
 | [`release`](#tenir-release) | Lets Tenir change a held cluster again | Ops only | GitHub, in your name |
@@ -97,7 +98,7 @@ It works on the declaration's own pull request: the open one from the branch `de
 
 First it commits Tenir's draft onto the pull request's branch, in your name. The draft is in Tenir's latest card on the pull request: the last comment with Tenir's mark that the charter's `bot` wrote. A comment anyone else wrote is ignored, and so is a card edited after Tenir posted it. Only what the head lacks is committed, and only files under `workloads/<team>/<name>/`. A file you changed, added or deleted in the pull request after the card stays as you left it. On GitHub, it does not commit to a pull request from a fork.
 
-Then it approves the pull request, reads the gate's check, `tenir/verify`, as the `tenir-verify` app posted it on the pull request's head, and merges only once it has passed. If the gate has not passed yet, the pull request stays approved and open: run `tenir accept` again once it has. On GitHub, a commit of the draft always starts a new run of the gate, so the first `tenir accept` commits and the second merges. Approving your own pull request is skipped, since GitHub does not allow it. Another pull request that touches the same file is left alone.
+Then it approves the pull request, reads the gate's check, `tenir/verify`, as the `tenir-verify` app posted it on the pull request's head, and merges only once it has passed. On GitHub, a commit of the draft starts a new run of the gate, so `tenir accept` waits for the gate's verdict on the head it leaves, for 20 minutes at most, reading the check every 5 seconds, and merges once the gate has passed. An approval starts no run of the gate: when GitHub took yours and the gate's verdict fails, that verdict may be from before your approval, so `tenir accept` asks the gate's workflow once to judge the pull request again and goes by its next verdict. If the gate fails the pull request, it prints the gate's report and the pull request stays open and approved. With `--no-wait` it does not wait: if the gate has not passed yet, the pull request stays approved and open, and you run `tenir accept` again once it has. Approving your own pull request is skipped, since GitHub does not allow it. Another pull request that touches the same file is left alone.
 
 Everyone who pushed to the pull request is then of the workload's team, so the gate counts the declarer as its author. See [`tenir verify`](#tenir-verify).
 
@@ -106,9 +107,12 @@ Everyone who pushed to the pull request is then of the workload's team, so the g
 | `<WORKLOAD>` | The workload, as `<team>/<name>`. |
 | `--pull <NUMBER>` | The declaration's pull request, by its number. Without it, the open pull request from `declare/<team>/<name>`. |
 | `--verify-app <ID>` | The ID of the `tenir-verify` app, whose check is the gate's. Without it, the record repository's variable `TENIR_VERIFY_APP_ID`. Env: `TENIR_VERIFY_APP_ID`. |
+| `--no-wait` | Do not wait for the gate's verdict. |
 | `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
 
 Who may use it: a member of the workload's team.
+
+It exits with 0 when the pull request is merged, with 1 when the gate failed it, and with 2 when it cannot be accepted or the gate gave no verdict in time.
 
 ```bash
 tenir accept growth/notes-agent
@@ -339,6 +343,73 @@ containers:
   - name: keeper
     image: ghcr.io/tenir-dev/tenir:0.6.2
     args: [keeper]
+```
+
+## `tenir onboard`
+
+Take this machine, with Docker and a signed-in `gh`, to a task that Tenir keeps on a kind cluster; `discover` first, which only reads.
+
+```text
+tenir onboard [OPTIONS]
+tenir onboard discover [OPTIONS]
+tenir onboard down [OPTIONS]
+```
+
+`tenir onboard discover` runs four probes together. They only read: `discover` changes nothing on the machine, the cluster or GitHub, and writes no state.
+
+| Probe | What it reads |
+| --- | --- |
+| Machine | Whether Docker answers, and through which context; its memory, CPUs and kernel, against the [quickstart's table](../quickstart.md#what-you-need); its architecture. It runs `docker context ls` and `docker info`. |
+| GitHub | Whether `gh` is signed in, and as whom; the token's scopes, of which onboarding needs `repo`, `read:org` and `workflow`; your account and the organisations you own; whether the owner's plan allows a ruleset on a private repository; and the record repository, or apps of the names onboarding gives them, when they are there already. Each request is a `GET`, with the token that `gh auth token` gives, which is never printed. |
+| Cluster | The kube contexts, the kind clusters that Docker runs, and, for the cluster onboarding drives when it runs, what [`tenir preflight`](#tenir-preflight) reports, through a client that can only read. |
+| Registry | The registry on the cluster's Docker network, or the one `--registry` names, and whether anyone may pull from it, as kind's workers do. It only pulls. |
+
+Each finding is `found`, `missing` or `choose`, or `unknown` when it could not be read. A `missing` says in one line how to fix it, and who does: you, before the steps that need it can run, or a step of `tenir onboard`. A `choose` names its default and the flag that changes it, such as `--owner` when you own organisations.
+
+Then it prints the plan: the ordered steps to "kept", each marked `tenir`, which it does itself, `click`, one page on GitHub that it opens, or `choose`, a default from discovery that you may change with a flag: the owner, the repository's name, the cluster's name and the team. On a machine with only Docker and a signed-in `gh`, the plan has 18 steps, four of them clicks. A step done is left out. A step that this release cannot run yet is in the plan all the same, marked as such.
+
+`tenir onboard` runs the plan's steps in order, from where the last run stopped, and records each one as it ends, so a run that is stopped goes on from the step after the last one done. It stops at a step that waits on you, naming the fix, and at a step this release cannot run yet. This release records the four choices, creates the kind cluster, the record repository and the two apps, then stops at the step that starts the gate's runner. `--until` stops it after a step of your choice.
+
+Before its first change on each side, the cluster's and GitHub's, it asks, once: at a prompt, or with `--yes` given beforehand, which only the person's word should pass. Without a prompt and without `--yes`, it stops there and says what it asks.
+
+The step `kind-cluster` makes the cluster that Agent Substrate's own script makes, with Docker and a released kind, and no Go:
+
+- Kind is the one on the PATH, from v0.33.0 on: an older kind writes the kubeadm configuration that Kubernetes 1.37 refuses. Otherwise `tenir onboard` fetches kind v0.33.0 into Tenir's own folder, `~/.config/tenir/tools/`, about 10 MB, and keeps it only when its sum is the release's. `TENIR_KIND_RELEASES` names a mirror that holds kind's releases under the same paths. `discover` says which it will be.
+- The node image is `kindest/node:v1.37.0`, pinned by its digest, with the script's config file: the `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest` feature gates, the `certificates.k8s.io/v1beta1` API, and parallel image pulls. The cluster is on a Docker network of its own, named after it.
+- The registry is a `registry:3`, pinned too, named `<cluster>-registry`, published on this machine's loopback on the first free port from 5001, or on `--registry-port`. On each node, the step sets the two sysctls the script sets for gVisor and writes the registry's `hosts.toml`. It joins the registry to the cluster's network as `kind-registry`, and applies the ConfigMap `kube-public/local-registry-hosting` through your kubeconfig.
+- It waits until the node is Ready and has no taints, then judges the cluster as `tenir preflight` does, with the registry read as anyone. A requirement not met stops it.
+
+The step `record` creates the private record repository through GitHub's API, as you, with `gh`'s token, and commits what the [quickstart's step 4](../quickstart.md#4-write-the-record) makes by hand: what `tenir init` writes from preflight's report on the cluster, with you as ops and as the first team, the quickstart's shares, and Tenir's bot, `tenir-<owner>[bot]`. On kind, the same commit holds the gate's workflow as [step 5](../quickstart.md#5-set-up-the-gate) changes it: the job runs on the record's own runner, labelled `tenir-<cluster>`, and `verify` reads the registry from Docker's host network. It needs `gh`'s `workflow` scope, and keeps the preflight report it used in `onboard/<cluster>/preflight.json`.
+
+The four clicks make the two apps from manifests. `tenir onboard` starts a listener on `127.0.0.1`, prints its address, and opens it in your browser when it can. From there GitHub's pages take you through four clicks: create `tenir-verify-<owner>`, install it on the record alone, create `tenir-<owner>`, install and authorise it, which also signs you in. Nothing is copied by hand: each app's key, client secret and webhook secret go to files in `onboard/<cluster>/`, readable by you alone, and the state keeps their paths. Each installation's ID is checked with the app's own key, and the app must be on the record alone. At the end, both apps' permissions are read back from GitHub against the [gate guide's](../guides/gate-setup.md). The sign-in goes into `login.json`, as `tenir login` keeps it.
+
+Run again, a step finds what it made and goes on. `tenir onboard down` deletes the kind cluster, and the registry and network when onboarding made them, after asking, or with `--yes`; the choices stay, and `tenir onboard` makes the cluster again.
+
+What is done and what was chosen are kept in `~/.config/tenir/onboard/<cluster>.json`, beside `login.json`, readable by you alone; `$TENIR_HOME/onboard/` when `TENIR_HOME` is set. The apps' keys go into files in `onboard/<cluster>/` beside it, and the state holds their paths: never a key, a token or a client secret, and it refuses to write a state that holds one. A choice changes with its flag until the step that depends on it is done: the owner, the repository and the team until the record repository is created.
+
+`discover` exits with status 0 when nothing waits on you, and 1 when something missing is yours to fix. `tenir onboard` exits with 0 once every step is done, and 1 when it stops at a step. `tenir onboard down` exits with 1 when it waits for your word.
+
+| Flag | Meaning |
+| --- | --- |
+| `--cluster <CLUSTER>` | The cluster's name, in kind and in the record. Default: the one being onboarded on this machine, or `tenir`. |
+| `--owner <OWNER>` | The record's owner: your GitHub account or an organisation you own. Default: the first of them whose plan has rulesets on private repositories, your account first. |
+| `--repository <REPOSITORY>` | The record repository's name. Default: `tenir-record`. |
+| `--team <TEAM>` | The first team, which the sample task is for. Default: `growth`. |
+| `--docker-context <DOCKER_CONTEXT>` | The Docker context to use. Default: the current one. |
+| `--registry <REGISTRY>` | A registry path the cluster pulls from instead of a registry on this machine, such as `ghcr.io/acme/agents`. Kind's workers pull from it without signing in. |
+| `--registry-port <REGISTRY_PORT>` | The port of the registry onboarding starts for the cluster on this machine. Default: the first free one from 5001. |
+| `--yes` | Agree beforehand to what onboarding asks before its first change on each side: creating the kind cluster and its registry, and taking them down; creating the record repository on GitHub. Pass it only on the person's word. |
+| `--api <API>` | GitHub's API. Default: `https://api.github.com`. |
+| `--github <GITHUB>` | GitHub, whose pages make and install the two apps. Default: `https://github.com`. |
+| `--until <STEP>` | Run the steps up to this one, and stop once it is done, such as `record`. `tenir onboard` then exits with 0. |
+| `--json` | Print JSON: for `discover`, the findings, the plan and what each probe read; for `tenir onboard`, the steps it did and where it stopped. |
+
+```bash
+tenir onboard discover
+tenir onboard discover --owner acme --json
+tenir onboard
+tenir onboard --yes
+tenir onboard down
 ```
 
 ## `tenir pin`
@@ -620,7 +691,7 @@ This is the mode the agent's Deployment runs, which the `tenir` pack renders onc
 | `--url <URL>` | The model's endpoint. For Anthropic, empty means Anthropic's own. Env: `TENIR_ENGINE_URL`. |
 | `--model <MODEL>` | The model. Env: `TENIR_ENGINE_MODEL`. Default: `claude-haiku-5-5`. |
 | `--provider <PROVIDER>` | `anthropic`, or `openai` for any endpoint that speaks OpenAI's API. Env: `TENIR_ENGINE_PROVIDER`. Default: `anthropic`. |
-| `--turns <TURNS>` | The most turns of the model for one answer. Default: `12`. |
+| `--turns <TURNS>` | The most turns of the model for one answer. The last offers no tool, so that the model answers from what it read. Default: `12`. |
 | `--tokens <TOKENS>` | The most tokens the model writes in one turn. Default: `4000`. |
 | `--seconds <SECONDS>` | The most seconds one answer takes. Default: `180`. |
 

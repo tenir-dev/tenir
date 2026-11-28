@@ -77,7 +77,8 @@ pub struct Agent {
     /// `anthropic`, or `openai` for any endpoint that speaks OpenAI's API.
     #[arg(long, env = "TENIR_ENGINE_PROVIDER", default_value = "anthropic")]
     pub provider: String,
-    /// The most turns of the model for one answer.
+    /// The most turns of the model for one answer. The last offers no
+    /// tool, so that the model answers from what it read.
     #[arg(long, default_value_t = 12)]
     pub turns: u32,
     /// The most tokens the model writes in one turn.

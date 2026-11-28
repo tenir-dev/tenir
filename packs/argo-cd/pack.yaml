@@ -27,6 +27,18 @@ parameters:
   - name: revision
     default: main
     change: { class: platform-upgrade, undo: revert }
+  # How often Argo CD looks at the record: it refreshes each application every
+  # polling plus up to pollingJitter, and its repo-server keeps what a branch
+  # points at for polling (argocd-cm's timeout.reconciliation and
+  # timeout.reconciliation.jitter). Without them, Argo CD refreshes every two
+  # minutes plus up to one, and keeps a branch for three, so a merge waits up
+  # to about six minutes. Each look asks the record's host for its branches.
+  - name: polling
+    default: 30s
+    change: { class: platform-patch, undo: revert }
+  - name: pollingJitter
+    default: 10s
+    change: { class: platform-patch, undo: revert }
 moves:
   patch: { class: platform-patch, undo: revert }
   other: { class: platform-upgrade, undo: restore }
@@ -53,6 +65,26 @@ steps:
     - id: argo-cd
       class: platform-remove
       undo: none
+# Upstream's argocd-cm holds neither key. The application controller and the
+# repo-server read them only when they start, so their pod templates name the
+# values too, and a change of either rolls them.
+patches:
+  - target: ConfigMap/argocd-cm
+    patch:
+      - { op: add, path: /data/timeout.reconciliation, value: "{{ params.polling }}" }
+      - { op: add, path: /data/timeout.reconciliation.jitter, value: "{{ params.pollingJitter }}" }
+  - target: StatefulSet/argocd-application-controller
+    patch:
+      - op: add
+        path: /spec/template/metadata/annotations
+        value:
+          tenir.dev/polling: "{{ params.polling }} plus up to {{ params.pollingJitter }}"
+  - target: Deployment/argocd-repo-server
+    patch:
+      - op: add
+        path: /spec/template/metadata/annotations
+        value:
+          tenir.dev/polling: "{{ params.polling }}"
 checks:
   - id: server
     check:

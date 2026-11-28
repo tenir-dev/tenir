@@ -222,6 +222,25 @@ async fn merges_only_when_the_gate_passed() {
 }
 
 #[tokio::test]
+async fn closes_a_change_without_a_merge() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let Some(host) = github(&server, &dir).await else {
+        return;
+    };
+    Mock::given(method("PATCH"))
+        .and(path(format!("{REPO}/pulls/3")))
+        .and(header("authorization", "Bearer ghs_test"))
+        .and(body_partial_json(json!({ "state": "closed" })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "number": 3, "state": "closed" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    host.close_change(&three()).await.unwrap();
+}
+
+#[tokio::test]
 async fn opens_a_change_from_a_pushed_branch_comments_and_runs_the_gate() {
     let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
     let Some(host) = github(&server, &dir).await else {
@@ -1257,4 +1276,253 @@ async fn merges_in_a_person_s_name_at_their_private_address() {
     )
     .await
     .unwrap();
+}
+
+/// `tenir accept`'s wait in these tests: five seconds at most, looking every
+/// twenty milliseconds. What it says is kept in `said`.
+fn briefly(said: &std::sync::Mutex<Vec<String>>) -> impl Fn(&str) + Sync + '_ {
+    move |line: &str| said.lock().unwrap().push(line.to_owned())
+}
+
+async fn accept_waiting(
+    server: &MockServer,
+    said: &std::sync::Mutex<Vec<String>>,
+    within: std::time::Duration,
+) -> Result<tenir_githost::github::Accepted, Error> {
+    let say = briefly(said);
+    tenir_githost::github::accept_as_person_waiting(
+        &server.uri(),
+        "acme",
+        "record",
+        "person-token-dummy",
+        &notes(Some(424242)),
+        &tenir_githost::github::Wait {
+            workflow: "tenir-verify.yml",
+            within,
+            every: std::time::Duration::from_millis(20),
+            say: &say,
+        },
+    )
+    .await
+}
+
+/// Tenir's card on #7 and the two files of its draft, committed in alice's
+/// name: the new head is `accepted1`, whose checks are `runs` in turn, the
+/// last of them from then on.
+async fn drafted(server: &MockServer, runs: &[serde_json::Value]) {
+    use base64::Engine as _;
+    declarations(server, json!([])).await;
+    declared(server).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/issues/7/comments")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([card("tenir-dev[bot]", false)])),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
+    let encode = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+    for (file, content, commit) in [
+        (
+            "scenarios/says/scenario.yaml",
+            "goal: Say it\n",
+            "scenario1",
+        ),
+        (
+            "workload.yaml",
+            "kind: Workload\nteam: growth\n# drafted\n",
+            "accepted1",
+        ),
+    ] {
+        Mock::given(method("PUT"))
+            .and(path(format!(
+                "{REPO}/contents/workloads/growth/notes/{file}"
+            )))
+            .and(body_partial_json(
+                json!({ "branch": "declare/growth/notes", "content": encode(content) }),
+            ))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({ "commit": { "sha": commit } })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    checks_in_turn(server, "accepted1", runs).await;
+}
+
+/// The gate's checks on `head`, one answer of `runs` after another, the last
+/// from then on.
+async fn checks_in_turn(server: &MockServer, head: &str, runs: &[serde_json::Value]) {
+    for (n, run) in runs.iter().enumerate() {
+        let mock = Mock::given(method("GET"))
+            .and(path(format!("{REPO}/commits/{head}/check-runs")))
+            .and(query_param("app_id", "424242"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": run })))
+            .with_priority(u8::try_from(n + 1).unwrap());
+        if n + 1 < runs.len() {
+            mock.up_to_n_times(1).mount(server).await;
+        } else {
+            mock.mount(server).await;
+        }
+    }
+}
+
+/// That the gate's workflow is asked to run for #7 `times` times.
+async fn gate_runs(server: &MockServer, times: u64) {
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "{REPO}/actions/workflows/tenir-verify.yml/dispatches"
+        )))
+        .and(body_partial_json(
+            json!({ "ref": "main", "inputs": { "pr": "7" } }),
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(times)
+        .named("asking the gate's workflow to run")
+        .mount(server)
+        .await;
+}
+
+/// A merge of #7 at `head`, in alice's name.
+async fn merge_at(server: &MockServer, head: &str) {
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_partial_json(json!({ "variables": {
+            "id": "PR_seven", "method": "MERGE", "head": head,
+            "email": "4242+alice@users.noreply.github.com" } })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(merged(7)))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+fn passed(id: u64) -> serde_json::Value {
+    json!([{ "id": id, "status": "completed", "conclusion": "success",
+        "app": { "id": 424242, "slug": "tenir-verify" },
+        "output": { "title": "Every change is allowed" } }])
+}
+
+fn failed(id: u64, report: &str) -> serde_json::Value {
+    json!([{ "id": id, "status": "completed", "conclusion": "failure",
+        "app": { "id": 424242, "slug": "tenir-verify" },
+        "output": { "title": "Not every change is allowed yet",
+                    "summary": format!("```\n{report}\n```") } }])
+}
+
+/// One `tenir accept` on a drafted declaration commits the draft, waits
+/// while the gate judges the new head, and merges once it has passed it.
+#[tokio::test]
+async fn accept_waits_for_the_gate_on_the_draft_s_commit_and_merges() {
+    let server = MockServer::start().await;
+    drafted(&server, &[json!([]), json!([]), passed(12)]).await;
+    merge_at(&server, "accepted1").await;
+    // alice's own pull request: GitHub took no approval, so the verdict on
+    // the new head is the gate's last word.
+    gate_runs(&server, 0).await;
+    let said = std::sync::Mutex::new(Vec::new());
+    let accepted = accept_waiting(&server, &said, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(accepted, tenir_githost::github::Accepted::Merged(7));
+    assert_eq!(
+        said.into_inner().unwrap(),
+        [
+            "committed Tenir's draft to pull request #7 in your name",
+            "waiting for the gate's verdict on pull request #7, for 5 seconds at most",
+        ]
+    );
+}
+
+/// With the gate failing the new head, it ends with the gate's report, and
+/// merges nothing.
+#[tokio::test]
+async fn accept_ends_with_the_gate_s_report_when_the_gate_fails_the_draft() {
+    let server = MockServer::start().await;
+    let report =
+        "lab: 1 of 2 changes are not allowed yet\n  workload growth/notes declared: refused";
+    drafted(&server, &[json!([]), failed(12, report)]).await;
+    no_merge(&server, "PR_seven", "merging pull request #7").await;
+    gate_runs(&server, 0).await;
+    let said = std::sync::Mutex::new(Vec::new());
+    let accepted = accept_waiting(&server, &said, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted,
+        tenir_githost::github::Accepted::Failed {
+            number: 7,
+            report: report.to_owned()
+        }
+    );
+}
+
+/// When GitHub took the approval and nothing was committed, the gate's
+/// failing verdict is from before it: the gate is asked once to judge the
+/// pull request again, and its next verdict counts.
+#[tokio::test]
+async fn a_verdict_from_before_the_approval_is_judged_again_once() {
+    for (after, merges) in [(passed(12), true), (failed(12, "still not allowed"), false)] {
+        let server = MockServer::start().await;
+        declarations(&server, json!([])).await;
+        Mock::given(method("POST"))
+            .and(path(format!("{REPO}/pulls/7/reviews")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 1 })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        checks_in_turn(
+            &server,
+            "draft123",
+            &[failed(11, "an approval from growth is missing"), after],
+        )
+        .await;
+        gate_runs(&server, 1).await;
+        if merges {
+            merge_at(&server, "draft123").await;
+        } else {
+            no_merge(&server, "PR_seven", "merging pull request #7").await;
+        }
+        let said = std::sync::Mutex::new(Vec::new());
+        let accepted = accept_waiting(&server, &said, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        if merges {
+            assert_eq!(accepted, tenir_githost::github::Accepted::Merged(7));
+        } else {
+            assert_eq!(
+                accepted,
+                tenir_githost::github::Accepted::Failed {
+                    number: 7,
+                    report: "still not allowed".into()
+                }
+            );
+        }
+        assert!(
+            said.into_inner()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("asked to judge the pull request again")),
+            "it says why it asked"
+        );
+    }
+}
+
+/// A gate that gives no verdict within the wait leaves the pull request
+/// approved and open, and says so.
+#[tokio::test]
+async fn accept_stops_waiting_when_the_gate_gives_no_verdict_in_time() {
+    let server = MockServer::start().await;
+    declarations(&server, json!([])).await;
+    no_merge(&server, "PR_seven", "merging pull request #7").await;
+    gate_runs(&server, 0).await;
+    let said = std::sync::Mutex::new(Vec::new());
+    let error = accept_waiting(&server, &said, std::time::Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::NotMergeable { number: 7, why }
+            if why.contains("the gate gave no verdict on its head within 1 second")),
+        "{error}"
+    );
 }

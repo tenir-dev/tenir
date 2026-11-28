@@ -27,3 +27,7 @@ components:
     parameters: { mode: "on" }
     reason: A step the pack does not have.
     change: { phase: install, step: configure, entry: 20261117t130000-install-base }
+  - name: patched
+    pack: patched
+    version: v0.1.0
+    reason: A pack patch that names an object the pack does not render.

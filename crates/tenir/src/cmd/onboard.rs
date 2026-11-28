@@ -1,0 +1,820 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `tenir onboard`: from a machine with Docker and a signed-in `gh` to a
+//! task that Tenir keeps, on a kind cluster behind the real gate.
+//!
+//! `tenir onboard discover` runs four probes together, the machine, GitHub,
+//! the cluster and the registry, which only read: it changes nothing on the
+//! machine, the cluster or GitHub, and writes no state. From their findings
+//! and the state it prints the plan, the ordered steps to "kept".
+//! `tenir onboard` runs the plan's steps in order, from where the state says
+//! it stopped, and records each one as it ends.
+
+mod apps;
+mod cluster;
+mod docker;
+mod exec;
+mod finding;
+mod gh;
+mod github;
+mod kind;
+mod machine;
+mod plan;
+mod record;
+mod registry;
+mod run;
+mod state;
+
+use std::fmt::Write as _;
+use std::process::ExitCode;
+
+use anyhow::{Context, bail};
+use serde::Serialize;
+use tenir_record::name::Name;
+use tenir_record::values::{Login, RegistryPath};
+
+use finding::{Finding, FixBy, Probe, Status};
+use plan::{By, Chosen, Plan, StepId};
+use state::{State, Store};
+
+#[derive(Debug, clap::Args)]
+pub struct Onboard {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+    #[command(flatten)]
+    pub options: Options,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum Command {
+    /// Read the machine, GitHub, the cluster and the registry, and print
+    /// what is there and the plan to "kept". It changes nothing.
+    Discover,
+    /// Take down what onboarding made on this machine: the kind cluster,
+    /// and the registry it started. It asks first, unless `--yes`.
+    Down,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct Options {
+    /// The cluster's name, in kind and in the record. Default: the one being
+    /// onboarded on this machine, or `tenir`.
+    #[arg(long, global = true)]
+    pub cluster: Option<String>,
+    /// The record's owner: your GitHub account or an organisation you own.
+    /// Default: the first of them whose plan has rulesets on private
+    /// repositories, your account first.
+    #[arg(long, global = true)]
+    pub owner: Option<String>,
+    /// The record repository's name. Default: `tenir-record`.
+    #[arg(long, global = true)]
+    pub repository: Option<String>,
+    /// The first team, which the sample task is for. Default: `growth`.
+    #[arg(long, global = true)]
+    pub team: Option<String>,
+    /// The Docker context to use. Default: the current one.
+    #[arg(long, global = true)]
+    pub docker_context: Option<String>,
+    /// A registry path the cluster pulls from instead of a registry on this
+    /// machine, such as `ghcr.io/acme/agents`. Kind's workers pull from it
+    /// without signing in.
+    #[arg(long, global = true)]
+    pub registry: Option<String>,
+    /// The port of the registry onboarding starts for the cluster on this
+    /// machine. Default: the first free one from 5001.
+    #[arg(long, global = true)]
+    pub registry_port: Option<u16>,
+    /// Agree beforehand to what onboarding asks before its first change on
+    /// each side: creating the kind cluster and its registry, and taking
+    /// them down; creating the record repository on GitHub. Pass it only on
+    /// the person's word.
+    #[arg(long, global = true)]
+    pub yes: bool,
+    /// GitHub's API.
+    #[arg(long, global = true, default_value = "https://api.github.com")]
+    pub api: String,
+    /// GitHub, whose pages make and install the two apps.
+    #[arg(long, global = true, default_value = "https://github.com")]
+    pub github: String,
+    /// Run the steps up to this one, and stop once it is done, such as
+    /// `record`.
+    #[arg(long, global = true, value_name = "STEP")]
+    pub until: Option<String>,
+    /// Print JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+pub fn run(args: &Onboard) -> anyhow::Result<ExitCode> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    match args.command {
+        Some(Command::Discover) => runtime.block_on(discover(&args.options)),
+        Some(Command::Down) => runtime.block_on(down(&args.options)),
+        None => runtime.block_on(go(&args.options)),
+    }
+}
+
+/// What the person chose, the state, and where it is kept.
+struct Resolved {
+    store: Store,
+    cluster: String,
+    /// Whether the cluster's name came from `--cluster` or a state.
+    cluster_chosen: bool,
+    /// The clusters with a state, when there is more than one and none was named.
+    others: Vec<String>,
+    /// The state, with the choices that the flags change undone.
+    state: Option<State>,
+    owner: Option<String>,
+    repository: String,
+    team: String,
+    docker: Option<String>,
+    registry: Option<String>,
+}
+
+fn resolve(options: &Options) -> anyhow::Result<Resolved> {
+    let store = Store::beside_login()?;
+    if let Some(cluster) = &options.cluster {
+        Name::new(cluster).context("--cluster")?;
+    }
+    if let Some(team) = &options.team {
+        Name::new(team).context("--team")?;
+    }
+    if let Some(owner) = &options.owner {
+        Login::parse(owner).map_err(|e| anyhow::anyhow!("--owner: {e}"))?;
+    }
+    if let Some(repository) = &options.repository {
+        repository_name(repository).context("--repository")?;
+    }
+    if let Some(registry) = &options.registry {
+        RegistryPath::parse(registry).map_err(|e| anyhow::anyhow!("--registry: {e}"))?;
+    }
+    let under_way = store.clusters()?;
+    let (cluster, cluster_chosen, others) = match (&options.cluster, under_way.as_slice()) {
+        (Some(cluster), _) => (cluster.clone(), true, Vec::new()),
+        (None, []) => (plan::DEFAULT_CLUSTER.to_owned(), false, Vec::new()),
+        (None, [one]) => (one.clone(), true, Vec::new()),
+        (None, many) => {
+            let cluster = if many.iter().any(|c| c == plan::DEFAULT_CLUSTER) {
+                plan::DEFAULT_CLUSTER.to_owned()
+            } else {
+                many[0].clone()
+            };
+            (cluster, true, many.to_vec())
+        }
+    };
+    let mut state = store.load(&cluster)?;
+    if let Some(state) = &mut state {
+        revise(state, options)?;
+    }
+    let kept = state.as_ref().map(|s| s.chosen.clone()).unwrap_or_default();
+    Ok(Resolved {
+        store,
+        cluster,
+        cluster_chosen,
+        others,
+        owner: options.owner.clone().or(kept.owner),
+        repository: options
+            .repository
+            .clone()
+            .or(kept.repository)
+            .unwrap_or_else(|| plan::DEFAULT_REPOSITORY.to_owned()),
+        team: options
+            .team
+            .clone()
+            .or(kept.team)
+            .unwrap_or_else(|| plan::DEFAULT_TEAM.to_owned()),
+        docker: options.docker_context.clone().or(kept.docker),
+        registry: options.registry.clone().or(kept.registry),
+        state,
+    })
+}
+
+/// A repository's name as GitHub allows it.
+fn repository_name(name: &str) -> anyhow::Result<()> {
+    let fits = !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !fits {
+        bail!("{name:?} is not a repository name: letters, digits, '-', '_' and '.', at most 100");
+    }
+    Ok(())
+}
+
+/// A choice the flags change is undone in the state, so that its step runs
+/// again with the new value, while nothing that depends on it is done.
+fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
+    let changes = [
+        (
+            StepId::Owner,
+            "--owner",
+            options.owner.as_ref(),
+            state.chosen.owner.clone(),
+            StepId::Record,
+        ),
+        (
+            StepId::Repository,
+            "--repository",
+            options.repository.as_ref(),
+            state.chosen.repository.clone(),
+            StepId::Record,
+        ),
+        (
+            StepId::Team,
+            "--team",
+            options.team.as_ref(),
+            state.chosen.team.clone(),
+            StepId::Record,
+        ),
+        (
+            StepId::Docker,
+            "--docker-context",
+            options.docker_context.as_ref(),
+            state.chosen.docker.clone(),
+            StepId::KindCluster,
+        ),
+    ];
+    for (step, flag, given, kept, after) in changes {
+        let (Some(given), Some(kept)) = (given, kept) else {
+            continue;
+        };
+        let differs = if step == StepId::Owner {
+            !given.eq_ignore_ascii_case(&kept)
+        } else {
+            *given != kept
+        };
+        if !differs {
+            continue;
+        }
+        if state.is_done(after) {
+            bail!(
+                "{flag} {given}: onboarding of {} chose {kept}, and the step {after} that depends on it is done",
+                state.cluster
+            );
+        }
+        state.undo(step);
+    }
+    if let Some(given) = &options.registry
+        && state.chosen.registry.as_ref() != Some(given)
+        && state.is_done(StepId::KindCluster)
+    {
+        bail!(
+            "--registry {given}: the step kind-cluster of {} is done with another registry",
+            state.cluster
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Observed {
+    machine: machine::Observed,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<kind::Seen>,
+    github: github::Observed,
+    cluster: cluster::Observed,
+    registry: registry::Observed,
+}
+
+/// The four probes, run together.
+async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
+    let kept = |app: Option<&state::App>| app.is_some_and(state::App::kept);
+    let apps_kept = resolved.state.as_ref().map_or((false, false), |s| {
+        (kept(s.apps.verify.as_ref()), kept(s.apps.tenir.as_ref()))
+    });
+    let github = github::Inputs {
+        api,
+        owner: resolved.owner.as_deref(),
+        repository: &resolved.repository,
+        cluster: &resolved.cluster,
+        apps_kept,
+    };
+    let cluster = cluster::Inputs {
+        cluster: &resolved.cluster,
+        chosen: resolved.cluster_chosen,
+        docker_context: resolved.docker.as_deref(),
+    };
+    let registry = registry::Inputs {
+        cluster: &resolved.cluster,
+        named: resolved.registry.as_deref(),
+        docker_context: resolved.docker.as_deref(),
+    };
+    let tools = resolved.store.tools();
+    let ((m, machine), kind_present, (g, github), (c, cluster), (r, registry)) = tokio::join!(
+        machine::probe(resolved.docker.as_deref()),
+        kind::present(&tools),
+        github::probe(&github),
+        cluster::probe(&cluster),
+        registry::probe(&registry),
+    );
+    let mut findings = Vec::new();
+    findings.extend(m);
+    findings.push(kind::finding(&kind_present));
+    findings.extend(g);
+    if !resolved.others.is_empty() {
+        findings.push(Finding::choose(
+            "cluster.onboarding",
+            Probe::Cluster,
+            format!(
+                "Onboardings under way on this machine: {}. This reads {}.",
+                resolved.others.join(", "),
+                resolved.cluster
+            ),
+            finding::Choice {
+                flag: "--cluster",
+                default: resolved.cluster.clone(),
+                options: resolved.others.clone(),
+            },
+        ));
+    }
+    findings.extend(c);
+    findings.extend(r);
+    (
+        findings,
+        Observed {
+            machine,
+            kind: kind_present.ok().map(|b| kind::Seen::from(&b)),
+            github,
+            cluster,
+            registry,
+        },
+    )
+}
+
+fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
+    Chosen {
+        owner: resolved
+            .owner
+            .clone()
+            .or_else(|| observed.github.owner.clone()),
+        repository: resolved.repository.clone(),
+        cluster: resolved.cluster.clone(),
+        team: resolved.team.clone(),
+        docker: resolved
+            .docker
+            .clone()
+            .or_else(|| observed.machine.context.clone()),
+        registry: resolved.registry.clone(),
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Summary {
+    found: usize,
+    missing: usize,
+    choose: usize,
+    unknown: usize,
+    /// The missing findings the person fixes before the steps that need them.
+    blocking: usize,
+}
+
+fn summary(findings: &[Finding]) -> Summary {
+    let mut summary = Summary::default();
+    for f in findings {
+        match f.status {
+            Status::Found => summary.found += 1,
+            Status::Missing => summary.missing += 1,
+            Status::Choose => summary.choose += 1,
+            Status::Unknown => summary.unknown += 1,
+        }
+        if f.blocks() {
+            summary.blocking += 1;
+        }
+    }
+    summary
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StateFile {
+    path: String,
+    /// The folder beside it where the apps' keys' files go.
+    keys: String,
+    exists: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Report<'a> {
+    cluster: &'a str,
+    state: StateFile,
+    summary: Summary,
+    findings: &'a [Finding],
+    plan: &'a Plan,
+    observed: &'a Observed,
+}
+
+/// Prints through the secret filter, so that nothing that looks like a
+/// secret is printed, even by a mistake.
+fn print(text: &str) {
+    print!("{}", tenir_secrets::filter(text).text);
+}
+
+/// Exits with 0 when nothing waits on the person, and 1 when something
+/// missing is theirs to fix.
+async fn discover(options: &Options) -> anyhow::Result<ExitCode> {
+    let resolved = resolve(options)?;
+    let (findings, observed) = probe(&resolved, &options.api).await;
+    let chosen = chosen(&resolved, &observed);
+    let plan = plan::build(&findings, &chosen, resolved.state.as_ref());
+    let path = resolved.store.path(&resolved.cluster);
+    let report = Report {
+        cluster: &resolved.cluster,
+        state: StateFile {
+            path: path.display().to_string(),
+            keys: resolved.store.keys(&resolved.cluster).display().to_string(),
+            exists: resolved.state.is_some(),
+        },
+        summary: summary(&findings),
+        findings: &findings,
+        plan: &plan,
+        observed: &observed,
+    };
+    if options.json {
+        print(&format!("{}\n", serde_json::to_string_pretty(&report)?));
+    } else {
+        print(&text(&report));
+    }
+    Ok(if report.summary.blocking > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn text(report: &Report<'_>) -> String {
+    let mut out = String::new();
+    for probe in [
+        Probe::Machine,
+        Probe::Github,
+        Probe::Cluster,
+        Probe::Registry,
+    ] {
+        let _ = writeln!(out, "{}", probe.title());
+        for f in report.findings.iter().filter(|f| f.probe == probe) {
+            let _ = writeln!(out, "  {:<8} {}", f.status.to_string(), f.what);
+            let indent = "           ";
+            match (&f.fix, f.fix_by) {
+                (Some(fix), Some(FixBy::Person)) => {
+                    let _ = writeln!(out, "{indent}fix: {fix}");
+                }
+                (Some(fix), _) => {
+                    let _ = writeln!(out, "{indent}next: {fix}");
+                }
+                (None, _) => {}
+            }
+            if let Some(choice) = &f.choice {
+                let others: Vec<&str> = choice
+                    .options
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|o| *o != choice.default)
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "{indent}{}: {} by default; or {}",
+                    choice.flag,
+                    choice.default,
+                    others.join(", ")
+                );
+            }
+        }
+    }
+    let plan = report.plan;
+    let _ = writeln!(
+        out,
+        "\nThe plan to \"kept\" on {}: {} steps, {} done, {} of those left are clicks on GitHub.",
+        report.cluster,
+        plan.total,
+        plan.done.len(),
+        plan.clicks()
+    );
+    for step in &plan.steps {
+        let mut marks = String::new();
+        if !step.waits_on.is_empty() {
+            let _ = write!(marks, " Waits on {}.", step.waits_on.join(", "));
+        }
+        if !step.built {
+            marks.push_str(" Not in this release yet.");
+        }
+        let _ = writeln!(
+            out,
+            "  {:>2}. {:<6} {}{marks}",
+            step.number,
+            step.by.to_string(),
+            step.what
+        );
+    }
+    if !plan.done.is_empty() {
+        let done: Vec<&str> = plan.done.iter().map(|s| s.name()).collect();
+        let _ = writeln!(out, "  Done: {}.", done.join(", "));
+    }
+    if let Some(next) = plan.next() {
+        let _ = writeln!(out, "Next: step {}, {}.", next.number, next.id);
+    }
+    let blocking: Vec<&Finding> = report.findings.iter().filter(|f| f.blocks()).collect();
+    if !blocking.is_empty() {
+        let _ = writeln!(out, "\nFix first:");
+        for f in blocking {
+            let _ = writeln!(out, "  {}: {}", f.id, f.fix.as_deref().unwrap_or(""));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\nState: {}{}.",
+        report.state.path,
+        if report.state.exists {
+            ""
+        } else {
+            ", not written yet"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "tenir onboard runs these steps in order, and stops at the first that this release cannot run yet."
+    );
+    out
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Stopped {
+    step: StepId,
+    number: usize,
+    by: By,
+    what: String,
+    /// `not-built`, or `waits` for the person.
+    reason: &'static str,
+    why: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fixes: Vec<Finding>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Ran {
+    cluster: String,
+    state: StateFile,
+    /// The steps this run did.
+    done: Vec<StepId>,
+    /// Where it stopped; absent once every step is done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped: Option<Stopped>,
+    total: usize,
+}
+
+/// Runs the plan from where the state stopped. Exits with 0 once every
+/// step is done, and 1 when a step waits on the person or cannot run in
+/// this release.
+async fn go(options: &Options) -> anyhow::Result<ExitCode> {
+    let resolved = resolve(options)?;
+    let (findings, observed) = probe(&resolved, &options.api).await;
+    let chosen = chosen(&resolved, &observed);
+    let plan = plan::build(&findings, &chosen, resolved.state.as_ref());
+    let mut state = resolved
+        .state
+        .clone()
+        .unwrap_or_else(|| State::new(&resolved.cluster));
+    let mut out = String::new();
+    if !options.json {
+        let _ = writeln!(
+            out,
+            "tenir onboard: the cluster {}, the record {}; {} of {} steps done.",
+            resolved.cluster,
+            chosen.record(),
+            plan.done.len(),
+            plan.total
+        );
+        print(&out);
+        out.clear();
+    }
+    let mut done = Vec::new();
+    let json = options.json;
+    let say = |line: &str| {
+        if !json {
+            print(&format!("       {line}\n"));
+        }
+    };
+    // What the person must do is told even in JSON, on the standard error.
+    let tell = |line: &str| {
+        let line = tenir_secrets::filter(line).text;
+        if json {
+            eprintln!("{line}");
+        } else {
+            println!("       {line}");
+        }
+    };
+    let env = run::Env {
+        yes: options.yes,
+        interactive: !json && std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        store: &resolved.store,
+        releases: kind::releases(),
+        registry_port: options.registry_port,
+        api: options.api.clone(),
+        web: options.github.clone(),
+        tell: &tell,
+        say: &say,
+    };
+    let until = match &options.until {
+        Some(name) => Some(
+            StepId::ALL
+                .into_iter()
+                .find(|id| id.name() == name)
+                .ok_or_else(|| anyhow::anyhow!("--until {name}: no step has that name"))?,
+        ),
+        None => None,
+    };
+    let end = run::run_until(
+        &plan,
+        &resolved.store,
+        &mut state,
+        &mut run::Release {
+            plan: &plan,
+            env: &env,
+            listener: None,
+        },
+        &mut |step| {
+            done.push(step.id);
+            if !json {
+                print(&format!("  {:>2}. done   {}\n", step.number, step.what));
+            }
+        },
+        until,
+    )
+    .await?;
+    let stopped = match end {
+        run::End::Kept | run::End::Until(_) => None,
+        run::End::NotBuilt(step) => Some(Stopped {
+            step: step.id,
+            number: step.number,
+            by: step.by,
+            what: step.what.clone(),
+            reason: "not-built",
+            why: "this release of tenir cannot run this step yet".to_owned(),
+            fixes: Vec::new(),
+        }),
+        run::End::Waits { step, why } => Some(Stopped {
+            step: step.id,
+            number: step.number,
+            by: step.by,
+            what: step.what.clone(),
+            reason: "waits",
+            why,
+            fixes: findings
+                .iter()
+                .filter(|f| step.waits_on.contains(&f.id))
+                .cloned()
+                .collect(),
+        }),
+    };
+    let path = resolved.store.path(&resolved.cluster);
+    let ran = Ran {
+        cluster: resolved.cluster.clone(),
+        state: StateFile {
+            path: path.display().to_string(),
+            keys: resolved.store.keys(&resolved.cluster).display().to_string(),
+            exists: path.is_file(),
+        },
+        done,
+        stopped,
+        total: plan.total,
+    };
+    if json {
+        print(&format!("{}\n", serde_json::to_string_pretty(&ran)?));
+    } else {
+        match &ran.stopped {
+            None if until.is_some() => {
+                let _ = writeln!(
+                    out,
+                    "Done up to the step {}, as asked. tenir onboard goes on from there.",
+                    options.until.as_deref().unwrap_or_default()
+                );
+            }
+            None => {
+                let _ = writeln!(out, "Every step is done.");
+            }
+            Some(stopped) => {
+                let _ = writeln!(
+                    out,
+                    "Step {} of {}, {} (by {}): {}",
+                    stopped.number, ran.total, stopped.step, stopped.by, stopped.what
+                );
+                if stopped.reason == "not-built" {
+                    let _ = writeln!(
+                        out,
+                        "  This release of tenir cannot run this step yet, so the run stops here, having changed nothing for it."
+                    );
+                } else {
+                    let _ = writeln!(out, "  It waits on you: {}.", stopped.why);
+                    for f in &stopped.fixes {
+                        let _ = writeln!(out, "  {}: {}", f.id, f.what);
+                        if let Some(fix) = &f.fix {
+                            let _ = writeln!(out, "    fix: {fix}");
+                        }
+                    }
+                    let _ = writeln!(out, "  Then run tenir onboard again.");
+                }
+                let _ = writeln!(
+                    out,
+                    "The steps done are kept in {}; tenir onboard goes on from there.",
+                    ran.state.path
+                );
+            }
+        }
+        print(&out);
+    }
+    Ok(if ran.stopped.is_none() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+/// Takes down what the step `kind-cluster` made: the kind cluster, and the
+/// registry and network when onboarding made them. The choices and the
+/// other steps stay in the state. Exits with 1 when it waits on the person.
+async fn down(options: &Options) -> anyhow::Result<ExitCode> {
+    let resolved = resolve(options)?;
+    let cluster = resolved.cluster.clone();
+    let Some(mut state) = resolved.state.clone() else {
+        print(&format!(
+            "Nothing to take down: nothing of {cluster} is being onboarded on this machine.\n"
+        ));
+        return Ok(ExitCode::SUCCESS);
+    };
+    let Some(made) = state.kind.clone() else {
+        print(&format!(
+            "Nothing to take down: onboarding has made no kind cluster {cluster}.\n"
+        ));
+        return Ok(ExitCode::SUCCESS);
+    };
+    let started = made.registry.as_ref().filter(|r| r.started);
+    let question = format!(
+        "Delete the kind cluster {cluster}{}?",
+        started
+            .map(|r| format!(", and the registry {} with the images in it", r.name))
+            .unwrap_or_default()
+    );
+    if !options.yes {
+        let interactive = !options.json && std::io::IsTerminal::is_terminal(&std::io::stdin());
+        if !interactive || !run::ask(&question)? {
+            print(&format!(
+                "tenir onboard down asks first: {question} Nothing was deleted. Run it with --yes once you agree.\n"
+            ));
+            return Ok(ExitCode::from(1));
+        }
+    }
+    let context = resolved.docker.clone();
+    let limit = std::time::Duration::from_secs(300);
+    exec::must(
+        &exec::Change::DeleteCluster {
+            kind: made.kind.clone(),
+            context: context.clone(),
+            cluster: cluster.clone(),
+        },
+        limit,
+    )
+    .await?;
+    let mut gone = vec![format!("the kind cluster {cluster}")];
+    if let Some(registry) = started {
+        exec::must(
+            &exec::Change::Remove {
+                context: context.clone(),
+                name: registry.name.clone(),
+            },
+            limit,
+        )
+        .await?;
+        gone.push(format!("the registry {}", registry.name));
+    }
+    // Kind made the network for the cluster; another container may still use it.
+    let network = exec::change(
+        &exec::Change::RemoveNetwork {
+            context,
+            network: made.network.clone(),
+        },
+        limit,
+    )
+    .await;
+    if matches!(&network, Ok(output) if output.success) {
+        gone.push(format!("the network {}", made.network));
+    }
+    state.kind = None;
+    state.agreed.cluster = None;
+    state.undo(StepId::KindCluster);
+    resolved.store.save(&state)?;
+    print(&format!(
+        "Deleted {}. The choices stay, and tenir onboard makes the cluster again.\n",
+        gone.join(", ")
+    ));
+    Ok(ExitCode::SUCCESS)
+}
