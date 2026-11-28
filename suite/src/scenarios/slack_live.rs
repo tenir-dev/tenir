@@ -124,6 +124,10 @@ impl GitHost for Locked {
         let _held = self.lock.lock().await;
         self.host.merge(change).await
     }
+    async fn close_change(&self, change: &ChangeRef) -> Result<(), Error> {
+        let _held = self.lock.lock().await;
+        self.host.close_change(change).await
+    }
     async fn comment(&self, change: &ChangeRef, body: &str) -> Result<(), Error> {
         let _held = self.lock.lock().await;
         self.host.comment(change, body).await

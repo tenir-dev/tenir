@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use adk_rust::prelude::*;
 use adk_rust::session::{CreateRequest, SessionService};
@@ -26,6 +27,9 @@ use tokio::sync::mpsc;
 use crate::{Error, Limits};
 
 const ANSWER: &str = include_str!("../prompts/answer.md");
+
+/// What the agent is told in its last turn, which offers no tool.
+const LAST_TURN: &str = "This is your last turn, and you may look no further. Answer now, from what you read, with one JSON document as asked. When the person asked for something, name it in `request`.";
 
 /// The longest answer kept, in characters.
 pub const MAX_ANSWER: usize = 6000;
@@ -46,7 +50,7 @@ pub trait Look: Send + Sync {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct Objects {
-    /// A kind such as Pod or Deployment, or its plural.
+    /// A kind such as CronJob, Job or Pod, or its plural.
     kind: String,
     /// The namespace; without it, the whole cluster.
     namespace: Option<String>,
@@ -133,7 +137,7 @@ fn tools(look: &Arc<dyn Look>, progress: &mpsc::Sender<String>) -> Vec<Arc<dyn T
         ),
         tool::<Objects>(
             "objects",
-            "Read-only. One object of the cluster, or the objects of a kind, in a namespace or in the whole cluster. Secrets are never shown.",
+            "Read-only. One object of the cluster, or the objects of a kind, in a namespace or in the whole cluster. A team's workloads run in its runs namespace, tenir-runs-<team>: each workload as a CronJob, and each of its runs as a Job; the runs tool reads a workload's runs with how each ended. Secrets are never shown.",
             look,
             progress,
             |a| {
@@ -216,7 +220,8 @@ pub async fn answer(
         .output_type::<Answer>()
         .output_max_retries(crate::adk::CORRECTIONS)
         .max_iterations(limits.turns)
-        .max_output_tokens(i32::try_from(limits.tokens).unwrap_or(i32::MAX));
+        .max_output_tokens(i32::try_from(limits.tokens).unwrap_or(i32::MAX))
+        .before_model_callback(last_turn(limits.turns));
     for tool in tools(&look, &progress) {
         builder = builder.tool(tool);
     }
@@ -276,6 +281,67 @@ pub async fn answer(
         })?
         .map_err(|e| failed(e.to_string()))?;
     checked(&text)
+}
+
+/// Makes the agent's last turn one without tools: the model then answers
+/// from what it read, where it would otherwise stop at its limit with no
+/// answer.
+fn last_turn(turns: u32) -> adk_rust::BeforeModelCallback {
+    let calls = Arc::new(AtomicU32::new(0));
+    Box::new(
+        move |_ctx: Arc<dyn adk_rust::CallbackContext>,
+              request: LlmRequest|
+              -> Pin<Box<dyn Future<Output = Result<BeforeModelResult>> + Send>> {
+            let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let request = if call >= turns {
+                without_tools(request)
+            } else {
+                request
+            };
+            Box::pin(async move { Ok(BeforeModelResult::Continue(request)) })
+        },
+    )
+}
+
+/// The request with no tool to call: every call of one and its answer, as
+/// text, so that no provider takes the conversation for one that still
+/// uses tools, and the last turn's instruction at its end.
+fn without_tools(mut request: LlmRequest) -> LlmRequest {
+    request.tools.clear();
+    for content in &mut request.contents {
+        let parts = std::mem::take(&mut content.parts);
+        let mut answered = false;
+        content.parts = parts
+            .into_iter()
+            .filter_map(|part| match part {
+                Part::Text { .. } => Some(part),
+                Part::FunctionCall { name, args, .. } => Some(Part::Text {
+                    text: format!("I asked {name} with {args}."),
+                }),
+                Part::FunctionResponse {
+                    function_response, ..
+                } => {
+                    answered = true;
+                    Some(Part::Text {
+                        text: format!(
+                            "{} answered: {}",
+                            function_response.name, function_response.response
+                        ),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        // A tool's answer is now the person's side of the conversation.
+        if answered || matches!(content.role.as_str(), "function" | "tool") {
+            content.role = "user".into();
+        }
+    }
+    request.contents.retain(|c| !c.parts.is_empty());
+    request
+        .contents
+        .push(Content::new("user").with_text(LAST_TURN));
+    request
 }
 
 /// The model's text as an answer: one JSON document of the answer's shape,
