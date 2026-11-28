@@ -184,18 +184,56 @@ async fn builds_the_worker_pool_and_ax_step_by_step() {
             _ => None,
         })
         .collect();
+    // The worker pool's end is in AX's first step: no pull request between
+    // the two components only says that the worker pool is done. AX's end
+    // has nothing after it, so it is a pull request of its own.
     assert_eq!(
         opened,
         [
             "Install tenir-workers v1.0.0: the pool step",
-            "Install tenir-workers v1.0.0: done",
             "Install ax 28c414720e32: the database step",
             "Install ax 28c414720e32: the server step",
             "Install ax 28c414720e32: done",
         ]
     );
+    // AX's first step, merged: its one commit holds the worker pool's entry.
+    let database = tenir_githost::repo::run(
+        keeper.host.repository(),
+        &[
+            "show",
+            "--name-only",
+            "--format=",
+            "tenir/install-ax-28c414720e32-database",
+        ],
+    )
+    .unwrap();
+    assert!(
+        database
+            .lines()
+            .any(|p| p == "changelog/lab/install-tenir-workers-v1-0-0.yaml"),
+        "{database}"
+    );
+    assert!(
+        keeper
+            .host
+            .find_change("tenir/install-tenir-workers-v1-0-0-done")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let record = main_record(&keeper.host).await;
     let lab = Name::new("lab").unwrap();
+    let workers = &record.changelog[&(
+        lab.clone(),
+        tenir_record::Id::new("install-tenir-workers-v1-0-0").unwrap(),
+    )];
+    assert_eq!(workers.outcome, Some(Outcome::Done));
+    assert!(
+        workers
+            .steps
+            .iter()
+            .all(|s| s.result == Some(StepResult::Passed) && !s.checks.is_empty())
+    );
     let platform = &record.platforms[&lab];
     for name in ["agent-substrate", "tenir-workers", "ax"] {
         let component = platform.component(name).unwrap_or_else(|| panic!("{name}"));
@@ -835,7 +873,8 @@ async fn a_branch_left_without_a_pull_request_does_not_stop_the_change() {
 }
 
 /// A later step that a person closed without a merge stays closed: Tenir
-/// does not push it again.
+/// does not push it again. Here it is AX's end, a pull request of its own
+/// since nothing starts after it.
 #[tokio::test]
 async fn a_later_step_a_person_closed_stays_closed() {
     use std::sync::Arc;
@@ -854,17 +893,22 @@ async fn a_later_step_a_person_closed_stays_closed() {
     };
     let host = LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate).unwrap();
     let keeper = keeper(host, None);
-    assert!(matches!(keeper.tick().await, Status::Opened { .. }));
+    for _ in 0..10 {
+        if matches!(keeper.tick().await, Status::Opened { title, .. } if title == "Install ax 28c414720e32: the server step")
+        {
+            break;
+        }
+    }
     assert!(matches!(keeper.tick().await, Status::Merged { .. }));
     passes.store(false, Ordering::SeqCst);
     let next = keeper.tick().await;
     assert!(
-        matches!(&next, Status::Opened { title, .. } if title == "Install tenir-workers v1.0.0: done"),
+        matches!(&next, Status::Opened { title, .. } if title == "Install ax 28c414720e32: done"),
         "{next:?}"
     );
     let done = keeper
         .host
-        .find_change("tenir/install-tenir-workers-v1-0-0-done")
+        .find_change("tenir/install-ax-28c414720e32-done")
         .await
         .unwrap()
         .expect("the later step");
@@ -872,13 +916,13 @@ async fn a_later_step_a_person_closed_stays_closed() {
     for _ in 0..3 {
         let status = keeper.tick().await;
         assert!(
-            matches!(&status, Status::Declined { title } if title == "Install tenir-workers v1.0.0: done"),
+            matches!(&status, Status::Declined { title } if title == "Install ax 28c414720e32: done"),
             "{status:?}"
         );
     }
     let again = keeper
         .host
-        .find_change("tenir/install-tenir-workers-v1-0-0-done")
+        .find_change("tenir/install-ax-28c414720e32-done")
         .await
         .unwrap()
         .unwrap();
@@ -1167,6 +1211,16 @@ async fn a_failed_step_that_leaves_the_platform_as_it_is_reaches_ops() {
             .values()
             .any(|d| d.cause.starts_with("check/ax/") && d.is_open()),
         "ops have the decision"
+    );
+    // Nor does it end with the next change: AX's removal is not done.
+    assert!(
+        record
+            .changelog
+            .iter()
+            .filter(|((_, id), _)| id.as_str().starts_with("remove-ax"))
+            .all(|(_, entry)| entry.outcome != Some(Outcome::Done)),
+        "{:#?}",
+        record.changelog.keys()
     );
 }
 
@@ -1465,4 +1519,203 @@ async fn an_approval_on_a_waiting_step_asks_the_gate_to_run_once() {
         "{merged:?}"
     );
     assert_eq!(runs().len(), 2);
+}
+
+/// The gate as `tenir verify` runs it, with the approvals given.
+fn judged() -> Box<GateFn> {
+    Box::new(|input| {
+        let asked = tenir_packs::gate::Asked {
+            actor: input.actor,
+            pushers: Some(input.pushers),
+            approvals: input.approvals,
+            now: now(),
+        };
+        match tenir_packs::gate::judge(
+            input.repository,
+            &input.base.0,
+            &input.head.0,
+            asked,
+            &Index::builtin().unwrap(),
+            &|_, _| Vec::new(),
+        ) {
+            Ok(report) if report.passed => Gate::Passed,
+            Ok(report) => Gate::Failed {
+                summary: report.to_text(),
+            },
+            Err(summary) => Gate::Failed { summary },
+        }
+    })
+}
+
+/// A build step by step on a cluster that runs Agent Substrate already,
+/// judged by the gate as `tenir verify` judges it, with ops approving what
+/// waits for them: no pull request between the worker pool and AX only says
+/// that the worker pool is done. The one that closes its entry, AX's first
+/// step, waits for ops for AX's install alone: the worker pool's end in it
+/// is Tenir's own note and changelog, as in a pull request of its own.
+#[tokio::test]
+async fn a_build_opens_no_pull_request_only_to_say_done_between_two_components() {
+    let dir = TempDir::new().unwrap();
+    let host = LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), judged()).unwrap();
+    let keeper = keeper(host, None);
+    let mut opened = Vec::new();
+    let mut approved = Vec::new();
+    for _ in 0..60 {
+        match keeper.tick().await {
+            Status::Opened { title, .. } => opened.push(title),
+            Status::Waiting {
+                change,
+                title,
+                gate,
+            } => {
+                let Gate::Failed { summary } = &gate else {
+                    panic!("{title}: {gate:?}");
+                };
+                assert!(summary.contains("approval from ops"), "{title}: {summary}");
+                if title == "Install ax 28c414720e32: the database step" {
+                    let step = open_change(&keeper.host, change).await;
+                    let base = keeper.host.head().await.unwrap();
+                    let report = tenir_packs::gate::judge(
+                        keeper.host.repository(),
+                        &base.0,
+                        &step.head.0,
+                        tenir_packs::gate::Asked {
+                            actor: "tenir[bot]",
+                            pushers: Some(&["tenir[bot]".to_owned()]),
+                            approvals: &[],
+                            now: now(),
+                        },
+                        &Index::builtin().unwrap(),
+                        &|_, _| Vec::new(),
+                    )
+                    .unwrap();
+                    let outcome = |change: &str| {
+                        report
+                            .verdicts
+                            .iter()
+                            .find(|v| v.change == change)
+                            .map(|v| v.outcome.clone())
+                            .unwrap_or_else(|| panic!("{change}: {}", report.to_text()))
+                    };
+                    assert!(matches!(
+                        outcome("component lab/tenir-workers noted: change"),
+                        tenir_charter::Outcome::Allowed { .. }
+                    ));
+                    assert!(matches!(
+                        outcome("changelog lab/install-tenir-workers-v1-0-0 grew"),
+                        tenir_charter::Outcome::Allowed { .. }
+                    ));
+                    for waiting in report
+                        .verdicts
+                        .iter()
+                        .filter(|v| matches!(v.outcome, tenir_charter::Outcome::Needs { .. }))
+                    {
+                        assert!(
+                            waiting.change.starts_with("component lab/ax "),
+                            "{}",
+                            report.to_text()
+                        );
+                    }
+                }
+                keeper
+                    .host
+                    .approve(&open_change(&keeper.host, change).await.change, "avery")
+                    .unwrap();
+                approved.push(title);
+            }
+            Status::Idle { .. } => break,
+            Status::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        opened,
+        [
+            "Install tenir-workers v1.0.0: the pool step",
+            "Install ax 28c414720e32: the database step",
+            "Install ax 28c414720e32: the server step",
+            "Install ax 28c414720e32: done",
+        ]
+    );
+    // AX's end needs nobody: it changes no class.
+    assert_eq!(
+        approved,
+        [
+            "Install tenir-workers v1.0.0: the pool step",
+            "Install ax 28c414720e32: the database step",
+            "Install ax 28c414720e32: the server step",
+        ]
+    );
+    let record = main_record(&keeper.host).await;
+    let lab = Name::new("lab").unwrap();
+    for name in ["tenir-workers", "ax"] {
+        assert!(
+            record.platforms[&lab]
+                .component(name)
+                .unwrap()
+                .change
+                .is_none()
+        );
+    }
+}
+
+/// A person who closes the pull request that ends one change and starts the
+/// next declines the next one alone: the end then goes in a pull request of
+/// its own, as before, and the next change is recorded as declined.
+#[tokio::test]
+async fn closing_the_pull_request_that_ends_a_change_declines_only_the_next() {
+    let dir = TempDir::new().unwrap();
+    // AX's files wait for a person; everything else passes.
+    let holds_ax: Box<GateFn> = Box::new(|input| {
+        if input
+            .paths
+            .iter()
+            .any(|p| p.starts_with("platform/lab/system/ax/"))
+        {
+            Gate::Pending
+        } else {
+            Gate::Passed
+        }
+    });
+    let host = LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), holds_ax).unwrap();
+    let keeper = keeper(host, None);
+    let mut first = None;
+    for _ in 0..20 {
+        if let Status::Waiting { change, title, .. } = keeper.tick().await {
+            assert_eq!(title, "Install ax 28c414720e32: the database step");
+            first = Some(change);
+            break;
+        }
+    }
+    let first = open_change(&keeper.host, first.expect("AX's first step waits")).await;
+    keeper.host.close(&first.change).unwrap();
+    let seen = until_settled(&keeper).await;
+    let opened: Vec<&str> = seen
+        .iter()
+        .filter_map(|s| match s {
+            Status::Opened { title, .. } => Some(title.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened, ["Install tenir-workers v1.0.0: done"], "{seen:#?}");
+    let record = main_record(&keeper.host).await;
+    let lab = Name::new("lab").unwrap();
+    let entry = |id: &str| &record.changelog[&(lab.clone(), tenir_record::Id::new(id).unwrap())];
+    assert_eq!(
+        entry("install-tenir-workers-v1-0-0").outcome,
+        Some(Outcome::Done)
+    );
+    assert_eq!(
+        entry("install-ax-28c414720e32").outcome,
+        Some(Outcome::Declined)
+    );
+    let platform = &record.platforms[&lab];
+    assert!(
+        platform
+            .component("tenir-workers")
+            .unwrap()
+            .change
+            .is_none()
+    );
+    assert!(platform.component("ax").is_none());
 }
