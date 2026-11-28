@@ -15,19 +15,59 @@ The keeper ticks every 30 seconds. One keeper acts at a time: it holds a Lease i
 5. Bring AX's gateways and workspaces to what `ax/` holds, and delete the tasks that killed runs left behind.
 6. Pick up new declarations, and move each trial and draft one step.
 7. If one of Tenir's pull requests on `platform.yaml` is open, merge it when the gate has passed, and otherwise wait. The tick ends there either way, except when a person has moved `main` past the pull request, as holding and releasing the platform does: the gate judges a pull request against `main` as it is, so the keeper builds it again on `main`'s head, by the steps below, and it waits for its approvals again. When the record no longer leads to that change of a component, the keeper closes the pull request instead, with a comment that says why, and goes on. Nobody declined the change, so the record holds no decline, and the keeper opens it again if the record leads to it again. Tenir's other pull requests, such as a workload's placement, wait for a person.
-8. If a component's change is under way, move it on by one step, unless a decision holds it back. While a decision holds it back, the keeper still proves workloads and makes the repairs and decisions that touch no platform file.
-9. Otherwise, start the next planned change of a component, unless a decision, a declined pull request or ops' answer holds it back. Before it installs a component, the keeper looks at the cluster: a component already there at the version the release pins is adopted, in a change recorded as done at once; anything else of the platform that it may not take over stops it.
+8. If the first build is under way, check its next step once Argo CD is past the step's wave; when every step has passed, or one has failed, open the pull request that ends the build, done or undone. If a component's change is under way, move it on by one step, unless a decision holds it back. While a decision holds it back, the keeper still proves workloads and makes the repairs and decisions that touch no platform file.
+9. Otherwise, on a cluster that holds nothing but what `tenir install` applied, open the first build: every component the plan installs, in one pull request, unless a decision or a declined build holds it back. Elsewhere, start the next planned change of a component, unless a decision, a declined pull request or ops' answer holds it back. Before it installs a component, the keeper looks at the cluster: a component already there at the version the release pins is adopted, in a change recorded as done at once, or built like the others in the first build; anything else of the platform that it may not take over stops it.
 10. With nothing to plan: move Tenir to a newer release if one exists, place accepted workloads, prove placed workloads that have no proof, switch to a proven new version, pause or resume workloads by their decisions, repair, and retire drafts whose time is up.
 
-The keeper has no state of its own. Which step is under way is in `platform.yaml`, what each step proved is in its changelog entry, and the open pull requests are on GitHub, so a keeper that restarts picks up where the last one stopped. A tick has two hours at most. Calls to GitHub, AX, registries and webhooks have time limits of their own; reads of the Kubernetes API have none, and `git` stops only when a transfer stalls. `/healthz` answers 503 once no tick has ended for two hours and two tick intervals.
+The keeper has no state of its own. Which step is under way is in `platform.yaml`, what each step proved is in its changelog entry, and the open pull requests are on GitHub, so a keeper that restarts picks up where the last one stopped. During the first build it holds what each step's checks found until the pull request that ends the build writes it; a keeper that restarts checks those steps again, each a read of the cluster. A tick has two hours at most. Calls to GitHub, AX, registries and webhooks have time limits of their own; reads of the Kubernetes API have none, and `git` stops only when a transfer stalls. `/healthz` answers 503 once no tick has ended for two hours and two tick intervals.
 
 ## How a change flows
 
-Every change follows the same path: a pull request, the gate, a merge, an apply, checks, and a changelog entry. Four cases show it.
+Every change follows the same path: a pull request, the gate, a merge, an apply, checks, and a changelog entry. Five cases show it.
 
-### A platform need
+### The first build
 
-The first accepted workload needs Agent Substrate, a worker pool and AX, and Argo CD unless the charter's `mustReuse` names the GitOps engine already there. The keeper also carries Tenir itself as a component. The keeper's planner compares what the charter and the accepted workloads need with `platform.yaml`, and plans each missing component as a change: its pack's steps, in order.
+The first accepted workload needs Agent Substrate, a worker pool and AX, and Argo CD unless the charter's `mustReuse` names the GitOps engine already there. The keeper also carries Tenir itself as a component. The keeper's planner compares what the charter and the accepted workloads need with `platform.yaml`. On a cluster that holds nothing but what `tenir install` applied, every missing component goes into one change, the first build.
+
+1. The keeper opens one pull request in its own name: "Build the platform on lab: 9 steps of 5 components". It changes `platform.yaml`, which lists every component without a change and names the build in `build`, with its changelog entry and the commit it began from. It adds every generated file of the platform, and the build's one changelog entry, with a step for each install step of each component. Its text lists each step with its class, its undo kind, what it applies and its checks, and the rights and the cost of the platform.
+2. The gate judges each step by its own class and undo kind, as it judges a component's change, and refuses a build on a cluster whose base holds more than Argo CD and Tenir as `tenir install` applied them. One approval from ops covers every step that asks for one.
+3. Once `tenir/verify` has passed, the keeper merges it.
+4. Argo CD applies the steps in their sync waves: Argo CD's own and Agent Substrate's installer access first, then Agent Substrate's install and access policy, then Tenir, the worker pool and AX. It applies a wave only once the earlier waves' objects are healthy. While the cluster is empty or being built, `tenir-system` tries a sync once, so a wave that fails stops the build.
+5. The keeper takes the steps in order. A step is applied once Argo CD lists each of its objects as synced at the head of `main` and is past the step's wave: its operation has applied an object of a later wave, or has ended in success with the application healthy. Then the keeper runs the step's checks, as it would for a component's change. Each step has 30 minutes from the later of the build's merge and the step before. A sync that Argo CD ends failed fails its step at once.
+6. When every step has passed, the keeper opens one more pull request, "Build the platform on lab: done", which writes every step's evidence into the build's entry, closes it `done` and removes `build`; from its merge on, `tenir-system` has Argo CD's retries again. When a step fails, that pull request undoes the build whole instead, as [below](#how-a-failed-step-is-undone).
+
+```mermaid
+sequenceDiagram
+  accTitle: The first build
+  accDescr: On a cluster that holds nothing but what tenir install applied, the keeper opens one pull request with every install step of every component. The gate judges each step by its own class, and an ops member approves once. The keeper merges once the gate has passed. Argo CD reads main and applies the steps in their sync waves. The keeper checks each step in turn once Argo CD is past its wave, and holds what each check found. When every step has passed, it opens the pull request that writes every step's evidence and ends the build.
+  autonumber
+  actor O as ops
+  participant K as keeper
+  participant R as record repository
+  participant G as gate
+  participant A as Argo CD
+  participant API as Kubernetes API
+  K->>R: open the build's pull request, with platform.yaml, every generated file and the build's entry
+  R->>G: run on the pull request
+  G->>R: tenir/verify, each step judged by its own class
+  O->>R: approve once
+  K->>G: run the gate again
+  G->>R: tenir/verify passed
+  K->>R: merge, once tenir/verify has passed
+  A->>R: read main
+  A->>API: apply system/, one wave after another
+  loop each step, in the build's order
+    K->>API: read the application tenir-system, until the step's wave is done
+    K->>API: run the step's checks
+  end
+  K->>R: open the pull request that writes every step's evidence and ends the build
+```
+
+A fresh platform is built this way: Argo CD when there is none, in two steps (Argo CD, then Tenir's projects and applications); Agent Substrate in three steps (the installer's account, the install through upstream's installer, and Agent Substrate's access policy); Tenir itself, in one step that puts the keeper's own objects into the record; the worker pool; and AX in two steps (its database, then its server, whose checks include a canary task that runs a command in a sandbox). Agent Substrate's access policy step is a `reach` change, since it names who may reach Agent Substrate's router; every other install step is a `platform-install`. The first workload's placement follows as a change of its own.
+
+### A change of a component
+
+Every change after the first build is a pull request for each step. A component that a built platform still needs, such as a newer release of one, is planned as a change: its pack's steps, in order.
 
 1. The keeper opens the first step as a pull request in its own name. It changes `platform.yaml` (the component and the step under way), the generated files the step renders, and the change's changelog entry.
 2. The gate judges it. A step whose class the charter gives `alone` passes; one whose class is `ask` waits for ops to approve; one whose class is `never` is refused; one whose undo kind is `none` always waits for ops.
@@ -40,7 +80,7 @@ An approval starts no run of the gate, so once ops approve, the keeper asks the 
 
 ```mermaid
 sequenceDiagram
-  accTitle: A platform need
+  accTitle: A change of a component
   accDescr: The keeper plans a missing component and opens its first step as a pull request on the record repository. The gate judges it and posts tenir/verify; when the step's class asks ops, an ops member approves, and the keeper asks the gate to run again. The keeper merges once the gate has passed. Argo CD reads main and applies system/. The keeper waits until Argo CD's application tenir-system is synced and healthy, at most 30 minutes after the pull request merged, runs the step's action and checks, records them in the changelog entry, and opens the next step, the next change's first step with this change's end in it, or the done pull request.
   autonumber
   actor O as ops
@@ -67,7 +107,7 @@ sequenceDiagram
   K->>R: record each check, then open the next step, the next change with this one's end, or the done pull request
 ```
 
-A component's end and the next component's first step are one pull request, so no pull request between two components only says that one is done. The keeper keeps an end apart only before an upgrade whose every step undoes by a revert, such as AX's: a failed step takes the cluster's tree back to the commit the upgrade began from, which must have the change before it done. A fresh platform is built this way, component by component in the order their packs need: Argo CD when there is none, in two steps (Argo CD, then Tenir's projects and applications); then Agent Substrate in three steps (the installer's account, the install through upstream's installer, and Agent Substrate's access policy); Tenir itself, in one step that puts the keeper's own objects into the record; the worker pool; and AX in two steps (its database, then its server, whose checks include a canary task that runs a command in a sandbox). Agent Substrate's access policy step is a `reach` change, since it names who may reach Agent Substrate's router; every other install step is a `platform-install`.
+A component's end and the next component's first step are one pull request, so no pull request between two components only says that one is done. The keeper keeps an end apart only before an upgrade whose every step undoes by a revert, such as AX's: a failed step takes the cluster's tree back to the commit the upgrade began from, which must have the change before it done.
 
 ### A declaration, until the card
 
@@ -217,6 +257,8 @@ A step fails when one of its checks fails, or when Argo CD has not reported it s
 | `revert` | In an install, it takes the component out of `platform.yaml`. In a removal, it would leave the component as it was; no removal step in this release's packs undoes by revert. In an upgrade whose steps all undo by revert, such as AX's, it brings the whole cluster tree back, file by file, to how it was committed at the commit the change began from. The gate accepts that revert only because the tree equals that commit's byte for byte, since a release renders only its own versions. In Tenir's own move, whose first step the running release renders, it puts the `tenir` component back as it was where the move began. A revert step in any other upgrade changes nothing in `platform.yaml`. |
 | `restore` | The release cannot render a restore, so the change stays where it is. |
 | `none` | Nothing can be undone, so the change stays where it is. |
+
+A failed step of the first build undoes the whole build instead, in one pull request: every component the platform did not hold where the build began comes out, Argo CD and Tenir stay as `tenir install` applied them, `build` goes, and the entry closes `undone`, with the steps that passed and their evidence, the failed one, and the others undone. The gate judges each component it takes out as a `platform-remove`, so ops approve it. Argo CD prunes the removed objects, the latest waves first. What Agent Substrate's installer made itself, such as its namespace, stays until the next try, whose install converges over it. The decision's options are to build the platform again, whole, or to leave the failed component out of the next build, with what needs it; for a step of Argo CD or Tenir, which cannot be left out, the second option builds nothing for now.
 
 In every case the keeper opens one decision for ops in the same pull request, with two options: try the step again, or leave the component out (or keep it at its version, or keep it installed). With a model key, an engine job may also propose a local patch, as a pull request for ops that Tenir never merges itself; it does not when a whole upgrade was reverted. Until ops answer, a change that stays where it is holds back the whole platform: the keeper still proves workloads and makes the repairs that touch no platform file, and nothing else. After a revert, the keeper plans nothing more for that component, and goes on with the others that are not built on it. Every other component is built on Argo CD, whose applications bring its objects to the cluster, and a pack is built on what its pin needs, as AX and the worker pool are on Agent Substrate: while a component still to install waits for ops, what is built on it waits too, and the keeper reports that component held back.
 
