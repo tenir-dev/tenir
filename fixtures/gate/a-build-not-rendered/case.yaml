@@ -1,0 +1,50 @@
+# The same build with one generated file that is not what its sources render
+# to. The gate cannot check Tenir's files, so each waits for ops, and the file
+# is an error, which fails the change whoever approves.
+base: empty
+author: tenir[bot]
+approvals: []
+passes: false
+errors: ["differs from what its sources render to"]
+expect:
+  - { change: changelog lab/build-lab-0-6-2 added, outcome: allowed, why: Tenir writes the changelog }
+  - { change: platform lab added, outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+  - { change: "platform lab opens its first build, build-lab-0-6-2", outcome: allowed, why: "a first build on an empty cluster: each of its steps is judged" }
+  - { change: component lab/agent-substrate installed at v1.0.0, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/agent-substrate at step installer-access of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/agent-substrate at step install of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/agent-substrate at step access-policy of its install, outcome: needs, from: [ops], class: reach, why: authority.reach is ask }
+  - { change: component lab/argo-cd installed at v3.6.1, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/argo-cd at step argo-cd of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/argo-cd at step applications of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/ax installed at 28c414720e32, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/ax at step database of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/ax at step server of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/tenir installed at v0.6.2, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/tenir at step keeper of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/tenir-workers installed at v1.0.0, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/tenir-workers at step pool of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: generated platform/lab/REBUILD.md added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/agent-substrate/access-policy.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/agent-substrate/installer-access.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/agent-substrate/keeper-access.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/argo-cd/applications.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/argo-cd/install.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/argo-cd/namespace.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/argo-cd/projects.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/ax/namespace.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/ax/network-policy.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/ax/postgres.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/ax/rbac.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/ax/server.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/tenir-workers/namespace.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/tenir-workers/trial-access.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/tenir-workers/workerpool.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/tenir/agent.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/tenir/console.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/tenir/engine.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/tenir/keeper.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/tenir/namespace.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/tenir/rbac.yaml added, outcome: needs, from: [ops] }
+  - { change: generated platform/lab/system/tenir/slack.yaml added, outcome: needs, from: [ops] }

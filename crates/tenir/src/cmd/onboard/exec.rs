@@ -5,6 +5,8 @@
 //! limit. A probe can run only the reads listed in [`Read`], so `discover`
 //! cannot change the machine through a program, not even by a mistake added
 //! later. A step runs the changes listed in [`Change`], and nothing else.
+//! A key that a program needs is the file itself on its standard input, so
+//! it never passes through Tenir.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,6 +33,11 @@ pub enum Read {
         kind: PathBuf,
         context: Option<String>,
         cluster: String,
+    },
+    /// `docker image inspect`: an image's labels, if Docker has it.
+    DockerImage {
+        context: Option<String>,
+        image: String,
     },
 }
 
@@ -103,6 +110,52 @@ pub enum Change {
     },
     /// The person's browser at an address: `open` on macOS, `xdg-open` elsewhere.
     Open { url: String },
+    /// `docker build` of an image from a build file on standard input, with
+    /// no context, and a label.
+    BuildImage {
+        context: Option<String>,
+        tag: String,
+        label: String,
+        dockerfile: String,
+    },
+    /// The group of Docker's socket, as a container sees it: `stat` in a
+    /// container that is removed once it ends.
+    SocketGroup {
+        context: Option<String>,
+        image: String,
+    },
+    /// `docker run -d` of the gate's runner: restarted with Docker, labelled
+    /// with its cluster, on the cluster's network, with Docker's socket and
+    /// its group, and its work folder at the same path inside and out.
+    StartRunner {
+        context: Option<String>,
+        name: String,
+        cluster: String,
+        network: String,
+        socket_group: u32,
+        work: PathBuf,
+        image: String,
+        script: String,
+    },
+    /// `gh secret set` of an environment's secret, from a file that is
+    /// `gh`'s standard input; `gh` seals it for the environment's key.
+    EnvironmentSecret {
+        repository: String,
+        environment: String,
+        name: String,
+        from: PathBuf,
+    },
+    /// `docker build` of an image from a folder that holds its build file.
+    BuildFolder {
+        context: Option<String>,
+        tag: String,
+        folder: PathBuf,
+    },
+    /// `docker push` of an image to its registry.
+    Push {
+        context: Option<String>,
+        tag: String,
+    },
 }
 
 /// One program to run: its name or path, its arguments, its environment
@@ -111,8 +164,34 @@ struct Invocation {
     program: PathBuf,
     args: Vec<String>,
     env: Vec<(String, String)>,
-    stdin: Option<String>,
+    stdin: Option<Input>,
 }
+
+/// What a program reads on its standard input.
+enum Input {
+    /// Text that Tenir writes to it.
+    Text(String),
+    /// A file, opened for the program, whose contents never pass through
+    /// Tenir.
+    File(PathBuf),
+}
+
+/// `gh`, with no prompt, and no check for a newer gh, which writes its own
+/// state.
+fn gh(args: Vec<String>) -> Invocation {
+    Invocation {
+        program: PathBuf::from("gh"),
+        args,
+        env: vec![
+            ("GH_PROMPT_DISABLED".to_owned(), "1".to_owned()),
+            ("GH_NO_UPDATE_NOTIFIER".to_owned(), "1".to_owned()),
+        ],
+        stdin: None,
+    }
+}
+
+/// Docker's socket, as the runner's container and the socket's group see it.
+const DOCKER_SOCKET: &str = "/var/run/docker.sock";
 
 fn words(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| (*w).to_owned()).collect()
@@ -148,16 +227,6 @@ fn kind(kind: &Path, context: &Option<String>, args: Vec<String>) -> Invocation 
 
 impl Read {
     fn invocation(&self) -> Invocation {
-        let gh = |args: Vec<String>| Invocation {
-            program: PathBuf::from("gh"),
-            args,
-            // No prompt, and no check for a newer gh, which writes its own state.
-            env: vec![
-                ("GH_PROMPT_DISABLED".to_owned(), "1".to_owned()),
-                ("GH_NO_UPDATE_NOTIFIER".to_owned(), "1".to_owned()),
-            ],
-            stdin: None,
-        };
         match self {
             Self::DockerContexts => {
                 docker(&None, words(&["context", "ls", "--format", "{{json .}}"]))
@@ -180,6 +249,16 @@ impl Read {
                 path,
                 context,
                 words(&["get", "nodes", "--name", cluster.as_str()]),
+            ),
+            Self::DockerImage { context, image } => docker(
+                context,
+                words(&[
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{json .Config.Labels}}",
+                    image.as_str(),
+                ]),
             ),
         }
     }
@@ -286,7 +365,7 @@ impl Change {
                         name.clone(),
                     ],
                 );
-                invocation.stdin = Some(contents.clone());
+                invocation.stdin = Some(Input::Text(contents.clone()));
                 invocation
             }
             Self::Connect {
@@ -328,6 +407,110 @@ impl Change {
                 env: Vec::new(),
                 stdin: None,
             },
+            Self::BuildImage {
+                context,
+                tag,
+                label,
+                dockerfile,
+            } => {
+                let mut invocation = docker(
+                    context,
+                    vec![
+                        "build".into(),
+                        "--tag".into(),
+                        tag.clone(),
+                        "--label".into(),
+                        label.clone(),
+                        "-".into(),
+                    ],
+                );
+                invocation.stdin = Some(Input::Text(dockerfile.clone()));
+                invocation
+            }
+            Self::SocketGroup { context, image } => docker(
+                context,
+                vec![
+                    "run".into(),
+                    "--rm".into(),
+                    "--volume".into(),
+                    format!("{DOCKER_SOCKET}:{DOCKER_SOCKET}"),
+                    "--entrypoint".into(),
+                    "stat".into(),
+                    image.clone(),
+                    "-c".into(),
+                    "%g".into(),
+                    DOCKER_SOCKET.into(),
+                ],
+            ),
+            Self::StartRunner {
+                context,
+                name,
+                cluster,
+                network,
+                socket_group,
+                work,
+                image,
+                script,
+            } => {
+                let work = work.display();
+                docker(
+                    context,
+                    vec![
+                        "run".into(),
+                        "-d".into(),
+                        "--name".into(),
+                        name.clone(),
+                        "--restart=unless-stopped".into(),
+                        "--label".into(),
+                        format!("{}={cluster}", super::kind::LABEL),
+                        "--network".into(),
+                        network.clone(),
+                        "--volume".into(),
+                        format!("{DOCKER_SOCKET}:{DOCKER_SOCKET}"),
+                        "--group-add".into(),
+                        socket_group.to_string(),
+                        "--volume".into(),
+                        format!("{work}:{work}"),
+                        "--entrypoint".into(),
+                        "sh".into(),
+                        image.clone(),
+                        "-c".into(),
+                        script.clone(),
+                    ],
+                )
+            }
+            Self::EnvironmentSecret {
+                repository,
+                environment,
+                name,
+                from,
+            } => {
+                let mut invocation = gh(words(&[
+                    "secret",
+                    "set",
+                    name.as_str(),
+                    "--repo",
+                    repository.as_str(),
+                    "--env",
+                    environment.as_str(),
+                ]));
+                invocation.stdin = Some(Input::File(from.clone()));
+                invocation
+            }
+            Self::BuildFolder {
+                context,
+                tag,
+                folder,
+            } => docker(
+                context,
+                vec![
+                    "build".into(),
+                    "--tag".into(),
+                    tag.clone(),
+                    folder.display().to_string(),
+                ],
+            ),
+            Self::Push { context, tag } => docker(context, words(&["push", tag.as_str()])),
         }
     }
 
@@ -429,15 +612,24 @@ pub async fn must(change: &Change, limit: Duration) -> anyhow::Result<Output> {
 async fn spawn(invocation: Invocation, limit: Duration) -> Result<Output, Error> {
     use tokio::io::AsyncWriteExt as _;
     let shown = shown(&invocation);
+    let stdin = match &invocation.stdin {
+        None => std::process::Stdio::null(),
+        Some(Input::Text(_)) => std::process::Stdio::piped(),
+        Some(Input::File(path)) => match std::fs::File::open(path) {
+            Ok(file) => std::process::Stdio::from(file),
+            Err(e) => {
+                return Err(Error::Failed {
+                    command: shown,
+                    reason: format!("{}: {e}", path.display()),
+                });
+            }
+        },
+    };
     let mut command = tokio::process::Command::new(&invocation.program);
     command
         .args(&invocation.args)
         .envs(invocation.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .stdin(if invocation.stdin.is_some() {
-            std::process::Stdio::piped()
-        } else {
-            std::process::Stdio::null()
-        })
+        .stdin(stdin)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -455,7 +647,7 @@ async fn spawn(invocation: Invocation, limit: Duration) -> Result<Output, Error>
             });
         }
     };
-    if let (Some(text), Some(mut stdin)) = (&invocation.stdin, child.stdin.take())
+    if let (Some(Input::Text(text)), Some(mut stdin)) = (&invocation.stdin, child.stdin.take())
         && let Err(e) = stdin.write_all(text.as_bytes()).await
     {
         return Err(Error::Failed {
@@ -504,6 +696,10 @@ mod tests {
                 context: Some("rancher-desktop".into()),
                 cluster: "tenir".into(),
             },
+            Read::DockerImage {
+                context: None,
+                image: "tenir-onboard-runner:2.338.2-gh2.105.0".into(),
+            },
         ];
         let lines: Vec<String> = reads.iter().map(Read::shown).collect();
         assert_eq!(
@@ -517,7 +713,84 @@ mod tests {
                 "gh auth token --hostname github.com",
                 "kind version",
                 "DOCKER_CONTEXT=rancher-desktop kind-v0.33.0 get nodes --name tenir",
+                "docker image inspect tenir-onboard-runner:2.338.2-gh2.105.0",
             ]
+        );
+    }
+
+    #[test]
+    fn the_runner_s_the_sample_s_and_the_secret_s_changes_are_those_made_by_hand() {
+        let context = Some("rancher-desktop".to_owned());
+        let changes = [
+            Change::BuildImage {
+                context: context.clone(),
+                tag: "tenir-onboard-runner:1".into(),
+                label: "dev.tenir.onboard.dockerfile=abc".into(),
+                dockerfile: "FROM scratch\n".into(),
+            },
+            Change::SocketGroup {
+                context: None,
+                image: "tenir-onboard-runner:1".into(),
+            },
+            Change::StartRunner {
+                context: None,
+                name: "tenir-lab-runner".into(),
+                cluster: "lab".into(),
+                network: "lab".into(),
+                socket_group: 102,
+                work: PathBuf::from("/Users/a/.config/tenir/onboard/lab/runner"),
+                image: "tenir-onboard-runner:1".into(),
+                script: "exec ./run.sh".into(),
+            },
+            Change::BuildFolder {
+                context: context.clone(),
+                tag: "localhost:5001/lab/echo:1.0".into(),
+                folder: PathBuf::from("/Users/a/.config/tenir/onboard/lab/echo"),
+            },
+            Change::Push {
+                context: None,
+                tag: "localhost:5001/lab/echo:1.0".into(),
+            },
+            Change::EnvironmentSecret {
+                repository: "alice/tenir-record".into(),
+                environment: "tenir-verify".into(),
+                name: "TENIR_VERIFY_PRIVATE_KEY".into(),
+                from: PathBuf::from("/k/tenir-verify-alice.private-key.pem"),
+            },
+        ];
+        let lines: Vec<String> = changes.iter().map(Change::shown).collect();
+        assert_eq!(
+            lines,
+            [
+                "docker --context rancher-desktop build --tag tenir-onboard-runner:1 --label dev.tenir.onboard.dockerfile=abc -",
+                "docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock --entrypoint stat tenir-onboard-runner:1 -c %g /var/run/docker.sock",
+                "docker run -d --name tenir-lab-runner --restart=unless-stopped --label dev.tenir.onboard.cluster=lab --network lab --volume /var/run/docker.sock:/var/run/docker.sock --group-add 102 --volume /Users/a/.config/tenir/onboard/lab/runner:/Users/a/.config/tenir/onboard/lab/runner --entrypoint sh tenir-onboard-runner:1 -c exec ./run.sh",
+                "docker --context rancher-desktop build --tag localhost:5001/lab/echo:1.0 /Users/a/.config/tenir/onboard/lab/echo",
+                "docker push localhost:5001/lab/echo:1.0",
+                "gh secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record --env tenir-verify",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_on_standard_input_reaches_the_program_and_a_missing_one_is_said() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file = dir.path().join("in");
+        std::fs::write(&file, "the file's own words\n").expect("file");
+        let read = |path: PathBuf| Invocation {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "read -r line; printf '%s' \"$line\"".into()],
+            env: Vec::new(),
+            stdin: Some(Input::File(path)),
+        };
+        let output = spawn(read(file), Duration::from_secs(10))
+            .await
+            .expect("ran");
+        assert_eq!(output.stdout, "the file's own words");
+        let missing = spawn(read(dir.path().join("none")), Duration::from_secs(10)).await;
+        assert!(
+            matches!(&missing, Err(Error::Failed { reason, .. }) if reason.contains("none")),
+            "{missing:?}"
         );
     }
 

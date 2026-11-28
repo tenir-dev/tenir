@@ -4,6 +4,7 @@ apiVersion: ate.dev/v1
 kind: WorkerPool
 metadata:
   annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
     argocd.argoproj.io/sync-wave: "100"
   name: tenir-workers
   namespace: tenir-workers

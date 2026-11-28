@@ -1,0 +1,11 @@
+# expect: build.from | must be a full commit id
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.1.0
+build: { entry: build-lab-0-1-0, from: main }
+components:
+  - name: argo-cd
+    pack: argo-cd
+    version: v3.2.1
+    reason: The cluster has no GitOps engine.

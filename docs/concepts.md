@@ -322,6 +322,8 @@ A **local patch** is a JSON Patch on one generated object, in `platform/<cluster
 
 A **change** is anything Tenir does to the platform, carried by one or more pull requests in its own name. Installing, upgrading or removing a component is a change made of **steps**, one pull request each. After a step merges, Tenir waits for the GitOps engine to apply it, runs the step's checks, records their evidence, and only then opens the next step.
 
+The **first build** is the one change that is not a pull request per step. On a cluster that holds nothing but what `tenir install` applied, Tenir builds the whole platform in one pull request, with every install step of every component, and `platform.yaml` names the build in `build` while it is under way. The gate judges each of its steps by its own class, and it lets a build open only on such an empty cluster. Once the pull request merges, Argo CD applies the steps in their sync waves, and Tenir checks each in turn once Argo CD is past its wave, as it checks a step today. One more pull request ends the build, done or undone whole, and writes every step's evidence into the build's one changelog entry. A failure undoes the whole build: every component it added comes out, Argo CD and Tenir stay, and ops decide whether to try again. Every change after the first build is a pull request per step.
+
 Each change and each step has a class, from the [authority](#authority) table, and an **undo kind**, which says how it is undone and so who may let Tenir make it alone:
 
 | Undo kind | Meaning | Who may let Tenir make it alone |

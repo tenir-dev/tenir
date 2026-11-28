@@ -20,6 +20,16 @@
 //!     pin: { version: 68877621f9e2, until: 2027-01-31 }   # copied from the charter
 //!     change: { phase: upgrade, target: 1a2b3c4d5e6f, step: server, entry: 20261201t090000-upgrade-ax }
 //! ```
+//!
+//! While the first build of an empty cluster is under way, one change carries
+//! every step of every component, and `build` says so instead of a
+//! component's `change`:
+//!
+//! ```yaml
+//! build:
+//!   entry: build-lab-0-7-0                           # the build's changelog entry
+//!   from: 06da3b73fc9aacf144a061f1c9beb110949f1814   # main's head when the build opened
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +50,11 @@ pub struct Platform {
     pub cluster: Name,
     /// The Tenir release whose packs the platform follows.
     pub release: String,
+    /// Set while the first build of an empty cluster is under way, from the
+    /// pull request that opens it to the one that ends it, done or undone.
+    /// Its components are in the build's order, and none carries `change`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<Build>,
     #[serde(default)]
     pub components: Vec<Component>,
     /// The workloads whose objects are on the platform, each as it was last
@@ -88,6 +103,20 @@ pub struct Placed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum PlatformKind {
     Platform,
+}
+
+/// The first build of an empty cluster, under way: every install step of
+/// every component in one change, judged once and checked step by step after
+/// it merges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    /// The build's changelog entry, which holds all its steps.
+    pub entry: Id,
+    /// The record's revision when the build opened, as a full commit id. An
+    /// undo takes out every component that the platform there does not hold,
+    /// so it never changes while the build is under way.
+    pub from: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -205,6 +234,30 @@ impl Validate for Platform {
                 "release",
                 format!("{:?} is not a Tenir release such as 0.1.0", self.release),
             );
+        }
+        if let Some(build) = &self.build {
+            if !is_commit_id(&build.from) {
+                errors.push(
+                    "build.from",
+                    "must be a full commit id, the one the build began from",
+                );
+            }
+            // A build's steps are the build's: no step of another change
+            // hides in it, and the placement stays a change of its own.
+            for (i, c) in self.components.iter().enumerate() {
+                if c.change.is_some() {
+                    errors.push(
+                        format!("components[{i}].change"),
+                        "no component carries a change while a build is under way",
+                    );
+                }
+            }
+            if !self.workloads.is_empty() {
+                errors.push(
+                    "workloads",
+                    "nothing is placed while a build is under way: a placement is a change of its own",
+                );
+            }
         }
         let mut names = BTreeSet::new();
         for (i, c) in self.components.iter().enumerate() {

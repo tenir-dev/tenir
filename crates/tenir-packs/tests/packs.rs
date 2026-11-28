@@ -1300,3 +1300,143 @@ fn ax_reads_the_secrets_of_its_namespace_and_of_the_runs_namespaces_only() {
         "{bound:?}"
     );
 }
+
+/// A record tree of `fixtures/records/trees/`, with `edit` applied to the
+/// text of its platform file, rendered for `lab`.
+fn tree_rendered(tree: &str, edit: &dyn Fn(&str) -> String) -> Generated {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees");
+    let (record, errors) = Snapshot::from_dir(&root.join(tree)).expect("readable");
+    assert!(errors.is_empty(), "{tree}: {errors:#?}");
+    let mut files = record.files.clone();
+    let platform = files
+        .get_mut("platform/lab/platform.yaml")
+        .expect("a platform");
+    *platform = edit(std::str::from_utf8(platform).unwrap()).into_bytes();
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{tree}: {errors:#?}");
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd)
+        .unwrap_or_else(|e| panic!("{tree}: {e:#?}"))
+}
+
+/// Each generated file's wave, lowest first, and every object that carries
+/// sync options.
+fn waves(tree: &Generated) -> String {
+    let mut files = Vec::new();
+    let mut options = Vec::new();
+    for (path, bytes) in &tree.files {
+        if !matches!(path, RecordPath::Generated { .. }) {
+            continue;
+        }
+        let objects: Vec<Value> =
+            serde_saphyr::from_multiple(std::str::from_utf8(bytes).unwrap()).unwrap();
+        let objects: Vec<&Value> = objects.iter().filter(|o| !o.is_null()).collect();
+        // Such as Tenir's Slack files, with Slack off.
+        if objects.is_empty() {
+            files.push((u32::MAX, format!("  - {path}, no object")));
+            continue;
+        }
+        let annotation = |o: &Value, key: &str| -> Option<String> {
+            o["metadata"]["annotations"][key]
+                .as_str()
+                .map(str::to_owned)
+        };
+        let wave: u32 = annotation(objects[0], "argocd.argoproj.io/sync-wave")
+            .expect("a wave")
+            .parse()
+            .unwrap();
+        assert!(
+            objects
+                .iter()
+                .all(|o| annotation(o, "argocd.argoproj.io/sync-wave") == Some(wave.to_string())),
+            "{path}: one wave for the file"
+        );
+        files.push((wave, format!("{wave:>3} {path}")));
+        for o in &objects {
+            if let Some(set) = annotation(o, "argocd.argoproj.io/sync-options") {
+                options.push(format!(
+                    "{}/{}: {set}",
+                    o["kind"].as_str().unwrap(),
+                    o["metadata"]["name"].as_str().unwrap()
+                ));
+            }
+        }
+    }
+    files.sort();
+    let files: Vec<String> = files.into_iter().map(|(_, line)| line).collect();
+    format!(
+        "{}\n\nsync options:\n{}\n",
+        files.join("\n"),
+        options.join("\n")
+    )
+}
+
+/// `tenir-system`'s retry, as the platform's render of Argo CD's
+/// applications sets it.
+fn retry(tree: &Generated) -> Option<Value> {
+    objects(tree, "platform/lab/system/argo-cd/applications.yaml")
+        .into_iter()
+        .find(|o| o["metadata"]["name"] == "tenir-system")
+        .expect("tenir-system")["spec"]["syncPolicy"]
+        .get("retry")
+        .cloned()
+}
+
+/// A first build applies the whole platform in one sync, in this order:
+/// Agent Substrate's steps first, then Tenir's, the worker pool's and AX's.
+/// Only the `WorkerPool`, whose definition Agent Substrate's installer Job
+/// makes, skips the dry run while its definition is missing. `tenir-system`
+/// is tried once while the build is under way.
+#[test]
+fn a_first_build_s_waves() {
+    let building = tree_rendered("building", &str::to_owned);
+    insta::assert_snapshot!(waves(&building));
+    assert_eq!(retry(&building), Some(serde_json::json!({ "limit": 0 })));
+}
+
+/// The build ends: the platform is built, and `tenir-system` has Argo CD's
+/// own retries again. That is the one generated file the end changes.
+#[test]
+fn a_built_platform_has_argo_cd_s_retries_again() {
+    let building = tree_rendered("building", &str::to_owned);
+    let done = tree_rendered("building", &|text: &str| {
+        let (head, rest) = text.split_once("build:\n").unwrap();
+        let (_, components) = rest.split_once("components:\n").unwrap();
+        format!("{head}components:\n{components}")
+    });
+    assert_eq!(retry(&done), None);
+    let changed: Vec<String> = done
+        .files
+        .iter()
+        .filter(|(path, bytes)| building.files.get(*path) != Some(*bytes))
+        .map(|(path, _)| path.to_string())
+        .collect();
+    assert_eq!(changed, ["platform/lab/system/argo-cd/applications.yaml"]);
+}
+
+/// Without Agent Substrate on the platform, Tenir's keeper comes first, and
+/// the platform being empty, `tenir-system` is still tried once: after an
+/// undo, the next build is.
+#[test]
+fn without_agent_substrate_tenir_comes_first() {
+    let undone = tree_rendered("building", &|text: &str| {
+        let platform: Value = serde_saphyr::from_str(text).unwrap();
+        let mut platform = platform.as_object().unwrap().clone();
+        platform.remove("build");
+        let components: Vec<Value> = platform["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["pack"] == "argo-cd" || c["pack"] == "tenir")
+            .cloned()
+            .collect();
+        platform.insert("components".into(), Value::Array(components));
+        serde_saphyr::to_string(&Value::Object(platform)).unwrap()
+    });
+    let keeper = objects(&undone, "platform/lab/system/tenir/keeper.yaml");
+    assert_eq!(
+        keeper[0]["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"],
+        "0"
+    );
+    assert_eq!(retry(&undone), Some(serde_json::json!({ "limit": 0 })));
+}

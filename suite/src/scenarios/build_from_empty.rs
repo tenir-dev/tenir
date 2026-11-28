@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! From an approved charter and one accepted workload, with Tenir
-//! installed, merged pull requests alone build the platform (Argo CD, Agent
-//! Substrate, the worker pool and AX) and end in a passing canary task, with
-//! every step's evidence in the changelog. Afterwards every platform check
-//! passes, and deleting AX's server fails the check that looks at it, until
-//! Argo CD puts it back.
+//! installed, two merged pull requests build the platform (Argo CD, Agent
+//! Substrate, the worker pool and AX): the first build, which ops approve
+//! once, and its end. It ends in a passing canary task, with every step's
+//! evidence in the build's one changelog entry. Afterwards every platform
+//! check passes, and deleting AX's server fails the check that looks at it,
+//! until Argo CD puts it back.
 
 use std::time::Duration;
 
@@ -30,45 +31,60 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         println!("  decision {id}: {}", decision.question);
     }
     let platform = &built.platforms[&lab()];
+    ensure!(platform.build.is_none(), "the build is still under way");
     for name in BUILD {
         let component = platform
             .component(name)
             .with_context(|| format!("{name} is not in platform.yaml"))?;
         ensure!(component.change.is_none(), "{name} is still under change");
     }
+    let packs = common::packs()?;
+    let steps: usize = BUILD
+        .iter()
+        .filter_map(|name| platform.component(name))
+        .filter_map(|c| packs.get(c.pack.as_str()))
+        .map(|pack| pack.steps.install.len())
+        .sum();
+    let title = format!(
+        "Build the platform on lab: {steps} steps of {} components",
+        BUILD.len()
+    );
+    ensure!(
+        opened == [title.as_str(), "Build the platform on lab: done"],
+        "{opened:#?}"
+    );
+    // One changelog entry: the build, every step passed with its evidence,
+    // Argo CD's application first.
     let entries: Vec<_> = built
         .changelog
         .iter()
         .filter(|((c, _), _)| c == &lab())
         .collect();
+    ensure!(entries.len() == 1, "{} changelog entries", entries.len());
+    let ((_, id), entry) = entries[0];
+    ensure!(id.as_str().starts_with("build-lab-"), "{id}");
     ensure!(
-        entries.len() == BUILD.len(),
-        "{} changelog entries",
-        entries.len()
+        entry.outcome == Some(Outcome::Done),
+        "{id}: {:?}",
+        entry.outcome
     );
-    for ((_, id), entry) in &entries {
+    ensure!(entry.steps.len() == steps, "{} steps", entry.steps.len());
+    for step in &entry.steps {
         ensure!(
-            entry.outcome == Some(Outcome::Done),
-            "{id}: {:?}",
-            entry.outcome
+            step.result == Some(StepResult::Passed)
+                && step.checks.first().is_some_and(|c| c.name == "applied"),
+            "{id}/{}: {:?} with {} checks",
+            step.id,
+            step.result,
+            step.checks.len()
         );
-        for step in &entry.steps {
-            ensure!(
-                step.result == Some(StepResult::Passed) && !step.checks.is_empty(),
-                "{id}/{}: {:?} with {} checks",
-                step.id,
-                step.result,
-                step.checks.len()
-            );
-            println!("  {id}/{}: passed", step.id);
-            for check in &step.checks {
-                println!("    {}: {}", check.name, check.evidence);
-            }
+        println!("  {id}/{}: passed", step.id);
+        for check in &step.checks {
+            println!("    {}: {}", check.name, check.evidence);
         }
     }
 
     // Every platform check, the canary task among them.
-    let packs = common::packs()?;
     let row = keeper.checker.platform(&built, &lab(), &packs).await;
     for check in &row {
         println!("  {}: {:?}: {}", check.name, check.result, check.evidence);
@@ -124,6 +140,6 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     )
     .await?;
     println!("  ax/server: {:?}: {}", back.result, back.evidence);
-    // Ops approve each step of the build and nothing else.
+    // Ops approve the build and nothing else.
     crate::keeper::waited_for_ops(&super::common::a_build_step_for_ops)
 }

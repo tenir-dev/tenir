@@ -59,6 +59,10 @@ pub enum Subject {
     PlatformNote {
         cluster: Name,
     },
+    /// A first build opening or ending in `platform.yaml`.
+    Build {
+        cluster: Name,
+    },
     Generated {
         cluster: Name,
     },
@@ -172,6 +176,13 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 ),
                 Change::PlatformAdded { cluster } | Change::ComponentNoted { cluster, .. } => (
                     Subject::PlatformNote {
+                        cluster: cluster.clone(),
+                    },
+                    None,
+                    None,
+                ),
+                Change::BuildOpened { cluster, .. } | Change::BuildEnded { cluster, .. } => (
+                    Subject::Build {
                         cluster: cluster.clone(),
                     },
                     None,

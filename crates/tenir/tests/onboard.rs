@@ -100,10 +100,12 @@ impl Machine {
         } else {
             "printf 'no oauth token found for github.com\\n' >&2; exit 1".to_owned()
         };
+        // What `gh secret set` reads on its standard input, kept.
+        let secret = quoted(&self.path("gh-secret").display().to_string());
         self.script(
             "gh",
             &format!(
-                "case \"$1\" in\n  --version) printf 'gh version 2.105.0 (stand-in)\\n'; exit 0 ;;\n  auth) {token} ;;\nesac\nexit 2\n"
+                "case \"$1\" in\n  --version) printf 'gh version 2.105.0 (stand-in)\\n'; exit 0 ;;\n  auth) {token} ;;\n  secret) while IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\"; done > {secret}; exit 0 ;;\nesac\nexit 2\n"
             ),
         );
     }
@@ -492,6 +494,7 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
             "context",
             "sample",
             "build",
+            "placement",
             "kept",
         ]
     );
@@ -500,10 +503,9 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     assert!(
         steps.iter().all(|s| (s["by"] == "choose"
             || s["by"] == "click"
-            || s["id"] == "kind-cluster"
-            || s["id"] == "record")
+            || !["images", "install", "context"].contains(&s["id"].as_str().unwrap_or_default()))
             == (s["built"] == true)),
-        "the choices, the clicks, the kind cluster and the record are built, and nothing else yet"
+        "every step is built but the images, the install and the context"
     );
     assert_eq!(report["plan"]["chosen"]["owner"], "alice");
     assert_eq!(report["plan"]["chosen"]["repository"], "tenir-record");
@@ -553,7 +555,7 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     );
     assert_eq!(report["plan"]["steps"][0]["id"], "kind-cluster");
     assert_eq!(report["plan"]["steps"][0]["number"], 5);
-    assert_eq!(report["plan"]["steps"].as_array().expect("steps").len(), 14);
+    assert_eq!(report["plan"]["steps"].as_array().expect("steps").len(), 15);
     // And a run goes on from there, doing nothing again.
     let output = machine.tenir(&["onboard", "--json", "--api", &api], None);
     let ran = parsed(&output);
@@ -572,9 +574,9 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     assert_eq!(state["chosen"]["team"], "search");
     let output = machine.tenir(&["onboard", "--api", &api], None);
     let text = stdout(&output);
-    assert!(text.contains("4 of 18 steps done"), "{text}");
+    assert!(text.contains("4 of 19 steps done"), "{text}");
     assert!(
-        text.contains("Step 5 of 18, kind-cluster (by tenir): Create the kind cluster tenir"),
+        text.contains("Step 5 of 19, kind-cluster (by tenir): Create the kind cluster tenir"),
         "{text}"
     );
     assert!(
@@ -598,6 +600,11 @@ const REGISTRY_IMAGE: &str =
     "registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c";
 const NODE_IMAGE: &str =
     "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5";
+const RUNNER_IMAGE: &str = "tenir-onboard-runner:2.338.2-gh2.105.0";
+/// The runner's container, as `docker ps` lists it once started.
+const RUNNER_CONTAINER: &str = r#"{"Image":"tenir-onboard-runner:2.338.2-gh2.105.0","Labels":"dev.tenir.onboard.cluster=tenir","Names":"tenir-tenir-runner","Networks":"tenir","Ports":"","State":"running"}"#;
+/// A container of the runner's name that onboarding did not make.
+const FOREIGN_CONTAINER: &str = r#"{"Image":"ghcr.io/actions/actions-runner:2.338.2","Labels":"","Names":"tenir-tenir-runner","Networks":"bridge","Ports":"","State":"running"}"#;
 
 impl KindMachine {
     fn new(cluster: &MockServer, port: u16) -> Self {
@@ -622,16 +629,46 @@ case "$1" in
       printf '%s\n' "${line%%NETS*}$nets${line#*NETS}"
     fi
     if [ -f "$D/cluster" ] && [ ! -f "$D/deleted" ]; then printf '%s\n' @NODE@; fi
+    if [ -f "$D/runner" ] && [ ! -f "$D/runner-removed" ]; then printf '%s\n' @RUNNER@; fi
+    if [ -f "$D/foreign-runner" ]; then printf '%s\n' @FOREIGN@; fi
     exit 0 ;;
-  run) : > "$D/registry"; printf 'f00d\n'; exit 0 ;;
+  image)
+    if [ -f "$D/image" ]; then while IFS= read -r line; do printf '%s\n' "$line"; done < "$D/image"; exit 0; fi
+    printf 'Error response from daemon: No such image\n' >&2; exit 1 ;;
+  build)
+    last=; for word in "$@"; do last=$word; done
+    if [ -d "$last" ]; then
+      while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$last/Dockerfile" > "$D/echo-Dockerfile"
+      while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$last/agent" > "$D/echo-agent"
+      if [ -x "$last/agent" ]; then : > "$D/echo-agent-runnable"; fi
+      printf '%s\n' "$*" > "$D/echo-build"
+      exit 0
+    fi
+    label=; take=
+    for word in "$@"; do
+      if [ "$take" = 1 ]; then label=$word; take=; fi
+      if [ "$word" = --label ]; then take=1; fi
+    done
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done > "$D/dockerfile"
+    printf '{"%s":"%s"}\n' "${label%%=*}" "${label#*=}" > "$D/image"
+    exit 0 ;;
+  run)
+    case " $* " in
+      *" --rm "*) printf '102\n'; exit 0 ;;
+      *" --name tenir-tenir-runner "*) : > "$D/runner"; printf 'c0de\n'; exit 0 ;;
+    esac
+    : > "$D/registry"; printf 'f00d\n'; exit 0 ;;
   exec)
     if [ "$2" = "-i" ]; then while IFS= read -r line; do printf '%s\n' "$line" >> "$D/hosts.toml"; done; fi
     exit 0 ;;
   network)
     if [ "$2" = "connect" ]; then : > "$D/connected"; else : > "$D/network-removed"; fi
     exit 0 ;;
-  rm) : > "$D/registry-removed"; exit 0 ;;
+  rm)
+    if [ "$3" = tenir-tenir-runner ]; then : > "$D/runner-removed"; else : > "$D/registry-removed"; fi
+    exit 0 ;;
   start) exit 0 ;;
+  push) printf '%s\n' "$2" >> "$D/pushed"; exit 0 ;;
 esac
 exit 2
 "#
@@ -639,7 +676,9 @@ exit 2
         .replace("@CONTEXTS@", &quoted(ONE_CONTEXT))
         .replace("@INFO@", &quoted(ENOUGH))
         .replace("@REGISTRY@", &quoted(&registry))
-        .replace("@NODE@", &quoted(node));
+        .replace("@NODE@", &quoted(node))
+        .replace("@RUNNER@", &quoted(RUNNER_CONTAINER))
+        .replace("@FOREIGN@", &quoted(FOREIGN_CONTAINER));
         machine.script("docker", &docker);
         let config = json!({
             "apiVersion": "v1", "kind": "Config",
@@ -655,7 +694,10 @@ case "$1" in
   version) printf 'kind v0.33.0 go1.26.7 test/arch\n'; exit 0 ;;
   create) : > "$D/cluster"; printf '%s\n' @CONFIG@ > "$KUBECONFIG"; exit 0 ;;
   get) printf 'tenir-control-plane\n'; exit 0 ;;
-  delete) : > "$D/deleted"; exit 0 ;;
+  delete)
+    : > "$D/deleted"
+    if [ -f "$D/runner-removed" ]; then : > "$D/runner-first"; fi
+    exit 0 ;;
 esac
 exit 2
 "#
@@ -1297,6 +1339,11 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
         "{charter}"
     );
     assert!(charter.contains("bot: tenir-alice[bot]"));
+    assert_eq!(
+        mode(&host.machine.path("tenir/onboard/tenir")),
+        0o700,
+        "the keys' folder, where the report is kept, is the person's alone"
+    );
 
     let state = host.state();
     assert_eq!(
@@ -1511,6 +1558,10 @@ impl Clicks {
             state_after_the_record().to_string(),
         )
         .expect("state");
+        // The keys' folder as a step before may leave it, open to others.
+        let keys = machine.path("tenir/onboard/tenir");
+        std::fs::create_dir_all(&keys).expect("keys' folder");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let uri = github.uri();
         let mut child = Command::new(env!("CARGO_BIN_EXE_tenir"))
             .args([
@@ -1919,6 +1970,11 @@ async fn four_clicks_make_and_install_both_apps_with_nothing_copied() {
         }
     }
     assert_eq!(
+        mode(&machine.path("tenir/onboard/tenir").display().to_string()),
+        0o700,
+        "the keys' folder is the person's alone"
+    );
+    assert_eq!(
         state["done"]["tenir-install"]["note"],
         "installation 186604298 on alice/tenir-record alone; signed in as alice; both apps have the gate guide's permissions"
     );
@@ -1941,4 +1997,1806 @@ async fn four_clicks_make_and_install_both_apps_with_nothing_copied() {
     for secret in &planted.secrets {
         assert!(!printed.contains(secret.as_str()), "printed: {printed}");
     }
+}
+
+/// The registration token the stand-in of GitHub gives, to look for.
+const REGISTRATION: &str = "AABF3JGZDX3P5PMEXLND6TS6FCWO6";
+
+/// What the stand-in of GitHub gets wrong for the runner and the gate.
+#[derive(Clone, Copy, Default)]
+struct GateWrong {
+    /// The record repository is public.
+    public: bool,
+    /// The check `tenir/verify` comes from another app.
+    other_app: bool,
+    /// The gate's workflow run fails before it posts the check.
+    run_failed: bool,
+}
+
+async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
+    use base64::Engine as _;
+    let server = github().await;
+    let repo = "/repos/alice/tenir-record";
+    let answer = |status: u16, body: Value| ResponseTemplate::new(status).set_body_json(body);
+    // GitHub's contents API breaks its base64 into lines.
+    let readme = base64::engine::general_purpose::STANDARD.encode("# tenir-record\n");
+    let readme = format!("{}\n{}", &readme[..8], &readme[8..]);
+    let from = if wrong.other_app {
+        json!({ "id": 15_368, "slug": "github-actions" })
+    } else {
+        json!({ "id": 5_957_373, "slug": "tenir-verify-alice" })
+    };
+    let policies = format!("{repo}/environments/tenir-verify/deployment-branch-policies");
+    let mounts = [
+        (
+            "GET",
+            repo.to_owned(),
+            answer(
+                200,
+                json!({ "id": 99, "private": !wrong.public, "default_branch": "main" }),
+            ),
+        ),
+        (
+            "GET",
+            format!("{repo}/rules/branches/main"),
+            answer(200, json!([])),
+        ),
+        (
+            "GET",
+            "/users/alice".to_owned(),
+            answer(200, json!({ "login": "alice", "id": 7, "type": "User" })),
+        ),
+        (
+            "POST",
+            format!("{repo}/actions/runners/registration-token"),
+            answer(
+                201,
+                json!({ "token": REGISTRATION, "expires_at": "2026-11-28T01:00:00Z" }),
+            ),
+        ),
+        (
+            "DELETE",
+            format!("{repo}/actions/runners/42"),
+            ResponseTemplate::new(204),
+        ),
+        (
+            "POST",
+            format!("{repo}/actions/variables"),
+            ResponseTemplate::new(201),
+        ),
+        (
+            "PUT",
+            format!("{repo}/environments/tenir-verify"),
+            answer(200, json!({ "name": "tenir-verify" })),
+        ),
+        (
+            "GET",
+            policies.clone(),
+            answer(200, json!({ "total_count": 0, "branch_policies": [] })),
+        ),
+        (
+            "POST",
+            policies,
+            answer(200, json!({ "id": 1, "name": "main", "type": "branch" })),
+        ),
+        (
+            "GET",
+            format!("{repo}/environments/tenir-verify/secrets/TENIR_VERIFY_PRIVATE_KEY"),
+            answer(200, json!({ "name": "TENIR_VERIFY_PRIVATE_KEY" })),
+        ),
+        (
+            "PUT",
+            format!("{repo}/actions/permissions/workflow"),
+            ResponseTemplate::new(204),
+        ),
+        ("GET", format!("{repo}/rulesets"), answer(200, json!([]))),
+        (
+            "POST",
+            format!("{repo}/rulesets"),
+            answer(201, json!({ "id": 77, "name": "tenir-gate" })),
+        ),
+        ("GET", format!("{repo}/pulls"), answer(200, json!([]))),
+        (
+            "GET",
+            format!("{repo}/git/ref/heads/main"),
+            answer(200, json!({ "object": { "sha": "c0ffee" } })),
+        ),
+        (
+            "POST",
+            format!("{repo}/git/refs"),
+            answer(201, json!({ "ref": "refs/heads/tenir-onboard-check" })),
+        ),
+        (
+            "GET",
+            format!("{repo}/contents/README.md"),
+            answer(
+                200,
+                json!({ "content": readme, "sha": "readme0", "encoding": "base64" }),
+            ),
+        ),
+        (
+            "PUT",
+            format!("{repo}/contents/README.md"),
+            answer(200, json!({ "commit": { "sha": "d00d" } })),
+        ),
+        (
+            "POST",
+            format!("{repo}/pulls"),
+            answer(
+                201,
+                json!({ "number": 3, "created_at": "2026-11-28T10:00:00Z" }),
+            ),
+        ),
+        (
+            "GET",
+            format!("{repo}/commits/d00d/check-runs"),
+            if wrong.run_failed {
+                answer(200, json!({ "total_count": 0, "check_runs": [] }))
+            } else {
+                answer(
+                    200,
+                    json!({ "total_count": 1, "check_runs": [{ "name": "tenir/verify", "status": "completed", "conclusion": "success", "app": from }] }),
+                )
+            },
+        ),
+        (
+            "GET",
+            format!("{repo}/actions/runs"),
+            answer(
+                200,
+                json!({ "total_count": 2, "workflow_runs": [
+                    { "path": ".github/workflows/tenir-verify.yml", "created_at": "2026-11-28T09:00:00Z", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/alice/tenir-record/actions/runs/1" },
+                    { "path": ".github/workflows/tenir-verify.yml", "created_at": "2026-11-28T10:00:02Z", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/alice/tenir-record/actions/runs/2" },
+                ] }),
+            ),
+        ),
+        (
+            "PATCH",
+            format!("{repo}/pulls/3"),
+            answer(200, json!({ "number": 3, "state": "closed" })),
+        ),
+        (
+            "DELETE",
+            format!("{repo}/git/refs/heads/tenir-onboard-check"),
+            ResponseTemplate::new(204),
+        ),
+    ];
+    for (verb, at, response) in mounts {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    // No runner at first; online once it is started.
+    Mock::given(method("GET"))
+        .and(path(format!("{repo}/actions/runners")))
+        .respond_with(answer(200, json!({ "total_count": 0, "runners": [] })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{repo}/actions/runners")))
+        .respond_with(answer(
+            200,
+            json!({ "total_count": 1, "runners": [{ "id": 42, "name": "tenir-tenir-runner", "status": "online", "labels": [{ "name": "self-hosted" }, { "name": "tenir-tenir" }] }] }),
+        ))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// A machine after the four clicks: the cluster's side done, the record
+/// made, both apps made and installed, their keys in their files.
+struct Gate {
+    host: KindMachine,
+    github: MockServer,
+    _cluster: MockServer,
+    _registry: MockServer,
+    api: String,
+    verify_key: String,
+}
+
+impl Gate {
+    async fn new(wrong: GateWrong) -> Self {
+        let github = github_for_the_gate(wrong).await;
+        let cluster = kind_cluster_ready(true).await;
+        let registry = registry().await;
+        let port = registry.address().port();
+        let host = KindMachine::new(&cluster, port);
+        for made in ["registry", "cluster", "connected"] {
+            std::fs::write(host.machine.path("made").join(made), "").expect("made");
+        }
+        let keys = host.machine.path("tenir/onboard/tenir");
+        std::fs::create_dir_all(&keys).expect("keys' folder");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let verify_key = test_key();
+        let key_file = |slug: &str, key: &str| {
+            let file = keys.join(format!("{slug}.private-key.pem"));
+            std::fs::write(&file, key).expect("key");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+            file.display().to_string()
+        };
+        let at = json!({ "at": "2026-11-28T00:00:00Z" });
+        let state = json!({
+            "version": 1, "cluster": "tenir",
+            "chosen": { "owner": "alice", "repository": "tenir-record", "team": "growth" },
+            "done": {
+                "owner": at, "repository": at, "cluster": at, "team": at, "kind-cluster": at,
+                "record": at, "verify-app": at, "verify-install": at, "tenir-app": at, "tenir-install": at,
+            },
+            "apps": {
+                "verify": {
+                    "id": 5_957_373, "slug": "tenir-verify-alice", "clientId": "Iv23liVerify",
+                    "installationId": 186_604_145, "keyFile": key_file("tenir-verify-alice", &verify_key),
+                },
+                "tenir": {
+                    "id": 5_957_378, "slug": "tenir-alice", "clientId": "Iv23liTenir",
+                    "installationId": 186_604_298, "keyFile": key_file("tenir-alice", &test_key()),
+                },
+            },
+            "kind": {
+                "kind": "kind", "kindVersion": "v0.33.0", "nodeImage": NODE_IMAGE, "context": "kind-tenir",
+                "network": "tenir", "registryPath": format!("localhost:{port}/tenir"),
+                "registry": { "name": "tenir-registry", "port": port, "started": true },
+            },
+            "record": { "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee", "runnerLabel": "tenir-tenir" },
+            "agreed": { "cluster": "2026-11-28T00:00:00Z", "github": "2026-11-28T00:00:00Z" },
+        });
+        std::fs::write(
+            host.machine.path("tenir/onboard/tenir.json"),
+            state.to_string(),
+        )
+        .expect("state");
+        let api = github.uri();
+        Self {
+            host,
+            github,
+            _cluster: cluster,
+            _registry: registry,
+            api,
+            verify_key,
+        }
+    }
+
+    fn run(&self) -> Output {
+        self.host
+            .tenir(&["onboard", "--json", "--until", "gate", "--api", &self.api])
+    }
+
+    fn work(&self) -> PathBuf {
+        self.host.machine.path("tenir/onboard/tenir/runner")
+    }
+
+    async fn requests(&self) -> Vec<wiremock::Request> {
+        self.github.received_requests().await.expect("recorded")
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).expect("there").permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn the_runner_and_the_gate_are_what_the_spike_and_the_gate_guide_make_by_hand() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let gate = Gate::new(GateWrong::default()).await;
+    let output = gate.run();
+    let ran = parsed(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{ran:#}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(ids(&ran["done"]), ["runner", "gate"], "{ran:#}");
+
+    // The runner's image: GitHub's, and a gh checked by its sum, built once,
+    // labelled with the sum of the file it was built from.
+    let made = gate.host.machine.path("made");
+    let dockerfile = std::fs::read_to_string(made.join("dockerfile")).expect("built");
+    assert!(
+        dockerfile.starts_with(
+            "FROM ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300\nUSER root\n"
+        ),
+        "{dockerfile}"
+    );
+    for sum in [
+        "amd64) sum=79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f",
+        "arm64) sum=b1278c75107423d818f1937fd92cafc9e5e9b606631568f68d7fb816f5885a02",
+        "sha256sum -c -",
+        "releases/download/v2.105.0/gh_2.105.0_linux_${arch}.tar.gz",
+    ] {
+        assert!(dockerfile.contains(sum), "{sum} in {dockerfile}");
+    }
+    let built_from: String = sha2::Sha256::digest(dockerfile.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let work = gate.work().display().to_string();
+    let docker: Vec<String> = gate
+        .host
+        .machine
+        .log("docker")
+        .into_iter()
+        .filter(|l| {
+            ["image ", " build ", " run ", " rm "]
+                .iter()
+                .any(|word| l.contains(word))
+        })
+        .collect();
+    assert_eq!(docker.len(), 4, "{docker:#?}");
+    let context = "--context rancher-desktop";
+    assert_eq!(
+        docker[0],
+        format!("{context} image inspect --format {{{{json .Config.Labels}}}} {RUNNER_IMAGE}")
+    );
+    assert_eq!(
+        docker[1],
+        format!(
+            "{context} build --tag {RUNNER_IMAGE} --label dev.tenir.onboard.dockerfile={built_from} -"
+        )
+    );
+    assert_eq!(
+        docker[2],
+        format!(
+            "{context} run --rm --volume /var/run/docker.sock:/var/run/docker.sock --entrypoint stat {RUNNER_IMAGE} -c %g /var/run/docker.sock"
+        )
+    );
+    // The spike's container: kind's network, Docker's socket and its group,
+    // the work folder at the same path, registered to the record alone.
+    let start = format!(
+        "{context} run -d --name tenir-tenir-runner --restart=unless-stopped --label dev.tenir.onboard.cluster=tenir --network tenir --volume /var/run/docker.sock:/var/run/docker.sock --group-add 102 --volume {work}:{work} --entrypoint sh {RUNNER_IMAGE} -c set -eu; cd /home/runner; printf 'HOME=%s\\n' '{work}/home' > .env; if [ ! -f .runner ]; then token=$(cat '{work}/.registration'); rm -f '{work}/.registration'; ./config.sh --unattended --replace --disableupdate --url 'https://github.com/alice/tenir-record' --token \"$token\" --name 'tenir-tenir-runner' --labels 'tenir-tenir' --work '{work}/_work'; fi; exec ./run.sh"
+    );
+    assert_eq!(docker[3], start);
+
+    // The token, through a file of the person's alone, and nowhere else.
+    for dir in [
+        gate.work(),
+        gate.work().join("home"),
+        gate.work().join("_work"),
+    ] {
+        assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+    }
+    let token = gate.work().join(".registration");
+    assert_eq!(mode(&token), 0o600);
+    assert_eq!(
+        std::fs::read_to_string(&token).expect("token"),
+        REGISTRATION
+    );
+    let state_text =
+        std::fs::read_to_string(gate.host.machine.path("tenir/onboard/tenir.json")).expect("state");
+    for (what, text) in [
+        ("standard output", stdout(&output)),
+        (
+            "standard error",
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ),
+        ("docker's arguments", docker.join("\n")),
+        ("the state", state_text.clone()),
+    ] {
+        assert!(!text.contains(REGISTRATION), "the token in {what}: {text}");
+        assert!(!text.contains("BEGIN"), "a key in {what}: {text}");
+    }
+
+    // The gate guide's steps 2, 3, 6 and 7.
+    let requests = gate.requests().await;
+    let repo = "/repos/alice/tenir-record";
+    assert_eq!(
+        bodies(&requests, "POST", &format!("{repo}/actions/variables")),
+        [
+            json!({ "name": "TENIR_VERIFY_APP_ID", "value": "5957373" }),
+            json!({ "name": "TENIR_VERIFY_CLIENT_ID", "value": "Iv23liVerify" }),
+        ]
+    );
+    assert_eq!(
+        bodies(
+            &requests,
+            "PUT",
+            &format!("{repo}/environments/tenir-verify")
+        ),
+        [
+            json!({ "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true } })
+        ]
+    );
+    assert_eq!(
+        bodies(
+            &requests,
+            "POST",
+            &format!("{repo}/environments/tenir-verify/deployment-branch-policies")
+        ),
+        [json!({ "name": "main", "type": "branch" })]
+    );
+    assert_eq!(
+        gate.host.machine.log("gh").last().map(String::as_str),
+        Some("secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record --env tenir-verify")
+    );
+    assert_eq!(
+        std::fs::read_to_string(gate.host.machine.path("gh-secret")).expect("sealed by gh"),
+        gate.verify_key,
+        "the gate's app's key, from its file"
+    );
+    assert_eq!(
+        bodies(
+            &requests,
+            "PUT",
+            &format!("{repo}/actions/permissions/workflow")
+        ),
+        [
+            json!({ "default_workflow_permissions": "read", "can_approve_pull_request_reviews": false })
+        ]
+    );
+    assert_eq!(
+        bodies(&requests, "POST", &format!("{repo}/rulesets")),
+        [json!({
+            "name": "tenir-gate", "target": "branch", "enforcement": "active",
+            "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+            "bypass_actors": [],
+            "rules": [
+                { "type": "deletion" },
+                { "type": "non_fast_forward" },
+                { "type": "pull_request", "parameters": {
+                    "required_approving_review_count": 0, "dismiss_stale_reviews_on_push": false,
+                    "require_code_owner_review": false, "require_last_push_approval": false,
+                    "required_review_thread_resolution": false } },
+                { "type": "required_status_checks", "parameters": {
+                    "strict_required_status_checks_policy": false,
+                    "required_status_checks": [ { "context": "tenir/verify", "integration_id": 5_957_373 } ] } },
+            ],
+        })]
+    );
+
+    // Step 8: a pull request that changes only the README, opened once the
+    // ruleset requires the check, and closed once the check is posted.
+    let put = bodies(&requests, "PUT", &format!("{repo}/contents/README.md"));
+    assert_eq!(put.len(), 1);
+    let readme = base64::engine::general_purpose::STANDARD
+        .decode(put[0]["content"].as_str().expect("content"))
+        .expect("base64");
+    assert_eq!(
+        String::from_utf8(readme).expect("UTF-8"),
+        "# tenir-record\n\nA first change, to try the gate.\n"
+    );
+    assert_eq!(
+        (&put[0]["branch"], &put[0]["sha"]),
+        (&json!("tenir-onboard-check"), &json!("readme0"))
+    );
+    let pulls = bodies(&requests, "POST", &format!("{repo}/pulls"));
+    assert_eq!(
+        (&pulls[0]["head"], &pulls[0]["base"]),
+        (&json!("tenir-onboard-check"), &json!("main"))
+    );
+    let index = |verb: &str, at: &str| {
+        requests
+            .iter()
+            .position(|r| r.method.as_str() == verb && r.url.path() == at)
+            .unwrap_or_else(|| panic!("no {verb} {at}"))
+    };
+    assert!(index("POST", &format!("{repo}/rulesets")) < index("POST", &format!("{repo}/pulls")));
+    assert_eq!(
+        bodies(&requests, "PATCH", &format!("{repo}/pulls/3")),
+        [json!({ "state": "closed" })]
+    );
+    index(
+        "DELETE",
+        &format!("{repo}/git/refs/heads/tenir-onboard-check"),
+    );
+
+    let state = gate.host.state();
+    assert_eq!(
+        state["runner"],
+        json!({ "name": "tenir-tenir-runner", "label": "tenir-tenir", "id": 42, "work": work })
+    );
+    assert_eq!(state["gate"], json!({ "ruleset": 77, "checkedWith": 3 }));
+    assert_eq!(
+        state["done"]["runner"]["note"],
+        "tenir-tenir-runner, runner 42 with the label tenir-tenir, online on alice/tenir-record"
+    );
+    assert_eq!(
+        state["done"]["gate"]["note"],
+        "ruleset tenir-gate 77; the check tenir/verify on pull request 3 came from tenir-verify-alice and passed"
+    );
+}
+
+#[tokio::test]
+async fn a_public_record_gets_no_runner() {
+    let gate = Gate::new(GateWrong {
+        public: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let output = gate.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "alice/tenir-record is public: on kind, the gate's runner holds Docker's socket"
+        ),
+        "{stderr}"
+    );
+    let docker = gate.host.machine.log("docker");
+    assert_eq!(lines_with(&docker, "build"), 0, "{docker:#?}");
+    assert_eq!(lines_with(&docker, "run "), 0, "{docker:#?}");
+    let requests = gate.requests().await;
+    assert!(
+        !requests.iter().any(|r| r.method.as_str() != "GET"),
+        "GitHub saw a change"
+    );
+    assert!(gate.host.state()["done"].get("runner").is_none());
+}
+
+#[tokio::test]
+async fn a_container_of_the_runner_s_name_that_onboarding_did_not_make_is_left_alone() {
+    let gate = Gate::new(GateWrong::default()).await;
+    std::fs::write(gate.host.machine.path("made/foreign-runner"), "").expect("foreign");
+    let output = gate.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "a container named tenir-tenir-runner is in Docker, and tenir onboard did not make it for tenir"
+        ),
+        "{stderr}"
+    );
+    let docker = gate.host.machine.log("docker");
+    assert_eq!(lines_with(&docker, "rm "), 0, "{docker:#?}");
+    assert_eq!(lines_with(&docker, "run "), 0, "{docker:#?}");
+}
+
+#[tokio::test]
+async fn a_check_from_another_app_is_refused_and_the_pull_request_closed() {
+    let gate = Gate::new(GateWrong {
+        other_app: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let output = gate.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "the check tenir/verify on pull request 3 came from github-actions, not from the app tenir-verify-alice"
+        ),
+        "{stderr}"
+    );
+    let requests = gate.requests().await;
+    let repo = "/repos/alice/tenir-record";
+    assert_eq!(
+        bodies(&requests, "PATCH", &format!("{repo}/pulls/3")),
+        [json!({ "state": "closed" })]
+    );
+    let state = gate.host.state();
+    assert!(state["done"].get("gate").is_none(), "{state:#}");
+    assert_eq!(state["gate"], json!({ "ruleset": 77 }), "{state:#}");
+}
+
+#[tokio::test]
+async fn down_removes_the_runner_from_the_record_and_docker_before_the_cluster() {
+    let gate = Gate::new(GateWrong::default()).await;
+    let output = gate.run();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let output = gate.host.tenir(&["onboard", "down", "--api", &gate.api]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains(
+            "tenir onboard down asks first: Delete the gate's runner tenir-tenir-runner, from Docker and from alice/tenir-record, the kind cluster tenir, and the registry tenir-registry with the images in it? Nothing was deleted."
+        ),
+        "{}",
+        stdout(&output)
+    );
+    let output = gate
+        .host
+        .tenir(&["onboard", "down", "--yes", "--api", &gate.api]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout(&output).starts_with(
+            "Deleted the gate's runner tenir-tenir-runner, the kind cluster tenir, the registry tenir-registry, the network tenir."
+        ),
+        "{}",
+        stdout(&output)
+    );
+    let requests = gate.requests().await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE"
+                && r.url.path() == "/repos/alice/tenir-record/actions/runners/42")
+            .count(),
+        1
+    );
+    assert!(gate.host.made("runner-removed") && gate.host.made("runner-first"));
+    let state = gate.host.state();
+    assert!(state.get("runner").is_none() && state["done"].get("runner").is_none());
+    assert!(state["done"]["gate"]["at"].is_string(), "the gate stays");
+}
+
+#[tokio::test]
+async fn a_gate_run_that_fails_before_its_check_is_named_at_once() {
+    let gate = Gate::new(GateWrong {
+        run_failed: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let started = std::time::Instant::now();
+    let output = gate.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "the gate's workflow run https://github.com/alice/tenir-record/actions/runs/2 ended failure without posting tenir/verify on pull request 3: its log says why"
+        ),
+        "the run after the pull request, not the one before: {stderr}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    let requests = gate.requests().await;
+    assert!(
+        bodies(&requests, "PATCH", "/repos/alice/tenir-record/pulls/3").is_empty(),
+        "it stays open, for a run again"
+    );
+    assert!(gate.host.state()["done"].get("gate").is_none());
+}
+
+#[tokio::test]
+async fn a_runner_image_built_from_another_file_is_built_again() {
+    let gate = Gate::new(GateWrong::default()).await;
+    // An image of the runner's name, from another build file.
+    std::fs::write(
+        gate.host.machine.path("made/image"),
+        "{\"dev.tenir.onboard.dockerfile\":\"0000\"}\n",
+    )
+    .expect("image");
+    let output = gate.run();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let docker = gate.host.machine.log("docker");
+    assert_eq!(lines_with(&docker, " image inspect "), 1, "{docker:#?}");
+    assert_eq!(lines_with(&docker, " build --tag "), 1, "{docker:#?}");
+    let labels = std::fs::read_to_string(gate.host.machine.path("made/image")).expect("built");
+    assert!(!labels.contains("\"0000\""), "{labels}");
+}
+
+// From the sample task to "kept": a stand-in of the record on GitHub whose
+// keeper answers as the real one does, each move a reaction to the person's:
+// a card on the declaration, the first build once it is accepted, the end of
+// the build once its approval is in, the placement, and the proof.
+
+/// The token of the person's own sign-in, as `tenir login` keeps it.
+const SIGN_IN: &str = "ghu_SignInTokenNeverToBePrinted00000000000";
+const RECORD: &str = "/repos/alice/tenir-record";
+const BOT: &str = "tenir-alice[bot]";
+const VERIFY_APP: u64 = 5_957_373;
+const BUILT: &str =
+    include_str!("../../../fixtures/records/trees/built/platform/lab/platform.yaml");
+const BUILDING: &str =
+    include_str!("../../../fixtures/records/trees/building/platform/lab/platform.yaml");
+const BUILD_ENTRY: &str =
+    include_str!("../../../fixtures/records/trees/building/changelog/lab/build-lab-0-6-2.yaml");
+const CHARTER: &str = include_str!("../../../fixtures/records/trees/built/charter/lab.yaml");
+
+/// The echo the person declared, with Tenir's draft from its card.
+fn echo_image() -> String {
+    format!("localhost:5002/lab/echo@sha256:{}", "e".repeat(64))
+}
+
+fn echo_complete() -> String {
+    format!(
+        "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: {}\nrun: {{ finishWithin: 5m }}\nallocation: {{ cpu: 500m, memory: 512Mi, atOnce: 1 }}\npass: 2 of 2\n",
+        echo_image()
+    )
+}
+
+const ECHO_SCENARIO: &str = "kind: Scenario\nversion: v1alpha1\ngoal: Write the release notes\ncheck: { output: \"^The goal was: Write the release notes$\" }\n";
+
+fn echo_placed() -> String {
+    format!(
+        "{BUILT}workloads:\n  - workload: growth/echo\n    image: localhost:5002/lab/echo:wrap-1-2@sha256:{}\n    original: {}\n    command: [/usr/local/bin/agent]\n    finishWithin: 5m\n    allocation: {{ cpu: 500m, memory: 512Mi, atOnce: 1 }}\n",
+        "f".repeat(64),
+        echo_image()
+    )
+}
+
+fn echo_proof(outcome: &str) -> String {
+    format!(
+        "kind: ChangelogEntry\nversion: v1alpha1\nsummary: Prove growth/echo with its scenarios\nreason: growth/echo runs on the platform\nclass: workload-same-version\nundo: none\nrule: {{ field: authority.workload-same-version, authority: alone }}\nworkloads: [growth/echo]\nopenedAt: 2026-11-28T01:00:00Z\nsteps:\n  - id: says-its-goal\n    summary: \"says-its-goal: {} of 2 runs passed, 2 needed\"\n    startedAt: 2026-11-28T01:00:00Z\n    finishedAt: 2026-11-28T01:02:00Z\n    result: {}\noutcome: {outcome}\n",
+        if outcome == "done" { 2 } else { 0 },
+        if outcome == "done" {
+            "passed"
+        } else {
+            "failed"
+        }
+    )
+}
+
+/// The build's entry once every step has passed and the build is done.
+fn build_done() -> String {
+    let started = "  startedAt: '2026-11-21T09:00:00Z'\n";
+    assert!(BUILD_ENTRY.contains(started));
+    let mut done = BUILD_ENTRY.replace(
+        started,
+        &format!("{started}  finishedAt: '2026-11-21T09:30:00Z'\n  result: passed\n"),
+    );
+    done.push_str("outcome: done\n");
+    done
+}
+
+/// The build's entry once a step has failed and the build is undone whole.
+fn build_undone() -> String {
+    let started = "  startedAt: '2026-11-21T09:00:00Z'\n";
+    let mut undone = BUILD_ENTRY.replace(
+        started,
+        &format!("{started}  finishedAt: '2026-11-21T09:45:00Z'\n  result: undone\n"),
+    );
+    undone.push_str("outcome: undone\n");
+    undone
+}
+
+const UNDO_DECISION: &str = "kind: Decision\nversion: v1alpha1\ncluster: lab\nowner: ops\ncause: build/lab/ax/server\nquestion: The server step of ax 28c414720e32 failed its checks in the platform's first build, which is undone whole.\noptions:\n  - { id: retry, summary: Build the platform again whole., cost: The build runs again from its first step. }\n  - { id: leave, summary: Leave ax out of the next build., cost: No workload that needs ax runs. }\nfallback: Nothing is built until ops answer.\nopenedAt: 2026-11-21T10:00:00Z\n";
+
+/// The charter of `lab` with alice as its ops and its team growth's one
+/// member, as onboarding writes it for one person.
+fn lab_charter() -> String {
+    let charter = CHARTER
+        .replace("bot: tenir[bot]", &format!("bot: {BOT}"))
+        .replace("ops: [avery]", "ops: [alice]")
+        .replace("growth: [alice, bob]", "growth: [alice]");
+    assert!(charter.contains(BOT) && charter.contains("ops: [alice]"));
+    charter
+}
+
+/// A report of `tenir verify` in which `waiting` waits for ops.
+fn needs_ops(waiting: &[&str]) -> String {
+    let mut report = format!(
+        "tenir verify: failed: {} of {} changes are not allowed yet\nauthor: {BOT}; approvals: none\n\nchanges:\n  allowed  changelog lab/an-entry added: Tenir writes the changelog\n",
+        waiting.len(),
+        waiting.len() + 1
+    );
+    for w in waiting {
+        report.push_str(&format!(
+            "  waiting  {w}:\n             approval from ops (alice): the charter's authority is ask\n"
+        ));
+    }
+    report
+}
+
+/// A head's commit, as GitHub names one.
+fn sha(n: u32) -> String {
+    format!("{n:040x}")
+}
+
+/// Where the stand-in's story starts, and what it gets wrong.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum From {
+    /// Nothing of the sample task yet.
+    #[default]
+    Start,
+    /// The build merged and failed, and its undo is open.
+    Undoing,
+    /// The undo merged, and its decision is open.
+    Undone,
+    /// The sample task is placed, and its proof failed.
+    ProofFailed,
+}
+
+#[derive(Clone, Copy, Default)]
+struct KeepWrong {
+    from: From,
+    /// The build's pull request changes the charter too.
+    outside: bool,
+}
+
+#[derive(Clone)]
+struct Pr {
+    number: u64,
+    title: String,
+    branch: String,
+    head: String,
+    author: String,
+    open: bool,
+    merged: bool,
+    /// The files at its head.
+    files: std::collections::BTreeMap<String, String>,
+    /// The latest run of the gate's check on its head: conclusion, report.
+    check: Option<(&'static str, String)>,
+    comments: Vec<Value>,
+    /// Tenir's card, which comes on the keeper's next tick.
+    card: Option<Value>,
+    body: String,
+}
+
+impl Pr {
+    fn new(number: u64, title: &str, branch: &str, author: &str, head: String) -> Self {
+        Self {
+            number,
+            title: title.into(),
+            branch: branch.into(),
+            head,
+            author: author.into(),
+            open: true,
+            merged: false,
+            files: Default::default(),
+            check: None,
+            comments: Vec::new(),
+            card: None,
+            body: String::new(),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "number": self.number, "title": self.title, "body": self.body,
+            "state": if self.open { "open" } else { "closed" },
+            "merged": self.merged,
+            "merged_at": if self.merged { json!("2026-11-28T00:30:00Z") } else { Value::Null },
+            "user": { "login": self.author },
+            "head": { "ref": self.branch, "sha": self.head, "repo": { "id": 99, "full_name": "alice/tenir-record" } },
+            "base": { "ref": "main", "repo": { "id": 99, "full_name": "alice/tenir-record" } },
+            "html_url": format!("https://github.com/alice/tenir-record/pull/{}", self.number),
+            "node_id": format!("PR_{}", self.number),
+        })
+    }
+}
+
+/// What the stand-in record holds and has seen.
+struct World {
+    wrong: KeepWrong,
+    pulls: std::collections::BTreeMap<u64, Pr>,
+    /// The record on main, by path.
+    main: std::collections::BTreeMap<String, String>,
+    /// Files committed to a branch before its pull request is opened.
+    pending: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// Each request: method, path and query, token, body.
+    seen: Vec<(String, String, String, Value)>,
+    commits: u32,
+}
+
+impl World {
+    fn new(wrong: KeepWrong) -> Self {
+        let mut world = Self {
+            wrong,
+            pulls: Default::default(),
+            main: Default::default(),
+            pending: Default::default(),
+            seen: Vec::new(),
+            commits: 0,
+        };
+        world.main.insert("charter/lab.yaml".into(), lab_charter());
+        // Ops' change of the charter, made during the run: it waits for ops,
+        // and it is not onboarding's to approve.
+        let mut charter = Pr::new(
+            1,
+            "The charter: a second team",
+            "charter/teams",
+            "alice",
+            sha(1),
+        );
+        charter
+            .files
+            .insert("charter/lab.yaml".into(), lab_charter());
+        charter.check = Some(("failure", needs_ops(&["charter lab changed"])));
+        world.pulls.insert(1, charter);
+        match wrong.from {
+            From::Start => {}
+            From::Undoing => {
+                world.accepted();
+                world
+                    .main
+                    .insert("platform/lab/platform.yaml".into(), BUILDING.into());
+                world.main.insert(
+                    "changelog/lab/build-lab-0-6-2.yaml".into(),
+                    BUILD_ENTRY.into(),
+                );
+                let mut undo = Pr::new(
+                    3,
+                    "Build the platform on lab: the ax-server step failed its checks",
+                    "tenir/build-lab-0-6-2-undo",
+                    BOT,
+                    sha(0xb3),
+                );
+                undo.body = "The server step of ax 28c414720e32 failed its checks: ax-server is not ready after 30 minutes\n\nThis pull request undoes the build whole.".into();
+                for f in [
+                    "platform/lab/platform.yaml",
+                    "changelog/lab/build-lab-0-6-2.yaml",
+                    "decisions/build-lab-0-6-2-ax-server-check.yaml",
+                ] {
+                    undo.files.insert(f.into(), String::new());
+                }
+                undo.check = Some((
+                    "failure",
+                    needs_ops(&["component lab/ax removed [platform-remove, undo none]"]),
+                ));
+                world.pulls.insert(3, undo);
+            }
+            From::Undone => {
+                world.accepted();
+                world.undone();
+            }
+            From::ProofFailed => {
+                world.accepted();
+                world
+                    .main
+                    .insert("changelog/lab/build-lab-0-6-2.yaml".into(), build_done());
+                world
+                    .main
+                    .insert("platform/lab/platform.yaml".into(), echo_placed());
+                world.main.insert(
+                    format!("changelog/lab/prove-growth-echo-{}.yaml", "f".repeat(12)),
+                    echo_proof("failed"),
+                );
+            }
+        }
+        world
+    }
+
+    /// The declaration, accepted and merged before the run.
+    fn accepted(&mut self) {
+        let mut declared = Pr::new(
+            2,
+            "Declare growth/echo",
+            "declare/growth/echo",
+            "alice",
+            sha(0xd9),
+        );
+        declared.open = false;
+        declared.merged = true;
+        self.pulls.insert(2, declared);
+        self.main.insert(
+            "workloads/growth/echo/workload.yaml".into(),
+            echo_complete(),
+        );
+        self.main.insert(
+            "workloads/growth/echo/scenarios/says-its-goal/scenario.yaml".into(),
+            ECHO_SCENARIO.into(),
+        );
+    }
+
+    /// The build undone whole, and the decision that asks ops whether to
+    /// build again.
+    fn undone(&mut self) {
+        self.main.remove("platform/lab/platform.yaml");
+        self.main
+            .insert("changelog/lab/build-lab-0-6-2.yaml".into(), build_undone());
+        self.main.insert(
+            "decisions/build-lab-0-6-2-ax-server-check.yaml".into(),
+            UNDO_DECISION.into(),
+        );
+    }
+
+    fn next(&self) -> u64 {
+        self.pulls.keys().max().copied().unwrap_or(0) + 1
+    }
+
+    /// The keeper's move once the declaration has merged: the first build.
+    fn open_build(&mut self) {
+        let n = self.next();
+        let mut build = Pr::new(
+            n,
+            "Build the platform on lab: 9 steps of 5 components",
+            "tenir/build-lab-0-6-2",
+            BOT,
+            sha(0xb1),
+        );
+        for f in [
+            "platform/lab/platform.yaml",
+            "platform/lab/system/ax/server.yaml",
+            "changelog/lab/build-lab-0-6-2.yaml",
+        ] {
+            build.files.insert(f.into(), String::new());
+        }
+        if self.wrong.outside {
+            build.files.insert("charter/lab.yaml".into(), String::new());
+        }
+        build.check = Some((
+            "failure",
+            needs_ops(&[
+                "component lab/agent-substrate installed at v1.0.0 [platform-install, undo revert]",
+                "component lab/ax installed at 28c414720e32 [platform-install, undo revert]",
+            ]),
+        ));
+        self.pulls.insert(n, build);
+    }
+
+    /// What the keeper does once a pull request of its own is approved at
+    /// its head: the gate passes it and the keeper merges it, then takes
+    /// the next step.
+    fn approved(&mut self, number: u64) {
+        let Some(pr) = self.pulls.get_mut(&number) else {
+            return;
+        };
+        pr.check = Some(("success", "tenir verify: passed".into()));
+        pr.open = false;
+        pr.merged = true;
+        let title = pr.title.clone();
+        if title.starts_with("Build the platform on lab: 9 steps") {
+            self.main
+                .insert("platform/lab/platform.yaml".into(), BUILDING.into());
+            self.main.insert(
+                "changelog/lab/build-lab-0-6-2.yaml".into(),
+                BUILD_ENTRY.into(),
+            );
+            let n = self.next();
+            let mut done = Pr::new(
+                n,
+                "Build the platform on lab: done",
+                "tenir/build-lab-0-6-2-done",
+                BOT,
+                sha(0xe1),
+            );
+            for f in [
+                "platform/lab/platform.yaml",
+                "changelog/lab/build-lab-0-6-2.yaml",
+            ] {
+                done.files.insert(f.into(), String::new());
+            }
+            done.check = Some(("success", "tenir verify: passed".into()));
+            self.pulls.insert(n, done);
+        } else if title.starts_with("Build the platform on lab: the ") {
+            self.undone();
+        } else if title == "Place growth/echo on lab" {
+            self.main
+                .insert("platform/lab/platform.yaml".into(), echo_placed());
+            self.main.insert(
+                format!("changelog/lab/prove-growth-echo-{}.yaml", "f".repeat(12)),
+                echo_proof("done"),
+            );
+        }
+    }
+
+    /// The keeper merges the end of the build once its gate has passed,
+    /// and then opens the placement.
+    fn ended(&mut self, number: u64) {
+        let Some(pr) = self.pulls.get_mut(&number) else {
+            return;
+        };
+        if !pr.open {
+            return;
+        }
+        pr.open = false;
+        pr.merged = true;
+        self.main
+            .insert("platform/lab/platform.yaml".into(), BUILT.into());
+        self.main
+            .insert("changelog/lab/build-lab-0-6-2.yaml".into(), build_done());
+        let n = self.next();
+        let mut place = Pr::new(
+            n,
+            "Place growth/echo on lab",
+            "tenir/place/growth/echo-ffffffffffff",
+            BOT,
+            sha(0x91),
+        );
+        for f in [
+            "platform/lab/platform.yaml",
+            "platform/lab/apps/growth/echo/cronjob.yaml",
+        ] {
+            place.files.insert(f.into(), String::new());
+        }
+        place.check = Some((
+            "failure",
+            needs_ops(&["workload lab/growth/echo placed [team]"]),
+        ));
+        self.pulls.insert(n, place);
+    }
+
+    fn blob(text: &str) -> String {
+        use sha2::Digest as _;
+        let hex: String = sha2::Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        hex[..40].to_owned()
+    }
+
+    fn content(path: &str, text: &str) -> Value {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+        json!({
+            "type": "file", "encoding": "base64", "content": encoded, "size": text.len(),
+            "name": path.rsplit('/').next().unwrap_or(path), "path": path, "sha": Self::blob(text),
+            "url": format!("https://api.github.com{RECORD}/contents/{path}"),
+            "html_url": format!("https://github.com/alice/tenir-record/blob/main/{path}"),
+            "git_url": format!("https://api.github.com{RECORD}/git/blobs/{}", Self::blob(text)),
+            "download_url": Value::Null,
+            "_links": {
+                "self": format!("https://api.github.com{RECORD}/contents/{path}"),
+                "git": format!("https://api.github.com{RECORD}/git/blobs/{}", Self::blob(text)),
+                "html": format!("https://github.com/alice/tenir-record/blob/main/{path}"),
+            },
+        })
+    }
+
+    fn answer(
+        &mut self,
+        verb: &str,
+        at: &str,
+        query: &std::collections::BTreeMap<String, String>,
+        body: &Value,
+    ) -> ResponseTemplate {
+        let ok = |body: Value| ResponseTemplate::new(200).set_body_json(body);
+        let missing =
+            || ResponseTemplate::new(404).set_body_json(json!({ "message": "Not Found" }));
+        let rest = at.strip_prefix(RECORD).unwrap_or(at);
+        let parts: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
+        match (verb, parts.as_slice()) {
+            ("POST", ["graphql"]) if at == "/graphql" => {
+                let id = body["variables"]["id"].as_str().unwrap_or_default();
+                let number: u64 = id.trim_start_matches("PR_").parse().unwrap_or_default();
+                let Some(pr) = self.pulls.get_mut(&number) else {
+                    return ok(json!({ "errors": [{ "message": "no such pull request" }] }));
+                };
+                pr.open = false;
+                pr.merged = true;
+                let files = pr.files.clone();
+                for (path, text) in files {
+                    self.main.insert(path, text);
+                }
+                if number == 2 {
+                    self.open_build();
+                }
+                ok(
+                    json!({ "data": { "mergePullRequest": { "pullRequest": { "number": number } } } }),
+                )
+            }
+            ("GET", [""]) => ok(
+                json!({ "id": 99, "private": true, "default_branch": "main", "full_name": "alice/tenir-record" }),
+            ),
+            ("GET", ["rules", "branches", "main"]) => ok(json!([])),
+            ("GET", ["pulls"]) => {
+                let state = query.get("state").map_or("open", String::as_str);
+                let head = query
+                    .get("head")
+                    .map(|h| h.trim_start_matches("alice:").to_owned());
+                let pulls: Vec<Value> = self
+                    .pulls
+                    .values()
+                    .filter(|p| state == "all" || p.open == (state == "open"))
+                    .filter(|p| head.as_ref().is_none_or(|h| *h == p.branch))
+                    .map(Pr::json)
+                    .collect();
+                ok(json!(pulls))
+            }
+            ("POST", ["pulls"]) => {
+                let branch = body["head"].as_str().unwrap_or_default().to_owned();
+                let n = self.next();
+                self.commits += 1;
+                let mut pr = Pr::new(
+                    n,
+                    body["title"].as_str().unwrap_or_default(),
+                    &branch,
+                    "alice",
+                    sha(0xd000 + self.commits),
+                );
+                pr.files = self.pending.remove(&branch).unwrap_or_default();
+                pr.body = body["body"].as_str().unwrap_or_default().to_owned();
+                // The keeper picks the declaration up and posts its card.
+                let draft = tenir_githost::drafted::Draft {
+                    on: tenir_githost::Revision(pr.head.clone()),
+                    files: [
+                        (
+                            "workloads/growth/echo/workload.yaml".to_owned(),
+                            echo_complete().into_bytes(),
+                        ),
+                        (
+                            "workloads/growth/echo/scenarios/says-its-goal/scenario.yaml"
+                                .to_owned(),
+                            ECHO_SCENARIO.as_bytes().to_vec(),
+                        ),
+                    ]
+                    .into(),
+                };
+                pr.card = Some(json!({
+                    "id": 501, "user": { "login": BOT },
+                    "body": format!("growth/echo, as Tenir drafts it.\n\n{}", draft.section().expect("a card")),
+                    "created_at": "2026-11-28T00:10:00Z", "updated_at": "2026-11-28T00:10:00Z",
+                }));
+                pr.check = Some(("success", "tenir verify: passed".into()));
+                let json = pr.json();
+                self.pulls.insert(n, pr);
+                ResponseTemplate::new(201).set_body_json(json)
+            }
+            ("GET", ["pulls", n]) => match self.pulls.get(&n.parse().unwrap_or_default()) {
+                Some(pr) => ok(pr.json()),
+                None => missing(),
+            },
+            ("GET", ["pulls", n, "files"]) => {
+                match self.pulls.get(&n.parse().unwrap_or_default()) {
+                    Some(pr) => ok(json!(
+                        pr.files
+                            .keys()
+                            .map(|f| json!({ "filename": f }))
+                            .collect::<Vec<_>>()
+                    )),
+                    None => missing(),
+                }
+            }
+            ("GET", ["pulls", n, "reviews"]) => {
+                let number: u64 = n.parse().unwrap_or_default();
+                let reviews: Vec<Value> = self
+                    .seen
+                    .iter()
+                    .filter(|(v, p, _, _)| v == "POST" && p == &format!("{RECORD}/pulls/{number}/reviews"))
+                    .map(|(_, _, _, b)| json!({ "user": { "login": "alice" }, "commit_id": b["commit_id"], "state": "APPROVED" }))
+                    .collect();
+                ok(json!(reviews))
+            }
+            ("POST", ["pulls", n, "reviews"]) => {
+                let number: u64 = n.parse().unwrap_or_default();
+                let Some(pr) = self.pulls.get(&number) else {
+                    return missing();
+                };
+                if pr.author == "alice" {
+                    // GitHub takes no approval of one's own pull request.
+                    return ResponseTemplate::new(422).set_body_json(
+                        json!({ "message": "Can not approve your own pull request" }),
+                    );
+                }
+                // A review that names no commit is on the latest head.
+                if body["commit_id"].as_str().is_none_or(|c| c == pr.head) {
+                    self.approved(number);
+                }
+                ok(json!({ "id": 7, "state": "APPROVED" }))
+            }
+            ("GET", ["issues", n, "comments"]) => {
+                match self.pulls.get_mut(&n.parse().unwrap_or_default()) {
+                    Some(pr) => {
+                        // The keeper posts its card on its next tick: after the
+                        // first read.
+                        let comments = json!(pr.comments);
+                        if let Some(card) = pr.card.take() {
+                            pr.comments.push(card);
+                        }
+                        ok(comments)
+                    }
+                    None => missing(),
+                }
+            }
+            ("GET", ["commits", head, "check-runs"]) => {
+                let Some(mut pr) = self.pulls.values().find(|p| p.head == *head).cloned() else {
+                    return ok(json!({ "total_count": 0, "check_runs": [] }));
+                };
+                if pr.branch == "declare/growth/echo" {
+                    // The gate judges the declaration by its file: without
+                    // Tenir's draft, it is not complete.
+                    let complete = pr.files.get("workloads/growth/echo/workload.yaml")
+                        == Some(&echo_complete());
+                    pr.check = Some(if complete {
+                        ("success", "tenir verify: passed".to_owned())
+                    } else {
+                        (
+                            "failure",
+                            "tenir verify: failed: 1 of 1 changes is not allowed\n\nchanges:\n  refused  workload growth/echo added: its file misses its run, its allocation and its pass rule\n".to_owned(),
+                        )
+                    });
+                }
+                if pr.title == "Build the platform on lab: done" {
+                    // Once the gate has passed it, the keeper merges it.
+                    self.ended(pr.number);
+                }
+                let runs: Vec<Value> = pr
+                    .check
+                    .iter()
+                    .map(|(conclusion, report)| {
+                        json!({
+                            "id": 900 + pr.number, "name": "tenir/verify", "status": "completed", "conclusion": conclusion,
+                            "app": { "id": VERIFY_APP, "slug": "tenir-verify-alice" },
+                            "output": { "title": "Not every change is allowed yet", "summary": format!("```\n{report}\n```") },
+                        })
+                    })
+                    .collect();
+                ok(json!({ "total_count": runs.len(), "check_runs": runs }))
+            }
+            ("POST", ["actions", "workflows", _, "dispatches"]) => ResponseTemplate::new(204),
+            ("GET", ["git", "ref", "heads", "main"]) => {
+                ok(json!({ "object": { "sha": sha(0x3a1) } }))
+            }
+            ("POST", ["git", "refs"]) => {
+                ResponseTemplate::new(201).set_body_json(json!({ "ref": body["ref"] }))
+            }
+            ("GET", ["git", "trees", "main"]) => {
+                let tree: Vec<Value> = self
+                    .main
+                    .iter()
+                    .map(|(path, text)| json!({ "path": path, "type": "blob", "sha": Self::blob(text) }))
+                    .collect();
+                ok(json!({ "sha": sha(0x3a1), "tree": tree, "truncated": false }))
+            }
+            ("GET", ["git", "blobs", blob]) => {
+                match self.main.values().find(|t| Self::blob(t) == *blob) {
+                    Some(text) => {
+                        use base64::Engine as _;
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+                        ok(json!({ "sha": blob, "encoding": "base64", "content": encoded }))
+                    }
+                    None => missing(),
+                }
+            }
+            ("GET", ["contents", ..]) => {
+                let path = parts[1..].join("/");
+                let reference = query.get("ref").cloned().unwrap_or_else(|| "main".into());
+                let text = if reference == "main" {
+                    self.main.get(&path).cloned()
+                } else {
+                    self.pulls
+                        .values()
+                        .find(|p| p.head == reference || (p.branch == reference && p.open))
+                        .and_then(|p| p.files.get(&path).cloned())
+                };
+                match text {
+                    Some(text) => ok(Self::content(&path, &text)),
+                    None => missing(),
+                }
+            }
+            ("PUT", ["contents", ..]) => {
+                use base64::Engine as _;
+                let path = parts[1..].join("/");
+                let branch = body["branch"].as_str().unwrap_or_default().to_owned();
+                let text = base64::engine::general_purpose::STANDARD
+                    .decode(body["content"].as_str().unwrap_or_default())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                self.commits += 1;
+                let head = sha(0xd000 + self.commits);
+                match self
+                    .pulls
+                    .values_mut()
+                    .find(|p| p.branch == branch && p.open)
+                {
+                    Some(pr) => {
+                        pr.files.insert(path, text);
+                        pr.head.clone_from(&head);
+                    }
+                    None => {
+                        self.pending.entry(branch).or_default().insert(path, text);
+                    }
+                }
+                ResponseTemplate::new(201).set_body_json(json!({ "commit": { "sha": head } }))
+            }
+            _ => missing(),
+        }
+    }
+}
+
+/// The stand-in's answers, from the world it holds.
+#[derive(Clone)]
+struct Keeper(std::sync::Arc<std::sync::Mutex<World>>);
+
+impl wiremock::Respond for Keeper {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let mut world = self.0.lock().expect("the world");
+        let query: std::collections::BTreeMap<String, String> = request
+            .url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let token = request
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.rsplit(' ').next().unwrap_or(v).to_owned())
+            .unwrap_or_default();
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        let at = request.url.path().to_owned();
+        let answer = world.answer(request.method.as_str(), &at, &query, &body);
+        let shown = match request.url.query() {
+            Some(q) => format!("{at}?{q}"),
+            None => at,
+        };
+        world
+            .seen
+            .push((request.method.to_string(), shown, token, body));
+        answer
+    }
+}
+
+/// A machine whose onboarding is done up to the sample task, with the
+/// person signed in, and the stand-in record.
+struct Sample {
+    host: KindMachine,
+    world: std::sync::Arc<std::sync::Mutex<World>>,
+    _github: MockServer,
+    _cluster: MockServer,
+    _registry: MockServer,
+    api: String,
+}
+
+impl Sample {
+    async fn new(wrong: KeepWrong) -> Self {
+        let github = github().await;
+        let world = std::sync::Arc::new(std::sync::Mutex::new(World::new(wrong)));
+        Mock::given(wiremock::matchers::path_regex(
+            r"^(/repos/alice/tenir-record(/.*)?|/graphql)$",
+        ))
+        .respond_with(Keeper(world.clone()))
+        .mount(&github)
+        .await;
+        let cluster = kind_cluster_ready(true).await;
+        let registry = registry().await;
+        let host = KindMachine::new(&cluster, registry.address().port());
+        let at = json!({ "at": "2026-11-20T00:00:00Z" });
+        let mut done = serde_json::Map::new();
+        for step in [
+            "owner",
+            "repository",
+            "cluster",
+            "team",
+            "kind-cluster",
+            "record",
+            "verify-app",
+            "verify-install",
+            "tenir-app",
+            "tenir-install",
+            "runner",
+            "gate",
+            "images",
+            "install",
+            "context",
+        ] {
+            done.insert(step.into(), at.clone());
+        }
+        let state = json!({
+            "version": 1, "cluster": "lab",
+            "chosen": { "owner": "alice", "repository": "tenir-record", "team": "growth" },
+            "done": done,
+            "apps": {
+                "verify": { "id": VERIFY_APP, "slug": "tenir-verify-alice", "clientId": "Iv23liVerify", "installationId": 186_604_145, "keyFile": "/nowhere/verify.pem" },
+                "tenir": { "id": 5_957_378, "slug": "tenir-alice", "clientId": "Iv23liTenir", "installationId": 186_604_298, "keyFile": "/nowhere/tenir.pem" },
+            },
+            "kind": {
+                "kind": "kind", "kindVersion": "v0.33.0", "nodeImage": NODE_IMAGE, "context": "kind-lab",
+                "network": "lab", "registryPath": "localhost:5002/lab",
+                "registry": { "name": "lab-registry", "port": 5002, "started": true },
+            },
+            "record": { "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee", "runnerLabel": "tenir-lab" },
+            "agreed": { "cluster": "2026-11-20T00:00:00Z", "github": "2026-11-20T00:00:00Z" },
+        });
+        std::fs::create_dir_all(host.machine.path("tenir/onboard")).expect("onboard's folder");
+        std::fs::write(
+            host.machine.path("tenir/onboard/lab.json"),
+            state.to_string(),
+        )
+        .expect("state");
+        let sign_in = json!({
+            "login": "alice", "clientId": "Iv23liTenir", "github": "https://github.com",
+            "token": SIGN_IN, "refreshToken": "ghr_RefreshNeverToBePrinted000000000000000", "expiresAt": 4_102_444_800_i64,
+        });
+        std::fs::write(host.machine.path("tenir/login.json"), sign_in.to_string())
+            .expect("sign-in");
+        let api = github.uri();
+        Self {
+            host,
+            world,
+            _github: github,
+            _cluster: cluster,
+            _registry: registry,
+            api,
+        }
+    }
+
+    fn run(&self, flags: &[&str]) -> Output {
+        let mut args = vec!["onboard", "--cluster", "lab", "--api", &self.api];
+        args.extend_from_slice(flags);
+        self.host.tenir(&args)
+    }
+
+    /// The approvals posted by anyone but `tenir accept`: number, head, token.
+    fn approvals(&self) -> Vec<(u64, String, String)> {
+        let world = self.world.lock().expect("the world");
+        world
+            .seen
+            .iter()
+            .filter(|(verb, at, _, body)| {
+                verb == "POST"
+                    && at.ends_with("/reviews")
+                    && body["event"] == "APPROVE"
+                    && body["body"] != "Accepted with tenir accept."
+            })
+            .map(|(_, at, token, body)| {
+                let number = at
+                    .trim_end_matches("/reviews")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .parse()
+                    .unwrap_or_default();
+                (
+                    number,
+                    body["commit_id"].as_str().unwrap_or_default().to_owned(),
+                    token.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn state(&self) -> Value {
+        let text = std::fs::read_to_string(self.host.machine.path("tenir/onboard/lab.json"))
+            .expect("the state");
+        serde_json::from_str(&text).expect("JSON")
+    }
+}
+
+fn both(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[tokio::test]
+async fn the_sample_task_is_kept_with_the_two_approvals_alone_and_the_charter_s_change_named() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    let output = sample.run(&["--yes", "--approve", "build,placement"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Every step is done."), "{text}");
+    for token in [TOKEN, SIGN_IN, "ghr_"] {
+        assert!(!text.contains(token), "a token was printed: {text}");
+    }
+    // The sample agent: the repository's echo, built from its own folder
+    // and pushed to the cluster's registry, as the quickstart's step 9.
+    let made = |name: &str| {
+        std::fs::read_to_string(sample.host.machine.path("made").join(name)).unwrap_or_default()
+    };
+    assert_eq!(
+        made("echo-Dockerfile"),
+        include_str!("../../../fixtures/agents/echo/Dockerfile")
+    );
+    assert_eq!(
+        made("echo-agent"),
+        include_str!("../../../fixtures/agents/echo/agent")
+    );
+    assert!(sample.host.made("echo-agent-runnable"));
+    assert!(
+        made("echo-build").starts_with("build --tag localhost:5002/lab/echo:1.0 "),
+        "{}",
+        made("echo-build")
+    );
+    assert_eq!(made("pushed"), "localhost:5002/lab/echo:1.0\n");
+    let world = sample.world.lock().expect("the world").pulls.clone();
+    // Declared in the person's name with the pushed image, the card's draft
+    // committed, and merged: tenir declare and tenir accept, in one run.
+    let declared = &world[&2];
+    assert_eq!(
+        (
+            declared.author.as_str(),
+            declared.branch.as_str(),
+            declared.merged
+        ),
+        ("alice", "declare/growth/echo", true)
+    );
+    assert_eq!(
+        declared.files["workloads/growth/echo/workload.yaml"],
+        echo_complete()
+    );
+    // Exactly two approvals, each at the head that was read, with the
+    // person's own sign-in: the build's and the placement's.
+    assert_eq!(
+        sample.approvals(),
+        [
+            (3, sha(0xb1), SIGN_IN.to_owned()),
+            (5, sha(0x91), SIGN_IN.to_owned())
+        ],
+        "{text}"
+    );
+    assert_eq!(
+        world[&3].title,
+        "Build the platform on lab: 9 steps of 5 components"
+    );
+    assert!(world[&4].merged, "the build's end merged alone");
+    assert_eq!(world[&5].title, "Place growth/echo on lab");
+    // Ops' change of the charter is left waiting, and named once.
+    assert!(world[&1].open);
+    assert_eq!(
+        text.matches("Not approved: #1 \"The charter: a second team\" waits for ops")
+            .count(),
+        1,
+        "{text}"
+    );
+    let state = sample.state();
+    for step in ["sample", "build", "placement", "kept"] {
+        assert!(state["done"][step].is_object(), "{step}: {state}");
+    }
+    let kept = state["done"]["kept"]["note"].as_str().unwrap_or_default();
+    assert!(
+        kept.starts_with("growth/echo is kept: its scenarios passed"),
+        "{kept}"
+    );
+    assert!(
+        kept.contains("left waiting for ops, not onboarding's to approve: #1"),
+        "{kept}"
+    );
+}
+
+#[tokio::test]
+async fn yes_gives_neither_approval_and_each_is_asked_once_its_pull_request_is_there() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    let output = sample.run(&["--yes"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("The keeper opened the platform's first build, #3 \"Build the platform on lab: 9 steps of 5 components\": https://github.com/alice/tenir-record/pull/3"),
+        "{text}"
+    );
+    assert!(
+        text.contains("One approval from you, as ops, covers what in it waits for ops: 2 changes: component lab/agent-substrate installed at v1.0.0 [platform-install, undo revert]; component lab/ax installed at 28c414720e32 [platform-install, undo revert]."),
+        "{text}"
+    );
+    assert!(
+        text.contains("It asks first: Approve #3 \"Build the platform on lab: 9 steps of 5 components\" in your name, as ops? Run tenir onboard --approve build once you agree, or approve it on GitHub yourself"),
+        "{text}"
+    );
+    assert!(sample.approvals().is_empty(), "{:?}", sample.approvals());
+    // The build's approval alone takes the run to the placement, which asks.
+    let output = sample.run(&["--approve", "build"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("The keeper opened the placement of growth/echo, #5 \"Place growth/echo on lab\": https://github.com/alice/tenir-record/pull/5"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Run tenir onboard --approve placement once you agree"),
+        "{text}"
+    );
+    assert_eq!(sample.approvals(), [(3, sha(0xb1), SIGN_IN.to_owned())]);
+    let state = sample.state();
+    assert!(
+        state["done"]["build"].is_object() && state["done"]["placement"].is_null(),
+        "{state}"
+    );
+}
+
+#[tokio::test]
+async fn the_undo_of_a_failed_build_is_shown_and_never_approved_beforehand() {
+    let sample = Sample::new(KeepWrong {
+        from: From::Undoing,
+        ..KeepWrong::default()
+    })
+    .await;
+    let output = sample.run(&["--yes", "--approve", "build,placement"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("A step of the platform's first build failed, and the keeper undoes the build in #3 \"Build the platform on lab: the ax-server step failed its checks\": https://github.com/alice/tenir-record/pull/3 The server step of ax 28c414720e32 failed its checks: ax-server is not ready after 30 minutes"),
+        "{text}"
+    );
+    assert!(
+        text.contains("It is asked at a prompt alone: Approve #3 \"Build the platform on lab: the ax-server step failed its checks\" in your name, as ops? Run tenir onboard in a terminal, or approve it on GitHub yourself"),
+        "{text}"
+    );
+    assert!(sample.approvals().is_empty(), "{:?}", sample.approvals());
+}
+
+#[tokio::test]
+async fn a_build_that_changes_a_file_outside_the_platform_is_not_approved() {
+    let sample = Sample::new(KeepWrong {
+        outside: true,
+        ..KeepWrong::default()
+    })
+    .await;
+    let output = sample.run(&["--yes", "--approve", "build,placement"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("#3 \"Build the platform on lab: 9 steps of 5 components\" waits for ops, and it changes files outside platform/lab/ and changelog/lab/, so onboarding does not approve it: charter/lab.yaml."),
+        "{text}"
+    );
+    assert!(sample.approvals().is_empty(), "{:?}", sample.approvals());
+}
+
+#[tokio::test]
+async fn a_failed_proof_ends_the_run_with_the_keeper_s_reason() {
+    let sample = Sample::new(KeepWrong {
+        from: From::ProofFailed,
+        ..KeepWrong::default()
+    })
+    .await;
+    let output = sample.run(&["--yes", "--approve", "build,placement"]);
+    let text = both(&output);
+    // A step that fails ends the run as an error does.
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(
+        text.contains("growth/echo is not kept: its scenarios failed at"),
+        "{text}"
+    );
+    assert!(sample.approvals().is_empty(), "{:?}", sample.approvals());
+    let state = sample.state();
+    assert!(
+        state["done"]["placement"].is_object() && state["done"]["kept"].is_null(),
+        "{state}"
+    );
+}
+
+#[test]
+fn the_stand_in_s_record_reads_as_the_keeper_reads_it() {
+    use tenir_keeper::state::{WorkloadState, workload_views};
+    let lab = tenir_record::Name::new("lab").expect("a name");
+    let read = |phase: &[(&str, String)]| {
+        let files = phase
+            .iter()
+            .map(|(path, text)| ((*path).to_owned(), text.clone().into_bytes()))
+            .collect();
+        let (record, errors) = tenir_record::Snapshot::from_files(files);
+        assert!(errors.is_empty(), "{errors:#?}");
+        record
+    };
+    let done = build_done();
+    let proof = format!("changelog/lab/prove-growth-echo-{}.yaml", "f".repeat(12));
+    let base = [
+        ("charter/lab.yaml", lab_charter()),
+        ("workloads/growth/echo/workload.yaml", echo_complete()),
+        (
+            "workloads/growth/echo/scenarios/says-its-goal/scenario.yaml",
+            ECHO_SCENARIO.to_owned(),
+        ),
+    ];
+    let undone = read(&[
+        base[0].clone(),
+        base[1].clone(),
+        base[2].clone(),
+        ("changelog/lab/build-lab-0-6-2.yaml", build_undone()),
+        (
+            "decisions/build-lab-0-6-2-ax-server-check.yaml",
+            UNDO_DECISION.to_owned(),
+        ),
+    ]);
+    assert!(
+        undone
+            .decisions
+            .values()
+            .all(tenir_record::Decision::is_open)
+    );
+    let building = read(&[
+        base[0].clone(),
+        base[1].clone(),
+        base[2].clone(),
+        ("platform/lab/platform.yaml", BUILDING.to_owned()),
+        ("changelog/lab/build-lab-0-6-2.yaml", BUILD_ENTRY.to_owned()),
+    ]);
+    assert!(building.platforms[&lab].build.is_some());
+    for (outcome, state) in [
+        ("done", WorkloadState::Kept),
+        ("failed", WorkloadState::Unmet),
+    ] {
+        let record = read(&[
+            base[0].clone(),
+            base[1].clone(),
+            base[2].clone(),
+            ("platform/lab/platform.yaml", echo_placed()),
+            ("changelog/lab/build-lab-0-6-2.yaml", done.clone()),
+            (proof.as_str(), echo_proof(outcome)),
+        ]);
+        let views = workload_views(&record, &lab, &[], &[]);
+        let echo = views
+            .iter()
+            .find(|v| v.workload == "growth/echo")
+            .expect("echo");
+        assert_eq!(echo.state, state, "{echo:?}");
+    }
+}
+
+#[tokio::test]
+async fn once_the_undo_has_merged_the_run_stops_at_its_decision() {
+    let sample = Sample::new(KeepWrong {
+        from: From::Undone,
+        ..KeepWrong::default()
+    })
+    .await;
+    let output = sample.run(&["--yes", "--approve", "build,placement"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("the platform's first build build-lab-0-6-2 failed and is undone, and its decision build-lab-0-6-2-ax-server-check asks you, as ops: The server step of ax 28c414720e32 failed its checks in the platform's first build, which is undone whole. Answer it with tenir decide build-lab-0-6-2-ax-server-check <option>, one of: retry, Build the platform again whole.; leave, Leave ax out of the next build."),
+        "{text}"
+    );
+    assert!(sample.approvals().is_empty(), "{:?}", sample.approvals());
 }

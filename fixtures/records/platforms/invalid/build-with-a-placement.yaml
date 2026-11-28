@@ -1,0 +1,18 @@
+# expect: workloads | nothing is placed while a build is under way
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.1.0
+build: { entry: build-lab-0-1-0, from: 06da3b73fc9aacf144a061f1c9beb110949f1814 }
+components:
+  - name: argo-cd
+    pack: argo-cd
+    version: v3.2.1
+    reason: The cluster has no GitOps engine.
+workloads:
+  - workload: growth/release-notes
+    image: ghcr.io/acme/agents/release-notes@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    original: ghcr.io/acme/agents/release-notes@sha256:2222222222222222222222222222222222222222222222222222222222222222
+    command: [/agent]
+    finishWithin: 30m
+    allocation: { cpu: 500m, memory: 512Mi, atOnce: 1 }

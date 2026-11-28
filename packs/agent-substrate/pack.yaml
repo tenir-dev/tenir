@@ -4,6 +4,10 @@ kind: Pack
 name: agent-substrate
 pin:
   release: v1.0.0
+# The installer's Job defines these kinds (manifests/ate-install/generated/ in
+# Agent Substrate v1.0.0). On an empty cluster an object of one, such as the
+# worker pool's WorkerPool, is in the same sync as the Job that defines it.
+defines: [ate.dev/WorkerPool, ate.dev/SandboxConfig, ate.dev/CSIDriverConfig]
 images:
   installer: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.0@sha256:97ac78869dfccf2e8df512663e20c9a1f47bc1d926fde151fa0dd654bb1ab579
   # What the installer runs, as Agent Substrate v1.0.0's manifests pin it.

@@ -1,0 +1,43 @@
+# A step of the build failed: Tenir undoes it whole. Every component the build
+# added comes out, Argo CD and Tenir stay, and the entry closes undone. Each
+# removal's undo is none, so ops approve it.
+base: building
+remove:
+  - platform/lab/system/agent-substrate/access-policy.yaml
+  - platform/lab/system/agent-substrate/install.yaml
+  - platform/lab/system/agent-substrate/installer-access.yaml
+  - platform/lab/system/agent-substrate/keeper-access.yaml
+  - platform/lab/system/ax/namespace.yaml
+  - platform/lab/system/ax/network-policy.yaml
+  - platform/lab/system/ax/postgres.yaml
+  - platform/lab/system/ax/rbac.yaml
+  - platform/lab/system/ax/server.yaml
+  - platform/lab/system/tenir-workers/namespace.yaml
+  - platform/lab/system/tenir-workers/trial-access.yaml
+  - platform/lab/system/tenir-workers/workerpool.yaml
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: changelog lab/build-lab-0-6-2 grew, outcome: allowed, why: Tenir writes the changelog }
+  - { change: "platform lab ends its first build, build-lab-0-6-2", outcome: allowed, why: "Tenir's own note: the build ended" }
+  - { change: component lab/agent-substrate removed, outcome: needs, from: [ops], class: platform-remove, why: authority.platform-remove is ask }
+  - { change: component lab/ax removed, outcome: needs, from: [ops], class: platform-remove, why: authority.platform-remove is ask }
+  - { change: component lab/tenir-workers removed, outcome: needs, from: [ops], class: platform-remove, why: authority.platform-remove is ask }
+  - { change: generated platform/lab/REBUILD.md changed, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/access-policy.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/installer-access.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/agent-substrate/keeper-access.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/ax/namespace.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/ax/network-policy.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/ax/postgres.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/ax/rbac.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/ax/server.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-workers/namespace.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-workers/trial-access.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/tenir-workers/workerpool.yaml removed, outcome: allowed }
+  - { change: generated platform/lab/system/tenir/engine.yaml changed, outcome: allowed }
+  - { change: generated platform/lab/system/tenir/keeper.yaml changed, outcome: allowed }
+  - { change: generated platform/lab/system/tenir/namespace.yaml changed, outcome: allowed }
+  - { change: generated platform/lab/system/tenir/rbac.yaml changed, outcome: allowed }
