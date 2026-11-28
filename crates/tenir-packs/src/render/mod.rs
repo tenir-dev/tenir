@@ -358,6 +358,8 @@ pub struct StepObject {
     /// namespace, which takes the GitOps engine's application's.
     pub namespace: String,
     pub name: String,
+    /// Its sync wave, as Argo CD's marks write it.
+    pub wave: Option<u32>,
 }
 
 /// The objects that `step` of `component` renders in `tree`: those of each
@@ -394,6 +396,9 @@ pub fn step_objects(
                 kind: text(&document["kind"]),
                 namespace: text(&document["metadata"]["namespace"]),
                 name: text(&document["metadata"]["name"]),
+                wave: document["metadata"]["annotations"][argo::SYNC_WAVE]
+                    .as_str()
+                    .and_then(|w| w.parse().ok()),
             });
         }
     }
