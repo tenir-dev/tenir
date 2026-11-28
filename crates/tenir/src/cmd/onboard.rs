@@ -597,7 +597,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
         yes: options.yes,
         interactive: !json && std::io::IsTerminal::is_terminal(&std::io::stdin()),
         store: &resolved.store,
-        releases: kind::RELEASES.to_owned(),
+        releases: kind::releases(),
         registry_port: options.registry_port,
         say: &say,
     };

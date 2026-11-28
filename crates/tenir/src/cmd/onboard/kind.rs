@@ -42,6 +42,12 @@ pub const REGISTRY_IMAGE: &str =
     "registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c";
 /// Where kind's releases are downloaded from.
 pub const RELEASES: &str = "https://github.com/kubernetes-sigs/kind/releases/download";
+
+/// Where kind's releases are fetched from: `TENIR_KIND_RELEASES`, a mirror
+/// that holds them under the same paths, or GitHub.
+pub fn releases() -> String {
+    std::env::var("TENIR_KIND_RELEASES").unwrap_or_else(|_| RELEASES.to_owned())
+}
 /// The sums of kind v0.33.0's binaries, as its release gives them, for the
 /// machines Tenir has binaries for.
 const SUMS: [(&str, &str); 3] = [

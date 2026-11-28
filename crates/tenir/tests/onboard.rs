@@ -131,7 +131,9 @@ impl Machine {
             .env_clear()
             .env("PATH", self.path("bin"))
             .env("HOME", self.path("home"))
-            .env("TENIR_HOME", self.path("tenir"));
+            .env("TENIR_HOME", self.path("tenir"))
+            // A test never fetches kind from GitHub, even with a step broken.
+            .env("TENIR_KIND_RELEASES", "http://127.0.0.1:9");
         if let Some(kubeconfig) = kubeconfig {
             command.env("KUBECONFIG", kubeconfig);
         }
@@ -940,14 +942,12 @@ async fn a_kind_cluster_made_before_is_found_again() {
     let ran = parsed(&output);
     assert_eq!(ids(&ran["done"]), ["kind-cluster"], "{ran:#}");
     assert_eq!(
-        lines_with(&kind.host.machine.log("docker"), " run -d "),
-        1,
-        "no second registry"
-    );
-    assert_eq!(
-        lines_with(&kind.host.machine.log("kind"), "create cluster"),
-        1,
-        "no second cluster"
+        (
+            lines_with(&kind.host.machine.log("docker"), " run -d "),
+            lines_with(&kind.host.machine.log("kind"), "create cluster"),
+        ),
+        (1, 1),
+        "no second registry and no second cluster"
     );
     assert_eq!(
         kind.host.state()["kind"]["registry"]["started"],
