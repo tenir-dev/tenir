@@ -10,6 +10,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ### Changed
 
+- The keeper asks the gate to judge one of its pull requests again once the pull request gains an approval, once for each head and set of approvals, as `gh workflow run tenir-verify.yml -f pr=<number>` does. On GitHub an approval starts no run of the gate, so until now each approval of a step, a placement or a decision was followed by that command by hand, or the change waited up to six hours for the gate's schedule. The `tenir` app needs nothing new: it has read and write on Actions since the gate guide's step 4, for this. A request that GitHub refuses is logged, and the change waits as before.
 - `tenir accept` waits for the gate's verdict on the head it leaves, and merges once the gate has passed it: one `tenir accept` takes a drafted declaration to merged. Before, a commit of Tenir's draft started a run of the gate, so the first `tenir accept` left the pull request approved and open, and a second one merged it. It waits for 20 minutes at most. When the gate fails the pull request, it prints the gate's report and exits with status 1. When GitHub took its approval and the gate's verdict fails, that verdict may be from before the approval, which starts no run of the gate, so it asks the gate's workflow once to judge the pull request again, as `gh workflow run` does. `--no-wait` keeps the behaviour of before.
 
 ### Fixed

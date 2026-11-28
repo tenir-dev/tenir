@@ -241,13 +241,7 @@ kubectl --context kind-lab -n tenir-system port-forward svc/tenir-keeper 8080:80
 tenir status
 ```
 
-For each pull request that waits for ops, read it, approve it on GitHub as `avery`, and ask the gate to look again, since an approval starts no run of it:
-
-```bash
-gh workflow run tenir-verify.yml --repo acme/record -f pr=<number>
-```
-
-The keeper merges each one on its next tick once the gate has passed.
+For each pull request that waits for ops, read it and approve it on GitHub as `avery`. An approval starts no run of the gate, so on its next tick the keeper asks the gate to judge the pull request again, and on a later one merges it once the gate has passed.
 
 If the check on `Place growth/echo on lab` says that its image cannot be checked, the gate cannot reach the registry: see step 5.
 

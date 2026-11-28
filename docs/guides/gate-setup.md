@@ -215,13 +215,7 @@ cd .. && rm -rf record-check
 
 ## Running the gate again after an approval
 
-An approval starts no workflow run. After someone approves a pull request, ask the gate to look again, or wait up to six hours for its scheduled run:
-
-```bash
-gh workflow run tenir-verify.yml --repo "$REPO" -f pr=<number>
-```
-
-Without `-f pr`, it checks every open pull request. A merge into the default branch also runs it for every open pull request, so a hold that ops merge reaches them all.
+An approval starts no workflow run. When one of Tenir's own pull requests gains an approval, the keeper asks the gate to judge it again, once for each head and set of approvals, through the `tenir` app's right on Actions from step 4. Any other pull request is judged again when it moves, when the default branch moves, and every six hours. To have one judged at once, run the workflow `tenir-verify` from the repository's Actions tab with the pull request's number; without a number, it judges every open pull request. A merge into the default branch also runs it for every open pull request, so a hold that ops merge reaches them all.
 
 ## Keeping the gate's workflow current
 
