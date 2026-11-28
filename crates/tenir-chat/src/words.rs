@@ -12,7 +12,7 @@
 //! while the workload is still unmet, and no word here says a workload is
 //! kept unless a run kept its promise or the keeper has it kept.
 
-use crate::{Asked, Matter, MatterKind, Outcome, Waiting};
+use crate::{Asked, CharterPart, Matter, MatterKind, Outcome, Waiting};
 
 /// The matter's first line, such as "growth/release-notes is unmet" or
 /// "Decision for ops, answered". A matter that closed without its workload
@@ -64,14 +64,51 @@ pub fn kept_again(matter: &Matter) -> bool {
         .is_some_and(|e| e.outcome == Outcome::KeptAgain)
 }
 
+/// The part of the charter that a request to change it names, in code's
+/// words, such as "growth's reach" or "my authority". A team's part is the
+/// named team's, or else the workload's; a team that is no name is not
+/// said.
+pub fn charter_part(part: CharterPart, team: Option<&str>, workload: Option<&str>) -> String {
+    said(part, team, workload).0
+}
+
+/// The part's words, and whether they are plural.
+fn said(part: CharterPart, team: Option<&str>, workload: Option<&str>) -> (String, bool) {
+    let team = team
+        .and_then(crate::listing::named)
+        .filter(|t| !t.contains('/'))
+        .or_else(|| {
+            workload
+                .and_then(crate::listing::named)
+                .and_then(|w| w.split_once('/').map(|(team, _)| team.to_owned()))
+        })
+        .map_or_else(|| "a team's".to_owned(), |team| format!("{team}'s"));
+    match part {
+        CharterPart::Reach => (format!("{team} reach"), false),
+        CharterPart::Share => (format!("{team} share of the cluster"), false),
+        CharterPart::People => (format!("{team} people"), true),
+        CharterPart::Authority => ("my authority".to_owned(), false),
+        CharterPart::Channels => ("the channels I live in".to_owned(), true),
+        CharterPart::Charter => ("the charter".to_owned(), false),
+    }
+}
+
 /// What Tenir answers to a request to change the charter, such as a team's
-/// reach, which it cannot make whoever asks: code's words, in Slack and in
-/// the console alike.
-pub fn cannot_amend(what: &str) -> String {
-    let what = what.trim().trim_end_matches('.');
-    format!(
-        "I cannot change {what}: it is in the charter, which only ops change. Until they do, {what} stays as it is."
-    )
+/// reach, which it cannot make whoever asks: code's words, from the part
+/// the request names, in Slack and in the console alike.
+pub fn cannot_amend(part: CharterPart, team: Option<&str>, workload: Option<&str>) -> String {
+    if part == CharterPart::Charter {
+        return "I cannot change the charter: only ops change it. Until they do, it stays as it is."
+            .to_owned();
+    }
+    match said(part, team, workload) {
+        (what, false) => format!(
+            "I cannot change {what}: it is in the charter, which only ops change. Until they do, {what} stays as it is."
+        ),
+        (what, true) => format!(
+            "I cannot change {what}: they are in the charter, which only ops change. Until they do, {what} stay as they are."
+        ),
+    }
 }
 
 /// What failed or is asked, the engine's reading of why, and, while the
@@ -409,6 +446,63 @@ mod tests {
         );
         decision.asked.as_mut().unwrap().withdrawn = None;
         assert_eq!(ended(&decision), "The decision for ops is closed.");
+    }
+
+    #[test]
+    fn a_refused_change_to_the_charter_names_its_part_in_code_s_words() {
+        let cases = [
+            (
+                CharterPart::Reach,
+                Some("growth"),
+                None,
+                "I cannot change growth's reach: it is in the charter, which only ops change. Until they do, growth's reach stays as it is.",
+            ),
+            // The team of the workload, where the request names none.
+            (
+                CharterPart::Share,
+                None,
+                Some("growth/nosy"),
+                "I cannot change growth's share of the cluster: it is in the charter, which only ops change. Until they do, growth's share of the cluster stays as it is.",
+            ),
+            (
+                CharterPart::People,
+                Some("Growth"),
+                None,
+                "I cannot change growth's people: they are in the charter, which only ops change. Until they do, growth's people stay as they are.",
+            ),
+            // Words where a team goes are not said.
+            (
+                CharterPart::Reach,
+                Some("add example.com to nosy's reach"),
+                Some("nosy"),
+                "I cannot change a team's reach: it is in the charter, which only ops change. Until they do, a team's reach stays as it is.",
+            ),
+            (
+                CharterPart::Authority,
+                Some("growth"),
+                None,
+                "I cannot change my authority: it is in the charter, which only ops change. Until they do, my authority stays as it is.",
+            ),
+            (
+                CharterPart::Channels,
+                None,
+                None,
+                "I cannot change the channels I live in: they are in the charter, which only ops change. Until they do, the channels I live in stay as they are.",
+            ),
+            (
+                CharterPart::Charter,
+                Some("growth"),
+                None,
+                "I cannot change the charter: only ops change it. Until they do, it stays as it is.",
+            ),
+        ];
+        for (part, team, workload, words) in cases {
+            assert_eq!(cannot_amend(part, team, workload), words, "{part:?}");
+        }
+        assert_eq!(
+            charter_part(CharterPart::Reach, None, Some("`Growth/Nosy`")),
+            "growth's reach"
+        );
     }
 
     #[test]

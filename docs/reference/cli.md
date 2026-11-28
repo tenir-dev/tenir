@@ -17,6 +17,7 @@ The text here follows `tenir <command> --help` for Tenir 0.6.2. When the two dif
 | [`install`](#tenir-install) | Prints the bootstrap manifests, or how to remove Tenir | Ops | Prints only |
 | [`hold`](#tenir-hold) | Stops every change Tenir makes to a cluster | Ops only | GitHub, in your name |
 | [`keeper`](#tenir-keeper) | Runs the keeper | The keeper's Deployment | Inside the cluster |
+| [`onboard`](#tenir-onboard) | Reads what this machine, GitHub, the cluster and the registry offer, and takes them to a task Tenir keeps | Whoever sets Tenir up on a kind cluster | Reads only, for `discover`; this machine |
 | [`pin`](#tenir-pin) | Keeps a component at a version | Ops only | GitHub, in your name |
 | [`preflight`](#tenir-preflight) | Judges what a cluster offers against what every pack needs | Ops | Reads the cluster |
 | [`release`](#tenir-release) | Lets Tenir change a held cluster again | Ops only | GitHub, in your name |
@@ -335,6 +336,51 @@ containers:
     args: [keeper]
 ```
 
+## `tenir onboard`
+
+Take this machine, with Docker and a signed-in `gh`, to a task that Tenir keeps on a kind cluster; `discover` first, which only reads.
+
+```text
+tenir onboard [OPTIONS]
+tenir onboard discover [OPTIONS]
+```
+
+`tenir onboard discover` runs four probes together. They only read: `discover` changes nothing on the machine, the cluster or GitHub, and writes no state.
+
+| Probe | What it reads |
+| --- | --- |
+| Machine | Whether Docker answers, and through which context; its memory, CPUs and kernel, against the [quickstart's table](../quickstart.md#what-you-need); its architecture. It runs `docker context ls` and `docker info`. |
+| GitHub | Whether `gh` is signed in, and as whom; the token's scopes, of which onboarding needs `repo`, `read:org` and `workflow`; your account and the organisations you own; whether the owner's plan allows a ruleset on a private repository; and the record repository, or apps of the names onboarding gives them, when they are there already. Each request is a `GET`, with the token that `gh auth token` gives, which is never printed. |
+| Cluster | The kube contexts, the kind clusters that Docker runs, and, for the cluster onboarding drives when it runs, what [`tenir preflight`](#tenir-preflight) reports, through a client that can only read. |
+| Registry | The registry on the cluster's Docker network, or the one `--registry` names, and whether anyone may pull from it, as kind's workers do. It only pulls. |
+
+Each finding is `found`, `missing` or `choose`, or `unknown` when it could not be read. A `missing` says in one line how to fix it, and who does: you, before the steps that need it can run, or a step of `tenir onboard`. A `choose` names its default and the flag that changes it, such as `--owner` when you own organisations.
+
+Then it prints the plan: the ordered steps to "kept", each marked `tenir`, which it does itself, `click`, one page on GitHub that it opens, or `choose`, a default from discovery that you may change with a flag: the owner, the repository's name, the cluster's name and the team. On a machine with only Docker and a signed-in `gh`, the plan has 18 steps, four of them clicks. A step done is left out. A step that this release cannot run yet is in the plan all the same, marked as such.
+
+`tenir onboard` runs the plan's steps in order, from where the last run stopped, and records each one as it ends, so a run that is stopped goes on from the step after the last one done. It stops at a step that waits on you, naming the fix, and at a step this release cannot run yet. This release records the four choices, then stops at the step that creates the kind cluster.
+
+What is done and what was chosen are kept in `~/.config/tenir/onboard/<cluster>.json`, beside `login.json`, readable by you alone; `$TENIR_HOME/onboard/` when `TENIR_HOME` is set. The apps' keys go into files in `onboard/<cluster>/` beside it, and the state holds their paths: never a key, a token or a client secret, and it refuses to write a state that holds one. A choice changes with its flag until the step that depends on it is done: the owner, the repository and the team until the record repository is created.
+
+`discover` exits with status 0 when nothing waits on you, and 1 when something missing is yours to fix. `tenir onboard` exits with 0 once every step is done, and 1 when it stops at a step.
+
+| Flag | Meaning |
+| --- | --- |
+| `--cluster <CLUSTER>` | The cluster's name, in kind and in the record. Default: the one being onboarded on this machine, or `tenir`. |
+| `--owner <OWNER>` | The record's owner: your GitHub account or an organisation you own. Default: the first of them whose plan has rulesets on private repositories, your account first. |
+| `--repository <REPOSITORY>` | The record repository's name. Default: `tenir-record`. |
+| `--team <TEAM>` | The first team, which the sample task is for. Default: `growth`. |
+| `--docker-context <DOCKER_CONTEXT>` | The Docker context to use. Default: the current one. |
+| `--registry <REGISTRY>` | A registry path the cluster pulls from instead of a registry on this machine, such as `ghcr.io/acme/agents`. Kind's workers pull from it without signing in. |
+| `--api <API>` | GitHub's API. Default: `https://api.github.com`. |
+| `--json` | Print JSON: for `discover`, the findings, the plan and what each probe read; for `tenir onboard`, the steps it did and where it stopped. |
+
+```bash
+tenir onboard discover
+tenir onboard discover --owner acme --json
+tenir onboard
+```
+
 ## `tenir pin`
 
 Keep a component at a version, in your name; ops only.
@@ -614,7 +660,7 @@ This is the mode the agent's Deployment runs, which the `tenir` pack renders onc
 | `--url <URL>` | The model's endpoint. For Anthropic, empty means Anthropic's own. Env: `TENIR_ENGINE_URL`. |
 | `--model <MODEL>` | The model. Env: `TENIR_ENGINE_MODEL`. Default: `claude-haiku-5-5`. |
 | `--provider <PROVIDER>` | `anthropic`, or `openai` for any endpoint that speaks OpenAI's API. Env: `TENIR_ENGINE_PROVIDER`. Default: `anthropic`. |
-| `--turns <TURNS>` | The most turns of the model for one answer. Default: `12`. |
+| `--turns <TURNS>` | The most turns of the model for one answer. The last offers no tool, so that the model answers from what it read. Default: `12`. |
 | `--tokens <TOKENS>` | The most tokens the model writes in one turn. Default: `4000`. |
 | `--seconds <SECONDS>` | The most seconds one answer takes. Default: `180`. |
 

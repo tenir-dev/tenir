@@ -174,13 +174,7 @@ authority:
 
 Every upgrade step in this release's packs is of the class `platform-upgrade`. So with that charter, ops approve every step of every upgrade, Tenir's own included. The `done` pull request of a move within one minor release is a `platform-patch`, which Tenir merges alone; that of any other move is a `platform-upgrade`, which ops approve.
 
-To approve, someone in the charter's `people.ops` approves the pull request on GitHub. An approval starts no run of the gate, so run it again, or wait up to six hours for its schedule:
-
-```bash
-gh workflow run tenir-verify.yml --repo acme/record -f pr=<number>
-```
-
-Once `tenir/verify` has passed, the keeper merges the pull request on its next tick. `tenir status` lists the pull requests that wait for approvals, and from whom.
+To approve, someone in the charter's `people.ops` approves the pull request on GitHub. An approval starts no run of the gate, so the keeper asks the gate to judge the pull request again, and merges it once `tenir/verify` has passed. `tenir status` lists the pull requests that wait for approvals, and from whom.
 
 To let Tenir upgrade without asking, ops set `platform-upgrade: alone` in the charter, through a pull request of their own. A step whose undo is `none` still goes to ops.
 
