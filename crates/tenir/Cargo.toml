@@ -22,7 +22,7 @@ clap.workspace = true
 futures.workspace = true
 jiff.workspace = true
 k8s-openapi.workspace = true
-kube.workspace = true
+kube = { workspace = true, features = ["ws"] }
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -43,7 +43,7 @@ tenir-record.workspace = true
 tenir-secrets.workspace = true
 tenir-slack.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process", "signal", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "signal", "time"] }
 
 [dev-dependencies]
 wiremock.workspace = true
