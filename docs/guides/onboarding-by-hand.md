@@ -134,7 +134,7 @@ A registry that GitHub's runners can read needs neither.
 
 > `tenir onboard`'s step `images` makes the same copy.
 
-Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. `tenir copy-images` copies every image this release runs into the kind registry: Tenir's own image, then each image the packs pin, each under its digest. It uses your Docker credentials for each registry, as `docker pull` does, and when a registry refuses an image for want of them, it names the `docker login` to run. On a Mac with two Dockers, [its reference](../reference/cli.md#tenir-copy-images) says which keychain helper reads the sign-in. Running it again copies nothing, so the second line below only reads where Tenir's own image went:
+Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. `tenir copy-images` copies every image this release runs into the kind registry: Tenir's own image, then each image the packs pin, each under its digest. It uses your Docker credentials for each registry, as `docker pull` does, and when a registry refuses an image for want of them, it names the `docker login` to run. Run it with the `docker` that your shell runs: on a Mac with two Dockers, the other one's keychain helper cannot read the sign-in without asking, as [its reference](../reference/cli.md#tenir-copy-images) says. Running it again copies nothing, so the second line below only reads where Tenir's own image went:
 
 ```bash
 tenir copy-images --to localhost:5001/acme
