@@ -75,7 +75,9 @@ async fn the_job_wraps_as_this_machine_does() {
         runner: &runner,
         to: &to,
         architecture: &architecture,
-        credentials: &CredentialSource::DockerConfig,
+        // The suite's registry needs no sign-in, so the developer's Docker
+        // configuration is not read and no credential helper is asked.
+        credentials: &CredentialSource::None,
         endpoints: &[],
     })
     .await
