@@ -28,7 +28,7 @@ A manual run of the release workflow builds everything and publishes nothing, wh
 
 ## The acceptance run
 
-`suite/acceptance.sh <tag>` runs a published release through the gate's proofs, every scenario of a full run, the live tests and the console scenario, with the release's own artifacts; its opening comment says what it needs. A release's acceptance needs every scenario run, `conflict-allocation` and `engine-eval` among them, so it runs on a machine whose node kernel counts memory pressure (PSI). On a kernel that does not, the suite reports those two as not run, and the acceptance fails. It ends with the onboarding test, `suite/onboard.sh`, which installs the release with its line from `dl.tenir.dev` and runs `tenir onboard` until the sample task is kept. That needs the test's seed, made once as [Testing](testing.md#the-onboarding-test) says.
+`suite/acceptance.sh <tag>` runs a published release through the gate's proofs, every scenario of a full run, the live tests and the console scenario, with the release's own artifacts; its opening comment says what it needs. A release's acceptance needs every scenario run, `conflict-allocation` and `engine-eval` among them, so it runs on a machine whose node kernel counts memory pressure (PSI). On a kernel that does not, the suite reports those two as not run, and the acceptance fails. It ends with the onboarding test, `suite/onboard.sh`, which installs the release with its line from `dl.tenir.dev` and runs `tenir onboard` until the sample task is kept. That needs the test's seed in `TENIR_ONBOARD_SEED`, and its record in `TENIR_ONBOARD_RESET`, which the test resets, as [Testing](testing.md#the-onboarding-test) says.
 
 ## dl.tenir.dev
 

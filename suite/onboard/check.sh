@@ -35,6 +35,7 @@ version=9.9.9
 base=1111111111111111111111111111111111111111
 later=2222222222222222222222222222222222222222
 system=/usr/bin:/bin:/usr/sbin:/sbin
+record_reset="--reset alice/onboard-test"
 export COPYFILE_DISABLE=1
 
 platform() {
@@ -59,7 +60,7 @@ bake() {
   shift 2
   {
     head -n 1 "${from}"
-    printf 'standin=%q\nversion=%q\n' "${c}" "${version}"
+    printf 'standin=%q\nversion=%q\nbase=%q\n' "${c}" "${version}" "${base}"
     for setting in "$@"; do printf '%s\n' "${setting}"; done
     tail -n +2 "${from}"
   } >"${to}"
@@ -68,33 +69,33 @@ bake() {
 
 # What the seed holds, file by file, to tell later whether it changed.
 fingerprint() {
-  (cd "$1" && find . -type f ! -path './.lock*' | sort | while IFS= read -r f; do sums "${f}"; done)
+  (cd "$1" && find . -type f ! -path './onboard-test.lock*' | sort | while IFS= read -r f; do sums "${f}"; done)
 }
 
 # A case's folder, for the case $1, where the stand-in tenir does $2: the
-# stand-ins, a seed as `tenir onboard --until gate` and `down` leave one,
-# made in $3 [the seed's own folder], the record on the stand-in gh, and the
-# release.
+# stand-ins; a seed, Tenir's folder as `tenir onboard --until gate` and
+# `down` leave it, made in $3 [where it is]; the record on the stand-in gh;
+# and the release.
 setup() {
   c=${work}/$1
-  local made=${3:-${work}/$1/seed/home} keys s file
+  local made=${3:-${work}/$1/seed} keys s file
   mkdir -p "${c}/bin" "${c}/gh/pulls" "${c}/release" "${c}/home"
   for s in gh docker tenir-suite; do bake "${here}/standins/${s}.sh" "${c}/bin/${s}"; done
   bake "${here}/standins/tenir.sh" "${c}/tenir" "behaviour=$2"
   tar -C "${c}" -czf "${c}/release/tenir-${version}-$(platform).tar.gz" tenir
   (cd "${c}/release" && sums "tenir-${version}-$(platform).tar.gz" >SHA256SUMS)
 
-  keys=${c}/seed/home/onboard/onboard-test
+  keys=${c}/seed/onboard/onboard-test
   mkdir -p "${keys}/runner"
-  chmod 700 "${c}/seed" "${c}/seed/home" "${c}/seed/home/onboard" "${keys}"
+  chmod 700 "${c}/seed" "${c}/seed/onboard" "${keys}"
   for file in verify.pem tenir.pem tenir.client-secret tenir.webhook-secret runner/.credentials; do
     echo "a stand-in, not a key" >"${keys}/${file}"
     chmod 600 "${keys}/${file}"
   done
-  printf '{"login": "alice", "token": "stand-in"}\n' >"${c}/seed/home/login.json"
-  chmod 600 "${c}/seed/home/login.json"
+  printf '{"login": "alice", "token": "stand-in"}\n' >"${c}/seed/login.json"
+  chmod 600 "${c}/seed/login.json"
   made=${made}/onboard/onboard-test
-  cat >"${c}/seed/home/onboard/onboard-test.json" <<EOF
+  cat >"${c}/seed/onboard/onboard-test.json" <<EOF
 {
   "version": 1,
   "cluster": "onboard-test",
@@ -117,9 +118,7 @@ setup() {
   "agreed": {"github": "2026-11-01T00:00:00Z"}
 }
 EOF
-  chmod 600 "${c}/seed/home/onboard/onboard-test.json"
-  printf 'made=2026-11-01T00:00:00Z\nhome=%s\nrecord=alice/onboard-test\ncluster=onboard-test\nbase=%s\nversion=%s\n' \
-    "${3:-${c}/seed/home}" "${base}" "${version}" >"${c}/seed/seed.txt"
+  chmod 600 "${c}/seed/onboard/onboard-test.json"
 
   echo alice/onboard-test >"${c}/gh/repository"
   echo 7 >"${c}/gh/ruleset"
@@ -130,17 +129,39 @@ EOF
   # An earlier run's first pull request, which this run must not count.
   echo '{"number": 1, "title": "Build the platform on onboard-test", "user": {"login": "tenir-alice[bot]", "type": "Bot"}, "created_at": "2026-01-01T00:00:00Z", "state": "closed"}' \
     >"${c}/gh/pulls/1.json"
-  fingerprint "${c}/seed" >"${c}/seed.before"
 }
 
-# Runs suite/onboard.sh in the case's folder, with the variables $@ added;
-# ARG, when set, is its argument.
+# Changes the seed's state with the Python $1, which edits `state`.
+edit_state() {
+  python3 -I - "${c}/seed/onboard/onboard-test.json" "$1" <<'EOF'
+import json, sys
+path, code = sys.argv[1], sys.argv[2]
+state = json.load(open(path))
+exec(code)
+with open(path, "w") as f:
+    json.dump(state, f, indent=2)
+EOF
+}
+
+# Runs suite/onboard.sh in the case's folder with the arguments ARGS, and
+# with the variables $@ added; in the background with BACKGROUND=1, which
+# sets pid.
 run() {
-  env -i HOME="${c}/home" PATH="${c}/bin:${system}" TMPDIR="${TMPDIR:-/tmp}" \
-    TENIR_ONBOARD_SEED="${c}/seed" TENIR_ONBOARD_WORK="${c}/work" TENIR_ONBOARD_RELEASE_DIR="${c}/release" \
-    TENIR_SUITE_BIN="${c}/bin/tenir-suite" TENIR_IMAGE_REPOSITORY=registry.test/tenir TENIR_GITHUB_TOKEN=leaked \
-    "$@" "${shell}" "${root}/suite/onboard.sh" ${ARG:+"${ARG}"} >"${c}/out" 2>&1
-  echo $? >"${c}/status"
+  local -a call
+  [[ ! -d ${c}/seed ]] || fingerprint "${c}/seed" >"${c}/seed.before"
+  call=(env -i HOME="${c}/home" PATH="${c}/bin:${system}" TMPDIR="${TMPDIR:-/tmp}"
+    TENIR_ONBOARD_SEED="${c}/seed" TENIR_ONBOARD_WORK="${c}/work" TENIR_ONBOARD_RELEASE_DIR="${c}/release"
+    TENIR_SUITE_BIN="${c}/bin/tenir-suite" TENIR_IMAGE_REPOSITORY=registry.test/tenir TENIR_GITHUB_TOKEN=leaked
+    "$@" "${shell}" "${root}/suite/onboard.sh")
+  if [[ -n ${BACKGROUND:-} ]]; then
+    # shellcheck disable=SC2086 # ARGS is the script's words, split on purpose
+    "${call[@]}" ${ARGS} >"${c}/out" 2>&1 &
+    pid=$!
+  else
+    # shellcheck disable=SC2086 # ARGS is the script's words, split on purpose
+    "${call[@]}" ${ARGS} >"${c}/out" 2>&1
+    echo $? >"${c}/status"
+  fi
 }
 
 check() {
@@ -168,15 +189,22 @@ PUT repos/alice/onboard-test/rulesets/7 enforcement=active" ]]
 no_writes() { [[ -z "$(writes)" ]]; }
 at_base() { [[ "$(cat "${c}/gh/main")" == "${base}" && "$(cat "${c}/gh/enforcement")" == active ]]; }
 untouched() { [[ "$(cat "${c}/gh/main")" == "${later}" && "$(cat "${c}/gh/enforcement")" == active ]]; }
+ruleset_on() { [[ "$(cat "${c}/gh/enforcement")" == active ]]; }
 seed_unchanged() { fingerprint "${c}/seed" | cmp -s - "${c}/seed.before"; }
-unlocked() { [[ ! -e "${c}/seed/.lock" ]]; }
+unlocked() { [[ ! -e "${c}/seed/onboard-test.lock" ]]; }
 copy_gone() { ! compgen -G "${c}/work/*/home" >/dev/null; }
 copy_kept() { compgen -G "${c}/work/*/home" >/dev/null; }
 summary() { cat "${c}"/work/*/logs/summary.txt 2>/dev/null; }
 summary_says() { summary | grep -qF -- "$1"; }
+summary_says_match() { summary | grep -qE -- "$1"; }
 never_onboarded() { silent "${c}/tenir.log" "argv: onboard --yes"; }
 down_ran() { says_line "${c}/tenir.log" "argv: onboard down --yes"; }
 not_down() { silent "${c}/tenir.log" "argv: onboard down"; }
+# The four files the state names are the seed's own, and there.
+keys_in_seed() {
+  [[ "$(grep -c "^key: ${c}/seed/onboard/onboard-test/" "${c}/tenir.log")" == 4 ]] && silent "${c}/tenir.log" "key missing"
+}
+github_side="done: cluster docker gate owner record repository ruleset-check team tenir-app tenir-install verify-app verify-install"
 # The tools of the list that the system's own folders hold, as the summary
 # names them.
 others() {
@@ -197,6 +225,9 @@ case_kept() {
   run
   local run_dir="${c}/work/[0-9TZ]*"
   check "it ends with 0" status_is 0
+  check "it says what it is about to do to the record" says "${c}/out" "resetting alice/onboard-test, as --reset agrees: its ruleset tenir-gate (7) is lifted, main moves from 2222222 to the seed's base 1111111, which takes 3 commits of earlier runs off it"
+  check "the record's main is put back at the base, the ruleset lifted meanwhile" reset_only
+  check "the record ends at the base, its ruleset active" at_base
   check "the install line installs the release" says "${c}/out" "PASS the install line installed tenir ${version}"
   check "tenir onboard is typed as the person types it" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement"
   check "it runs in Tenir's folder of the run" says_match "${c}/tenir.log" "^TENIR_HOME=${run_dir}/home\$"
@@ -205,11 +236,11 @@ case_kept() {
   check "it is given TENIR_IMAGE_REPOSITORY" says_line "${c}/tenir.log" "TENIR_IMAGE_REPOSITORY=registry.test/tenir"
   check "it is given nothing else of this environment" says_line "${c}/tenir.log" "TENIR_GITHUB_TOKEN="
   check "it has no terminal to ask at" says_line "${c}/tenir.log" "stdin: not a terminal"
-  check "the files its state names are the run's copies" says_line "${c}/tenir.log" "keys: in TENIR_HOME"
-  check "the seed's runner folder is not copied" says_line "${c}/tenir.log" "runner folder: absent"
+  check "the keys stay in the seed's folder, where its state names them" keys_in_seed
+  check "Tenir's folder of the run holds the state alone, no key" says_line "${c}/tenir.log" "files in TENIR_HOME: ./onboard/onboard-test.json"
+  check "its sign-in is a link to the seed's" says_line "${c}/tenir.log" "login: a link to ${c}/seed/login.json"
+  check "its state starts after the gate" says_line "${c}/tenir.log" "${github_side}"
   check "the record's ruleset is on while tenir onboard runs" says_line "${c}/tenir.log" "ruleset: active"
-  check "the record's main is put back at the base, the ruleset lifted meanwhile" reset_only
-  check "the record ends at the base, its ruleset active" at_base
   check "Tenir's first pull request is the run's, not an earlier run's" summary_says "Tenir's first pull request: #7 \"Build the platform on onboard-test: 9 steps of 4 components\","
   check "two commands are typed" summary_says "commands typed: 2"
   check "the line is counted as typed" summary_says "| TENIR_DOWNLOAD_URL=http://127.0.0.1:"
@@ -219,26 +250,42 @@ case_kept() {
   check "the result is kept" summary_says "result: kept"
   check "tenir onboard down takes the cluster down" down_ran
   check "the logs pass the secret filter" says_match "${c}/checker.log" "^argv: --check-logs ${run_dir}/logs\$"
-  check "the run's copy of the seed goes" copy_gone
+  check "the run's copy goes" copy_gone
   check "the seed is as it was" seed_unchanged
   check "the lock is released" unlocked
 }
-summary_says_match() { summary | grep -qE -- "$1"; }
 
 case_renewed() {
   setup renewed renewed
   run
   check "it ends with 0" status_is 0
-  check "the seed keeps the renewed sign-in" says_line "${c}/seed/home/login.json" '{"login": "alice", "token": "renewed"}'
-  check "it says so" says "${c}/out" "the run renewed your sign-in: the seed keeps the new one"
-  check "the renewed sign-in is yours alone" [ "$(mode "${c}/seed/home/login.json")" = 600 ]
+  check "the seed keeps the renewed sign-in" says_line "${c}/seed/login.json" '{"login": "alice", "token": "renewed"}'
+  check "it says so" says "${c}/out" "the run renewed the seed's sign-in: the seed keeps the new one"
+  check "the renewed sign-in is yours alone" [ "$(mode "${c}/seed/login.json")" = 600 ]
 }
 
 case_moved() {
-  setup moved kept /nowhere/made-elsewhere/home
+  setup moved kept /nowhere/made-elsewhere
   run
   check "it ends with 0" status_is 0
-  check "the paths of a seed made elsewhere are moved to the run's copy" says_line "${c}/tenir.log" "keys: in TENIR_HOME"
+  check "the paths of a seed made elsewhere are moved to where it is" keys_in_seed
+}
+
+case_pastgate() {
+  setup pastgate kept
+  edit_state 'for step in ["kind-cluster", "runner", "images", "install", "context", "sample", "build", "placement", "kept"]:
+    state["done"][step] = {"at": "2026-11-02T00:00:00Z"}
+state["kind"] = {"kind": "/nowhere/kind", "kindVersion": "v0.33.0", "nodeImage": "kindest/node", "context": "kind-onboard-test", "network": "kind", "registryPath": "localhost:5001/tenir"}
+state["runner"] = {"name": "tenir-onboard-test-runner", "label": "tenir-onboard-test", "work": "/nowhere/runner"}
+state["keeper"] = "http://127.0.0.1:18080"
+state["agreed"]["cluster"] = "2026-11-02T00:00:00Z"'
+  run
+  check "it ends with 0" status_is 0
+  check "it says which steps it does again" says "${c}/out" "the seed's steps after the gate are done again: build context images install kept kind-cluster placement runner sample"
+  check "its state starts after the gate" says_line "${c}/tenir.log" "${github_side}"
+  check "its state has no cluster, runner or keeper of the seed's" says_line "${c}/tenir.log" "slots: agreed apps chosen cluster done gate record version"
+  check "its state has the GitHub side agreed, not the cluster" says_line "${c}/tenir.log" "agreed: github"
+  check "the seed is as it was" seed_unchanged
 }
 
 case_leftopen() {
@@ -251,6 +298,15 @@ case_leftopen() {
   check "it closes nothing" reset_only
 }
 
+case_lifted() {
+  setup lifted kept
+  echo disabled >"${c}/gh/enforcement"
+  run
+  check "it ends with 0" status_is 0
+  check "it says it found the ruleset lifted" says "${c}/out" "the ruleset tenir-gate of alice/onboard-test is disabled now"
+  check "the ruleset ends on" at_base
+}
+
 case_failed() {
   setup failed failed
   run
@@ -259,7 +315,7 @@ case_failed() {
   check "the result says why" summary_says "result: not kept: tenir onboard ended with 1"
   check "it still takes the cluster down" down_ran
   check "the record ends at the base, its ruleset active" at_base
-  check "the run's copy of the seed goes" copy_gone
+  check "the run's copy goes" copy_gone
 }
 
 case_waits() {
@@ -324,7 +380,7 @@ case_keep() {
   check "it ends with 0" status_is 0
   check "the cluster stays" not_down
   check "it says how to take it down" says_match "${c}/out" "TENIR_HOME=${c}/work/[0-9TZ]*/home KUBECONFIG=.* onboard down --yes"
-  check "the run's copy of the seed stays, for that" copy_kept
+  check "the run's copy stays, for that" copy_kept
 }
 
 case_downfails() {
@@ -350,7 +406,37 @@ case_norestore() {
   run
   check "it ends with 1" status_is 1
   check "it reads the ruleset back" says "${c}/out" "FAIL the ruleset 7 of alice/onboard-test is not active again"
+  check "it says where to turn the ruleset on" says "${c}/out" "FAIL the ruleset tenir-gate of alice/onboard-test may still be lifted: turn it on at https://github.com/alice/onboard-test/settings/rules/7"
   check "tenir onboard never runs" never_onboarded
+}
+
+case_stopped() {
+  setup stopped kept
+  : >"${c}/gh/slow-move"
+  local _
+  BACKGROUND=1 run
+  for _ in $(seq 1 100); do
+    grep -q '^PATCH ' "${c}/gh/calls.log" 2>/dev/null && break
+    sleep 0.1
+  done
+  kill -TERM "${pid}"
+  wait "${pid}"
+  echo $? >"${c}/status"
+  check "it ends with 143" status_is 143
+  check "the ruleset is on again after a stop while it was lifted" ruleset_on
+  check "it says so" says "${c}/out" "the ruleset tenir-gate of alice/onboard-test is on again"
+  check "tenir onboard never runs" never_onboarded
+  check "the lock is released" unlocked
+}
+
+case_liftlost() {
+  setup liftlost kept
+  : >"${c}/gh/lift-lost"
+  run
+  check "it ends with 1" status_is 1
+  check "it says the lift failed" says "${c}/out" "FAIL lifting the ruleset 7 of alice/onboard-test"
+  check "the ruleset is on again, though GitHub's answer was lost" ruleset_on
+  check "main is not moved" untouched
 }
 
 case_noonboard() {
@@ -371,24 +457,33 @@ case_liftrefused() {
   check "tenir onboard never runs" never_onboarded
 }
 
+# Serves the case's folder served/ on 127.0.0.1, and sets port.
+serve() {
+  local _
+  python3 -u -m http.server 0 --bind 127.0.0.1 --directory "${c}/served" >"${c}/server.log" 2>&1 &
+  server=$!
+  port=""
+  for _ in $(seq 1 150); do
+    port=$(sed -n 's/.* port \([0-9][0-9]*\) .*/\1/p' "${c}/server.log" | head -n 1)
+    [[ -z ${port} ]] || break
+    sleep 0.2
+  done
+}
+unserve() {
+  kill "${server}" 2>/dev/null
+  wait "${server}" 2>/dev/null
+  server=""
+}
+
 case_url() {
   setup url kept
   mkdir -p "${c}/served/v${version}"
   cp "${c}/release/"* "${root}/scripts/install.sh" "${c}/served/v${version}/"
   cp "${root}/scripts/install.sh" "${c}/served/install.sh"
   echo "${version}" >"${c}/served/latest"
-  python3 -u -m http.server 0 --bind 127.0.0.1 --directory "${c}/served" >"${c}/server.log" 2>&1 &
-  server=$!
-  local port="" _
-  for _ in $(seq 1 50); do
-    port=$(sed -n 's/.* port \([0-9][0-9]*\) .*/\1/p' "${c}/server.log" | head -n 1)
-    [[ -z ${port} ]] || break
-    sleep 0.2
-  done
+  serve
   run TENIR_ONBOARD_RELEASE_DIR= TENIR_DOWNLOAD_URL="http://127.0.0.1:${port}/"
-  kill "${server}" 2>/dev/null
-  wait "${server}" 2>/dev/null
-  server=""
+  unserve
   check "it ends with 0" status_is 0
   check "the line downloads from TENIR_DOWNLOAD_URL" summary_says "curl -fsSL http://127.0.0.1:${port}/install.sh | TENIR_DOWNLOAD_URL=http://127.0.0.1:${port} bash"
 }
@@ -396,18 +491,9 @@ case_url() {
 case_urlwrongpin() {
   setup urlwrongpin kept
   mkdir -p "${c}/served"
-  python3 -u -m http.server 0 --bind 127.0.0.1 --directory "${c}/served" >"${c}/server.log" 2>&1 &
-  server=$!
-  local port="" _
-  for _ in $(seq 1 50); do
-    port=$(sed -n 's/.* port \([0-9][0-9]*\) .*/\1/p' "${c}/server.log" | head -n 1)
-    [[ -z ${port} ]] || break
-    sleep 0.2
-  done
+  serve
   run TENIR_ONBOARD_RELEASE_DIR= TENIR_DOWNLOAD_URL="http://127.0.0.1:${port}" TENIR_ONBOARD_VERSION=9.9.8
-  kill "${server}" 2>/dev/null
-  wait "${server}" 2>/dev/null
-  server=""
+  unserve
   check "it ends with 2" status_is 2
   check "it says the server holds no such release" says "${c}/out" "NOT STARTED: http://127.0.0.1:${port} holds no release 9.9.8"
   check "it changes nothing on the record" no_writes
@@ -428,14 +514,75 @@ case_wrongpin() {
   check "it changes nothing on the record" no_writes
 }
 
-case_noseed() {
-  setup noseed kept
-  rm "${c}/seed/seed.txt"
+case_usage() {
+  setup usage kept
+  ARGS="--reset"
   run
   check "it ends with 2" status_is 2
-  check "it names the way to make a seed" says "${c}/out" "NOT STARTED: no seed in ${c}/seed: make one with suite/onboard.sh seed"
+  check "it says how it is run" says "${c}/out" "usage: suite/onboard.sh --reset <owner>/<name>, or suite/onboard.sh seed"
+  check "it changes nothing on the record" no_writes
+}
+
+case_noreset() {
+  setup noreset kept
+  ARGS=""
+  run
+  check "it ends with 2" status_is 2
+  check "it says what a run does to the record, and how to agree" says "${c}/out" "NOT STARTED: a run moves main of alice/onboard-test, the seed's record, back to its first commit 1111111, with its ruleset lifted meanwhile: run suite/onboard.sh --reset alice/onboard-test to agree"
+  check "it changes nothing on the record" no_writes
+}
+
+case_wrongreset() {
+  setup wrongreset kept
+  ARGS="--reset bob/other"
+  run
+  check "it ends with 2" status_is 2
+  check "it resets the seed's record alone" says "${c}/out" "NOT STARTED: --reset bob/other: the seed's record is alice/onboard-test, and a run resets that one alone"
+  check "it changes nothing on the record" no_writes
+}
+
+case_noseed() {
+  setup noseed kept
+  run TENIR_ONBOARD_SEED=
+  check "it ends with 2" status_is 2
+  check "it says what the seed is" says "${c}/out" "NOT STARTED: TENIR_ONBOARD_SEED names the seed: Tenir's folder as tenir onboard --until gate"
   check "it changes nothing on the record" no_writes
   check "tenir onboard never runs" never_onboarded
+}
+
+case_notseed() {
+  setup notseed kept
+  rm -rf "${c}/seed/onboard"
+  run
+  check "it ends with 2" status_is 2
+  check "it says the folder is no onboarding's" says "${c}/out" "NOT STARTED: ${c}/seed holds no sign-in or no onboarding"
+  check "it changes nothing on the record" no_writes
+}
+
+case_nogate() {
+  setup nogate kept
+  edit_state 'del state["done"]["gate"]'
+  run
+  check "it ends with 2" status_is 2
+  check "it refuses a seed before the gate" says "${c}/out" "NOT STARTED: the seed's onboarding of onboard-test has not set up the gate"
+  check "it changes nothing on the record" no_writes
+}
+
+case_version() {
+  setup version kept
+  edit_state 'state["version"] = 2'
+  run
+  check "it ends with 2" status_is 2
+  check "it refuses a state it does not know" says "${c}/out" "NOT STARTED: the seed's state is of version 2, and this test reads version 1"
+  check "it changes nothing on the record" no_writes
+}
+
+case_twoclusters() {
+  setup twoclusters kept
+  cp "${c}/seed/onboard/onboard-test.json" "${c}/seed/onboard/other.json"
+  run
+  check "it ends with 2" status_is 2
+  check "it asks which cluster" says "${c}/out" "NOT STARTED: the seed onboards onboard-test, other: name one with TENIR_ONBOARD_CLUSTER"
 }
 
 case_signedout() {
@@ -475,46 +622,47 @@ case_nodocker() {
 
 case_locked() {
   setup locked kept
-  mkdir "${c}/seed/.lock"
+  mkdir "${c}/seed/onboard-test.lock"
   run
   check "it ends with 2" status_is 2
   check "it says another run uses the seed" says "${c}/out" "NOT STARTED: another run uses the seed"
-  check "it leaves the other run's lock" [ -d "${c}/seed/.lock" ]
+  check "it leaves the other run's lock" [ -d "${c}/seed/onboard-test.lock" ]
   check "it changes nothing on the record" no_writes
 }
 
 case_seed() {
   setup seed kept
-  ARG=seed run TENIR_ONBOARD_SEED="${c}/made" TENIR_ONBOARD_RECORD=alice/onboard-test
+  ARGS=seed
+  run TENIR_ONBOARD_SEED="${c}/made" TENIR_ONBOARD_RECORD=alice/onboard-test
   check "it ends with 0" status_is 0
   check "tenir onboard runs until the gate, for the record and cluster asked" says_line "${c}/tenir.log" "argv: onboard --cluster onboard-test --owner alice --repository onboard-test --until gate"
+  check "in the seed's folder, as Tenir's" says_line "${c}/tenir.log" "TENIR_HOME=${c}/made"
   check "then takes the cluster down" down_ran
-  check "seed.txt names the record" says_line "${c}/made/seed.txt" "record=alice/onboard-test"
-  check "seed.txt names the cluster" says_line "${c}/made/seed.txt" "cluster=onboard-test"
-  check "seed.txt names the record's main as the base" says_line "${c}/made/seed.txt" "base=${later}"
-  check "seed.txt names where the seed was made" says_line "${c}/made/seed.txt" "home=${c}/made/home"
+  check "it says what the seed holds" says "${c}/out" "PASS the seed is in ${c}/made: alice/onboard-test with its gate, from its first commit 1111111, and the cluster onboard-test taken down"
   check "the seed is yours alone" [ "$(mode "${c}/made")" = 700 ]
   check "it changes nothing on the record" no_writes
 }
 
 case_seedthere() {
   setup seedthere kept
-  ARG=seed run TENIR_ONBOARD_RECORD=alice/onboard-test
+  ARGS=seed
+  run TENIR_ONBOARD_RECORD=alice/onboard-test
   check "it ends with 2" status_is 2
-  check "it keeps the seed that is there" says "${c}/out" "NOT STARTED: ${c}/seed holds a seed already"
+  check "it keeps the seed that is there" says "${c}/out" "NOT STARTED: ${c}/seed holds an onboarding already"
   check "tenir onboard never runs" silent "${c}/tenir.log" "argv: onboard"
 }
 
 cases=("$@")
 if ((${#cases[@]} == 0)); then
-  cases=(kept renewed moved leftopen failed waits nokept nopull tampered secret slow keep downfails nomove norestore
-    noonboard liftrefused url urlwrongpin pinned wrongpin noseed signedout notadmin diverged nodocker locked
-    seed seedthere)
+  cases=(kept renewed moved pastgate leftopen lifted failed waits nokept nopull tampered secret slow keep downfails
+    nomove norestore stopped liftlost noonboard liftrefused url urlwrongpin pinned wrongpin usage noreset wrongreset noseed
+    notseed nogate version twoclusters signedout notadmin diverged nodocker locked seed seedthere)
 fi
 echo "suite/onboard.sh with ${shell}: $("${shell}" --version | head -n 1)"
 for name in "${cases[@]}"; do
   case_failed=0
-  ARG=""
+  ARGS=${record_reset}
+  BACKGROUND=""
   "case_${name}"
   if ((case_failed)); then
     failed=1

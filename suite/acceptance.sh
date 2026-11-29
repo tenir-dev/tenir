@@ -24,10 +24,13 @@
 #                                 gh run download <run> -n pack-images -D <dir>
 #        TENIR_SUITE_CHROME       the Chrome binary the console scenario
 #                                 drives (default: macOS's Google Chrome).
+#        TENIR_ONBOARD_SEED       the onboarding test's seed, and
+#        TENIR_ONBOARD_RESET      its record, owner/name, which the test
+#                                 resets: suite/onboard.sh says how.
 # needs: what suite/cluster/up.sh needs, gh signed in to read the release,
 #        either crane signed in to ghcr.io or TENIR_ACCEPTANCE_IMAGES,
-#        Chrome, and the seed of suite/onboard.sh, whose opening comment
-#        says what else it reads.
+#        Chrome, and the onboarding test's seed and record, whose opening
+#        comment in suite/onboard.sh says what else it reads.
 set -euo pipefail
 tag="${1:?the release tag, such as v0.4.1}"
 only="${3:-}"
@@ -150,13 +153,14 @@ TENIR_LIVE_LOGS="${logs}/live" "${suite}/live.sh" || status=1
 scenario console
 
 # The onboarding a new person makes, as suite/onboard.sh runs it: the
-# release's install line, then tenir onboard to the sample task kept. A run
-# that could not start fails the acceptance too.
+# release's install line, then tenir onboard to the sample task kept. It
+# resets the record that TENIR_ONBOARD_RESET names, and without it does not
+# start. A run that could not start fails the acceptance too.
 onboarding() {
   local began code=0
   began="$(date +%s)"
   TENIR_ONBOARD_VERSION="${version}" TENIR_ONBOARD_LOGS="${logs}/onboard" TENIR_SUITE_BIN="${tenir_suite}" \
-    "${suite}/onboard.sh" > "${logs}/onboard.log" 2>&1 || code=$?
+    "${suite}/onboard.sh" ${TENIR_ONBOARD_RESET:+--reset "${TENIR_ONBOARD_RESET}"} > "${logs}/onboard.log" 2>&1 || code=$?
   case "${code}" in
     0) echo "PASS onboarding in $(took "${began}")" ;;
     2)

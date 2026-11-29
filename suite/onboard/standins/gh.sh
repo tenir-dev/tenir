@@ -68,11 +68,16 @@ case "${method} ${path}" in
 "GET repos/${repo}") answer "$(cat "${dir}/repo.json")" ;;
 "GET repos/${repo}/compare/"*)
   [ -s "${dir}/compare" ] || refuse "Not Found" 404
-  answer "{\"status\": \"$(cat "${dir}/compare")\"}"
+  answer "{\"status\": \"$(cat "${dir}/compare")\", \"ahead_by\": 3}"
   ;;
 "PUT repos/${repo}/rulesets/${ruleset}")
   if [ -e "${dir}/refuse-lift" ] && [ "$(given enforcement)" = disabled ]; then
     refuse "Must have admin rights to Repository." 403
+  fi
+  # lift-lost: GitHub lifts the ruleset, and its answer is lost.
+  if [ -e "${dir}/lift-lost" ] && [ "$(given enforcement)" = disabled ]; then
+    echo disabled >"${dir}/enforcement"
+    refuse "Bad Gateway" 502
   fi
   # ignore-restore: GitHub says yes, and the ruleset stays lifted.
   if [ ! -e "${dir}/ignore-restore" ] || [ "$(given enforcement)" != active ]; then
@@ -86,6 +91,8 @@ case "${method} ${path}" in
 "PATCH repos/${repo}/git/refs/heads/main")
   [ "$(cat "${dir}/enforcement")" = disabled ] || refuse "Repository rule violations found: Cannot force-push to this branch" 422
   [ "$(given force)" = true ] || refuse "Update is not a fast forward" 422
+  # slow-move: GitHub takes five seconds to answer.
+  [ ! -e "${dir}/slow-move" ] || sleep 5
   # ignore-move: GitHub says yes, and main stays where it was.
   [ -e "${dir}/ignore-move" ] || given sha >"${dir}/main"
   answer "$(ref)"

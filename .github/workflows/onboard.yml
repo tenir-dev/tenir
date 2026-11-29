@@ -27,6 +27,9 @@ on:
       - .github/workflows/onboard.yml
   workflow_dispatch:
     inputs:
+      record:
+        description: The seed's record repository, owner/name, which the test resets to the seed's first commit.
+        required: true
       version:
         description: The release to install, such as 0.7.0. The newest when empty.
         required: false
@@ -80,10 +83,11 @@ jobs:
             echo "::error::the secret TENIR_ONBOARD_SEED is not set: suite/README.md says how to make it"
             exit 1
           fi
-          seed="${HOME}/.config/tenir-onboard-test"
+          seed="${RUNNER_TEMP}/seed"
           mkdir -p "${seed}"
           chmod 700 "${seed}"
           base64 -d <<< "${SEED}" | tar -xzf - -C "${seed}"
+          echo "TENIR_ONBOARD_SEED=${seed}" >> "${GITHUB_ENV}"
       # Until Tenir's packages are public, tenir onboard copies them into
       # the kind registry with Docker's sign-in.
       - name: Docker reads Tenir's images
@@ -109,9 +113,10 @@ jobs:
           TENIR_DOWNLOAD_URL: ${{ inputs.download-url }}
           TENIR_IMAGE_REPOSITORY: ${{ inputs.image-repository }}
           TENIR_ONBOARD_LOGS: ${{ runner.temp }}/onboard-logs
+          RECORD: ${{ inputs.record }}
         run: |
           mkdir -p "${TENIR_ONBOARD_LOGS}"
-          suite/onboard.sh > "${TENIR_ONBOARD_LOGS}/output.txt" 2>&1
+          suite/onboard.sh --reset "${RECORD}" > "${TENIR_ONBOARD_LOGS}/output.txt" 2>&1
       - id: filtered
         name: The output and the logs pass the secret filter
         if: always()

@@ -3,14 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # A stand-in of tenir, for suite/onboard/check.sh, which releases it as the
 # install line installs it. The check writes the case's settings in above
-# this text: `standin`, the case's folder, `version`, and `behaviour`, what
-# `tenir onboard` does in the case. It answers --version, `onboard --help`,
-# `onboard` as the test types it, `onboard --until gate` as the seed's, and
-# `onboard down --yes`, and notes each of the last three, with what it was
-# given, in tenir.log.
+# this text: `standin`, the case's folder, `version`, `base`, the record's
+# first commit, and `behaviour`, what `tenir onboard` does in the case. It
+# answers --version, `onboard --help`, `onboard` as the test types it,
+# `onboard --until gate` as the seed's, and `onboard down --yes`, and notes
+# each of the last three, with what it was given, in tenir.log.
 set -uo pipefail
 standin=${standin:?the folder of the case}
 version=${version:?the release}
+base=${base:?the first commit of the record}
 behaviour=${behaviour:-kept}
 log=${standin}/tenir.log
 gh=${standin}/gh
@@ -30,22 +31,24 @@ note() {
   } >>"${log}"
 }
 
-# Whether every file the state names is in TENIR_HOME, and the gate's
-# runner's folder is not.
+# Where the files the state names are, what Tenir's folder holds, the
+# sign-in, and the steps the state has done.
 keys() {
-  local path said="in TENIR_HOME"
+  local path
   while IFS= read -r path; do
-    case "${path}" in
-    "${TENIR_HOME}"/*) [ -f "${path}" ] || said="missing: ${path}" ;;
-    *) said="outside TENIR_HOME: ${path}" ;;
-    esac
-  done < <(sed -n 's/.*"[A-Za-z]*File": *"\([^"]*\)".*/\1/p' "${state}")
-  echo "keys: ${said}" >>"${log}"
-  if [ -e "${TENIR_HOME}/onboard/onboard-test/runner" ]; then
-    echo "runner folder: there" >>"${log}"
+    if [ -f "${path}" ]; then echo "key: ${path}"; else echo "key missing: ${path}"; fi
+  done < <(sed -n 's/.*"[A-Za-z]*File": *"\([^"]*\)".*/\1/p' "${state}") >>"${log}"
+  echo "files in TENIR_HOME: $(cd "${TENIR_HOME}" && find . -type f | sort | tr '\n' ' ' | sed 's/ $//')" >>"${log}"
+  if [ -L "${TENIR_HOME}/login.json" ]; then
+    echo "login: a link to $(readlink "${TENIR_HOME}/login.json")" >>"${log}"
   else
-    echo "runner folder: absent" >>"${log}"
+    echo "login: a file" >>"${log}"
   fi
+  python3 -I -c 'import json, sys
+state = json.load(open(sys.argv[1]))
+print("done: " + " ".join(sorted(state["done"])))
+print("slots: " + " ".join(sorted(state)))
+print("agreed: " + " ".join(sorted(state.get("agreed", {}))))' "${state}" >>"${log}"
 }
 
 # A pull request on the stand-in record: its number, author and title.
@@ -91,7 +94,7 @@ seeded() {
     "tenir": {"id": 2, "slug": "tenir-alice", "clientId": "Iv1.tenir", "installationId": 22, "keyFile": "${keys}/tenir.pem",
       "clientSecretFile": "${keys}/tenir.client-secret", "webhookSecretFile": "${keys}/tenir.webhook-secret"}
   },
-  "record": {"repository": "alice/onboard-test", "defaultBranch": "main", "runnerLabel": "tenir-onboard-test"},
+  "record": {"repository": "alice/onboard-test", "defaultBranch": "main", "commit": "${base}", "runnerLabel": "tenir-onboard-test"},
   "gate": {"ruleset": 7}
 }
 EOF
@@ -122,7 +125,10 @@ case "$*" in
   case "${behaviour}" in
   kept | nopull) kept ;;
   renewed)
+    # As tenir writes a sign-in: the old one removed, a file of its own.
+    rm -f "${TENIR_HOME}/login.json"
     printf '{"login": "alice", "token": "renewed"}\n' >"${TENIR_HOME}/login.json"
+    chmod 600 "${TENIR_HOME}/login.json"
     kept
     ;;
   secret)
