@@ -2874,6 +2874,9 @@ enum From {
     AcceptedBefore,
     /// A branch of the declaration's name that no pull request came from.
     BranchLeft,
+    /// As `AcceptedBefore`, with a commit pushed to the branch after its
+    /// pull request merged.
+    BranchMoved,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2946,8 +2949,8 @@ struct World {
     /// Each request: method, path and query, token, body.
     seen: Vec<(String, String, String, Value)>,
     commits: u32,
-    /// The branches other than main.
-    branches: std::collections::BTreeSet<String>,
+    /// The branches other than main, with their heads.
+    branches: std::collections::BTreeMap<String, String>,
 }
 
 impl World {
@@ -2992,9 +2995,11 @@ impl World {
                 );
                 declared.comments.push(card(&declared.head));
                 world.pulls.insert(2, declared);
-                world.branches.insert("declare/growth/echo".into());
+                world
+                    .branches
+                    .insert("declare/growth/echo".into(), sha(0xd002));
             }
-            From::AcceptedBefore => {
+            From::AcceptedBefore | From::BranchMoved => {
                 // A head of its own: the stand-in names new commits from 0xd001.
                 let mut declared = Pr::new(
                     2,
@@ -3010,10 +3015,19 @@ impl World {
                 declared.open = false;
                 declared.merged = true;
                 world.pulls.insert(2, declared);
-                world.branches.insert("declare/growth/echo".into());
+                // The branch is where its pull request left it, or one
+                // commit on.
+                let head = if wrong.from == From::BranchMoved {
+                    sha(0xa003)
+                } else {
+                    sha(0xa002)
+                };
+                world.branches.insert("declare/growth/echo".into(), head);
             }
             From::BranchLeft => {
-                world.branches.insert("declare/growth/echo".into());
+                world
+                    .branches
+                    .insert("declare/growth/echo".into(), sha(0xb4a));
             }
             From::Undoing => {
                 world.accepted();
@@ -3409,27 +3423,30 @@ impl World {
                 ok(json!({ "object": { "sha": sha(0x3a1) } }))
             }
             ("GET", ["git", "ref", "heads", branch @ ..]) => {
-                if self.branches.contains(&branch.join("/")) {
-                    ok(json!({ "object": { "sha": sha(0xb4a) } }))
-                } else {
-                    missing()
+                match self.branches.get(&branch.join("/")) {
+                    Some(head) => ok(json!({ "object": { "sha": head } })),
+                    None => missing(),
                 }
             }
             ("POST", ["git", "refs"]) => {
-                let name = body["ref"].as_str().unwrap_or_default();
+                let name = body["ref"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_start_matches("refs/heads/")
+                    .to_owned();
+                let head = body["sha"].as_str().unwrap_or_default().to_owned();
                 // GitHub refuses a branch that is there already.
-                if self
-                    .branches
-                    .insert(name.trim_start_matches("refs/heads/").to_owned())
-                {
-                    ResponseTemplate::new(201).set_body_json(json!({ "ref": body["ref"] }))
-                } else {
-                    ResponseTemplate::new(422)
-                        .set_body_json(json!({ "message": "Reference already exists" }))
+                match self.branches.entry(name) {
+                    std::collections::btree_map::Entry::Occupied(_) => ResponseTemplate::new(422)
+                        .set_body_json(json!({ "message": "Reference already exists" })),
+                    std::collections::btree_map::Entry::Vacant(free) => {
+                        free.insert(head);
+                        ResponseTemplate::new(201).set_body_json(json!({ "ref": body["ref"] }))
+                    }
                 }
             }
             ("DELETE", ["git", "refs", "heads", branch @ ..]) => {
-                if self.branches.remove(&branch.join("/")) {
+                if self.branches.remove(&branch.join("/")).is_some() {
                     ResponseTemplate::new(204)
                 } else {
                     ResponseTemplate::new(422)
@@ -4833,7 +4850,7 @@ async fn a_branch_of_the_declaration_s_name_from_no_pull_request_is_left_and_nam
     );
     let world = sample.world.lock().expect("the world");
     assert!(
-        world.branches.contains("declare/growth/echo"),
+        world.branches.contains_key("declare/growth/echo"),
         "the branch stays"
     );
     assert!(
@@ -4905,5 +4922,33 @@ async fn down_undoes_what_lived_in_the_cluster_so_that_a_run_again_copies_the_im
     assert!(
         !steps.contains(&"sample"),
         "the declaration on the record stays done: {steps:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_leftover_branch_that_moved_after_its_pull_request_merged_is_left_and_named() {
+    let sample = Sample::new(KeepWrong {
+        from: From::BranchMoved,
+        ..KeepWrong::default()
+    })
+    .await;
+    let output = sample.run(&["--json", "--until", "sample"]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains(
+            "alice/tenir-record has a branch declare/growth/echo already, which holds commits that no pull request has: rename or delete it"
+        ),
+        "{}",
+        both(&output)
+    );
+    let world = sample.world.lock().expect("the world");
+    assert_eq!(
+        world.branches.get("declare/growth/echo"),
+        Some(&sha(0xa003)),
+        "the branch stays where it was"
+    );
+    assert!(
+        !world.seen.iter().any(|(v, _, _, _)| v == "DELETE"),
+        "nothing is deleted"
     );
 }

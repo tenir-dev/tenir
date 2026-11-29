@@ -194,8 +194,9 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
 }
 
 /// Deletes the declaration's branch when it is left from pull requests that
-/// all merged or closed, so that the declaration opens anew. A branch of
-/// that name that no such pull request came from is not onboarding's to
+/// all merged or closed, and still at the head of one of them, so that the
+/// declaration opens anew. A branch of that name that no such pull request
+/// came from, or that moved since, holds work that is not onboarding's to
 /// delete.
 async fn leftover(
     github: &GitHub,
@@ -213,6 +214,15 @@ async fn leftover(
     if pulls.is_empty() {
         anyhow::bail!(
             "{record} has a branch {branch} already, from no pull request: rename or delete it, then run tenir onboard again"
+        );
+    }
+    let head = found.body["object"]["sha"].as_str().unwrap_or_default();
+    if !pulls
+        .iter()
+        .any(|p| p["head"]["sha"].as_str() == Some(head))
+    {
+        anyhow::bail!(
+            "{record} has a branch {branch} already, which holds commits that no pull request has: rename or delete it, then run tenir onboard again"
         );
     }
     github
