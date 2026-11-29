@@ -120,7 +120,7 @@ fn something_not_met_exits_with_1() {
         ),
         "{text}"
     );
-    assert!(text.ends_with("9 met, 1 not met, 1 unknown.\n"), "{text}");
+    assert!(text.ends_with("9 met, 1 not met, 2 unknown.\n"), "{text}");
 }
 
 #[test]

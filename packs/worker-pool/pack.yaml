@@ -11,6 +11,10 @@ pin:
 rollsWith: agent-substrate
 images:
   worker: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.0@sha256:f8987236c6256f58c4b2625e543b43f4ae4bdded6ee6821c03d966effb7c0f17
+requires:
+  - id: memory-pressure
+    source: "Agent Substrate v1.0.0, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records"
+    check: memoryPressure
 # The planner sizes the pool from the accepted workloads (tenir_packs::sizing):
 # one worker per run that may exist at once, plus one, each fitting the
 # largest run. Reading a run's log needs get on pods/log in the whole worker
