@@ -2995,12 +2995,13 @@ impl World {
                 world.branches.insert("declare/growth/echo".into());
             }
             From::AcceptedBefore => {
+                // A head of its own: the stand-in names new commits from 0xd001.
                 let mut declared = Pr::new(
                     2,
                     "Declare growth/echo",
                     "declare/growth/echo",
                     "alice",
-                    sha(0xd002),
+                    sha(0xa002),
                 );
                 declared.files.insert(
                     "workloads/growth/echo/workload.yaml".into(),
