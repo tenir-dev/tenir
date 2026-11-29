@@ -14,7 +14,7 @@ The text here follows `tenir <command> --help` for Tenir 0.6.2. When the two dif
 | [`follows`](#tenir-follows) | Prints the release the gate judges a change with | Anyone; the gate's workflow runs it | A local clone of the record |
 | [`starts`](#tenir-starts) | Prints the commit each change under way began from | Anyone; the gate's workflow runs it | A local clone of the record |
 | [`init`](#tenir-init) | Writes the starting files of a record repository | Ops | A local directory |
-| [`install`](#tenir-install) | Prints the bootstrap manifests, or how to remove Tenir | Ops | Prints only |
+| [`install`](#tenir-install) | Prints the bootstrap manifests, or applies them, or prints how to remove Tenir | Ops | Prints only; with `--apply`, the cluster, with your kubeconfig's credentials |
 | [`hold`](#tenir-hold) | Stops every change Tenir makes to a cluster | Ops only | GitHub, in your name |
 | [`keeper`](#tenir-keeper) | Runs the keeper | The keeper's Deployment | Inside the cluster |
 | [`onboard`](#tenir-onboard) | Reads what this machine, GitHub, the cluster and the registry offer, and takes them to a task Tenir keeps | Whoever sets Tenir up on a kind cluster | Reads only, for `discover`; this machine |
@@ -245,15 +245,17 @@ wrote   README.md
 
 ## `tenir install`
 
-Print the bootstrap manifests that start Tenir on a cluster.
+Print the bootstrap manifests that start Tenir on a cluster, or apply them.
 
 ```text
 tenir install [OPTIONS] --cluster <CLUSTER>
 ```
 
-It prints, and applies nothing. The manifests are Tenir's namespace `tenir-system`, the keeper's accounts and roles, the keeper itself, and Argo CD's projects and applications for the record. On a cluster without a GitOps engine they also hold Argo CD. They end with placeholders for two Secrets: `tenir-github-app` in `tenir-system`, the keeper's GitHub credentials, and `tenir-record-repository` in `argocd`, Argo CD's read access to the record. Replace every `REPLACE-ME` value on the cluster, never in the record repository. These are the only objects a person applies by hand; afterwards the record holds the same objects, and Argo CD applies them.
+It prints, and applies nothing unless `--apply` is given. The manifests are Tenir's namespace `tenir-system`, the keeper's accounts and roles, the keeper itself, and Argo CD's projects and applications for the record. On a cluster without a GitOps engine they also hold Argo CD. They end with placeholders for two Secrets: `tenir-github-app` in `tenir-system`, the keeper's GitHub credentials, and `tenir-record-repository` in `argocd`, Argo CD's read access to the record. Replace every `REPLACE-ME` value on the cluster, never in the record repository. These are the only objects a person applies by hand; afterwards the record holds the same objects, and Argo CD applies them.
 
 With `--gitops none`, it also says on standard error that the manifests must be applied twice: the first pass creates Argo CD's resource definitions, which its projects and applications need.
+
+With `--apply` and `--context`, it applies them itself instead of printing them, with the credentials of that context of your kubeconfig, as `kubectl apply --server-side --force-conflicts` does: server-side, as the field manager `tenir`. Namespaces and resource definitions go first; then, once every definition in the manifests is `Established`, the rest. It waits for the definitions up to two minutes. A Secret that is on the cluster already is left as it is, so the placeholders never replace a credential you have put there. An object that is as the manifests say is left unchanged, so running it again changes nothing. It ends with a count of what it applied, what it left unchanged and which Secrets it left as they were. The keeper gets no right from it: it is your apply, through your kubeconfig.
 
 With `--uninstall`, it prints the commands that remove Tenir instead, in order, and what stays. See [Uninstalling](../guides/uninstalling.md).
 
@@ -266,9 +268,13 @@ With `--uninstall`, it prints the commands that remove Tenir instead, in order, 
 | `--kind-cluster <KIND_CLUSTER>` | The cluster's name in kind, on a kind cluster. Agent Substrate's installer needs it there. |
 | `--registry-endpoint <REGISTRY_ENDPOINT>` | Where the keeper and its Jobs reach a registry elsewhere than at its name, as `<registry>=http://<host>` or `<registry>=https://<host>`; on kind, `localhost:5001=http://kind-registry:5000`. Repeat for more. |
 | `--uninstall` | Print what to delete, in order, to remove Tenir, and what stays. |
+| `--apply` | Apply the manifests to the cluster instead of printing them, with your own kubeconfig's credentials. Needs `--context`. |
+| `--context <CONTEXT>` | The kubeconfig context of the cluster to apply to, such as `kind-lab`. With `--apply` only. |
+| `--kubeconfig <FILE>` | The kubeconfig file. Without it, `$KUBECONFIG` or `~/.kube/config`, as kubectl reads them. With `--apply` only. |
 
 ```bash
 tenir install --cluster lab --repository https://github.com/acme/record.git > install.yaml
+tenir install --cluster lab --repository https://github.com/acme/record.git --apply --context kind-lab
 ```
 
 ## `tenir hold`

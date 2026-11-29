@@ -6,8 +6,11 @@
 //! GitOps engine the `argo-cd` pack's, rendered by the renderer that renders
 //! the record, so that the record holds the same objects under `system/`
 //! afterwards. Then placeholders for the credentials, which no record holds.
+//! With `--apply`, Tenir applies them itself, through the person's own
+//! kubeconfig, as `kubectl apply --server-side` would.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Context;
@@ -50,8 +53,22 @@ pub struct Install {
     #[arg(long)]
     pub registry_endpoint: Vec<tenir_oci::wrap::Endpoint>,
     /// Print what to delete, in order, to remove Tenir, and what stays.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "apply")]
     pub uninstall: bool,
+    /// Apply the manifests to the cluster instead of printing them, with your
+    /// own kubeconfig's credentials: server-side, as the field manager tenir,
+    /// namespaces and resource definitions first, the rest once the
+    /// definitions are established. A Secret that is there already is left as
+    /// it is. Running it again changes nothing.
+    #[arg(long, requires = "context")]
+    pub apply: bool,
+    /// The kubeconfig context of the cluster to apply to, such as kind-lab.
+    #[arg(long, requires = "apply")]
+    pub context: Option<String>,
+    /// The kubeconfig file. Without it, $KUBECONFIG or ~/.kube/config, as
+    /// kubectl reads them.
+    #[arg(long, value_name = "FILE", requires = "apply")]
+    pub kubeconfig: Option<PathBuf>,
 }
 
 pub fn run(args: &Install) -> anyhow::Result<ExitCode> {
@@ -59,11 +76,46 @@ pub fn run(args: &Install) -> anyhow::Result<ExitCode> {
         print!("{}", uninstall(args)?);
         return Ok(ExitCode::SUCCESS);
     }
+    if args.apply {
+        return apply(args);
+    }
     print!("{}", manifests(args)?);
     if args.gitops == Gitops::None {
         eprintln!(
             "Apply this twice: the first pass creates Argo CD's resource definitions, which its projects and applications need."
         );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Applies the manifests to the cluster of `--context`.
+fn apply(args: &Install) -> anyhow::Result<ExitCode> {
+    let manifests = manifests(args)?;
+    let context = args.context.as_deref().context("--apply needs --context")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    let applied = runtime.block_on(async {
+        let (client, server) = super::apply::client(args.kubeconfig.as_deref(), context).await?;
+        eprintln!(
+            "Applying Tenir {}'s bootstrap manifests to the context {context}, {server}, as the field manager {}.",
+            env!("CARGO_PKG_VERSION"),
+            super::apply::FIELD_MANAGER
+        );
+        super::apply::apply(&client, &manifests, super::apply::WAIT).await
+    })?;
+    let waited = applied.waited_ms as f64 / 1000.0;
+    println!(
+        "{} objects: {} applied, {} unchanged, {} left as they were; waited {waited:.1}s for {} resource definitions.",
+        applied.objects,
+        applied.applied,
+        applied.unchanged,
+        applied.kept.len(),
+        applied.definitions
+    );
+    for kept in &applied.kept {
+        println!("Left as it is, since it is there already: {kept}.");
     }
     Ok(ExitCode::SUCCESS)
 }
