@@ -35,6 +35,7 @@ The text here follows `tenir <command> --help` for Tenir 0.6.2. When the two dif
 | [`console`](#tenir-console) | Runs Tenir's console, the pages where people who can read the record sign in with GitHub | The console's Deployment | Inside the cluster |
 | [`wrap`](#tenir-wrap) | Appends the runner layer to an image and pushes it | The keeper's wrap Job | A registry |
 | [`check-wrap`](#tenir-check-wrap) | Checks a wrapped image against its original | Anyone | A registry |
+| [`copy-images`](#tenir-copy-images) | Copies every image this release runs into the charter's registry, by digest | Ops | Registries, with your Docker credentials |
 | [`help`](#tenir-help) | Prints help | Anyone | Prints only |
 
 For the commands that act in your name, "Who may use it" is what the charter allows: the CLI asks the charter before it opens anything, and the gate checks the same rules again on the pull request, so a command run by someone the charter does not name is refused. For the others, the column says who they are for; the charter does not govern them.
@@ -807,6 +808,33 @@ It reads only manifests and configs, and exits with status 1 when the wrapped im
 ```bash
 tenir check-wrap ghcr.io/acme/tenir/notes-agent@sha256:<digest> \
   --original ghcr.io/acme/notes-agent:1.0 --runner "$RUNNER_LAYER" --arch arm64
+```
+
+## `tenir copy-images`
+
+Copy every image this release runs into the charter's registry, by digest.
+
+```text
+tenir copy-images [OPTIONS] --to <TO>
+```
+
+When the charter names a registry, the cluster pulls every image the platform runs from there, under the same digest, so the registry must hold them before the build reaches them. `tenir copy-images` copies them: Tenir's own image first, then each image the packs pin. Each goes to `<TO>/<the image's last name>@<digest>`, which is where the generated tree pulls it from.
+
+An index goes whole, with every manifest it lists, so that it keeps its digest. Each manifest's digest is checked as it is read, and each blob's as it streams; the blobs go first, a few at once, then each manifest, then the index. An image that is there already is left alone, so a second run copies nothing. An index that lists another index is refused. Tenir's own image is named by its release's tag: its digest is read once, the image is copied under it, and the last line names it for `tenir install --image`.
+
+The credentials are your Docker configuration's, for each registry, as `docker pull` and `docker push` use them; when a registry refuses an image for want of them, the last lines name the `docker login` to run. A read that a registry throttles, as ECR Public and Docker Hub do to anonymous clients, is made again after a wait of 1, 2, 4 and then 8 seconds. It exits with status 1 when any image could not be copied, after trying the others.
+
+| Flag | Meaning |
+| --- | --- |
+| `--to <TO>` | The charter's registry path, such as `localhost:5001/acme`. |
+| `--list` | Print each image and where it goes, `from to` on each line, and copy nothing. |
+| `--jobs <JOBS>` | Blobs copied at once. Default: 4. |
+| `--registry-config <FILE>` | A Docker configuration file with the registries' credentials. Without it, `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`. |
+| `--endpoint <REGISTRY=URL>` | Reach a registry elsewhere than at its name, such as `localhost:5001=http://kind-registry:5000` from inside kind. |
+| `--json` | Print the result as JSON. |
+
+```bash
+tenir copy-images --to localhost:5001/acme
 ```
 
 ## `tenir help`

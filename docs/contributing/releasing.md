@@ -26,6 +26,10 @@ A tag whose release failed is never moved. That version is skipped, and the next
 
 A manual run of the release workflow builds everything and publishes nothing, which is how a change to the workflow itself is tried.
 
+## The acceptance run
+
+`suite/acceptance.sh <tag>` runs a published release through the gate's proofs, every scenario of a full run, the live tests and the console scenario, with the release's own artifacts; its opening comment says what it needs. A release's acceptance needs every scenario run, `conflict-allocation` and `engine-eval` among them, so it runs on a machine whose node kernel counts memory pressure (PSI). On a kernel that does not, the suite reports those two as not run, and the acceptance fails.
+
 ## dl.tenir.dev
 
 The release workflow's last job, `downloads`, copies each release to the store behind `dl.tenir.dev` with [`scripts/publish-downloads.sh`](../../scripts/publish-downloads.sh): the release's own files under `v<version>/` first, read back and checked against `SHA256SUMS`, then the root. The root moves only to a release newer than the one it names, and never to a pre-release, so a release that failed earlier, or an older one copied again, leaves it as it was. A version's files are copied once: other sums under the same version are refused. While the store's key is not set, the job says so in a notice and copies nothing.

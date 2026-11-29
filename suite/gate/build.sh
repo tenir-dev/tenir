@@ -16,6 +16,11 @@
 # builds the platform and keeps echo. The script stops once `tenir status`
 # says that echo is kept, and exits 1 if it is not kept within two hours.
 #
+# Before it changes anything, it stops if the record holds branches that an
+# earlier build left and that this one would name again: charter/build,
+# declare/growth/echo, or the keeper's tenir/... branches. Rename them aside
+# first, or use a record repository made new.
+#
 #   suite/gate/build.sh [stage]   every stage, or one of: cluster, images,
 #                                 record, install, declare, keep, evidence;
 #                                 `rest` runs record onward, `down` deletes
@@ -81,6 +86,17 @@ email() { echo "$(gh api "users/$ME" -q .id)+$ME@users.noreply.github.com"; }
 check() { # the tenir-verify app's last completed check on a commit: conclusion, then summary
   gh api "repos/$R/commits/$1/check-runs?check_name=tenir/verify" \
     -q "[.check_runs[] | select(.app.id == $VERIFY and .status == \"completed\")] | last | (.conclusion // \"\") + \" \" + (.output.summary // \"\")"
+}
+
+# The branches that this script, tenir declare and the keeper name. An
+# earlier build may have left them on the record, and naming one again stops
+# the build halfway, at GitHub's "Reference already exists": say so first.
+earlier() {
+  local names left
+  names=$(gh api "repos/$R/branches?per_page=100" --paginate -q '.[].name') || fail "listing the record's branches"
+  left=$(grep -E '^(charter/build|declare/growth/echo|tenir/.+)$' <<< "$names" || true)
+  [ -z "$left" ] || fail "the record holds branches of an earlier build, which this one names again: $(paste -sd ' ' - <<< "$left"). Rename them aside first, or use a record repository made new"
+  say "the record holds no branch of an earlier build"
 }
 
 cluster() {
@@ -170,9 +186,18 @@ install_tenir() {
 
 declare_echo() {
   say "the sample agent echo, built and pushed to $REG"
-  docker build -q -t "$REG/echo:1.0" "$root/fixtures/agents/echo" > /dev/null || fail "building echo"
+  # Built with the time in a label, so that each run's echo has a digest of
+  # its own: the keeper names the proof's branch after the wrapped image, and
+  # takes a pull request merged from that branch as the proof done, which a
+  # record used before may hold.
+  docker build -q --label "dev.tenir.suite.built=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -t "$REG/echo:1.0" \
+    "$root/fixtures/agents/echo" > /dev/null || fail "building echo"
   docker push -q "$REG/echo:1.0" > /dev/null || fail "pushing echo"
-  "$T" declare "$REG/echo:1.0" --team growth --as "$ME" --repo "$R" || fail "tenir declare"
+  "$T" declare "$REG/echo:1.0" --team growth --as "$ME" --repo "$R" | tee "$W/declare.txt" || fail "tenir declare"
+  # The declaration's own number, since a record used before has merged ones
+  # from the same branch.
+  sed -n 's/.* is pull request #\([0-9]*\).*/\1/p' "$W/declare.txt" | head -n 1 > "$W/declaration"
+  [ -s "$W/declaration" ] || fail "tenir declare named no pull request"
 }
 
 forward() {
@@ -189,8 +214,8 @@ keep() {
     forward
     if [ "$declared" = open ]; then
       "$T" accept growth/echo --verify-app "$VERIFY" --as "$ME" --repo "$R" 2>&1 | tail -2 | sed 's/^/  accept: /'
-      [ "$(gh pr list --repo "$R" --state merged --head declare/growth/echo --json number -q length)" != 0 ] \
-        && { declared=merged; say "the declaration is merged"; }
+      [ "$(gh pr view "$(cat "$W/declaration")" --repo "$R" --json state -q .state)" = MERGED ] \
+        && { declared=merged; say "the declaration #$(cat "$W/declaration") is merged"; }
     fi
     for pr in $(gh pr list --repo "$R" --state open --json number,author -q '.[] | select(.author.is_bot) | .number'); do
       head=$(gh api "repos/$R/pulls/$pr" -q .head.sha)
@@ -236,11 +261,12 @@ down() {
 }
 
 case "${1:-all}" in
-  all) cluster; images; record; install_tenir; declare_echo; keep; evidence ;;
-  rest) record; install_tenir; declare_echo; keep; evidence ;;
+  all) earlier; cluster; images; record; install_tenir; declare_echo; keep; evidence ;;
+  rest) earlier; record; install_tenir; declare_echo; keep; evidence ;;
+  record) earlier; record ;;
   install) install_tenir ;;
   declare) declare_echo ;;
-  cluster|images|record|keep|evidence|down) "$1" ;;
+  cluster|images|keep|evidence|down) "$1" ;;
   *) echo "unknown stage: $1" >&2; exit 2 ;;
 esac
 say "build.sh ended"
