@@ -18,17 +18,20 @@ use tenir_record::values::WorkloadRef;
 pub struct Run {
     /// The workload, as <team>/<name>.
     pub workload: String,
-    /// The keeper, through a port-forward.
-    #[arg(long, env = "TENIR_KEEPER", default_value = "http://127.0.0.1:8080")]
-    pub keeper: String,
+    /// The keeper, through a port-forward. Without it, the one that `tenir
+    /// onboard` keeps beside the sign-in, else http://127.0.0.1:8080.
+    #[arg(long, env = "TENIR_KEEPER")]
+    pub keeper: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct Runs {
     /// The workload, as <team>/<name>.
     pub workload: String,
-    #[arg(long, env = "TENIR_KEEPER", default_value = "http://127.0.0.1:8080")]
-    pub keeper: String,
+    /// The keeper, through a port-forward. Without it, the one that `tenir
+    /// onboard` keeps beside the sign-in, else http://127.0.0.1:8080.
+    #[arg(long, env = "TENIR_KEEPER")]
+    pub keeper: Option<String>,
     /// Print the runs as JSON.
     #[arg(long)]
     pub json: bool,
@@ -58,13 +61,14 @@ fn refused(status: reqwest::StatusCode, body: &Value) -> anyhow::Error {
 }
 
 pub fn run(args: &Run) -> anyhow::Result<ExitCode> {
-    let url = url(&args.keeper, &args.workload)?;
+    let keeper = super::login::keeper(args.keeper.as_deref())?;
+    let url = url(&keeper, &args.workload)?;
     let (status, body): (reqwest::StatusCode, Value) = runtime()?.block_on(async {
         let answer = reqwest::Client::new()
             .post(&url)
             .send()
             .await
-            .with_context(|| format!("reaching the keeper at {}", args.keeper))?;
+            .with_context(|| format!("reaching the keeper at {keeper}"))?;
         let status = answer.status();
         anyhow::Ok((status, answer.json().await.unwrap_or(Value::Null)))
     })?;
@@ -81,13 +85,14 @@ pub fn run(args: &Run) -> anyhow::Result<ExitCode> {
 }
 
 pub fn runs(args: &Runs) -> anyhow::Result<ExitCode> {
-    let url = url(&args.keeper, &args.workload)?;
+    let keeper = super::login::keeper(args.keeper.as_deref())?;
+    let url = url(&keeper, &args.workload)?;
     let (status, body): (reqwest::StatusCode, Value) = runtime()?.block_on(async {
         let answer = reqwest::Client::new()
             .get(&url)
             .send()
             .await
-            .with_context(|| format!("reaching the keeper at {}", args.keeper))?;
+            .with_context(|| format!("reaching the keeper at {keeper}"))?;
         let status = answer.status();
         anyhow::Ok((status, answer.json().await.unwrap_or(Value::Null)))
     })?;
