@@ -63,7 +63,7 @@ Everything the keeper does: proofs, repairs, decisions, notifications, drafts an
 
 ## Putting Tenir back
 
-Install it again with `tenir install`, as the first time, with the same record repository. See the [quickstart](../quickstart.md#6-install-tenir-on-the-cluster).
+Install it again with `tenir install`, as the first time, with the same record repository. See the [quickstart](../quickstart.md#7-install-tenir-on-the-cluster).
 
 ## Related
 
