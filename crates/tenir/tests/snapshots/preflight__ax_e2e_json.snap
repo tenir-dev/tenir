@@ -80,6 +80,13 @@ expression: report
       "reason": "every node is arm64",
       "source": "Tenir builds AX's images for linux/amd64 and linux/arm64 (.github/workflows/pack-ax.yml)",
       "status": "met"
+    },
+    {
+      "id": "memory-pressure",
+      "pack": "worker-pool",
+      "reason": "the API does not show whether the nodes' kernels count memory pressure (PSI): check that /proc/pressure/memory exists on each node. Without it, Tenir does not learn that a run was killed for memory",
+      "source": "Agent Substrate v1.0.0, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records",
+      "status": "unknown"
     }
   ],
   "gitops": {
@@ -106,6 +113,6 @@ expression: report
   "summary": {
     "met": 10,
     "notMet": 0,
-    "unknown": 1
+    "unknown": 2
   }
 }
