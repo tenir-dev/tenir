@@ -83,6 +83,8 @@ enum Command {
     Wrap(cmd::wrap::Wrap),
     /// Check that a wrapped image is its original plus exactly the runner layer.
     CheckWrap(cmd::wrap::CheckWrap),
+    /// Copy every image this release runs into the charter's registry, by digest.
+    CopyImages(cmd::copy_images::CopyImages),
     /// Create a Secret with a random value when it is missing; run by a
     /// pack's Job.
     #[command(hide = true)]
@@ -135,6 +137,7 @@ fn main() -> ExitCode {
         Some(Command::Follows(args)) => cmd::follows::run(&args),
         Some(Command::Starts(args)) => cmd::starts::run(&args),
         Some(Command::Wrap(args)) => cmd::wrap::run(&args),
+        Some(Command::CopyImages(args)) => cmd::copy_images::run(&args),
         Some(Command::CheckWrap(args)) => cmd::wrap::run_check(&args),
         Some(Command::EnsureSecret(args)) => cmd::ensure_secret::run(&args),
         Some(Command::RunDriver(args)) => cmd::run_driver::run(&args),
