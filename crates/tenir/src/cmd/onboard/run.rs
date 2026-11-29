@@ -104,11 +104,32 @@ pub enum Side {
     Github,
 }
 
+/// An approval that `--approve` gives beforehand, in the person's name as
+/// ops, to Tenir's pull request of that kind once it is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Approval {
+    /// The platform's first build.
+    Build,
+    /// The sample task's placement.
+    Placement,
+}
+
+impl std::fmt::Display for Approval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Build => "build",
+            Self::Placement => "placement",
+        })
+    }
+}
+
 /// What the steps need from the run: the person's answers and where
 /// Tenir keeps its tools.
 pub struct Env<'a> {
     /// `--yes`: the person agreed beforehand.
     pub yes: bool,
+    /// `--approve`: the approvals the person gave beforehand.
+    pub approve: Vec<Approval>,
     /// Whether a question can be asked at a prompt.
     pub interactive: bool,
     pub store: &'a Store,
@@ -120,9 +141,9 @@ pub struct Env<'a> {
     pub api: String,
     pub web: String,
     /// Tells the person what to do, even when the run prints JSON.
-    pub tell: &'a dyn Fn(&str),
+    pub tell: &'a (dyn Fn(&str) + Sync),
     /// Says what a step is doing, as it does it.
-    pub say: &'a dyn Fn(&str),
+    pub say: &'a (dyn Fn(&str) + Sync),
 }
 
 impl Env<'_> {
@@ -164,6 +185,39 @@ impl Env<'_> {
         self.store.save(state)?;
         Ok(None)
     }
+
+    /// `None` once the person approves: beforehand with `--approve what`,
+    /// or at the prompt after `about`. Otherwise why the step waits. An
+    /// approval without `what`, the undo of a build, is asked at a prompt
+    /// alone. `--yes` gives none.
+    pub fn approval(
+        &self,
+        what: Option<Approval>,
+        about: &[String],
+        question: &str,
+    ) -> anyhow::Result<Option<String>> {
+        if what.is_some_and(|what| self.approve.contains(&what)) {
+            return Ok(None);
+        }
+        if self.interactive {
+            for line in about {
+                (self.tell)(line);
+            }
+            if ask(&tenir_secrets::filter(question).text)? {
+                return Ok(None);
+            }
+            return Ok(Some(format!("you answered no to: {question}")));
+        }
+        let about = about.join(" ");
+        Ok(Some(match what {
+            Some(what) => format!(
+                "{about} It asks first: {question} Run tenir onboard --approve {what} once you agree, or approve it on GitHub yourself"
+            ),
+            None => format!(
+                "{about} It is asked at a prompt alone: {question} Run tenir onboard in a terminal, or approve it on GitHub yourself"
+            ),
+        }))
+    }
 }
 
 /// Asks at the prompt; `true` for a yes.
@@ -179,13 +233,16 @@ pub fn ask(question: &str) -> anyhow::Result<bool> {
     ))
 }
 
-/// The steps this release runs: the choices, the kind cluster, the record
-/// and the two apps. Every other step says that it is not built yet.
+/// The steps this release runs: the choices, the kind cluster, the record,
+/// the two apps, the gate's runner and the gate, and from the sample task to
+/// "kept". Every other step says that it is not built yet.
 pub struct Release<'a> {
     pub plan: &'a Plan,
     pub env: &'a Env<'a>,
     /// The listener of the four clicks, once started.
     pub listener: Option<super::apps::Listener>,
+    /// The changes named as waiting for ops, which onboarding leaves.
+    pub named: super::approve::Named,
 }
 
 impl Steps for Release<'_> {
@@ -211,6 +268,18 @@ impl Steps for Release<'_> {
             StepId::RulesetCheck => return self.ruleset_check(state).await,
             StepId::VerifyApp | StepId::VerifyInstall | StepId::TenirApp | StepId::TenirInstall => {
                 return self.click(step.id, state).await;
+            }
+            StepId::Runner => return self.runner(state).await,
+            StepId::Gate => return self.gate(state).await,
+            StepId::Sample => return self.sample(state).await,
+            StepId::Build | StepId::Placement | StepId::Kept => {
+                let ctx = self.to_kept(state).await?;
+                let named = &mut self.named;
+                return match step.id {
+                    StepId::Build => super::approve::build(&ctx, self.env, named).await,
+                    StepId::Placement => super::approve::placement(&ctx, self.env, named).await,
+                    _ => super::kept::kept(&ctx, self.env, named).await,
+                };
             }
             _ if step.by == By::Choose => {
                 anyhow::bail!("{} is not a choice this release makes", step.id)
@@ -428,6 +497,106 @@ impl Release<'_> {
         )))
     }
 
+    async fn runner(&self, state: &mut State) -> anyhow::Result<Outcome> {
+        let chosen = &self.plan.chosen;
+        let (Some(record), Some(cluster_made)) = (state.record.clone(), state.kind.clone()) else {
+            anyhow::bail!("the kind cluster and the record repository are not made yet");
+        };
+        let github = super::gh::GitHub::from_gh(&self.env.api).await?;
+        let work = self.env.store.runner(&chosen.cluster);
+        let inputs = super::runner::Inputs {
+            cluster: &chosen.cluster,
+            record: &record,
+            network: &cluster_made.network,
+            docker_context: chosen.docker.as_deref(),
+            work: &work,
+            web: &self.env.web,
+            say: self.env.say,
+        };
+        match super::runner::make(&github, &inputs, &mut state.runner).await {
+            Ok(note) => Ok(Outcome::Done(Some(note))),
+            Err(e) => {
+                // What was started stays known, for a run again and for down.
+                self.env.store.save(state)?;
+                Err(e)
+            }
+        }
+    }
+
+    async fn gate(&self, state: &mut State) -> anyhow::Result<Outcome> {
+        let (Some(record), Some(verify)) = (state.record.clone(), state.apps.verify.clone()) else {
+            anyhow::bail!("the record repository and the app tenir-verify are not made yet");
+        };
+        let github = super::gh::GitHub::from_gh(&self.env.api).await?;
+        let inputs = super::gate::Inputs {
+            record: &record,
+            verify: &verify,
+            say: self.env.say,
+        };
+        match super::gate::make(&github, &inputs, &mut state.gate).await {
+            Ok(note) => Ok(Outcome::Done(Some(note))),
+            Err(e) => {
+                self.env.store.save(state)?;
+                Err(e)
+            }
+        }
+    }
+
+    async fn sample(&self, state: &mut State) -> anyhow::Result<Outcome> {
+        let chosen = &self.plan.chosen;
+        let (Some(record), Some(made), Some(verify)) = (
+            state.record.clone(),
+            state.kind.clone(),
+            state.apps.verify.clone(),
+        ) else {
+            anyhow::bail!(
+                "the record repository, the kind cluster and the app tenir-verify are not made yet"
+            );
+        };
+        let folder = self
+            .env
+            .store
+            .keys(&chosen.cluster)
+            .join(super::sample::NAME);
+        let inputs = super::sample::Inputs {
+            api: &self.env.api,
+            record: &record.repository,
+            team: &chosen.team,
+            registry: &made.registry_path,
+            docker_context: chosen.docker.as_deref(),
+            folder: &folder,
+            verify_app: verify.id,
+            say: self.env.say,
+        };
+        Ok(Outcome::Done(Some(super::sample::make(&inputs).await?)))
+    }
+
+    /// What the steps from the build to "kept" read the record with: the
+    /// person's own sign-in, the gate's app, and Tenir's bot.
+    async fn to_kept(&self, state: &State) -> anyhow::Result<super::approve::Ctx> {
+        let chosen = &self.plan.chosen;
+        let (Some(record), Some(verify), Some(tenir)) = (
+            state.record.clone(),
+            state.apps.verify.clone(),
+            state.apps.tenir.clone(),
+        ) else {
+            anyhow::bail!("the record repository and the two apps are not made yet");
+        };
+        let sign_in = crate::cmd::login::identity().await?;
+        Ok(super::approve::Ctx {
+            record: super::pulls::Record {
+                github: super::gh::GitHub::new(&self.env.api, &sign_in.token)?,
+                repository: record.repository,
+                login: sign_in.login,
+                verify_app: verify.id,
+                cluster: chosen.cluster.clone(),
+            },
+            bot: format!("{}[bot]", tenir.slug),
+            team: chosen.team.clone(),
+            since: state.done.get(StepId::KindCluster.name()).map(|d| d.at),
+        })
+    }
+
     async fn kind_cluster(&self, state: &mut State) -> anyhow::Result<Outcome> {
         let chosen = &self.plan.chosen;
         let tools = self.env.store.tools();
@@ -509,6 +678,7 @@ mod tests {
     fn quiet(store: &Store) -> Env<'_> {
         Env {
             yes: false,
+            approve: Vec::new(),
             interactive: false,
             store,
             releases: String::new(),
@@ -548,7 +718,7 @@ mod tests {
             .iter()
             .map(|s| s.id)
             .collect();
-        assert_eq!(all.len(), 18);
+        assert_eq!(all.len(), 19);
         for (k, killed_at) in all.iter().enumerate() {
             let dir = tempfile::TempDir::new().expect("temp dir");
             let store = Store::at(dir.path());
@@ -662,6 +832,26 @@ mod tests {
                     let parent = parent.parent().expect("parent").parent().expect("parent");
                     std::fs::write(parent.join("login.json"), login).expect("login");
                 }
+                StepId::Runner => {
+                    // The registration token goes through a file of the person's.
+                    let token = "AABF3JGZDX3P5PMEXLND6TS6FCWO6".to_owned();
+                    self.secrets.push(token.clone());
+                    let work = self.store.runner("tenir");
+                    std::fs::create_dir_all(&work).expect("runner's folder");
+                    std::fs::write(work.join(".registration"), token).expect("token");
+                    state.runner = Some(super::super::runner::Made {
+                        name: "tenir-tenir-runner".into(),
+                        label: "tenir-tenir".into(),
+                        id: Some(42),
+                        work,
+                    });
+                }
+                StepId::Gate => {
+                    state.gate = Some(super::super::gate::Made {
+                        ruleset: 77,
+                        checked_with: Some(3),
+                    });
+                }
                 _ => {}
             }
             // The choices are this release's own; every other step is stood in.
@@ -673,6 +863,7 @@ mod tests {
                 plan: &plan_for(state),
                 env: &env,
                 listener: None,
+                named: Default::default(),
             }
             .run(step, state)
             .await
@@ -698,7 +889,7 @@ mod tests {
             .expect("run");
         assert_eq!(end, End::Kept);
         let text = std::fs::read_to_string(store.path("tenir")).expect("state");
-        assert_eq!(making.secrets.len(), 7);
+        assert_eq!(making.secrets.len(), 8);
         for secret in &making.secrets {
             assert!(
                 !text.contains(secret.as_str()),
@@ -736,6 +927,7 @@ mod tests {
                 plan: &plan,
                 env: &env,
                 listener: None,
+                named: Default::default(),
             },
             &mut |s| done.push(s.id),
         )

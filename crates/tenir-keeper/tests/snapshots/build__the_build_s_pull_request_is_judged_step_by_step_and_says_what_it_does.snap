@@ -1,0 +1,42 @@
+---
+source: crates/tenir-keeper/tests/build.rs
+expression: "pull[\"body\"].as_str().unwrap()"
+---
+growth/release-notes and growth/triage need a platform, and the cluster has none of it. This pull request builds the whole platform in one change: 9 steps of 5 components.
+
+## The steps, in the build's order
+
+- **argo-cd v3.6.1, argo-cd:** a platform-install step, undone by revert. It applies namespace.yaml and install.yaml (61 objects). Its checks: that its objects are applied, then server, repo-server and application-controller.
+- **argo-cd v3.6.1, applications:** a platform-install step, undone by revert. It applies projects.yaml and applications.yaml (4 objects). Its check: that its objects are applied.
+- **agent-substrate v1.0.0, installer-access:** a platform-install step, undone by revert. It applies installer-access.yaml (3 objects). Its check: that its objects are applied.
+- **agent-substrate v1.0.0, install:** a platform-install step, undone by revert. It applies install.yaml (2 objects). Its checks: that its objects are applied, then installed, api-server, controller, idp-server, router, egress, credential-provider, snapshot-store, database, atelet, crds and trust-bundles.
+- **agent-substrate v1.0.0, access-policy:** a reach step, undone by revert. It applies access-policy.yaml and keeper-access.yaml (4 objects). Its checks: that its objects are applied, then access-policy. It names who may reach Agent Substrate's router: spiffe://cluster.local/ns/ax-system/sa/ax-server and spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper.
+- **tenir v0.6.2, keeper:** a platform-install step, undone by revert. It applies namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml, slack.yaml, agent.yaml and console.yaml (14 objects). Its checks: that its objects are applied, then keeper.
+- **tenir-workers v1.0.0, pool:** a platform-install step, undone by revert. It applies namespace.yaml, workerpool.yaml and trial-access.yaml (4 objects). Its checks: that its objects are applied, then workers.
+- **ax 28c414720e32, database:** a platform-install step, undone by revert. It applies namespace.yaml and postgres.yaml (8 objects). Its checks: that its objects are applied, then password and database.
+- **ax 28c414720e32, server:** a platform-install step, undone by revert. It applies rbac.yaml, server.yaml and network-policy.yaml (7 objects). Its checks: that its objects are applied, then server, healthz and canary-task.
+
+## Privileges and cost
+
+- **argo-cd:** Argo CD applies system/ with cluster-wide rights.
+- **agent-substrate:** Its installer runs as cluster-admin, only in Jobs in tenir-install.
+- **agent-substrate:** Its router lets AX's server and the keeper run commands in tasks that have debug on.
+- **ax:** AX's server reads Secrets in every namespace, as upstream's manifests ask.
+- The worker pool holds 4 workers of 1250m CPU and 2304Mi memory each.
+- Measured footprint of the shared components: 1810m CPU and 2626Mi memory requested.
+
+## What one approval covers
+
+One approval from ops covers every step, and the gate judges each step by its own class and undo kind, as its report lists them: a step whose class the charter asks about waits for ops however the others are judged.
+
+## After the merge
+
+Argo CD applies the steps in their sync waves, in this order. Tenir checks each in turn once its objects are applied, and writes every step's evidence into `changelog/lab/build-lab-0-6-2.yaml` in the pull request that ends the build.
+
+## If a step fails
+
+While the build is under way, `tenir-system` tries a sync once, so Argo CD applies no later wave after a failed one, and Tenir checks no later step. One pull request undoes the build whole: every component it adds comes out, Argo CD and Tenir stay as `tenir install` applied them, and one decision for ops says which step failed and why.
+
+## Not in it
+
+The first workload's placement. It follows as a change of its own, with its own approval, once the platform runs.

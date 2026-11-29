@@ -54,6 +54,8 @@ Each file of a pack that is not upstream's starts with the project's licence hea
 | `name` | Yes | The pack's name, the same as its directory's. |
 | `pin` | Yes | The version the pack installs, and the packs it needs. See [`pin`](#pin). |
 | `rollsWith` | No | The pack whose upgrade rolls this pack's pods. See [`rollsWith`](#rollswith). |
+| `after` | No | Packs whose objects apply before this pack's when the platform has them, though this pack does not need them. See [`after`](#after). |
+| `defines` | No | The kinds the pack's Jobs define on the cluster. See [`defines`](#defines). |
 | `images` | No | Each image the pack uses, by a name, pinned by digest. See [`images`](#images). |
 | `requires` | No | What the cluster must offer, each with its source. See [`requires`](#requires). |
 | `parameters` | No | The values the templates use. See [`parameters`](#parameters). |
@@ -105,7 +107,7 @@ What Tenir does with `needs`:
 
 - Every pack named there must be in the same release. A pack that needs one the release does not carry does not load.
 - A pack cannot need itself.
-- A pack's objects apply after those of the packs it needs: the renderer gives each level of `needs` its own range of sync waves, and the planner installs needed packs first.
+- A pack's objects apply after those of the packs it needs: the renderer gives each level of `needs` its own range of sync waves, and the planner installs needed packs first. A pack that must only come later, without needing the other, names it in [`after`](#after) instead.
 
 The version range itself, such as `v1.0.x`, is read by people. Tenir does not check it, because the packs of one release are tested together.
 
@@ -123,6 +125,28 @@ rollsWith: agent-substrate
 ```
 
 With `rollsWith: <pack>`, the renderer writes the annotation `tenir.dev/rolled-for: <pack> <version>` on the pod template of every object in this pack's files. While an upgrade of that pack has not reached its step whose action is `roll-pools`, the version is the one it moves from. From that step on, it is the version it moves to, so the annotation changes and the pods roll at that step.
+
+## `after`
+
+Packs whose objects apply before this pack's when the platform has them. The keeper's Deployment mounts Agent Substrate's certificates once Agent Substrate is installed, and its pod waits for their signer, so in a first build, where everything applies in one sync, Tenir's objects must come after Agent Substrate's:
+
+```yaml
+# packs/tenir/pack.yaml
+after: [agent-substrate]
+```
+
+A pack named in `after` counts in the sync wave as a needed one does, but only when a component of the platform uses it, and in nothing else: the planner does not read it, and Tenir installs without Agent Substrate. A pack cannot come after itself, nor after a pack it needs already.
+
+## `defines`
+
+The kinds that the pack's Jobs define on the cluster, as `<group>/<kind>`:
+
+```yaml
+# packs/agent-substrate/pack.yaml
+defines: [ate.dev/WorkerPool, ate.dev/SandboxConfig, ate.dev/CSIDriverConfig]
+```
+
+In a first build, an object of such a kind is in the same sync as the Job that defines it, in an earlier wave, and Argo CD dry-runs every object when a sync starts. So the renderer marks every object of a kind that a pack of the platform defines with `argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true`, beside its own options: Argo CD then skips the dry run for that object alone, and only while its definition is missing. The worker pool's `WorkerPool` is the one such object today.
 
 ## `images`
 
@@ -443,6 +467,7 @@ A template sees these values:
 | `images.<name>` | Each of the pack's images, as the cluster pulls it: the pinned reference, or its copy in the charter's registry. |
 | `params.<name>` | Each parameter's value. |
 | `installed` | The packs of the platform's components whose install is done, by pack name. A component that an upgrade or a removal moves stays in it until it leaves the platform. Only the `tenir` pack uses it, so that the keeper mounts the certificate that Agent Substrate issues once `"agent-substrate" in installed`. A pack's checks see it empty. |
+| `building` | True while the cluster is empty or its first build is under way: `platform.yaml` holds nothing but Argo CD and Tenir as `tenir install` applied them, or has `build`. Only the `argo-cd` pack uses it, to give `tenir-system` `retry: { limit: 0 }` then, so that a wave that fails stops the build's sync instead of being retried past. A pack's checks see it false. |
 | `webhooks` | The names of the Secrets that hold the crews' webhook addresses, as the charter's `notify` names them. Only the `tenir` pack uses it, to let the keeper read those Secrets and no other. |
 
 The worker pool's template:
@@ -488,10 +513,11 @@ Each rendered template must be one or more YAML documents, and each document a K
 - writes the objects to `platform/<cluster>/system/<component>/<file>`, where `<file>` is the template's name, or the upstream file's name without `upstream/`;
 - starts the file with a line that names the pack and version and says to change `platform.yaml`, or add a patch, instead of the file;
 - writes the YAML in one stable form, so that the same record and packs always give the same bytes;
-- gives every object Argo CD's `argocd.argoproj.io/sync-wave`: 100 for each level of `needs` below the pack, plus the step's position in the build, so that a sync on an empty cluster applies the steps in order;
-- gives every Job `argocd.argoproj.io/sync-options: Force=true,Replace=true`, so that a Job is created again when its manifest changes.
+- gives every object Argo CD's `argocd.argoproj.io/sync-wave`: 100 for each level of `needs` below the pack, counting a pack it comes [`after`](#after) when the platform has it, plus the step's position in the build, so that a sync on an empty cluster applies the steps in order;
+- gives every Job `argocd.argoproj.io/sync-options: Force=true,Replace=true`, so that a Job is created again when its manifest changes;
+- gives every object of a kind that a pack of the platform [`defines`](#defines) `argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true`.
 
-The worker pool needs Agent Substrate, so its objects are at wave 100. For a cluster `lab` whose workloads need five workers of 2 CPU and 4 GiB, it renders `platform/lab/system/tenir-workers/workerpool.yaml`:
+The worker pool needs Agent Substrate, so its objects are at wave 100, and Agent Substrate defines its `WorkerPool`. For a cluster `lab` whose workloads need five workers of 2 CPU and 4 GiB, it renders `platform/lab/system/tenir-workers/workerpool.yaml`:
 
 ```yaml
 # Generated by Tenir from the worker-pool pack at v1.0.0. Change platform.yaml, or add a patch, instead of this file.
@@ -500,6 +526,7 @@ apiVersion: ate.dev/v1
 kind: WorkerPool
 metadata:
   annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
     argocd.argoproj.io/sync-wave: "100"
   name: tenir-workers
   namespace: tenir-workers
@@ -711,7 +738,7 @@ The tests in `crates/tenir-packs/tests/` render the shipped packs against fixtur
 
 | Test file | What it shows |
 | --- | --- |
-| `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind and with GCS snapshots, the worker pool at three sizes, AX from the charter's registry, and Argo CD's projects. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
+| `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind and with GCS snapshots, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
 | `classes.rs` | Every parameter of every shipped pack has a `change`, and removing one stops the packs from loading. |
 | `render.rs` | The renderer's rules: an install renders its steps so far, a removal keeps the install's files and adds its own, an upgrade renders at the target, the same input gives the same bytes, every error names its file, and a patch names one object. |
 | `upgrade.rs` | During an upgrade, a file stays as committed until its step and moves there; the gate holds a file the upgrade has not reached; the pools roll at Agent Substrate's `worker-pools` step; a minor move backs the database up at the `backup` step. |
@@ -737,7 +764,8 @@ The suite runs the keeper against a real kind cluster, through pull requests on 
 
 | Scenario | What it does with the packs |
 | --- | --- |
-| `build-from-empty` | Builds the platform from an empty cluster through merged pull requests alone, Argo CD, Agent Substrate, the worker pool and AX, and ends in a passing canary task. |
+| `build-from-empty` | Builds the platform from an empty cluster in the first build, one pull request for every install step of Argo CD, Agent Substrate, the worker pool and AX, and its end, with every step's evidence in one changelog entry, and ends in a passing canary task. |
+| `build-fails-midway` | The first build with the suite's fault pack among its components, whose check never passes: no later step is checked, and the build is undone whole, Argo CD kept, with one decision for ops. |
 | `upgrade` | Builds the platform with the AX pack of the previous Tenir release, kept under `suite/packs/previous/ax`, then upgrades AX to this release's commit through every step. |
 | `substrate-upgrade` | Runs every Agent Substrate upgrade step on a record that says the cluster is at an older release. Upstream has no release after `v1.0.0` yet, so no version really changes. |
 | `fault-step` | Installs the suite's fault pack, whose check never passes, and shows the step reverted and one decision for ops. |

@@ -195,11 +195,12 @@ pub fn goes_back_whole(planned: &crate::plan::Planned) -> bool {
 }
 
 /// Whether `entry`, a changelog entry's id or a branch named after one, is
-/// a change of a component's: what `stem` names, or an adoption. Tenir's
+/// a change of a component's: what `stem` names, an adoption, or a first
+/// build of the whole platform. Tenir's
 /// other changes name their kind first, such as `place/` or `repair/`.
 pub fn of_a_component(entry: &str) -> bool {
     !entry.contains('/')
-        && ["install-", "upgrade-", "remove-", "adopt-"]
+        && ["install-", "upgrade-", "remove-", "adopt-", "build-"]
             .iter()
             .any(|verb| entry.starts_with(verb))
 }

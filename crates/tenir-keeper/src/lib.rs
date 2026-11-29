@@ -13,6 +13,7 @@ pub mod adopt;
 pub mod asked;
 pub mod ax_sync;
 pub mod branch;
+mod build;
 pub mod bypass;
 pub mod callers;
 pub mod changelog;
@@ -204,6 +205,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// For each of Tenir's pull requests, the head and the approvals at
     /// which the keeper last asked the gate to judge it again.
     asked: Mutex<BTreeMap<u64, (Revision, Vec<String>)>>,
+    /// The steps of a first build under way that passed their checks, by
+    /// the build's entry and the step: what the pull request that ends the
+    /// build writes. A cache the keeper can make again by checking anew.
+    build_checks: Mutex<BTreeMap<(Id, String), build::Passed>>,
 }
 
 impl<H, S> Keeper<H, S> {
@@ -255,6 +260,7 @@ impl<H, S> Keeper<H, S> {
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
             asked: Mutex::new(BTreeMap::new()),
+            build_checks: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -293,6 +299,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             engine: self.engine,
             releases: self.releases,
             asked: self.asked,
+            build_checks: self.build_checks,
         }
     }
 
@@ -1918,9 +1925,15 @@ where
                 version: Version::V1alpha1,
                 cluster: self.cluster.clone(),
                 release: self_update::this_release(&self.packs),
+                build: None,
                 components: Vec::new(),
                 workloads: Vec::new(),
             });
+        // A first build under way is one change: its steps are checked in
+        // order, and it ends, done or undone whole, in one pull request.
+        if let Some(build) = platform.build.clone() {
+            return self.continue_build(&record, &head, &platform, &build).await;
+        }
         // While a decision holds a change back, no pull request of Tenir's
         // is open on the platform: the keeper still checks runs, proves and
         // tells, and changes no platform file.
@@ -1939,6 +1952,13 @@ where
             return self
                 .beside(&record, &head, &platform, ax_changed, held)
                 .await;
+        }
+        // On an empty cluster the plan is one build, never step by step.
+        if let Some(status) = self
+            .build_or_wait(&record, &head, &platform, ax_changed)
+            .await?
+        {
+            return Ok(status);
         }
         let (next, held_by) = self.next_planned(&record);
         match next {

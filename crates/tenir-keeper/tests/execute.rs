@@ -596,8 +596,11 @@ async fn the_keeper_mounts_agent_substrate_s_certificate_once_the_install_is_don
     );
 }
 
+/// On an empty cluster, an Agent Substrate at the pinned release that the
+/// cluster runs already is built like the other components, in the first
+/// build: what the survey saw is the first evidence of its first step.
 #[tokio::test]
-async fn a_substrate_at_the_pinned_release_is_adopted_not_installed() {
+async fn a_substrate_at_the_pinned_release_is_built_with_what_the_survey_saw() {
     let dir = TempDir::new().unwrap();
     let host = LocalHost::create(
         dir.path(),
@@ -633,29 +636,32 @@ async fn a_substrate_at_the_pinned_release_is_adopted_not_installed() {
             _ => None,
         })
         .collect();
-    assert_eq!(opened[0], "Adopt agent-substrate v1.0.0: found at adoption");
-    assert!(
-        !opened
-            .iter()
-            .any(|t| t.starts_with("Install agent-substrate")),
-        "{opened:#?}"
-    );
-    assert!(
-        opened.iter().any(|t| t == "Install ax 28c414720e32: done"),
-        "{opened:#?}"
+    assert_eq!(
+        opened,
+        [
+            "Build the platform on lab: 6 steps of 3 components",
+            "Build the platform on lab: done",
+        ],
+        "{seen:#?}"
     );
     let record = main_record(&keeper.host).await;
     let lab = Name::new("lab").unwrap();
-    let substrate = record.platforms[&lab].component("agent-substrate").unwrap();
-    assert_eq!(substrate.reason, "found at adoption");
+    assert!(
+        record.platforms[&lab]
+            .component("agent-substrate")
+            .is_some()
+    );
     let entry = record
         .changelog
         .iter()
-        .find(|((_, id), _)| id.as_str().starts_with("adopt-agent-substrate"))
+        .find(|((_, id), _)| id.as_str().starts_with("build-lab-"))
         .map(|(_, e)| e)
         .unwrap();
     assert_eq!(entry.outcome, Some(Outcome::Done));
-    assert_eq!(entry.steps[0].checks[0].name, "api-server");
+    let first = &entry.steps[0];
+    assert_eq!(first.id.as_str(), "agent-substrate-installer-access");
+    assert_eq!(first.checks[0].name, "api-server");
+    assert_eq!(first.checks[1].name, "applied");
 }
 
 #[tokio::test]
@@ -1004,9 +1010,11 @@ async fn ops_leave_a_failed_install_out_or_retry_it() {
     }
 }
 
-/// Every other component reaches the cluster through Argo CD's
-/// applications. While Argo CD's failed install waits for ops, nothing is
-/// built on top of it; once ops answer, the keeper goes on as they said.
+/// On an empty cluster whose Argo CD's own step fails, the build is undone
+/// whole, and Argo CD stays as `tenir install` applied it. While the failed
+/// build waits for ops, nothing is built; once ops answer, the keeper goes
+/// on as they said: nothing for now, or the whole build again, Argo CD's
+/// steps checked anew.
 #[tokio::test]
 async fn nothing_is_built_on_a_failed_install_that_waits_for_ops() {
     // A platform with nothing built yet: none of the lab's built files, nor
@@ -1038,30 +1046,35 @@ async fn nothing_is_built_on_a_failed_install_that_waits_for_ops() {
         );
         let seen = until_settled(&keeper).await;
         // The lab's built files that an empty platform no longer renders
-        // bring decisions of their own; the components' changes are these.
-        let component = |t: &String| t.starts_with("Install ") || t.starts_with("Adopt ");
+        // bring decisions of their own; the build's changes are these.
+        let build = |t: &String| t.starts_with("Build the platform");
         let opened: Vec<String> = seen
             .iter()
             .filter_map(|s| match s {
                 Status::Opened { title, .. } => Some(title.clone()),
                 _ => None,
             })
-            .filter(component)
+            .filter(build)
             .collect();
         assert_eq!(
             opened,
             [
-                "Install argo-cd v3.6.1: the argo-cd step",
-                "Install argo-cd v3.6.1: the argo-cd step failed its checks",
+                "Build the platform on lab: 8 steps of 4 components",
+                "Build the platform on lab: the argo-cd-argo-cd step failed its checks",
             ],
             "{seen:#?}"
         );
         let record = main_record(&keeper.host).await;
         let lab = Name::new("lab").unwrap();
-        assert!(
-            record.platforms[&lab].components.is_empty(),
-            "{:#?}",
-            record.platforms[&lab].components
+        let names: Vec<&str> = record.platforms[&lab]
+            .components
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["argo-cd"],
+            "Argo CD stays as tenir install applied it"
         );
         let waits = keeper.tick().await;
         assert!(
@@ -1072,20 +1085,16 @@ async fn nothing_is_built_on_a_failed_install_that_waits_for_ops() {
         let mut next = Vec::new();
         for _ in 0..3 {
             if let Status::Opened { title, .. } = keeper.tick().await
-                && component(&title)
+                && build(&title)
             {
                 next.push(title);
             }
         }
         assert_eq!(
             next.first()
-                .is_some_and(|t| t.starts_with("Install argo-cd")),
+                .is_some_and(|t| t == "Build the platform on lab: 8 steps of 4 components"),
             again,
             "{option}: {next:?}"
-        );
-        assert!(
-            next.iter().all(|t| t.starts_with("Install argo-cd")),
-            "{option}: nothing is built without Argo CD: {next:?}"
         );
     }
 }

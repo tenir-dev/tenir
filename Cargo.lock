@@ -3640,6 +3640,7 @@ version = "0.6.2"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
  "clap",
  "futures",
  "insta",

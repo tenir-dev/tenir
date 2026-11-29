@@ -13,6 +13,16 @@ use tenir_packs::{Index, mirror};
 use tenir_record::platform::Platform;
 use tenir_record::values::RegistryPath;
 
+/// Where this machine reaches the suite's registry: `localhost:5001`, or
+/// the port `KIND_REGISTRY_PORT` names, for a run beside another cluster
+/// whose registry holds 5001. Pods reach it as `kind-registry` either way.
+pub fn registry() -> String {
+    format!(
+        "localhost:{}",
+        std::env::var("KIND_REGISTRY_PORT").unwrap_or_else(|_| "5001".into())
+    )
+}
+
 fn crane(args: &[&str]) -> anyhow::Result<String> {
     let out = Command::new("crane")
         .args(args)

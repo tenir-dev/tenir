@@ -3,6 +3,17 @@
   "title": "Platform",
   "type": "object",
   "properties": {
+    "build": {
+      "description": "Set while the first build of an empty cluster is under way, from the\npull request that opens it to the one that ends it, done or undone.\nIts components are in the build's order, and none carries `change`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Build"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "cluster": {
       "$ref": "#/$defs/Name"
     },
@@ -39,6 +50,25 @@
     "release"
   ],
   "$defs": {
+    "Build": {
+      "description": "The first build of an empty cluster, under way: every install step of\nevery component in one change, judged once and checked step by step after\nit merges.",
+      "type": "object",
+      "properties": {
+        "entry": {
+          "description": "The build's changelog entry, which holds all its steps.",
+          "$ref": "#/$defs/Id"
+        },
+        "from": {
+          "description": "The record's revision when the build opened, as a full commit id. An\nundo takes out every component that the platform there does not hold,\nso it never changes while the build is under way.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "entry",
+        "from"
+      ]
+    },
     "Component": {
       "type": "object",
       "properties": {

@@ -113,6 +113,19 @@ pub enum Change {
         from: String,
         to: String,
     },
+    /// The first build of an empty cluster opens: the head's platform has
+    /// `build`, and the base's has none or names another entry. Its
+    /// components and their steps are judged as changes of their own.
+    BuildOpened {
+        cluster: Name,
+        entry: Id,
+    },
+    /// The build ends, done or undone: the base's platform has `build`, and
+    /// the head's has none or names another entry.
+    BuildEnded {
+        cluster: Name,
+        entry: Id,
+    },
     /// A component new on the platform. Its head brings its pack's install
     /// steps up to the one its change opens at, or all of them when it opens
     /// none, and the classifier judges each as a step change of its own.
@@ -242,6 +255,12 @@ impl fmt::Display for Change {
             Change::PlatformRemoved { cluster } => write!(f, "platform {cluster} removed"),
             Change::ReleaseMoved { cluster, from, to } => {
                 write!(f, "platform {cluster} release moved from {from} to {to}")
+            }
+            Change::BuildOpened { cluster, entry } => {
+                write!(f, "platform {cluster} opens its first build, {entry}")
+            }
+            Change::BuildEnded { cluster, entry } => {
+                write!(f, "platform {cluster} ends its first build, {entry}")
             }
             Change::ComponentInstalled {
                 cluster,
@@ -516,6 +535,26 @@ fn platform_changes(
             to: h.release.clone(),
         }),
         _ => {}
+    }
+    // A build that names another entry while one is under way ends that one
+    // and opens another, which the base, not empty, refuses. Changing either
+    // field while it is under way is also an error of the head's (`starts`).
+    let (was, now) = (
+        b.and_then(|p| p.build.as_ref()),
+        h.and_then(|p| p.build.as_ref()),
+    );
+    let same = matches!((was, now), (Some(was), Some(now)) if was.entry == now.entry);
+    if let Some(was) = was.filter(|_| !same) {
+        out.push(Change::BuildEnded {
+            cluster: cluster.clone(),
+            entry: was.entry.clone(),
+        });
+    }
+    if let Some(now) = now.filter(|_| !same) {
+        out.push(Change::BuildOpened {
+            cluster: cluster.clone(),
+            entry: now.entry.clone(),
+        });
     }
     let placed = |p: Option<&Platform>| -> BTreeMap<WorkloadRef, Placed> {
         p.map(|p| {
