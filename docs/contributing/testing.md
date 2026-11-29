@@ -55,6 +55,8 @@ The suite creates a kind cluster with Agent Substrate's own setup at the version
 
 Requirements: Docker with at least 8 GiB of memory, kind and kubectl. A full run takes about an hour and a half. The `suite` workflow runs chosen scenarios on GitHub's runners on demand.
 
+`conflict-allocation` and `engine-eval` also need the node's kernel to count memory pressure (PSI), so that a run killed for memory is known as such. Where the kernel does not, the suite reports the two as not run, with the reason, runs the rest, and exits with 3 rather than 0; the [suite's README](../../suite/README.md) says why and what the statuses mean.
+
 Each scenario's file in [`suite/src/scenarios/`](../../suite/src/scenarios/) opens with what it proves. A scenario that drives the keeper also checks which changes waited for a person's approval, against what the charter says should.
 
 ## The install line

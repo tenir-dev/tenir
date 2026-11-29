@@ -10,6 +10,7 @@ mod images;
 mod keeper;
 mod logs;
 mod packs;
+mod psi;
 mod record;
 mod scenarios;
 mod standin;
@@ -68,8 +69,27 @@ async fn main() -> ExitCode {
         named.iter().map(String::as_str).collect()
     };
     let mut failed = Vec::new();
+    let mut not_run = Vec::new();
+    // Read once, when the first scenario that needs it comes.
+    let mut pressure: Option<Option<String>> = None;
     for name in chosen {
         println!("== {name}");
+        if psi::needed_by(name) {
+            let missing = pressure.get_or_insert_with(|| match psi::read(&cluster) {
+                Ok(nodes) => psi::missing(&nodes),
+                Err(e) => {
+                    println!(
+                        "  whether the nodes count memory pressure could not be read, so it runs: {e:#}"
+                    );
+                    None
+                }
+            });
+            if let Some(why) = missing {
+                println!("NOT RUN {name}: {why}");
+                not_run.push(name);
+                continue;
+            }
+        }
         match scenarios::run(name, &cluster).await {
             Ok(()) => println!("PASS {name}"),
             Err(e) => {
@@ -78,10 +98,43 @@ async fn main() -> ExitCode {
             }
         }
     }
-    if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
+    if !failed.is_empty() {
         println!("failed: {}", failed.join(", "));
-        ExitCode::FAILURE
+    }
+    if let Some(Some(why)) = &pressure
+        && !not_run.is_empty()
+    {
+        println!("not run: {}: {why}", not_run.join(", "));
+    }
+    ExitCode::from(status(failed.len(), not_run.len()))
+}
+
+/// The suite's exit status: 0 when every scenario named ran and passed, 1
+/// when one failed, whatever else happened, and 3 when none failed but some
+/// could not run on this machine. A run with scenarios not run is not a full
+/// pass, so a script that checks the status must not take it for one; it is
+/// no failure either, and the last line says what this machine lacks. 2 is
+/// the suite not starting at all.
+fn status(failed: usize, not_run: usize) -> u8 {
+    if failed > 0 {
+        1
+    } else if not_run > 0 {
+        3
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status;
+
+    #[test]
+    fn a_run_with_scenarios_not_run_is_neither_a_pass_nor_a_failure() {
+        assert_eq!(status(0, 0), 0);
+        assert_eq!(status(0, 2), 3);
+        assert_eq!(status(1, 0), 1);
+        // A failure is the news, whatever did not run beside it.
+        assert_eq!(status(1, 2), 1);
     }
 }
