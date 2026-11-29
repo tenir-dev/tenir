@@ -52,7 +52,7 @@ When an agent runs it, `tenir onboard` asks nothing at a prompt: it stops with e
 
 ## What you will click
 
-`tenir onboard` starts a page on this machine, prints its address and opens it in your browser. From there, GitHub's pages take you through four clicks, one on each page:
+`tenir onboard` starts a page on this machine, prints its address, and opens it in your browser when it can. From there, GitHub's pages take you through four clicks, one on each page:
 
 1. Create the app `tenir-verify-<owner>`, the gate's identity.
 2. Install it on the record repository alone.
