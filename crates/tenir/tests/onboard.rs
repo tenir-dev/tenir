@@ -2869,6 +2869,11 @@ enum From {
     Undone,
     /// The sample task is placed, and its proof failed.
     ProofFailed,
+    /// A declaration merged before, its branch left, and the record's main
+    /// reset to its base since: nothing of it on main.
+    AcceptedBefore,
+    /// A branch of the declaration's name that no pull request came from.
+    BranchLeft,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2941,6 +2946,8 @@ struct World {
     /// Each request: method, path and query, token, body.
     seen: Vec<(String, String, String, Value)>,
     commits: u32,
+    /// The branches other than main.
+    branches: std::collections::BTreeSet<String>,
 }
 
 impl World {
@@ -2952,6 +2959,7 @@ impl World {
             pending: Default::default(),
             seen: Vec::new(),
             commits: 0,
+            branches: Default::default(),
         };
         world.main.insert("charter/lab.yaml".into(), lab_charter());
         // Ops' change of the charter, made during the run: it waits for ops,
@@ -2984,6 +2992,27 @@ impl World {
                 );
                 declared.comments.push(card(&declared.head));
                 world.pulls.insert(2, declared);
+                world.branches.insert("declare/growth/echo".into());
+            }
+            From::AcceptedBefore => {
+                let mut declared = Pr::new(
+                    2,
+                    "Declare growth/echo",
+                    "declare/growth/echo",
+                    "alice",
+                    sha(0xd002),
+                );
+                declared.files.insert(
+                    "workloads/growth/echo/workload.yaml".into(),
+                    echo_complete(),
+                );
+                declared.open = false;
+                declared.merged = true;
+                world.pulls.insert(2, declared);
+                world.branches.insert("declare/growth/echo".into());
+            }
+            From::BranchLeft => {
+                world.branches.insert("declare/growth/echo".into());
             }
             From::Undoing => {
                 world.accepted();
@@ -3378,8 +3407,33 @@ impl World {
             ("GET", ["git", "ref", "heads", "main"]) => {
                 ok(json!({ "object": { "sha": sha(0x3a1) } }))
             }
+            ("GET", ["git", "ref", "heads", branch @ ..]) => {
+                if self.branches.contains(&branch.join("/")) {
+                    ok(json!({ "object": { "sha": sha(0xb4a) } }))
+                } else {
+                    missing()
+                }
+            }
             ("POST", ["git", "refs"]) => {
-                ResponseTemplate::new(201).set_body_json(json!({ "ref": body["ref"] }))
+                let name = body["ref"].as_str().unwrap_or_default();
+                // GitHub refuses a branch that is there already.
+                if self
+                    .branches
+                    .insert(name.trim_start_matches("refs/heads/").to_owned())
+                {
+                    ResponseTemplate::new(201).set_body_json(json!({ "ref": body["ref"] }))
+                } else {
+                    ResponseTemplate::new(422)
+                        .set_body_json(json!({ "message": "Reference already exists" }))
+                }
+            }
+            ("DELETE", ["git", "refs", "heads", branch @ ..]) => {
+                if self.branches.remove(&branch.join("/")) {
+                    ResponseTemplate::new(204)
+                } else {
+                    ResponseTemplate::new(422)
+                        .set_body_json(json!({ "message": "Reference does not exist" }))
+                }
             }
             ("GET", ["git", "trees", "main"]) => {
                 let tree: Vec<Value> = self
@@ -4653,12 +4707,19 @@ async fn the_step_install_applies_tenir_with_the_keeper_s_real_secrets_and_keeps
         deployment["spec"]["template"]["spec"]["containers"][0]["image"],
         image.as_str()
     );
-    // And the step waited for it.
+    // And the step waited for it: the keeper's Deployment is read after it
+    // is applied, since the apply reads each object before it applies it.
     let requests = gate._cluster.received_requests().await.expect("recorded");
+    let at = "/apis/apps/v1/namespaces/tenir-system/deployments/tenir-keeper";
+    let applied = requests
+        .iter()
+        .position(|r| r.method.as_str() == "PATCH" && r.url.path() == at)
+        .expect("the keeper's Deployment applied");
     assert!(
-        requests.iter().any(|r| r.method.as_str() == "GET"
-            && r.url.path() == "/apis/apps/v1/namespaces/tenir-system/deployments/tenir-keeper"),
-        "the keeper's readiness was read"
+        requests[applied..]
+            .iter()
+            .any(|r| r.method.as_str() == "GET" && r.url.path() == at),
+        "the keeper's readiness was read after it was applied"
     );
 
     // Where the keeper answers, for a new shell: its Service.
@@ -4712,5 +4773,136 @@ async fn a_new_shell_reaches_the_keeper_s_service_through_a_port_forward_of_its_
         error.contains("reaching the keeper at http://127.0.0.1:9")
             && !error.contains("port-forward"),
         "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_declaration_merged_before_on_a_record_reset_since_is_declared_again() {
+    let sample = Sample::new(KeepWrong {
+        from: From::AcceptedBefore,
+        ..KeepWrong::default()
+    })
+    .await;
+    let output = sample.run(&["--json", "--until", "sample"]);
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
+    let state = sample.state();
+    assert_eq!(
+        state["done"]["sample"]["note"],
+        "growth/echo declared and accepted in your name: pull request #3 merged",
+        "{state:#}"
+    );
+    let world = sample.world.lock().expect("the world");
+    let at = |verb: &str, path: &str| {
+        world
+            .seen
+            .iter()
+            .position(|(v, p, _, _)| v == verb && p == path)
+    };
+    let deleted = at(
+        "DELETE",
+        &format!("{RECORD}/git/refs/heads/declare/growth/echo"),
+    )
+    .expect("the branch left from #2 is deleted");
+    let made = at("POST", &format!("{RECORD}/git/refs")).expect("the declaration's branch is made");
+    assert!(deleted < made, "deleted before it is made again");
+    assert!(
+        world
+            .main
+            .contains_key("workloads/growth/echo/workload.yaml"),
+        "accepted on main"
+    );
+}
+
+#[tokio::test]
+async fn a_branch_of_the_declaration_s_name_from_no_pull_request_is_left_and_named() {
+    let sample = Sample::new(KeepWrong {
+        from: From::BranchLeft,
+        ..KeepWrong::default()
+    })
+    .await;
+    let output = sample.run(&["--json", "--until", "sample"]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains(
+            "alice/tenir-record has a branch declare/growth/echo already, from no pull request: rename or delete it"
+        ),
+        "{}",
+        both(&output)
+    );
+    let world = sample.world.lock().expect("the world");
+    assert!(
+        world.branches.contains("declare/growth/echo"),
+        "the branch stays"
+    );
+    assert!(
+        !world.seen.iter().any(|(v, _, _, _)| v == "DELETE"),
+        "nothing is deleted"
+    );
+}
+
+#[tokio::test]
+async fn down_undoes_what_lived_in_the_cluster_so_that_a_run_again_copies_the_images_and_installs_tenir()
+ {
+    let sample = Sample::new(KeepWrong::default()).await;
+    let keeper = json!({ "context": "kind-lab", "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 });
+    sample.change_state(|state| {
+        let at = json!({ "at": "2026-11-20T00:00:00Z" });
+        for step in ["sample", "build", "placement", "kept"] {
+            state["done"][step] = at.clone();
+        }
+        state["images"] =
+            json!({ "tenirImage": format!("localhost:5002/lab/tenir@sha256:{}", "5".repeat(64)) });
+        state["keeper"] = keeper.clone();
+    });
+    let context = sample.host.machine.path("tenir/context.json");
+    std::fs::write(
+        &context,
+        json!({ "record": "alice/tenir-record", "keeper": keeper }).to_string(),
+    )
+    .expect("context");
+    std::fs::set_permissions(&context, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let output = sample.run(&["down", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    let state = sample.state();
+    for step in ["kind-cluster", "images", "install", "context", "kept"] {
+        assert!(
+            state["done"].get(step).is_none(),
+            "{step} is undone: {state:#}"
+        );
+    }
+    for step in ["record", "gate", "sample", "build", "placement"] {
+        assert!(
+            state["done"].get(step).is_some(),
+            "{step} stays done: {state:#}"
+        );
+    }
+    for slot in ["kind", "images", "keeper"] {
+        assert!(state.get(slot).is_none(), "{slot}: {state:#}");
+    }
+    let kept: Value =
+        serde_json::from_str(&std::fs::read_to_string(&context).expect("context")).expect("JSON");
+    assert_eq!(
+        kept,
+        json!({ "record": "alice/tenir-record" }),
+        "the context names no keeper"
+    );
+
+    // A run again makes the cluster, copies the images and installs Tenir.
+    let output = sample.run(&["discover", "--json"]);
+    let report = parsed(&output);
+    let steps: Vec<&str> = report["plan"]["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    for step in ["kind-cluster", "images", "install", "context", "kept"] {
+        assert!(steps.contains(&step), "{step} is in the plan: {steps:?}");
+    }
+    assert!(
+        !steps.contains(&"sample"),
+        "the declaration on the record stays done: {steps:?}"
     );
 }

@@ -859,8 +859,9 @@ fn status(stopped: Option<&Stopped>) -> u8 {
 }
 
 /// Takes down what the step `kind-cluster` made: the kind cluster, and the
-/// registry and network when onboarding made them. The choices and the
-/// other steps stay in the state. Exits with 2 when it waits on the
+/// registry and network when onboarding made them. The steps whose result
+/// lived there are undone with them; the choices and the steps that the
+/// record shows stay in the state. Exits with 2 when it waits on the
 /// person's word, and 1 when GitHub could not be asked to remove the runner.
 async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     let resolved = resolve(options)?;
@@ -975,9 +976,29 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     state.kind = None;
     state.agreed.cluster = None;
     state.undo(StepId::KindCluster);
+    // What lived in the cluster and its registry goes with them: the images,
+    // Tenir installed, the keeper's Service that the context named, and the
+    // sample task kept there. What the record shows stays done: the
+    // declaration, and the build and the placement it holds.
+    state.images = None;
+    state.keeper = None;
+    for step in [
+        StepId::Images,
+        StepId::Install,
+        StepId::Context,
+        StepId::Kept,
+    ] {
+        state.undo(step);
+    }
     resolved.store.save(&state)?;
+    if let Some(mut context) = crate::cmd::login::context()?
+        && context.keeper.is_some()
+    {
+        context.keeper = None;
+        crate::cmd::login::save_context(&context)?;
+    }
     print(&format!(
-        "Deleted {}. The choices stay, and tenir onboard makes the cluster again.\n",
+        "Deleted {}. The choices stay, and tenir onboard makes the cluster again, copies the images into it and installs Tenir.\n",
         gone.join(", ")
     ));
     if let Some(left) = left {
