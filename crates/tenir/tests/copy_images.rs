@@ -1,0 +1,91 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `tenir copy-images --list`: the images a release runs, as the packs pin
+//! them, and Tenir's own. The copy itself is tested in tenir-oci, against a
+//! registry.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+fn copy_images(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tenir"))
+        .arg("copy-images")
+        .args(args)
+        .output()
+        .expect("tenir runs")
+}
+
+/// Every image under `images:` in the packs' files, as the quickstart read
+/// them with `sed`.
+fn pinned_in_the_packs() -> BTreeSet<String> {
+    let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
+    let mut found = BTreeSet::new();
+    for entry in std::fs::read_dir(&packs).expect("the packs") {
+        let file = entry.expect("an entry").path().join("pack.yaml");
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let pack: Value = serde_saphyr::from_str(&text).expect("a pack");
+        for image in pack["images"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+        {
+            found.insert(image.as_str().expect("an image").to_owned());
+        }
+    }
+    found
+}
+
+#[test]
+fn the_list_is_every_image_the_packs_pin_and_tenir_s_own_first() {
+    let output = copy_images(&["--to", "localhost:5001/acme", "--list"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).expect("text");
+    let lines: Vec<(&str, &str)> = text
+        .lines()
+        .map(|line| line.split_once(' ').expect("from to"))
+        .collect();
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        lines.first(),
+        Some(&(
+            format!("ghcr.io/tenir-dev/tenir:{version}").as_str(),
+            format!("localhost:5001/acme/tenir:{version}").as_str()
+        ))
+    );
+    let listed: BTreeSet<String> = lines[1..]
+        .iter()
+        .map(|(from, _)| (*from).to_owned())
+        .collect();
+    assert_eq!(listed.len(), lines.len() - 1, "each image once");
+    assert_eq!(listed, pinned_in_the_packs());
+    for (from, to) in &lines[1..] {
+        let (name, digest) = from.split_once('@').expect("pinned by digest");
+        let last = name.rsplit('/').next().expect("a name");
+        let last = last.split(':').next().expect("a name");
+        assert!(
+            to.starts_with(&format!("localhost:5001/acme/{last}")) && to.ends_with(digest),
+            "{from} goes to {to}"
+        );
+    }
+}
+
+#[test]
+fn a_registry_path_that_is_not_one_is_refused() {
+    let output = copy_images(&["--to", "Not A Registry", "--list"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--to"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

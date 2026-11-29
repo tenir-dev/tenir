@@ -1,0 +1,626 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The copy: an image pinned by digest goes from its registry into another
+//! under the same digest. For an index, every manifest it lists goes too,
+//! each with its config and layers, so that the index keeps its digest: the
+//! blobs first, then each manifest, then the index, all by digest. The
+//! digest of each manifest is checked as it is read, and each blob's as it
+//! streams.
+//!
+//! An image that is there already is left alone, and a blob that is there
+//! already is not copied again, so a second copy copies nothing. Blobs
+//! stream from one registry to the other a few at once, in chunks: memory
+//! holds a few chunks, not the image. A read that the source registry
+//! throttles, as public registries do to anonymous clients, is made again
+//! after a wait.
+
+use std::future::Future;
+use std::time::Duration;
+
+use futures::{Stream, StreamExt, TryStreamExt};
+use oci_client::errors::{DigestError, OciDistributionError, OciErrorCode};
+use oci_client::secrets::RegistryAuth;
+use oci_client::{Client, Reference, RegistryOperation};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::registry::{self, Access, CredentialSource};
+use crate::wrap::{self, Endpoint};
+
+/// How much of a blob one request of its upload carries. oci-client sends
+/// at most this much in one request.
+pub const CHUNK: usize = 4 * 1024 * 1024;
+
+/// Blobs copied at once, unless the caller says otherwise.
+pub const JOBS: usize = 4;
+
+/// How many times a read that the registry throttles is made, and the wait
+/// before the second; each wait after it is twice the one before.
+const TRIES: u32 = 5;
+const FIRST_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether the registry said that it is answering too many requests, as
+/// ECR Public and Docker Hub do to anonymous clients.
+fn throttled(error: &OciDistributionError) -> bool {
+    match error {
+        OciDistributionError::ServerError { code: 429, .. } => true,
+        OciDistributionError::RegistryError { envelope, .. } => envelope.errors.iter().any(|e| {
+            matches!(e.code, OciErrorCode::Toomanyrequests)
+                || e.message.to_ascii_lowercase().contains("rate exceeded")
+        }),
+        _ => false,
+    }
+}
+
+/// `call`, made again after a wait while the registry throttles it.
+async fn patiently<T, F, R>(mut call: F) -> Result<T, OciDistributionError>
+where
+    F: FnMut() -> R,
+    R: Future<Output = Result<T, OciDistributionError>>,
+{
+    let mut wait = FIRST_WAIT;
+    let mut tries = 1;
+    loop {
+        match call().await {
+            Err(error) if throttled(&error) && tries < TRIES => {
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+                tries += 1;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// What to copy, and where.
+#[derive(Debug, Clone)]
+pub struct ImageCopy<'a> {
+    /// The image, pinned by digest: `ghcr.io/acme/agent:1.4@sha256:…`.
+    pub image: &'a str,
+    /// The repository it goes to, such as `localhost:5001/acme/agent`.
+    pub to: &'a str,
+    pub credentials: &'a CredentialSource,
+    pub endpoints: &'a [Endpoint],
+    /// Blobs copied at once; 0 counts as 1.
+    pub jobs: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Copied {
+    pub from: String,
+    /// `<to>@<digest>`.
+    pub to: String,
+    pub digest: String,
+    /// The image was there already under its digest: nothing else was read
+    /// or written.
+    pub already_there: bool,
+    /// Manifests written: an index's entries, then the index; or the one
+    /// manifest.
+    pub manifests: usize,
+    /// The blobs the manifests name, each counted once.
+    pub blobs: usize,
+    /// How many of them were copied; the others were there already.
+    pub copied: usize,
+    pub bytes_copied: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CopyError {
+    #[error("{reference:?} is not an image reference: {reason}")]
+    Reference { reference: String, reason: String },
+    #[error("{reference} is not pinned by a digest; the copy copies an image by its digest")]
+    NotPinned { reference: String },
+    #[error("{reference}: the registry did not give it: {access:?}")]
+    Unreadable { reference: String, access: Access },
+    #[error("{reference}: the registry refused the copy: {access:?}")]
+    Unwritable { reference: String, access: Access },
+    #[error("{reference}: the registry gave a manifest whose digest is {found}, not {wanted}")]
+    Digest {
+        reference: String,
+        wanted: String,
+        found: String,
+    },
+    #[error(
+        "{reference}: its index lists another index, {entry}; Tenir copies an index of images, not an index of indexes"
+    )]
+    Nested { reference: String, entry: String },
+    #[error("{reference}: {reason}")]
+    Malformed { reference: String, reason: String },
+}
+
+fn parse(reference: &str) -> Result<Reference, CopyError> {
+    reference
+        .parse()
+        .map_err(|e: oci_client::ParseError| CopyError::Reference {
+            reference: reference.to_owned(),
+            reason: e.to_string(),
+        })
+}
+
+fn malformed(reference: &str, reason: impl Into<String>) -> CopyError {
+    CopyError::Malformed {
+        reference: reference.to_owned(),
+        reason: reason.into(),
+    }
+}
+
+/// A client for `name`'s registry with the caller's credentials for it, and
+/// `name` where the registry is reached.
+fn open(
+    name: &Reference,
+    credentials: &CredentialSource,
+    endpoints: &[Endpoint],
+) -> Result<(Client, RegistryAuth, Reference), CopyError> {
+    let (_, auth) = registry::credentials(credentials, name.resolve_registry());
+    let auth = auth.unwrap_or(RegistryAuth::Anonymous);
+    match wrap::at_endpoint(name, endpoints) {
+        Some((client, at)) => Ok((client, auth, parse(&at)?)),
+        None => Ok((
+            registry::client_for(name.resolve_registry()),
+            auth,
+            name.clone(),
+        )),
+    }
+}
+
+/// `image` pinned to the digest of the manifest its registry gives for it
+/// now, keeping its tag: `ghcr.io/acme/agent:1.4@sha256:…`. An image that
+/// names a digest already is given back as it is.
+pub async fn pin(
+    image: &str,
+    credentials: &CredentialSource,
+    endpoints: &[Endpoint],
+) -> Result<String, CopyError> {
+    let name = parse(image)?;
+    if name.digest().is_some() {
+        return Ok(image.to_owned());
+    }
+    let (client, auth, at) = open(&name, credentials, endpoints)?;
+    let (bytes, _) = patiently(|| client.pull_manifest_raw(&at, &auth, wrap::ACCEPTED))
+        .await
+        .map_err(|error| CopyError::Unreadable {
+            reference: image.to_owned(),
+            access: registry::access(&error),
+        })?;
+    Ok(format!("{image}@{}", wrap::sha256(&bytes)))
+}
+
+/// A manifest read by its digest.
+struct Manifest {
+    digest: String,
+    bytes: bytes::Bytes,
+    document: Value,
+}
+
+impl Manifest {
+    fn is_index(&self) -> bool {
+        self.document.get("manifests").is_some()
+    }
+
+    /// The media type it is pushed under: its own, else the descriptor's
+    /// that listed it, else OCI's.
+    fn media_type(&self, listed_as: Option<&str>) -> String {
+        self.document
+            .get("mediaType")
+            .and_then(Value::as_str)
+            .or(listed_as)
+            .unwrap_or(if self.is_index() {
+                wrap::OCI_INDEX
+            } else {
+                wrap::OCI_MANIFEST
+            })
+            .to_owned()
+    }
+
+    /// The config and the layers, as digest and size.
+    fn blobs(&self, image: &str) -> Result<Vec<(String, u64)>, CopyError> {
+        let descriptors = self.document.get("config").into_iter().chain(
+            self.document
+                .get("layers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        );
+        descriptors
+            .map(|descriptor| {
+                let digest = descriptor.get("digest").and_then(Value::as_str);
+                let size = descriptor.get("size").and_then(Value::as_u64);
+                match (digest, size) {
+                    (Some(digest), Some(size)) => Ok((digest.to_owned(), size)),
+                    _ => Err(malformed(
+                        image,
+                        format!(
+                            "manifest {} names a blob without a digest and a size",
+                            self.digest
+                        ),
+                    )),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Reads the manifest `digest` of `at`, and checks that its bytes are that
+/// digest.
+async fn read(
+    client: &Client,
+    auth: &RegistryAuth,
+    at: &Reference,
+    digest: &str,
+    image: &str,
+) -> Result<Manifest, CopyError> {
+    let at = at.clone_with_digest(digest.to_owned());
+    let (bytes, _) = patiently(|| client.pull_manifest_raw(&at, auth, wrap::ACCEPTED))
+        .await
+        .map_err(|error| match error {
+            // oci-client checks a manifest read by digest too.
+            OciDistributionError::DigestError(DigestError::VerificationError {
+                expected,
+                actual,
+            }) => CopyError::Digest {
+                reference: image.to_owned(),
+                wanted: expected,
+                found: actual,
+            },
+            error => CopyError::Unreadable {
+                reference: image.to_owned(),
+                access: registry::access(&error),
+            },
+        })?;
+    let found = wrap::sha256(&bytes);
+    if found != digest {
+        return Err(CopyError::Digest {
+            reference: image.to_owned(),
+            wanted: digest.to_owned(),
+            found,
+        });
+    }
+    let document = serde_json::from_slice(&bytes)
+        .map_err(|e| malformed(image, format!("manifest {digest} is not JSON: {e}")))?;
+    Ok(Manifest {
+        digest: digest.to_owned(),
+        bytes,
+        document,
+    })
+}
+
+/// Copies `copy.image`, which must name a digest, to `copy.to`.
+pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
+    let image = copy.image;
+    let name = parse(image)?;
+    let digest = name
+        .digest()
+        .map(str::to_owned)
+        .ok_or_else(|| CopyError::NotPinned {
+            reference: image.to_owned(),
+        })?;
+    let target_text = format!("{}@{digest}", copy.to.trim_end_matches('/'));
+    let target_name = parse(&target_text)?;
+    let (source_client, source_auth, source) = open(&name, copy.credentials, copy.endpoints)?;
+    let (target_client, target_auth, target) =
+        open(&target_name, copy.credentials, copy.endpoints)?;
+    let unwritable = |error: OciDistributionError| CopyError::Unwritable {
+        reference: target_text.clone(),
+        access: registry::access(&error),
+    };
+    let mut copied = Copied {
+        from: image.to_owned(),
+        to: target_text.clone(),
+        digest: digest.clone(),
+        already_there: false,
+        manifests: 0,
+        blobs: 0,
+        copied: 0,
+        bytes_copied: 0,
+    };
+    target_client
+        .auth(&target, &target_auth, RegistryOperation::Push)
+        .await
+        .map_err(unwritable)?;
+    if target_client
+        .fetch_manifest_digest(&target, &target_auth)
+        .await
+        .is_ok_and(|found| found == digest)
+    {
+        copied.already_there = true;
+        return Ok(copied);
+    }
+
+    // Every manifest is read, and checked, before anything is written.
+    let top = read(&source_client, &source_auth, &source, &digest, image).await?;
+    let mut entries: Vec<(Manifest, Option<String>)> = Vec::new();
+    if top.is_index() {
+        let listed = top
+            .document
+            .get("manifests")
+            .and_then(Value::as_array)
+            .ok_or_else(|| malformed(image, "its index's manifests are not a list"))?;
+        for descriptor in listed {
+            let entry = descriptor
+                .get("digest")
+                .and_then(Value::as_str)
+                .ok_or_else(|| malformed(image, "its index lists a manifest without a digest"))?;
+            let media_type = descriptor
+                .get("mediaType")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if matches!(
+                media_type.as_deref(),
+                Some(wrap::OCI_INDEX | wrap::DOCKER_LIST)
+            ) {
+                return Err(CopyError::Nested {
+                    reference: image.to_owned(),
+                    entry: entry.to_owned(),
+                });
+            }
+            let manifest = read(&source_client, &source_auth, &source, entry, image).await?;
+            if manifest.is_index() {
+                return Err(CopyError::Nested {
+                    reference: image.to_owned(),
+                    entry: entry.to_owned(),
+                });
+            }
+            entries.push((manifest, media_type));
+        }
+    }
+
+    // The blobs first: a registry refuses a manifest whose blobs it lacks.
+    let mut blobs: Vec<(String, u64)> = Vec::new();
+    let images: Vec<&Manifest> = if top.is_index() {
+        entries.iter().map(|(manifest, _)| manifest).collect()
+    } else {
+        vec![&top]
+    };
+    for manifest in images {
+        for blob in manifest.blobs(image)? {
+            if !blobs.iter().any(|(digest, _)| *digest == blob.0) {
+                blobs.push(blob);
+            }
+        }
+    }
+    copied.blobs = blobs.len();
+    let (count, bytes) = futures::stream::iter(blobs.iter().map(|(blob, size)| {
+        copy_blob(
+            Ends {
+                source: (&source_client, &source),
+                target: (&target_client, &target),
+                image,
+                target_text: &target_text,
+            },
+            blob,
+            *size,
+        )
+    }))
+    .buffer_unordered(copy.jobs.max(1))
+    .try_fold((0, 0), |(count, bytes), sent| async move {
+        Ok(match sent {
+            Some(size) => (count + 1, bytes + size),
+            None => (count, bytes),
+        })
+    })
+    .await?;
+    copied.copied = count;
+    copied.bytes_copied = bytes;
+
+    // Then each manifest of the index, then the index: a registry refuses an
+    // index whose manifests it lacks.
+    for (manifest, listed_as) in &entries {
+        push_manifest(
+            &target_client,
+            &target,
+            manifest,
+            listed_as.as_deref(),
+            image,
+        )
+        .await
+        .map_err(unwritable)?;
+        copied.manifests += 1;
+    }
+    push_manifest(&target_client, &target, &top, None, image)
+        .await
+        .map_err(unwritable)?;
+    copied.manifests += 1;
+    Ok(copied)
+}
+
+async fn push_manifest(
+    client: &Client,
+    target: &Reference,
+    manifest: &Manifest,
+    listed_as: Option<&str>,
+    image: &str,
+) -> Result<(), OciDistributionError> {
+    let content_type = http::HeaderValue::from_str(&manifest.media_type(listed_as))
+        .map_err(|e| OciDistributionError::GenericError(Some(format!("{image}: {e}"))))?;
+    client
+        .push_manifest_raw(
+            &target.clone_with_digest(manifest.digest.clone()),
+            manifest.bytes.clone(),
+            content_type,
+        )
+        .await
+        .map(|_| ())
+}
+
+/// The two registries of one copy.
+#[derive(Clone, Copy)]
+struct Ends<'a> {
+    source: (&'a Client, &'a Reference),
+    target: (&'a Client, &'a Reference),
+    image: &'a str,
+    target_text: &'a str,
+}
+
+/// Streams one blob across, unless it is there already. Gives its size when
+/// it was copied.
+async fn copy_blob(ends: Ends<'_>, digest: &str, size: u64) -> Result<Option<u64>, CopyError> {
+    let (source_client, source) = ends.source;
+    let (target_client, target) = ends.target;
+    let unwritable = |error: OciDistributionError| CopyError::Unwritable {
+        reference: ends.target_text.to_owned(),
+        access: registry::access(&error),
+    };
+    if target_client
+        .blob_exists(target, digest)
+        .await
+        .map_err(unwritable)?
+    {
+        return Ok(None);
+    }
+    let stream = patiently(|| source_client.pull_blob_stream(source, digest))
+        .await
+        .map_err(|error| CopyError::Unreadable {
+            reference: ends.image.to_owned(),
+            access: registry::access(&error),
+        })?;
+    target_client
+        .push_blob_stream(target, chunks(stream.stream, CHUNK), digest, Some(size))
+        .await
+        .map_err(unwritable)?;
+    Ok(Some(size))
+}
+
+/// `stream` cut and joined into pieces of `size` bytes, the last one
+/// shorter: one upload request each, holding no more than one piece.
+pub fn chunks<S>(
+    stream: S,
+    size: usize,
+) -> impl Stream<Item = Result<bytes::Bytes, OciDistributionError>> + Send + 'static
+where
+    S: Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + Unpin + 'static,
+{
+    let size = size.max(1);
+    futures::stream::unfold(
+        Some((stream, bytes::BytesMut::new())),
+        move |state| async move {
+            let (mut stream, mut buffer) = state?;
+            loop {
+                if buffer.len() >= size {
+                    let piece = buffer.split_to(size).freeze();
+                    return Some((Ok(piece), Some((stream, buffer))));
+                }
+                match stream.next().await {
+                    Some(Ok(bytes)) => buffer.extend_from_slice(&bytes),
+                    Some(Err(error)) => {
+                        return Some((Err(OciDistributionError::from(error)), None));
+                    }
+                    None if buffer.is_empty() => return None,
+                    None => return Some((Ok(buffer.split().freeze()), None)),
+                }
+            }
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pieces(sizes: &[usize]) -> Vec<Result<bytes::Bytes, std::io::Error>> {
+        let mut next = 0u8;
+        sizes
+            .iter()
+            .map(|size| {
+                let piece: Vec<u8> = (0..*size)
+                    .map(|_| {
+                        next = next.wrapping_add(1);
+                        next
+                    })
+                    .collect();
+                Ok(bytes::Bytes::from(piece))
+            })
+            .collect()
+    }
+
+    async fn rechunked(sizes: &[usize], size: usize) -> (Vec<usize>, Vec<u8>) {
+        let out: Vec<bytes::Bytes> = chunks(futures::stream::iter(pieces(sizes)), size)
+            .try_collect()
+            .await
+            .expect("no error");
+        (out.iter().map(bytes::Bytes::len).collect(), out.concat())
+    }
+
+    #[tokio::test]
+    async fn a_blob_goes_in_whole_pieces_and_a_shorter_last_one() {
+        let sizes = [3, 10, 1, 7, 0, 25];
+        let (lengths, joined) = rechunked(&sizes, 8).await;
+        assert_eq!(lengths, vec![8, 8, 8, 8, 8, 6]);
+        let whole: Vec<u8> = pieces(&sizes)
+            .into_iter()
+            .flat_map(|p| p.expect("piece").to_vec())
+            .collect();
+        assert_eq!(joined, whole, "the bytes are the same, in the same order");
+    }
+
+    #[tokio::test]
+    async fn an_exact_multiple_ends_without_an_empty_piece() {
+        assert_eq!(rechunked(&[4, 4, 8], 8).await.0, vec![8, 8]);
+        assert_eq!(rechunked(&[], 8).await.0, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_registry_that_answers_too_many_requests_is_waited_for() {
+        let envelope = |code: &str, message: &str| OciDistributionError::RegistryError {
+            envelope: serde_json::from_value(serde_json::json!({
+                "errors": [{ "code": code, "message": message }]
+            }))
+            .expect("an envelope"),
+            url: "https://public.ecr.aws/v2/x/manifests/sha256:0".to_owned(),
+        };
+        assert!(throttled(&envelope("TOOMANYREQUESTS", "Rate exceeded")));
+        assert!(throttled(&envelope("THROTTLED", "Rate exceeded")));
+        assert!(throttled(&OciDistributionError::ServerError {
+            code: 429,
+            url: String::new(),
+            message: String::new(),
+        }));
+        assert!(!throttled(&envelope(
+            "DENIED",
+            "requested access to the resource is denied"
+        )));
+        assert!(!throttled(&OciDistributionError::ServerError {
+            code: 404,
+            url: String::new(),
+            message: String::new(),
+        }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_throttled_read_is_made_again_and_then_given_up() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = AtomicU32::new(0);
+        let throttle = || OciDistributionError::ServerError {
+            code: 429,
+            url: String::new(),
+            message: String::new(),
+        };
+        let done: Result<u32, _> = patiently(|| async {
+            let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if n < 3 { Err(throttle()) } else { Ok(n) }
+        })
+        .await;
+        assert_eq!(done.expect("the third call"), 3);
+        calls.store(0, Ordering::Relaxed);
+        let given_up: Result<u32, _> = patiently(|| async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(throttle())
+        })
+        .await;
+        assert!(given_up.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), TRIES);
+    }
+
+    #[tokio::test]
+    async fn a_read_error_ends_the_upload() {
+        let stream = futures::stream::iter(vec![
+            Ok(bytes::Bytes::from_static(b"abc")),
+            Err(std::io::Error::other("the source went away")),
+        ]);
+        let out: Vec<_> = chunks(stream, 2).collect().await;
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[0].is_ok());
+        assert!(out[1].is_err());
+    }
+}

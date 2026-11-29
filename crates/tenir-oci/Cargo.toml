@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
 name = "tenir-oci"
-description = "Registries and images: the probe, inspection and the wrap"
+description = "Registries and images: the probe, inspection, the wrap and the copy"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,9 @@ homepage.workspace = true
 readme.workspace = true
 
 [dependencies]
+bytes.workspace = true
 docker_credential.workspace = true
+futures.workspace = true
 http.workspace = true
 oci-client.workspace = true
 rustls.workspace = true
@@ -22,11 +24,13 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 oci-spec.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true
 
 [lints]
 workspace = true

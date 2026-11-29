@@ -677,7 +677,7 @@ The images must be in the charter's registry before the components that use them
 tenir render --repo . --cluster lab --copies
 ```
 
-Tenir does not copy them itself yet. Copy each one with a registry tool, for example `crane copy <from> <to>`, before the build reaches the component. [How the upstream projects behave](upstream.md#private-images-on-kind) says why, on kind, the registry must be one that workers can read without signing in.
+`tenir copy-images --to <registry>` copies every image the release runs, Tenir's own included, with your Docker credentials, by digest; a second run copies nothing. Run it before the build reaches the components. [How the upstream projects behave](upstream.md#private-images-on-kind) says why, on kind, the registry must be one that workers can read without signing in.
 
 ## How a step is checked and undone
 
@@ -782,7 +782,7 @@ A pull request that changes a pack says which scenarios it ran. [Testing](../con
 - **No pack check command and no schema.** Tenir has no command that checks a pack directory on its own, and no JSON schema for `pack.yaml`. A contributor learns what is wrong from the loader's errors and the tests.
 - **No packs from outside a release.** The keeper and the CLI use only the packs built into the binary. There is no option to load another.
 - **`from` and version ranges are not read.** A parameter's `from`, and the range in `pin.needs`, are for readers.
-- **No image copies by the keeper.** Ops copy pack images into the charter's registry, from `tenir render --copies`.
+- **No image copies by the keeper.** Ops copy pack images into the charter's registry, with `tenir copy-images`.
 - **No restore.** A step whose undo is `restore` names what needs a backup, and the pack takes the backup, but Tenir does not restore it.
 - **No resize after install.** The planner sizes the worker pool when it installs or upgrades it, and not when workloads change later.
 - **A new kind of component needs code.** Which packs a workload needs is decided by the planner, in code, and actions are code in the keeper. A pack for a new kind of component, or a step that needs the keeper to do something new, comes with a change to the code and is discussed in an issue first.

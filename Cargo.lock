@@ -3848,7 +3848,9 @@ dependencies = [
 name = "tenir-oci"
 version = "0.6.2"
 dependencies = [
+ "bytes",
  "docker_credential",
+ "futures",
  "http",
  "oci-client",
  "oci-spec",
@@ -3859,6 +3861,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "wiremock",
 ]
 
 [[package]]
