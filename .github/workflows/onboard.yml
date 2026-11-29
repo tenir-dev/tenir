@@ -100,6 +100,8 @@ jobs:
         run: |
           cargo build --locked --profile suite -p tenir-suite
           echo "TENIR_SUITE_BIN=${GITHUB_WORKSPACE}/target/suite/tenir-suite" >> "${GITHUB_ENV}"
+      # The job's own log is kept as it is printed, so the test prints into a
+      # file, shown once the secret filter has read it.
       - name: The onboarding test
         env:
           GH_TOKEN: ${{ secrets.TENIR_ONBOARD_GH_TOKEN }}
@@ -107,13 +109,20 @@ jobs:
           TENIR_DOWNLOAD_URL: ${{ inputs.download-url }}
           TENIR_IMAGE_REPOSITORY: ${{ inputs.image-repository }}
           TENIR_ONBOARD_LOGS: ${{ runner.temp }}/onboard-logs
-        run: suite/onboard.sh
+        run: |
+          mkdir -p "${TENIR_ONBOARD_LOGS}"
+          suite/onboard.sh > "${TENIR_ONBOARD_LOGS}/output.txt" 2>&1
       - id: filtered
-        name: The logs pass the secret filter
+        name: The output and the logs pass the secret filter
         if: always()
         env:
           LOGS: ${{ runner.temp }}/onboard-logs
         run: '"${TENIR_SUITE_BIN}" --check-logs "${LOGS}"'
+      - name: The output
+        if: always() && steps.filtered.outcome == 'success'
+        env:
+          LOGS: ${{ runner.temp }}/onboard-logs
+        run: cat "${LOGS}/output.txt"
       - name: The logs
         if: always() && steps.filtered.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
