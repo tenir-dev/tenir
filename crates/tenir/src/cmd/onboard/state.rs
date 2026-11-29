@@ -46,6 +46,10 @@ pub struct State {
     /// The gate the step `gate` set up on the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<super::gate::Made>,
+    /// What the step `images` copied into the cluster's registry: Tenir's
+    /// own image, pinned by digest, for the step `install`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<super::images::Made>,
     /// The keeper's address, which the step `install` keeps once Tenir
     /// answers there; the step `context` gives it to the other commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +92,10 @@ pub struct Choices {
     pub docker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    /// The repository Tenir's own image came from, once the step `gate` or
+    /// `images` used it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_repository: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +162,7 @@ impl State {
             record: None,
             runner: None,
             gate: None,
+            images: None,
             keeper: None,
             agreed: Agreed::default(),
         }
