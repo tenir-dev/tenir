@@ -21,6 +21,7 @@ mod gate;
 mod gh;
 mod github;
 mod images;
+mod install;
 mod kept;
 mod kind;
 mod machine;
@@ -844,11 +845,17 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
         }
         print(&out);
     }
-    Ok(match &ran.stopped {
-        None => ExitCode::SUCCESS,
-        Some(stopped) if stopped.reason == "waits" => waits(),
-        Some(_) => failed(),
-    })
+    Ok(ExitCode::from(status(ran.stopped.as_ref())))
+}
+
+/// A run's exit status: 0 when done, 2 when it waits on the person, and 1
+/// when it stops otherwise, such as at a step this release cannot run.
+fn status(stopped: Option<&Stopped>) -> u8 {
+    match stopped {
+        None => 0,
+        Some(stopped) if stopped.reason == "waits" => 2,
+        Some(_) => 1,
+    }
 }
 
 /// Takes down what the step `kind-cluster` made: the kind cluster, and the
@@ -978,4 +985,28 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         return Ok(failed());
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stopped(reason: &'static str) -> Stopped {
+        Stopped {
+            step: StepId::Install,
+            number: 15,
+            by: By::Tenir,
+            what: "Install Tenir".to_owned(),
+            reason,
+            why: String::new(),
+            fixes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_run_exits_with_0_when_done_2_when_it_waits_and_1_otherwise() {
+        assert_eq!(status(None), 0);
+        assert_eq!(status(Some(&stopped("waits"))), 2);
+        assert_eq!(status(Some(&stopped("not-built"))), 1);
+    }
 }

@@ -12,16 +12,6 @@
 //! port-forward` is: their kubeconfig must let them read the Service and its
 //! pods and create `pods/portforward` in its namespace.
 
-// tenir status, run and runs call it once the context names the keeper's
-// Service; until then only the tests do.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the readers of the keeper call it in a change of their own"
-    )
-)]
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 

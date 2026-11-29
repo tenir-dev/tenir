@@ -501,11 +501,8 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     assert_eq!(steps.iter().filter(|s| s["by"] == "click").count(), 4);
     assert_eq!(steps.iter().filter(|s| s["by"] == "choose").count(), 4);
     assert!(
-        steps.iter().all(
-            |s| (s["by"] == "choose" || s["by"] == "click" || s["id"] != "install")
-                == (s["built"] == true)
-        ),
-        "every step is built but the install"
+        steps.iter().all(|s| s["built"] == true),
+        "every step is built"
     );
     assert_eq!(report["plan"]["chosen"]["owner"], "alice");
     assert_eq!(report["plan"]["chosen"]["repository"], "tenir-record");
@@ -2013,6 +2010,8 @@ struct GateWrong {
     run_failed: bool,
     /// GitHub refuses to remove the runner.
     removal_refused: bool,
+    /// The record holds the gate's variables already.
+    variables_set: bool,
 }
 
 async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
@@ -2071,7 +2070,29 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
         (
             "POST",
             format!("{repo}/actions/variables"),
-            ResponseTemplate::new(201),
+            if wrong.variables_set {
+                answer(
+                    409,
+                    json!({ "message": "Already exists - Variable already exists" }),
+                )
+            } else {
+                ResponseTemplate::new(201)
+            },
+        ),
+        (
+            "PATCH",
+            format!("{repo}/actions/variables/TENIR_VERIFY_APP_ID"),
+            ResponseTemplate::new(204),
+        ),
+        (
+            "PATCH",
+            format!("{repo}/actions/variables/TENIR_VERIFY_CLIENT_ID"),
+            ResponseTemplate::new(204),
+        ),
+        (
+            "PATCH",
+            format!("{repo}/actions/variables/TENIR_IMAGE_REPOSITORY"),
+            ResponseTemplate::new(204),
         ),
         (
             "PUT",
@@ -2397,6 +2418,7 @@ async fn the_runner_and_the_gate_are_what_the_spike_and_the_gate_guide_make_by_h
         [
             json!({ "name": "TENIR_VERIFY_APP_ID", "value": "5957373" }),
             json!({ "name": "TENIR_VERIFY_CLIENT_ID", "value": "Iv23liVerify" }),
+            json!({ "name": "TENIR_IMAGE_REPOSITORY", "value": "ghcr.io/tenir-dev/tenir" }),
         ]
     );
     assert_eq!(
@@ -4023,25 +4045,6 @@ async fn status_says_in_one_line_that_the_keeper_s_address_is_missing_until_it_i
 }
 
 #[tokio::test]
-async fn a_step_this_release_cannot_run_ends_the_run_with_1() {
-    let sample = Sample::new(KeepWrong::default()).await;
-    // Done up to the images: the next step installs Tenir, which this
-    // release cannot run yet.
-    sample.change_state(|state| {
-        let done = state["done"].as_object_mut().expect("done");
-        for step in ["install", "context"] {
-            done.remove(step);
-        }
-    });
-    let output = sample.run(&["--json"]);
-    let ran = parsed(&output);
-    assert_eq!(output.status.code(), Some(1), "{ran:#}");
-    assert_eq!(ran["stopped"]["step"], "install", "{ran:#}");
-    assert_eq!(ran["stopped"]["reason"], "not-built", "{ran:#}");
-    assert!(sample.state()["done"].get("install").is_none());
-}
-
-#[tokio::test]
 async fn an_expired_sign_in_is_renewed_with_the_app_s_client_secret_read_from_its_file() {
     use wiremock::matchers::body_string_contains;
     let github = MockServer::start().await;
@@ -4392,11 +4395,12 @@ async fn another_image_repository_is_named_to_the_gate_which_is_set_up_again() {
         [
             json!({ "name": "TENIR_VERIFY_APP_ID", "value": "5957373" }),
             json!({ "name": "TENIR_VERIFY_CLIENT_ID", "value": "Iv23liVerify" }),
+            json!({ "name": "TENIR_IMAGE_REPOSITORY", "value": "ghcr.io/tenir-dev/tenir" }),
             json!({ "name": "TENIR_VERIFY_APP_ID", "value": "5957373" }),
             json!({ "name": "TENIR_VERIFY_CLIENT_ID", "value": "Iv23liVerify" }),
             json!({ "name": "TENIR_IMAGE_REPOSITORY", "value": "ghcr.io/acme/tenir" }),
         ],
-        "tenir-dev's needs no variable; another one sets the gate up again with it"
+        "another image repository sets the gate up again with it"
     );
     let state: Value = serde_json::from_str(
         &std::fs::read_to_string(gate.host.machine.path("tenir/onboard/tenir.json"))
@@ -4404,6 +4408,27 @@ async fn another_image_repository_is_named_to_the_gate_which_is_set_up_again() {
     )
     .expect("JSON");
     assert_eq!(state["chosen"]["imageRepository"], "ghcr.io/acme/tenir");
+}
+
+#[tokio::test]
+async fn a_record_that_names_another_image_repository_is_told_tenir_dev_s_when_a_run_uses_it() {
+    let gate = Gate::new(GateWrong {
+        variables_set: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let output = gate.run();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let requests = gate.requests().await;
+    assert_eq!(
+        bodies(
+            &requests,
+            "PATCH",
+            "/repos/alice/tenir-record/actions/variables/TENIR_IMAGE_REPOSITORY",
+        ),
+        [json!({ "name": "TENIR_IMAGE_REPOSITORY", "value": "ghcr.io/tenir-dev/tenir" })],
+        "the record's variable is changed to the repository the cluster's image comes from"
+    );
 }
 
 #[tokio::test]
@@ -4424,5 +4449,268 @@ async fn another_image_repository_is_refused_once_tenir_is_installed_or_when_it_
         both(&output).contains("names an image; give its repository alone"),
         "{}",
         both(&output)
+    );
+}
+
+/// A kind cluster's API server once Tenir's bootstrap manifests are applied
+/// to it: it holds each object applied, server-side, with its definitions
+/// established and the keeper's Deployment available.
+#[derive(Clone, Default)]
+struct Holds {
+    objects: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Value>>>,
+}
+
+impl Holds {
+    fn at(&self, at: &str) -> Value {
+        self.objects
+            .lock()
+            .expect("the objects")
+            .get(at)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn all(&self) -> Vec<Value> {
+        self.objects
+            .lock()
+            .expect("the objects")
+            .values()
+            .cloned()
+            .collect()
+    }
+}
+
+impl wiremock::Respond for Holds {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let at = request.url.path().to_owned();
+        let mut objects = self.objects.lock().expect("the objects");
+        match request.method.as_str() {
+            "PATCH" => {
+                let mut body: Value = serde_json::from_slice(&request.body).unwrap_or(json!({}));
+                body["metadata"]["resourceVersion"] = json!("1");
+                objects.insert(at, body.clone());
+                ResponseTemplate::new(200).set_body_json(body)
+            }
+            "GET" => match objects.get(&at) {
+                Some(object) => {
+                    let mut object = object.clone();
+                    if object["kind"] == "CustomResourceDefinition" {
+                        object["status"] =
+                            json!({ "conditions": [{ "type": "Established", "status": "True" }] });
+                    }
+                    if object["kind"] == "Deployment" {
+                        object["metadata"]["generation"] = json!(1);
+                        object["status"] = json!({
+                            "observedGeneration": 1, "replicas": 1, "updatedReplicas": 1,
+                            "readyReplicas": 1, "availableReplicas": 1,
+                        });
+                    }
+                    ResponseTemplate::new(200).set_body_json(object)
+                }
+                None => ResponseTemplate::new(404).set_body_json(json!({
+                    "kind": "Status", "apiVersion": "v1", "metadata": {},
+                    "status": "Failure", "reason": "NotFound", "code": 404, "message": "not found",
+                })),
+            },
+            _ => ResponseTemplate::new(405),
+        }
+    }
+}
+
+/// Mounts on `server` the discovery of every kind among `objects`, and
+/// `holds` for the objects themselves.
+async fn holding_the_install(server: &MockServer, holds: &Holds, objects: &[Value]) {
+    let mut kinds: std::collections::BTreeMap<String, Vec<(String, String, bool)>> =
+        std::collections::BTreeMap::new();
+    for object in objects {
+        let version = object["apiVersion"]
+            .as_str()
+            .expect("apiVersion")
+            .to_owned();
+        let kind = object["kind"].as_str().expect("kind").to_owned();
+        let namespaced = object["metadata"]["namespace"].is_string();
+        let listed = kinds.entry(version).or_default();
+        if !listed.iter().any(|(_, k, _)| *k == kind) {
+            listed.push((format!("{}s", kind.to_lowercase()), kind, namespaced));
+        }
+    }
+    for (version, list) in kinds {
+        let at = if version.contains('/') {
+            format!("/apis/{version}")
+        } else {
+            format!("/api/{version}")
+        };
+        Mock::given(method("GET"))
+            .and(path(at.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "kind": "APIResourceList", "apiVersion": "v1", "groupVersion": version,
+                "resources": list.iter().map(|(name, kind, namespaced)| json!({
+                    "name": name, "singularName": "", "namespaced": namespaced, "kind": kind,
+                    "verbs": ["create", "delete", "get", "list", "patch", "update", "watch"],
+                })).collect::<Vec<_>>(),
+            })))
+            .mount(server)
+            .await;
+    }
+    Mock::given(wiremock::matchers::any())
+        .respond_with(holds.clone())
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn the_step_install_applies_tenir_with_the_keeper_s_real_secrets_and_keeps_its_service() {
+    let gate = Gate::new(GateWrong::default()).await;
+    let output = gate.run();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let state_file = gate.host.machine.path("tenir/onboard/tenir.json");
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).expect("the state"))
+            .expect("JSON");
+    let registry = state["kind"]["registryPath"]
+        .as_str()
+        .expect("registry")
+        .to_owned();
+    let port = state["kind"]["registry"]["port"].as_u64().expect("port");
+    let image = format!("{registry}/tenir@sha256:{}", "5".repeat(64));
+    // The release's images are in the cluster's registry.
+    state["done"]["images"] = json!({ "at": "2026-11-28T00:00:00Z" });
+    state["images"] = json!({ "tenirImage": image });
+    std::fs::write(&state_file, state.to_string()).expect("state");
+
+    let printed = gate.host.machine.tenir(
+        &[
+            "install",
+            "--cluster",
+            "tenir",
+            "--repository",
+            "https://github.com/alice/tenir-record.git",
+            "--kind-cluster",
+            "tenir",
+            "--registry-endpoint",
+            &format!("localhost:{port}=http://kind-registry:5000"),
+            "--image",
+            &image,
+        ],
+        None,
+    );
+    assert!(printed.status.success(), "{}", both(&printed));
+    let objects: Vec<Value> = serde_saphyr::from_multiple(&stdout(&printed)).expect("manifests");
+    let objects: Vec<Value> = objects.into_iter().filter(Value::is_object).collect();
+    let holds = Holds::default();
+    holding_the_install(&gate._cluster, &holds, &objects).await;
+    // The kubeconfig that kind wrote when it made the cluster.
+    gate.host.machine.kubeconfig(&gate._cluster);
+
+    let output = gate.host.tenir(&[
+        "onboard", "--json", "--until", "install", "--api", &gate.api,
+    ]);
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
+
+    // Every object of `tenir install`'s manifests, applied.
+    assert_eq!(
+        holds.all().len(),
+        objects.len() + 1,
+        "and the push credential"
+    );
+    // The keeper starts on its real credentials: no placeholder is applied.
+    let key = std::fs::read_to_string(
+        gate.host
+            .machine
+            .path("tenir/onboard/tenir/tenir-alice.private-key.pem"),
+    )
+    .expect("Tenir's key");
+    let keeper = holds.at("/api/v1/namespaces/tenir-system/secrets/tenir-github-app");
+    assert_eq!(
+        keeper["stringData"],
+        json!({
+            "app-id": "5957378", "installation-id": "186604298",
+            "private-key.pem": key, "verify-app-id": "5957373",
+        })
+    );
+    let argo_cd = holds.at("/api/v1/namespaces/argocd/secrets/tenir-record-repository");
+    assert_eq!(
+        argo_cd["stringData"],
+        json!({
+            "type": "git", "url": "https://github.com/alice/tenir-record.git",
+            "githubAppID": "5957378", "githubAppInstallationID": "186604298",
+            "githubAppPrivateKey": key,
+        })
+    );
+    assert_eq!(
+        argo_cd["metadata"]["labels"]["argocd.argoproj.io/secret-type"],
+        "repository"
+    );
+    let push = holds.at("/api/v1/namespaces/tenir-system/secrets/tenir-registry-push");
+    assert_eq!(push["type"], "kubernetes.io/dockerconfigjson");
+    assert_eq!(push["stringData"][".dockerconfigjson"], r#"{"auths":{}}"#);
+    let all = serde_json::to_string(&holds.all()).expect("JSON");
+    assert!(!all.contains("REPLACE-ME"), "a placeholder was applied");
+    // The keeper runs Tenir's own image from the cluster's registry.
+    let deployment = holds.at("/apis/apps/v1/namespaces/tenir-system/deployments/tenir-keeper");
+    assert_eq!(
+        deployment["spec"]["template"]["spec"]["containers"][0]["image"],
+        image.as_str()
+    );
+    // And the step waited for it.
+    let requests = gate._cluster.received_requests().await.expect("recorded");
+    assert!(
+        requests.iter().any(|r| r.method.as_str() == "GET"
+            && r.url.path() == "/apis/apps/v1/namespaces/tenir-system/deployments/tenir-keeper"),
+        "the keeper's readiness was read"
+    );
+
+    // Where the keeper answers, for a new shell: its Service.
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).expect("the state"))
+            .expect("JSON");
+    assert!(state["done"].get("install").is_some(), "{state:#}");
+    assert_eq!(
+        state["keeper"],
+        json!({ "context": "kind-tenir", "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 })
+    );
+    // The key is in no output and not in the state.
+    let pem_line = key.lines().nth(1).expect("a line of the key");
+    for (what, text) in [
+        ("the output", both(&output)),
+        ("the state", state.to_string()),
+    ] {
+        assert!(!text.contains(pem_line), "the key in {what}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_shell_reaches_the_keeper_s_service_through_a_port_forward_of_its_own() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    let context = sample.host.machine.path("tenir/context.json");
+    std::fs::write(
+        &context,
+        json!({
+            "record": "alice/tenir-record",
+            "keeper": { "context": "kind-lab", "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 },
+        })
+        .to_string(),
+    )
+    .expect("context");
+    std::fs::set_permissions(&context, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    // A new shell, without a kubeconfig of its own: the forward is asked for
+    // through the context's kube context, and says why it cannot open.
+    let output = sample.shell(&["status"]);
+    assert_eq!(output.status.code(), Some(2), "{}", both(&output));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains(
+            "a port-forward to the keeper, the Service tenir-system/tenir-keeper of the context kind-lab, port 8080"
+        ) && error.contains("kind-lab"),
+        "{error}"
+    );
+    // --keeper still comes first, and needs no forward.
+    let output = sample.shell(&["status", "--keeper", "http://127.0.0.1:9"]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("reaching the keeper at http://127.0.0.1:9")
+            && !error.contains("port-forward"),
+        "{error}"
     );
 }

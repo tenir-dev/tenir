@@ -6,7 +6,7 @@
 //! killed after any step goes on from there. A step that waits on the
 //! person, or that this release cannot run, stops the run and says why.
 
-use super::plan::{By, Plan, Step, StepId};
+use super::plan::{Plan, Step, StepId};
 use super::state::{State, Store};
 
 /// How a step ended.
@@ -14,8 +14,6 @@ use super::state::{State, Store};
 pub enum Outcome {
     /// Done; the line, when there is one, goes into the state.
     Done(Option<String>),
-    /// This release cannot run the step yet.
-    NotBuilt,
     /// It waits on the person, for this reason.
     Waits(String),
 }
@@ -74,13 +72,16 @@ pub async fn run_until(
                 why: format!("it needs {} fixed first", step.waits_on.join(", ")),
             });
         }
+        // The plan says which steps this release can run.
+        if !step.built {
+            return Ok(End::NotBuilt(Box::new(step.clone())));
+        }
         match steps.run(step, state).await? {
             Outcome::Done(note) => {
                 state.mark_done(step.id, note);
                 store.save(state)?;
                 done(step);
             }
-            Outcome::NotBuilt => return Ok(End::NotBuilt(Box::new(step.clone()))),
             Outcome::Waits(why) => {
                 return Ok(End::Waits {
                     step: Box::new(step.clone()),
@@ -272,6 +273,7 @@ impl Steps for Release<'_> {
             StepId::Runner => return self.runner(state).await,
             StepId::Gate => return self.gate(state).await,
             StepId::Images => return self.images(state).await,
+            StepId::Install => return self.install(state).await,
             StepId::Context => return self.context(state),
             StepId::Sample => return self.sample(state).await,
             StepId::Build | StepId::Placement | StepId::Kept => {
@@ -283,10 +285,6 @@ impl Steps for Release<'_> {
                     _ => super::kept::kept(&ctx, self.env, named).await,
                 };
             }
-            _ if step.by == By::Choose => {
-                anyhow::bail!("{} is not a choice this release makes", step.id)
-            }
-            _ => return Ok(Outcome::NotBuilt),
         }
         Ok(Outcome::Done(None))
     }
@@ -569,6 +567,45 @@ impl Release<'_> {
         })
     }
 
+    /// Tenir installed on the kind cluster, in the person's name, with the
+    /// keeper's real credentials; then the keeper's Service, kept for the
+    /// commands that reach it.
+    async fn install(&self, state: &mut State) -> anyhow::Result<Outcome> {
+        let chosen = &self.plan.chosen;
+        let (Some(cluster), Some(record), Some(images), Some(tenir), Some(verify)) = (
+            state.kind.clone(),
+            state.record.clone(),
+            state.images.clone(),
+            state.apps.tenir.clone(),
+            state.apps.verify.clone(),
+        ) else {
+            anyhow::bail!(
+                "the kind cluster, the record repository, the release's images and the two apps are not made yet"
+            );
+        };
+        let question = format!(
+            "Apply Tenir's bootstrap manifests to the cluster {}?",
+            chosen.cluster
+        );
+        if let Some(why) = self.env.agree(Side::Cluster, &question, state)? {
+            return Ok(Outcome::Waits(why));
+        }
+        let inputs = super::install::Inputs {
+            cluster: &chosen.cluster,
+            context: &cluster.context,
+            web: &self.env.web,
+            record: &record,
+            tenir: &tenir,
+            verify: &verify,
+            image: &images.tenir_image,
+            registry_port: cluster.registry.as_ref().map(|r| r.port),
+            say: self.env.say,
+        };
+        let (note, keeper) = super::install::make(&inputs).await?;
+        state.keeper = Some(keeper);
+        Ok(Outcome::Done(Some(note)))
+    }
+
     /// The context file beside the sign-in, from what the steps before made,
     /// without the keeper's address until the step `install` has kept one.
     fn context(&self, state: &State) -> anyhow::Result<Outcome> {
@@ -728,7 +765,7 @@ mod tests {
 
     use super::*;
     use crate::cmd::onboard::finding::Finding;
-    use crate::cmd::onboard::plan::{self, Chosen};
+    use crate::cmd::onboard::plan::{self, By, Chosen};
     use crate::cmd::onboard::state::{self, App};
 
     fn chosen() -> Chosen {
@@ -942,10 +979,6 @@ mod tests {
             }
             .run(step, state)
             .await
-            .map(|outcome| match outcome {
-                Outcome::NotBuilt => Outcome::Done(Some(format!("{} stood in", step.id))),
-                other => other,
-            })
         }
     }
 

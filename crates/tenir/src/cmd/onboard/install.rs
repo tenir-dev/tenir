@@ -1,0 +1,263 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The step `install`: Tenir's bootstrap manifests, as `tenir install`
+//! prints them, applied to the kind cluster through the person's own
+//! kubeconfig, with the keeper's real credentials in place of the
+//! placeholders, so that the keeper starts on them and nothing is restarted
+//! by hand. Then it waits until the keeper is ready, and keeps where it
+//! answers: its Service, which a later command reaches through a
+//! port-forward of the person's own.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, bail};
+use k8s_openapi::api::apps::v1::Deployment;
+use kube::Api;
+use serde_json::{Value, json};
+
+use super::record;
+use super::state::App;
+use crate::cmd::apply;
+use crate::cmd::install::{self as bootstrap, Gitops, Install};
+use crate::cmd::login::{Keeper, KeeperService};
+
+/// The keeper's Deployment and Service, as `tenir install` names them.
+const KEEPER: &str = "tenir-keeper";
+/// How long the keeper has to be ready, as the quickstart waits for it.
+const READY: Duration = Duration::from_secs(300);
+
+pub struct Inputs<'a> {
+    /// The cluster's name, in kind and in the record.
+    pub cluster: &'a str,
+    /// The kubeconfig's context of the kind cluster.
+    pub context: &'a str,
+    /// GitHub's pages, where Argo CD clones the record from.
+    pub web: &'a str,
+    pub record: &'a record::Made,
+    /// Tenir's app: the keeper signs in as it, and Argo CD reads the record
+    /// with it.
+    pub tenir: &'a App,
+    /// The app whose check alone is the gate's.
+    pub verify: &'a App,
+    /// Tenir's own image in the cluster's registry, pinned by its digest.
+    pub image: &'a str,
+    /// The port of the registry onboarding started on this machine, which
+    /// the cluster's pods reach as `kind-registry:5000`.
+    pub registry_port: Option<u16>,
+    pub say: &'a dyn Fn(&str),
+}
+
+/// Installs Tenir, waits for the keeper, and gives the step's note and
+/// where the keeper answers.
+pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
+    let registry_endpoint = match inputs.registry_port {
+        Some(port) => vec![
+            format!("localhost:{port}=http://kind-registry:5000")
+                .parse()
+                .map_err(|e| anyhow::anyhow!("the registry's endpoint: {e}"))?,
+        ],
+        None => Vec::new(),
+    };
+    let manifests = bootstrap::manifests(&Install {
+        cluster: inputs.cluster.to_owned(),
+        repository: Some(format!(
+            "{}/{}.git",
+            inputs.web.trim_end_matches('/'),
+            inputs.record.repository
+        )),
+        gitops: Gitops::None,
+        image: Some(inputs.image.to_owned()),
+        kind_cluster: Some(inputs.cluster.to_owned()),
+        registry_endpoint,
+        uninstall: false,
+        apply: false,
+        context: None,
+        kubeconfig: None,
+    })?;
+    let objects = apply::objects(&manifests)?;
+    let keeper = KeeperService {
+        context: inputs.context.to_owned(),
+        ..service(&objects)?
+    };
+    let objects = with_credentials(objects, inputs)?;
+    let (client, server) = apply::client(None, inputs.context).await?;
+    (inputs.say)(&format!(
+        "applying Tenir's bootstrap manifests to {server}, through the context {}",
+        inputs.context
+    ));
+    let applied = apply::apply_objects(&client, objects, apply::WAIT).await?;
+    (inputs.say)("waiting for the keeper to be ready");
+    ready(&client, &keeper, READY).await?;
+    let note = format!(
+        "{} objects: {} applied, {} as they were, {} Secret(s) left as the cluster had them; the keeper is ready, at {}",
+        applied.objects,
+        applied.applied,
+        applied.unchanged,
+        applied.kept.len(),
+        Keeper::Service(keeper.clone())
+    );
+    Ok((note, Keeper::Service(keeper)))
+}
+
+/// The keeper's Service among the manifests, as a command reaches it from
+/// the person's shell.
+fn service(objects: &[Value]) -> anyhow::Result<KeeperService> {
+    let found = objects
+        .iter()
+        .find(|o| o["kind"] == "Service" && o["metadata"]["name"] == KEEPER)
+        .context("Tenir's bootstrap manifests have no Service tenir-keeper")?;
+    let namespace = found["metadata"]["namespace"]
+        .as_str()
+        .context("the Service tenir-keeper names no namespace")?;
+    let port = found["spec"]["ports"][0]["port"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .context("the Service tenir-keeper has no port")?;
+    Ok(KeeperService {
+        context: String::new(),
+        namespace: namespace.to_owned(),
+        service: KEEPER.to_owned(),
+        port,
+    })
+}
+
+/// The objects with the keeper's and Argo CD's real credentials in place of
+/// the placeholders, and the push credential the keeper's Jobs use, which
+/// the kind registry needs none in.
+fn with_credentials(objects: Vec<Value>, inputs: &Inputs<'_>) -> anyhow::Result<Vec<Value>> {
+    let tenir = inputs.tenir;
+    let Some(installation) = tenir.installation_id else {
+        bail!("{} is not installed on the record yet", tenir.slug);
+    };
+    let key = std::fs::read_to_string(&tenir.key_file)
+        .with_context(|| format!("reading {}'s key, {}", tenir.slug, tenir.key_file.display()))?;
+    let (app, installation) = (tenir.id.to_string(), installation.to_string());
+    let mut with = Vec::with_capacity(objects.len() + 1);
+    let (mut keeper, mut argo_cd) = (false, false);
+    for mut object in objects {
+        let secret = object["kind"] == "Secret";
+        match object["metadata"]["name"].as_str() {
+            Some("tenir-github-app") if secret => {
+                object["stringData"] = json!({
+                    "app-id": app,
+                    "installation-id": installation,
+                    "private-key.pem": key,
+                    "verify-app-id": inputs.verify.id.to_string(),
+                });
+                let push = json!({
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "metadata": {
+                        "name": "tenir-registry-push",
+                        "namespace": object["metadata"]["namespace"].clone(),
+                        "labels": { "app.kubernetes.io/managed-by": "tenir" },
+                    },
+                    "type": "kubernetes.io/dockerconfigjson",
+                    "stringData": { ".dockerconfigjson": r#"{"auths":{}}"# },
+                });
+                with.push(object);
+                with.push(push);
+                keeper = true;
+            }
+            Some("tenir-record-repository") if secret => {
+                let data = &mut object["stringData"];
+                data["githubAppID"] = json!(app);
+                data["githubAppInstallationID"] = json!(installation);
+                data["githubAppPrivateKey"] = json!(key);
+                with.push(object);
+                argo_cd = true;
+            }
+            _ => with.push(object),
+        }
+    }
+    if !(keeper && argo_cd) {
+        bail!(
+            "Tenir's bootstrap manifests have no placeholder for the keeper's or Argo CD's credentials"
+        );
+    }
+    Ok(with)
+}
+
+/// Whether the keeper's Deployment runs its latest version, ready.
+fn available(deployment: &Deployment) -> bool {
+    let generation = deployment.metadata.generation.unwrap_or_default();
+    deployment.status.as_ref().is_some_and(|s| {
+        s.observed_generation.unwrap_or_default() >= generation
+            && s.updated_replicas.unwrap_or_default() >= 1
+            && s.available_replicas.unwrap_or_default() >= 1
+    })
+}
+
+/// Waits up to `wait` for the keeper's Deployment to be available.
+async fn ready(
+    client: &kube::Client,
+    keeper: &KeeperService,
+    wait: Duration,
+) -> anyhow::Result<()> {
+    let deployments: Api<Deployment> = Api::namespaced(client.clone(), &keeper.namespace);
+    let started = Instant::now();
+    loop {
+        let found = deployments
+            .get_opt(KEEPER)
+            .await
+            .with_context(|| format!("reading the Deployment {}/{KEEPER}", keeper.namespace))?;
+        if found.as_ref().is_some_and(available) {
+            return Ok(());
+        }
+        if started.elapsed() >= wait {
+            bail!(
+                "the keeper was not ready after {} s: kubectl -n {} describe deployment/{KEEPER} says why",
+                wait.as_secs(),
+                keeper.namespace
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use k8s_openapi::api::apps::v1::DeploymentStatus;
+
+    use super::*;
+
+    fn deployment(generation: i64, observed: i64, updated: i32, available: i32) -> Deployment {
+        let mut d = Deployment::default();
+        d.metadata.generation = Some(generation);
+        d.status = Some(DeploymentStatus {
+            observed_generation: Some(observed),
+            updated_replicas: Some(updated),
+            available_replicas: Some(available),
+            ..DeploymentStatus::default()
+        });
+        d
+    }
+
+    #[test]
+    fn the_keeper_is_ready_once_its_latest_version_is_available() {
+        assert!(available(&deployment(2, 2, 1, 1)));
+        assert!(!available(&deployment(2, 1, 1, 1)), "an older version");
+        assert!(!available(&deployment(2, 2, 0, 1)), "not updated yet");
+        assert!(!available(&deployment(2, 2, 1, 0)), "not available yet");
+        assert!(!available(&Deployment::default()), "no status yet");
+    }
+
+    #[test]
+    fn the_keeper_s_service_is_the_manifests_own() {
+        let objects = vec![
+            json!({ "kind": "Service", "metadata": { "name": "argocd-server", "namespace": "argocd" }, "spec": { "ports": [{ "port": 80 }] } }),
+            json!({ "kind": "Service", "metadata": { "name": "tenir-keeper", "namespace": "tenir-system" }, "spec": { "ports": [{ "port": 8080 }] } }),
+        ];
+        assert_eq!(
+            service(&objects).expect("found"),
+            KeeperService {
+                context: String::new(),
+                namespace: "tenir-system".into(),
+                service: "tenir-keeper".into(),
+                port: 8080,
+            }
+        );
+        assert!(service(&objects[..1]).is_err());
+    }
+}

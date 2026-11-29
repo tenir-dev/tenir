@@ -18,8 +18,9 @@ use tenir_record::values::WorkloadRef;
 pub struct Run {
     /// The workload, as <team>/<name>.
     pub workload: String,
-    /// The keeper, through a port-forward. Without it, the one that `tenir
-    /// onboard` keeps beside the sign-in, else http://127.0.0.1:8080.
+    /// The keeper's address, through a port-forward. Without it, the keeper
+    /// that `tenir onboard` keeps beside the sign-in, reached through a
+    /// port-forward of its own, else http://127.0.0.1:8080.
     #[arg(long, env = "TENIR_KEEPER")]
     pub keeper: Option<String>,
 }
@@ -28,8 +29,9 @@ pub struct Run {
 pub struct Runs {
     /// The workload, as <team>/<name>.
     pub workload: String,
-    /// The keeper, through a port-forward. Without it, the one that `tenir
-    /// onboard` keeps beside the sign-in, else http://127.0.0.1:8080.
+    /// The keeper's address, through a port-forward. Without it, the keeper
+    /// that `tenir onboard` keeps beside the sign-in, reached through a
+    /// port-forward of its own, else http://127.0.0.1:8080.
     #[arg(long, env = "TENIR_KEEPER")]
     pub keeper: Option<String>,
     /// Print the runs as JSON.
@@ -37,14 +39,27 @@ pub struct Runs {
     pub json: bool,
 }
 
-fn url(keeper: &str, workload: &str) -> anyhow::Result<String> {
+/// The workload's runs, under the keeper's address.
+fn at(workload: &str) -> anyhow::Result<String> {
     let workload = WorkloadRef::parse(workload).map_err(|e| anyhow!("{e}"))?;
-    Ok(format!(
-        "{}/runs/{}/{}",
-        keeper.trim_end_matches('/'),
-        workload.team,
-        workload.name
-    ))
+    Ok(format!("/runs/{}/{}", workload.team, workload.name))
+}
+
+/// Asks the keeper, reached for as long as the answer is read.
+async fn ask(
+    keeper: &super::login::Keeper,
+    at: &str,
+    method: reqwest::Method,
+) -> anyhow::Result<(reqwest::StatusCode, Value)> {
+    let reached = super::login::reach(keeper).await?;
+    let url = format!("{}{at}", reached.address().trim_end_matches('/'));
+    let answer = reqwest::Client::new()
+        .request(method, &url)
+        .send()
+        .await
+        .with_context(|| super::login::unreached(keeper, &reached))?;
+    let status = answer.status();
+    Ok((status, answer.json().await.unwrap_or(Value::Null)))
 }
 
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
@@ -62,16 +77,8 @@ fn refused(status: reqwest::StatusCode, body: &Value) -> anyhow::Error {
 
 pub fn run(args: &Run) -> anyhow::Result<ExitCode> {
     let keeper = super::login::keeper(args.keeper.as_deref())?;
-    let url = url(&keeper, &args.workload)?;
-    let (status, body): (reqwest::StatusCode, Value) = runtime()?.block_on(async {
-        let answer = reqwest::Client::new()
-            .post(&url)
-            .send()
-            .await
-            .with_context(|| format!("reaching the keeper at {keeper}"))?;
-        let status = answer.status();
-        anyhow::Ok((status, answer.json().await.unwrap_or(Value::Null)))
-    })?;
+    let at = at(&args.workload)?;
+    let (status, body) = runtime()?.block_on(ask(&keeper, &at, reqwest::Method::POST))?;
     if !status.is_success() {
         return Err(refused(status, &body));
     }
@@ -86,16 +93,8 @@ pub fn run(args: &Run) -> anyhow::Result<ExitCode> {
 
 pub fn runs(args: &Runs) -> anyhow::Result<ExitCode> {
     let keeper = super::login::keeper(args.keeper.as_deref())?;
-    let url = url(&keeper, &args.workload)?;
-    let (status, body): (reqwest::StatusCode, Value) = runtime()?.block_on(async {
-        let answer = reqwest::Client::new()
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("reaching the keeper at {keeper}"))?;
-        let status = answer.status();
-        anyhow::Ok((status, answer.json().await.unwrap_or(Value::Null)))
-    })?;
+    let at = at(&args.workload)?;
+    let (status, body) = runtime()?.block_on(ask(&keeper, &at, reqwest::Method::GET))?;
     if !status.is_success() {
         return Err(refused(status, &body));
     }
