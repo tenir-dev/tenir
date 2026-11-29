@@ -6,7 +6,7 @@ Most scenarios are told twice: as numbered steps, and as a sequence diagram. The
 
 ## How the keeper decides what to do
 
-The keeper ticks every 30 seconds. One keeper acts at a time: it holds a Lease in `tenir-system`. The Deployment has one replica, so a second keeper exists only while a new one rolls out, and it waits on standby until the lease is free. Each tick takes one look at the record and at most one step, in this order:
+The keeper ticks every 30 seconds. One keeper acts at a time: it holds a Lease in `tenir-system`. The Deployment has one replica, so a second keeper exists only while a new one rolls out, and it waits on standby until the lease is free. A keeper that is asked to stop lets a tick under way end, within 20 seconds, and gives the lease back; the one on standby asks for it every two seconds, so it takes over within seconds. A keeper that is killed gives nothing back, and its lease runs out three ticks after it last renewed it. Each tick takes one look at the record and at most one step, in this order:
 
 1. Read the record at the head of `main`. If a file in it is invalid, stop until it is fixed.
 2. Observe: work out each workload's state, check the latest runs, find where each failure started, and tell a team when a workload's last run broke a promise for a reason it has not been told of.
@@ -293,14 +293,14 @@ A failing workload is handled the same way, inside the charter's authority. The 
 
 ## How Tenir moves itself
 
-When Tenir moves itself to a newer release, the first step, rendered by the release that runs, changes only the keeper's image. The keeper's Deployment rolls with one pod more and none fewer, so the old keeper stays up, holding the lease, until the new one is ready. The new keeper continues the change from its changelog entry and renders the rest of its own pack. If the new image never becomes ready, the step fails its checks after its time to apply, and the old keeper reverts it.
+When Tenir moves itself to a newer release, the first step, rendered by the release that runs, changes only the keeper's image. The keeper's Deployment rolls with one pod more and none fewer, so the old keeper stays up, holding the lease, until the new one is ready. Then the old pod stops: its keeper gives the lease back, and the new keeper takes it within seconds. The new keeper continues the change from its changelog entry and renders the rest of its own pack. If the new image never becomes ready, the step fails its checks after its time to apply, and the old keeper reverts it.
 
 The keeper looks for a newer release only when it has nothing else to do, no pin holds `tenir`, no decision about it is open, and ops did not decline the same move. [Upgrading](../guides/upgrading.md#how-tenir-moves-itself) says how it finds one.
 
 ```mermaid
 sequenceDiagram
   accTitle: Tenir moving itself
-  accDescr: The old keeper lists the tags of its image's repository in the registry and finds a newer release. It opens the image step, which changes only the keeper's image, and merges it once the gate has passed. Argo CD rolls the Deployment tenir-keeper with one pod more and none fewer. The new keeper starts on standby; once it is ready, the old pod stops and the new keeper takes the lease. The new keeper checks that the Deployment is ready, and opens the keeper step, rendered by the new release, then the pull request that closes the move, on its own or as the next change's first step. If the new keeper never becomes ready, the old one keeps the lease, the image step fails after 30 minutes, and the old keeper puts the old image back, with one decision for ops.
+  accDescr: The old keeper lists the tags of its image's repository in the registry and finds a newer release. It opens the image step, which changes only the keeper's image, and merges it once the gate has passed. Argo CD rolls the Deployment tenir-keeper with one pod more and none fewer. The new keeper starts on standby; once it is ready, the old pod stops and gives the lease back, and the new keeper takes it. The new keeper checks that the Deployment is ready, and opens the keeper step, rendered by the new release, then the pull request that closes the move, on its own or as the next change's first step. If the new keeper never becomes ready, the old one keeps the lease, the image step fails after 30 minutes, and the old keeper puts the old image back, with one decision for ops.
   autonumber
   participant OK as old keeper
   participant REG as registry
@@ -315,6 +315,7 @@ sequenceDiagram
   API->>NK: start the new pod, which waits on standby
   alt the new keeper becomes ready
     API->>OK: stop the old pod
+    OK->>API: give the lease back
     NK->>API: take the lease, and check that tenir-keeper is ready
     NK->>R: open the keeper step, rendered by the new release, then done
   else it never becomes ready

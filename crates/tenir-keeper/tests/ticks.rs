@@ -86,8 +86,9 @@ async fn a_tick_ends_within_its_limit() {
     assert_eq!(health(&shared).await, StatusCode::OK, "its ticks end");
 }
 
-/// A tick whose keeper loses the lease meanwhile stops.
-#[tokio::test]
+/// A tick whose keeper loses the lease meanwhile stops. On tokio's clock,
+/// paused: the stop at the end lets the hanging tick go on for its grace.
+#[tokio::test(start_paused = true)]
 async fn a_tick_stops_when_its_keeper_loses_the_lease() {
     let dir = TempDir::new().unwrap();
     let keeper = keeper(&dir);

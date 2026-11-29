@@ -408,9 +408,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                     Err(e) => Err(format!("the keeper's lease: {e}")),
                 }
             },
-            async {
-                let _ = tokio::signal::ctrl_c().await;
-            },
+            super::stopped(),
         )
         .await;
         let _ = writer.release_lease(&lease).await;

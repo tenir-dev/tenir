@@ -278,9 +278,7 @@ pub fn run(args: &Agent) -> anyhow::Result<ExitCode> {
             args.model
         );
         axum::serve(listener, router(answering))
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+            .with_graceful_shutdown(super::stopped())
             .await
             .context("serving")?;
         anyhow::Ok(ExitCode::SUCCESS)
