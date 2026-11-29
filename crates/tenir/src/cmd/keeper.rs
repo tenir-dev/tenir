@@ -408,7 +408,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                     Err(e) => Err(format!("the keeper's lease: {e}")),
                 }
             },
-            stopped(),
+            super::stopped(),
         )
         .await;
         let _ = writer.release_lease(&lease).await;
@@ -416,29 +416,6 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         anyhow::Ok(())
     })?;
     Ok(ExitCode::SUCCESS)
-}
-
-/// Resolves when the keeper is asked to stop: with SIGTERM, as Kubernetes
-/// asks a pod it replaces, or with ctrl-c. The keeper is its container's
-/// first process, which hears no SIGTERM without a handler of its own, so
-/// the handler is set when this is called, before anything waits on it.
-fn stopped() -> impl Future<Output = ()> {
-    #[cfg(unix)]
-    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
-    async move {
-        #[cfg(unix)]
-        match term {
-            Ok(mut term) => {
-                tokio::select! {
-                    _ = term.recv() => {}
-                    _ = tokio::signal::ctrl_c() => {}
-                }
-                return;
-            }
-            Err(e) => eprintln!("tenir keeper: listening for SIGTERM: {e}"),
-        }
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 /// A second client for reading the record, with its own working copy, so
@@ -459,22 +436,5 @@ mod tests {
         );
         assert!(repository("https://gitlab.com/a/b.git").is_err());
         assert!(repository("https://github.com/a").is_err());
-    }
-
-    /// SIGTERM, which Kubernetes sends a pod it replaces, stops the keeper,
-    /// which then gives its lease back. The handler is set before the
-    /// signal comes, so the test process is not ended by it.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn sigterm_stops_the_keeper() {
-        let stop = stopped();
-        let sent = std::process::Command::new("kill")
-            .args(["-TERM", &std::process::id().to_string()])
-            .status()
-            .unwrap();
-        assert!(sent.success());
-        tokio::time::timeout(Duration::from_secs(10), stop)
-            .await
-            .expect("SIGTERM stops the keeper");
     }
 }

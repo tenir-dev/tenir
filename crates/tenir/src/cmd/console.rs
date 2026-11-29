@@ -133,11 +133,9 @@ pub fn run(args: &Console) -> anyhow::Result<ExitCode> {
             args.listen,
             config.address
         );
-        tenir_console::serve(config, listener, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .context("serving")?;
+        tenir_console::serve(config, listener, super::stopped())
+            .await
+            .context("serving")?;
         anyhow::Ok(ExitCode::SUCCESS)
     })
 }
