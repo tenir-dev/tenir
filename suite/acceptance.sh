@@ -113,15 +113,23 @@ took() {
   local seconds=$(($(date +%s) - $1))
   printf '%dm%02ds' $((seconds / 60)) $((seconds % 60))
 }
+# A scenario the suite does not run on this machine, its status 3, fails the
+# acceptance too: a release needs every scenario run.
 scenario() {
-  local began
+  local began code=0
   began="$(date +%s)"
-  if "${tenir_suite}" "$1" 2>&1 | stamp > "${logs}/$1.log"; then
-    echo "PASS $1 in $(took "${began}")"
-  else
-    echo "FAIL $1 in $(took "${began}"): $(tail -1 "${logs}/$1.log")"
-    status=1
-  fi
+  "${tenir_suite}" "$1" 2>&1 | stamp > "${logs}/$1.log" || code=$?
+  case "${code}" in
+    0) echo "PASS $1 in $(took "${began}")" ;;
+    3)
+      echo "NOT RUN $1: $(tail -1 "${logs}/$1.log")"
+      status=1
+      ;;
+    *)
+      echo "FAIL $1 in $(took "${began}"): $(tail -1 "${logs}/$1.log")"
+      status=1
+      ;;
+  esac
 }
 
 # Every scenario of a full run.
