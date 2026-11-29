@@ -9,7 +9,7 @@
 //! and the draft finds the declarations that wait for it by their
 //! `drafting` mark.
 
-use tenir_githost::{ChangeRef, Comment, GitHost, Revision};
+use tenir_githost::{ChangeRef, ChangeStatus, Comment, GitHost, Revision};
 use tenir_record::charter::Charter;
 use tenir_record::layout::RecordPath;
 use tenir_record::values::WorkloadRef;
@@ -87,8 +87,22 @@ where
     H: GitHost + Sync,
     S: RecordSource + Sync,
 {
+    pick_up_from(host.all_open_changes().await?, host, source, charter).await
+}
+
+/// [`pick_up`], from the open pull requests as the tick read them.
+pub async fn pick_up_from<H, S>(
+    open: Vec<ChangeStatus>,
+    host: &H,
+    source: &S,
+    charter: &Charter,
+) -> Result<Vec<PickedUp>, Error>
+where
+    H: GitHost + Sync,
+    S: RecordSource + Sync,
+{
     let mut picked = Vec::new();
-    for status in host.all_open_changes().await? {
+    for status in open {
         if charter.bot.matches(&status.author) {
             continue;
         }

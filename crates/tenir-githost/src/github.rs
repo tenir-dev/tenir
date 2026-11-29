@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use octocrab::Octocrab;
+use octocrab::service::middleware::retry::{RateLimitMetrics, RetryConfig};
+use octocrab::{OctoBody, Octocrab};
 use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
@@ -143,6 +144,7 @@ impl GitHub {
             .set_connect_timeout(Some(self.limit))
             .set_read_timeout(Some(self.limit))
             .set_write_timeout(Some(self.limit))
+            .add_retry_config(waits_for_the_reset())
             .build()
             .map_err(host)
     }
@@ -1455,6 +1457,43 @@ fn key(pem: &str) -> Result<RsaKeyPair, Error> {
 /// it lists are added here: they say why nothing was done.
 fn host(error: octocrab::Error) -> Error {
     Error::Host(said(&error))
+}
+
+/// How the installation's requests are made again. Past GitHub's rate
+/// limit, GitHub answers 403 or 429 and names when to ask again, in
+/// `retry-after` or in `x-ratelimit-reset` with `x-ratelimit-remaining: 0`:
+/// the request waits until then, says so in the log, and is made again,
+/// as GitHub asks. A 403 that names no such time is a refusal and fails at
+/// once, and a server's error or a broken connection is tried again at
+/// once, as octocrab's default does.
+fn waits_for_the_reset() -> RetryConfig {
+    RetryConfig::HandleRateLimits {
+        metrics: std::sync::Arc::new(SaysItWaits),
+        max_retries: 3,
+        min_wait_seconds: 60,
+        retry_on_forbidden: false,
+    }
+}
+
+/// Writes each wait for GitHub's rate limit to the log.
+struct SaysItWaits;
+
+impl RateLimitMetrics for SaysItWaits {
+    fn retry_after_error(&self, _: &http::Request<OctoBody>, _: http::StatusCode, _: usize) {}
+
+    fn rate_limited(
+        &self,
+        request: &http::Request<OctoBody>,
+        status: http::StatusCode,
+        _: usize,
+        waiting_seconds: u64,
+    ) {
+        eprintln!(
+            "tenir: GitHub answered {status} to {} {}: the rate limit of Tenir's app is reached, so the request waits {waiting_seconds}s, until GitHub's reset, and is made again",
+            request.method(),
+            request.uri().path()
+        );
+    }
 }
 
 fn said(error: &octocrab::Error) -> String {
