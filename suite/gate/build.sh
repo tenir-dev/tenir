@@ -16,6 +16,11 @@
 # builds the platform and keeps echo. The script stops once `tenir status`
 # says that echo is kept, and exits 1 if it is not kept within two hours.
 #
+# Before it changes anything, it stops if the record holds branches that an
+# earlier build left and that this one would name again: charter/build,
+# declare/growth/echo, or the keeper's tenir/... branches. Rename them aside
+# first, or use a record repository made new.
+#
 #   suite/gate/build.sh [stage]   every stage, or one of: cluster, images,
 #                                 record, install, declare, keep, evidence;
 #                                 `rest` runs record onward, `down` deletes
@@ -81,6 +86,17 @@ email() { echo "$(gh api "users/$ME" -q .id)+$ME@users.noreply.github.com"; }
 check() { # the tenir-verify app's last completed check on a commit: conclusion, then summary
   gh api "repos/$R/commits/$1/check-runs?check_name=tenir/verify" \
     -q "[.check_runs[] | select(.app.id == $VERIFY and .status == \"completed\")] | last | (.conclusion // \"\") + \" \" + (.output.summary // \"\")"
+}
+
+# The branches that this script, tenir declare and the keeper name. An
+# earlier build may have left them on the record, and naming one again stops
+# the build halfway, at GitHub's "Reference already exists": say so first.
+earlier() {
+  local names left
+  names=$(gh api "repos/$R/branches?per_page=100" --paginate -q '.[].name') || fail "listing the record's branches"
+  left=$(grep -E '^(charter/build|declare/growth/echo|tenir/.+)$' <<< "$names" || true)
+  [ -z "$left" ] || fail "the record holds branches of an earlier build, which this one names again: $(paste -sd ' ' - <<< "$left"). Rename them aside first, or use a record repository made new"
+  say "the record holds no branch of an earlier build"
 }
 
 cluster() {
@@ -245,11 +261,12 @@ down() {
 }
 
 case "${1:-all}" in
-  all) cluster; images; record; install_tenir; declare_echo; keep; evidence ;;
-  rest) record; install_tenir; declare_echo; keep; evidence ;;
+  all) earlier; cluster; images; record; install_tenir; declare_echo; keep; evidence ;;
+  rest) earlier; record; install_tenir; declare_echo; keep; evidence ;;
+  record) earlier; record ;;
   install) install_tenir ;;
   declare) declare_echo ;;
-  cluster|images|record|keep|evidence|down) "$1" ;;
+  cluster|images|keep|evidence|down) "$1" ;;
   *) echo "unknown stage: $1" >&2; exit 2 ;;
 esac
 say "build.sh ended"
