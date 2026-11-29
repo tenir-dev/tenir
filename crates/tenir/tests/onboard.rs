@@ -407,7 +407,7 @@ async fn docker_stopped_is_named_with_its_fix() {
     machine.gh(true);
     let output = machine.tenir(&["onboard", "discover", "--api", &github.uri()], None);
     let text = stdout(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(output.status.code(), Some(2), "{text}");
     assert!(
         text.contains(&format!(
             "  missing  Docker does not answer through the context rancher-desktop: {refused}\n           fix: start Rancher Desktop, then run tenir onboard discover again\n"
@@ -447,7 +447,7 @@ async fn gh_signed_out_is_named_with_its_fix() {
         None,
     );
     let report = parsed(&output);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     let cli = finding(&report, "github.cli");
     assert_eq!(cli["status"], "missing");
     assert_eq!(cli["fix"], "gh auth login");
@@ -503,9 +503,9 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     assert!(
         steps.iter().all(|s| (s["by"] == "choose"
             || s["by"] == "click"
-            || !["images", "install", "context"].contains(&s["id"].as_str().unwrap_or_default()))
+            || !["images", "install"].contains(&s["id"].as_str().unwrap_or_default()))
             == (s["built"] == true)),
-        "every step is built but the images, the install and the context"
+        "every step is built but the images and the install"
     );
     assert_eq!(report["plan"]["chosen"]["owner"], "alice");
     assert_eq!(report["plan"]["chosen"]["repository"], "tenir-record");
@@ -513,10 +513,10 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     assert_eq!(report["plan"]["chosen"]["team"], "growth");
     assert_eq!(machine.written(), Vec::<PathBuf>::new());
 
-    // A run records the four choices, then stops at the first step this release cannot run.
+    // A run records the four choices, then stops at the kind cluster, which asks first.
     let output = machine.tenir(&["onboard", "--json", "--api", &api], None);
     let ran = parsed(&output);
-    assert_eq!(output.status.code(), Some(1), "{ran:#}");
+    assert_eq!(output.status.code(), Some(2), "{ran:#}");
     assert_eq!(
         ids(&ran["done"]),
         ["owner", "repository", "cluster", "team"]
@@ -867,7 +867,7 @@ async fn the_kind_cluster_waits_for_the_person_s_word() {
     let kind = Kind::new().await;
     let output = kind.run(false);
     let ran = parsed(&output);
-    assert_eq!(output.status.code(), Some(1), "{ran:#}");
+    assert_eq!(output.status.code(), Some(2), "{ran:#}");
     assert_eq!(ran["stopped"]["step"], "kind-cluster");
     assert_eq!(ran["stopped"]["reason"], "waits");
     assert!(
@@ -1031,7 +1031,7 @@ async fn down_asks_then_takes_the_cluster_down() {
     let kind = Kind::new().await;
     kind.made();
     let output = kind.host.tenir(&["onboard", "down", "--api", &kind.api]);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     assert!(
         stdout(&output).contains(
             "tenir onboard down asks first: Delete the kind cluster tenir, and the registry tenir-registry with the images in it? Nothing was deleted."
@@ -1701,7 +1701,7 @@ async fn refused(wrong: Wrong, why: &str) {
     let state = clicks.state();
     let (output, first, rest) = clicks.finish();
     let stderr = format!("{first}\n{}", rest.join("\n"));
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains(why), "{why} in {stderr}");
     if !wrong.permissions {
         assert!(
@@ -2011,6 +2011,8 @@ struct GateWrong {
     other_app: bool,
     /// The gate's workflow run fails before it posts the check.
     run_failed: bool,
+    /// GitHub refuses to remove the runner.
+    removal_refused: bool,
 }
 
 async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
@@ -2057,7 +2059,14 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
         (
             "DELETE",
             format!("{repo}/actions/runners/42"),
-            ResponseTemplate::new(204),
+            if wrong.removal_refused {
+                answer(
+                    403,
+                    json!({ "message": "Must have admin rights to Repository." }),
+                )
+            } else {
+                ResponseTemplate::new(204)
+            },
         ),
         (
             "POST",
@@ -2508,7 +2517,7 @@ async fn a_public_record_gets_no_runner() {
     .await;
     let output = gate.run();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains(
             "alice/tenir-record is public: on kind, the gate's runner holds Docker's socket"
@@ -2532,7 +2541,7 @@ async fn a_container_of_the_runner_s_name_that_onboarding_did_not_make_is_left_a
     std::fs::write(gate.host.machine.path("made/foreign-runner"), "").expect("foreign");
     let output = gate.run();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains(
             "a container named tenir-tenir-runner is in Docker, and tenir onboard did not make it for tenir"
@@ -2553,7 +2562,7 @@ async fn a_check_from_another_app_is_refused_and_the_pull_request_closed() {
     .await;
     let output = gate.run();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains(
             "the check tenir/verify on pull request 3 came from github-actions, not from the app tenir-verify-alice"
@@ -2577,7 +2586,7 @@ async fn down_removes_the_runner_from_the_record_and_docker_before_the_cluster()
     let output = gate.run();
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
     let output = gate.host.tenir(&["onboard", "down", "--api", &gate.api]);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     assert!(
         stdout(&output).contains(
             "tenir onboard down asks first: Delete the gate's runner tenir-tenir-runner, from Docker and from alice/tenir-record, the kind cluster tenir, and the registry tenir-registry with the images in it? Nothing was deleted."
@@ -2617,6 +2626,32 @@ async fn down_removes_the_runner_from_the_record_and_docker_before_the_cluster()
 }
 
 #[tokio::test]
+async fn down_says_how_to_remove_a_runner_that_github_would_not_remove_and_exits_with_1() {
+    let gate = Gate::new(GateWrong {
+        removal_refused: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let output = gate.run();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let output = gate
+        .host
+        .tenir(&["onboard", "down", "--yes", "--api", &gate.api]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(
+            "The runner tenir-tenir-runner is still listed on alice/tenir-record, offline, since GitHub could not be asked to remove it"
+        ) && text.contains("remove it on the repository's Settings, Actions, Runners page."),
+        "{text}"
+    );
+    assert!(
+        gate.host.made("runner-removed"),
+        "its container goes all the same"
+    );
+}
+
+#[tokio::test]
 async fn a_gate_run_that_fails_before_its_check_is_named_at_once() {
     let gate = Gate::new(GateWrong {
         run_failed: true,
@@ -2626,7 +2661,7 @@ async fn a_gate_run_that_fails_before_its_check_is_named_at_once() {
     let started = std::time::Instant::now();
     let output = gate.run();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains(
             "the gate's workflow run https://github.com/alice/tenir-record/actions/runs/2 ended failure without posting tenir/verify on pull request 3: its log says why"
@@ -2672,6 +2707,8 @@ async fn a_runner_image_built_from_another_file_is_built_again() {
 
 /// The token of the person's own sign-in, as `tenir login` keeps it.
 const SIGN_IN: &str = "ghu_SignInTokenNeverToBePrinted00000000000";
+/// Tenir's app's client secret, as its file holds it.
+const CLIENT_SECRET: &str = "the-tenir-app-s-client-secret-0123456789abcdef";
 const RECORD: &str = "/repos/alice/tenir-record";
 const BOT: &str = "tenir-alice[bot]";
 const VERIFY_APP: u64 = 5_957_373;
@@ -2742,6 +2779,29 @@ fn build_undone() -> String {
 
 const UNDO_DECISION: &str = "kind: Decision\nversion: v1alpha1\ncluster: lab\nowner: ops\ncause: build/lab/ax/server\nquestion: The server step of ax 28c414720e32 failed its checks in the platform's first build, which is undone whole.\noptions:\n  - { id: retry, summary: Build the platform again whole., cost: The build runs again from its first step. }\n  - { id: leave, summary: Leave ax out of the next build., cost: No workload that needs ax runs. }\nfallback: Nothing is built until ops answer.\nopenedAt: 2026-11-21T10:00:00Z\n";
 
+/// Tenir's card on the declaration, with its draft of `echo`'s files.
+fn card(on: &str) -> Value {
+    let draft = tenir_githost::drafted::Draft {
+        on: tenir_githost::Revision(on.to_owned()),
+        files: [
+            (
+                "workloads/growth/echo/workload.yaml".to_owned(),
+                echo_complete().into_bytes(),
+            ),
+            (
+                "workloads/growth/echo/scenarios/says-its-goal/scenario.yaml".to_owned(),
+                ECHO_SCENARIO.as_bytes().to_vec(),
+            ),
+        ]
+        .into(),
+    };
+    json!({
+        "id": 501, "user": { "login": BOT },
+        "body": format!("growth/echo, as Tenir drafts it.\n\n{}", draft.section().expect("a card")),
+        "created_at": "2026-11-28T00:10:00Z", "updated_at": "2026-11-28T00:10:00Z",
+    })
+}
+
 /// The charter of `lab` with alice as its ops and its team growth's one
 /// member, as onboarding writes it for one person.
 fn lab_charter() -> String {
@@ -2779,6 +2839,8 @@ enum From {
     /// Nothing of the sample task yet.
     #[default]
     Start,
+    /// The declaration is open, with Tenir's card on it.
+    Declared,
     /// The build merged and failed, and its undo is open.
     Undoing,
     /// The undo merged, and its decision is open.
@@ -2886,6 +2948,21 @@ impl World {
         world.pulls.insert(1, charter);
         match wrong.from {
             From::Start => {}
+            From::Declared => {
+                let mut declared = Pr::new(
+                    2,
+                    "Declare growth/echo",
+                    "declare/growth/echo",
+                    "alice",
+                    sha(0xd002),
+                );
+                declared.files.insert(
+                    "workloads/growth/echo/workload.yaml".into(),
+                    "# Declared with tenir declare.\nkind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: localhost:5002/lab/echo:1.0\n".into(),
+                );
+                declared.comments.push(card(&declared.head));
+                world.pulls.insert(2, declared);
+            }
             From::Undoing => {
                 world.accepted();
                 world
@@ -3178,26 +3255,7 @@ impl World {
                 pr.files = self.pending.remove(&branch).unwrap_or_default();
                 pr.body = body["body"].as_str().unwrap_or_default().to_owned();
                 // The keeper picks the declaration up and posts its card.
-                let draft = tenir_githost::drafted::Draft {
-                    on: tenir_githost::Revision(pr.head.clone()),
-                    files: [
-                        (
-                            "workloads/growth/echo/workload.yaml".to_owned(),
-                            echo_complete().into_bytes(),
-                        ),
-                        (
-                            "workloads/growth/echo/scenarios/says-its-goal/scenario.yaml"
-                                .to_owned(),
-                            ECHO_SCENARIO.as_bytes().to_vec(),
-                        ),
-                    ]
-                    .into(),
-                };
-                pr.card = Some(json!({
-                    "id": 501, "user": { "login": BOT },
-                    "body": format!("growth/echo, as Tenir drafts it.\n\n{}", draft.section().expect("a card")),
-                    "created_at": "2026-11-28T00:10:00Z", "updated_at": "2026-11-28T00:10:00Z",
-                }));
+                pr.card = Some(card(&pr.head));
                 pr.check = Some(("success", "tenir verify: passed".into()));
                 let json = pr.json();
                 self.pulls.insert(n, pr);
@@ -3421,6 +3479,12 @@ impl Sample {
         let cluster = kind_cluster_ready(true).await;
         let registry = registry().await;
         let host = KindMachine::new(&cluster, registry.address().port());
+        let keys = host.machine.path("tenir/onboard/lab");
+        std::fs::create_dir_all(&keys).expect("keys' folder");
+        let secret_file = keys.join("tenir-alice.client-secret");
+        std::fs::write(&secret_file, format!("{CLIENT_SECRET}\n")).expect("secret");
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
         let at = json!({ "at": "2026-11-20T00:00:00Z" });
         let mut done = serde_json::Map::new();
         for step in [
@@ -3448,7 +3512,7 @@ impl Sample {
             "done": done,
             "apps": {
                 "verify": { "id": VERIFY_APP, "slug": "tenir-verify-alice", "clientId": "Iv23liVerify", "installationId": 186_604_145, "keyFile": "/nowhere/verify.pem" },
-                "tenir": { "id": 5_957_378, "slug": "tenir-alice", "clientId": "Iv23liTenir", "installationId": 186_604_298, "keyFile": "/nowhere/tenir.pem" },
+                "tenir": { "id": 5_957_378, "slug": "tenir-alice", "clientId": "Iv23liTenir", "installationId": 186_604_298, "keyFile": "/nowhere/tenir.pem", "clientSecretFile": secret_file.display().to_string() },
             },
             "kind": {
                 "kind": "kind", "kindVersion": "v0.33.0", "nodeImage": NODE_IMAGE, "context": "kind-lab",
@@ -3520,6 +3584,23 @@ impl Sample {
         let text = std::fs::read_to_string(self.host.machine.path("tenir/onboard/lab.json"))
             .expect("the state");
         serde_json::from_str(&text).expect("JSON")
+    }
+
+    /// The state, changed by `change`.
+    fn change_state(&self, change: impl FnOnce(&mut Value)) {
+        let mut state = self.state();
+        change(&mut state);
+        std::fs::write(
+            self.host.machine.path("tenir/onboard/lab.json"),
+            state.to_string(),
+        )
+        .expect("state");
+    }
+
+    /// A command in a new shell: nothing set but the PATH, HOME and Tenir's
+    /// folder.
+    fn shell(&self, args: &[&str]) -> Output {
+        self.host.machine.tenir(args, None)
     }
 }
 
@@ -3621,7 +3702,7 @@ async fn yes_gives_neither_approval_and_each_is_asked_once_its_pull_request_is_t
     let sample = Sample::new(KeepWrong::default()).await;
     let output = sample.run(&["--yes"]);
     let text = both(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(output.status.code(), Some(2), "{text}");
     assert!(
         text.contains("The keeper opened the platform's first build, #3 \"Build the platform on lab: 9 steps of 5 components\": https://github.com/alice/tenir-record/pull/3"),
         "{text}"
@@ -3638,7 +3719,7 @@ async fn yes_gives_neither_approval_and_each_is_asked_once_its_pull_request_is_t
     // The build's approval alone takes the run to the placement, which asks.
     let output = sample.run(&["--approve", "build"]);
     let text = both(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(output.status.code(), Some(2), "{text}");
     assert!(
         text.contains("The keeper opened the placement of growth/echo, #5 \"Place growth/echo on lab\": https://github.com/alice/tenir-record/pull/5"),
         "{text}"
@@ -3664,7 +3745,7 @@ async fn the_undo_of_a_failed_build_is_shown_and_never_approved_beforehand() {
     .await;
     let output = sample.run(&["--yes", "--approve", "build,placement"]);
     let text = both(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(output.status.code(), Some(2), "{text}");
     assert!(
         text.contains("A step of the platform's first build failed, and the keeper undoes the build in #3 \"Build the platform on lab: the ax-server step failed its checks\": https://github.com/alice/tenir-record/pull/3 The server step of ax 28c414720e32 failed its checks: ax-server is not ready after 30 minutes"),
         "{text}"
@@ -3685,7 +3766,7 @@ async fn a_build_that_changes_a_file_outside_the_platform_is_not_approved() {
     .await;
     let output = sample.run(&["--yes", "--approve", "build,placement"]);
     let text = both(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(output.status.code(), Some(2), "{text}");
     assert!(
         text.contains("#3 \"Build the platform on lab: 9 steps of 5 components\" waits for ops, and it changes files outside platform/lab/ and changelog/lab/, so onboarding does not approve it: charter/lab.yaml."),
         "{text}"
@@ -3702,8 +3783,8 @@ async fn a_failed_proof_ends_the_run_with_the_keeper_s_reason() {
     .await;
     let output = sample.run(&["--yes", "--approve", "build,placement"]);
     let text = both(&output);
-    // A step that fails ends the run as an error does.
-    assert_eq!(output.status.code(), Some(2), "{text}");
+    // A step that fails exits with 1, as a failure.
+    assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(
         text.contains("growth/echo is not kept: its scenarios failed at"),
         "{text}"
@@ -3793,10 +3874,266 @@ async fn once_the_undo_has_merged_the_run_stops_at_its_decision() {
     .await;
     let output = sample.run(&["--yes", "--approve", "build,placement"]);
     let text = both(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(output.status.code(), Some(2), "{text}");
     assert!(
         text.contains("the platform's first build build-lab-0-6-2 failed and is undone, and its decision build-lab-0-6-2-ax-server-check asks you, as ops: The server step of ax 28c414720e32 failed its checks in the platform's first build, which is undone whole. Answer it with tenir decide build-lab-0-6-2-ax-server-check <option>, one of: retry, Build the platform again whole.; leave, Leave ax out of the next build."),
         "{text}"
     );
     assert!(sample.approvals().is_empty(), "{:?}", sample.approvals());
+}
+
+// The context beside the sign-in: what onboarding keeps so that the other
+// commands need no variable.
+
+/// A keeper that answers `/status` for the cluster lab.
+async fn keeper_of_lab() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cluster": "lab", "version": "0.6.2", "ticks": 3, "at": "2026-11-28T23:00:00Z",
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn after_onboarding_whoami_status_and_accept_need_no_variable_in_a_new_shell() {
+    let keeper = keeper_of_lab().await;
+    let sample = Sample::new(KeepWrong {
+        from: From::Declared,
+        ..KeepWrong::default()
+    })
+    .await;
+    // Done up to the install, which keeps the keeper's address.
+    sample.change_state(|state| {
+        state["done"]
+            .as_object_mut()
+            .expect("done")
+            .remove("context");
+        state["keeper"] = json!(keeper.uri());
+    });
+    let output = sample.run(&["--until", "context"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("Anyone else on the record signs in with tenir login once Enable Device Flow is ticked for tenir-alice on https://github.com/settings/apps/tenir-alice."),
+        "{text}"
+    );
+    let path = sample.host.machine.path("tenir/context.json");
+    assert_eq!(mode(&path), 0o600);
+    let kept = std::fs::read_to_string(&path).expect("the context");
+    assert!(
+        !kept.contains(CLIENT_SECRET) && !kept.contains("ghu_"),
+        "{kept}"
+    );
+    let context: Value = serde_json::from_str(&kept).expect("JSON");
+    let secret_file = sample
+        .host
+        .machine
+        .path("tenir/onboard/lab/tenir-alice.client-secret");
+    assert_eq!(
+        context,
+        json!({
+            "record": "alice/tenir-record",
+            "clientId": "Iv23liTenir",
+            "clientSecretFile": secret_file.display().to_string(),
+            "verifyApp": VERIFY_APP,
+            "keeper": keeper.uri(),
+        })
+    );
+    // A new shell, with no variable set.
+    let whoami = sample.shell(&["whoami"]);
+    assert_eq!(
+        String::from_utf8_lossy(&whoami.stdout),
+        "Signed in as alice.\n",
+        "{}",
+        both(&whoami)
+    );
+    let status = sample.shell(&["status"]);
+    assert!(status.status.success(), "{}", both(&status));
+    assert!(
+        String::from_utf8_lossy(&status.stdout).starts_with("lab: Tenir 0.6.2"),
+        "{}",
+        both(&status)
+    );
+    let accept = sample.shell(&["accept", "growth/echo", "--api", &sample.api]);
+    let text = both(&accept);
+    assert_eq!(accept.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("growth/echo is accepted: pull request #2 merged"),
+        "{text}"
+    );
+    // The record and the gate's app came from the context, and the calls
+    // were made with the person's own sign-in.
+    let world = sample.world.lock().expect("the world");
+    assert!(world.pulls[&2].merged);
+    let checks: Vec<&(String, String, String, Value)> = world
+        .seen
+        .iter()
+        .filter(|(_, at, _, _)| at.contains("/check-runs"))
+        .collect();
+    assert!(!checks.is_empty());
+    for (_, at, token, _) in &checks {
+        assert!(
+            at.starts_with(RECORD) && at.contains(&format!("app_id={VERIFY_APP}")),
+            "{at}"
+        );
+        assert_eq!(token, SIGN_IN);
+    }
+}
+
+#[tokio::test]
+async fn status_says_in_one_line_that_the_keeper_s_address_is_missing_until_it_is_kept() {
+    let keeper = keeper_of_lab().await;
+    let sample = Sample::new(KeepWrong {
+        from: From::Declared,
+        ..KeepWrong::default()
+    })
+    .await;
+    sample.change_state(|state| {
+        state["done"]
+            .as_object_mut()
+            .expect("done")
+            .remove("context");
+    });
+    let output = sample.run(&["--until", "context"]);
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    let note = sample.state()["done"]["context"]["note"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        note.ends_with("no keeper's address yet, since Tenir is not installed"),
+        "{note}"
+    );
+    let status = sample.shell(&["status"]);
+    assert_eq!(
+        String::from_utf8_lossy(&status.stderr),
+        format!(
+            "tenir: the keeper's address is not known yet: tenir onboard keeps it in {} once it has installed Tenir; until then give --keeper or TENIR_KEEPER\n",
+            sample.host.machine.path("tenir/context.json").display()
+        )
+    );
+    assert!(!status.status.success());
+    // A flag still comes first.
+    let status = sample.shell(&["status", "--keeper", &keeper.uri()]);
+    assert!(status.status.success(), "{}", both(&status));
+}
+
+#[tokio::test]
+async fn a_step_this_release_cannot_run_ends_the_run_with_1() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    // Done up to the gate: the next step copies the packs' images, which
+    // this release cannot run yet.
+    sample.change_state(|state| {
+        let done = state["done"].as_object_mut().expect("done");
+        for step in ["images", "install", "context"] {
+            done.remove(step);
+        }
+    });
+    let output = sample.run(&["--json"]);
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(1), "{ran:#}");
+    assert_eq!(ran["stopped"]["step"], "images", "{ran:#}");
+    assert_eq!(ran["stopped"]["reason"], "not-built", "{ran:#}");
+    assert!(sample.state()["done"].get("images").is_none());
+}
+
+#[tokio::test]
+async fn an_expired_sign_in_is_renewed_with_the_app_s_client_secret_read_from_its_file() {
+    use wiremock::matchers::body_string_contains;
+    let github = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .and(body_string_contains(
+            "refresh_token=ghr_RefreshNeverToBePrinted000000000000000",
+        ))
+        .and(body_string_contains(format!(
+            "client_secret={CLIENT_SECRET}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "ghu_RenewedNeverToBePrinted0000000000000", "expires_in": 28_800,
+            "refresh_token": "ghr_RenewedRefreshNeverToBePrinted0000000000",
+        })))
+        .up_to_n_times(1)
+        .mount(&github)
+        .await;
+    let machine = Machine::new();
+    let secret = machine.path("tenir/tenir-alice.client-secret");
+    std::fs::write(&secret, format!("{CLIENT_SECRET}\n")).expect("secret");
+    let sign_in = |client: &str| {
+        json!({
+            "login": "alice", "clientId": client, "github": github.uri(), "token": SIGN_IN,
+            "refreshToken": "ghr_RefreshNeverToBePrinted000000000000000", "expiresAt": 1,
+        })
+        .to_string()
+    };
+    std::fs::write(machine.path("tenir/login.json"), sign_in("Iv23liTenir")).expect("sign-in");
+    std::fs::write(
+        machine.path("tenir/context.json"),
+        json!({ "clientId": "Iv23liTenir", "clientSecretFile": secret.display().to_string() })
+            .to_string(),
+    )
+    .expect("context");
+    let whoami = machine.tenir(&["whoami"], None);
+    let text = both(&whoami);
+    assert_eq!(
+        String::from_utf8_lossy(&whoami.stdout),
+        "Signed in as alice.\n",
+        "{text}"
+    );
+    for secret in [CLIENT_SECRET, "ghu_", "ghr_"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    let kept: Value = serde_json::from_str(
+        &std::fs::read_to_string(machine.path("tenir/login.json")).expect("the sign-in"),
+    )
+    .expect("JSON");
+    assert_eq!(kept["token"], "ghu_RenewedNeverToBePrinted0000000000000");
+    assert_eq!(
+        kept["refreshToken"],
+        "ghr_RenewedRefreshNeverToBePrinted0000000000"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
+    assert!(
+        kept["expiresAt"]
+            .as_u64()
+            .is_some_and(|at| at > now + 28_000),
+        "the renewed token's expiry"
+    );
+    assert_eq!(mode(&machine.path("tenir/login.json")), 0o600);
+    // A sign-in made with another app's Client ID gets no secret: GitHub
+    // refuses its renewal here, and only GitHub's words are told.
+    std::fs::write(machine.path("tenir/login.json"), sign_in("Iv23liAnother")).expect("sign-in");
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "error": "incorrect_client_credentials",
+            "error_description": "The client_id and/or client_secret passed are incorrect.",
+        })))
+        .mount(&github)
+        .await;
+    let whoami = machine.tenir(&["whoami"], None);
+    assert_eq!(
+        String::from_utf8_lossy(&whoami.stderr),
+        "tenir: the sign-in could not be renewed: The client_id and/or client_secret passed are incorrect.; run tenir login\n"
+    );
+    let forms: Vec<String> = github
+        .received_requests()
+        .await
+        .expect("recorded")
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert_eq!(forms.len(), 2, "{forms:?}");
+    assert!(
+        forms[0].contains("client_secret=") && !forms[1].contains("client_secret="),
+        "{forms:?}"
+    );
 }

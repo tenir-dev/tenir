@@ -166,23 +166,42 @@ pub async fn finish(started: &Started) -> anyhow::Result<SignIn> {
 /// The sign-in with a fresh token, renewed with its refresh token when it
 /// has expired or is about to.
 pub async fn renewed(sign_in: SignIn) -> anyhow::Result<SignIn> {
+    renewed_with(sign_in, None).await
+}
+
+/// The same, with the app's client secret when there is one. GitHub renews
+/// a sign-in that the app's own page made, through its install, only with
+/// the secret, as it exchanged its first code.
+pub async fn renewed_with(sign_in: SignIn, secret: Option<&str>) -> anyhow::Result<SignIn> {
     let soon = sign_in.expires_at.is_some_and(|at| at <= now() + 60);
     let Some(refresh) = sign_in.refresh_token.clone().filter(|_| soon) else {
         return Ok(sign_in);
     };
     let client = reqwest::Client::new();
+    let mut form = vec![
+        ("client_id", sign_in.client_id.as_str()),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh.as_str()),
+    ];
+    if let Some(secret) = secret {
+        form.push(("client_secret", secret));
+    }
     let answer = post(
         &client,
         &format!("{}/login/oauth/access_token", sign_in.github),
-        &[
-            ("client_id", sign_in.client_id.as_str()),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh.as_str()),
-        ],
+        &form,
     )
     .await?;
-    let (token, refresh_token, expires_at) = token_from(&answer)
-        .with_context(|| format!("the sign-in could not be renewed: {answer}"))?;
+    // Only GitHub's error is told: an answer can hold a token.
+    let (token, refresh_token, expires_at) = token_from(&answer).with_context(|| {
+        format!(
+            "the sign-in could not be renewed: {}",
+            answer["error_description"]
+                .as_str()
+                .or(answer["error"].as_str())
+                .unwrap_or("GitHub gave no token")
+        )
+    })?;
     Ok(SignIn {
         token,
         refresh_token: refresh_token.or(Some(refresh)),
@@ -256,5 +275,75 @@ mod tests {
             .unwrap();
         let failed = finish(&started).await.unwrap_err();
         assert_eq!(failed.to_string(), "the code expired before it was entered");
+    }
+
+    fn expired(github: &str) -> SignIn {
+        SignIn {
+            login: "alice".into(),
+            client_id: "Iv23li.client".into(),
+            github: github.into(),
+            token: "ghu_old".into(),
+            refresh_token: Some("ghr_old".into()),
+            expires_at: Some(now() - 1),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_sign_in_is_renewed_with_the_secret_when_there_is_one() {
+        let server = MockServer::start().await;
+        Mock::given(path("/login/oauth/access_token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .and(body_string_contains("refresh_token=ghr_old"))
+            .and(body_string_contains("client_secret=the-app-s-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "ghu_new", "refresh_token": "ghr_new", "expires_in": 28800,
+            })))
+            .mount(&server)
+            .await;
+        let fresh = renewed_with(expired(&server.uri()), Some("the-app-s-secret"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (fresh.token.as_str(), fresh.refresh_token.as_deref()),
+            ("ghu_new", Some("ghr_new"))
+        );
+        assert!(fresh.expires_at.is_some_and(|at| at > now() + 28_000));
+        // Without the secret, the form has none.
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let bare = MockServer::start().await;
+        Mock::given(path("/login/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "ghu_new", "expires_in": 28800,
+            })))
+            .mount(&bare)
+            .await;
+        let fresh = renewed(expired(&bare.uri())).await.unwrap();
+        assert_eq!(fresh.refresh_token.as_deref(), Some("ghr_old"));
+        let body =
+            String::from_utf8(bare.received_requests().await.unwrap()[0].body.clone()).unwrap();
+        assert!(!body.contains("client_secret"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_renewal_tells_github_s_error_and_never_a_token() {
+        let server = MockServer::start().await;
+        Mock::given(path("/login/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": "incorrect_client_credentials",
+                "error_description": "The client_id and/or client_secret passed are incorrect.",
+                "refresh_token": "ghr_never_to_be_told",
+            })))
+            .mount(&server)
+            .await;
+        let failed = renewed_with(expired(&server.uri()), Some("wrong"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            failed,
+            "the sign-in could not be renewed: The client_id and/or client_secret passed are incorrect."
+        );
+        assert!(!failed.contains("ghr_"), "{failed}");
     }
 }

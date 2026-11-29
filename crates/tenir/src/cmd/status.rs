@@ -20,16 +20,18 @@ use tenir_record::values::WorkloadRef;
 pub struct Status {
     /// The workload, as <team>/<name>. Without it, the platform.
     pub workload: Option<String>,
-    /// The keeper, through a port-forward.
-    #[arg(long, env = "TENIR_KEEPER", default_value = "http://127.0.0.1:8080")]
-    pub keeper: String,
+    /// The keeper, through a port-forward. Without it, the one that `tenir
+    /// onboard` keeps beside the sign-in, else http://127.0.0.1:8080.
+    #[arg(long, env = "TENIR_KEEPER")]
+    pub keeper: Option<String>,
     /// Print the keeper's answer as JSON.
     #[arg(long)]
     pub json: bool,
 }
 
 pub fn run(args: &Status) -> anyhow::Result<ExitCode> {
-    let keeper = args.keeper.trim_end_matches('/');
+    let address = super::login::keeper(args.keeper.as_deref())?;
+    let keeper = address.trim_end_matches('/');
     let url = match &args.workload {
         Some(workload) => {
             let w = WorkloadRef::parse(workload).map_err(|e| anyhow!("{e}"))?;
@@ -46,7 +48,7 @@ pub fn run(args: &Status) -> anyhow::Result<ExitCode> {
             .get(&url)
             .send()
             .await
-            .with_context(|| format!("reaching the keeper at {}", args.keeper))?;
+            .with_context(|| format!("reaching the keeper at {address}"))?;
         let status = answer.status();
         anyhow::Ok((status, answer.json().await.unwrap_or(Value::Null)))
     })?;

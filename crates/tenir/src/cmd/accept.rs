@@ -32,7 +32,8 @@ pub struct Accept {
     #[arg(long = "pull", value_name = "NUMBER")]
     pub number: Option<u64>,
     /// The id of the tenir-verify app, whose check is the gate's. Without it,
-    /// the record repository's variable TENIR_VERIFY_APP_ID.
+    /// the one that `tenir onboard` keeps beside the sign-in, else the record
+    /// repository's variable TENIR_VERIFY_APP_ID.
     #[arg(long = "verify-app", value_name = "ID", env = "TENIR_VERIFY_APP_ID")]
     pub verify_app: Option<u64>,
     /// Do not wait for the gate's verdict: leave the pull request approved
@@ -148,7 +149,7 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
             number: args.number,
             authors: &team,
             check: "tenir/verify",
-            check_app: args.verify_app,
+            check_app: super::login::verify_app(args.verify_app)?,
         };
         let accepted = if args.no_wait {
             session

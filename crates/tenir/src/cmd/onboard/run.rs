@@ -271,6 +271,7 @@ impl Steps for Release<'_> {
             }
             StepId::Runner => return self.runner(state).await,
             StepId::Gate => return self.gate(state).await,
+            StepId::Context => return self.context(state),
             StepId::Sample => return self.sample(state).await,
             StepId::Build | StepId::Placement | StepId::Kept => {
                 let ctx = self.to_kept(state).await?;
@@ -540,6 +541,53 @@ impl Release<'_> {
                 Err(e)
             }
         }
+    }
+
+    /// The context file beside the sign-in, from what the steps before made,
+    /// without the keeper's address until the step `install` has kept one.
+    fn context(&self, state: &State) -> anyhow::Result<Outcome> {
+        let (Some(record), Some(verify), Some(tenir)) = (
+            state.record.clone(),
+            state.apps.verify.clone(),
+            state.apps.tenir.clone(),
+        ) else {
+            anyhow::bail!("the record repository and the two apps are not made yet");
+        };
+        let path = crate::cmd::login::save_context(&crate::cmd::login::Context {
+            record: Some(record.repository.clone()),
+            client_id: Some(tenir.client_id.clone()),
+            client_secret_file: tenir.client_secret_file.clone(),
+            verify_app: Some(verify.id),
+            keeper: state.keeper.clone(),
+        })?;
+        // Anyone else signs in with `tenir login`, whose device flow an app
+        // made from a manifest has off: one box on the app's own page.
+        let owner = record.repository.split('/').next().unwrap_or_default();
+        let person = crate::cmd::login::load()?
+            .map(|s| s.login)
+            .unwrap_or_default();
+        let settings = if person.eq_ignore_ascii_case(owner) {
+            format!("{}/settings/apps/{}", self.env.web, tenir.slug)
+        } else {
+            format!(
+                "{}/organizations/{owner}/settings/apps/{}",
+                self.env.web, tenir.slug
+            )
+        };
+        (self.env.tell)(&format!(
+            "Anyone else on the record signs in with tenir login once Enable Device Flow is ticked for {} on {settings}.",
+            tenir.slug
+        ));
+        let keeper = match &state.keeper {
+            Some(keeper) => format!("the keeper at {keeper}"),
+            None => "no keeper's address yet, since Tenir is not installed".to_owned(),
+        };
+        Ok(Outcome::Done(Some(format!(
+            "{}: the record {}, Tenir's app's Client ID, tenir-verify's ID {}, {keeper}",
+            path.display(),
+            record.repository,
+            verify.id
+        ))))
     }
 
     async fn sample(&self, state: &mut State) -> anyhow::Result<Outcome> {

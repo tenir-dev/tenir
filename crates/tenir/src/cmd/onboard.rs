@@ -128,16 +128,33 @@ pub struct Options {
     pub json: bool,
 }
 
+/// Exits with 0 once done, 1 when something failed, and 2 when it waits on
+/// the person, so that an agent knows which: an error is told on the
+/// standard error, through the secret filter, and exits with 1.
 pub fn run(args: &Onboard) -> anyhow::Result<ExitCode> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("starting the async runtime")?;
-    match args.command {
+    let ran = match args.command {
         Some(Command::Discover) => runtime.block_on(discover(&args.options)),
         Some(Command::Down) => runtime.block_on(down(&args.options)),
         None => runtime.block_on(go(&args.options)),
-    }
+    };
+    Ok(ran.unwrap_or_else(|e| {
+        eprintln!("tenir: {}", tenir_secrets::filter(&format!("{e:#}")).text);
+        failed()
+    }))
+}
+
+/// Something failed.
+fn failed() -> ExitCode {
+    ExitCode::from(1)
+}
+
+/// The run waits on the person: an answer, a click, or a fix of theirs.
+fn waits() -> ExitCode {
+    ExitCode::from(2)
 }
 
 /// What the person chose, the state, and where it is kept.
@@ -441,7 +458,7 @@ fn print(text: &str) {
     print!("{}", tenir_secrets::filter(text).text);
 }
 
-/// Exits with 0 when nothing waits on the person, and 1 when something
+/// Exits with 0 when nothing waits on the person, and 2 when something
 /// missing is theirs to fix.
 async fn discover(options: &Options) -> anyhow::Result<ExitCode> {
     let resolved = resolve(options)?;
@@ -467,7 +484,7 @@ async fn discover(options: &Options) -> anyhow::Result<ExitCode> {
         print(&text(&report));
     }
     Ok(if report.summary.blocking > 0 {
-        ExitCode::from(1)
+        waits()
     } else {
         ExitCode::SUCCESS
     })
@@ -595,8 +612,8 @@ struct Ran {
 }
 
 /// Runs the plan from where the state stopped. Exits with 0 once every
-/// step is done, and 1 when a step waits on the person or cannot run in
-/// this release.
+/// step is done, 2 when a step waits on the person, and 1 when one cannot
+/// run in this release or fails.
 async fn go(options: &Options) -> anyhow::Result<ExitCode> {
     let resolved = resolve(options)?;
     let (findings, observed) = probe(&resolved, &options.api).await;
@@ -756,16 +773,17 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
         }
         print(&out);
     }
-    Ok(if ran.stopped.is_none() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
+    Ok(match &ran.stopped {
+        None => ExitCode::SUCCESS,
+        Some(stopped) if stopped.reason == "waits" => waits(),
+        Some(_) => failed(),
     })
 }
 
 /// Takes down what the step `kind-cluster` made: the kind cluster, and the
 /// registry and network when onboarding made them. The choices and the
-/// other steps stay in the state. Exits with 1 when it waits on the person.
+/// other steps stay in the state. Exits with 2 when it waits on the
+/// person's word, and 1 when GitHub could not be asked to remove the runner.
 async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     let resolved = resolve(options)?;
     let cluster = resolved.cluster.clone();
@@ -806,7 +824,7 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
             print(&format!(
                 "tenir onboard down asks first: {question} Nothing was deleted. Run it with --yes once you agree.\n"
             ));
-            return Ok(ExitCode::from(1));
+            return Ok(waits());
         }
     }
     let context = resolved.docker.clone();
@@ -886,7 +904,7 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     ));
     if let Some(left) = left {
         print(&format!("{left}\n"));
-        return Ok(ExitCode::from(1));
+        return Ok(failed());
     }
     Ok(ExitCode::SUCCESS)
 }
