@@ -21,14 +21,11 @@ An open source agent that builds, runs and keeps the platform your AI agents nee
 ### Try Tenir
 
 ```bash
-tenir preflight --context kind-tenir --json > preflight.json    # what your kind cluster offers
-cd record                                                       # a clone of your record repository
-tenir init --cluster lab --ops <your-login> --from-preflight ../preflight.json   # its charter
-tenir install --cluster lab --repository https://github.com/<owner>/record.git > ../install.yaml
-tenir declare ghcr.io/acme/notes-agent:1.0 --team growth        # hand Tenir an agent
+curl -fsSL https://dl.tenir.dev/install.sh | bash    # installs tenir, checked against the release's sums
+tenir onboard                                        # a kind cluster, a record behind the gate, an agent kept
 ```
 
-The [quickstart](docs/quickstart.md) walks through it on a kind cluster, step by step.
+The [quickstart](docs/quickstart.md) says what you need, what you will click and what you have at the end. [Onboarding by hand](docs/guides/onboarding-by-hand.md) takes each step yourself.
 
 ---
 
@@ -114,6 +111,7 @@ Rust is pinned in [`rust-toolchain.toml`](rust-toolchain.toml); `rustup` picks i
 
 | Command | What it does |
 | --- | --- |
+| `tenir onboard` | Takes a machine with Docker and a signed-in `gh` to a task that Tenir keeps on a kind cluster; `tenir onboard discover` first, which only reads. |
 | `tenir preflight` | Reads what a cluster offers and judges it against what every pack needs. |
 | `tenir init` | Writes the starting files of a record repository: the charter, the gate's workflow, code owners. |
 | `tenir install` | Prints the manifests that start Tenir on a cluster. |
@@ -132,7 +130,7 @@ The [CLI reference](docs/reference/cli.md) has every command and flag.
 Tenir is **alpha**. What is proven, and where:
 
 - **Tested on kind,** by an end-to-end suite of 18 scenarios: building the platform from empty and adopting an existing install, keeping tasks, faults and conflicts, upgrades with undo, holding, removing Tenir, and rebuilding the platform from the record alone. All of them passed in one run on release 0.5.0, on a fresh cluster.
-- **The keeper inside the cluster,** as `tenir install` deploys it, has built the platform and kept a task once. That was the [quickstart](docs/quickstart.md) on kind with release 0.6.0, its record on GitHub behind the gate (`suite/gate/build.sh`). The suite's scenarios run the keeper in the suite's own process.
+- **The keeper inside the cluster,** as `tenir install` deploys it, has built the platform and kept a task once. That was the quickstart of the time, now [onboarding by hand](docs/guides/onboarding-by-hand.md), on kind with release 0.6.0, its record on GitHub behind the gate (`suite/gate/build.sh`). The suite's scenarios run the keeper in the suite's own process.
 - **The gate on GitHub:** every case of the gate's fixtures ran as a pull request on a record repository with the ruleset, the protected environment and both apps, with release 0.6.0 (`suite/gate/run.sh`). All but two were judged as expected. One fails closed, because the images it places are made up and the gate reads each one from the registry. The other needs three people. GitHub or the gate refused each of the seven ways around it that were tried.
 - **Not yet:** a production cluster beyond kind, long-running agents as services, and drafting against real models (the suite uses a stand-in).
 
@@ -141,7 +139,7 @@ The [roadmap](ROADMAP.md) says what comes next, and the [security model](docs/se
 ## 📚 Documentation
 
 - [Quickstart](docs/quickstart.md) · [Concepts](docs/concepts.md) · [Architecture](docs/architecture.md) · [Security model](docs/security-model.md)
-- Guides: [setting up the gate](docs/guides/gate-setup.md) · [upgrading](docs/guides/upgrading.md) · [uninstalling](docs/guides/uninstalling.md)
+- Guides: [onboarding by hand](docs/guides/onboarding-by-hand.md) · [setting up the gate](docs/guides/gate-setup.md) · [upgrading](docs/guides/upgrading.md) · [uninstalling](docs/guides/uninstalling.md)
 - Reference: [CLI](docs/reference/cli.md) · [the record](docs/reference/record.md) · [packs](docs/reference/packs.md)
 - [Design decisions](docs/adr/README.md)
 

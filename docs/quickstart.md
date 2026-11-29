@@ -1,249 +1,73 @@
 # Quickstart
 
-This page takes you from an empty kind cluster on your own machine to an agent that Tenir runs and keeps: a task in a gVisor sandbox, with its scenario proven. It is for someone trying Tenir for the first time, and it explains each step as it goes; the [concepts](concepts.md) page has the words in one place.
+This page takes you from a machine with Docker to an agent that Tenir runs and keeps, on a kind cluster of your own. One line installs `tenir`, and `tenir onboard` does the rest, with you or with your coding agent: you run two commands, answer its questions, and click four pages on GitHub. It is for someone trying Tenir for the first time; the [concepts](concepts.md) page has the words in one place.
 
-> **Before you start.** This page has been run from start to finish once, with release 0.6.0, the keeper inside the cluster and the gate on a self-hosted runner (step 5); `suite/gate/build.sh` runs it. Tenir's own suite runs every stage of it on a kind cluster too, with the keeper in the suite's own process. [What this quickstart does not show](#what-this-quickstart-does-not-show) lists the other gaps.
+What `tenir onboard` does at each step, and how to do that step yourself, is [onboarding by hand](guides/onboarding-by-hand.md).
 
 ## What you need
 
-| What | Version | Why |
-| --- | --- | --- |
-| Docker | Any recent release, with about 8 GiB of memory given to it | Runs the kind node and the local registry |
-| A Linux kernel in Docker's VM or host | 6.7 or newer, or 6.6.23 or newer in the 6.6 series | Agent Substrate's image cache needs overlayfs's `lowerdir+` option. `docker run --rm alpine uname -r` shows it. |
-| Memory pressure counters (PSI) in that kernel | On | Without them, Tenir does not learn that a run was killed for memory. `docker run --rm alpine cat /proc/pressure/memory` shows them, or says there is no such file. Rancher Desktop's VM has them off; a kernel that has them built in turns them on with `psi=1` on its command line. |
-| A machine | amd64 or arm64 | The packs' images exist for these two |
-| Go | 1.27 | Agent Substrate's kind script builds kind v0.33.0 with `go tool` |
-| git, kubectl | kubectl for Kubernetes 1.36 or 1.37 | Agent Substrate v1.0.0 supports these two releases |
-| Rust | 1.100.0; `rustup` installs it from `rust-toolchain.toml` | Builds `tenir`, until there is a release |
-| [`gh`](https://cli.github.com/), `jq` | | Creating the record repository and setting up the gate |
-| A GitHub organisation or account | GitHub Team for an organisation, or Pro for a personal account, to use environments and rulesets on a private repository | The record repository and the two GitHub apps |
-
-About memory and CPU: with Agent Substrate and AX on one kind node, Tenir measured 3.0 to 3.2 GiB of memory in use, and requests of 1.8 CPUs and 2.6 GiB. They were taken with Docker given 12 CPUs and 7.75 GiB, and leave out Argo CD, the keeper and the runs. With the charter below, the worker pool adds three workers of 750m CPU and 768 MiB each. Those requests alone come to more than 4 CPUs, before Argo CD and Kubernetes' own pods, so a Docker with 4 CPUs cannot hold the pool. Give it more. The [measurements of the upstream projects](reference/upstream.md#resources-on-one-kind-node) have the details, including Docker's disk: 18 GB, of which 10 GB were build images that this page does not make.
-
-The examples use these names; replace them with yours:
-
-| Name | Stands for |
+| What | Why |
 | --- | --- |
-| `acme/record` | Your record repository on GitHub |
-| `lab` | The cluster, in the record and in kind; its kubectl context is `kind-lab` |
-| `avery` | Your GitHub login, as ops |
-| `alice`, `bob` | The GitHub logins of team `growth`. One person may be both ops and in a team: to follow this page alone, use your own login for `avery` and write `growth: [<your login>]`. |
+| A Mac on arm64, or Linux on amd64 or arm64 | Tenir's releases are built for these three |
+| Docker, with about 8 GiB of memory and 6 CPUs given to it | Runs the kind cluster, its registry and the gate's runner. The platform's requests alone come to more than 4 CPUs. |
+| A Linux kernel 6.7 or newer, or 6.6.23 or newer in the 6.6 series, in Docker's VM or host | Agent Substrate's image cache needs overlayfs's `lowerdir+` option |
+| [`gh`](https://cli.github.com/), signed in, with the scopes `repo`, `read:org` and `workflow` | Creates the record repository and its gate, as you. `gh auth login` gives the first two, and `gh auth refresh -h github.com -s workflow` adds the third. |
+| A GitHub account on Pro, or an organisation on Team | Rulesets and environments on a private repository |
 
-Every `kubectl` command names its context, so nothing reaches another cluster by mistake. Step 1 makes a working directory; run the commands there, unless a step changes into another one.
+`tenir onboard discover`, in step 2, checks each of these and says what to change. It does not need the kernel's memory pressure counters (PSI), but without them Tenir does not learn that a run was killed for memory. Rancher Desktop's VM has them off; [onboarding by hand](guides/onboarding-by-hand.md#what-you-need) says how to see them.
 
-## 1. Get Tenir
+Nothing else: `tenir onboard` uses your `kind` from v0.33.0 on, or fetches that release itself and checks its sum, and needs no Go, Rust, `kubectl`, `crane` or `jq`.
 
-Build the `tenir` binary from source:
-
-```bash
-mkdir tenir-quickstart && cd tenir-quickstart
-git clone https://github.com/tenir-dev/tenir.git
-(cd tenir && cargo build --release -p tenir)
-export PATH="$PWD/tenir/target/release:$PATH"
-tenir --version
-```
-
-Once a release is published, its page carries the binary for Linux on amd64 and arm64 and for macOS on arm64, and you can use that instead.
-
-## 2. Create the cluster
-
-Agent Substrate needs Kubernetes features that a plain `kind create cluster` leaves off: `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest`, with the `certificates.k8s.io/v1beta1` API. Agent Substrate's own script turns them on, and also starts a local registry, `kind-registry`, that the nodes pull from at `localhost:5001` without signing in. Use the script from the release that Tenir pins:
+## 1. Install Tenir
 
 ```bash
-git clone --depth 1 --branch v1.0.0 https://github.com/agent-substrate/substrate.git
-(cd substrate && KIND_CLUSTER_NAME=lab hack/create-kind-cluster.sh)
-kubectl --context kind-lab get nodes
+curl -fsSL https://dl.tenir.dev/install.sh | bash
 ```
 
-The script deletes a kind cluster called `lab` first, if there is one.
+It downloads the newest release's archive for this machine, checks it against the release's `SHA256SUMS`, and installs `tenir` into `/usr/local/bin` when you may write there, or into `~/.local/bin`. It needs no GitHub sign-in, and asks nothing. It ends by naming the next command, and says so when the folder it chose is not on your `PATH`.
 
-## 3. Check the cluster
-
-`tenir preflight` reads what the cluster offers and judges it against what every pack in this release needs. It only reads. `--registry` names the registry path that will hold the images Tenir runs; on kind, it has to be one that a worker can read without signing in, which the kind registry is.
+## 2. See what onboarding will do
 
 ```bash
-tenir preflight --context kind-lab --registry localhost:5001/acme
-tenir preflight --context kind-lab --registry localhost:5001/acme --json > preflight.json
+tenir onboard discover
 ```
 
-Each requirement is `met`, `not met` or `unknown`, with where upstream states it. `agent-substrate/trust-bundle-projection` is `unknown`, because the API does not show feature gates; the script turned it on. `worker-pool/memory-pressure` is `unknown` too, because the API does not show whether the nodes' kernels count memory pressure: the table at the top says how to see it. Anything `not met` makes `tenir preflight` exit with status 1: fix it before you go on. The report also says that no GitOps engine was found, so Tenir will install Argo CD.
+It reads the machine, GitHub, the cluster and the registry, and changes nothing. It prints what it found, then the plan to "kept": each step, and whether `tenir` does it, it is a page for you to click, or it is a choice made for you that a flag changes, such as `--owner` for the record's owner and `--cluster` for the cluster's name. A finding that is missing says how to fix it.
 
-Tenir installs gVisor, Agent Substrate and AX itself; do not install them by hand.
-
-## 4. Write the record
-
-The record is a Git repository that holds everything Tenir knows and everything it has done. Create it, private, and write its starting files. `--ops` names someone in the ops crew; repeat it for each.
+## 3. Onboard
 
 ```bash
-gh repo create acme/record --private --clone
-cd record
-tenir init --cluster lab --ops avery --from-preflight ../preflight.json
+tenir onboard
 ```
 
-`tenir init` writes the charter `charter/lab.yaml`, the gate's workflow, `CODEOWNERS` and a `README.md`. From the preflight report, the charter's `mustReuse` names the registry: `mustReuse: { registry: localhost:5001/acme }`.
+It runs the plan's steps in order. Before its first change on each side it asks once: before it creates the kind cluster and its registry in Docker, and before it creates the record repository on GitHub. Later it asks twice more, in your name as ops: to approve the platform's first build, and to approve the sample task's placement, the two pull requests that the charter asks ops about. `--yes` answers the first two questions beforehand, and `--approve build,placement` the last two.
 
-The charter says what may run on the cluster, each team's share, and what Tenir may do alone, must ask about, or must never do. Read it, then give it a team and the team a share. Edit `charter/lab.yaml` so that `people` and `allocations` read:
+If a step stops, it says why. Run `tenir onboard` again once that is fixed: it goes on from the step after the last one done.
 
-```yaml
-people:
-  ops: [avery]
-  teams:
-    growth: [alice, bob]
-```
+### Or let your coding agent do it
 
-```yaml
-allocations:
-  growth: { cpu: "1", memory: 1Gi, atOnce: 1 }
-  draft: { cpu: 500m, memory: 512Mi, atOnce: 1, expiresAfter: 72h }
-```
+Give your coding agent the line of step 1, then this: "Run `tenir onboard discover` and show me its plan. Then run `tenir onboard`. When it stops on a question, ask me, and pass `--yes` or `--approve` only on my word. Tell me when a page on GitHub is mine to click."
 
-The `draft` allocation is what a new workload runs with before Tenir has measured it. The smaller one here keeps the worker pool within a laptop's Docker. Then commit and push:
+When an agent runs it, `tenir onboard` asks nothing at a prompt: it stops with exit status 2, and says what it waits for and the command that gives it.
 
-```bash
-git add -A && git commit -m "The charter of lab" && git push origin HEAD:main
-cd ..
-```
+## What you will click
 
-[The record repository](reference/record.md) describes every file and field.
+`tenir onboard` starts a page on this machine, prints its address and opens it in your browser. From there, GitHub's pages take you through four clicks, one on each page:
 
-## 5. Set up the gate
+1. Create the app `tenir-verify-<owner>`, the gate's identity.
+2. Install it on the record repository alone.
+3. Create Tenir's own app, `tenir-<owner>`.
+4. Install and authorise it on the record repository alone. The same click signs you in to Tenir.
 
-Every change to the record is a pull request, and the gate, the check `tenir/verify`, judges each one against the charter. Follow [Setting up the gate on GitHub](guides/gate-setup.md) from its step 2; step 1 is done. When you finish, you have:
+You copy nothing. Each app's ID, key and secrets come back from GitHub to `tenir onboard`, which keeps them in files that you alone can read and puts each where it belongs: the gate's key in the record's protected environment, and Tenir's key on the cluster.
 
-- the `tenir-verify` app installed on `acme/record`, with its key in the environment `tenir-verify` and its IDs in the repository's variables;
-- the `tenir` app installed on `acme/record`, with its device flow on, and its App ID, Client ID, installation ID and private key file at hand;
-- Tenir's bot named in the charter, if your `tenir` app's slug is not `tenir`;
-- the ruleset `tenir-gate`, and a test pull request that showed the check comes from your `tenir-verify` app.
+## What you have at the end
 
-On kind, the gate must also reach the kind registry. It checks every image that a pull request places, in the charter's registry. `localhost:5001` is on your machine, and GitHub's own runners cannot reach it, so they fail the workload's placement closed: its check says that the image "cannot be checked". So run the gate's job on a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners) on this machine, added to `acme/record` alone:
-
-- In `.github/workflows/tenir-verify.yml`, set `runs-on: self-hosted`, and add `--network host` to the `docker run` that runs `verify`, so that the gate's container reaches the registry. Only ops change the gate, so the gate waits for an approval from ops on this pull request.
-- On macOS, start the runner with a `DOCKER_CONFIG` of its own that already holds an entry, and with `GIT_CONFIG_NOSYSTEM=1`. Otherwise its first `docker login` and `git fetch` wait on the keychain.
-
-A registry that GitHub's runners can read needs neither.
-
-## 6. Copy the images
-
-Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. `tenir copy-images` copies every image this release runs into the kind registry: Tenir's own image, then each image the packs pin, each under its digest. It uses your Docker credentials for each registry, as `docker pull` does, and when a registry refuses an image for want of them, it names the `docker login` to run. Running it again copies nothing, so the second line below only reads where Tenir's own image went:
-
-```bash
-tenir copy-images --to localhost:5001/acme
-TENIR_IMAGE=$(tenir copy-images --to localhost:5001/acme --json | jq -r .tenirImage)
-echo "$TENIR_IMAGE"
-```
-
-## 7. Install Tenir on the cluster
-
-`tenir install` makes the bootstrap manifests: Argo CD, because the cluster has no GitOps engine, the keeper, and placeholders for the Secrets it expects. They are the only objects you apply by hand, and with `--apply` Tenir applies them for you, with your kubeconfig's credentials for the context you name: server-side, as Argo CD's manifests need, namespaces and Argo CD's resource definitions first, and the rest once the definitions are established. Without `--apply`, it prints them instead.
-
-On kind, the keeper also needs the kind cluster's name, for Agent Substrate's installer, and the address at which pods reach the kind registry, which the cluster's nodes and the keeper know by different names. `--image` gives it its own image from the kind registry, which the nodes pull without signing in:
-
-```bash
-tenir install --cluster lab --repository https://github.com/acme/record.git \
-  --kind-cluster lab --registry-endpoint localhost:5001=http://kind-registry:5000 \
-  --image "$TENIR_IMAGE" --apply --context kind-lab
-```
-
-Now replace the two placeholder Secrets on the cluster with the real ones. The keeper signs in to GitHub as the `tenir` app; Argo CD reads the record through the same app. Never put these values in the record repository.
-
-```bash
-APP_ID='<the tenir app ID>'
-INSTALLATION_ID='<its installation ID>'
-KEY='<the path of its private key file>'
-VERIFY_APP_ID=$(gh variable get TENIR_VERIFY_APP_ID --repo acme/record)
-
-kubectl --context kind-lab -n tenir-system delete secret tenir-github-app
-kubectl --context kind-lab -n tenir-system create secret generic tenir-github-app \
-  --from-literal=app-id="$APP_ID" \
-  --from-literal=installation-id="$INSTALLATION_ID" \
-  --from-file=private-key.pem="$KEY" \
-  --from-literal=verify-app-id="$VERIFY_APP_ID"
-
-kubectl --context kind-lab -n argocd delete secret tenir-record-repository
-kubectl --context kind-lab -n argocd create secret generic tenir-record-repository \
-  --from-literal=type=git \
-  --from-literal=url=https://github.com/acme/record.git \
-  --from-literal=githubAppID="$APP_ID" \
-  --from-literal=githubAppInstallationID="$INSTALLATION_ID" \
-  --from-file=githubAppPrivateKey="$KEY"
-kubectl --context kind-lab -n argocd label secret tenir-record-repository \
-  argocd.argoproj.io/secret-type=repository
-```
-
-The keeper also expects the Secret `tenir-registry-push`, the credential its wrap Jobs push to the charter's registry with. The kind registry needs none, so it holds an empty one:
-
-```bash
-kubectl --context kind-lab -n tenir-system create secret generic tenir-registry-push \
-  --type=kubernetes.io/dockerconfigjson --from-literal=.dockerconfigjson='{"auths":{}}'
-```
-
-`tenir install --apply` leaves a Secret that is on the cluster already as it is, so running it again does not put the placeholders back. Start the keeper again so that it reads its credentials, and wait for it:
-
-```bash
-kubectl --context kind-lab -n tenir-system rollout restart deployment/tenir-keeper
-kubectl --context kind-lab -n tenir-system rollout status deployment/tenir-keeper --timeout=5m
-```
-
-## 8. Sign in
-
-People act as themselves, through the `tenir` app's device flow. What you may do comes from the charter's `people`.
-
-```bash
-export TENIR_GITHUB_CLIENT_ID='<the tenir app Client ID>'
-export TENIR_RECORD_REPOSITORY=acme/record
-tenir login
-tenir whoami
-```
-
-`tenir login` prints a page and a code; open the page, enter the code and approve. The sign-in stays in `~/.config/tenir/login.json`, readable by you alone.
-
-## 9. Declare a task
-
-Tenir's repository holds a sample agent with no model: it reads its goal, writes a result and exits. Its image carries labels that propose one scenario and how many of its runs must pass. Build it and push it to the kind registry:
-
-```bash
-docker build -t localhost:5001/acme/echo:1.0 tenir/fixtures/agents/echo
-docker push localhost:5001/acme/echo:1.0
-```
-
-Declare the image as team `growth`'s workload. `tenir declare` opens a pull request in your name, from the branch `declare/growth/echo`, that adds `workloads/growth/echo/workload.yaml`:
-
-```bash
-tenir declare localhost:5001/acme/echo:1.0 --team growth
-```
-
-The keeper picks the declaration up, drafts the rest of the file, and posts it in a comment on the pull request, its card: the image pinned by digest, a finish time, an allocation, and the scenario the image's labels propose. On a cluster that has no platform yet, there is nowhere to try the image, so the draft rests on reading it alone, and the allocation is the charter's `draft` one. Tenir pushes nothing onto your pull request. Read the draft in the card, under its drafted files; if you want something else, change the file in the pull request yourself.
-
-## 10. Accept it
-
-```bash
-export TENIR_VERIFY_APP_ID=$(gh variable get TENIR_VERIFY_APP_ID --repo acme/record)
-tenir accept growth/echo
-```
-
-`tenir accept` commits Tenir's draft from the card to the declaration's pull request in your name, approves it, and merges it once the gate has passed on it. It commits only what the pull request does not have yet: a file you changed after the card stays as you left it. The commit starts the gate again, and `tenir accept` waits for its verdict on the new head, usually under a minute, then merges. If the gate fails the pull request, `tenir accept` prints the gate's report and exits with status 1, and the pull request stays open. It needs the `tenir-verify` app's ID to read the gate's check; the variable above gives it.
-
-## 11. Approve the platform build
-
-The first accepted workload that needs a platform starts its build. The cluster holds nothing yet but what `tenir install` applied, so the keeper builds the whole platform in one pull request, "Build the platform on lab: 9 steps of 5 components": Argo CD, whose objects `tenir install` applied already, then Agent Substrate, Tenir itself as a component of the platform, the worker pool and AX. It lists each step in order with what it applies and its checks, the rights each component brings, and what the platform costs. Once it merges, Argo CD applies the steps in order, and the keeper checks each in turn once Argo CD has applied it. A second pull request then records every step's evidence in the changelog and ends the build. If a step fails, that pull request undoes the build instead, and a decision asks you whether to try again. Then the keeper places the workload, which brings team `growth`'s namespace, in a pull request of its own.
-
-The charter that `tenir init` wrote asks ops about installs, reach and new teams, so the build and the placement wait for you. The gate judges each of the build's steps by its own class, and one approval covers them all. Watch them in a second terminal, through a port-forward to the keeper:
-
-```bash
-kubectl --context kind-lab -n tenir-system port-forward svc/tenir-keeper 8080:8080
-```
-
-```bash
-tenir status
-```
-
-For each pull request that waits for ops, read it and approve it on GitHub as `avery`. An approval starts no run of the gate, so on its next tick the keeper asks the gate to judge the pull request again, and on a later one merges it once the gate has passed.
-
-If the check on `Place growth/echo on lab` says that its image cannot be checked, the gate cannot reach the registry: see step 5.
-
-## 12. Kept
-
-Once the workload is placed, the keeper wraps its image with AX's runner, runs its scenario as many times as its pass rule says, and records the evidence. When the scenario passes, the workload is kept.
+- A private record repository on GitHub, `<owner>/tenir-record` unless you named another with `--repository`. It holds the charter, the platform and every step's evidence, behind the gate: the two apps, the environment `tenir-verify` and the ruleset `tenir-gate`.
+- A kind cluster, `tenir` unless you named another with `--cluster`, with its own registry. On it are Argo CD and the keeper, which `tenir onboard` installed, and Agent Substrate, Tenir as a component of the platform, the worker pool and AX, which the keeper built in a pull request that the gate judged and you approved.
+- The sample task `echo`, declared for the team `growth`, placed and kept: its scenario proven, with the evidence in the record's changelog.
+- `tenir` working from any new shell, with nothing to export: onboarding keeps the record's name, the apps' IDs and the keeper's address beside your sign-in.
+- The gate's runner, a container on this machine. The [security model](security-model.md#the-gates-runner-on-kind) says what it holds.
 
 ```bash
 tenir status growth/echo
@@ -253,31 +77,12 @@ tenir runs growth/echo
 
 `tenir status growth/echo` shows the workload's card: what Tenir keeps true and what the workload may use. `tenir run` starts a run now, and `tenir runs` lists the recent ones with their exit codes.
 
-From then on, Tenir keeps it. When a promise stops holding, Tenir says why on the workload's card, repairs what the charter lets it repair alone, and opens a decision for the crew that owns the rest. `tenir status` lists open decisions; `tenir decide <id> <option>` answers one. A decision about a refused host needs no answer once a later run is not refused, for instance after ops add the host to the reach: Tenir withdraws it, and says why.
-
-## Clean up
-
-```bash
-(cd substrate && hack/kind.sh delete cluster --name lab)
-```
-
-The registry container `kind-registry` stays, because other kind clusters may share it. Remove it with `docker rm -f kind-registry` if nothing else uses it. The record repository and the two GitHub apps stay on GitHub until you delete them. To take Tenir off a cluster you keep, see [Uninstalling](guides/uninstalling.md).
-
-## What this quickstart does not show
-
-What this page leaves out:
-
-- **A real cluster.** One kind node, on one architecture, with an open local registry and Agent Substrate's own snapshot store. A cluster with private registries, GCS snapshot storage or more than one node is not shown. Snapshot storage on S3 is not supported yet.
-- **A model.** The keeper that this page installs is not started with `--engine-model-secret`, so it runs no engine: it drafts from what it measures and from the image's labels, and explains nothing in words of its own.
-- **Notifications.** The charter's `notify` sends decisions to webhooks; this page sets none.
-- **Reach and credentials.** The sample agent reaches nothing. A workload that calls a model or an API needs the charter's `reach` and `credentials`, and ops to approve them.
-- **An existing GitOps engine.** This page lets Tenir install Argo CD. On a cluster that has Argo CD already, `tenir install --gitops argo-cd` leaves it as it is. Flux is not supported yet.
-- **Upgrades.** See [Upgrading](guides/upgrading.md).
+`tenir onboard down` takes down what onboarding made on this machine: the kind cluster, its registry and network, and the gate's runner. The record repository and the two apps stay on GitHub until you delete them.
 
 ## Next
 
+- [Onboarding by hand](guides/onboarding-by-hand.md): each step that `tenir onboard` takes, done yourself, and [what it does not show](guides/onboarding-by-hand.md#what-this-page-does-not-show): a real cluster, a model, notifications, reach and credentials.
 - [Concepts](concepts.md) and [architecture](architecture.md): what you just set up, and how a change flows through it.
 - [Security model](security-model.md): who may do what, and what Tenir does not protect against.
-- [The `tenir` command line](reference/cli.md): every command.
-- [Tenir in Slack](guides/slack.md): Tenir in your team's channels, where people ask it and it tells them when something breaks.
-- [Tenir's console](guides/console.md): pages where everyone who can read the record sees what Tenir keeps, asks it, and starts runs.
+- [The `tenir` command line](reference/cli.md#tenir-onboard): every command, and every flag of `tenir onboard`.
+- [Tenir in Slack](guides/slack.md) and [Tenir's console](guides/console.md): Tenir in your team's channels, and pages where everyone who can read the record sees what Tenir keeps.

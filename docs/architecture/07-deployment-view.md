@@ -1,6 +1,6 @@
 # 7. Deployment view
 
-This page says where each of Tenir's parts runs: on a person's machine, on GitHub, and in which namespace of the cluster. It is for operators installing Tenir, and for anyone reviewing what it puts on a cluster. The [quickstart](../quickstart.md) installs all of it on a kind cluster, step by step.
+This page says where each of Tenir's parts runs: on a person's machine, on GitHub, and in which namespace of the cluster. It is for operators installing Tenir, and for anyone reviewing what it puts on a cluster. The [quickstart](../quickstart.md) installs all of it on a kind cluster with `tenir onboard`, and [onboarding by hand](../guides/onboarding-by-hand.md) does it step by step.
 
 ## Level 1: from a person's machine to the cluster
 

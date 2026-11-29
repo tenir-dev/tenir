@@ -2,6 +2,8 @@
 
 This guide sets up the gate on a record repository of your own on GitHub: the two GitHub apps, where each key and variable goes, the protected environment, the ruleset, and naming Tenir's bot in the charter. It is for ops, before Tenir is installed on a cluster. The examples use `acme/record` as the record repository; replace it with yours.
 
+On a kind cluster, [`tenir onboard`](../quickstart.md) does every step of this guide but the four pages that make and install the two apps, which you click. This guide does them by hand, as for a cluster that is not kind.
+
 ## What the gate promises
 
 A pull request on the record repository merges only when the check `tenir/verify` has passed on it, and only the `tenir-verify` GitHub app can post that check. The check runs [`tenir verify`](../reference/cli.md#tenir-verify), which judges the change against the charter of the base revision and names who still has to approve it.
@@ -22,7 +24,7 @@ The keeper never holds the `tenir-verify` key, so a keeper that is wrong or take
 - The [`gh` CLI](https://cli.github.com/), signed in as an owner of the organisation (or the account) that owns the record repository, and `jq`.
 - A browser. GitHub has no API for two steps: registering an app, and installing it.
 - On a private repository, environments and rulesets need GitHub Pro on a personal account, or GitHub Team on an organisation.
-- `tenir`, for the record's starting files. See the [quickstart](../quickstart.md#1-get-tenir).
+- `tenir`, for the record's starting files: the [quickstart](../quickstart.md#1-install-tenir)'s line installs it.
 
 ## What goes where
 
@@ -36,7 +38,7 @@ The keeper never holds the `tenir-verify` key, so a keeper that is wrong or take
 | `tenir-record-repository`: `githubAppID`, `githubAppInstallationID`, `githubAppPrivateKey` | Kubernetes Secret | Namespace `argocd` on the cluster | Argo CD, to read the record |
 | The `tenir` app's Client ID | Environment variable `TENIR_GITHUB_CLIENT_ID` | The machine of each person who uses the CLI | `tenir login`. It is not secret. |
 
-The two Kubernetes Secrets are created when you [install Tenir](../quickstart.md#7-install-tenir-on-the-cluster). This guide gets you the values.
+The two Kubernetes Secrets are created when you [install Tenir](onboarding-by-hand.md#7-install-tenir-on-the-cluster). This guide gets you the values.
 
 ## 0. Before you start
 
@@ -47,7 +49,7 @@ REPO=acme/record      # the record repository
 
 ## 1. The record repository
 
-Skip this step if the record repository exists and holds the starting files. Otherwise create it and write them. `--ops` names someone in the ops crew; repeat it for each. The [quickstart](../quickstart.md#4-write-the-record) does the same with what `tenir preflight` found on the cluster.
+Skip this step if the record repository exists and holds the starting files. Otherwise create it and write them. `--ops` names someone in the ops crew; repeat it for each. [Onboarding by hand](onboarding-by-hand.md#4-write-the-record) does the same with what `tenir preflight` found on the cluster.
 
 ```bash
 gh repo create "$REPO" --private
