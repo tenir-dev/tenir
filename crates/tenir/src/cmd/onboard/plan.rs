@@ -117,6 +117,7 @@ impl StepId {
                     | Self::RulesetCheck
                     | Self::Runner
                     | Self::Gate
+                    | Self::Images
                     | Self::Context
                     | Self::Sample
                     | Self::Build
@@ -203,6 +204,8 @@ pub struct Chosen {
     pub docker: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    /// The repository Tenir's own image is pulled from.
+    pub image_repository: String,
 }
 
 impl Chosen {
@@ -497,6 +500,7 @@ pub(crate) mod tests {
             team: DEFAULT_TEAM.into(),
             docker: None,
             registry: None,
+            image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
         }
     }
 
@@ -567,8 +571,7 @@ pub(crate) mod tests {
             assert!(step.waits_on.is_empty(), "{step:?}");
             assert_eq!(
                 step.built,
-                matches!(step.by, By::Choose | By::Click)
-                    || !matches!(step.id, StepId::Images | StepId::Install),
+                matches!(step.by, By::Choose | By::Click) || step.id != StepId::Install,
                 "{step:?}"
             );
         }

@@ -271,6 +271,7 @@ impl Steps for Release<'_> {
             }
             StepId::Runner => return self.runner(state).await,
             StepId::Gate => return self.gate(state).await,
+            StepId::Images => return self.images(state).await,
             StepId::Context => return self.context(state),
             StepId::Sample => return self.sample(state).await,
             StepId::Build | StepId::Placement | StepId::Kept => {
@@ -529,9 +530,12 @@ impl Release<'_> {
             anyhow::bail!("the record repository and the app tenir-verify are not made yet");
         };
         let github = super::gh::GitHub::from_gh(&self.env.api).await?;
+        let image_repository = &self.plan.chosen.image_repository;
+        state.chosen.image_repository = Some(image_repository.clone());
         let inputs = super::gate::Inputs {
             record: &record,
             verify: &verify,
+            image_repository,
             say: self.env.say,
         };
         match super::gate::make(&github, &inputs, &mut state.gate).await {
@@ -541,6 +545,28 @@ impl Release<'_> {
                 Err(e)
             }
         }
+    }
+
+    /// The release's images, copied into the cluster's registry, and Tenir's
+    /// own kept, pinned by digest, for the step `install`.
+    async fn images(&self, state: &mut State) -> anyhow::Result<Outcome> {
+        let Some(cluster) = state.kind.clone() else {
+            anyhow::bail!("the kind cluster is not made yet");
+        };
+        let repository = &self.plan.chosen.image_repository;
+        state.chosen.image_repository = Some(repository.clone());
+        let inputs = super::images::Inputs {
+            registry: &cluster.registry_path,
+            repository,
+            say: self.env.say,
+        };
+        Ok(match super::images::make(&inputs).await? {
+            super::images::Ended::Done { made, note } => {
+                state.images = Some(made);
+                Outcome::Done(Some(note))
+            }
+            super::images::Ended::Waits(why) => Outcome::Waits(why),
+        })
     }
 
     /// The context file beside the sign-in, from what the steps before made,
@@ -713,6 +739,7 @@ mod tests {
             team: plan::DEFAULT_TEAM.into(),
             docker: None,
             registry: None,
+            image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
         }
     }
 
