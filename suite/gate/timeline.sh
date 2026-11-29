@@ -10,8 +10,9 @@
 # ending it, the Application synced and healthy there, the keeper's `applied`
 # check, and the next pull request opened. Then the time from Tenir's first
 # platform pull request to the placement's, split into the waits between those
-# moments, and each run of the gate's workflow split into the runner starting,
-# the image's pull and the check itself.
+# moments, each pull request's once, so that the steps of a first build, which
+# share one pull request, count once; and each run of the gate's workflow split
+# into the runner starting, the image's pull and the check itself.
 #
 #   suite/gate/timeline.sh [first [last]]   the pull requests numbered first to
 #                                           last [every one]
@@ -365,12 +366,37 @@ def total(values):
 
 
 def covered(values, of):
-    """A sum, and how many of the steps it covers when it is not all of them."""
+    """A sum, and how many of the pull requests it covers when it is not all of them."""
     values = list(values)
     known = [v for v in values if v is not None]
     if not known:
         return "-"
-    return mmss(sum(known)) + ("" if len(known) == of else " (%d of %d steps)" % (len(known), of))
+    return mmss(sum(known)) + ("" if len(known) == of else " (%d of %d pull requests)" % (len(known), of))
+
+
+# A pull request that carries several steps, as a first build does, waits
+# once: its merge, Argo CD's first look at its commit and its first sync, the
+# last of its steps synced and healthy, and the last of their applied checks.
+def wait_of(group):
+    def first(key):
+        known = [s[key] for s in group if s[key] is not None]
+        return min(known) if known else None
+
+    def latest(key):
+        known = [s[key] for s in group if s[key] is not None]
+        return max(known) if known else None
+
+    last = max(group, key=lambda s: s["applied"] or s["pr"]["merged"])
+    return {"pr": group[0]["pr"], "seen": first("seen"), "began": first("began"), "synced": latest("synced"),
+            "healthy": latest("healthy"), "applied": latest("applied"), "next": last["next"]}
+
+
+waits = []
+for s in rows:
+    if not waits or waits[-1][0]["pr"]["number"] != s["pr"]["number"]:
+        waits.append([])
+    waits[-1].append(s)
+waits = [wait_of(group) for group in waits]
 
 
 start = rows[0]["pr"]["opened"]
@@ -378,22 +404,27 @@ place = next((p for p in prs if p["kind"] == "place" and p["opened"] >= start), 
 end = place["opened"] if place else rows[-1]["applied"]
 done = [p for p in prs if p["kind"] == "done" and start <= p["opened"] <= end]
 after = lambda p: next((q["opened"] for q in prs if q["opened"] > p["opened"]), None)
-n = len(rows)
+n, m = len(rows), len(waits)
 print("\nThe build, from Tenir's first platform pull request, #%d at %s, to %s: %s" % (
     rows[0]["pr"]["number"], clock(start), "the placement's, #%d at %s" % (place["number"], clock(end)) if place else "the last applied check, at " + clock(end), mmss(span(start, end))))
+def prs_(k):
+    return "%d pull request%s" % (k, "" if k == 1 else "s")
+
+
+over = "%d steps" % n if n == m else "%d steps in %s" % (n, prs_(m))
 summary = [
-    ["between a step's merge and its applied check passing, over %d steps" % n, total(span(s["pr"]["merged"], s["applied"]) for s in rows)],
-    ["  the merge to Argo CD seeing its commit", covered((span(s["pr"]["merged"], s["seen"]) for s in rows), n)],
-    ["  Argo CD seeing it to beginning its sync", covered((span(s["seen"], s["began"]) for s in rows), n)],
-    ["  the merge to Argo CD beginning its sync", covered((span(s["pr"]["merged"], s["began"]) for s in rows), n)],
-    ["  Argo CD's sync, begun to ended", covered((span(s["began"], s["synced"]) for s in rows), n)],
-    ["  the sync's end to synced and healthy", covered((span(s["synced"], s["healthy"]) for s in rows), n)],
-    ["  synced and healthy to the keeper's applied check", covered((span(s["healthy"], s["applied"]) for s in rows), n)],
-    ["inside those %d pull requests, from opened to merged" % n, total(span(s["pr"]["opened"], s["pr"]["merged"]) for s in rows)],
-    ["  opened to the check that passed", covered((span(s["pr"]["opened"], s["pr"]["passed"]) for s in rows), n)],
-    ["  the check that passed to the merge", covered((span(s["pr"]["passed"], s["pr"]["merged"]) for s in rows), n)],
-    ["the %d pull requests that only say a component is done, and the wait after each" % len(done), total(span(p["opened"], after(p)) for p in done)],
-    ["between a passed check and the next pull request", total(span(s["applied"], s["next"]["opened"] if s["next"] else None) for s in rows)],
+    ["between a merge and its steps' applied checks passing, over %s" % over, total(span(w["pr"]["merged"], w["applied"]) for w in waits)],
+    ["  the merge to Argo CD seeing its commit", covered((span(w["pr"]["merged"], w["seen"]) for w in waits), m)],
+    ["  Argo CD seeing it to beginning its sync", covered((span(w["seen"], w["began"]) for w in waits), m)],
+    ["  the merge to Argo CD beginning its sync", covered((span(w["pr"]["merged"], w["began"]) for w in waits), m)],
+    ["  Argo CD's sync, begun to ended", covered((span(w["began"], w["synced"]) for w in waits), m)],
+    ["  the sync's end to synced and healthy", covered((span(w["synced"], w["healthy"]) for w in waits), m)],
+    ["  synced and healthy to the keeper's applied check", covered((span(w["healthy"], w["applied"]) for w in waits), m)],
+    ["inside the %s, from opened to merged" % prs_(m), total(span(w["pr"]["opened"], w["pr"]["merged"]) for w in waits)],
+    ["  opened to the check that passed", covered((span(w["pr"]["opened"], w["pr"]["passed"]) for w in waits), m)],
+    ["  the check that passed to the merge", covered((span(w["pr"]["passed"], w["pr"]["merged"]) for w in waits), m)],
+    ["the %s that only %s a component is done, and the wait after each" % (prs_(len(done)), "says" if len(done) == 1 else "say"), total(span(p["opened"], after(p)) for p in done)],
+    ["between a passed check and the next pull request", total(span(w["applied"], w["next"]["opened"] if w["next"] else None) for w in waits)],
 ]
 table(["where", "time"], [[w, t if isinstance(t, str) else mmss(t)] for w, t in summary])
 

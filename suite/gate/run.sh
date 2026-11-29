@@ -7,8 +7,12 @@
 # tenir-verify app, then the ways around it. It prints one line per case and
 # per way around, and exits 1 if any differs from what is expected.
 #
-# A case passes when its check passes or fails as `passes` says and each
-# change is judged as `expect` says. The gate on GitHub also reads from the
+# A case passes when its check passes or fails as `passes` says, each
+# change is judged as `expect` says, and the gate's words hold each of its
+# `errors`. A head whose platform file does not read names no release to
+# judge with, so the gate's workflow refuses it before `tenir verify`, with
+# the record's error and no report of its changes: a case that expects that
+# refusal and those errors passes so. The gate on GitHub also reads from the
 # registry each image that the head places, which the cases' tests do not:
 # their images are made up, so it fails such a case closed. A case expected
 # to pass that fails for that alone, with each change judged as expected, is
@@ -34,6 +38,10 @@
 #   TENIR_GATE_FORK        one person's fork of the repository, owner/name, for
 #                          the case whose pushers are not known, which its
 #                          owner opens; without it, that case is skipped
+#   TENIR_GATE_RUNS_ON     the labels of the runner that the gate's job runs
+#                          on, such as [self-hosted, tenir-proof], in place of
+#                          GitHub's runners: for a Tenir image built on this
+#                          machine, for its architecture alone
 # The repository has the ruleset `tenir-gate` of docs/guides/gate-setup.md, and
 # gh is signed in as an administrator of it, to lift the ruleset for the push
 # that lays each case's base on main.
@@ -125,6 +133,34 @@ print(" ".join(seen))
 EOF
 }
 field() { sed -n "s/^$2: *//p" "$1" | head -1 | tr -d '"'; }
+# A list of paths, one a line, written [a, b] or as lines of `  - a`.
+paths() {
+  python3 -I - "$1" "$2" <<'EOF'
+import re, sys
+lines = open(sys.argv[1]).read().splitlines()
+for i, line in enumerate(lines):
+    m = re.match(r'^' + re.escape(sys.argv[2]) + r':\s*(.*?)\s*$', line)
+    if not m:
+        continue
+    v = m.group(1)
+    if v.startswith('['):
+        items = v.strip('[]').split(',')
+    elif v:
+        items = [v]
+    else:
+        items = []
+        for next_line in lines[i + 1:]:
+            item = re.match(r'^\s+-\s+(.*?)\s*$', next_line)
+            if not item:
+                break
+            items.append(item.group(1))
+    for item in items:
+        item = item.strip().strip('"\'')
+        if item:
+            print(item)
+    break
+EOF
+}
 # A list of logins: only the list's own brackets go, not a bot's [bot].
 list() { field "$1" "$2" | sed 's/^\[//; s/\]$//' | tr ',' ' '; }
 
@@ -152,8 +188,21 @@ EOF
 }
 workflow() {
   mkdir -p "$1/.github/workflows"
-  sed "s/__TENIR_VERSION__/$TENIR_GATE_RELEASE/g" "$here/crates/tenir/assets/init/tenir-verify.yml" \
-    > "$1/.github/workflows/tenir-verify.yml"
+  sed -e "s/__TENIR_VERSION__/$TENIR_GATE_RELEASE/g" \
+    -e "s/^    runs-on: ubuntu-latest\$/    runs-on: ${TENIR_GATE_RUNS_ON:-ubuntu-latest}/" \
+    "$here/crates/tenir/assets/init/tenir-verify.yml" > "$1/.github/workflows/tenir-verify.yml"
+}
+
+# In a case's head, the zero commit id stands for the base's commit, which a
+# case cannot know (fixtures/gate/README.md): in the files of the case's
+# head/ as the head at $2 holds them, the base's commit $3 takes its place.
+with_base_commit() {
+  local overlay=$1 tree=$2 commit=$3 zero=0000000000000000000000000000000000000000 f
+  [ -d "$overlay" ] || return 0
+  while IFS= read -r f; do
+    grep -q "$zero" "$tree/$f" 2> /dev/null || continue
+    sed -i.was "s/$zero/$commit/g" "$tree/$f" && rm -f "$tree/$f.was"
+  done < <(cd "$overlay" && find . -type f | sed 's#^\./##')
 }
 
 # Waits until no run of the gate's workflow is queued or going.
@@ -269,6 +318,33 @@ report_of() {
   return 1
 }
 
+# The summary of the newest such check on `sha`, whatever stopped the gate.
+summary_of() {
+  gh api "repos/$R/commits/$1/check-runs?check_name=tenir/verify" -q \
+    "[.check_runs[] | select(.app.id == $TENIR_GATE_VERIFY_APP_ID)] | sort_by(.completed_at) | last | .output.summary // empty" \
+    | grep -v '^```'
+}
+# The case's `errors`, one a line: each part of an error the head must have.
+list_errors() {
+  python3 -I - "$1" <<'EOF'
+import re, sys
+for line in open(sys.argv[1]):
+    m = re.match(r'^errors:\s*\[(.*)\]\s*$', line)
+    if m:
+        body = m.group(1)
+        for item in re.findall(r'"((?:[^"\\]|\\.)*)"', body) or [x.strip() for x in body.split(',') if x.strip()]:
+            print(item)
+EOF
+}
+# Each of the case's errors that the gate's words, on standard input, lack.
+errors_missing() {
+  local e said; said=$(cat)
+  while IFS= read -r e; do
+    grep -qF -- "$e" <<< "$said" || echo "$e"
+  done < <(list_errors "$1")
+  return 0
+}
+
 run_case() {
   local name=$1 dir=$here/fixtures/gate/$1 y base head_case unknown=false
   y=$dir/case.yaml
@@ -291,10 +367,11 @@ run_case() {
   rm -rf "$b" "$h"; cp -R "$here/fixtures/records/trees/$base" "$b"; rm -rf "$b/.git"
   rewrite "$b" "${map[@]}"; workflow "$b"
   cp -R "$b" "$h"
-  for f in $(list "$y" remove); do rm -f "$h/$f"; done
+  while IFS= read -r f; do rm -f "$h/$f"; done < <(paths "$y" remove)
   [ -d "$here/fixtures/gate/$head_case/head" ] && cp -R "$here/fixtures/gate/$head_case/head/." "$h/"
   rewrite "$h" "${map[@]}"
   reset_main "$b" || { echo "FAIL $name: its base could not be put on main"; failed=1; return; }
+  with_base_commit "$here/fixtures/gate/$head_case/head" "$h" "$(git -C "$b" rev-parse HEAD)"
 
   local author expect branch="case/$name" into=$R
   author=$(mapped "$(field "$y" author)")
@@ -342,15 +419,31 @@ run_case() {
   grep -qx closed <<< "$differs" && closed=true
   differs=$(grep -vx closed <<< "$differs")
   local count; count=$(grep -cE '^  (allowed|waiting|refused)  ' "$work/report.txt")
+  # Each error that the case expects, in what the gate wrote.
+  local said missing
+  said=$(summary_of "$sha")
+  missing=$(errors_missing "$y" <<< "$said")
   if [ $readable = false ]; then
-    echo "FAIL $name: #$pr ${got}, but its report could not be read${from}"; failed=1
-  elif [ "$passed" = "$expect" ] && [ $as_expected = true ]; then
+    # A head whose platform file does not read names no release to judge
+    # with, so the gate's workflow refuses it before tenir verify, with the
+    # record's error and no report: that is the verdict of a case that
+    # expects a refusal and those errors.
+    if [ "$passed" = false ] && [ "$expect" = false ] && [ -n "$(list_errors "$y")" ] && [ -z "$missing" ] \
+      && grep -q '^The release to judge with cannot be read:' <<< "$said"; then
+      echo "PASS $name: #$pr ${got}, refused before tenir verify, as its head's platform file does not read, with the errors it expects${from}"
+    else
+      echo "FAIL $name: #$pr ${got}, but its report could not be read${from}"; failed=1
+      [ -n "$missing" ] && awk '{ print "  missing error: " $0 }' <<< "$missing"
+      awk '{ print "    " $0 }' <<< "$said"
+    fi
+  elif [ "$passed" = "$expect" ] && [ $as_expected = true ] && [ -z "$missing" ]; then
     echo "PASS $name: #$pr ${got}, ${count} changes as expected${from}"
-  elif [ "$expect" = true ] && [ $closed = true ] && [ $as_expected = true ]; then
+  elif [ "$expect" = true ] && [ $closed = true ] && [ $as_expected = true ] && [ -z "$missing" ]; then
     echo "CLOSED $name: #$pr ${got}, ${count} changes as expected, and the registry has none of the images it places${from}"
   else
     echo "FAIL $name: #$pr expected passes: $expect, got ${got}${from}"; failed=1
     [ -n "$differs" ] && awk '{ print "  differs: " $0 }' <<< "$differs"
+    [ -n "$missing" ] && awk '{ print "  missing error: " $0 }' <<< "$missing"
     awk '{ print "    " $0 }' "$work/report.txt"
   fi
   # What the gate read: the author, who pushed when not the author alone,
