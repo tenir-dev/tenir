@@ -74,3 +74,53 @@ docker run -d --rm --name tenir-s3 -p 127.0.0.1:9000:9000 -e RUSTFS_ACCESS_KEY=t
 AWS_ENDPOINT_URL=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=tenir-test AWS_SECRET_ACCESS_KEY=tenir-test-only \
   scripts/install-test/publish-check.sh /tmp/rel/0.6.2 /tmp/rel/0.6.1
 ```
+
+## The onboarding test
+
+`suite/onboard.sh` does what a new person does, with nobody at the keyboard. On this machine, made fresh for the run, the install line installs a release, then `tenir onboard --yes --approve build,placement` runs until Tenir keeps the sample task. Fresh means that the run has its own install folder, Tenir's folder and kubeconfig, and a PATH that holds Docker, `gh` and the system's own folders alone. So `tenir onboard` finds none of this machine's kind, kubectl, crane or Go. Docker and `gh` are signed in as they are on the machine.
+
+The two GitHub apps and the record repository are made once, beforehand, in a seed:
+
+```bash
+TENIR_ONBOARD_RECORD=<owner>/<name> suite/onboard.sh seed
+```
+
+`seed` runs `tenir onboard --until gate`, which asks before its first change on each side and opens GitHub's four pages for you to click. Then it runs `tenir onboard down --yes`, which takes the cluster away and keeps the apps and the record. The seed holds the apps' keys, so it is readable by you alone. Each run starts from a copy of the seed. It puts the record's `main` back where the seed left it, as the gate's proof does with its cases: the ruleset `tenir-gate` is lifted, `main` is moved, and the ruleset is turned on again. It closes, renames and deletes nothing, since the keeper never opens again a pull request that a person closed.
+
+```bash
+suite/onboard.sh                                  # the newest release, from dl.tenir.dev
+TENIR_ONBOARD_VERSION=0.7.0 suite/onboard.sh      # one release
+TENIR_ONBOARD_RELEASE_DIR=dist suite/onboard.sh   # the archives and SHA256SUMS in dist, served on 127.0.0.1
+```
+
+A build of your own goes in such a folder under the version it prints, such as:
+
+```bash
+mkdir -p dist && tar -C target/release -czf dist/tenir-0.6.2-darwin-arm64.tar.gz tenir
+(cd dist && shasum -a 256 tenir-0.6.2-darwin-arm64.tar.gz > SHA256SUMS)
+```
+
+A run takes over an hour. It shows what `tenir onboard` prints, then a summary:
+
+- the commands typed;
+- how long Tenir took to open its first pull request, and to keep the task;
+- what the fresh PATH held besides Docker and `gh`.
+
+Its logs pass through the secret filter. It exits with 0 once the task is kept, with 1 when it is not, and with 2 when it could not start, before it changed anything. On a Mac, the run's folder must be under your home, where Docker's VM can mount the gate's runner's folder: the default, `~/.cache/tenir-onboard-test`, is. A release's acceptance run ends with this test.
+
+`suite/onboard/check.sh` runs the test against stand-ins of `tenir`, `gh`, Docker and the secret filter. Each case takes a few seconds:
+
+- the task kept;
+- each way a run fails or cannot start;
+- a renewed sign-in;
+- a seed made on another machine;
+- the making of the seed.
+
+`BASH_UNDER_TEST=/bin/bash` runs the cases with macOS's own bash 3.2. The `onboard` workflow runs the cases on every pull request that changes the test.
+
+Started by hand, the workflow runs the test itself on a GitHub runner, from two secrets of the repository:
+
+- `TENIR_ONBOARD_SEED`, the seed as `tar -czf - -C ~/.config/tenir-onboard-test . | base64` prints it;
+- `TENIR_ONBOARD_GH_TOKEN`, a token of an administrator of the seed's record, which `gh` signs in with.
+
+A seed keeps the Docker context it was made with. So the workflow's seed is made on a Linux machine whose Docker context is `default`, as a runner's is. A run renews the seed's sign-in once that sign-in is eight hours old. GitHub takes each refresh token once, so on your machine the seed keeps the new one. On a runner the new one goes with the runner, and the secret needs a new seed after such a run. Docker keeps the images that a run pulled or built, so a second run on the same machine takes less time than a first.

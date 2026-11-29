@@ -1,0 +1,122 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: onboard
+
+# The onboarding test, suite/onboard.sh. A pull request that changes it runs
+# its checks against stand-ins, which need nothing but the runner. Started
+# by hand, it runs the test itself on a hosted Linux runner: the install
+# line, then tenir onboard on a kind cluster until the sample task is kept.
+# It starts from the seed in the secret TENIR_ONBOARD_SEED, with gh signed
+# in as TENIR_ONBOARD_GH_TOKEN, an administrator of the seed's record.
+# docs/contributing/testing.md says how both are made, and why the seed is
+# made again after a run that renewed its sign-in. The test takes over an
+# hour.
+on:
+  pull_request:
+    paths:
+      - suite/onboard.sh
+      - suite/onboard/**
+      - scripts/install.sh
+      - .github/workflows/onboard.yml
+  push:
+    branches: [main]
+    paths:
+      - suite/onboard.sh
+      - suite/onboard/**
+      - scripts/install.sh
+      - .github/workflows/onboard.yml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The release to install, such as 0.7.0. The newest when empty.
+        required: false
+        default: ""
+      download-url:
+        description: Where the install line downloads from.
+        required: false
+        default: https://dl.tenir.dev
+      image-repository:
+        description: The repository of Tenir's image, for tenir onboard. The release's own when empty.
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# One test at a time, since they share the seed's record; a newer push
+# cancels an older run of the checks.
+concurrency:
+  group: onboard-${{ github.event_name == 'workflow_dispatch' && 'test' || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  standins:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: suite/onboard.sh against stand-ins
+        run: suite/onboard/check.sh
+
+  onboard:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The seed
+        env:
+          SEED: ${{ secrets.TENIR_ONBOARD_SEED }}
+        run: |
+          if [[ -z "${SEED}" ]]; then
+            echo "::error::the secret TENIR_ONBOARD_SEED is not set: suite/README.md says how to make it"
+            exit 1
+          fi
+          seed="${HOME}/.config/tenir-onboard-test"
+          mkdir -p "${seed}"
+          chmod 700 "${seed}"
+          base64 -d <<< "${SEED}" | tar -xzf - -C "${seed}"
+      # Until Tenir's packages are public, tenir onboard copies them into
+      # the kind registry with Docker's sign-in.
+      - name: Docker reads Tenir's images
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: docker login ghcr.io -u "${ACTOR}" --password-stdin <<< "${TOKEN}"
+      - name: inotify instances for kind
+        run: sudo sysctl -w fs.inotify.max_user_instances=512 fs.inotify.max_user_watches=524288
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: The suite, whose secret filter reads the logs
+        run: |
+          cargo build --locked --profile suite -p tenir-suite
+          echo "TENIR_SUITE_BIN=${GITHUB_WORKSPACE}/target/suite/tenir-suite" >> "${GITHUB_ENV}"
+      - name: The onboarding test
+        env:
+          GH_TOKEN: ${{ secrets.TENIR_ONBOARD_GH_TOKEN }}
+          TENIR_ONBOARD_VERSION: ${{ inputs.version }}
+          TENIR_DOWNLOAD_URL: ${{ inputs.download-url }}
+          TENIR_IMAGE_REPOSITORY: ${{ inputs.image-repository }}
+          TENIR_ONBOARD_LOGS: ${{ runner.temp }}/onboard-logs
+        run: suite/onboard.sh
+      - id: filtered
+        name: The logs pass the secret filter
+        if: always()
+        env:
+          LOGS: ${{ runner.temp }}/onboard-logs
+        run: '"${TENIR_SUITE_BIN}" --check-logs "${LOGS}"'
+      - name: The logs
+        if: always() && steps.filtered.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: onboard-logs
+          path: ${{ runner.temp }}/onboard-logs
