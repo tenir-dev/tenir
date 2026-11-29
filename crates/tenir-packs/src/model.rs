@@ -386,6 +386,9 @@ pub enum Check {
         #[serde(default)]
         backports: Vec<KernelVersion>,
     },
+    /// Every node's kernel counts memory pressure (PSI), which the API does
+    /// not show.
+    MemoryPressure,
     /// A StorageClass is marked as the default.
     DefaultStorageClass,
     /// The nodes have this much allocatable CPU and memory left over.
