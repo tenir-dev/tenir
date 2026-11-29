@@ -256,6 +256,20 @@ fn a_registry_endpoint_that_is_not_one_is_refused() {
     assert!(!output.status.success());
 }
 
+#[test]
+fn an_apply_names_its_context_so_that_nothing_reaches_another_cluster() {
+    let output = install(&["--apply"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--context"), "{stderr}");
+    assert!(output.stdout.is_empty(), "nothing is printed or applied");
+    let output = install(&["--context", "kind-lab"]);
+    assert!(
+        !output.status.success(),
+        "a context without --apply is refused"
+    );
+}
+
 /// Argo CD as `tenir install` applies it is Argo CD as a first build's
 /// record holds it under `system/argo-cd/`, so the build takes Argo CD's
 /// objects over unchanged, the retry limit of an empty cluster included. The
