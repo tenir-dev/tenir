@@ -105,7 +105,18 @@ pub fn objects(manifests: &str) -> anyhow::Result<Vec<Value>> {
 /// Applies `manifests` to the cluster of `client`, waiting up to `wait` for
 /// their resource definitions.
 pub async fn apply(client: &Client, manifests: &str, wait: Duration) -> anyhow::Result<Applied> {
-    let objects = objects(manifests)?;
+    apply_objects(client, objects(manifests)?, wait).await
+}
+
+/// Applies `objects` as [`apply`] applies the manifests': for a caller that
+/// changes them first, such as one that puts the keeper's real Secrets in
+/// place of the placeholders, so that the keeper starts on them. Each
+/// Secret is applied only while the cluster has none of its name.
+pub async fn apply_objects(
+    client: &Client,
+    objects: Vec<Value>,
+    wait: Duration,
+) -> anyhow::Result<Applied> {
     let definitions: Vec<String> = objects
         .iter()
         .filter(|o| o["kind"] == "CustomResourceDefinition")
@@ -586,6 +597,54 @@ stringData:
             .filter(|w| w.contains("/secrets/"))
             .count();
         assert_eq!(secret_writes, 0, "the Secret on the cluster is not written");
+    }
+
+    #[tokio::test]
+    async fn real_secrets_in_place_of_the_placeholders_are_kept_by_a_later_apply() {
+        let cluster = Cluster::new(0);
+        let server = api_server(&cluster).await;
+        let client = client_of(&server).await;
+        let mut objects = objects(MANIFESTS).expect("the manifests");
+        let placeholder = objects
+            .iter_mut()
+            .find(|o| o["kind"] == "Secret")
+            .expect("a placeholder");
+        placeholder["stringData"] = json!({ "app-id": "123456" });
+        apply_objects(&client, objects, Duration::from_secs(10))
+            .await
+            .expect("the first apply, with the real Secret");
+        let written: Vec<Value> = server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .iter()
+            .filter(|r| {
+                r.method.as_str() == "PATCH" && r.url.path().ends_with("/secrets/tenir-github-app")
+            })
+            .map(|r| serde_json::from_slice(&r.body).expect("json"))
+            .collect();
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            written[0]["stringData"]["app-id"], "123456",
+            "the real value, not the placeholder"
+        );
+        let again = apply(&client, MANIFESTS, Duration::from_secs(10))
+            .await
+            .expect("the manifests again, placeholders and all");
+        assert_eq!(again.kept, vec!["Secret tenir-system/tenir-github-app"]);
+        let secret_writes = server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .iter()
+            .filter(|r| {
+                r.method.as_str() == "PATCH" && r.url.path().ends_with("/secrets/tenir-github-app")
+            })
+            .count();
+        assert_eq!(
+            secret_writes, 1,
+            "the placeholder never goes over the real Secret"
+        );
     }
 
     #[tokio::test]

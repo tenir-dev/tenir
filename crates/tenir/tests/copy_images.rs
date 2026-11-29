@@ -15,6 +15,7 @@ fn copy_images(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tenir"))
         .arg("copy-images")
         .args(args)
+        .env_remove("TENIR_IMAGE_REPOSITORY")
         .output()
         .expect("tenir runs")
 }
@@ -88,4 +89,64 @@ fn a_registry_path_that_is_not_one_is_refused() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn tenir_s_own_image_comes_from_the_repository_named_under_this_release_s_tag() {
+    let version = env!("CARGO_PKG_VERSION");
+    let first = |output: Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("text")
+            .lines()
+            .next()
+            .expect("a line")
+            .to_owned()
+    };
+    let wanted = format!("ghcr.io/avery/tenir:{version} localhost:5001/acme/tenir:{version}");
+    assert_eq!(
+        first(copy_images(&[
+            "--to",
+            "localhost:5001/acme",
+            "--list",
+            "--image-repository",
+            "ghcr.io/avery/tenir"
+        ])),
+        wanted
+    );
+    let by_variable = Command::new(env!("CARGO_BIN_EXE_tenir"))
+        .args(["copy-images", "--to", "localhost:5001/acme", "--list"])
+        .env("TENIR_IMAGE_REPOSITORY", "ghcr.io/avery/tenir")
+        .output()
+        .expect("tenir runs");
+    assert_eq!(
+        first(by_variable),
+        wanted,
+        "TENIR_IMAGE_REPOSITORY names it too"
+    );
+    for image in [
+        "ghcr.io/avery/tenir:0.6.900",
+        "ghcr.io/avery/tenir@sha256:0",
+    ] {
+        let output = copy_images(&[
+            "--to",
+            "localhost:5001/acme",
+            "--list",
+            "--image-repository",
+            image,
+        ]);
+        assert!(
+            !output.status.success(),
+            "{image} is an image, not a repository"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--image-repository"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
