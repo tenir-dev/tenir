@@ -46,6 +46,10 @@ pub struct State {
     /// The gate the step `gate` set up on the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<super::gate::Made>,
+    /// The keeper's address, which the step `install` keeps once Tenir
+    /// answers there; the step `context` gives it to the other commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeper: Option<String>,
     /// When the person agreed to the changes onboarding asks about first.
     #[serde(default, skip_serializing_if = "Agreed::is_empty")]
     pub agreed: Agreed,
@@ -150,6 +154,7 @@ impl State {
             record: None,
             runner: None,
             gate: None,
+            keeper: None,
             agreed: Agreed::default(),
         }
     }

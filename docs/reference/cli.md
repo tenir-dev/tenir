@@ -57,17 +57,21 @@ They share these flags:
 
 | Flag | Meaning |
 | --- | --- |
-| `--repo <REPO>` | The record repository on GitHub, as `owner/name`. Env: `TENIR_RECORD_REPOSITORY`. |
+| `--repo <REPO>` | The record repository on GitHub, as `owner/name`. Env: `TENIR_RECORD_REPOSITORY`. Without either, the one that `tenir onboard` keeps beside the sign-in. |
 | `--as <LOGIN>` | Who you are, on a record on this machine, or with a token set on purpose for automation. Otherwise, the person `tenir login` signed in. |
 | `--token <TOKEN>` | A GitHub token set on purpose, for automation, with `--as`. Env: `TENIR_GITHUB_TOKEN`. |
 | `--api <API>` | GitHub's API. Default: `https://api.github.com`. |
 | `--local <DIR>` | A record repository on this machine, as Tenir's local Git host keeps it for the test suite, instead of one on GitHub. It cannot be combined with `--repo`. |
 
-Without `--token`, these commands use the sign-in that [`tenir login`](#tenir-login) keeps. Set the repository once for a shell:
+Without `--token`, these commands use the sign-in that [`tenir login`](#tenir-login) keeps. After [`tenir onboard`](#tenir-onboard), nothing needs to be set: it keeps the record repository beside the sign-in. Otherwise, set the repository once for a shell:
 
 ```bash
 export TENIR_RECORD_REPOSITORY=acme/record
 ```
+
+### The context beside the sign-in
+
+`tenir onboard` keeps what the other commands need in `context.json`, beside `login.json`, readable by you alone: the record repository, the Client ID of Tenir's app and the path of the file that holds its client secret, the `tenir-verify` app's ID, and the keeper's address once Tenir is installed. A flag comes first, then its variable, and the context fills what neither gives. It holds no secret: the client secret stays in its own file, and is read from there only to renew the sign-in that the install of Tenir's app made, which GitHub renews only with it.
 
 ## Through the keeper
 
@@ -81,7 +85,7 @@ They share one flag:
 
 | Flag | Meaning |
 | --- | --- |
-| `--keeper <KEEPER>` | The keeper, through a port-forward. Env: `TENIR_KEEPER`. Default: `http://127.0.0.1:8080`. |
+| `--keeper <KEEPER>` | The keeper, through a port-forward. Env: `TENIR_KEEPER`. Default: the keeper's address that `tenir onboard` keeps beside the sign-in, else `http://127.0.0.1:8080`. Until onboarding has installed Tenir, its context has no address, and the commands say so in one line. |
 
 The keeper does not sign people in yet. Whoever may port-forward to it may use these three commands, so who may do that is decided by who may port-forward into `tenir-system`.
 
@@ -107,7 +111,7 @@ Everyone who pushed to the pull request is then of the workload's team, so the g
 | --- | --- |
 | `<WORKLOAD>` | The workload, as `<team>/<name>`. |
 | `--pull <NUMBER>` | The declaration's pull request, by its number. Without it, the open pull request from `declare/<team>/<name>`. |
-| `--verify-app <ID>` | The ID of the `tenir-verify` app, whose check is the gate's. Without it, the record repository's variable `TENIR_VERIFY_APP_ID`. Env: `TENIR_VERIFY_APP_ID`. |
+| `--verify-app <ID>` | The ID of the `tenir-verify` app, whose check is the gate's. Without it, the one that `tenir onboard` keeps beside the sign-in, else the record repository's variable `TENIR_VERIFY_APP_ID`. Env: `TENIR_VERIFY_APP_ID`. |
 | `--no-wait` | Do not wait for the gate's verdict. |
 | `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
 
@@ -369,7 +373,7 @@ Each finding is `found`, `missing` or `choose`, or `unknown` when it could not b
 
 Then it prints the plan: the ordered steps to "kept", each marked `tenir`, which it does itself, `click`, one page on GitHub that it opens, or `choose`, a default from discovery that you may change with a flag: the owner, the repository's name, the cluster's name and the team. On a machine with only Docker and a signed-in `gh`, the plan has 19 steps, four of them clicks. A step done is left out. A step that this release cannot run yet is in the plan all the same, marked as such.
 
-`tenir onboard` runs the plan's steps in order, from where the last run stopped, and records each one as it ends, so a run that is stopped goes on from the step after the last one done. It stops at a step that waits on you, naming the fix, and at a step this release cannot run yet. This release records the four choices, creates the kind cluster, the record repository and the two apps, starts the gate's runner and sets up the gate, then stops at the step that copies the packs' images. It also has the steps after the install, from the sample task to "kept", which run once the steps before them are done. `--until` stops it after a step of your choice.
+`tenir onboard` runs the plan's steps in order, from where the last run stopped, and records each one as it ends, so a run that is stopped goes on from the step after the last one done. It stops at a step that waits on you, naming the fix, and at a step this release cannot run yet. This release records the four choices, creates the kind cluster, the record repository and the two apps, starts the gate's runner and sets up the gate, then stops at the step that copies the packs' images. It also has the steps after the install, from the context to "kept", which run once the steps before them are done. `--until` stops it after a step of your choice.
 
 Before its first change on each side, the cluster's and GitHub's, it asks, once: at a prompt, or with `--yes` given beforehand, which only the person's word should pass. Without a prompt and without `--yes`, it stops there and says what it asks.
 
@@ -388,6 +392,8 @@ The step `runner` starts the gate's runner, since GitHub's own runners cannot re
 
 The step `gate` does what the gate guide's steps 2, 3, 6 and 7 do by hand: the `tenir-verify` app's IDs as the repository's variables; the environment `tenir-verify`, which only the default branch may use, with the app's key as its secret, which `gh secret set` seals from the key's file; a read-only token for workflows, which cannot approve; and the ruleset `tenir-gate`, which requires `tenir/verify` from your `tenir-verify` app alone. Then, as the guide's step 8, it opens a pull request that changes only the README, waits for its check on the runner, and checks that the check comes from your `tenir-verify` app and passes. It closes the pull request and deletes its branch once the check is posted; a run again checks one that a run before left open.
 
+The step `context` writes [the context beside the sign-in](#the-context-beside-the-sign-in) from what the steps before made, so that `tenir whoami`, `tenir status`, `tenir accept` and the other commands need no variable afterwards. Without the keeper's address yet, it writes the rest, and `tenir status` says what is missing. It also names the page of Tenir's app where Enable Device Flow is ticked, so that anyone else on the record can sign in with `tenir login`.
+
 The step `sample` does what the [quickstart's steps 9 and 10](../quickstart.md#9-declare-a-task) do by hand, in your name: it builds Tenir's sample agent, `echo`, from the copy that the release carries, pushes it to the cluster's registry as `<registry>/echo:1.0`, and declares it as the first team's workload, as `tenir declare` does. Then it waits for Tenir's card on the declaration, since the draft it accepts is in the card, and accepts it as `tenir accept` does, waiting for the gate's verdict. A run again goes on from the declaration it finds, and an accepted one is done.
 
 The steps `build` and `placement` are the two approvals that the charter asks of ops, as [step 11](../quickstart.md#11-approve-the-platform-build) gives them by hand. The keeper builds the platform in one pull request, `Build the platform on <cluster>: N steps of M components`, and the gate judges it as needing ops. Once it merges and every step has passed its checks, the keeper ends the build in a pull request that passes alone, and the step `build` is done. Then the keeper places the sample task in a pull request of its own, `Place <team>/echo on <cluster>`, which waits for ops too. Each approval is asked once its pull request is there, with its title, its link and what one approval covers, the changes the gate says wait for ops: at a prompt, or with `--approve` given beforehand, which only the person's word should pass. `--yes` gives neither. Without a prompt and without `--approve`, the run stops there and says what it asks; an approval you give on GitHub counts the same. Each goes to Tenir's own pull request of that kind alone, when all its files are under `platform/<cluster>/` or `changelog/<cluster>/`, in your name, with the sign-in the fourth click made, and at the head it read.
@@ -400,7 +406,7 @@ Run again, a step finds what it made and goes on. `tenir onboard down` removes t
 
 What is done and what was chosen are kept in `~/.config/tenir/onboard/<cluster>.json`, beside `login.json`, readable by you alone; `$TENIR_HOME/onboard/` when `TENIR_HOME` is set. The apps' keys go into files in `onboard/<cluster>/` beside it, and the state holds their paths: never a key, a token or a client secret, and it refuses to write a state that holds one. A choice changes with its flag until the step that depends on it is done: the owner, the repository and the team until the record repository is created.
 
-`discover` exits with status 0 when nothing waits on you, and 1 when something missing is yours to fix. `tenir onboard` exits with 0 once every step is done, 1 when it stops at a step, and 2 when a step fails, such as a proof that fails. `tenir onboard down` exits with 1 when it waits for your word, and when GitHub could not be asked to remove the runner, which it then says how to remove.
+Its exit status says to an agent what comes next: 0 when done, 1 when something failed, and 2 when it waits on you. `discover` exits with 0 when nothing waits on you, and 2 when something missing is yours to fix. `tenir onboard` exits with 0 once every step is done, 2 when it stops at a step that waits on you, and 1 when a step fails, such as a proof that fails, or this release cannot run it. `tenir onboard down` exits with 2 when it waits for your word, and 1 when GitHub could not be asked to remove the runner, which it then says how to remove.
 
 | Flag | Meaning |
 | --- | --- |
@@ -547,14 +553,14 @@ tenir retire growth/notes-agent
 Sign in through the `tenir` GitHub App's device flow.
 
 ```text
-tenir login [OPTIONS] --client-id <CLIENT_ID>
+tenir login [OPTIONS]
 ```
 
 It prints a page and a code to enter there, and waits until you have signed in on GitHub. The sign-in is kept in `~/.config/tenir/login.json`, readable by you alone, and renewed with its refresh token when it expires. You act as yourself: what you may do comes from the charter's `people`, by the login GitHub gives. The `tenir` app must have its device flow turned on; [setting up the gate](../guides/gate-setup.md) does that.
 
 | Flag | Meaning |
 | --- | --- |
-| `--client-id <CLIENT_ID>` | The Client ID of the `tenir` GitHub App. Env: `TENIR_GITHUB_CLIENT_ID`. |
+| `--client-id <CLIENT_ID>` | The Client ID of the `tenir` GitHub App. Env: `TENIR_GITHUB_CLIENT_ID`. Without either, the one that `tenir onboard` keeps beside the sign-in. An app that `tenir onboard` made has its device flow off until Enable Device Flow is ticked on its settings page, which `tenir onboard` names. |
 | `--github <GITHUB>` | GitHub, where the device flow runs. Default: `https://github.com`. |
 | `--api <API>` | GitHub's API, which names the person. Default: `https://api.github.com`. |
 
@@ -585,7 +591,7 @@ Who this machine is signed in as.
 tenir whoami
 ```
 
-It prints `Signed in as <login>.`, or fails with `you are not signed in: run tenir login`.
+It prints `Signed in as <login>.`, or fails with `you are not signed in: run tenir login`. A sign-in whose token has expired is renewed first, with its refresh token, and with the app's client secret when the context names its file.
 
 ```bash
 tenir whoami

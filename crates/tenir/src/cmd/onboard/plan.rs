@@ -117,6 +117,7 @@ impl StepId {
                     | Self::RulesetCheck
                     | Self::Runner
                     | Self::Gate
+                    | Self::Context
                     | Self::Sample
                     | Self::Build
                     | Self::Placement
@@ -455,8 +456,8 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
             Some(format!("Apply Tenir's bootstrap manifests to the cluster {cluster}?")),
         ),
         StepId::Context => (
-            "Keep the record's name, the apps' IDs and the keeper's address beside your sign-in.".to_owned(),
-            "Then tenir's commands need no variables.".to_owned(),
+            "Keep the record's name, Tenir's app's Client ID and its client secret's file, the tenir-verify app's ID and the keeper's address beside your sign-in, in context.json.".to_owned(),
+            "Then tenir's commands need no variables: a flag or its variable still comes first.".to_owned(),
             None,
         ),
         StepId::Sample => (
@@ -567,7 +568,7 @@ pub(crate) mod tests {
             assert_eq!(
                 step.built,
                 matches!(step.by, By::Choose | By::Click)
-                    || !matches!(step.id, StepId::Images | StepId::Install | StepId::Context),
+                    || !matches!(step.id, StepId::Images | StepId::Install),
                 "{step:?}"
             );
         }

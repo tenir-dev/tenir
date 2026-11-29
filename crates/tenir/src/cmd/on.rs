@@ -20,7 +20,8 @@ pub struct On {
     /// purpose for automation. Otherwise, the person `tenir login` signed in.
     #[arg(long = "as", value_name = "LOGIN")]
     pub login: Option<String>,
-    /// The record repository on GitHub, as owner/name.
+    /// The record repository on GitHub, as owner/name. Without it, the one
+    /// that `tenir onboard` keeps beside the sign-in.
     #[arg(long, env = "TENIR_RECORD_REPOSITORY")]
     pub repo: Option<String>,
     /// GitHub's API.
@@ -61,15 +62,13 @@ impl On {
                 runtime,
             });
         }
-        let repo = self.repo.as_deref().context(
-            "--repo or TENIR_RECORD_REPOSITORY names the record repository, as owner/name",
-        )?;
+        let repo = super::login::record(self.repo.as_deref())?;
         let (login, token) = runtime.block_on(super::person::github(
             &self.api,
             self.login.as_deref(),
             self.token.as_deref(),
         ))?;
-        let host = GitHub::new(&self.api, repo, &token)?;
+        let host = GitHub::new(&self.api, &repo, &token)?;
         Ok(Session {
             login,
             host: Host::GitHub(host),
