@@ -4,6 +4,7 @@
 //! The GitHub host against a fake GitHub API and a local bare repository.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use tempfile::TempDir;
@@ -1525,4 +1526,56 @@ async fn accept_stops_waiting_when_the_gate_gives_no_verdict_in_time() {
             if why.contains("the gate gave no verdict on its head within 1 second")),
         "{error}"
     );
+}
+
+/// Past GitHub's rate limit, a request waits for the reset that GitHub
+/// names, and is made again, where it failed at once.
+#[tokio::test]
+async fn a_request_past_the_rate_limit_waits_for_the_reset() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let Some(github) = github(&server, &dir).await else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let main = format!("{REPO}/git/ref/heads/main");
+    Mock::given(method("GET"))
+        .and(path(main.as_str()))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", now.to_string().as_str())
+                .set_body_json(json!({
+                    "message": "API rate limit exceeded for installation ID 7.",
+                })),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(main.as_str()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "object": { "sha": "abc123" } })),
+        )
+        .mount(&server)
+        .await;
+    let asked = Instant::now();
+    assert_eq!(github.head().await.unwrap(), Revision("abc123".into()));
+    // The reset is now, so the wait is octocrab's shortest, 5 s.
+    assert!(
+        asked.elapsed() >= Duration::from_secs(5),
+        "it waited for the reset: {:?}",
+        asked.elapsed()
+    );
+    let made = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == main)
+        .count();
+    assert_eq!(made, 2, "made once more after the wait");
 }
