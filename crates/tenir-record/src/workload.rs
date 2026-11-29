@@ -280,9 +280,11 @@ impl Schedule {
             .build()
             .parse(fields)
             .ok()?;
-        let start = chrono::DateTime::from_timestamp(after, 0)?.naive_utc();
+        let start = jiff::Timestamp::from_second(after)
+            .ok()?
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let next = cron.find_next_occurrence(&start, false).ok()?;
-        Some(next.and_utc().timestamp())
+        Some(next.timestamp().as_second())
     }
 }
 
@@ -534,6 +536,31 @@ mod tests {
         ] {
             assert!(Schedule::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_name_is_taken_in_its_own_field_only_as_a_cronjob_takes_it() {
+        // A month's name in the weekday field was read as a number: Mondays.
+        for bad in [
+            "0 0 * * jan",
+            "mon * * * *",
+            "0 0 1 MON *",
+            "0 0 * DEC-FRI *",
+        ] {
+            assert!(Schedule::parse(bad).is_err(), "{bad}");
+        }
+        for ok in ["0 0 * DEC *", "0 0 * * FRI", "0 0 * JAN-MAR MON-FRI"] {
+            assert!(Schedule::parse(ok).is_ok(), "{ok}");
+        }
+        // SUN-SUN is Sundays alone, not every day.
+        let at = |text: &str| text.parse::<jiff::Timestamp>().unwrap().as_second();
+        let sundays = Schedule::parse("0 0 * * SUN-SUN").unwrap();
+        let first = sundays.next_after(at("2026-11-24T12:00:00Z")).unwrap();
+        assert_eq!(first, at("2026-11-29T00:00:00Z"));
+        assert_eq!(
+            sundays.next_after(first).unwrap(),
+            at("2026-12-06T00:00:00Z")
+        );
     }
 
     #[test]

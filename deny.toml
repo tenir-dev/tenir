@@ -6,11 +6,11 @@ all-features = true
 [advisories]
 yanked = "deny"
 ignore = [
-  # Unmaintained, not vulnerable, and no release replaces it. croner 4.0.3,
-  # the latest, and oci-client 0.18 depend on it; Tenir calls neither for
-  # anything but cron validation and registry timestamps. Revisit when
-  # either moves off chrono.
-  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; croner and oci-client have no release without it" },
+  # Unmaintained, not vulnerable, and no release replaces it. adk-rust 2.3
+  # and oci-client 0.18 depend on it, and neither has a release without it;
+  # Tenir's own code reads time through jiff, and croner does too since 5.0.
+  # Revisit when both move off chrono.
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; adk-rust and oci-client have no release without it" },
 ]
 
 [licenses]
