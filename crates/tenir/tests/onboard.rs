@@ -501,11 +501,11 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     assert_eq!(steps.iter().filter(|s| s["by"] == "click").count(), 4);
     assert_eq!(steps.iter().filter(|s| s["by"] == "choose").count(), 4);
     assert!(
-        steps.iter().all(|s| (s["by"] == "choose"
-            || s["by"] == "click"
-            || !["images", "install"].contains(&s["id"].as_str().unwrap_or_default()))
-            == (s["built"] == true)),
-        "every step is built but the images and the install"
+        steps.iter().all(
+            |s| (s["by"] == "choose" || s["by"] == "click" || s["id"] != "install")
+                == (s["built"] == true)
+        ),
+        "every step is built but the install"
     );
     assert_eq!(report["plan"]["chosen"]["owner"], "alice");
     assert_eq!(report["plan"]["chosen"]["repository"], "tenir-record");
@@ -4025,20 +4025,20 @@ async fn status_says_in_one_line_that_the_keeper_s_address_is_missing_until_it_i
 #[tokio::test]
 async fn a_step_this_release_cannot_run_ends_the_run_with_1() {
     let sample = Sample::new(KeepWrong::default()).await;
-    // Done up to the gate: the next step copies the packs' images, which
-    // this release cannot run yet.
+    // Done up to the images: the next step installs Tenir, which this
+    // release cannot run yet.
     sample.change_state(|state| {
         let done = state["done"].as_object_mut().expect("done");
-        for step in ["images", "install", "context"] {
+        for step in ["install", "context"] {
             done.remove(step);
         }
     });
     let output = sample.run(&["--json"]);
     let ran = parsed(&output);
     assert_eq!(output.status.code(), Some(1), "{ran:#}");
-    assert_eq!(ran["stopped"]["step"], "images", "{ran:#}");
+    assert_eq!(ran["stopped"]["step"], "install", "{ran:#}");
     assert_eq!(ran["stopped"]["reason"], "not-built", "{ran:#}");
-    assert!(sample.state()["done"].get("images").is_none());
+    assert!(sample.state()["done"].get("install").is_none());
 }
 
 #[tokio::test]
@@ -4135,5 +4135,294 @@ async fn an_expired_sign_in_is_renewed_with_the_app_s_client_secret_read_from_it
     assert!(
         forms[0].contains("client_secret=") && !forms[1].contains("client_secret="),
         "{forms:?}"
+    );
+}
+
+/// The cluster's registry once the release is in it: it holds every image
+/// under the digest it is asked for.
+struct Holding;
+
+impl wiremock::Respond for Holding {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let digest = request.url.path().rsplit('/').next().unwrap_or_default();
+        ResponseTemplate::new(200)
+            .insert_header("Docker-Content-Digest", digest)
+            .insert_header("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+    }
+}
+
+async fn holding_registry() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(wiremock::matchers::path_regex(
+            r"^/v2/.+/manifests/sha256:[0-9a-f]{64}$",
+        ))
+        .respond_with(Holding)
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Tenir's own image, as the repository that `--image-repository` names
+/// serves it under the release's tag.
+const TENIR_MANIFEST: &str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[]}"#;
+
+fn tenir_digest() -> String {
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::digest(TENIR_MANIFEST.as_bytes());
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
+/// How the repository of Tenir's image answers for it.
+#[derive(Clone, Copy)]
+enum Source {
+    Serves,
+    AsksForASignIn,
+    Lacks,
+}
+
+async fn tenir_source(source: Source) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    let answer = match source {
+        Source::Serves => ResponseTemplate::new(200)
+            .insert_header("Docker-Content-Digest", tenir_digest().as_str())
+            .set_body_raw(TENIR_MANIFEST, "application/vnd.oci.image.manifest.v1+json"),
+        Source::AsksForASignIn => ResponseTemplate::new(401).set_body_json(json!({
+            "errors": [{ "code": "UNAUTHORIZED", "message": "authentication required" }],
+        })),
+        Source::Lacks => ResponseTemplate::new(404).set_body_json(json!({
+            "errors": [{ "code": "MANIFEST_UNKNOWN", "message": "manifest unknown" }],
+        })),
+    };
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(
+            r"^/v2/tenir-dev/tenir/manifests/[^/]+$",
+        ))
+        .respond_with(answer)
+        .mount(&server)
+        .await;
+    server
+}
+
+/// A machine done up to the gate, whose cluster's registry and repository
+/// of Tenir's image are stand-ins on this machine.
+struct Images {
+    sample: Sample,
+    target: MockServer,
+    _source: MockServer,
+    /// The cluster's registry path.
+    at: String,
+    /// The repository of Tenir's image.
+    repository: String,
+}
+
+impl Images {
+    async fn new(source: Source) -> Self {
+        let sample = Sample::new(KeepWrong::default()).await;
+        let target = holding_registry().await;
+        let served = tenir_source(source).await;
+        let at = format!("localhost:{}/lab", target.address().port());
+        let repository = format!("localhost:{}/tenir-dev/tenir", served.address().port());
+        sample.change_state(|state| {
+            let done = state["done"].as_object_mut().expect("done");
+            for step in ["images", "install", "context"] {
+                done.remove(step);
+            }
+            state["kind"]["registryPath"] = json!(at);
+            state["chosen"]["imageRepository"] = json!(repository);
+        });
+        Self {
+            sample,
+            target,
+            _source: served,
+            at,
+            repository,
+        }
+    }
+
+    fn run(&self) -> Output {
+        self.sample.run(&["--json", "--until", "images"])
+    }
+}
+
+#[tokio::test]
+async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_release_and_keeps_tenir_s_own()
+ {
+    let images = Images::new(Source::Serves).await;
+    let output = images.run();
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}");
+    let state = images.sample.state();
+    let pinned = format!("{}/tenir@{}", images.at, tenir_digest());
+    assert_eq!(state["images"]["tenirImage"], pinned.as_str(), "{state:#}");
+    assert_eq!(
+        state["chosen"]["imageRepository"],
+        images.repository.as_str()
+    );
+
+    // Every image of the release, by its digest, at the cluster's registry:
+    // what `tenir copy-images --list` names.
+    let listed = images.sample.host.tenir(&[
+        "copy-images",
+        "--list",
+        "--to",
+        &images.at,
+        "--image-repository",
+        &images.repository,
+    ]);
+    assert!(listed.status.success(), "{}", both(&listed));
+    let wanted: std::collections::BTreeSet<String> = stdout(&listed)
+        .lines()
+        .map(|line| {
+            let to = line.split_whitespace().nth(1).expect("from and to");
+            let (_, at) = to.split_once('/').expect("a registry");
+            let (name, digest) = at
+                .split_once('@')
+                .map_or((at, tenir_digest()), |(n, d)| (n, d.to_owned()));
+            let name = match name.rsplit_once('/') {
+                Some((dir, last)) => format!("{dir}/{}", last.split(':').next().unwrap_or(last)),
+                None => name.to_owned(),
+            };
+            format!("/v2/{name}/manifests/{digest}")
+        })
+        .collect();
+    let requests = images.target.received_requests().await.expect("recorded");
+    let asked: std::collections::BTreeSet<String> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "HEAD")
+        .map(|r| r.url.path().to_owned())
+        .collect();
+    assert!(wanted.len() > 1, "{wanted:?}");
+    assert_eq!(asked, wanted);
+    // Each was there already, so nothing was written.
+    assert!(
+        requests
+            .iter()
+            .all(|r| matches!(r.method.as_str(), "GET" | "HEAD")),
+        "{:?}",
+        requests
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        state["done"]["images"]["note"],
+        format!(
+            "{n} images: 0 copied, {n} there already; Tenir's own is {pinned}",
+            n = wanted.len()
+        )
+        .as_str(),
+        "{state:#}"
+    );
+}
+
+#[tokio::test]
+async fn the_step_images_waits_for_a_sign_in_that_a_registry_asks_for_and_names_the_docker_login() {
+    let images = Images::new(Source::AsksForASignIn).await;
+    let output = images.run();
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(2), "{ran:#}");
+    assert_eq!(ran["stopped"]["step"], "images", "{ran:#}");
+    assert_eq!(ran["stopped"]["reason"], "waits", "{ran:#}");
+    let host = images.repository.split('/').next().expect("a registry");
+    let why = ran["stopped"]["why"].as_str().unwrap_or_default();
+    assert!(
+        why.starts_with("1 of ")
+            && why.contains(&format!(
+                "sign in to {host} with `docker login {host}`, then run tenir onboard again"
+            )),
+        "{why}"
+    );
+    let state = images.sample.state();
+    assert!(state["done"].get("images").is_none(), "{state:#}");
+    assert!(state.get("images").is_none(), "{state:#}");
+}
+
+#[tokio::test]
+async fn the_step_images_fails_when_an_image_cannot_be_copied_for_another_reason() {
+    let images = Images::new(Source::Lacks).await;
+    let output = images.run();
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("1 of ")
+            && error.contains("images could not be copied")
+            && error.contains(&images.repository),
+        "{error}"
+    );
+    assert!(!error.contains("docker login"), "{error}");
+    assert!(images.sample.state()["done"].get("images").is_none());
+}
+
+#[tokio::test]
+async fn another_image_repository_is_named_to_the_gate_which_is_set_up_again() {
+    let gate = Gate::new(GateWrong::default()).await;
+    let output = gate.run();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let output = gate.host.tenir(&[
+        "onboard",
+        "--json",
+        "--until",
+        "gate",
+        "--api",
+        &gate.api,
+        "--image-repository",
+        "ghcr.io/acme/tenir/",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let requests = gate.requests().await;
+    let variables = bodies(
+        &requests,
+        "POST",
+        "/repos/alice/tenir-record/actions/variables",
+    );
+    assert_eq!(
+        variables,
+        [
+            json!({ "name": "TENIR_VERIFY_APP_ID", "value": "5957373" }),
+            json!({ "name": "TENIR_VERIFY_CLIENT_ID", "value": "Iv23liVerify" }),
+            json!({ "name": "TENIR_VERIFY_APP_ID", "value": "5957373" }),
+            json!({ "name": "TENIR_VERIFY_CLIENT_ID", "value": "Iv23liVerify" }),
+            json!({ "name": "TENIR_IMAGE_REPOSITORY", "value": "ghcr.io/acme/tenir" }),
+        ],
+        "tenir-dev's needs no variable; another one sets the gate up again with it"
+    );
+    let state: Value = serde_json::from_str(
+        &std::fs::read_to_string(gate.host.machine.path("tenir/onboard/tenir.json"))
+            .expect("the state"),
+    )
+    .expect("JSON");
+    assert_eq!(state["chosen"]["imageRepository"], "ghcr.io/acme/tenir");
+}
+
+#[tokio::test]
+async fn another_image_repository_is_refused_once_tenir_is_installed_or_when_it_names_an_image() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    let output = sample.run(&["--image-repository", "ghcr.io/acme/tenir"]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains(
+            "--image-repository ghcr.io/acme/tenir: Tenir is installed on lab with its image from ghcr.io/tenir-dev/tenir"
+        ),
+        "{}",
+        both(&output)
+    );
+    let output = sample.run(&["--image-repository", "ghcr.io/acme/tenir:0.6.2"]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains("names an image; give its repository alone"),
+        "{}",
+        both(&output)
     );
 }

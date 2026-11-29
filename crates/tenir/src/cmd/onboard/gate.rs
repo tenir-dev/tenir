@@ -20,6 +20,7 @@ use base64::engine::general_purpose::STANDARD;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tenir_packs::mirror;
 
 use super::exec::{self, Change};
 use super::gh::GitHub;
@@ -104,6 +105,8 @@ async fn variable(
 pub struct Inputs<'a> {
     pub record: &'a record::Made,
     pub verify: &'a App,
+    /// The repository the gate's workflow pulls Tenir's image from.
+    pub image_repository: &'a str,
     pub say: &'a dyn Fn(&str),
 }
 
@@ -127,6 +130,17 @@ pub async fn make(
     )
     .await?;
     variable(github, repository, "TENIR_VERIFY_CLIENT_ID", &app.client_id).await?;
+    // Step 6: the repository of Tenir's image, when it is not tenir-dev's,
+    // so that the gate judges with the image the cluster runs.
+    if inputs.image_repository != mirror::TENIR_REPOSITORY {
+        variable(
+            github,
+            repository,
+            "TENIR_IMAGE_REPOSITORY",
+            inputs.image_repository,
+        )
+        .await?;
+    }
 
     // Step 3: the environment, for the default branch alone, with the key.
     let environment = format!("/repos/{repository}/environments/{ENVIRONMENT}");
