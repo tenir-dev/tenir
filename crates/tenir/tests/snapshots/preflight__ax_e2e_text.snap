@@ -14,10 +14,11 @@ Requirements
   met      ax/default-storage-class: standard is the default StorageClass. Source: AX [pinned commit], docs/installation.md, Prerequisites: a default StorageClass for PostgreSQL's 10 GiB ReadWriteOnce volume
   met      ax/registry: localhost:5001/tenir allows pulls without credentials. Source: AX [pinned commit], docs/installation.md, Prerequisites: a registry the cluster can pull from. Tenir, docs/reference/upstream.md, Private images on kind
   met      ax/node-architecture: every node is arm64. Source: Tenir builds AX's images for linux/amd64 and linux/arm64 (.github/workflows/pack-ax.yml)
+  unknown  worker-pool/memory-pressure: the API does not show whether the nodes' kernels count memory pressure (PSI): check that /proc/pressure/memory exists on each node. Without it, Tenir does not learn that a run was killed for memory. Source: Agent Substrate v1.0.0, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records
 
 GitOps engine: none found
   No GitOps engine found: the platform build installs Argo CD.
 
 Platform already there: agent-substrate v1.0.0 in ate-system (7 of 7 workloads ready); ax sha256:f5a9f2d3c830… in ax-system (1 of 1 workloads ready)
 
-10 met, 0 not met, 1 unknown.
+10 met, 0 not met, 2 unknown.

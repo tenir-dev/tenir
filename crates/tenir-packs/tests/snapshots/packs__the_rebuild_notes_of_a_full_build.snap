@@ -18,6 +18,7 @@ These commands rebuild the platform that this repository describes on an empty c
 - A storage class is marked as the default. (default-storage-class: Agent Substrate v1.0.0, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a ReadWriteOnce volume without a storage class)
 - The nodes have 1810m of CPU and 2626Mi of memory to spare. (room: Tenir, docs/reference/upstream.md, Resources on one kind node)
 - The installer has somewhere to keep snapshots. (snapshot-storage: Agent Substrate v1.0.0, docs/guides/operator-install.md, Settings: storage.*. Tenir, docs/reference/upstream.md, Snapshot storage)
+- Every node's kernel counts memory pressure (PSI): `/proc/pressure/memory` exists. (memory-pressure: Agent Substrate v1.0.0, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records)
 - The workers can pull from the charter's registry. (registry: AX 28c414720e32, docs/installation.md, Prerequisites: a registry the cluster can pull from. Tenir, docs/reference/upstream.md, Private images on kind)
 
 ## Build

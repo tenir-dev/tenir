@@ -313,6 +313,10 @@ fn describe(check: &Check) -> String {
                 .collect::<Vec<_>>()
                 .join(" or ")
         ),
+        Check::MemoryPressure => {
+            "Every node's kernel counts memory pressure (PSI): `/proc/pressure/memory` exists."
+                .into()
+        }
         Check::DefaultStorageClass => "A storage class is marked as the default.".into(),
         Check::Room { cpu, memory } => format!(
             "The nodes have {} of CPU and {} of memory to spare.",
