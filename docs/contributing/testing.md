@@ -16,6 +16,7 @@ These run on every pull request. They use:
 - **Fixtures** under [`fixtures/`](../../fixtures/), with invented identities that [its README](../../fixtures/README.md) lists.
 - **A local Git host** (`tenir_githost::LocalHost`) and mock HTTP servers ([wiremock](https://docs.rs/wiremock)) in place of GitHub, registries and the model.
 - **A fixed clock.** No result may depend on the day a test runs. A scheduled CI job runs the whole workspace with its clock a year ahead to catch a test that does; `suite/clock.sh` runs it locally.
+- **No sign-in of yours.** No result may depend on your registry sign-ins either. A test whose `tenir` may read a registry gives it an empty `DOCKER_CONFIG` of the test's own, or clears its environment, and a test that reads a registry itself passes its credentials. So no test asks Docker's credential helper, which on a Mac can ask for the keychain.
 
 ### Generated files
 
