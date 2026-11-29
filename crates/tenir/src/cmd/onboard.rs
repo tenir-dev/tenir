@@ -20,6 +20,7 @@ mod finding;
 mod gate;
 mod gh;
 mod github;
+mod images;
 mod kept;
 mod kind;
 mod machine;
@@ -37,8 +38,9 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use serde::Serialize;
+use tenir_packs::mirror;
 use tenir_record::name::Name;
-use tenir_record::values::{Login, RegistryPath};
+use tenir_record::values::{ImageRef, Login, RegistryPath};
 
 use finding::{Finding, FixBy, Probe, Status};
 use plan::{By, Chosen, Plan, StepId};
@@ -91,6 +93,18 @@ pub struct Options {
     /// machine. Default: the first free one from 5001.
     #[arg(long, global = true)]
     pub registry_port: Option<u16>,
+    /// The repository Tenir's own image is pulled from, under this
+    /// release's tag: the step `gate` names it to the gate's workflow, and
+    /// the step `images` copies Tenir's image from it. Another one serves a
+    /// build of Tenir published before its release. Default:
+    /// ghcr.io/tenir-dev/tenir.
+    #[arg(
+        long,
+        global = true,
+        env = "TENIR_IMAGE_REPOSITORY",
+        value_name = "REPOSITORY"
+    )]
+    pub image_repository: Option<String>,
     /// Agree beforehand to what onboarding asks before its first change on
     /// each side: creating the kind cluster and its registry, and taking
     /// them down with the gate's runner; creating the record repository on
@@ -172,6 +186,32 @@ struct Resolved {
     team: String,
     docker: Option<String>,
     registry: Option<String>,
+    /// Where Tenir's own image comes from: given, kept, or tenir-dev's.
+    image_repository: String,
+}
+
+/// A repository of Tenir's image, as `--image-repository` takes it: the
+/// repository alone, without a tag or a digest.
+fn image_repository(given: &str) -> anyhow::Result<&str> {
+    let repository = given.trim_end_matches('/');
+    let tagged = repository
+        .rsplit_once('/')
+        .is_some_and(|(_, last)| last.contains(':'));
+    if tagged || repository.contains('@') {
+        bail!(
+            "--image-repository {repository:?} names an image; give its repository alone, such as {}",
+            mirror::TENIR_REPOSITORY
+        );
+    }
+    let named = ImageRef::parse(&format!("{repository}:tag"))
+        .map_err(|e| anyhow::anyhow!("--image-repository: {e}"))?;
+    if named.name() != repository {
+        bail!(
+            "--image-repository {repository:?} is not a repository, such as {}",
+            mirror::TENIR_REPOSITORY
+        );
+    }
+    Ok(repository)
 }
 
 fn resolve(options: &Options) -> anyhow::Result<Resolved> {
@@ -191,6 +231,11 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
     if let Some(registry) = &options.registry {
         RegistryPath::parse(registry).map_err(|e| anyhow::anyhow!("--registry: {e}"))?;
     }
+    let given_repository = options
+        .image_repository
+        .as_deref()
+        .map(image_repository)
+        .transpose()?;
     let under_way = store.clusters()?;
     let (cluster, cluster_chosen, others) = match (&options.cluster, under_way.as_slice()) {
         (Some(cluster), _) => (cluster.clone(), true, Vec::new()),
@@ -228,6 +273,10 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .unwrap_or_else(|| plan::DEFAULT_TEAM.to_owned()),
         docker: options.docker_context.clone().or(kept.docker),
         registry: options.registry.clone().or(kept.registry),
+        image_repository: given_repository
+            .map(str::to_owned)
+            .or(kept.image_repository)
+            .unwrap_or_else(|| mirror::TENIR_REPOSITORY.to_owned()),
         state,
     })
 }
@@ -308,6 +357,27 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
             "--registry {given}: the step kind-cluster of {} is done with another registry",
             state.cluster
         );
+    }
+    // The gate judges with Tenir's image from this repository, and the
+    // cluster runs it: both are made again with another one, until Tenir is
+    // installed.
+    if let Some(given) = options.image_repository.as_deref() {
+        let given = image_repository(given)?;
+        let kept = state
+            .chosen
+            .image_repository
+            .as_deref()
+            .unwrap_or(mirror::TENIR_REPOSITORY);
+        if given != kept {
+            if state.is_done(StepId::Install) {
+                bail!(
+                    "--image-repository {given}: Tenir is installed on {} with its image from {kept}",
+                    state.cluster
+                );
+            }
+            state.undo(StepId::Gate);
+            state.undo(StepId::Images);
+        }
     }
     Ok(())
 }
@@ -402,6 +472,7 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
             .clone()
             .or_else(|| observed.machine.context.clone()),
         registry: resolved.registry.clone(),
+        image_repository: resolved.image_repository.clone(),
     }
 }
 
