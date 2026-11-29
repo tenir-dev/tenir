@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `tenir starts`: the commit each change under way began from, at a
-//! revision, one per line. A revert is judged by being that commit's tree,
-//! so the gate's workflow fetches these as well as the base and the head.
+//! revision, one per line, and the one a first build under way began from. A
+//! revert is judged by being that commit's tree, so the gate's workflow
+//! fetches these as well as the base and the head.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,11 +24,17 @@ pub struct Starts {
 pub fn run(args: &Starts) -> anyhow::Result<ExitCode> {
     let (snapshot, _) = Snapshot::from_git(&args.repo, &args.revision)
         .with_context(|| format!("reading the revision {}", args.revision))?;
+    // A build under way began from one commit, as each change does.
+    let builds = snapshot
+        .platforms
+        .values()
+        .filter_map(|p| p.build.as_ref().map(|b| b.from.as_str()));
     let mut starts: Vec<&str> = snapshot
         .platforms
         .values()
         .flat_map(|p| p.components.iter())
         .filter_map(|c| c.change.as_ref()?.from.as_deref())
+        .chain(builds)
         .filter(|from| tenir_record::platform::is_commit_id(from))
         .collect();
     starts.sort_unstable();

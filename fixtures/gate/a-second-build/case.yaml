@@ -1,0 +1,12 @@
+# While a build is under way, a change that calls itself another first build,
+# with another entry. The new build is refused, since the cluster is not empty,
+# and a build keeps its entry until it ends.
+base: building
+author: tenir[bot]
+approvals: [avery]
+passes: false
+errors: ["changed while the build is under way: it stays build-lab-0-6-2"]
+expect:
+  - { change: changelog lab/build-lab-0-6-2-2 added, outcome: allowed, why: Tenir writes the changelog }
+  - { change: "platform lab opens its first build, build-lab-0-6-2-2", outcome: refused, why: "a first build opens only on an empty cluster: lab holds more" }
+  - { change: "platform lab ends its first build, build-lab-0-6-2", outcome: allowed, why: "Tenir's own note: the build ended" }

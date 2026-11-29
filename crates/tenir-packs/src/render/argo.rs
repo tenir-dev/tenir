@@ -4,7 +4,9 @@
 //! Argo CD's marks. Each object gets its step's sync wave, so that a sync on
 //! an empty cluster applies the build's steps in order. A Job is deleted and
 //! created again when its manifest changes, because its pod template cannot
-//! change in place.
+//! change in place. An object whose kind a Job defines skips the dry run
+//! while its definition is missing: Argo CD dry-runs every object when a
+//! sync starts, before the Job of an earlier wave has run.
 
 use serde_json::{Map, Value};
 
@@ -12,6 +14,7 @@ use super::Marks;
 
 pub const SYNC_WAVE: &str = "argocd.argoproj.io/sync-wave";
 pub const SYNC_OPTIONS: &str = "argocd.argoproj.io/sync-options";
+pub const SKIP_DRY_RUN: &str = "SkipDryRunOnMissingResource=true";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ArgoCd;
@@ -38,6 +41,27 @@ impl Marks for ArgoCd {
                 .or_insert_with(|| Value::String("Force=true,Replace=true".into()));
         }
     }
+
+    fn mark_defined_later(&self, object: &mut Map<String, Value>) {
+        let Some(Value::Object(metadata)) = object.get_mut("metadata") else {
+            return;
+        };
+        let annotations = metadata
+            .entry("annotations")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if annotations.is_null() {
+            *annotations = Value::Object(Map::new());
+        }
+        let Value::Object(annotations) = annotations else {
+            return;
+        };
+        let options = match annotations.get(SYNC_OPTIONS).and_then(Value::as_str) {
+            Some(options) if options.split(',').any(|o| o.trim() == SKIP_DRY_RUN) => return,
+            Some(options) if !options.trim().is_empty() => format!("{options},{SKIP_DRY_RUN}"),
+            _ => SKIP_DRY_RUN.to_owned(),
+        };
+        annotations.insert(SYNC_OPTIONS.into(), Value::String(options));
+    }
 }
 
 #[cfg(test)]
@@ -52,6 +76,43 @@ mod tests {
         };
         ArgoCd.mark(&mut object, wave);
         Value::Object(object)
+    }
+
+    fn defined_later(value: Value) -> Value {
+        let Value::Object(mut object) = value else {
+            unreachable!()
+        };
+        ArgoCd.mark_defined_later(&mut object);
+        Value::Object(object)
+    }
+
+    #[test]
+    fn an_object_a_job_defines_skips_the_dry_run_and_keeps_its_options() {
+        assert_eq!(
+            defined_later(
+                json!({ "apiVersion": "ate.dev/v1", "kind": "WorkerPool", "metadata": { "name": "p" } })
+            ),
+            json!({ "apiVersion": "ate.dev/v1", "kind": "WorkerPool", "metadata": { "name": "p", "annotations": {
+                SYNC_OPTIONS: SKIP_DRY_RUN } } })
+        );
+        // Its own options stay, and a second mark adds nothing.
+        let pool = defined_later(
+            json!({ "kind": "WorkerPool", "metadata": { "name": "p", "annotations": {
+            SYNC_OPTIONS: "Prune=false" } } }),
+        );
+        assert_eq!(
+            pool["metadata"]["annotations"][SYNC_OPTIONS],
+            json!(format!("Prune=false,{SKIP_DRY_RUN}"))
+        );
+        assert_eq!(defined_later(pool.clone()), pool);
+        // The wave alone never skips it.
+        assert_eq!(
+            marked(
+                json!({ "kind": "WorkerPool", "metadata": { "name": "p" } }),
+                100
+            ),
+            json!({ "kind": "WorkerPool", "metadata": { "name": "p", "annotations": { SYNC_WAVE: "100" } } })
+        );
     }
 
     #[test]

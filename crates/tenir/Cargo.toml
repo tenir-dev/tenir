@@ -17,6 +17,7 @@ readme.workspace = true
 tenir-api.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
 clap.workspace = true
 futures.workspace = true
 jiff.workspace = true

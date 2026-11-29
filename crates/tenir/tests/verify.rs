@@ -26,6 +26,9 @@ struct Case {
     approvals: Vec<String>,
     passes: bool,
     expect: Vec<Expect>,
+    /// Errors the head must have, each found in part in one error's message.
+    #[serde(default)]
+    errors: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +64,29 @@ fn copy_tree(from: &Path, to: &Path) {
             // time for unchanged, so a change between two fixtures checked
             // out in the same second would be lost.
             std::fs::write(target, std::fs::read(entry.path()).unwrap()).unwrap();
+        }
+    }
+}
+
+/// In a case's head, this commit id stands for the base's commit, which no
+/// fixture can know, as where a first build begins: the matrix writes the
+/// base's commit in its place.
+const BASE_COMMIT: &str = "0000000000000000000000000000000000000000";
+
+/// Writes `commit` for `BASE_COMMIT` in the files of `overlay` as `to` holds them.
+fn with_base_commit(overlay: &Path, to: &Path, commit: &str) {
+    if !overlay.exists() {
+        return;
+    }
+    for entry in std::fs::read_dir(overlay).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            with_base_commit(&entry.path(), &target, commit);
+        } else if let Ok(text) = std::fs::read_to_string(&target)
+            && text.contains(BASE_COMMIT)
+        {
+            std::fs::write(&target, text.replace(BASE_COMMIT, commit)).unwrap();
         }
     }
 }
@@ -113,12 +139,21 @@ fn repository(name: &str, case: &Case) -> tempfile::TempDir {
     for path in &case.remove {
         std::fs::remove_file(root.join(path)).unwrap();
     }
-    copy_tree(
-        &fixtures()
-            .join("gate")
-            .join(case.head.as_deref().unwrap_or(name))
-            .join("head"),
+    let overlay = fixtures()
+        .join("gate")
+        .join(case.head.as_deref().unwrap_or(name))
+        .join("head");
+    copy_tree(&overlay, root);
+    let base = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "main"])
+        .output()
+        .unwrap();
+    with_base_commit(
+        &overlay,
         root,
+        String::from_utf8(base.stdout).unwrap().trim(),
     );
     git(root, &["add", "-A"]);
     git(root, &["commit", "-q", "--allow-empty", "-m", "head"]);
@@ -172,6 +207,17 @@ fn the_gate_matrix_holds_through_the_command() {
         );
         let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(report["passed"], case.passes, "{name}");
+        for error in &case.errors {
+            assert!(
+                report["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["revision"] == "head"
+                        && e["message"].as_str().unwrap().contains(error.as_str())),
+                "{name}: no head error says …{error}…\n{stdout}"
+            );
+        }
         let outcomes: BTreeMap<String, String> = report["verdicts"]
             .as_array()
             .unwrap()

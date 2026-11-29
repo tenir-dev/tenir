@@ -5,6 +5,7 @@
 
 mod adopt_existing;
 mod argo_cd_reads;
+mod build_fails_midway;
 mod build_from_empty;
 mod common;
 mod conflict_allocation;
@@ -38,6 +39,7 @@ pub const ALL: &[&str] = &[
     "argo-cd-reads-the-record",
     "hold",
     "build-from-empty",
+    "build-fails-midway",
     "remove-keeper",
     "adopt-existing",
     "first-task",
@@ -61,6 +63,7 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
     match name {
         "argo-cd-reads-the-record" => argo_cd_reads::run(cluster).await,
         "build-from-empty" => build_from_empty::run(cluster).await,
+        "build-fails-midway" => build_fails_midway::run(cluster).await,
         "hold" => hold::run(cluster).await,
         "remove-keeper" => remove_keeper::run(cluster).await,
         "adopt-existing" => adopt_existing::run(cluster).await,

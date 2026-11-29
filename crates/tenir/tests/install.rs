@@ -51,6 +51,14 @@ fn on_a_cluster_with_argo_cd() {
             .is_some_and(|n| n.starts_with("argocd-"))),
         "Argo CD's own objects stay out"
     );
+    // The record never renders them on such a cluster, so nothing would take
+    // a retry limit out: they keep Argo CD's own retries from the start.
+    for application in objects.iter().filter(|o| o["kind"] == "Application") {
+        assert!(
+            application["spec"]["syncPolicy"].get("retry").is_none(),
+            "{application:#}"
+        );
+    }
 }
 
 #[test]
@@ -79,6 +87,21 @@ fn on_a_cluster_without_a_gitops_engine() {
         .expect("Argo CD's settings")["data"];
     assert_eq!(settings["timeout.reconciliation"], "30s");
     assert_eq!(settings["timeout.reconciliation.jitter"], "10s");
+    // The cluster is empty, so a wave that fails stops the first build's
+    // sync: `tenir-system` is tried once, until the build is done.
+    let retry = |name: &str| {
+        objects
+            .iter()
+            .find(|o| o["kind"] == "Application" && o["metadata"]["name"] == name)
+            .expect("the application")["spec"]["syncPolicy"]
+            .get("retry")
+            .cloned()
+    };
+    assert_eq!(
+        retry("tenir-system"),
+        Some(serde_json::json!({ "limit": 0 }))
+    );
+    assert_eq!(retry("tenir-apps"), None);
 }
 
 /// The keeper is what installs Agent Substrate, so the keeper's pod that
@@ -245,4 +268,71 @@ fn an_apply_names_its_context_so_that_nothing_reaches_another_cluster() {
         !output.status.success(),
         "a context without --apply is refused"
     );
+}
+
+/// Argo CD as `tenir install` applies it is Argo CD as a first build's
+/// record holds it under `system/argo-cd/`, so the build takes Argo CD's
+/// objects over unchanged, the retry limit of an empty cluster included. The
+/// one difference is the images' registry: the record names the charter's,
+/// and `tenir install`, which reads no charter, upstream's, by the same
+/// digests.
+#[test]
+fn argo_cd_as_installed_is_argo_cd_as_a_first_build_records_it() {
+    fn by_digest(value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                if let Some((_, digest)) = text.rsplit_once('@')
+                    && digest.starts_with("sha256:")
+                {
+                    *text = digest.to_owned();
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(by_digest),
+            Value::Object(map) => map.values_mut().for_each(by_digest),
+            _ => {}
+        }
+    }
+    fn identity(object: &Value) -> (String, String, String, String) {
+        let field = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        (
+            field(&object["apiVersion"]),
+            field(&object["kind"]),
+            field(&object["metadata"]["namespace"]),
+            field(&object["metadata"]["name"]),
+        )
+    }
+    let mut installed: Vec<Value> = objects(&install(&[]));
+    installed.iter_mut().for_each(by_digest);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records/trees/building/platform/lab/system/argo-cd");
+    let mut recorded = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for mut object in serde_saphyr::from_multiple::<Value>(&text).unwrap() {
+            if object.is_null() {
+                continue;
+            }
+            by_digest(&mut object);
+            let found = installed
+                .iter()
+                .find(|o| identity(o) == identity(&object))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{}: {:?} is not installed",
+                        path.display(),
+                        identity(&object)
+                    )
+                });
+            assert_eq!(
+                found,
+                &object,
+                "{}: {:?}",
+                path.display(),
+                identity(&object)
+            );
+            recorded += 1;
+        }
+    }
+    assert!(recorded > 50, "{recorded} objects under {}", dir.display());
 }

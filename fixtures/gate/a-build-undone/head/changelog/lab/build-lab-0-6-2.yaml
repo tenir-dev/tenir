@@ -1,0 +1,83 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Build the platform on lab
+reason: growth/release-notes and growth/triage need a platform, and the cluster has none of it.
+class: platform-install
+undo: revert
+rule:
+  field: authority.platform-install
+  authority: ask
+workloads:
+- growth/release-notes
+- growth/triage
+openedAt: '2026-11-21T09:00:00Z'
+steps:
+- id: argo-cd-argo-cd
+  summary: The argo-cd step of argo-cd v3.6.1, a platform-install change
+  startedAt: '2026-11-21T09:00:00Z'
+  change: acme/record#12
+  revision: 3f9c2e1d4b5a69788796a5b4c3d2e1f0a9b8c7d6
+  finishedAt: '2026-11-21T09:06:00Z'
+  result: passed
+- id: argo-cd-applications
+  summary: The applications step of argo-cd v3.6.1, a platform-install change
+  startedAt: '2026-11-21T09:00:00Z'
+  change: acme/record#12
+  revision: 3f9c2e1d4b5a69788796a5b4c3d2e1f0a9b8c7d6
+  finishedAt: '2026-11-21T09:06:00Z'
+  result: passed
+- id: agent-substrate-installer-access
+  summary: The installer-access step of agent-substrate v1.0.0, a platform-install change
+  startedAt: '2026-11-21T09:00:00Z'
+  change: acme/record#12
+  revision: 3f9c2e1d4b5a69788796a5b4c3d2e1f0a9b8c7d6
+  finishedAt: '2026-11-21T09:06:00Z'
+  result: passed
+- id: agent-substrate-install
+  summary: The install step of agent-substrate v1.0.0, a platform-install change
+  startedAt: '2026-11-21T09:00:00Z'
+  change: acme/record#12
+  revision: 3f9c2e1d4b5a69788796a5b4c3d2e1f0a9b8c7d6
+  finishedAt: '2026-11-21T09:06:00Z'
+  result: passed
+- id: agent-substrate-access-policy
+  summary: The access-policy step of agent-substrate v1.0.0, a reach change
+  startedAt: '2026-11-21T09:00:00Z'
+  change: acme/record#12
+  revision: 3f9c2e1d4b5a69788796a5b4c3d2e1f0a9b8c7d6
+  finishedAt: '2026-11-21T09:08:00Z'
+  result: failed
+  checks:
+  - name: applied
+    result: failed
+    at: '2026-11-21T09:08:00Z'
+    evidence: 'Argo CD ended the sync Failed: one or more synchronization tasks completed unsuccessfully'
+- id: tenir-keeper
+  summary: The keeper step of tenir v0.6.2, a platform-install change
+  startedAt: '2026-11-21T09:00:00Z'
+  change: acme/record#12
+  finishedAt: '2026-11-21T09:08:00Z'
+  result: undone
+- id: tenir-workers-pool
+  summary: The pool step of tenir-workers v1.0.0, a platform-install change
+  startedAt: '2026-11-21T09:00:00Z'
+  change: acme/record#12
+  finishedAt: '2026-11-21T09:08:00Z'
+  result: undone
+- id: ax-database
+  summary: The database step of ax 28c414720e32, a platform-install change
+  startedAt: '2026-11-21T09:00:00Z'
+  change: acme/record#12
+  finishedAt: '2026-11-21T09:08:00Z'
+  result: undone
+- id: ax-server
+  summary: The server step of ax 28c414720e32, a platform-install change
+  startedAt: '2026-11-21T09:00:00Z'
+  change: acme/record#12
+  finishedAt: '2026-11-21T09:08:00Z'
+  result: undone
+approvals:
+- by: avery
+  at: '2026-11-21T09:01:00Z'
+  change: acme/record#12
+outcome: undone

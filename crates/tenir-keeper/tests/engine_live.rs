@@ -118,6 +118,7 @@ fn engine_objects(host: &str, ports: &str) -> Vec<u8> {
             version: Version::V1alpha1,
             cluster: lab.clone(),
             release: env!("CARGO_PKG_VERSION").to_owned(),
+            build: None,
             components: vec![Component {
                 name: tenir.name.clone(),
                 pack: tenir.name.clone(),

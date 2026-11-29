@@ -10,7 +10,7 @@ Tenir keeps an AI platform working on a Kubernetes cluster, for the agents that 
 | --- | --- |
 | Reads what a cluster offers, and writes a record's starting files | [`tenir preflight`](../reference/cli.md#tenir-preflight), [`tenir init`](../reference/cli.md#tenir-init) |
 | Turns a declared image into a drafted workload: wraps it, tries it once in a sandbox, and drafts its file and card | [A declaration](06-runtime-view.md#a-declaration-until-the-card) |
-| Builds the platform the accepted workloads need, component by component, each step checked and recorded | [A platform need](06-runtime-view.md#a-platform-need) |
+| Builds the platform the accepted workloads need, in one pull request on an empty cluster, each step checked and recorded | [The first build](06-runtime-view.md#the-first-build) |
 | Places and proves a workload, checks every run, repairs what the charter lets it repair, and asks the crew that owns the rest | [Acceptance](06-runtime-view.md#acceptance-until-the-workload-is-kept), [a run](06-runtime-view.md#a-run), [repairs](06-runtime-view.md#how-a-failing-workload-is-repaired) |
 | Moves the platform, and itself, to newer releases, and undoes a step that fails | [Upgrading](../guides/upgrading.md), [a failed step](06-runtime-view.md#how-a-failed-step-is-undone) |
 | Stops when ops hold it, and keeps a component where a pin says | [Hold, pin and release](../concepts.md#hold-pin-and-release) |

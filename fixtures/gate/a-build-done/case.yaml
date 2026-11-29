@@ -1,0 +1,10 @@
+# Every step of the build passed: Tenir ends it, with every step's evidence in
+# its entry. That is Tenir's own note and its changelog, which need nobody.
+base: building
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: changelog lab/build-lab-0-6-2 grew, outcome: allowed, why: Tenir writes the changelog }
+  - { change: "platform lab ends its first build, build-lab-0-6-2", outcome: allowed, why: "Tenir's own note: the build ended" }
+  - { change: generated platform/lab/system/argo-cd/applications.yaml changed, outcome: allowed }

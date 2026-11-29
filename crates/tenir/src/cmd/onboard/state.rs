@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,12 @@ pub struct State {
     /// The record repository the step `record` made or found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<super::record::Made>,
+    /// The gate's runner the step `runner` started or found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<super::runner::Made>,
+    /// The gate the step `gate` set up on the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<super::gate::Made>,
     /// When the person agreed to the changes onboarding asks about first.
     #[serde(default, skip_serializing_if = "Agreed::is_empty")]
     pub agreed: Agreed,
@@ -142,6 +148,8 @@ impl State {
             apps: Apps::default(),
             kind: None,
             record: None,
+            runner: None,
+            gate: None,
             agreed: Agreed::default(),
         }
     }
@@ -200,6 +208,13 @@ impl Store {
     /// The folder beside the state where its keys' files go.
     pub fn keys(&self, cluster: &str) -> PathBuf {
         self.dir.join(cluster)
+    }
+
+    /// The gate's runner's work folder, which holds the job's HOME: in the
+    /// keys' folder, which Docker's host can mount, and the container sees
+    /// it alone.
+    pub fn runner(&self, cluster: &str) -> PathBuf {
+        self.keys(cluster).join("runner")
     }
 
     /// The clusters with a state here.
@@ -273,14 +288,20 @@ impl Store {
 
     /// The folder, made readable by the person alone.
     fn private_dir(&self) -> anyhow::Result<()> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .with_context(|| format!("creating {}", self.dir.display()))?;
-        std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("making {} private", self.dir.display()))
+        private_dir(&self.dir)
     }
+}
+
+/// A folder made, or found, and left readable by the person alone: a
+/// folder another step made first is closed too.
+pub fn private_dir(dir: &Path) -> anyhow::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("making {} private", dir.display()))
 }
 
 /// An error when the text holds what looks like a key, a token or a

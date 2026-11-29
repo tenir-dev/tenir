@@ -229,6 +229,7 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
             version: Version::V1alpha1,
             cluster: cluster.clone(),
             release: env!("CARGO_PKG_VERSION").to_owned(),
+            build: None,
             components,
             workloads: Vec::new(),
         },
@@ -249,8 +250,22 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
             continue;
         }
         let text = std::str::from_utf8(bytes).with_context(|| format!("{path}"))?;
-        let documents: Vec<Value> =
+        let mut documents: Vec<Value> =
             serde_saphyr::from_multiple(text).with_context(|| format!("reading {path}"))?;
+        // An Argo CD that Tenir reuses never applies the record's own render
+        // of the applications, which would drop the limit once the platform
+        // is built: so it has Argo CD's own retries from the start.
+        if args.gitops == Gitops::ArgoCd {
+            for document in &mut documents {
+                if document["kind"] == "Application"
+                    && let Some(policy) = document
+                        .pointer_mut("/spec/syncPolicy")
+                        .and_then(Value::as_object_mut)
+                {
+                    policy.remove("retry");
+                }
+            }
+        }
         objects.extend(documents.into_iter().filter(|d| !d.is_null()));
     }
     objects.sort_by_key(|o| priority(o["kind"].as_str().unwrap_or_default()));

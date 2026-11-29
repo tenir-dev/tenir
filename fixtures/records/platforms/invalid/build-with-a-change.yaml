@@ -1,0 +1,16 @@
+# expect: components[1].change | no component carries a change while a build is under way
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.1.0
+build: { entry: build-lab-0-1-0, from: 06da3b73fc9aacf144a061f1c9beb110949f1814 }
+components:
+  - name: argo-cd
+    pack: argo-cd
+    version: v3.2.1
+    reason: The cluster has no GitOps engine.
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.0
+    reason: Tasks run in gVisor sandboxes on Agent Substrate.
+    change: { phase: install, step: install, entry: 20261201t090000-install-agent-substrate }

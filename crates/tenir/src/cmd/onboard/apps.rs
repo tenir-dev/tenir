@@ -427,11 +427,8 @@ async fn convert(s: &Shared, which: Which, code: &str) -> anyhow::Result<App> {
 /// A file readable by the person alone, in a folder that is theirs alone.
 fn private_file(dir: &Path, name: &str, text: &str) -> anyhow::Result<PathBuf> {
     use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    super::state::private_dir(dir)?;
     let path = dir.join(name);
     let _ = std::fs::remove_file(&path);
     let mut file = std::fs::OpenOptions::new()
