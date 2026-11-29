@@ -16,7 +16,6 @@ This page takes you from an empty kind cluster on your own machine to an agent t
 | git, kubectl | kubectl for Kubernetes 1.36 or 1.37 | Agent Substrate v1.0.0 supports these two releases |
 | Rust | 1.100.0; `rustup` installs it from `rust-toolchain.toml` | Builds `tenir`, until there is a release |
 | [`gh`](https://cli.github.com/), `jq` | | Creating the record repository and setting up the gate |
-| [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane) | | Copying the packs' images into the kind registry |
 | A GitHub organisation or account | GitHub Team for an organisation, or Pro for a personal account, to use environments and rulesets on a private repository | The record repository and the two GitHub apps |
 
 About memory and CPU: with Agent Substrate and AX on one kind node, Tenir measured 3.0 to 3.2 GiB of memory in use, and requests of 1.8 CPUs and 2.6 GiB. They were taken with Docker given 12 CPUs and 7.75 GiB, and leave out Argo CD, the keeper and the runs. With the charter below, the worker pool adds three workers of 750m CPU and 768 MiB each. Those requests alone come to more than 4 CPUs, before Argo CD and Kubernetes' own pods, so a Docker with 4 CPUs cannot hold the pool. Give it more. The [measurements of the upstream projects](reference/upstream.md#resources-on-one-kind-node) have the details, including Docker's disk: 18 GB, of which 10 GB were build images that this page does not make.
@@ -123,19 +122,26 @@ On kind, the gate must also reach the kind registry. It checks every image that 
 
 A registry that GitHub's runners can read needs neither.
 
-## 6. Install Tenir on the cluster
+## 6. Copy the images
 
-`tenir install` prints the bootstrap manifests: Argo CD, because the cluster has no GitOps engine, the keeper, and placeholders for the Secrets it expects. They are the only objects you apply by hand. Apply them twice, server-side as Argo CD's manifests need: the first pass creates Argo CD's resource definitions, and ends with errors for Argo CD's projects and applications, which the second pass creates.
+Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. `tenir copy-images` copies every image this release runs into the kind registry: Tenir's own image, then each image the packs pin, each under its digest. It uses your Docker credentials for each registry, as `docker pull` does, and when a registry refuses an image for want of them, it names the `docker login` to run. Running it again copies nothing, so the second line below only reads where Tenir's own image went:
 
-On kind, the keeper also needs the kind cluster's name, for Agent Substrate's installer, and the address at which pods reach the kind registry, which the cluster's nodes and the keeper know by different names:
+```bash
+tenir copy-images --to localhost:5001/acme
+TENIR_IMAGE=$(tenir copy-images --to localhost:5001/acme --json | jq -r .tenirImage)
+echo "$TENIR_IMAGE"
+```
+
+## 7. Install Tenir on the cluster
+
+`tenir install` makes the bootstrap manifests: Argo CD, because the cluster has no GitOps engine, the keeper, and placeholders for the Secrets it expects. They are the only objects you apply by hand, and with `--apply` Tenir applies them for you, with your kubeconfig's credentials for the context you name: server-side, as Argo CD's manifests need, namespaces and Argo CD's resource definitions first, and the rest once the definitions are established. Without `--apply`, it prints them instead.
+
+On kind, the keeper also needs the kind cluster's name, for Agent Substrate's installer, and the address at which pods reach the kind registry, which the cluster's nodes and the keeper know by different names. `--image` gives it its own image from the kind registry, which the nodes pull without signing in:
 
 ```bash
 tenir install --cluster lab --repository https://github.com/acme/record.git \
-  --kind-cluster lab --registry-endpoint localhost:5001=http://kind-registry:5000 > install.yaml
-kubectl --context kind-lab apply --server-side --force-conflicts -f install.yaml
-kubectl --context kind-lab wait --for=condition=Established --timeout=2m \
-  crd/applications.argoproj.io crd/appprojects.argoproj.io
-kubectl --context kind-lab apply --server-side --force-conflicts -f install.yaml
+  --kind-cluster lab --registry-endpoint localhost:5001=http://kind-registry:5000 \
+  --image "$TENIR_IMAGE" --apply --context kind-lab
 ```
 
 Now replace the two placeholder Secrets on the cluster with the real ones. The keeper signs in to GitHub as the `tenir` app; Argo CD reads the record through the same app. Never put these values in the record repository.
@@ -171,22 +177,11 @@ kubectl --context kind-lab -n tenir-system create secret generic tenir-registry-
   --type=kubernetes.io/dockerconfigjson --from-literal=.dockerconfigjson='{"auths":{}}'
 ```
 
-Do not apply `install.yaml` again after this: it would put the placeholders back. Start the keeper again so that it reads its credentials, and wait for it:
+`tenir install --apply` leaves a Secret that is on the cluster already as it is, so running it again does not put the placeholders back. Start the keeper again so that it reads its credentials, and wait for it:
 
 ```bash
 kubectl --context kind-lab -n tenir-system rollout restart deployment/tenir-keeper
 kubectl --context kind-lab -n tenir-system rollout status deployment/tenir-keeper --timeout=5m
-```
-
-## 7. Copy the packs' images
-
-Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. Tenir does not copy them itself yet. Copy every image this release's packs pin into the kind registry:
-
-```bash
-for image in $(sed -n '/^images:/,/^[^ #]/s/^  [A-Za-z]*: //p' tenir/packs/*/pack.yaml); do
-  name=${image%%@*}
-  crane copy "$image" "localhost:5001/acme/${name##*/}@${image#*@}"
-done
 ```
 
 ## 8. Sign in
