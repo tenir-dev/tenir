@@ -36,29 +36,37 @@ pub fn pulled(image: &ImageRef, registry: Option<&RegistryPath>) -> String {
     )
 }
 
-/// Tenir's own image for the release the `tenir` pack pins, as `tenir
-/// install` names it: by the release's tag, since an image cannot pin its
-/// own digest.
-pub fn tenir_image(packs: &Index) -> Option<String> {
+/// Where Tenir's releases publish its own image.
+pub const TENIR_REPOSITORY: &str = "ghcr.io/tenir-dev/tenir";
+
+/// Tenir's own image for the release the `tenir` pack pins, in `repository`,
+/// such as [`TENIR_REPOSITORY`], as `tenir install` names it: by the
+/// release's tag, since an image cannot pin its own digest. Another
+/// repository serves a build of Tenir published under the same tag before
+/// its release.
+pub fn tenir_image(packs: &Index, repository: &str) -> Option<String> {
     let version = packs.get("tenir")?.pin.version().to_owned();
     let version = version.strip_prefix('v').unwrap_or(&version);
-    Some(format!("ghcr.io/tenir-dev/tenir:{version}"))
+    Some(format!("{}:{version}", repository.trim_end_matches('/')))
 }
 
-/// Every image this release runs, copied into `registry`: Tenir's own
-/// first, then each image the packs pin. A record that does not yet name a
-/// component still renders that component's images once the build reaches
-/// it, and the registry has to hold them already. Tenir's own image is
-/// named by its tag, which the copy reads once and copies under the digest
-/// it names.
+/// Tenir's own image, copied into `registry` from `repository` under the
+/// release's tag, to where the keeper's image is pulled from. The copy reads
+/// the tag once and copies the image under the digest it names.
+pub fn tenir_copy(packs: &Index, registry: &RegistryPath, repository: &str) -> Option<Copy> {
+    let image = ImageRef::parse(&tenir_image(packs, repository)?).ok()?;
+    Some(Copy {
+        from: image.to_string(),
+        to: pulled(&image, Some(registry)),
+    })
+}
+
+/// Every image this release's packs pin, copied into `registry`. A record
+/// that does not yet name a component still renders that component's images
+/// once the build reaches it, and the registry has to hold them already.
+/// Tenir's own image is [`tenir_copy`].
 pub fn release_copies(packs: &Index, registry: &RegistryPath) -> Vec<Copy> {
     let mut copies = Vec::new();
-    if let Some(image) = tenir_image(packs).and_then(|i| ImageRef::parse(&i).ok()) {
-        copies.push(Copy {
-            from: image.to_string(),
-            to: pulled(&image, Some(registry)),
-        });
-    }
     for pack in packs.packs() {
         for image in pack.images.values() {
             let copy = Copy {
@@ -127,18 +135,32 @@ mod tests {
     }
 
     #[test]
-    fn a_release_copies_tenir_s_own_image_first_and_every_pinned_one_once() {
+    fn tenir_s_own_image_may_come_from_another_repository_under_the_same_tag() {
+        let packs = Index::builtin().expect("the packs");
+        let registry = RegistryPath::parse("localhost:5001/acme").unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            tenir_copy(&packs, &registry, TENIR_REPOSITORY),
+            Some(Copy {
+                from: format!("ghcr.io/tenir-dev/tenir:{version}"),
+                to: format!("localhost:5001/acme/tenir:{version}"),
+            })
+        );
+        assert_eq!(
+            tenir_copy(&packs, &registry, "ghcr.io/avery/tenir/"),
+            Some(Copy {
+                from: format!("ghcr.io/avery/tenir:{version}"),
+                to: format!("localhost:5001/acme/tenir:{version}"),
+            }),
+            "it goes where the keeper's image is pulled from, whatever repository it came from"
+        );
+    }
+
+    #[test]
+    fn a_release_copies_every_pinned_image_once_and_nothing_else() {
         let packs = Index::builtin().expect("the packs");
         let registry = RegistryPath::parse("localhost:5001/acme").unwrap();
         let copies = release_copies(&packs, &registry);
-        let tenir = format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION"));
-        assert_eq!(
-            copies.first(),
-            Some(&Copy {
-                from: tenir.clone(),
-                to: format!("localhost:5001/acme/tenir:{}", env!("CARGO_PKG_VERSION")),
-            })
-        );
         let pinned: Vec<String> = packs
             .packs()
             .flat_map(|pack| pack.images.values().map(ToString::to_string))
@@ -151,7 +173,7 @@ mod tests {
                 "{image} is copied once"
             );
         }
-        for copy in &copies[1..] {
+        for copy in &copies {
             let image = ImageRef::parse(&copy.from).expect("an image");
             assert!(image.digest().is_some(), "{} is pinned", copy.from);
             assert!(copy.to.ends_with(image.digest().unwrap()), "{copy:?}");
@@ -160,6 +182,12 @@ mod tests {
         let mut unique = pinned.clone();
         unique.sort();
         unique.dedup();
-        assert_eq!(copies.len(), unique.len() + 1, "nothing else is copied");
+        assert_eq!(copies.len(), unique.len(), "nothing else is copied");
+        assert!(
+            !copies
+                .iter()
+                .any(|copy| copy.from.starts_with("ghcr.io/tenir-dev/tenir:")),
+            "Tenir's own image is tenir_copy's, not the packs'"
+        );
     }
 }

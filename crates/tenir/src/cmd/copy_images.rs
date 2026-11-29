@@ -16,7 +16,7 @@ use serde::Serialize;
 use tenir_oci::copy::{self, Copied, CopyError, ImageCopy};
 use tenir_oci::registry::{Access, CredentialSource};
 use tenir_oci::wrap::Endpoint;
-use tenir_packs::mirror;
+use tenir_packs::{Index, mirror};
 use tenir_record::values::{ImageRef, RegistryPath};
 
 #[derive(Debug, clap::Args)]
@@ -24,6 +24,15 @@ pub struct CopyImages {
     /// The charter's registry path, such as localhost:5001/acme.
     #[arg(long)]
     pub to: String,
+    /// The repository Tenir's own image is copied from, under this release's
+    /// tag: another one serves a build of Tenir published before its release.
+    #[arg(
+        long,
+        env = "TENIR_IMAGE_REPOSITORY",
+        default_value = mirror::TENIR_REPOSITORY,
+        value_name = "REPOSITORY"
+    )]
+    pub image_repository: String,
     /// Print each image and where it goes, `from to` on each line, and copy
     /// nothing.
     #[arg(long)]
@@ -83,7 +92,7 @@ pub enum Outcome<'a> {
 
 /// The repository an image goes to: where the packs' tree pulls it from,
 /// without its tag and digest.
-fn repository(to: &str) -> Result<String, CopyError> {
+fn target_repository(to: &str) -> Result<String, CopyError> {
     ImageRef::parse(to)
         .map(|image| image.name().to_owned())
         .map_err(|reason| CopyError::Reference {
@@ -100,33 +109,44 @@ fn host(image: &str) -> String {
     }
 }
 
+/// Every image this release runs, copied into `registry`: Tenir's own from
+/// `repository`, then each image the packs pin.
+fn release(packs: &Index, registry: &RegistryPath, repository: &str) -> Vec<mirror::Copy> {
+    mirror::tenir_copy(packs, registry, repository)
+        .into_iter()
+        .chain(mirror::release_copies(packs, registry))
+        .collect()
+}
+
 /// A size in bytes, for a person.
 fn size(bytes: u64) -> String {
     let megabytes = bytes as f64 / 1_000_000.0;
     format!("{megabytes:.1} MB")
 }
 
-/// Copies every image this release runs into `registry`, Tenir's own first,
-/// with the credentials `credentials` gives for each registry, and tells
-/// `each` how each image ended. An image that fails does not stop the
-/// others.
+/// Copies every image this release runs into `registry`: Tenir's own first,
+/// from `repository` under this release's tag, such as
+/// [`mirror::TENIR_REPOSITORY`], then each image the packs pin. It uses the
+/// credentials `credentials` gives for each registry, and tells `each` how
+/// each image ended. An image that fails does not stop the others.
 pub async fn copy_release(
     registry: &RegistryPath,
+    repository: &str,
     credentials: &CredentialSource,
     endpoints: &[Endpoint],
     jobs: usize,
     mut each: impl FnMut(Outcome<'_>),
 ) -> anyhow::Result<Report> {
     let packs = super::packs()?;
-    let tenir = mirror::tenir_image(&packs);
+    let tenir = mirror::tenir_image(&packs, repository);
     let mut report = Report::default();
-    for wanted in mirror::release_copies(&packs, registry) {
+    for wanted in release(&packs, registry, repository) {
         let started = Instant::now();
         let done = async {
             let image = copy::pin(&wanted.from, credentials, endpoints).await?;
             copy::copy(&ImageCopy {
                 image: &image,
-                to: &repository(&wanted.to)?,
+                to: &target_repository(&wanted.to)?,
                 credentials,
                 endpoints,
                 jobs,
@@ -172,8 +192,17 @@ pub async fn copy_release(
 pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
     let registry = RegistryPath::parse(args.to.trim_end_matches('/'))
         .map_err(|e| anyhow::anyhow!("--to: {e}"))?;
+    let repository = args.image_repository.trim_end_matches('/');
+    let named = ImageRef::parse(&format!("{repository}:tag"))
+        .map_err(|e| anyhow::anyhow!("--image-repository: {e}"))?;
+    if named.name() != repository || repository.contains('@') {
+        anyhow::bail!(
+            "--image-repository {repository:?} names an image; give its repository alone, such as {}",
+            mirror::TENIR_REPOSITORY
+        );
+    }
     if args.list {
-        for copy in mirror::release_copies(&super::packs()?, &registry) {
+        for copy in release(&super::packs()?, &registry, repository) {
             println!("{} {}", copy.from, copy.to);
         }
         return Ok(ExitCode::SUCCESS);
@@ -188,6 +217,7 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
         .context("starting the async runtime")?;
     let report = runtime.block_on(copy_release(
         &registry,
+        repository,
         &credentials,
         &args.endpoint,
         args.jobs,

@@ -833,6 +833,7 @@ The credentials are your Docker configuration's, for each registry, as `docker p
 | Flag | Meaning |
 | --- | --- |
 | `--to <TO>` | The charter's registry path, such as `localhost:5001/acme`. |
+| `--image-repository <REPOSITORY>` | The repository Tenir's own image is copied from, under this release's tag, so that a build of Tenir published before its release can be run. Also read from `TENIR_IMAGE_REPOSITORY`, the variable the gate's workflow reads for the same. Default: `ghcr.io/tenir-dev/tenir`. |
 | `--list` | Print each image and where it goes, `from to` on each line, and copy nothing. |
 | `--jobs <JOBS>` | Blobs copied at once. Default: 4. |
 | `--registry-config <FILE>` | A Docker configuration file with the registries' credentials. Without it, `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`. |
