@@ -36,7 +36,7 @@ The keeper never holds the `tenir-verify` key, so a keeper that is wrong or take
 | `tenir-record-repository`: `githubAppID`, `githubAppInstallationID`, `githubAppPrivateKey` | Kubernetes Secret | Namespace `argocd` on the cluster | Argo CD, to read the record |
 | The `tenir` app's Client ID | Environment variable `TENIR_GITHUB_CLIENT_ID` | The machine of each person who uses the CLI | `tenir login`. It is not secret. |
 
-The two Kubernetes Secrets are created when you [install Tenir](../quickstart.md#6-install-tenir-on-the-cluster). This guide gets you the values.
+The two Kubernetes Secrets are created when you [install Tenir](../quickstart.md#7-install-tenir-on-the-cluster). This guide gets you the values.
 
 ## 0. Before you start
 
