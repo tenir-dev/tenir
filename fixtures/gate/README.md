@@ -28,6 +28,7 @@ The head revision is the base, minus the removed files, with the case's
 In a head, the commit id `0000000000000000000000000000000000000000` stands
 for the base's commit, which a case cannot know, such as the `build.from` of
 a first build that opens. The matrix through `tenir verify` writes the base's
-commit in its place before it commits the head. The matrix of
+commit in its place before it commits the head, and so does
+`suite/gate/run.sh` on GitHub. The matrix of
 `tenir-charter`'s own tests, which makes no commit, takes that id for the
 base's commit.
