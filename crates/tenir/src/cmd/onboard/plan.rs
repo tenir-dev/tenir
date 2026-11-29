@@ -118,6 +118,7 @@ impl StepId {
                     | Self::Runner
                     | Self::Gate
                     | Self::Images
+                    | Self::Install
                     | Self::Context
                     | Self::Sample
                     | Self::Build
@@ -569,11 +570,7 @@ pub(crate) mod tests {
         assert!(plan.done.is_empty());
         for step in &plan.steps {
             assert!(step.waits_on.is_empty(), "{step:?}");
-            assert_eq!(
-                step.built,
-                matches!(step.by, By::Choose | By::Click) || step.id != StepId::Install,
-                "{step:?}"
-            );
+            assert!(step.built, "{step:?}");
         }
         assert_eq!(plan.steps.iter().filter(|s| s.by == By::Choose).count(), 4);
         let record = plan

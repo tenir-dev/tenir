@@ -50,10 +50,11 @@ pub struct State {
     /// own image, pinned by digest, for the step `install`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<super::images::Made>,
-    /// The keeper's address, which the step `install` keeps once Tenir
-    /// answers there; the step `context` gives it to the other commands.
+    /// Where the keeper answers, which the step `install` keeps once the
+    /// keeper is ready: its Service on the cluster. The step `context` gives
+    /// it to the other commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keeper: Option<String>,
+    pub keeper: Option<crate::cmd::login::Keeper>,
     /// When the person agreed to the changes onboarding asks about first.
     #[serde(default, skip_serializing_if = "Agreed::is_empty")]
     pub agreed: Agreed,

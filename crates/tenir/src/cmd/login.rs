@@ -85,9 +85,101 @@ pub struct Context {
     /// The ID of the app `tenir-verify`, whose check alone is the gate's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_app: Option<u64>,
-    /// The keeper's address, once Tenir is installed and answers there.
+    /// Where the keeper answers, once Tenir is installed: an address, or
+    /// its Service on the cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keeper: Option<String>,
+    pub keeper: Option<Keeper>,
+}
+
+/// Where the keeper answers: an address, or its Service on a cluster, which
+/// a command reaches through a port-forward of the person's own kubeconfig
+/// for as long as it runs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Keeper {
+    Address(String),
+    Service(KeeperService),
+}
+
+/// The keeper's Service, as `kubectl port-forward service/<service>` names
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeeperService {
+    /// The kubeconfig's context of the cluster.
+    pub context: String,
+    pub namespace: String,
+    pub service: String,
+    pub port: u16,
+}
+
+impl std::fmt::Display for Keeper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Address(address) => f.write_str(address),
+            Self::Service(s) => write!(
+                f,
+                "the Service {}/{} of the context {}, port {}",
+                s.namespace, s.service, s.context, s.port
+            ),
+        }
+    }
+}
+
+/// The keeper, reached from this shell: its address, and the port-forward
+/// that carries it, open until this is dropped.
+#[derive(Debug)]
+pub struct Reached {
+    address: String,
+    forward: Option<super::forward::Forward>,
+}
+
+impl Reached {
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Why the port-forward cut a connection, when it did.
+    pub fn cut(&self) -> Option<String> {
+        self.forward
+            .as_ref()
+            .and_then(super::forward::Forward::last_error)
+    }
+}
+
+/// What a request that did not reach `keeper` says, with why the
+/// port-forward cut it, when it did.
+pub fn unreached(keeper: &Keeper, reached: &Reached) -> String {
+    let through = reached
+        .forward
+        .as_ref()
+        .map(|f| format!(", through {}", f.target()))
+        .unwrap_or_default();
+    match reached.cut() {
+        Some(why) => {
+            format!("reaching the keeper at {keeper}{through}: the port-forward was cut: {why}")
+        }
+        None => format!("reaching the keeper at {keeper}{through}"),
+    }
+}
+
+/// Reaches `keeper`: its address as it is, or a port-forward to its Service.
+pub async fn reach(keeper: &Keeper) -> anyhow::Result<Reached> {
+    match keeper {
+        Keeper::Address(address) => Ok(Reached {
+            address: address.clone(),
+            forward: None,
+        }),
+        Keeper::Service(s) => {
+            let forward = super::forward::open(&s.context, &s.namespace, &s.service, s.port)
+                .await
+                .with_context(|| format!("a port-forward to the keeper, {keeper}"))?;
+            Ok(Reached {
+                address: forward.address().to_owned(),
+                forward: Some(forward),
+            })
+        }
+    }
 }
 
 /// Where the context is kept: `context.json`, beside `login.json`.
@@ -143,11 +235,12 @@ pub fn verify_app(given: Option<u64>) -> anyhow::Result<Option<u64>> {
     Ok(context()?.and_then(|c| c.verify_app))
 }
 
-/// The keeper's address: the one given, else the context's. A context
-/// without one yet says so; with no context, the port-forward's address.
-pub fn keeper(given: Option<&str>) -> anyhow::Result<String> {
+/// The keeper: the address given, else the context's address or Service. A
+/// context without one yet says so; with no context, the port-forward's
+/// address.
+pub fn keeper(given: Option<&str>) -> anyhow::Result<Keeper> {
     if let Some(given) = given {
-        return Ok(given.to_owned());
+        return Ok(Keeper::Address(given.to_owned()));
     }
     match context()? {
         Some(Context {
@@ -158,7 +251,7 @@ pub fn keeper(given: Option<&str>) -> anyhow::Result<String> {
             "the keeper's address is not known yet: tenir onboard keeps it in {} once it has installed Tenir; until then give --keeper or TENIR_KEEPER",
             context_path()?.display()
         ),
-        None => Ok(DEFAULT_KEEPER.to_owned()),
+        None => Ok(Keeper::Address(DEFAULT_KEEPER.to_owned())),
     }
 }
 
@@ -277,4 +370,46 @@ pub fn whoami() -> anyhow::Result<ExitCode> {
     let sign_in = runtime.block_on(identity())?;
     println!("Signed in as {}.", sign_in.login);
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn the_context_names_the_keeper_by_its_address_or_its_service() {
+        let address: Context =
+            serde_json::from_value(json!({ "keeper": "http://127.0.0.1:8080" })).expect("read");
+        assert_eq!(
+            address.keeper,
+            Some(Keeper::Address("http://127.0.0.1:8080".into()))
+        );
+        let service = json!({
+            "keeper": { "context": "kind-lab", "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 },
+        });
+        let read: Context = serde_json::from_value(service.clone()).expect("read");
+        let Some(Keeper::Service(s)) = &read.keeper else {
+            panic!("{:?}", read.keeper);
+        };
+        assert_eq!((s.context.as_str(), s.port), ("kind-lab", 8080));
+        assert_eq!(serde_json::to_value(&read).expect("JSON"), service);
+        assert_eq!(
+            read.keeper.expect("keeper").to_string(),
+            "the Service tenir-system/tenir-keeper of the context kind-lab, port 8080"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_address_is_reached_as_it_is() {
+        let keeper = Keeper::Address("http://127.0.0.1:8080".into());
+        let reached = reach(&keeper).await.expect("reached");
+        assert_eq!(reached.address(), "http://127.0.0.1:8080");
+        assert!(reached.cut().is_none());
+        assert_eq!(
+            unreached(&keeper, &reached),
+            "reaching the keeper at http://127.0.0.1:8080"
+        );
+    }
 }
