@@ -457,14 +457,25 @@ case_liftrefused() {
   check "tenir onboard never runs" never_onboarded
 }
 
-# Serves the case's folder served/ on 127.0.0.1, and sets port.
+# Serves the case's folder served/ on 127.0.0.1, and sets port, as
+# suite/onboard.sh serves a release: without a lookup of the address's name.
 serve() {
   local _
-  python3 -u -m http.server 0 --bind 127.0.0.1 --directory "${c}/served" >"${c}/server.log" 2>&1 &
+  python3 -I -u - "${c}/served" >"${c}/server.log" 2>&1 <<'EOF' &
+import functools, http.server, socketserver, sys
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])
+with Server(("127.0.0.1", 0), handler) as server:
+    print("port %d" % server.server_address[1])
+    server.serve_forever()
+EOF
   server=$!
   port=""
   for _ in $(seq 1 150); do
-    port=$(sed -n 's/.* port \([0-9][0-9]*\) .*/\1/p' "${c}/server.log" | head -n 1)
+    port=$(sed -n 's/^port \([0-9][0-9]*\)$/\1/p' "${c}/server.log" | head -n 1)
     [[ -z ${port} ]] || break
     sleep 0.2
   done

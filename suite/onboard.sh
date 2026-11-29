@@ -235,11 +235,23 @@ release() {
     cp "${root}/scripts/install.sh" "${run}/served/install.sh"
     cp "${root}/scripts/install.sh" "${run}/served/v${version}/install.sh"
     echo "${version}" >"${run}/served/latest"
-    # Python can take seconds to start, as on a Mac through Xcode's shim.
-    python3 -u -m http.server 0 --bind 127.0.0.1 --directory "${run}/served" >"${run}/server.log" 2>&1 &
+    # A server of the folder on 127.0.0.1, which prints its free port first.
+    # Python's own `python3 -m http.server` looks the address's name up in DNS
+    # as it starts, which can take longer than half a minute; this does not.
+    python3 -I -u - "${run}/served" >"${run}/server.log" 2>&1 <<'EOF' &
+import functools, http.server, socketserver, sys
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])
+with Server(("127.0.0.1", 0), handler) as server:
+    print("port %d" % server.server_address[1])
+    server.serve_forever()
+EOF
     server=$!
     for _ in $(seq 1 150); do
-      port=$(sed -n 's/.* port \([0-9][0-9]*\) .*/\1/p' "${run}/server.log" | head -n 1)
+      port=$(sed -n 's/^port \([0-9][0-9]*\)$/\1/p' "${run}/server.log" | head -n 1)
       [[ -z ${port} ]] || break
       sleep 0.2
     done
