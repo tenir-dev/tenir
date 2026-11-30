@@ -4386,7 +4386,8 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
     // Tenir's own image is asked for under the release's tag too, which the
     // copy puts it under beside its digest.
     let mut wanted = wanted;
-    let tenir_to = stdout(&listed)
+    let list = stdout(&listed);
+    let tenir_to = list
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
