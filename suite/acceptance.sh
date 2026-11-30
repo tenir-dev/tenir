@@ -270,7 +270,7 @@ onboarding() {
       status=1
       return
     fi
-    crane push "${images}/tenir-${version}" "${TENIR_IMAGE_REPOSITORY}:${version}" > /dev/null
+    crane push "${images}/tenir-${version}" "${TENIR_IMAGE_REPOSITORY}:${version}" > "${logs}/candidate-image.log" 2>&1
     local pushed
     pushed="$(crane digest "${TENIR_IMAGE_REPOSITORY}:${version}")"
     if [[ "${pushed}" != "${named}" ]]; then
