@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use tenir_charter::{Outcome, Report, Request, Revision, verdict};
 use tenir_packs::Index;
 use tenir_record::Snapshot;
+use tenir_record::class::ChangeClass;
 use tenir_record::values::Timestamp;
 
 const REASON: &str = "    reason: Tasks run in gVisor sandboxes on Agent Substrate.\n";
@@ -96,6 +97,64 @@ fn a_note_that_changes_only_a_reason_passes() {
             .collect::<Vec<_>>(),
         ["component lab/agent-substrate noted: reason"]
     );
+}
+
+const WORKERS_PACK: &str = "    pack: worker-pool\n";
+
+/// A component that keeps its name and its version but names another pack
+/// is judged as what it changes: the old pack's removal and each step of the
+/// new pack's install, each by its own class, as a swap. It is never a note
+/// that Tenir writes alone.
+#[test]
+fn a_component_that_names_another_pack_in_place_is_judged_as_a_swap_not_a_note() {
+    let base = built("", REASON);
+    let mut head = base.clone();
+    let platform = String::from_utf8(head["platform/lab/platform.yaml"].clone()).unwrap();
+    assert!(platform.contains(WORKERS_PACK));
+    head.insert(
+        "platform/lab/platform.yaml".into(),
+        platform
+            .replace(WORKERS_PACK, "    pack: agent-substrate\n")
+            .into_bytes(),
+    );
+    let report = judge(base, head);
+    let judged = |change: &str| {
+        report
+            .verdicts
+            .iter()
+            .find(|v| v.change == change)
+            .unwrap_or_else(|| panic!("{change} is judged: {:#?}", report.verdicts))
+    };
+    assert!(
+        report.verdicts.iter().all(|v| !v.change.contains("noted")),
+        "{:#?}",
+        report.verdicts
+    );
+    for change in [
+        "component lab/tenir-workers removed",
+        "component lab/tenir-workers installed at v1.0.0",
+    ] {
+        let verdict = judged(change);
+        assert_eq!(
+            verdict.class,
+            Some(ChangeClass::PlatformSwap),
+            "{verdict:#?}"
+        );
+        assert!(
+            matches!(&verdict.outcome, Outcome::Needs { from } if from.iter().any(|r| r.crew == "ops")),
+            "{verdict:#?}"
+        );
+    }
+    // Each step of the new pack's install, by its own class.
+    let reach = judged("component lab/tenir-workers at step access-policy of its install");
+    assert_eq!(reach.class, Some(ChangeClass::Reach), "{reach:#?}");
+    let install = judged("component lab/tenir-workers at step install of its install");
+    assert_eq!(
+        install.class,
+        Some(ChangeClass::PlatformInstall),
+        "{install:#?}"
+    );
+    assert!(!report.passed);
 }
 
 const START: &str = "0123456789abcdef0123456789abcdef01234567";
