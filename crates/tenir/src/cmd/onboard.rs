@@ -25,6 +25,7 @@ mod install;
 mod kept;
 mod kind;
 mod machine;
+mod next;
 mod plan;
 mod pulls;
 mod record;
@@ -63,6 +64,12 @@ pub enum Command {
     /// Take down what onboarding made on this machine: the kind cluster,
     /// and the registry it started. It asks first, unless `--yes`.
     Down,
+    /// The step to do now: what it is, who does it, the command, why, and
+    /// what waits on you first. It changes nothing.
+    Next,
+    /// Every step to "kept", done or not, and the next one. It changes
+    /// nothing.
+    Status,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -154,6 +161,8 @@ pub fn run(args: &Onboard) -> anyhow::Result<ExitCode> {
     let ran = match args.command {
         Some(Command::Discover) => runtime.block_on(discover(&args.options)),
         Some(Command::Down) => runtime.block_on(down(&args.options)),
+        Some(Command::Next) => runtime.block_on(next::next(&args.options)),
+        Some(Command::Status) => runtime.block_on(next::status(&args.options)),
         None => runtime.block_on(go(&args.options)),
     };
     Ok(ran.unwrap_or_else(|e| {

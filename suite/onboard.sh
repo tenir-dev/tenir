@@ -495,7 +495,9 @@ onboard() {
   if [[ -n ${timed_out} ]]; then
     fail "tenir onboard did not keep the task within $(took "${limit}"), and was stopped"
   elif [[ ${onboarded} == 2 ]]; then
-    fail "tenir onboard ended with 2: it waits on a person, or its command line was refused: ${last}"
+    fail "tenir onboard ended with 2: it waits on a person: ${last}"
+  elif [[ ${onboarded} == 64 ]]; then
+    fail "tenir onboard ended with 64: it refused its command line: ${last}"
   elif [[ ${onboarded} != 0 ]]; then
     fail "tenir onboard ended with ${onboarded}: ${last}"
   elif [[ -z "$(field "${run}/home/onboard/${cluster}.json" done.kept.at)" ]]; then
