@@ -3,7 +3,11 @@
 name: release
 
 # A version tag builds and publishes a release and its image. A manual run
-# builds everything and publishes nothing.
+# builds everything and publishes nothing. With candidate set, it builds the
+# macOS binary too and keeps what the release would publish as artifacts:
+# `candidate`, the three archives and SHA256SUMS, and `image`, Tenir's image
+# as an OCI layout. That is the release before its tag, which
+# suite/acceptance.sh --candidate tries on the commit the tag will name.
 #
 # Nothing is published unless ci.yml, the four commands among it, passes on
 # the tagged commit: the image and the release wait for it. A tag whose
@@ -14,6 +18,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: Build the macOS binary too, and keep the release's files and image as artifacts, for the acceptance run before the tag
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,6 +57,13 @@ jobs:
             echo "publish=false" >> "${GITHUB_OUTPUT}"
           fi
           echo "version=${crate}" >> "${GITHUB_OUTPUT}"
+      # The notes are the version's entry in CHANGELOG.md, so a release or a
+      # candidate without one stops here, before anything is built.
+      - name: The version's entry in CHANGELOG.md
+        if: steps.version.outputs.publish == 'true' || inputs.candidate
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: scripts/release-notes.sh "${VERSION}" sha256:unknown > /dev/null
 
   # The tagged commit passes CI before anything is published.
   checks:
@@ -116,10 +132,11 @@ jobs:
 
   # The macOS binary links Apple's Security framework through the TLS
   # certificate verifier, which zig cannot cross-link, so it builds on a Mac.
-  # Only for a release tag: a macOS runner costs ten times the minutes.
+  # Only for a release tag or a candidate: a macOS runner costs ten times the
+  # minutes.
   macos:
     needs: version
-    if: needs.version.outputs.publish == 'true'
+    if: needs.version.outputs.publish == 'true' || inputs.candidate
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -178,6 +195,9 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: ${{ needs.version.outputs.publish == 'true' }}
+          # A candidate's image is kept as an OCI layout, as the pack-export
+          # workflow keeps the packs' images, and pushed nowhere.
+          outputs: ${{ inputs.candidate && format('type=oci,dest=layouts/tenir-{0},tar=false', needs.version.outputs.version) || '' }}
           tags: ${{ env.IMAGE }}:${{ needs.version.outputs.version }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -202,6 +222,25 @@ jobs:
             cat anonymous.txt
             if [[ "${PRIVATE}" != "true" ]]; then echo "the image of a public repository cannot be pulled without signing in"; exit 1; fi
           fi
+      # REFERENCE names the image as suite/cluster/load-images.sh reads it, by
+      # the digest it must arrive under.
+      - name: The candidate's image, named by its digest
+        if: inputs.candidate
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          test -f "layouts/tenir-${VERSION}/index.json"
+          [[ "${DIGEST}" == sha256:* ]] || { echo "the build gave no digest for the image"; exit 1; }
+          echo "${IMAGE}:${VERSION}@${DIGEST}" > "layouts/tenir-${VERSION}/REFERENCE"
+          cat "layouts/tenir-${VERSION}/REFERENCE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.candidate
+        with:
+          name: image
+          path: layouts/
+          retention-days: 7
+          if-no-files-found: error
 
   release:
     needs: [version, checks, linux, macos, image]
@@ -211,6 +250,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: linux-*
@@ -226,10 +268,47 @@ jobs:
         run: |
           sha256sum tenir-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
+          scripts/release-notes.sh "${VERSION}" "${DIGEST}" > "${RUNNER_TEMP}/notes.md"
           gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --verify-tag \
-            --title "Tenir ${VERSION}" \
-            --notes "Binaries for linux/amd64, linux/arm64 and macOS arm64, with SHA256SUMS. Image: ${IMAGE}:${VERSION} (${DIGEST})." \
+            --title "Tenir ${VERSION}" --notes-file "${RUNNER_TEMP}/notes.md" \
             tenir-*.tar.gz SHA256SUMS
+
+  # A candidate's files, as the release job would publish them, for the
+  # acceptance run before the tag.
+  candidate:
+    needs: [version, checks, linux, macos, image]
+    if: inputs.candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos
+      # notes.md is what the release's notes would be, to read before the tag.
+      - name: The release's files, with checksums, and its notes
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          mkdir candidate
+          mv tenir-*.tar.gz candidate/
+          scripts/release-notes.sh "${VERSION}" "${DIGEST}" > candidate/notes.md
+          cd candidate
+          sha256sum tenir-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate
+          path: candidate/
+          retention-days: 7
+          if-no-files-found: error
 
   # dl.tenir.dev serves each release to the install line,
   # `curl -fsSL https://dl.tenir.dev/install.sh | bash`: v<version>/ holds the

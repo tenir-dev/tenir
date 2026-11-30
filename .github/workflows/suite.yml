@@ -5,6 +5,16 @@ name: suite
 # The suite on a hosted Linux runner: a kind cluster made with Agent
 # Substrate's own script, and the scenarios named, or all of them. It runs
 # only when someone starts it: a few scenarios take an hour, all of them several.
+#
+# With candidate set, it runs the cluster half of a release's acceptance
+# before the tag, `suite/acceptance.sh --candidate <run> --only cluster`:
+# the candidate's Linux CLI and image, from a manual run of the release
+# workflow on this commit with candidate set, then every scenario of a full
+# run, the live tests but the contract test, and the console, in this
+# runner's Chrome. This runner's kernel counts memory pressure, which two
+# scenarios need. Scenarios named with it rehearse those alone, which is no
+# acceptance. The acceptance's logs, through Tenir's secret filter, are kept
+# as the artifact acceptance-logs.
 on:
   workflow_dispatch:
     inputs:
@@ -12,10 +22,16 @@ on:
         description: The scenarios to run, separated by spaces. Empty runs them all.
         required: false
         default: ""
+      candidate:
+        description: The ID of a manual run of the release workflow on this commit, with candidate set, whose acceptance to run. Empty runs the scenarios on this checkout.
+        required: false
+        default: ""
 
 permissions:
   contents: read
   packages: read
+  # The candidate's artifacts, from its run of the release workflow.
+  actions: read
 
 concurrency:
   group: suite
@@ -27,8 +43,30 @@ env:
 jobs:
   suite:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Every scenario of a full run, on this runner's two CPUs, with the live
+    # tests and the console after them, takes hours. GitHub stops a job at six.
+    timeout-minutes: 330
     steps:
+      # Two scenarios need the kernel to count memory pressure (PSI), so the
+      # log says first what this runner is.
+      - name: The runner
+        run: |
+          echo "kernel $(uname -r), $(nproc) CPUs"
+          free -h
+          df -h / /mnt
+          if [[ -r /proc/pressure/memory ]]; then
+            echo "the kernel counts memory pressure:"
+            cat /proc/pressure/memory
+          else
+            echo "the kernel has no memory pressure counters (PSI)"
+          fi
+      # The runner's disk has 14 GB free, less than the suite's builds, the
+      # kind nodes and the platform's images take. These toolchains are not
+      # used here.
+      - name: Room on the disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: crane, which copies the pack images into the kind registry
@@ -44,17 +82,46 @@ jobs:
       # Go builds the kind that Agent Substrate's script pins; GOTOOLCHAIN
       # fetches the Go release its tools ask for.
       - name: The suite
+        if: inputs.candidate == ''
         env:
           GOTOOLCHAIN: auto
           SCENARIOS: ${{ inputs.scenarios }}
         run: |
           read -r -a chosen <<< "${SCENARIOS}"
           suite/run.sh "${chosen[@]}"
+      # A rehearsal that passed ends with 3: it is no acceptance, and no
+      # failure either.
+      - name: The candidate's acceptance, its cluster half
+        if: inputs.candidate != ''
+        env:
+          GOTOOLCHAIN: auto
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ inputs.candidate }}
+          TENIR_ACCEPTANCE_SCENARIOS: ${{ inputs.scenarios }}
+          TENIR_ACCEPTANCE_LOGS: ${{ runner.temp }}/acceptance-logs
+          TENIR_SUITE_CHROME: /usr/bin/google-chrome
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          code=0
+          suite/acceptance.sh "v${version}" --candidate "${CANDIDATE}" --only cluster || code=$?
+          if [[ "${code}" == 3 ]]; then
+            echo "::notice title=rehearsal::Only the scenarios named ran: no acceptance."
+            exit 0
+          fi
+          exit "${code}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && inputs.candidate != ''
+        with:
+          name: acceptance-logs
+          path: ${{ runner.temp }}/acceptance-logs
+          retention-days: 30
+          if-no-files-found: warn
       - name: The cluster, when the suite failed
         if: failure()
         run: |
-          kubeconfig=suite/.tmp/kubeconfig
-          [[ -f "${kubeconfig}" ]] || exit 0
-          kubectl --kubeconfig "${kubeconfig}" get pods -A -o wide || true
-          kubectl --kubeconfig "${kubeconfig}" get events -A --sort-by=.lastTimestamp | tail -n 100 || true
-          kubectl --kubeconfig "${kubeconfig}" -n argocd get applications -o yaml || true
+          for kubeconfig in suite/.tmp/kubeconfig suite/.tmp-acceptance/kubeconfig; do
+            [[ -f "${kubeconfig}" ]] || continue
+            kubectl --kubeconfig "${kubeconfig}" get pods -A -o wide || true
+            kubectl --kubeconfig "${kubeconfig}" get events -A --sort-by=.lastTimestamp | tail -n 100 || true
+            kubectl --kubeconfig "${kubeconfig}" -n argocd get applications -o yaml || true
+          done
