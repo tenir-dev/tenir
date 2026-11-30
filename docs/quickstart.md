@@ -46,9 +46,13 @@ If a step stops, it says why. Run `tenir onboard` again once that is fixed: it g
 
 ### Or let your coding agent do it
 
-Give your coding agent the line of step 1, then this: "Run `tenir onboard discover` and show me its plan. Then run `tenir onboard`. When it stops on a question, ask me, and pass `--yes` or `--approve` only on my word. Tell me when a page on GitHub is mine to click."
+Give your coding agent, such as Claude Code, this, and answer what it asks:
 
-When an agent runs it, `tenir onboard` asks nothing at a prompt: it stops with exit status 2, and says what it waits for and the command that gives it.
+```text
+Install Tenir with `curl -fsSL https://dl.tenir.dev/install.sh | bash`, then run `tenir onboard guide` and follow it.
+```
+
+`tenir onboard guide` prints what the agent follows, and it is part of `tenir`, so it matches the release. The agent runs `tenir onboard discover` and shows you the plan, asks you each choice and question once before any change, then takes the steps with `tenir onboard next`, telling you when a page on GitHub is yours to click. It passes `--yes` and `--approve` only on your word, and never reads a key's file. When an agent runs it, `tenir onboard` asks nothing at a prompt: it stops with exit status 2, and says what it waits for.
 
 ## What you will click
 

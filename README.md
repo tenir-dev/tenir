@@ -25,13 +25,13 @@ curl -fsSL https://dl.tenir.dev/install.sh | bash    # installs tenir, checked a
 tenir onboard                                        # a kind cluster, a record behind the gate, an agent kept
 ```
 
-The [quickstart](docs/quickstart.md) says what you need, what you will click and what you have at the end. `tenir onboard` comes with Tenir's next release; until then, [onboarding by hand](docs/guides/onboarding-by-hand.md) takes each step yourself.
-
 With a coding agent, such as Claude Code, give it this and answer what it asks:
 
 ```text
 Install Tenir with `curl -fsSL https://dl.tenir.dev/install.sh | bash`, then run `tenir onboard guide` and follow it.
 ```
+
+The [quickstart](docs/quickstart.md) says what you need, what you will click and what you have at the end. `tenir onboard` comes with Tenir's next release; until then, [onboarding by hand](docs/guides/onboarding-by-hand.md) takes each step yourself.
 
 ---
 
