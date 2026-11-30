@@ -292,6 +292,6 @@ GitHub's own runners cannot read the kind cluster's registry, so on kind `tenir 
 ### Not yet proven
 
 - Tenir has been run on kind only, on one arm64 node: not on a cluster with more than one node, on amd64 nodes, or on a production cluster.
-- The keeper inside the cluster, as `tenir install` deploys it, has built a platform and kept a task on kind only: with release 0.6.0, from `main` as one pull request on 2026-11-29, and in each run of `tenir onboard`. The end-to-end scenarios run the keeper in the suite's own process, under the keeper's own account; release 0.5.0's 18 passed in one run on a fresh kind cluster.
+- The keeper inside the cluster, as `tenir install` deploys it, has built a platform and kept a task on kind only: with release 0.6.0, from `main` as one pull request on 2026-11-29, and with `tenir onboard` from `main`, on 2026-11-30. The end-to-end scenarios run the keeper in the suite's own process, under the keeper's own account; release 0.5.0's 18 passed in one run on a fresh kind cluster.
 - The engine has been run against a stand-in model, not against real models.
 - A run that goes over its memory limit is read as such only when its sandbox says so. On a kind cluster in Rancher Desktop, the kernel kills gVisor's own process instead, AX reports that the sandbox exited, and Tenir sees a run that failed: it runs it twice more, then asks the team without naming memory or the allocation. On Docker Desktop the same run is read as memory.
