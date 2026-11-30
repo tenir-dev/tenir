@@ -130,6 +130,13 @@ pub struct NodeInfo {
     pub roles: Vec<String>,
     /// Whether new pods can land on it: not cordoned and without a `NoSchedule` or `NoExecute` taint.
     pub schedulable: bool,
+    /// Whether it is cordoned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cordoned: bool,
+    /// The taints that keep new pods off it, `NoSchedule` and `NoExecute`,
+    /// each as kubectl shows it: `key=value:effect`, or `key:effect`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taints: Vec<String>,
     pub allocatable_cpu_millis: u64,
     pub allocatable_memory_bytes: u64,
 }
@@ -461,11 +468,18 @@ fn node_info(node: &Node) -> NodeInfo {
     let status = node.status.clone().unwrap_or_default();
     let info = status.node_info.unwrap_or_default();
     let allocatable = status.allocatable.unwrap_or_default();
-    let tainted = spec
+    let taints: Vec<String> = spec
         .taints
+        .clone()
         .unwrap_or_default()
         .iter()
-        .any(|t| t.effect == "NoSchedule" || t.effect == "NoExecute");
+        .filter(|t| t.effect == "NoSchedule" || t.effect == "NoExecute")
+        .map(|t| match t.value.as_deref() {
+            Some(value) if !value.is_empty() => format!("{}={value}:{}", t.key, t.effect),
+            _ => format!("{}:{}", t.key, t.effect),
+        })
+        .collect();
+    let cordoned = spec.unschedulable.unwrap_or(false);
     let mut roles: Vec<String> = node
         .metadata
         .labels
@@ -483,7 +497,9 @@ fn node_info(node: &Node) -> NodeInfo {
         container_runtime: info.container_runtime_version,
         provider_id: spec.provider_id,
         roles,
-        schedulable: !spec.unschedulable.unwrap_or(false) && !tainted,
+        schedulable: !cordoned && taints.is_empty(),
+        cordoned,
+        taints,
         allocatable_cpu_millis: quantity::cpu_millis(&allocatable),
         allocatable_memory_bytes: quantity::memory_bytes(&allocatable),
     }
@@ -560,5 +576,68 @@ fn workload(
         desired,
         ready,
         images,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use k8s_openapi::api::core::v1::{Node, NodeSpec, Taint};
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+    use super::node_info;
+
+    fn taint(key: &str, value: Option<&str>, effect: &str) -> Taint {
+        Taint {
+            key: key.into(),
+            value: value.map(Into::into),
+            effect: effect.into(),
+            ..Taint::default()
+        }
+    }
+
+    fn node(unschedulable: bool, taints: Vec<Taint>) -> Node {
+        Node {
+            metadata: ObjectMeta {
+                name: Some("worker-2".into()),
+                ..ObjectMeta::default()
+            },
+            spec: Some(NodeSpec {
+                unschedulable: Some(unschedulable),
+                taints: Some(taints),
+                ..NodeSpec::default()
+            }),
+            ..Node::default()
+        }
+    }
+
+    /// A node says why new pods cannot land on it: cordoned, and each taint
+    /// that keeps them off, as kubectl shows it; a taint that only prefers
+    /// them elsewhere keeps nothing off.
+    #[test]
+    fn a_node_says_why_new_pods_cannot_land_on_it() {
+        let held = node_info(&node(
+            true,
+            vec![
+                taint("node.kubernetes.io/not-ready", None, "NoSchedule"),
+                taint("spot", Some("yes"), "PreferNoSchedule"),
+                taint("dedicated", Some("gpu"), "NoExecute"),
+            ],
+        ));
+        assert!(!held.schedulable && held.cordoned, "{held:?}");
+        assert_eq!(
+            held.taints,
+            [
+                "node.kubernetes.io/not-ready:NoSchedule",
+                "dedicated=gpu:NoExecute"
+            ]
+        );
+        let open = node_info(&node(
+            false,
+            vec![taint("spot", Some("yes"), "PreferNoSchedule")],
+        ));
+        assert!(
+            open.schedulable && !open.cordoned && open.taints.is_empty(),
+            "{open:?}"
+        );
     }
 }

@@ -1,0 +1,17 @@
+# Tenir changes the pack of a component in place: the same name, the same
+# version and the same parameters, but another pack. It is judged as what it
+# changes, as a swap: the old pack's removal and each step of the new pack's
+# install, each by its own class and undo, and all wait for ops. It is not a
+# note that Tenir may write alone. The old pack's parameters are not the new
+# pack's, so the head cannot be rendered either.
+base: built
+author: tenir[bot]
+approvals: []
+passes: false
+errors: ["is not one of the agent-substrate pack's parameters"]
+expect:
+  - { change: component lab/tenir-workers removed, outcome: needs, from: [ops], class: platform-swap, why: authority.platform-swap is ask }
+  - { change: component lab/tenir-workers installed at v1.0.0, outcome: needs, from: [ops], class: platform-swap, why: authority.platform-swap is ask }
+  - { change: component lab/tenir-workers at step installer-access of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/tenir-workers at step install of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/tenir-workers at step access-policy of its install, outcome: needs, from: [ops], class: reach, why: authority.reach is ask }

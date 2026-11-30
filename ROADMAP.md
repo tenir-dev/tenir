@@ -1,6 +1,6 @@
 # Roadmap
 
-Where Tenir is going, in order. Plans change when users ask for something else; the issues labelled `roadmap` hold the details and the discussion.
+Where Tenir is going, in order. Plans change when users ask for something else.
 
 ## Now: ready for a real cluster
 

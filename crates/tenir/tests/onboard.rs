@@ -2540,7 +2540,7 @@ async fn the_runner_and_the_gate_are_what_the_spike_and_the_gate_guide_make_by_h
             "{context} run --rm --volume /var/run/docker.sock:/var/run/docker.sock --entrypoint stat {RUNNER_IMAGE} -c %g /var/run/docker.sock"
         )
     );
-    // The spike's container: kind's network, Docker's socket and its group,
+    // The runner's container: kind's network, Docker's socket and its group,
     // the work folder at the same path, registered to the record alone.
     let start = format!(
         "{context} run -d --name tenir-tenir-runner --restart=unless-stopped --label dev.tenir.onboard.cluster=tenir --network tenir --volume /var/run/docker.sock:/var/run/docker.sock --group-add 102 --volume {work}:{work} --entrypoint sh {RUNNER_IMAGE} -c set -eu; cd /home/runner; printf 'HOME=%s\\n' '{work}/home' > .env; if [ ! -f .runner ]; then token=$(cat '{work}/.registration'); rm -f '{work}/.registration'; ./config.sh --unattended --replace --disableupdate --url 'https://github.com/alice/tenir-record' --token \"$token\" --name 'tenir-tenir-runner' --labels 'tenir-tenir' --work '{work}/_work'; fi; exec ./run.sh"
