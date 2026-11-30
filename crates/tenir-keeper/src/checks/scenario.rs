@@ -606,7 +606,12 @@ pub async fn prove<H: GitHost + Sync>(
             short(&placed.image)
         );
         match crate::branch::branch(host, &branch).await? {
-            crate::branch::Branch::Free | crate::branch::Branch::Orphan => {}
+            // A proof merged before that the record no longer holds, since
+            // main was reset or the proof reverted, is made again: the
+            // record, read above, is what says whether it is proven.
+            crate::branch::Branch::Free
+            | crate::branch::Branch::Orphan
+            | crate::branch::Branch::Merged(_) => {}
             crate::branch::Branch::Open(found) => {
                 // Only Tenir's own pull request is Tenir's to merge.
                 if found.gate == Gate::Passed && charter.bot.matches(&found.author) {
@@ -622,7 +627,8 @@ pub async fn prove<H: GitHost + Sync>(
                     gate: found.gate,
                 }));
             }
-            crate::branch::Branch::Merged(_) | crate::branch::Branch::Closed(_) => continue,
+            // What a person closed stays closed.
+            crate::branch::Branch::Closed(_) => continue,
         }
         let opened = at(jiff::Timestamp::now());
         let plans = plans(record, cluster, placed).map_err(Error::Change)?;

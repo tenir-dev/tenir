@@ -1306,7 +1306,10 @@ where
                 checks::scenario::short(&candidate.image)
             );
             match branch::branch(&self.host, &branch).await? {
-                Branch::Free | Branch::Orphan => {}
+                // A switch merged before, while the record still holds the
+                // new version beside the running one, since main was reset
+                // or the switch reverted, is opened again.
+                Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
                 Branch::Open(found) => {
                     if found.gate == Gate::Passed && self.own(record, &found) {
                         let revision = self.host.merge(&found.change).await?;
@@ -1317,7 +1320,8 @@ where
                     }
                     return Ok(Some(self.waiting(found).await));
                 }
-                Branch::Merged(_) | Branch::Closed(_) => continue,
+                // What a person closed stays closed.
+                Branch::Closed(_) => continue,
             }
             let mut next = platform.clone();
             for p in &mut next.workloads {

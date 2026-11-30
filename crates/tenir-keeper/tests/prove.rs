@@ -258,6 +258,134 @@ async fn a_placed_workload_is_proven_once_for_its_image() {
     assert_eq!(stand.ran.lock().unwrap().len(), 2);
 }
 
+/// A keeper that proves `growth/notes` with `Stand`, in a record under `dir`.
+fn proving(dir: &TempDir) -> (Keeper<LocalHost, GitDir, Applies, NoChecks>, Arc<Stand>) {
+    let identity = Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    };
+    let host = LocalHost::create(dir.path(), &base(), "tenir[bot]", identity, gate()).unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let stand = Arc::new(Stand::default());
+    let keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    );
+    let inputs = keeper.inputs.clone();
+    let keeper = keeper
+        .with(Applies, NoChecks, inputs)
+        .with_scenarios(stand.clone());
+    (keeper, stand)
+}
+
+/// Takes a merged change off main, as a person's `git revert` of its merge
+/// does, pushed to main: the record is then as a reset of main to before
+/// the change leaves it.
+fn revert_on_main(bare: &Path, revision: &str) {
+    let work = TempDir::new().unwrap();
+    let run = |dir: &Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(work.path(), &["clone", "-q", bare.to_str().unwrap(), "w"]);
+    let w = work.path().join("w");
+    let parents = run(&w, &["rev-list", "--parents", "-n", "1", revision]);
+    let mut args = vec![
+        "-c",
+        "user.name=someone",
+        "-c",
+        "user.email=someone@example.test",
+        "revert",
+        "--no-edit",
+    ];
+    if parents.split_whitespace().count() > 2 {
+        args.extend(["-m", "1"]);
+    }
+    args.push(revision);
+    run(&w, &args);
+    run(&w, &["push", "-q", "origin", "HEAD:main"]);
+}
+
+/// A proof merged, then taken off main, since main was reset or the proof
+/// reverted, is made again in a new pull request: the merged pull request
+/// on its branch is not a proof the record holds.
+#[tokio::test]
+async fn a_proof_taken_off_main_after_its_merge_is_made_again() {
+    let dir = TempDir::new().unwrap();
+    let (keeper, stand) = proving(&dir);
+    let opened = keeper.tick().await;
+    let Status::Opened { change: first, .. } = opened else {
+        panic!("{opened:?}");
+    };
+    let merged = keeper.tick().await;
+    let Status::Merged { change, revision } = &merged else {
+        panic!("{merged:?}");
+    };
+    assert_eq!(*change, first);
+    revert_on_main(keeper.host.repository(), revision);
+
+    let again = keeper.tick().await;
+    let Status::Opened {
+        change: second,
+        title,
+    } = &again
+    else {
+        panic!("proven again: {again:?}");
+    };
+    assert_ne!(*second, first, "in a new pull request");
+    assert_eq!(title, "growth/notes fails its scenarios on lab");
+    assert_eq!(
+        stand.ran.lock().unwrap().len(),
+        4,
+        "its scenarios ran again"
+    );
+    let merged = keeper.tick().await;
+    assert!(
+        matches!(&merged, Status::Merged { change, .. } if change == second),
+        "{merged:?}"
+    );
+    let idle = keeper.tick().await;
+    assert!(matches!(idle, Status::Idle { .. }), "{idle:?}");
+}
+
+/// A proof's pull request that a person closed stays closed: the keeper
+/// neither opens it again nor runs the scenarios again.
+#[tokio::test]
+async fn a_proof_a_person_closed_stays_closed() {
+    let dir = TempDir::new().unwrap();
+    let (keeper, stand) = proving(&dir);
+    let opened = keeper.tick().await;
+    let Status::Opened { change, .. } = opened else {
+        panic!("{opened:?}");
+    };
+    let branch = format!("tenir/prove/growth/notes-{}", "d".repeat(12));
+    let found = keeper.host.find_change(&branch).await.unwrap().unwrap();
+    assert_eq!(found.change.number, change);
+    keeper.host.close(&found.change).unwrap();
+    for _ in 0..3 {
+        let status = keeper.tick().await;
+        assert!(
+            !matches!(status, Status::Failed { .. } | Status::Opened { .. }),
+            "{status:?}"
+        );
+    }
+    assert_eq!(stand.ran.lock().unwrap().len(), 2, "not run again");
+    let again = keeper.host.find_change(&branch).await.unwrap().unwrap();
+    assert_eq!(again.change.number, change, "not opened again");
+}
+
 /// A person's pull request on the branch a proof would use is theirs:
 /// Tenir does not merge it.
 #[tokio::test]
@@ -1775,6 +1903,116 @@ async fn a_new_version_that_passes_its_scenarios_takes_over() {
             "Switch growth/notes to its new version on lab",
         ]
     );
+}
+
+/// The title of the switch of `growth/notes` to its new version.
+const SWITCH: &str = "Switch growth/notes to its new version on lab";
+
+/// A keeper whose `growth/notes` has a new version that passes its
+/// scenarios, ticked until the switch to it is opened: the keeper, and the
+/// switch's pull request.
+async fn switching(dir: &TempDir) -> (Keeper<LocalHost, GitDir, Applies, NoChecks>, u64) {
+    let identity = Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    };
+    let host = LocalHost::create(dir.path(), &base(), "tenir[bot]", identity, gate()).unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    );
+    let inputs = keeper.inputs.clone();
+    let keeper = keeper
+        .with(Applies, NoChecks, inputs)
+        .with_scenarios(Arc::new(ByImage(Mutex::new("python".into()))))
+        .with_trials(Arc::new(Wraps));
+    for _ in 0..3 {
+        keeper.tick().await;
+    }
+    let head = keeper.host.head().await.unwrap();
+    let (record, _) = Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
+    let path = "workloads/growth/notes/workload.yaml";
+    let file = String::from_utf8(record.files[path].clone()).unwrap();
+    let opened = keeper
+        .host
+        .open_change_as(
+            tenir_githost::NewChange {
+                branch: "new-notes".into(),
+                title: "new-notes".into(),
+                body: String::new(),
+                files: [(
+                    path.to_owned(),
+                    Some(file.replace(&"c".repeat(64), &"f".repeat(64)).into_bytes()),
+                )]
+                .into(),
+            },
+            "alice",
+        )
+        .unwrap();
+    keeper.host.merge(&opened).await.unwrap();
+    for _ in 0..8 {
+        match keeper.tick().await {
+            Status::Opened { change, title } if title == SWITCH => return (keeper, change),
+            Status::Waiting { title, gate, .. } => panic!("{title}: {gate:?}"),
+            _ => {}
+        }
+    }
+    panic!("no switch was opened");
+}
+
+/// A switch merged, then taken off main, since main was reset or the
+/// switch reverted, is opened again in a new pull request while the new
+/// version still waits beside the running one.
+#[tokio::test]
+async fn a_switch_taken_off_main_after_its_merge_is_opened_again() {
+    let dir = TempDir::new().unwrap();
+    let (keeper, first) = switching(&dir).await;
+    let merged = keeper.tick().await;
+    let Status::Merged { change, revision } = &merged else {
+        panic!("{merged:?}");
+    };
+    assert_eq!(*change, first);
+    revert_on_main(keeper.host.repository(), revision);
+    let head = keeper.host.head().await.unwrap();
+    let (record, _) = Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
+    let lab = Name::new("lab").unwrap();
+    assert!(
+        record.platforms[&lab].workloads[0].next.is_some(),
+        "the new version waits beside the running one again"
+    );
+
+    let mut opened = Vec::new();
+    for _ in 0..3 {
+        if let Status::Opened { change, title } = keeper.tick().await {
+            opened.push((change, title));
+        }
+    }
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_ne!(opened[0].0, first, "in a new pull request");
+    assert_eq!(opened[0].1, SWITCH);
+}
+
+/// A switch's pull request that a person closed stays closed.
+#[tokio::test]
+async fn a_switch_a_person_closed_stays_closed() {
+    let dir = TempDir::new().unwrap();
+    let (keeper, change) = switching(&dir).await;
+    let branch = format!("tenir/switch/growth/notes-{}", "e".repeat(12));
+    let found = keeper.host.find_change(&branch).await.unwrap().unwrap();
+    assert_eq!(found.change.number, change);
+    keeper.host.close(&found.change).unwrap();
+    for _ in 0..3 {
+        let status = keeper.tick().await;
+        assert!(
+            !matches!(status, Status::Failed { .. } | Status::Opened { .. }),
+            "{status:?}"
+        );
+    }
+    let again = keeper.host.find_change(&branch).await.unwrap().unwrap();
+    assert_eq!(again.change.number, change, "not opened again");
 }
 
 /// An engine that words every job the same plain way.
