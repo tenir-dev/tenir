@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
+A record from 0.6.2 reads as before, and a cluster with a platform goes on as it did. The first build of an empty cluster is now one pull request, and while it is under way `platform.yaml` holds `build`, which a release before this one cannot read: its gate fails such a pull request closed. So bring the gate's workflow to 0.7.0 before a keeper of 0.7.0 builds an empty cluster, and let a build under way end before going back to 0.6, as [upgrading](docs/guides/upgrading.md#a-first-build-is-one-pull-request) says. A change under way at the upgrade goes on step by step. A script that read `tenir`'s exit status 2 as a refused command line reads 64 now.
+
 ### Added
 
 - `tenir onboard guide` prints what a coding agent follows to take you through onboarding: read what is there with `discover`, show you the plan and ask for your choices, take the steps with `next`, and tell you when a click or an approval is yours. It passes `--yes` and `--approve` only on your word, approves nothing else, and never reads a key's file. The guide is part of the binary, so it always matches the release. To have an agent do it, give it the install line, then the words "run `tenir onboard guide` and follow it".
@@ -64,6 +68,16 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 - Tenir's refusal to change a charter names the part in code's words, whatever the model wrote. The agent's `amend` request names the part from a fixed set, `reach`, `share`, `people`, `authority` or `channels`, or `charter` for any other, with the team whose part it is and the workload it is for. It no longer carries `what`, the model's own few words, which Slack and the console put into code's sentence: a model that wrote an action there gave "I cannot change add example.com to nosy's reach: …". Slack's "Open the decision" button now finds the workload's open decision however the request names the workload, as `team/name` or its label, or by its name alone where only one team's workload has it, in any case and quoted or not; before, only the exact `team/name` found it. The Slack process logs the part, the workload as the model wrote it, and the decision it found. An `amend` from an agent older than this release reads as a change to the charter as a whole.
 - The gate judges a component that a change brings onto the platform by each step it brings, each by its own class and undo kind, as it already judged each later step of a change. Its report lists them, such as `component lab/ax at step database of its install`. Before, it judged the whole install as one `platform-install` change. So under a charter that lets Tenir install alone, with `platform-install: alone`, while another class asks, such as `reach: ask`, a pull request of Tenir's that installed Agent Substrate with its `access-policy` step, a `reach` change, or that opened Agent Substrate's install at that step, passed with no approval. A record needs nothing, and only such a charter sees a difference: a pull request that brings a step of a class that asks now waits for that class's crew, Tenir's adoption of an Agent Substrate that runs already included. The keeper's own install, which opens at a component's first step, passes as before. Under the charter that `tenir init` writes, every class of an install step asks ops, as before.
 - An answer that reaches the agent's limit of turns still answers. Its last turn offers the model no tool: what the model read so far is given to it as text, and it is asked to answer from that, naming its request when the person asked for something. Before, a model that kept looking stopped at the limit with no answer, and Slack showed "Max iterations (12) exceeded". The agent's instructions now say to name a request as soon as it is clear what it is for, and where a team's workloads run: in its runs namespace, `tenir-runs-<team>`, each as a CronJob and each of its runs as a Job. The `objects` tool says the same, and no longer gives Deployment as an example of a kind. Asked to "run nosy once", a model had read a Deployment in `growth`, where no workload runs, then the workload's runs, and used up its turns.
+
+### Known limits
+
+- **No signatures yet.** A release carries SHA-256 sums, which the install line checks, and no signature, SBOM or provenance. The sums guard against a damaged download, not against a `dl.tenir.dev` that someone takes over, since the script and the sums are served from the same place.
+- **GitHub's rate limit.** The keeper reads GitHub every 30 seconds: about 4 requests for each open pull request, and up to 3 more for a person's pull request on a workload. So an hour stays under the 5,000 requests GitHub gives an app's installation with up to six pull requests open. Past the limit, the keeper's requests wait for the reset GitHub names, its log and `tenir status` say until when, and nothing moves meanwhile. A wait that outlasts the app's one-hour token fails one tick; the next tick takes a new token.
+- **Slack during a rollout.** `tenir slack` stops only when Kubernetes kills it, so each rollout of the Slack process leaves Slack without Tenir for about 30 seconds.
+- **A free personal account.** GitHub gives a private repository of a free personal account no ruleset, so the gate's check cannot be required there. `tenir onboard discover` says so and names the ways out.
+- **What Tenir reaches on the network is not measured yet.** The security model lists the hosts each component reaches, read from its code and its packs; no run has watched their traffic.
+- **The gate's workflow on a self-hosted runner needs bash 4.4 or newer.** With macOS's own `/bin/bash` 3.2 it posts no check. The runner that `tenir onboard` starts has bash 5.
+- **Preflight reads a node that is not ready yet as having no room.** Wait until the node is Ready, and run it again.
 
 ## [0.6.2] - 2026-11-26
 
@@ -185,7 +199,8 @@ The first release from this repository. Tenir was developed privately before; it
 
 See the [security model](docs/security-model.md) for what this release does not protect against.
 
-[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/tenir-dev/tenir/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/tenir-dev/tenir/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/tenir-dev/tenir/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/tenir-dev/tenir/compare/v0.5.0...v0.6.0

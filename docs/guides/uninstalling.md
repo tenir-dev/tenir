@@ -20,7 +20,7 @@ tenir install --cluster lab --uninstall --gitops argo-cd
 
 ## Run them
 
-Run the commands in order, with `kubectl` pointed at the cluster and an identity that may delete namespaces, cluster roles and cluster role bindings. For the cluster `lab` with Tenir 0.6.2's packs they are:
+Run the commands in order, with `kubectl` pointed at the cluster and an identity that may delete namespaces, cluster roles and cluster role bindings. For the cluster `lab` with Tenir 0.7.0's packs they are:
 
 ```bash
 # 1. Argo CD stops applying the record.
