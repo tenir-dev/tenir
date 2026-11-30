@@ -1133,6 +1133,109 @@ async fn a_run_after_down_starts_the_registry_again_on_the_port_it_had() {
     assert_eq!(state["chosen"]["registryPort"], number);
 }
 
+/// A kind cluster made with the registry that `--registry` names: one on
+/// this machine, at the stand-in registry's port, under a path that is not
+/// the cluster's name.
+async fn kind_with_a_named_registry() -> (Kind, String) {
+    let kind = Kind::new().await;
+    let named = format!("localhost:{}/acme", kind.port);
+    std::fs::write(kind.host.machine.path("made/registry"), "").expect("a registry there");
+    let output = kind.host.tenir(&[
+        "onboard",
+        "--json",
+        "--api",
+        &kind.api,
+        "--registry",
+        &named,
+        "--yes",
+    ]);
+    let ran = parsed(&output);
+    assert_eq!(
+        ids(&ran["done"]),
+        ["owner", "repository", "cluster", "team", "kind-cluster"],
+        "{ran:#}"
+    );
+    let state = kind.host.state();
+    assert_eq!(state["kind"]["registryPath"], named.as_str(), "{state:#}");
+    assert_eq!(state["chosen"]["registry"], named.as_str(), "{state:#}");
+    (kind, named)
+}
+
+#[tokio::test]
+async fn a_run_after_down_makes_the_cluster_with_the_registry_named_before() {
+    let (kind, named) = kind_with_a_named_registry().await;
+    let output = kind
+        .host
+        .tenir(&["onboard", "down", "--yes", "--api", &kind.api]);
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    assert_eq!(
+        kind.host.state()["chosen"]["registry"],
+        named.as_str(),
+        "down keeps the registry"
+    );
+    assert!(
+        !kind.host.made("registry-removed"),
+        "a registry onboarding did not start stays"
+    );
+
+    // A run again, without --registry.
+    let output = kind
+        .host
+        .tenir(&["onboard", "--json", "--api", &kind.api, "--yes"]);
+    let ran = parsed(&output);
+    assert_eq!(ids(&ran["done"]), ["kind-cluster"], "{ran:#}");
+    let state = kind.host.state();
+    assert_eq!(
+        state["kind"]["registryPath"],
+        named.as_str(),
+        "the cluster pulls from the registry the record names: {state:#}"
+    );
+    assert_eq!(
+        lines_with(&kind.host.machine.log("docker"), " run -d "),
+        0,
+        "no registry of onboarding's own is started"
+    );
+}
+
+#[tokio::test]
+async fn the_same_registry_is_accepted_while_the_cluster_is_there() {
+    let (kind, named) = kind_with_a_named_registry().await;
+    let output = kind.host.tenir(&[
+        "onboard",
+        "--json",
+        "--api",
+        &kind.api,
+        "--registry",
+        &named,
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{}", both(&output));
+    let ran = parsed(&output);
+    assert_eq!(ran["stopped"]["step"], "record", "it goes on: {ran:#}");
+}
+
+#[tokio::test]
+async fn another_registry_is_refused_while_the_cluster_is_there_and_the_reason_named() {
+    let (kind, named) = kind_with_a_named_registry().await;
+    let other = format!("localhost:{}/other", kind.port);
+    let output = kind.host.tenir(&[
+        "onboard",
+        "--json",
+        "--api",
+        &kind.api,
+        "--registry",
+        &other,
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains(&format!(
+            "--registry {other}: the step kind-cluster of tenir is done with the registry {named}; tenir onboard down takes the cluster down, to make it with another"
+        )),
+        "{}",
+        both(&output)
+    );
+    assert_eq!(kind.host.state()["chosen"]["registry"], named.as_str());
+}
+
 const QUICKSTART: &str = include_str!("../../../docs/quickstart.md");
 
 /// The quickstart's step 4, by hand: the blocks of `people` and

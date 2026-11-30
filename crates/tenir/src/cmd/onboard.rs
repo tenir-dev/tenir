@@ -98,7 +98,8 @@ pub struct Options {
     pub docker_context: Option<String>,
     /// A registry path the cluster pulls from instead of a registry on this
     /// machine, such as `ghcr.io/acme/agents`. Kind's workers pull from it
-    /// without signing in.
+    /// without signing in. Default: the one named before, which `tenir
+    /// onboard down` keeps.
     #[arg(long, global = true)]
     pub registry: Option<String>,
     /// The port of the registry onboarding starts for the cluster on this
@@ -372,13 +373,20 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
         state.undo(step);
     }
     if let Some(given) = &options.registry
-        && state.chosen.registry.as_ref() != Some(given)
         && state.is_done(StepId::KindCluster)
     {
-        bail!(
-            "--registry {given}: the step kind-cluster of {} is done with another registry",
-            state.cluster
-        );
+        let used = state
+            .kind
+            .as_ref()
+            .map(|made| made.registry_path.clone())
+            .or_else(|| state.chosen.registry.clone());
+        if used.as_ref() != Some(given) {
+            bail!(
+                "--registry {given}: the step kind-cluster of {} is done with the registry {}; tenir onboard down takes the cluster down, to make it with another",
+                state.cluster,
+                used.as_deref().unwrap_or("of its own")
+            );
+        }
     }
     if let Some(given) = options.registry_port
         && state.is_done(StepId::KindCluster)

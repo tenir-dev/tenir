@@ -754,16 +754,15 @@ impl Release<'_> {
             say: self.env.say,
         };
         let made = super::kind::make(&inputs, &mut state.kind).await;
-        // The port of the registry onboarding started is kept among the
-        // choices, from the moment the registry is there, so that a run
-        // after down starts it on the same port, which the record names.
-        if let Some(registry) = state
-            .kind
-            .as_ref()
-            .and_then(|made| made.registry.as_ref())
-            .filter(|registry| registry.started)
-        {
-            state.chosen.registry_port = Some(registry.port);
+        // The cluster's registry is kept among the choices from the moment
+        // it is there, the one the person named and the port of the one
+        // onboarding started, so that a run after down makes the cluster
+        // with the same registry, which the record names.
+        if let Some(made) = &state.kind {
+            state.chosen.registry.clone_from(&chosen.registry);
+            if let Some(registry) = made.registry.as_ref().filter(|r| r.started) {
+                state.chosen.registry_port = Some(registry.port);
+            }
         }
         let judged = match made {
             Ok(judged) => judged,

@@ -91,6 +91,8 @@ pub struct Choices {
     pub team: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker: Option<String>,
+    /// The registry path `--registry` named, once the step `kind-cluster`
+    /// made the cluster with it. `down` keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
     /// The port of the registry the step `kind-cluster` started for the
