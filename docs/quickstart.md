@@ -2,14 +2,14 @@
 
 This page takes you from a machine with Docker to an agent that Tenir runs and keeps, on a kind cluster of your own. One line installs `tenir`, and `tenir onboard` does the rest, with you or with your coding agent: you run two commands, answer its questions, and click four pages on GitHub. It is for someone trying Tenir for the first time; the [concepts](concepts.md) page has the words in one place.
 
-What `tenir onboard` does at each step, and how to do that step yourself, is [onboarding by hand](guides/onboarding-by-hand.md).
+`tenir onboard` comes with Tenir's next release, and until then the steps by hand are in [onboarding by hand](guides/onboarding-by-hand.md), which also says what `tenir onboard` does at each step.
 
 ## What you need
 
 | What | Why |
 | --- | --- |
 | A Mac on arm64, or Linux on amd64 or arm64 | Tenir's releases are built for these three |
-| Docker, with about 8 GiB of memory and 6 CPUs given to it | Runs the kind cluster, its registry and the gate's runner. The platform's requests alone come to more than 4 CPUs. |
+| Docker, with about 8 GiB of memory and 6 CPUs given to it | Runs the kind cluster, its registry and the gate's runner. The platform's requests alone come to more than 4 CPUs, and the images that onboarding copies into the cluster's registry take 4.6 GB of Docker's disk. |
 | A Linux kernel 6.7 or newer, or 6.6.23 or newer in the 6.6 series, in Docker's VM or host | Agent Substrate's image cache needs overlayfs's `lowerdir+` option |
 | [`gh`](https://cli.github.com/), signed in, with the scopes `repo`, `read:org` and `workflow` | Creates the record repository and its gate, as you. `gh auth login` gives the first two, and `gh auth refresh -h github.com -s workflow` adds the third. |
 | A GitHub account on Pro, or an organisation on Team | Rulesets and environments on a private repository |
