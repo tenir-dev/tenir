@@ -60,13 +60,15 @@ Pass the same flags to every command below.
 tenir onboard next --json
 ```
 
-It returns the next step: what it is, who does it, the command or the address, and why. What you do depends on who does it:
+It returns the next step, as `step`: what it is (`what`), who does it (`by`), the command (`command`), and why (`why`). What you do depends on who does it:
 
 - `tenir`: run the command it gives, with the person's flags.
-- `click`: give the person the address, and say what they will click. Wait until they say it is done.
-- `choose`: ask the person, and pass their answer with the flag the step names.
+- `click`: run the command it gives. It prints the page's address: give it to the person, and say what they will click. It waits until they have clicked.
+- `choose`: pass the person's answer with the flag the step names. Without one, the run takes the default.
 
-After each step, run `tenir onboard next --json` again. Stop when it says onboarding is done. Tenir records each step it finishes, so after a command that was stopped, `next` goes on from where it was.
+When the step has `waits`, something is the person's, and `next` exits with 2. For a `click`, run the command as above. Otherwise `waits.what` says what comes first: their word, their approval, or a fix listed in `waits.fixes`. Tell them, and once they have done it, run `waits.then`. If they approved on GitHub, leave `--approve` out of it.
+
+After each step, run `tenir onboard next --json` again. Stop when `done` is true. Tenir records each step it finishes, so after a command that was stopped, `next` goes on from where it was.
 
 The four clicks create two GitHub apps and install each one on the record: create the first app, install it, create the second, install it. The first page's address is on this computer. Tenir opens it in a browser only when it runs in a terminal, and your commands have none, so give the person the address to open in their browser.
 
