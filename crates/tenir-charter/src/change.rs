@@ -126,9 +126,11 @@ pub enum Change {
         cluster: Name,
         entry: Id,
     },
-    /// A component new on the platform. Its head brings its pack's install
-    /// steps up to the one its change opens at, or all of them when it opens
-    /// none, and the classifier judges each as a step change of its own.
+    /// A component new on the platform, or one that names another pack under
+    /// the same name, whose old pack is then `ComponentRemoved`. Its head
+    /// brings its pack's install steps up to the one its change opens at, or
+    /// all of them when it opens none, and the classifier judges each as a
+    /// step change of its own.
     ComponentInstalled {
         cluster: Name,
         component: Name,
@@ -608,6 +610,24 @@ fn platform_changes(
                 component,
                 pack: b.pack.clone(),
             }),
+            // Another pack under the same name is a swap, never a note: what
+            // the old pack installed goes, and the new pack comes as a
+            // component new on the platform, each of its steps judged by its
+            // own class and undo.
+            (Some(b), Some(h)) if b.pack != h.pack => {
+                out.push(Change::ComponentRemoved {
+                    cluster: cluster.clone(),
+                    component: component.clone(),
+                    pack: b.pack.clone(),
+                });
+                out.push(Change::ComponentInstalled {
+                    cluster,
+                    component,
+                    pack: h.pack.clone(),
+                    version: h.version.clone(),
+                    opens: h.change.as_ref().map(|c| (c.phase, c.step.clone())),
+                });
+            }
             (Some(b), Some(h)) => {
                 if b.version != h.version {
                     out.push(Change::ComponentMoved {
@@ -667,12 +687,8 @@ fn platform_changes(
                     .filter(|f| !matches!(f.as_str(), "version" | "parameters" | "name" | "pack"))
                     .filter(|f| !(f == "change" && marker_only_stepped))
                     .collect();
-                let pack_changed = b.pack != h.pack;
-                if !noted.is_empty() || pack_changed {
+                if !noted.is_empty() {
                     let mut fields = noted;
-                    if pack_changed {
-                        fields.push("pack".into());
-                    }
                     fields.sort();
                     out.push(Change::ComponentNoted {
                         cluster,
