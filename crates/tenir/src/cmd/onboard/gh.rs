@@ -58,6 +58,7 @@ impl GitHub {
     }
 
     pub fn new(api: &str, token: &str) -> anyhow::Result<Self> {
+        super::shown::hold("token", token);
         Ok(Self {
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))

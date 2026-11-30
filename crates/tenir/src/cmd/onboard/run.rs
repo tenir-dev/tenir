@@ -204,7 +204,7 @@ impl Env<'_> {
             for line in about {
                 (self.tell)(line);
             }
-            if ask(&tenir_secrets::filter(question).text)? {
+            if ask(question)? {
                 return Ok(None);
             }
             return Ok(Some(format!("you answered no to: {question}")));
@@ -221,10 +221,10 @@ impl Env<'_> {
     }
 }
 
-/// Asks at the prompt; `true` for a yes.
+/// Asks at the prompt, through the secret filter; `true` for a yes.
 pub fn ask(question: &str) -> anyhow::Result<bool> {
     use std::io::Write as _;
-    print!("{question} [y/N] ");
+    print!("{} [y/N] ", super::shown::shown(question));
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
     tokio::task::block_in_place(|| std::io::stdin().read_line(&mut answer))?;

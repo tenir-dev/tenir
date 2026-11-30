@@ -273,7 +273,9 @@ pub async fn make(
         )
         .await?;
     let file = inputs.work.join(".registration");
-    write_private(&file, token["token"].as_str().unwrap_or_default())?;
+    let token = token["token"].as_str().unwrap_or_default();
+    super::shown::hold("registration-token", token);
+    write_private(&file, token)?;
     if old.is_some() {
         exec::must(
             &Change::Remove {

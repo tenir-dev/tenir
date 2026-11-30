@@ -181,12 +181,14 @@ impl State {
         self.done.contains_key(step.name())
     }
 
+    /// The step done, with its note as onboarding shows it: a note can
+    /// quote GitHub, such as a pull request's title, and is printed again.
     pub fn mark_done(&mut self, step: StepId, note: Option<String>) {
         self.done.insert(
             step.name().to_owned(),
             Done {
                 at: jiff::Timestamp::now(),
-                note,
+                note: note.as_deref().map(super::shown::shown),
             },
         );
     }

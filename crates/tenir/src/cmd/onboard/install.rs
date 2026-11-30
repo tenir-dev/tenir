@@ -132,6 +132,7 @@ fn with_credentials(objects: Vec<Value>, inputs: &Inputs<'_>) -> anyhow::Result<
     };
     let key = std::fs::read_to_string(&tenir.key_file)
         .with_context(|| format!("reading {}'s key, {}", tenir.slug, tenir.key_file.display()))?;
+    super::shown::hold_key(&key);
     let (app, installation) = (tenir.id.to_string(), installation.to_string());
     let mut with = Vec::with_capacity(objects.len() + 1);
     let (mut keeper, mut argo_cd) = (false, false);
