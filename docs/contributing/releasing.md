@@ -12,7 +12,7 @@ How a release of Tenir is made, and what it carries. Releases are made by the re
 
 ## Making a release
 
-1. Update `version` in the workspace's `Cargo.toml` and move the `[Unreleased]` entries of [CHANGELOG.md](../../CHANGELOG.md) under the new version, in a pull request. From its opening until the tag, nothing else merges into `main`, so that the commit tried is the commit tagged.
+1. Update `version` in the workspace's `Cargo.toml` and move the `[Unreleased]` entries of [CHANGELOG.md](../../CHANGELOG.md) under the new version, in a pull request. The version's entry is the release's notes, after the line that names the image by digest, as `scripts/release-notes.sh` writes them: its opening paragraph says what moving to it asks, and it lists what the release does not do yet. From its opening until the tag, nothing else merges into `main`, so that the commit tried is the commit tagged.
 2. Once it is merged and CI is green on `main`, build the candidate, a manual run of the release workflow with candidate set, and run its acceptance, below:
 
    ```bash
