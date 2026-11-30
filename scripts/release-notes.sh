@@ -19,7 +19,7 @@ entry="$(awk -v heading="## [${version}]" '
   inside && (/^## \[/ || /^\[[^]]*\]: /) { exit }
   inside
 ' "${root}/CHANGELOG.md" | sed '/./,$!d')"
-if [[ -z "${entry//[[:space:]]/}" ]]; then
+if ! grep -q '[^[:space:]]' <<<"${entry}"; then
   echo "CHANGELOG.md has no entry for ${version}" >&2
   exit 1
 fi
