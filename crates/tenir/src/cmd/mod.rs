@@ -49,3 +49,48 @@ pub fn short_version(version: &str) -> String {
         _ => version.to_owned(),
     }
 }
+
+/// Resolves when a command that runs until it is stopped is asked to stop:
+/// with SIGTERM, as Kubernetes asks a pod it replaces, or with ctrl-c. In
+/// a container the command is the first process, which hears no SIGTERM
+/// without a handler of its own: so the handler is set when this is
+/// called, before anything waits on it.
+pub fn stopped() -> impl std::future::Future<Output = ()> {
+    #[cfg(unix)]
+    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+    async move {
+        #[cfg(unix)]
+        match term {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+                return;
+            }
+            Err(e) => eprintln!("tenir: listening for SIGTERM: {e}"),
+        }
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// SIGTERM, which Kubernetes sends a pod it replaces, stops the keeper,
+    /// the console and the agent; the keeper then gives its lease back. The
+    /// handler is set before the signal comes, so the test process is not
+    /// ended by it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_stops_a_command_that_runs_until_stopped() {
+        let stop = super::stopped();
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        tokio::time::timeout(std::time::Duration::from_secs(10), stop)
+            .await
+            .expect("SIGTERM stops it");
+    }
+}

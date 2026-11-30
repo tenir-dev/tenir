@@ -18,12 +18,21 @@ fn recorded() -> Value {
     serde_json::from_str(&text).expect("JSON")
 }
 
+/// `tenir preflight` on recorded observations, with an empty Docker
+/// configuration of the test's own: the developer's sign-in is not read,
+/// and no credential helper is asked.
 fn preflight(observations: &Value, json: bool) -> Output {
     let dir = TempDir::new().expect("temp dir");
     let file = dir.path().join("observations.json");
     std::fs::write(&file, serde_json::to_vec(observations).expect("JSON")).expect("write");
+    let docker = dir.path().join("docker");
+    std::fs::create_dir(&docker).expect("the Docker configuration's folder");
     let mut command = Command::new(env!("CARGO_BIN_EXE_tenir"));
-    command.arg("preflight").arg("--observations").arg(&file);
+    command
+        .arg("preflight")
+        .arg("--observations")
+        .arg(&file)
+        .env("DOCKER_CONFIG", &docker);
     if json {
         command.arg("--json");
     }

@@ -119,7 +119,7 @@ pub fn ended(report: &Report) -> anyhow::Result<Ended> {
     let failed = report.failed.len();
     if others.is_empty() {
         return Ok(Ended::Waits(format!(
-            "{failed} of {all} images were refused without your credentials for their registry: {}, then run tenir onboard again. The {copied} in the registry already are left alone.",
+            "{failed} of {all} images were refused without your credentials for their registry: {}, then run tenir onboard again. Signed in already? Then the `docker-credential-…` helper first on your PATH may not be the one that holds the sign-in. The {copied} in the registry already are left alone.",
             sign_in.join("; ")
         )));
     }
@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(
             ended(&report).expect("waits"),
             Ended::Waits(
-                "2 of 3 images were refused without your credentials for their registry: sign in to ghcr.io with `docker login ghcr.io`, then run tenir onboard again. The 1 in the registry already are left alone.".to_owned()
+                "2 of 3 images were refused without your credentials for their registry: sign in to ghcr.io with `docker login ghcr.io`, then run tenir onboard again. Signed in already? Then the `docker-credential-…` helper first on your PATH may not be the one that holds the sign-in. The 1 in the registry already are left alone.".to_owned()
             )
         );
     }

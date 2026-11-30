@@ -209,6 +209,13 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// the build's entry and the step: what the pull request that ends the
     /// build writes. A cache the keeper can make again by checking anew.
     build_checks: Mutex<BTreeMap<(Id, String), build::Passed>>,
+    /// The open pull requests as this tick read them. What the tick shows,
+    /// the declarations it picks up, the drafts under way, Tenir's own
+    /// changes and its repairs all come from this one reading. GitHub
+    /// counts four requests for each pull request it lists, so one reading
+    /// a tick, where there were four or five, keeps an hour of ticks under
+    /// its limit.
+    open_read: Mutex<Option<Vec<ChangeStatus>>>,
 }
 
 impl<H, S> Keeper<H, S> {
@@ -261,6 +268,7 @@ impl<H, S> Keeper<H, S> {
             releases: None,
             asked: Mutex::new(BTreeMap::new()),
             build_checks: Mutex::new(BTreeMap::new()),
+            open_read: Mutex::new(None),
         }
     }
 }
@@ -300,6 +308,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             releases: self.releases,
             asked: self.asked,
             build_checks: self.build_checks,
+            open_read: Mutex::new(None),
         }
     }
 
@@ -502,7 +511,7 @@ where
         trials: &dyn trial::Trials,
     ) -> Result<(), Error> {
         use tenir_record::workload::Completeness;
-        for status in self.host.all_open_changes().await? {
+        for status in self.open_now().await? {
             if charter.bot.matches(&status.author) {
                 continue;
             }
@@ -684,7 +693,7 @@ where
         busy: bool,
     ) -> Result<Option<Status>, Error> {
         let prefix = format!("{}repair/", self.branch_prefix);
-        for open in self.host.all_open_changes().await? {
+        for open in self.open_now().await? {
             if !open.change.branch.starts_with(&prefix) || !self.own(record, &open) {
                 continue;
             }
@@ -1643,7 +1652,7 @@ where
         if let Ok(mut last) = self.record.lock() {
             *last = Some(Arc::new(record.clone()));
         }
-        let Ok(changes) = self.host.all_open_changes().await else {
+        let Ok(changes) = self.open_now().await else {
             return;
         };
         let change_lines: Vec<state::ChangeLine> = changes
@@ -1829,6 +1838,7 @@ where
     }
 
     async fn decide(&self) -> Result<Status, Error> {
+        self.forget_open();
         let head = self.host.head().await?;
         let (record, errors) = self.source.record(&head).await?;
         if !errors.is_empty() {
@@ -1877,7 +1887,9 @@ where
                 *last = Some(synced);
             }
         }
-        let picked = declare::pick_up(&self.host, &self.source, charter).await?;
+        let picked =
+            declare::pick_up_from(self.open_now().await?, &self.host, &self.source, charter)
+                .await?;
         if let Ok(mut last) = self.picked_up.lock() {
             last.extend(picked);
         }
@@ -1890,10 +1902,14 @@ where
             cluster: self.cluster.clone(),
         };
         let open: Vec<_> = self
-            .host
-            .open_changes(&platform_path)
+            .open_now()
             .await?
             .into_iter()
+            .filter(|c| {
+                c.paths
+                    .iter()
+                    .any(|p| tenir_githost::is_under(p, &platform_path))
+            })
             .filter(|c| c.change.branch.starts_with(&self.branch_prefix) && self.own(&record, c))
             .collect();
         // A change that waits for its gate is judged against main, so
@@ -2239,6 +2255,25 @@ where
             .is_some_and(execute::of_a_component)
     }
 
+    /// The open pull requests, read from the host once a tick: a tick
+    /// forgets them as it starts, and once it closes one.
+    async fn open_now(&self) -> Result<Vec<ChangeStatus>, Error> {
+        if let Some(open) = self.open_read.lock().ok().and_then(|read| read.clone()) {
+            return Ok(open);
+        }
+        let open = self.host.all_open_changes().await?;
+        if let Ok(mut read) = self.open_read.lock() {
+            *read = Some(open.clone());
+        }
+        Ok(open)
+    }
+
+    fn forget_open(&self) {
+        if let Ok(mut read) = self.open_read.lock() {
+            *read = None;
+        }
+    }
+
     /// Closes the change of a component's that main moved past, if any:
     /// the record no longer leads to it, and `instead` says what it leads
     /// to now. Tenir says why on it before it closes it. Nobody declined
@@ -2254,6 +2289,7 @@ where
         );
         self.host.comment(&stale.change, &why).await?;
         self.host.close_change(&stale.change).await?;
+        self.forget_open();
         self.catch_up(None);
         Ok(())
     }

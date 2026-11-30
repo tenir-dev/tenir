@@ -20,8 +20,9 @@ use tenir_record::values::WorkloadRef;
 pub struct Status {
     /// The workload, as <team>/<name>. Without it, the platform.
     pub workload: Option<String>,
-    /// The keeper, through a port-forward. Without it, the one that `tenir
-    /// onboard` keeps beside the sign-in, else http://127.0.0.1:8080.
+    /// The keeper's address, through a port-forward. Without it, the keeper
+    /// that `tenir onboard` keeps beside the sign-in, reached through a
+    /// port-forward of its own, else http://127.0.0.1:8080.
     #[arg(long, env = "TENIR_KEEPER")]
     pub keeper: Option<String>,
     /// Print the keeper's answer as JSON.
@@ -30,25 +31,28 @@ pub struct Status {
 }
 
 pub fn run(args: &Status) -> anyhow::Result<ExitCode> {
-    let address = super::login::keeper(args.keeper.as_deref())?;
-    let keeper = address.trim_end_matches('/');
-    let url = match &args.workload {
+    let keeper = super::login::keeper(args.keeper.as_deref())?;
+    let at = match &args.workload {
         Some(workload) => {
             let w = WorkloadRef::parse(workload).map_err(|e| anyhow!("{e}"))?;
-            format!("{keeper}/workloads/{}/{}", w.team, w.name)
+            format!("/workloads/{}/{}", w.team, w.name)
         }
-        None => format!("{keeper}/status"),
+        None => "/status".to_owned(),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("starting the async runtime")?;
     let (status, body): (reqwest::StatusCode, Value) = runtime.block_on(async {
+        // The port-forward, when there is one, stays open until the answer
+        // is read.
+        let reached = super::login::reach(&keeper).await?;
+        let url = format!("{}{at}", reached.address().trim_end_matches('/'));
         let answer = reqwest::Client::new()
             .get(&url)
             .send()
             .await
-            .with_context(|| format!("reaching the keeper at {address}"))?;
+            .with_context(|| super::login::unreached(&keeper, &reached))?;
         let status = answer.status();
         anyhow::Ok((status, answer.json().await.unwrap_or(Value::Null)))
     })?;

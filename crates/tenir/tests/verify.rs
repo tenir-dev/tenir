@@ -115,12 +115,16 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
+/// `tenir verify`, with an empty Docker configuration of the test's own:
+/// the developer's sign-in is not read, and no credential helper is asked.
 fn verify(repo: &Path, args: &[&str]) -> Output {
+    let docker = tempfile::tempdir().unwrap();
     Command::new(env!("CARGO_BIN_EXE_tenir"))
         .arg("verify")
         .arg("--repo")
         .arg(repo)
         .args(args)
+        .env("DOCKER_CONFIG", docker.path())
         .output()
         .unwrap()
 }

@@ -4,8 +4,10 @@
 # The full acceptance run of a release: the gate's two proofs first, then a
 # fresh kind cluster with the release's artifacts only, every scenario of a
 # full run in one go, each into its own log, the live tests (suite/live.sh)
-# on the platform the scenarios left, and last the console scenario, which a
-# full run leaves out because it drives this machine's Chrome. The release's
+# on the platform the scenarios left, then the console scenario, which a
+# full run leaves out because it drives this machine's Chrome, and last the
+# onboarding test (suite/onboard.sh): the release's install line and tenir
+# onboard on a kind cluster of their own, to the sample task kept. The release's
 # CLI, checked against its SHA256SUMS, is the one the scenarios run, the
 # console's included; the release's image, copied by digest into the kind
 # registry, is the one the cluster's Jobs run. The suite itself is built from
@@ -22,9 +24,13 @@
 #                                 gh run download <run> -n pack-images -D <dir>
 #        TENIR_SUITE_CHROME       the Chrome binary the console scenario
 #                                 drives (default: macOS's Google Chrome).
+#        TENIR_ONBOARD_SEED       the onboarding test's seed, and
+#        TENIR_ONBOARD_RESET      its record, owner/name, which the test
+#                                 resets: suite/onboard.sh says how.
 # needs: what suite/cluster/up.sh needs, gh signed in to read the release,
-#        either crane signed in to ghcr.io or TENIR_ACCEPTANCE_IMAGES, and
-#        Chrome.
+#        either crane signed in to ghcr.io or TENIR_ACCEPTANCE_IMAGES,
+#        Chrome, and the onboarding test's seed and record, whose opening
+#        comment in suite/onboard.sh says what else it reads.
 set -euo pipefail
 tag="${1:?the release tag, such as v0.4.1}"
 only="${3:-}"
@@ -145,5 +151,28 @@ TENIR_LIVE_LOGS="${logs}/live" "${suite}/live.sh" || status=1
 # as every scenario does, so it comes after the live tests: they run on the
 # platform that the full run's scenarios left.
 scenario console
+
+# The onboarding a new person makes, as suite/onboard.sh runs it: the
+# release's install line, then tenir onboard to the sample task kept. It
+# resets the record that TENIR_ONBOARD_RESET names, and without it does not
+# start. A run that could not start fails the acceptance too.
+onboarding() {
+  local began code=0
+  began="$(date +%s)"
+  TENIR_ONBOARD_VERSION="${version}" TENIR_ONBOARD_LOGS="${logs}/onboard" TENIR_SUITE_BIN="${tenir_suite}" \
+    "${suite}/onboard.sh" ${TENIR_ONBOARD_RESET:+--reset "${TENIR_ONBOARD_RESET}"} > "${logs}/onboard.log" 2>&1 || code=$?
+  case "${code}" in
+    0) echo "PASS onboarding in $(took "${began}")" ;;
+    2)
+      echo "NOT RUN onboarding: $(grep -m 1 'NOT STARTED: ' "${logs}/onboard.log" | sed 's/.*NOT STARTED: //')"
+      status=1
+      ;;
+    *)
+      echo "FAIL onboarding in $(took "${began}"): $(grep -m 1 '] FAIL ' "${logs}/onboard.log" | sed 's/.*] FAIL //')"
+      status=1
+      ;;
+  esac
+}
+onboarding
 check_logs
 exit "${status}"

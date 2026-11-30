@@ -65,7 +65,8 @@ pub fn image(registry: &str) -> String {
 }
 
 /// Builds, pushes, declares and accepts echo, each part once: a run again
-/// goes on from the declaration it finds, and an accepted one is done.
+/// goes on from the declaration it finds open, and the task is accepted once
+/// the record's main holds its file.
 pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
     let say = inputs.say;
     let sign_in = crate::cmd::login::identity().await?;
@@ -80,6 +81,15 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
     let host = tenir_api::host::GitHub::new(inputs.api, inputs.record, &sign_in.token)?;
     let github = GitHub::new(inputs.api, &sign_in.token)?;
     let branch = format!("declare/{team}/{name}");
+    let path = format!("workloads/{team}/{name}/workload.yaml");
+    // Accepted is what the record's main holds: a declaration that merged
+    // and was reverted since, or a main reset to its base, is declared again.
+    if host.read(&path).await?.is_some() {
+        return Ok(format!(
+            "{workload} is accepted already: {path} is on the main branch of {}",
+            inputs.record
+        ));
+    }
     let found = github
         .expect(
             Method::GET,
@@ -92,12 +102,6 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
         )
         .await?;
     let found = found.as_array().cloned().unwrap_or_default();
-    if let Some(merged) = found.iter().find(|p| p["merged_at"].is_string()) {
-        return Ok(format!(
-            "{workload} is accepted already: pull request #{} merged",
-            merged["number"]
-        ));
-    }
     let record = host.record().await?;
     let number = match found.iter().find(|p| p["state"] == "open") {
         Some(open) => {
@@ -108,6 +112,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
             number
         }
         None => {
+            leftover(&github, inputs.record, &branch, &found).await?;
             let image = image(inputs.registry);
             folder(inputs.folder)?;
             say(&format!(
@@ -154,7 +159,6 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
         .get(&team)
         .map(|members| members.iter().map(ToString::to_string).collect())
         .unwrap_or_default();
-    let path = format!("workloads/{team}/{name}/workload.yaml");
     let acceptance = Acceptance {
         path: &path,
         bot: &bot,
@@ -187,6 +191,49 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
             "{workload} is not accepted: the gate failed pull request #{number}, which stays open and approved.\n\n{report}"
         ),
     }
+}
+
+/// Deletes the declaration's branch when it is left from pull requests that
+/// all merged or closed, and still at the head of one of them, so that the
+/// declaration opens anew. A branch of that name that no such pull request
+/// came from, or that moved since, holds work that is not onboarding's to
+/// delete.
+async fn leftover(
+    github: &GitHub,
+    record: &str,
+    branch: &str,
+    pulls: &[serde_json::Value],
+) -> anyhow::Result<()> {
+    let at = format!("/repos/{record}/git/ref/heads/{branch}");
+    let found = github.call(Method::GET, &at, None).await?;
+    match found.status {
+        404 => return Ok(()),
+        200 => {}
+        status => anyhow::bail!("GET {at}: GitHub answered {status}: {}", found.message()),
+    }
+    if pulls.is_empty() {
+        anyhow::bail!(
+            "{record} has a branch {branch} already, from no pull request: rename or delete it, then run tenir onboard again"
+        );
+    }
+    let head = found.body["object"]["sha"].as_str().unwrap_or_default();
+    if !pulls
+        .iter()
+        .any(|p| p["head"]["sha"].as_str() == Some(head))
+    {
+        anyhow::bail!(
+            "{record} has a branch {branch} already, which holds commits that no pull request has: rename or delete it, then run tenir onboard again"
+        );
+    }
+    github
+        .expect(
+            Method::DELETE,
+            &format!("/repos/{record}/git/refs/heads/{branch}"),
+            None,
+            &[204],
+        )
+        .await?;
+    Ok(())
 }
 
 /// The image's build folder: the fixture's build file and agent.

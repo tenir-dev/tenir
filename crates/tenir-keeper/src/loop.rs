@@ -35,11 +35,25 @@ use tenir_cluster::gitops::GitOpsEngine;
 /// says so. A proof's runs are within it.
 pub const TICK_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 
+/// How often a keeper on standby asks for the lease between two ticks, as
+/// Kubernetes' own leader election asks: the keeper before it gives the
+/// lease back as it stops, and this one takes it within seconds.
+pub const STANDBY_LOOK: Duration = Duration::from_secs(2);
+
+/// How long a tick under way may go on once the keeper is asked to stop,
+/// so that what it began is done before the lease goes back: well within
+/// the 30 seconds Kubernetes leaves between asking a pod to stop and
+/// killing it.
+pub const STOP_GRACE: Duration = Duration::from_secs(20);
+
 /// Ticks every `every` until `stop` resolves, each tick within `limit`.
 /// Before each tick, and every `every` while it runs, `lead` says whether
 /// this keeper holds the lease: `Ok(None)` when it does, the other holder
-/// when it does not. A tick whose keeper loses the lease stops, and so
-/// does one that `stop` comes during.
+/// when it does not. A tick whose keeper loses the lease stops. A keeper on
+/// standby asks again every [`STANDBY_LOOK`] until its next tick, and
+/// ticks as soon as the lease is its own. When `stop` comes during a tick,
+/// the tick may end first, within [`STOP_GRACE`]; the caller gives the
+/// lease back once this returns.
 pub async fn run<H, S, G, C, L, F>(
     keeper: &Keeper<H, S, G, C>,
     every: Duration,
@@ -59,12 +73,26 @@ pub async fn run<H, S, G, C, L, F>(
     shared.stale_after(limit + every * 2).await;
     let mut ticker = tokio::time::interval(every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let look = STANDBY_LOOK.min(every);
     loop {
         tokio::select! {
             () = &mut stop => return,
             _ = ticker.tick() => {}
         }
-        let status = match lead().await {
+        let next = tokio::time::Instant::now() + every;
+        let mut led = lead().await;
+        while matches!(led, Ok(Some(_))) && tokio::time::Instant::now() + look < next {
+            tokio::select! {
+                () = &mut stop => return,
+                () = tokio::time::sleep(look) => {}
+            }
+            led = lead().await;
+            if matches!(led, Ok(None)) {
+                // This tick comes now, and the next one a whole tick later.
+                ticker.reset();
+            }
+        }
+        let status = match led {
             Ok(None) => {
                 let renew = async {
                     loop {
@@ -74,9 +102,14 @@ pub async fn run<H, S, G, C, L, F>(
                         }
                     }
                 };
+                let tick = tokio::time::timeout(limit, keeper.tick());
+                tokio::pin!(tick);
                 tokio::select! {
-                    () = &mut stop => return,
-                    ended = tokio::time::timeout(limit, keeper.tick()) => {
+                    () = &mut stop => {
+                        let _ = tokio::time::timeout(STOP_GRACE, &mut tick).await;
+                        return;
+                    }
+                    ended = &mut tick => {
                         ended.unwrap_or_else(|_| Status::Failed {
                             error: format!(
                                 "the tick did not end within {}s, so it stopped",

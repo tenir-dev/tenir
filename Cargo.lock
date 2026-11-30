@@ -3795,6 +3795,7 @@ name = "tenir-githost"
 version = "0.6.2"
 dependencies = [
  "base64 0.23.1",
+ "http",
  "octocrab",
  "ring",
  "serde",
