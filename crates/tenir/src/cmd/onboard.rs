@@ -98,7 +98,8 @@ pub struct Options {
     #[arg(long, global = true)]
     pub registry: Option<String>,
     /// The port of the registry onboarding starts for the cluster on this
-    /// machine. Default: the first free one from 5001.
+    /// machine. Default: the port it started the registry on before, which
+    /// `tenir onboard down` keeps, else the first free one from 5001.
     #[arg(long, global = true)]
     pub registry_port: Option<u16>,
     /// The repository Tenir's own image is pulled from, under this
@@ -196,6 +197,8 @@ struct Resolved {
     team: String,
     docker: Option<String>,
     registry: Option<String>,
+    /// The port of the registry onboarding starts: given, or kept.
+    registry_port: Option<u16>,
     /// Where Tenir's own image comes from: given, kept, or tenir-dev's.
     image_repository: String,
 }
@@ -283,6 +286,7 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .unwrap_or_else(|| plan::DEFAULT_TEAM.to_owned()),
         docker: options.docker_context.clone().or(kept.docker),
         registry: options.registry.clone().or(kept.registry),
+        registry_port: options.registry_port.or(kept.registry_port),
         image_repository: given_repository
             .map(str::to_owned)
             .or(kept.image_repository)
@@ -367,6 +371,25 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
             "--registry {given}: the step kind-cluster of {} is done with another registry",
             state.cluster
         );
+    }
+    if let Some(given) = options.registry_port
+        && state.is_done(StepId::KindCluster)
+    {
+        let started = state
+            .kind
+            .as_ref()
+            .and_then(|made| made.registry.as_ref())
+            .map(|registry| registry.port);
+        if started != Some(given) {
+            bail!(
+                "--registry-port {given}: the step kind-cluster of {} is done with {}",
+                state.cluster,
+                started.map_or_else(
+                    || "a registry elsewhere".to_owned(),
+                    |port| format!("its registry on port {port}")
+                )
+            );
+        }
     }
     // The gate judges with Tenir's image from this repository, and the
     // cluster runs it: both are made again with another one, until Tenir is
@@ -739,7 +762,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
         interactive: !json && std::io::IsTerminal::is_terminal(&std::io::stdin()),
         store: &resolved.store,
         releases: kind::releases(),
-        registry_port: options.registry_port,
+        registry_port: resolved.registry_port,
         api: options.api.clone(),
         web: options.github.clone(),
         tell: &tell,

@@ -35,6 +35,9 @@ pub const ENVIRONMENT: &str = "tenir-verify";
 /// The gate's workflow, as `tenir init` writes it.
 const WORKFLOW: &str = ".github/workflows/tenir-verify.yml";
 pub const KEY_SECRET: &str = "TENIR_VERIFY_PRIVATE_KEY";
+/// The record's variable that names the repository of Tenir's image to the
+/// gate's workflow.
+const IMAGE_VARIABLE: &str = "TENIR_IMAGE_REPOSITORY";
 
 /// What the step made, kept in the state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +47,11 @@ pub struct Made {
     /// The test pull request, closed once its check is posted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_with: Option<u64>,
+    /// The repository of Tenir's image the gate's workflow was told, in the
+    /// record's variable `TENIR_IMAGE_REPOSITORY`. Unknown for a gate set up
+    /// before onboarding kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_repository: Option<String>,
 }
 
 /// The ruleset of the gate guide's step 7, for the app's ID.
@@ -101,6 +109,20 @@ async fn variable(
     }
 }
 
+/// The gate's workflow told again which repository Tenir's image comes
+/// from, when it was told another one, or onboarding did not keep which: the
+/// gate judges with the image the cluster runs.
+pub async fn name_image_repository(
+    github: &GitHub,
+    record: &record::Made,
+    image_repository: &str,
+    made: &mut Made,
+) -> anyhow::Result<()> {
+    variable(github, &record.repository, IMAGE_VARIABLE, image_repository).await?;
+    made.image_repository = Some(image_repository.to_owned());
+    Ok(())
+}
+
 pub struct Inputs<'a> {
     pub record: &'a record::Made,
     pub verify: &'a App,
@@ -132,13 +154,8 @@ pub async fn make(
     // Step 6: the repository of Tenir's image, tenir-dev's too, so that the
     // gate judges with the image the cluster runs, also on a record that
     // named another one before.
-    variable(
-        github,
-        repository,
-        "TENIR_IMAGE_REPOSITORY",
-        inputs.image_repository,
-    )
-    .await?;
+    variable(github, repository, IMAGE_VARIABLE, inputs.image_repository).await?;
+    let image_repository = Some(inputs.image_repository.to_owned());
 
     // Step 3: the environment, for the default branch alone, with the key.
     let environment = format!("/repos/{repository}/environments/{ENVIRONMENT}");
@@ -237,6 +254,7 @@ pub async fn make(
     *slot = Some(Made {
         ruleset: ruleset_id,
         checked_with: None,
+        image_repository: image_repository.clone(),
     });
 
     // Step 8: a pull request that changes only the README.
@@ -244,6 +262,7 @@ pub async fn make(
     *slot = Some(Made {
         ruleset: ruleset_id,
         checked_with: Some(number),
+        image_repository,
     });
     Ok(format!(
         "ruleset tenir-gate {ruleset_id}; the check tenir/verify on pull request {number} came from {} and passed",

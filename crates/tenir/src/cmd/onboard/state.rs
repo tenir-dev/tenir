@@ -93,6 +93,12 @@ pub struct Choices {
     pub docker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    /// The port of the registry the step `kind-cluster` started for the
+    /// cluster on this machine: `--registry-port`'s, or the free one it
+    /// found. `down` keeps it, so that a run again starts the registry on
+    /// the same port, which the record's charter names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_port: Option<u16>,
     /// The repository Tenir's own image came from, once the step `gate` or
     /// `images` used it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

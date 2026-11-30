@@ -553,6 +553,25 @@ impl Release<'_> {
         };
         let repository = &self.plan.chosen.image_repository;
         state.chosen.image_repository = Some(repository.clone());
+        // The gate judges with the image the cluster runs: a gate done with
+        // another repository, or without onboarding keeping which, is told
+        // this one before its image is copied.
+        let told = state.gate.as_ref().map(|g| g.image_repository.as_ref());
+        if state.is_done(StepId::Gate)
+            && let Some(told) = told
+            && told != Some(repository)
+            && let Some(record) = state.record.clone()
+        {
+            (self.env.say)(&format!(
+                "Telling the gate on {} that Tenir's image comes from {repository}.",
+                record.repository
+            ));
+            let github = super::gh::GitHub::from_gh(&self.env.api).await?;
+            if let Some(made) = state.gate.as_mut() {
+                super::gate::name_image_repository(&github, &record, repository, made).await?;
+            }
+            self.env.store.save(state)?;
+        }
         let inputs = super::images::Inputs {
             registry: &cluster.registry_path,
             repository,
@@ -734,7 +753,19 @@ impl Release<'_> {
             releases: &self.env.releases,
             say: self.env.say,
         };
-        let judged = match super::kind::make(&inputs, &mut state.kind).await {
+        let made = super::kind::make(&inputs, &mut state.kind).await;
+        // The port of the registry onboarding started is kept among the
+        // choices, from the moment the registry is there, so that a run
+        // after down starts it on the same port, which the record names.
+        if let Some(registry) = state
+            .kind
+            .as_ref()
+            .and_then(|made| made.registry.as_ref())
+            .filter(|registry| registry.started)
+        {
+            state.chosen.registry_port = Some(registry.port);
+        }
+        let judged = match made {
             Ok(judged) => judged,
             Err(e) => {
                 // What was made stays known, for a run again and for down.
@@ -962,6 +993,7 @@ mod tests {
                     state.gate = Some(super::super::gate::Made {
                         ruleset: 77,
                         checked_with: Some(3),
+                        image_repository: None,
                     });
                 }
                 _ => {}
