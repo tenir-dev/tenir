@@ -4385,7 +4385,7 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
         .collect();
     // Tenir's own image is asked for under the release's tag too, which the
     // copy puts it under beside its digest.
-    let mut wanted = wanted;
+    let mut looked_up = wanted.clone();
     let list = stdout(&listed);
     let tenir_to = list
         .lines()
@@ -4394,7 +4394,7 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
         .expect("Tenir's own image first");
     let (_, at) = tenir_to.split_once('/').expect("a registry");
     let (name, tag) = at.rsplit_once(':').expect("Tenir's own image by its tag");
-    wanted.insert(format!("/v2/{name}/manifests/{tag}"));
+    looked_up.insert(format!("/v2/{name}/manifests/{tag}"));
     let requests = images.target.received_requests().await.expect("recorded");
     let asked: std::collections::BTreeSet<String> = requests
         .iter()
@@ -4402,7 +4402,7 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
         .map(|r| r.url.path().to_owned())
         .collect();
     assert!(wanted.len() > 1, "{wanted:?}");
-    assert_eq!(asked, wanted);
+    assert_eq!(asked, looked_up);
     // Each was there already, so nothing was written.
     assert!(
         requests
