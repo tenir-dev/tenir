@@ -365,8 +365,81 @@ async fn runner(github: &GitHub, repository: &str, name: &str) -> anyhow::Result
         .cloned())
 }
 
+/// How long a wait lasts at most, and how often it asks GitHub again.
+#[derive(Debug, Clone, Copy)]
+pub struct Patience {
+    pub every: Duration,
+    pub limit: Duration,
+}
+
+/// How long `down` waits for the job a busy runner runs: the gate's job on
+/// a merge takes a few minutes.
+pub const BUSY: Patience = Patience {
+    every: Duration::from_secs(3),
+    limit: Duration::from_secs(600),
+};
+
+/// How long a removal that GitHub refuses, since the runner runs a job, is
+/// asked again: a job can start between the wait and the removal.
+pub const REMOVAL: Patience = Patience {
+    every: Duration::from_secs(5),
+    limit: Duration::from_secs(120),
+};
+
+/// Waits while GitHub lists the runner busy with a job, saying once what it
+/// waits for. `true` once the runner is not busy, or not listed; `false`
+/// when it is still busy at the limit.
+pub async fn idle(
+    github: &GitHub,
+    repository: &str,
+    name: &str,
+    patience: Patience,
+    say: &dyn Fn(&str),
+) -> anyhow::Result<bool> {
+    let start = std::time::Instant::now();
+    let mut told = false;
+    loop {
+        let busy = runner(github, repository, name)
+            .await?
+            .is_some_and(|r| r["busy"].as_bool() == Some(true));
+        if !busy {
+            return Ok(true);
+        }
+        if start.elapsed() >= patience.limit {
+            return Ok(false);
+        }
+        if !told {
+            say(&format!(
+                "The gate's runner {name} is running a job on {repository}: waiting up to {} for it to end before removing the runner.",
+                minutes(patience.limit)
+            ));
+            told = true;
+        }
+        tokio::time::sleep(patience.every).await;
+    }
+}
+
+/// A limit in whole minutes, as said to the person.
+pub fn minutes(limit: Duration) -> String {
+    match limit.as_secs().div_ceil(60).max(1) {
+        1 => "1 minute".to_owned(),
+        n => format!("{n} minutes"),
+    }
+}
+
 /// The runner removed from the record repository, if GitHub lists it.
 pub async fn unregister(github: &GitHub, repository: &str, made: &Made) -> anyhow::Result<()> {
+    unregister_within(github, repository, made, REMOVAL).await
+}
+
+/// The same, asking again while GitHub refuses since the runner runs a job,
+/// until `patience`'s limit.
+async fn unregister_within(
+    github: &GitHub,
+    repository: &str,
+    made: &Made,
+    patience: Patience,
+) -> anyhow::Result<()> {
     let id = match made.id {
         Some(id) => Some(id),
         None => runner(github, repository, &made.name)
@@ -376,14 +449,24 @@ pub async fn unregister(github: &GitHub, repository: &str, made: &Made) -> anyho
     let Some(id) = id else {
         return Ok(());
     };
-    let removed = github
-        .call(
-            Method::DELETE,
-            &format!("/repos/{repository}/actions/runners/{id}"),
-            None,
-        )
-        .await?;
-    if !matches!(removed.status, 204 | 404) {
+    let start = std::time::Instant::now();
+    loop {
+        let removed = github
+            .call(
+                Method::DELETE,
+                &format!("/repos/{repository}/actions/runners/{id}"),
+                None,
+            )
+            .await?;
+        if matches!(removed.status, 204 | 404) {
+            return Ok(());
+        }
+        let running =
+            removed.status == 422 && removed.message().to_lowercase().contains("running a job");
+        if running && start.elapsed() < patience.limit {
+            tokio::time::sleep(patience.every).await;
+            continue;
+        }
         anyhow::bail!(
             "removing the runner {} from {repository}: GitHub answered {}: {}",
             made.name,
@@ -391,12 +474,114 @@ pub async fn unregister(github: &GitHub, repository: &str, made: &Made) -> anyho
             removed.message()
         );
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn made() -> Made {
+        Made {
+            name: "tenir-lab-runner".into(),
+            label: "tenir-lab".into(),
+            id: Some(42),
+            work: PathBuf::from("/nowhere"),
+        }
+    }
+
+    const QUICK: Patience = Patience {
+        every: Duration::from_millis(10),
+        limit: Duration::from_millis(60),
+    };
+
+    fn deletes(requests: &[wiremock::Request]) -> usize {
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_removal_refused_for_a_running_job_past_the_limit_fails_as_before() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/repos/alice/record/actions/runners/42"))
+            .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+                "message": "Runner tenir-lab-runner is currently running a job and cannot be deleted.",
+            })))
+            .mount(&server)
+            .await;
+        let github = GitHub::new(&server.uri(), "a-token").expect("a client");
+        let error = unregister_within(&github, "alice/record", &made(), QUICK)
+            .await
+            .expect_err("refused to the end");
+        assert_eq!(
+            format!("{error:#}"),
+            "removing the runner tenir-lab-runner from alice/record: GitHub answered 422: Runner tenir-lab-runner is currently running a job and cannot be deleted."
+        );
+        let requests = server.received_requests().await.expect("recorded");
+        assert!(
+            deletes(&requests) > 1,
+            "asked again: {}",
+            deletes(&requests)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removal_refused_for_another_reason_is_not_asked_again() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/repos/alice/record/actions/runners/42"))
+            .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+                "message": "Validation Failed",
+            })))
+            .mount(&server)
+            .await;
+        let github = GitHub::new(&server.uri(), "a-token").expect("a client");
+        let error = unregister_within(&github, "alice/record", &made(), QUICK)
+            .await
+            .expect_err("refused");
+        assert!(format!("{error:#}").contains("GitHub answered 422: Validation Failed"));
+        let requests = server.received_requests().await.expect("recorded");
+        assert_eq!(deletes(&requests), 1);
+    }
+
+    #[tokio::test]
+    async fn a_runner_still_busy_at_the_limit_is_not_waited_for_longer() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/alice/record/actions/runners"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "runners": [{ "id": 42, "name": "tenir-lab-runner", "status": "online", "busy": true }],
+            })))
+            .mount(&server)
+            .await;
+        let github = GitHub::new(&server.uri(), "a-token").expect("a client");
+        let said = std::sync::Mutex::new(Vec::new());
+        let idle = idle(
+            &github,
+            "alice/record",
+            "tenir-lab-runner",
+            QUICK,
+            &|line| {
+                said.lock().expect("said").push(line.to_owned());
+            },
+        )
+        .await
+        .expect("GitHub read");
+        assert!(!idle);
+        assert_eq!(
+            *said.lock().expect("said"),
+            [
+                "The gate's runner tenir-lab-runner is running a job on alice/record: waiting up to 1 minute for it to end before removing the runner."
+            ],
+            "said once"
+        );
+    }
 
     #[test]
     fn the_image_is_github_s_runner_and_a_checked_gh() {
