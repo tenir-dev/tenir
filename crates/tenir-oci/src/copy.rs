@@ -338,12 +338,15 @@ pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
         .is_ok_and(|found| found == digest)
     {
         copied.already_there = true;
-        if let Some(tag) = copy.tag {
+        if let Some(tag) = copy.tag
+            && !tag_names(&target_client, &target_auth, &target, tag, &digest).await
+        {
             // The manifest is read from where it is already, and checked.
             let there = read(&target_client, &target_auth, &target, &digest, &target_text).await?;
-            copied.tagged = tag_with(&target_client, &target_auth, &target, &there, tag, image)
+            push_manifest(&target_client, &at_tag(&target, tag), &there, None, image)
                 .await
                 .map_err(unwritable)?;
+            copied.tagged = Some(tag.to_owned());
         }
         return Ok(copied);
     }
@@ -448,10 +451,13 @@ pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
     .await
     .map_err(unwritable)?;
     copied.manifests += 1;
-    if let Some(tag) = copy.tag {
-        copied.tagged = tag_with(&target_client, &target_auth, &target, &top, tag, image)
+    if let Some(tag) = copy.tag
+        && !tag_names(&target_client, &target_auth, &target, tag, &digest).await
+    {
+        push_manifest(&target_client, &at_tag(&target, tag), &top, None, image)
             .await
             .map_err(unwritable)?;
+        copied.tagged = Some(tag.to_owned());
     }
     Ok(copied)
 }
@@ -472,31 +478,27 @@ async fn push_manifest(
         .map(|_| ())
 }
 
-/// Puts `manifest`, which the target holds by its digest, under `tag` in the
-/// target's repository too, unless the tag names it already. Gives the tag
-/// when it was written.
-async fn tag_with(
-    client: &Client,
-    auth: &RegistryAuth,
-    target: &Reference,
-    manifest: &Manifest,
-    tag: &str,
-    image: &str,
-) -> Result<Option<String>, OciDistributionError> {
-    let tagged = Reference::with_tag(
+/// `tag` in the target's repository.
+fn at_tag(target: &Reference, tag: &str) -> Reference {
+    Reference::with_tag(
         target.registry().to_owned(),
         target.repository().to_owned(),
         tag.to_owned(),
-    );
-    if client
-        .fetch_manifest_digest(&tagged, auth)
+    )
+}
+
+/// Whether `tag` in the target's repository names `digest` already.
+async fn tag_names(
+    client: &Client,
+    auth: &RegistryAuth,
+    target: &Reference,
+    tag: &str,
+    digest: &str,
+) -> bool {
+    client
+        .fetch_manifest_digest(&at_tag(target, tag), auth)
         .await
-        .is_ok_and(|found| found == manifest.digest)
-    {
-        return Ok(None);
-    }
-    push_manifest(client, &tagged, manifest, None, image).await?;
-    Ok(Some(tag.to_owned()))
+        .is_ok_and(|named| named == digest)
 }
 
 /// The two registries of one copy.
