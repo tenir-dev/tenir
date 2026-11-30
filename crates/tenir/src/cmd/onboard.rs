@@ -963,7 +963,22 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         // container; then the container, which is on the cluster's network.
         let unregistered = match &repository {
             Some(repository) => match gh::GitHub::from_gh(&options.api).await {
-                Ok(github) => runner::unregister(&github, repository, kept).await,
+                Ok(github) => {
+                    // GitHub refuses to remove a runner while it runs a job,
+                    // such as the gate's on a merge: the job ends first.
+                    let say = |line: &str| print(&format!("{line}\n"));
+                    let busy = runner::BUSY;
+                    if let Ok(false) =
+                        runner::idle(&github, repository, &kept.name, busy, &say).await
+                    {
+                        print(&format!(
+                            "The gate's runner {} still runs a job after {}: removing it all the same.\n",
+                            kept.name,
+                            runner::minutes(busy.limit)
+                        ));
+                    }
+                    runner::unregister(&github, repository, kept).await
+                }
                 Err(e) => Err(e),
             },
             None => Ok(()),

@@ -2846,6 +2846,91 @@ async fn down_says_how_to_remove_a_runner_that_github_would_not_remove_and_exits
     );
 }
 
+/// The requests GitHub's stand-in received from `at` on, as method and path.
+async fn requests_from(gate: &Gate, at: usize) -> Vec<(String, String)> {
+    gate.requests().await[at..]
+        .iter()
+        .map(|r| (r.method.to_string(), r.url.path().to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn down_waits_for_the_job_a_busy_runner_runs_then_removes_it() {
+    let gate = Gate::new(GateWrong::default()).await;
+    let output = gate.run();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    // The gate's job on a merge runs on the runner when down is asked.
+    Mock::given(method("GET"))
+        .and(path("/repos/alice/tenir-record/actions/runners"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "runners": [{ "id": 42, "name": "tenir-tenir-runner", "status": "online", "busy": true }],
+        })))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&gate.github)
+        .await;
+    let before = gate.requests().await.len();
+    let output = gate
+        .host
+        .tenir(&["onboard", "down", "--yes", "--api", &gate.api]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(
+            "The gate's runner tenir-tenir-runner is running a job on alice/tenir-record: waiting up to 10 minutes for it to end before removing the runner."
+        ),
+        "{text}"
+    );
+    assert!(
+        stdout(&output).contains("Deleted the gate's runner tenir-tenir-runner"),
+        "{text}"
+    );
+    let runners = "/repos/alice/tenir-record/actions/runners";
+    assert_eq!(
+        requests_from(&gate, before).await,
+        [
+            ("GET".to_owned(), runners.to_owned()),
+            ("GET".to_owned(), runners.to_owned()),
+            ("DELETE".to_owned(), format!("{runners}/42")),
+        ],
+        "read busy, read again once its job ended, then removed"
+    );
+    assert!(gate.host.made("runner-removed"));
+}
+
+#[tokio::test]
+async fn down_removes_a_runner_that_github_refused_once_for_the_job_it_ran() {
+    let gate = Gate::new(GateWrong::default()).await;
+    let output = gate.run();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    // A job starts between the wait and the removal.
+    Mock::given(method("DELETE"))
+        .and(path("/repos/alice/tenir-record/actions/runners/42"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "message": "Runner tenir-tenir-runner is currently running a job and cannot be deleted",
+        })))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&gate.github)
+        .await;
+    let before = gate.requests().await.len();
+    let output = gate
+        .host
+        .tenir(&["onboard", "down", "--yes", "--api", &gate.api]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(!text.contains("still listed"), "{text}");
+    let removals = requests_from(&gate, before)
+        .await
+        .into_iter()
+        .filter(|(verb, at)| verb == "DELETE" && at.ends_with("/actions/runners/42"))
+        .count();
+    assert_eq!(removals, 2, "asked again once refused");
+    let state = gate.host.state();
+    assert!(state.get("runner").is_none(), "{state:#}");
+}
+
 #[tokio::test]
 async fn a_gate_run_that_fails_before_its_check_is_named_at_once() {
     let gate = Gate::new(GateWrong {
