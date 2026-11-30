@@ -2,7 +2,8 @@
 
 ## Documentation first
 
-- [Quickstart](docs/quickstart.md): from an empty kind cluster to a kept task.
+- [Quickstart](docs/quickstart.md): from a machine with Docker to a kept task, with `tenir onboard`.
+- [Onboarding by hand](docs/guides/onboarding-by-hand.md): each step of it, done yourself.
 - [Concepts](docs/concepts.md): the words Tenir uses, and what each one means.
 - [The documentation index](docs/README.md): every guide and reference.
 

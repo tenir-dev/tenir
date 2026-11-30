@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The apply of `tenir install`'s manifests, through the person's own
-//! kubeconfig and context, as the quickstart's `kubectl apply --server-side
+//! kubeconfig and context, as `kubectl apply --server-side
 //! --force-conflicts` does: server-side, as the field manager `tenir`,
 //! forced. Namespaces and resource definitions go first; then, once every
 //! definition in the manifests is `Established`, the rest, in the order

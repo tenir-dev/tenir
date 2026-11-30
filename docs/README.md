@@ -4,13 +4,14 @@ Tenir is an open source agent that builds, runs and keeps an AI platform on your
 
 ## Start here
 
-- [Quickstart](quickstart.md): from an empty kind cluster to a kept task.
+- [Quickstart](quickstart.md): from a machine with Docker to a kept task, with `tenir onboard`.
 - [Concepts](concepts.md): the record, the charter, workloads, packs, the keeper and the gate, in plain words.
 - [Architecture](architecture.md): the parts, and how a change flows through them.
 - [Security model](security-model.md): who may do what, what the gate enforces, and what Tenir does not protect against.
 
 ## Guides
 
+- [Onboarding by hand](guides/onboarding-by-hand.md): each step of the quickstart, done yourself
 - [Setting up the gate on GitHub](guides/gate-setup.md)
 - [Tenir in Slack](guides/slack.md)
 - [Tenir's console](guides/console.md)

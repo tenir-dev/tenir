@@ -1236,16 +1236,16 @@ async fn another_registry_is_refused_while_the_cluster_is_there_and_the_reason_n
     assert_eq!(kind.host.state()["chosen"]["registry"], named.as_str());
 }
 
-const QUICKSTART: &str = include_str!("../../../docs/quickstart.md");
+const BY_HAND: &str = include_str!("../../../docs/guides/onboarding-by-hand.md");
 
-/// The quickstart's step 4, by hand: the blocks of `people` and
+/// Step 4 of onboarding by hand: the blocks of `people` and
 /// `allocations` it has the person write, for a person alone, as it says:
 /// "use your own login for `avery` and write `growth: [<your login>]`".
 fn by_hand_charter(init: &str, login: &str) -> String {
-    let at = QUICKSTART
+    let at = BY_HAND
         .find("so that `people` and `allocations` read:")
-        .expect("the quickstart's step 4");
-    let mut blocks = QUICKSTART[at..]
+        .expect("step 4 of onboarding by hand");
+    let mut blocks = BY_HAND[at..]
         .split("```yaml\n")
         .skip(1)
         .map(|b| b.split("```").next().expect("a block").to_owned());
@@ -1269,7 +1269,7 @@ fn by_hand_charter(init: &str, login: &str) -> String {
     )
 }
 
-/// The quickstart's step 5 for a self-hosted runner on kind: the job on
+/// Step 5 of onboarding by hand, for a self-hosted runner on kind: the job on
 /// the record's runner, and `verify`'s container on Docker's host network.
 fn by_hand_workflow(init: &str, label: &str) -> String {
     let verify =
