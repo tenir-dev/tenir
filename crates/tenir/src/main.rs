@@ -101,11 +101,24 @@ enum Command {
     EngineJob(cmd::engine_job::EngineJob),
 }
 
+/// The exit status of a command line that does not parse.
+const USAGE: u8 = 64;
+
 fn main() -> ExitCode {
     // reqwest is built without a crypto provider of its own; ring is the
     // workspace's only one.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cli = Cli::parse();
+    // A command line that does not parse exits with 64, as sysexits' EX_USAGE,
+    // so that 2 means only that a command waits on a person; help and the
+    // version exit with 0.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let usage = e.use_stderr();
+            let _ = e.print();
+            return ExitCode::from(if usage { USAGE } else { 0 });
+        }
+    };
     let result = match cli.command {
         None => {
             println!("tenir {}", env!("CARGO_PKG_VERSION"));

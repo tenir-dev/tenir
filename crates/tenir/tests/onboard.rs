@@ -4975,3 +4975,116 @@ async fn a_leftover_branch_that_moved_after_its_pull_request_merged_is_left_and_
         "nothing is deleted"
     );
 }
+
+#[test]
+fn a_command_line_that_does_not_parse_exits_with_64_and_help_with_0() {
+    let machine = Machine::new();
+    let refused = machine.tenir(&["onboard", "--no-such-flag"], None);
+    assert_eq!(refused.status.code(), Some(64), "{}", both(&refused));
+    assert!(
+        both(&refused).contains("unexpected argument"),
+        "{}",
+        both(&refused)
+    );
+    for args in [
+        &["onboard", "--help"][..],
+        &["onboard", "next", "--help"],
+        &["--version"],
+    ] {
+        let output = machine.tenir(args, None);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {}", both(&output));
+    }
+}
+
+#[tokio::test]
+async fn an_agent_reaches_kept_by_doing_what_next_says_with_nothing_remembered() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    // Each call stands alone: the agent reads `next`, and runs the command it
+    // gives, or the one that the person's word gives when it waits on them.
+    let mut done = Vec::new();
+    for _ in 0..8 {
+        let output = sample.run(&["next", "--json"]);
+        let told = parsed(&output);
+        if told["done"] == true {
+            assert_eq!(output.status.code(), Some(0), "{told:#}");
+            assert_eq!(told["left"], 0, "{told:#}");
+            break;
+        }
+        let step = &told["step"];
+        let command = match step.get("waits") {
+            Some(wait) => {
+                assert_eq!(output.status.code(), Some(2), "{told:#}");
+                wait["then"].as_str()
+            }
+            None => {
+                assert_eq!(output.status.code(), Some(0), "{told:#}");
+                step["command"].as_str()
+            }
+        }
+        .expect("a command")
+        .to_owned();
+        done.push(format!(
+            "{}: {command}",
+            step["id"].as_str().unwrap_or_default()
+        ));
+        let flags: Vec<&str> = command
+            .strip_prefix("tenir onboard")
+            .expect("a command of tenir onboard")
+            .split_whitespace()
+            .collect();
+        let output = sample.run(&flags);
+        assert!(
+            matches!(output.status.code(), Some(0 | 2)),
+            "{command}: {}",
+            both(&output)
+        );
+    }
+    assert_eq!(
+        done,
+        [
+            "sample: tenir onboard",
+            "build: tenir onboard --approve build",
+            "placement: tenir onboard --approve placement",
+        ]
+    );
+    let state = sample.state();
+    assert!(state["done"].get("kept").is_some(), "{state:#}");
+    assert_eq!(
+        sample.approvals().len(),
+        2,
+        "the build's and the placement's"
+    );
+}
+
+#[tokio::test]
+async fn status_gives_every_step_done_or_not_and_the_next_one() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    let output = sample.run(&["status", "--json"]);
+    let report = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{report:#}");
+    let steps = report["steps"].as_array().expect("steps");
+    assert_eq!(report["total"], steps.len());
+    let state = |id: &str| {
+        steps
+            .iter()
+            .find(|s| s["id"] == id)
+            .map(|s| s["state"].as_str().unwrap_or_default().to_owned())
+    };
+    assert_eq!(state("context").as_deref(), Some("done"));
+    assert_eq!(state("sample").as_deref(), Some("next"));
+    assert_eq!(state("kept").as_deref(), Some("to do"));
+    let context = steps
+        .iter()
+        .find(|s| s["id"] == "context")
+        .expect("context");
+    assert_eq!(context["at"], "2026-11-20T00:00:00Z", "{context:#}");
+    assert_eq!(report["next"]["id"], "sample");
+    assert_eq!(report["next"]["by"], "tenir");
+    assert!(report["next"].get("waits").is_none(), "{report:#}");
+    let words = sample.run(&["status"]);
+    assert!(
+        stdout(&words).contains("Step 16 of 19, sample (by tenir)"),
+        "{}",
+        stdout(&words)
+    );
+}

@@ -295,7 +295,8 @@ fn status(findings: &[Finding], id: &str) -> Option<Status> {
 }
 
 /// The plan from the findings, the state and what is chosen.
-pub fn build(findings: &[Finding], chosen: &Chosen, state: Option<&State>) -> Plan {
+/// Every step of the plan, the done ones too, in order.
+pub fn all(findings: &[Finding], chosen: &Chosen, state: Option<&State>) -> Vec<Step> {
     let done = |id: StepId| state.is_some_and(|s| s.is_done(id));
     let included: Vec<StepId> = StepId::ALL
         .into_iter()
@@ -311,38 +312,47 @@ pub fn build(findings: &[Finding], chosen: &Chosen, state: Option<&State>) -> Pl
             _ => true,
         })
         .collect();
-    let mut steps = Vec::new();
-    let mut done_steps = Vec::new();
-    for (index, id) in included.iter().enumerate() {
-        if done(*id) {
-            done_steps.push(*id);
-            continue;
-        }
-        let waits_on: Vec<&'static str> = id
-            .needs()
-            .iter()
-            .copied()
-            .filter(|need| findings.iter().any(|f| f.id == *need && f.blocks()))
-            .collect();
-        let (what, why, asks) = words(*id, chosen);
-        steps.push(Step {
-            number: index + 1,
-            id: *id,
-            by: id.by(),
-            what,
-            why,
-            built: id.built(),
-            needs: id.needs().to_vec(),
-            waits_on,
-            asks,
-            command: command(*id, chosen),
-        });
-    }
+    included
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let waits_on: Vec<&'static str> = if done(*id) {
+                Vec::new()
+            } else {
+                id.needs()
+                    .iter()
+                    .copied()
+                    .filter(|need| findings.iter().any(|f| f.id == *need && f.blocks()))
+                    .collect()
+            };
+            let (what, why, asks) = words(*id, chosen);
+            Step {
+                number: index + 1,
+                id: *id,
+                by: id.by(),
+                what,
+                why,
+                built: id.built(),
+                needs: id.needs().to_vec(),
+                waits_on,
+                asks,
+                command: command(*id, chosen),
+            }
+        })
+        .collect()
+}
+
+pub fn build(findings: &[Finding], chosen: &Chosen, state: Option<&State>) -> Plan {
+    let steps = all(findings, chosen, state);
+    let total = steps.len();
+    let (done, steps): (Vec<Step>, Vec<Step>) = steps
+        .into_iter()
+        .partition(|step| state.is_some_and(|s| s.is_done(step.id)));
     Plan {
         chosen: chosen.clone(),
         steps,
-        done: done_steps,
-        total: included.len(),
+        done: done.into_iter().map(|step| step.id).collect(),
+        total,
     }
 }
 
