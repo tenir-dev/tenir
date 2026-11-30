@@ -215,6 +215,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
             .await
             .context("the cluster, from inside")?;
         let shared = Shared::new(cluster.as_str());
+        shared.watch_github(github.rate_limit()).await;
         let packs = super::packs()?;
         let asked_config = github_config_for_reading(&github);
         let source = GitHub::new(Config {

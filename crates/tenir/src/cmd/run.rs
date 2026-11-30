@@ -3,15 +3,16 @@
 
 //! `tenir run <workload>` asks the keeper to start a run of the workload
 //! from its CronJob, and `tenir runs <workload>` lists its recent runs with
-//! their results. Both reach the keeper through a port-forward, such as
+//! their results, and the runs of its latest proof, which are its
+//! scenarios' and not its own. Both reach the keeper through a port-forward, such as
 //! `kubectl -n tenir-system port-forward deploy/tenir-keeper 8080`. Until
 //! Tenir signs people in, whoever may port-forward to the keeper may use them.
 
 use std::process::ExitCode;
 
 use anyhow::{Context, anyhow};
-use serde_json::Value;
-use tenir_keeper::runs::RunSummary;
+use serde_json::{Value, json};
+use tenir_keeper::runs::{Proof, RunSummary};
 use tenir_record::values::WorkloadRef;
 
 #[derive(Debug, clap::Args)]
@@ -34,7 +35,9 @@ pub struct Runs {
     /// port-forward of its own, else http://127.0.0.1:8080.
     #[arg(long, env = "TENIR_KEEPER")]
     pub keeper: Option<String>,
-    /// Print the runs as JSON.
+    /// Print the runs as JSON: `{"workload", "runs", "proof"}`, where
+    /// `runs` are the workload's own runs and `proof` its latest proof with
+    /// the runs of its scenarios, or null.
     #[arg(long)]
     pub json: bool,
 }
@@ -43,6 +46,137 @@ pub struct Runs {
 fn at(workload: &str) -> anyhow::Result<String> {
     let workload = WorkloadRef::parse(workload).map_err(|e| anyhow!("{e}"))?;
     Ok(format!("/runs/{}/{}", workload.team, workload.name))
+}
+
+/// The workload's own runs, and its latest proof when the keeper gives
+/// it, through one port-forward. A keeper before this release, or one that
+/// has not seen the workload in a tick yet, gives no proof.
+async fn runs_and_proof(
+    keeper: &super::login::Keeper,
+    workload: &str,
+) -> anyhow::Result<(reqwest::StatusCode, Value, Option<Value>)> {
+    let named = WorkloadRef::parse(workload).map_err(|e| anyhow!("{e}"))?;
+    let reached = super::login::reach(keeper).await?;
+    let address = reached.address().trim_end_matches('/').to_owned();
+    let client = reqwest::Client::new();
+    let get = |at: String| {
+        let request = client.get(format!("{address}{at}"));
+        async move { request.send().await }
+    };
+    let answer = get(format!("/runs/{}/{}", named.team, named.name))
+        .await
+        .with_context(|| super::login::unreached(keeper, &reached))?;
+    let status = answer.status();
+    let runs = answer.json().await.unwrap_or(Value::Null);
+    let proof = match get(format!("/workloads/{}/{}", named.team, named.name)).await {
+        Ok(answer) if answer.status().is_success() => answer
+            .json::<Value>()
+            .await
+            .ok()
+            .map(|body| body["proof"].clone())
+            .filter(|proof| !proof.is_null()),
+        _ => None,
+    };
+    Ok((status, runs, proof))
+}
+
+/// One line on a workload's proof, such as "Its proof passed on 2026-11-27
+/// at 18:08:31Z: says-its-goal, 2 of 2 runs."
+pub fn proof_line(proof: &Proof) -> String {
+    let when = proof.finished_at.as_deref().unwrap_or(&proof.opened_at);
+    let when = match when.split_once('T') {
+        Some((day, time)) => format!("{day} at {time}"),
+        None => when.to_owned(),
+    };
+    let scenarios: Vec<String> = proof
+        .scenarios
+        .iter()
+        .map(|s| {
+            let passed = s.runs.iter().filter(|r| r.passed).count();
+            let mut line = format!("{}, {passed} of {} runs", s.scenario, s.runs.len());
+            if let Some(why) = &s.failed {
+                line.push_str(&format!(" ({why})"));
+            }
+            line
+        })
+        .collect();
+    format!(
+        "Its proof {} on {when}: {}.",
+        if proof.passed { "passed" } else { "failed" },
+        scenarios.join("; ")
+    )
+}
+
+/// The runs as `tenir runs` prints them: the workload's own, then its
+/// latest proof's, each marked as the proof's with its scenario.
+fn listed(workload: &str, runs: &[RunSummary], proof: Option<&Proof>) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    match (runs.is_empty(), proof) {
+        (true, None) => {
+            let _ = writeln!(out, "{workload} has not run yet");
+            return out;
+        }
+        (true, Some(proof)) => {
+            let _ = writeln!(
+                out,
+                "{workload} has not run on its own yet. {}",
+                proof_line(proof)
+            );
+        }
+        (false, _) => {
+            let _ = writeln!(
+                out,
+                "{:<36} {:<26} {:<10} {:>4}  RAN FOR",
+                "RUN", "STARTED", "STATE", "EXIT"
+            );
+            for run in runs {
+                let (exit, ran) = match &run.result {
+                    Some(r) => (
+                        r.exit_code.map_or("-".to_owned(), |c| c.to_string()),
+                        r.ran_for_seconds
+                            .map_or(format!("{:?}", r.outcome), |s| format!("{s:.1} s")),
+                    ),
+                    None => ("-".to_owned(), String::new()),
+                };
+                let _ = writeln!(
+                    out,
+                    "{:<36} {:<26} {:<10} {exit:>4}  {ran}",
+                    run.job,
+                    run.started.as_deref().unwrap_or("-"),
+                    run.state
+                );
+            }
+            if let Some(proof) = proof {
+                let _ = writeln!(out, "\n{}", proof_line(proof));
+            }
+        }
+    }
+    if let Some(proof) = proof {
+        let _ = writeln!(
+            out,
+            "{:<36} {:<20} {:<26} RESULT",
+            "PROOF'S RUN", "SCENARIO", "AT"
+        );
+        for scenario in &proof.scenarios {
+            for run in &scenario.runs {
+                let _ = writeln!(
+                    out,
+                    "{:<36} {:<20} {:<26} {}",
+                    run.run,
+                    scenario.scenario,
+                    run.at,
+                    if run.passed { "passed" } else { "failed" }
+                );
+            }
+        }
+    }
+    out
+}
+
+/// The answer as `tenir runs --json` prints it.
+fn as_json(workload: &str, runs: Value, proof: Option<Value>) -> Value {
+    json!({ "workload": workload, "runs": runs, "proof": proof })
 }
 
 /// Asks the keeper, reached for as long as the answer is read.
@@ -93,39 +227,118 @@ pub fn run(args: &Run) -> anyhow::Result<ExitCode> {
 
 pub fn runs(args: &Runs) -> anyhow::Result<ExitCode> {
     let keeper = super::login::keeper(args.keeper.as_deref())?;
-    let at = at(&args.workload)?;
-    let (status, body) = runtime()?.block_on(ask(&keeper, &at, reqwest::Method::GET))?;
+    let (status, body, proof) = runtime()?.block_on(runs_and_proof(&keeper, &args.workload))?;
     if !status.is_success() {
         return Err(refused(status, &body));
     }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&body)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&as_json(&args.workload, body, proof))?
+        );
         return Ok(ExitCode::SUCCESS);
     }
     let runs: Vec<RunSummary> = serde_json::from_value(body).context("the keeper's answer")?;
-    if runs.is_empty() {
-        println!("{} has not run yet", args.workload);
-        return Ok(ExitCode::SUCCESS);
-    }
-    println!(
-        "{:<36} {:<26} {:<10} {:>4}  RAN FOR",
-        "RUN", "STARTED", "STATE", "EXIT"
-    );
-    for run in &runs {
-        let (exit, ran) = match &run.result {
-            Some(r) => (
-                r.exit_code.map_or("-".to_owned(), |c| c.to_string()),
-                r.ran_for_seconds
-                    .map_or(format!("{:?}", r.outcome), |s| format!("{s:.1} s")),
-            ),
-            None => ("-".to_owned(), String::new()),
+    let proof: Option<Proof> = proof
+        .map(serde_json::from_value)
+        .transpose()
+        .context("the keeper's proof")?;
+    print!("{}", listed(&args.workload, &runs, proof.as_ref()));
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenir_keeper::runs::{ProofRun, ProofScenario};
+
+    fn proof(passed: bool) -> Proof {
+        let run = |run: &str, at: &str, passed: bool| ProofRun {
+            run: run.into(),
+            at: at.into(),
+            passed,
+            evidence: "the agent's output matched".into(),
         };
-        println!(
-            "{:<36} {:<26} {:<10} {exit:>4}  {ran}",
-            run.job,
-            run.started.as_deref().unwrap_or("-"),
-            run.state
+        Proof {
+            entry: "prove-growth-echo-222222222222".into(),
+            opened_at: "2026-11-30T09:28:58Z".into(),
+            finished_at: Some("2026-11-30T09:29:21Z".into()),
+            passed,
+            scenarios: vec![ProofScenario {
+                scenario: "says-its-goal".into(),
+                passed,
+                summary: "says-its-goal: 2 of 2 runs passed, 2 needed".into(),
+                runs: vec![
+                    run("20261130t092858-a1b2", "2026-11-30T09:29:10Z", true),
+                    run("20261130t092910-c3d4", "2026-11-30T09:29:21Z", passed),
+                ],
+                failed: None,
+            }],
+        }
+    }
+
+    /// Right after "kept", a workload has no run of its own: `tenir runs`
+    /// says so, names its proof, and lists the proof's runs as the proof's.
+    #[test]
+    fn a_workload_kept_without_its_own_runs_names_its_proof() {
+        let out = listed("growth/echo", &[], Some(&proof(true)));
+        let mut lines = out.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "growth/echo has not run on its own yet. Its proof passed on 2026-11-30 at 09:29:21Z: says-its-goal, 2 of 2 runs."
+        );
+        assert!(lines.next().unwrap().starts_with("PROOF'S RUN"));
+        let row = lines.next().unwrap();
+        assert!(
+            row.starts_with("20261130t092858-a1b2")
+                && row.contains("says-its-goal")
+                && row.ends_with("passed"),
+            "{row}"
+        );
+        assert_eq!(
+            listed("growth/echo", &[], None),
+            "growth/echo has not run yet\n"
         );
     }
-    Ok(ExitCode::SUCCESS)
+
+    #[test]
+    fn a_failed_proof_says_it_failed_and_how_many_runs_passed() {
+        assert_eq!(
+            proof_line(&proof(false)),
+            "Its proof failed on 2026-11-30 at 09:29:21Z: says-its-goal, 1 of 2 runs."
+        );
+    }
+
+    /// Its own runs come first, then its proof's, apart.
+    #[test]
+    fn its_own_runs_come_before_its_proof_s() {
+        let run: RunSummary = serde_json::from_value(json!({
+            "job": "echo-29420580", "started": "2026-11-30T10:00:00Z", "state": "succeeded", "result": null,
+        }))
+        .unwrap();
+        let out = listed("growth/echo", &[run], Some(&proof(true)));
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].starts_with("RUN"), "{out}");
+        assert!(lines[1].starts_with("echo-29420580"), "{out}");
+        assert_eq!(lines[2], "", "{out}");
+        assert!(lines[3].starts_with("Its proof passed on"), "{out}");
+        assert!(lines[4].starts_with("PROOF'S RUN"), "{out}");
+    }
+
+    /// `--json` carries the same: the workload's own runs and its proof.
+    #[test]
+    fn the_json_holds_its_own_runs_and_its_proof() {
+        let shown = as_json(
+            "growth/echo",
+            json!([]),
+            Some(serde_json::to_value(proof(true)).unwrap()),
+        );
+        assert_eq!(shown["workload"], "growth/echo");
+        assert_eq!(shown["runs"], json!([]));
+        assert_eq!(
+            shown["proof"]["scenarios"][0]["runs"][0]["run"],
+            "20261130t092858-a1b2"
+        );
+        assert!(as_json("growth/echo", json!([]), None)["proof"].is_null());
+    }
 }

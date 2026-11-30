@@ -1563,13 +1563,26 @@ async fn a_request_past_the_rate_limit_waits_for_the_reset() {
         .mount(&server)
         .await;
     let asked = Instant::now();
-    assert_eq!(github.head().await.unwrap(), Revision("abc123".into()));
+    let rate_limit = github.rate_limit();
+    let (head, waiting) = tokio::join!(github.head(), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rate_limit.until()
+    });
+    assert_eq!(head.unwrap(), Revision("abc123".into()));
     // The reset is now, so the wait is octocrab's shortest, 5 s.
     assert!(
         asked.elapsed() >= Duration::from_secs(5),
         "it waited for the reset: {:?}",
         asked.elapsed()
     );
+    // While it waited, the client said until when, as the keeper's status
+    // shows it; once it has passed, it says nothing.
+    let until = waiting.expect("the wait is known while it lasts");
+    assert!(
+        until <= SystemTime::now() + Duration::from_secs(1),
+        "{until:?}"
+    );
+    assert_eq!(rate_limit.until(), None);
     let made = server
         .received_requests()
         .await

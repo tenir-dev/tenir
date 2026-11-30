@@ -17,7 +17,7 @@ use crate::cluster::Cluster;
 fn runs(url: &str) -> anyhow::Result<Vec<Value>> {
     let runs: Value =
         serde_json::from_str(&tenir(&["runs", "growth/slow", "--keeper", url, "--json"])?)?;
-    Ok(runs.as_array().cloned().unwrap_or_default())
+    Ok(runs["runs"].as_array().cloned().unwrap_or_default())
 }
 
 async fn tasks(setup: &Setup<'_>) -> anyhow::Result<Vec<String>> {
