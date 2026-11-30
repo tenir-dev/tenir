@@ -135,7 +135,7 @@ pub async fn run_scenario(cluster: &Cluster) -> anyhow::Result<()> {
                 let runs: Value = serde_json::from_str(&tenir(&[
                     "runs", &workload, "--keeper", &url, "--json",
                 ])?)?;
-                let done = runs
+                let done = runs["runs"]
                     .as_array()
                     .into_iter()
                     .flatten()
