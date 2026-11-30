@@ -313,7 +313,8 @@ async fn list_runs(
 }
 
 /// `GET /workloads/<team>/<name>`: the workload as the last tick saw it,
-/// with its recent runs when the keeper can list them.
+/// with its latest proof from the record, and its recent runs when the
+/// keeper can list them.
 pub fn workload_router(shared: Shared, runs: Option<Arc<dyn Runs>>) -> Router {
     Router::new()
         .route("/workloads/{team}/{name}", get(workload))
@@ -343,6 +344,13 @@ async fn workload(
             .into_response();
     };
     let mut body = json!({ "workload": view });
+    if let Some(proof) = report
+        .record
+        .as_deref()
+        .and_then(|record| crate::runs::latest_proof(record, &report.cluster, &workload))
+    {
+        body["proof"] = json!(proof);
+    }
     if let Some(runs) = runs {
         match runs.list(&workload).await {
             Ok(list) => body["runs"] = json!(list),

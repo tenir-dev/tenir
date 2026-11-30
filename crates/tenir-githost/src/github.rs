@@ -70,6 +70,28 @@ pub struct GitHub {
     config: Config,
     token: Mutex<Option<(String, SystemTime)>>,
     limit: std::time::Duration,
+    rate_limit: RateLimit,
+}
+
+/// Until when the installation's requests wait for GitHub's reset, once
+/// GitHub answered that the rate limit of Tenir's app is reached. The client
+/// keeps it, and its clones read it, such as the keeper's status.
+#[derive(Debug, Clone, Default)]
+pub struct RateLimit(std::sync::Arc<std::sync::Mutex<Option<SystemTime>>>);
+
+impl RateLimit {
+    /// When the wait ends, while it has not ended yet.
+    pub fn until(&self) -> Option<SystemTime> {
+        let at = (*self.0.lock().ok()?)?;
+        (at > SystemTime::now()).then_some(at)
+    }
+
+    /// Requests wait until `at`, as GitHub named it.
+    pub fn waits_until(&self, at: SystemTime) {
+        if let Ok(mut until) = self.0.lock() {
+            *until = Some(at);
+        }
+    }
 }
 
 impl GitHub {
@@ -78,7 +100,14 @@ impl GitHub {
             config,
             token: Mutex::new(None),
             limit: CALL_LIMIT,
+            rate_limit: RateLimit::default(),
         }
+    }
+
+    /// Until when the client's requests wait for GitHub's reset, as it
+    /// learns it.
+    pub fn rate_limit(&self) -> RateLimit {
+        self.rate_limit.clone()
     }
 
     /// The same host, each call to GitHub having `limit`.
@@ -144,7 +173,7 @@ impl GitHub {
             .set_connect_timeout(Some(self.limit))
             .set_read_timeout(Some(self.limit))
             .set_write_timeout(Some(self.limit))
-            .add_retry_config(waits_for_the_reset())
+            .add_retry_config(waits_for_the_reset(&self.rate_limit))
             .build()
             .map_err(host)
     }
@@ -1466,17 +1495,18 @@ fn host(error: octocrab::Error) -> Error {
 /// as GitHub asks. A 403 that names no such time is a refusal and fails at
 /// once, and a server's error or a broken connection is tried again at
 /// once, as octocrab's default does.
-fn waits_for_the_reset() -> RetryConfig {
+fn waits_for_the_reset(rate_limit: &RateLimit) -> RetryConfig {
     RetryConfig::HandleRateLimits {
-        metrics: std::sync::Arc::new(SaysItWaits),
+        metrics: std::sync::Arc::new(SaysItWaits(rate_limit.clone())),
         max_retries: 3,
         min_wait_seconds: 60,
         retry_on_forbidden: false,
     }
 }
 
-/// Writes each wait for GitHub's rate limit to the log.
-struct SaysItWaits;
+/// Writes each wait for GitHub's rate limit to the log, and keeps when it
+/// ends.
+struct SaysItWaits(RateLimit);
 
 impl RateLimitMetrics for SaysItWaits {
     fn retry_after_error(&self, _: &http::Request<OctoBody>, _: http::StatusCode, _: usize) {}
@@ -1488,6 +1518,8 @@ impl RateLimitMetrics for SaysItWaits {
         _: usize,
         waiting_seconds: u64,
     ) {
+        self.0
+            .waits_until(SystemTime::now() + Duration::from_secs(waiting_seconds));
         eprintln!(
             "tenir: GitHub answered {status} to {} {}: the rate limit of Tenir's app is reached, so the request waits {waiting_seconds}s, until GitHub's reset, and is made again",
             request.method(),
