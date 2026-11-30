@@ -358,6 +358,7 @@ Take this machine, with Docker and a signed-in `gh`, to a task that Tenir keeps 
 tenir onboard [OPTIONS]
 tenir onboard discover [OPTIONS]
 tenir onboard down [OPTIONS]
+tenir onboard guide
 ```
 
 `tenir onboard discover` runs four probes together. They only read: `discover` changes nothing on the machine, the cluster or GitHub, and writes no state.
@@ -410,6 +411,8 @@ Run again, a step finds what it made and goes on. `tenir onboard down` removes t
 
 What is done and what was chosen are kept in `~/.config/tenir/onboard/<cluster>.json`, beside `login.json`, readable by you alone; `$TENIR_HOME/onboard/` when `TENIR_HOME` is set. The apps' keys go into files in `onboard/<cluster>/` beside it, and the state holds their paths: never a key, a token or a client secret, and it refuses to write a state that holds one. A choice changes with its flag until the step that depends on it is done: the owner, the repository and the team until the record repository is created. Another `--image-repository` sets the gate up again and copies Tenir's image anew, until Tenir is installed.
 
+`tenir onboard guide` prints what a coding agent follows to take you through onboarding: the commands it runs, what it asks you, and the rules it keeps, such as passing `--yes` and `--approve` only on your word and never reading a key's file. It changes nothing. It is part of the binary, so it always matches the release. To have an agent do it, give it the install line, then the words "run `tenir onboard guide` and follow it".
+
 Its exit status says to an agent what comes next: 0 when done, 1 when something failed, and 2 when it waits on you. `discover` exits with 0 when nothing waits on you, and 2 when something missing is yours to fix. `tenir onboard` exits with 0 once every step is done, 2 when it stops at a step that waits on you, and 1 when a step fails, such as a proof that fails, or this release cannot run it. `tenir onboard down` exits with 2 when it waits for your word, and 1 when GitHub could not be asked to remove the runner, which it then says how to remove.
 
 | Flag | Meaning |
@@ -436,6 +439,7 @@ tenir onboard
 tenir onboard --yes
 tenir onboard --yes --approve build,placement
 tenir onboard down
+tenir onboard guide
 ```
 
 ## `tenir pin`

@@ -20,6 +20,7 @@ mod finding;
 mod gate;
 mod gh;
 mod github;
+mod guide;
 mod images;
 mod install;
 mod kept;
@@ -63,6 +64,9 @@ pub enum Command {
     /// Take down what onboarding made on this machine: the kind cluster,
     /// and the registry it started. It asks first, unless `--yes`.
     Down,
+    /// Print what a coding agent follows to onboard you: the commands it
+    /// runs, what it asks you, and the rules it keeps. It changes nothing.
+    Guide,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -154,6 +158,10 @@ pub fn run(args: &Onboard) -> anyhow::Result<ExitCode> {
     let ran = match args.command {
         Some(Command::Discover) => runtime.block_on(discover(&args.options)),
         Some(Command::Down) => runtime.block_on(down(&args.options)),
+        Some(Command::Guide) => {
+            guide::print();
+            Ok(ExitCode::SUCCESS)
+        }
         None => runtime.block_on(go(&args.options)),
     };
     Ok(ran.unwrap_or_else(|e| {

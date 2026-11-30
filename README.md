@@ -30,6 +30,12 @@ tenir declare ghcr.io/acme/notes-agent:1.0 --team growth        # hand Tenir an 
 
 The [quickstart](docs/quickstart.md) walks through it on a kind cluster, step by step.
 
+With a coding agent, such as Claude Code, give it this and answer what it asks:
+
+```text
+Install Tenir with `curl -fsSL https://dl.tenir.dev/install.sh | bash`, then run `tenir onboard guide` and follow it.
+```
+
 ---
 
 You can't give an AI agent the keys to your cluster. One wrong step, and production is gone.
