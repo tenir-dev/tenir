@@ -1070,6 +1070,172 @@ async fn down_asks_then_takes_the_cluster_down() {
     assert_eq!(state["chosen"]["owner"], "alice", "the choices stay");
 }
 
+#[tokio::test]
+async fn a_run_after_down_starts_the_registry_again_on_the_port_it_had() {
+    let kind = Kind::new().await;
+    let port = &kind.port;
+    let number: u16 = port.parse().expect("a port");
+    kind.made();
+    assert_eq!(kind.host.state()["chosen"]["registryPort"], number);
+
+    // Another port is refused while the registry is on this one.
+    let other = if number == 5999 { "5998" } else { "5999" };
+    let output = kind.host.tenir(&[
+        "onboard",
+        "--json",
+        "--api",
+        &kind.api,
+        "--registry-port",
+        other,
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains(&format!(
+            "--registry-port {other}: the step kind-cluster of tenir is done with its registry on port {port}"
+        )),
+        "{}",
+        both(&output)
+    );
+
+    let output = kind
+        .host
+        .tenir(&["onboard", "down", "--yes", "--api", &kind.api]);
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    assert_eq!(
+        kind.host.state()["chosen"]["registryPort"],
+        number,
+        "down keeps the port"
+    );
+
+    // A run again, without --registry-port.
+    let output = kind
+        .host
+        .tenir(&["onboard", "--json", "--api", &kind.api, "--yes"]);
+    let started: Vec<String> = kind
+        .host
+        .machine
+        .log("docker")
+        .into_iter()
+        .filter(|l| l.contains(" run -d "))
+        .collect();
+    assert_eq!(started.len(), 2, "{started:#?}");
+    assert!(
+        started[1].contains(&format!("-p 127.0.0.1:{port}:5000 -p [::1]:{port}:5000")),
+        "the registry is on the port the record names, not the first free one: {started:#?}"
+    );
+    let ran = parsed(&output);
+    assert_eq!(ids(&ran["done"]), ["kind-cluster"], "{ran:#}");
+    let state = kind.host.state();
+    assert_eq!(
+        state["kind"]["registryPath"],
+        format!("localhost:{port}/tenir")
+    );
+    assert_eq!(state["chosen"]["registryPort"], number);
+}
+
+/// A kind cluster made with the registry that `--registry` names: one on
+/// this machine, at the stand-in registry's port, under a path that is not
+/// the cluster's name.
+async fn kind_with_a_named_registry() -> (Kind, String) {
+    let kind = Kind::new().await;
+    let named = format!("localhost:{}/acme", kind.port);
+    std::fs::write(kind.host.machine.path("made/registry"), "").expect("a registry there");
+    let output = kind.host.tenir(&[
+        "onboard",
+        "--json",
+        "--api",
+        &kind.api,
+        "--registry",
+        &named,
+        "--yes",
+    ]);
+    let ran = parsed(&output);
+    assert_eq!(
+        ids(&ran["done"]),
+        ["owner", "repository", "cluster", "team", "kind-cluster"],
+        "{ran:#}"
+    );
+    let state = kind.host.state();
+    assert_eq!(state["kind"]["registryPath"], named.as_str(), "{state:#}");
+    assert_eq!(state["chosen"]["registry"], named.as_str(), "{state:#}");
+    (kind, named)
+}
+
+#[tokio::test]
+async fn a_run_after_down_makes_the_cluster_with_the_registry_named_before() {
+    let (kind, named) = kind_with_a_named_registry().await;
+    let output = kind
+        .host
+        .tenir(&["onboard", "down", "--yes", "--api", &kind.api]);
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    assert_eq!(
+        kind.host.state()["chosen"]["registry"],
+        named.as_str(),
+        "down keeps the registry"
+    );
+    assert!(
+        !kind.host.made("registry-removed"),
+        "a registry onboarding did not start stays"
+    );
+
+    // A run again, without --registry.
+    let output = kind
+        .host
+        .tenir(&["onboard", "--json", "--api", &kind.api, "--yes"]);
+    let ran = parsed(&output);
+    assert_eq!(ids(&ran["done"]), ["kind-cluster"], "{ran:#}");
+    let state = kind.host.state();
+    assert_eq!(
+        state["kind"]["registryPath"],
+        named.as_str(),
+        "the cluster pulls from the registry the record names: {state:#}"
+    );
+    assert_eq!(
+        lines_with(&kind.host.machine.log("docker"), " run -d "),
+        0,
+        "no registry of onboarding's own is started"
+    );
+}
+
+#[tokio::test]
+async fn the_same_registry_is_accepted_while_the_cluster_is_there() {
+    let (kind, named) = kind_with_a_named_registry().await;
+    let output = kind.host.tenir(&[
+        "onboard",
+        "--json",
+        "--api",
+        &kind.api,
+        "--registry",
+        &named,
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{}", both(&output));
+    let ran = parsed(&output);
+    assert_eq!(ran["stopped"]["step"], "record", "it goes on: {ran:#}");
+}
+
+#[tokio::test]
+async fn another_registry_is_refused_while_the_cluster_is_there_and_the_reason_named() {
+    let (kind, named) = kind_with_a_named_registry().await;
+    let other = format!("localhost:{}/other", kind.port);
+    let output = kind.host.tenir(&[
+        "onboard",
+        "--json",
+        "--api",
+        &kind.api,
+        "--registry",
+        &other,
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains(&format!(
+            "--registry {other}: the step kind-cluster of tenir is done with the registry {named}; tenir onboard down takes the cluster down, to make it with another"
+        )),
+        "{}",
+        both(&output)
+    );
+    assert_eq!(kind.host.state()["chosen"]["registry"], named.as_str());
+}
+
 const QUICKSTART: &str = include_str!("../../../docs/quickstart.md");
 
 /// The quickstart's step 4, by hand: the blocks of `people` and
@@ -2519,7 +2685,10 @@ async fn the_runner_and_the_gate_are_what_the_spike_and_the_gate_guide_make_by_h
         state["runner"],
         json!({ "name": "tenir-tenir-runner", "label": "tenir-tenir", "id": 42, "work": work })
     );
-    assert_eq!(state["gate"], json!({ "ruleset": 77, "checkedWith": 3 }));
+    assert_eq!(
+        state["gate"],
+        json!({ "ruleset": 77, "checkedWith": 3, "imageRepository": "ghcr.io/tenir-dev/tenir" })
+    );
     assert_eq!(
         state["done"]["runner"]["note"],
         "tenir-tenir-runner, runner 42 with the label tenir-tenir, online on alice/tenir-record"
@@ -2599,7 +2768,11 @@ async fn a_check_from_another_app_is_refused_and_the_pull_request_closed() {
     );
     let state = gate.host.state();
     assert!(state["done"].get("gate").is_none(), "{state:#}");
-    assert_eq!(state["gate"], json!({ "ruleset": 77 }), "{state:#}");
+    assert_eq!(
+        state["gate"],
+        json!({ "ruleset": 77, "imageRepository": "ghcr.io/tenir-dev/tenir" }),
+        "{state:#}"
+    );
 }
 
 #[tokio::test]
@@ -2951,6 +3124,10 @@ struct World {
     commits: u32,
     /// The branches other than main, with their heads.
     branches: std::collections::BTreeMap<String, String>,
+    /// The record's variables for its workflows.
+    variables: std::collections::BTreeMap<String, String>,
+    /// GitHub refuses a change of the record's variables.
+    variables_refused: bool,
 }
 
 impl World {
@@ -2963,6 +3140,8 @@ impl World {
             seen: Vec::new(),
             commits: 0,
             branches: Default::default(),
+            variables: Default::default(),
+            variables_refused: false,
         };
         world.main.insert("charter/lab.yaml".into(), lab_charter());
         // Ops' change of the charter, made during the run: it waits for ops,
@@ -3419,6 +3598,32 @@ impl World {
                 ok(json!({ "total_count": runs.len(), "check_runs": runs }))
             }
             ("POST", ["actions", "workflows", _, "dispatches"]) => ResponseTemplate::new(204),
+            ("POST" | "PATCH", ["actions", "variables", ..]) if self.variables_refused => {
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({ "message": "Resource not accessible by integration" }))
+            }
+            ("POST", ["actions", "variables"]) => {
+                let name = body["name"].as_str().unwrap_or_default().to_owned();
+                let value = body["value"].as_str().unwrap_or_default().to_owned();
+                match self.variables.entry(name) {
+                    std::collections::btree_map::Entry::Occupied(_) => ResponseTemplate::new(409)
+                        .set_body_json(json!({ "message": "Already exists" })),
+                    std::collections::btree_map::Entry::Vacant(free) => {
+                        free.insert(value);
+                        ResponseTemplate::new(201)
+                    }
+                }
+            }
+            ("PATCH", ["actions", "variables", name]) => {
+                let value = body["value"].as_str().unwrap_or_default().to_owned();
+                match self.variables.get_mut(*name) {
+                    Some(kept) => {
+                        *kept = value;
+                        ResponseTemplate::new(204)
+                    }
+                    None => missing(),
+                }
+            }
             ("GET", ["git", "ref", "heads", "main"]) => {
                 ok(json!({ "object": { "sha": sha(0x3a1) } }))
             }
@@ -4523,6 +4728,113 @@ async fn a_record_that_names_another_image_repository_is_told_tenir_dev_s_when_a
         ),
         [json!({ "name": "TENIR_IMAGE_REPOSITORY", "value": "ghcr.io/tenir-dev/tenir" })],
         "the record's variable is changed to the repository the cluster's image comes from"
+    );
+}
+
+/// The writes of the record's variable `TENIR_IMAGE_REPOSITORY` that the
+/// stand-in record has seen: method and value.
+fn image_variable_writes(sample: &Sample) -> Vec<(String, String)> {
+    let world = sample.world.lock().expect("the world");
+    world
+        .seen
+        .iter()
+        .filter(|(verb, at, _, body)| {
+            at.contains("/actions/variables")
+                && body["name"] == "TENIR_IMAGE_REPOSITORY"
+                && matches!(verb.as_str(), "POST" | "PATCH")
+        })
+        .map(|(verb, _, _, body)| {
+            (
+                verb.clone(),
+                body["value"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_gate_that_named_another_image_repository_is_told_the_cluster_s_before_the_images() {
+    let images = Images::new(Source::Serves).await;
+    // A gate set up before onboarding kept what it named, on a record that
+    // names another repository.
+    images.sample.change_state(|state| {
+        state["gate"] = json!({ "ruleset": 77, "checkedWith": 3 });
+    });
+    images
+        .sample
+        .world
+        .lock()
+        .expect("the world")
+        .variables
+        .insert(
+            "TENIR_IMAGE_REPOSITORY".into(),
+            "ghcr.io/tenir-dev/tenir".into(),
+        );
+    let output = images.run();
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}");
+    assert_eq!(ids(&ran["done"]), ["images"], "{ran:#}");
+    assert_eq!(
+        images.sample.world.lock().expect("the world").variables["TENIR_IMAGE_REPOSITORY"],
+        images.repository,
+        "the gate judges with the image the cluster runs"
+    );
+    let state = images.sample.state();
+    assert_eq!(
+        state["gate"],
+        json!({ "ruleset": 77, "checkedWith": 3, "imageRepository": images.repository }),
+        "{state:#}"
+    );
+    assert_eq!(
+        image_variable_writes(&images.sample).len(),
+        2,
+        "a POST, then its PATCH"
+    );
+
+    // Once the gate was told, a run that copies the images again does not tell it again.
+    images.sample.change_state(|state| {
+        state["done"]
+            .as_object_mut()
+            .expect("done")
+            .remove("images");
+    });
+    let output = images.run();
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    assert_eq!(
+        image_variable_writes(&images.sample).len(),
+        2,
+        "no write again"
+    );
+}
+
+#[tokio::test]
+async fn the_images_wait_for_the_gate_to_be_told_the_cluster_s_image_repository() {
+    let images = Images::new(Source::Serves).await;
+    images.sample.change_state(|state| {
+        state["gate"] =
+            json!({ "ruleset": 77, "checkedWith": 3, "imageRepository": "ghcr.io/acme/tenir" });
+    });
+    // GitHub refuses to change the record's variable.
+    images
+        .sample
+        .world
+        .lock()
+        .expect("the world")
+        .variables_refused = true;
+    let output = images.run();
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("/actions/variables"),
+        "{}",
+        both(&output)
+    );
+    let state = images.sample.state();
+    assert!(state["done"].get("images").is_none(), "{state:#}");
+    assert_eq!(state["gate"]["imageRepository"], "ghcr.io/acme/tenir");
+    let requests = images.target.received_requests().await.expect("recorded");
+    assert!(
+        requests.iter().all(|r| r.method.as_str() != "HEAD"),
+        "no image is copied before the gate is told"
     );
 }
 
