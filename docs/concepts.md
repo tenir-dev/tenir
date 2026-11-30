@@ -137,7 +137,7 @@ Every change has a **class**. The charter's `authority` table gives each class o
 | `platform-patch` | A patch release of a component, or a parameter its pack marks as a patch | `alone` |
 | `platform-upgrade` | A minor release, a new AX commit, anything with a data migration | `ask` |
 | `platform-install` | The first install of a component | `ask` |
-| `platform-swap` | Replacing one component with another | `ask` |
+| `platform-swap` | Replacing one component with another, or a component's pack with another under the same name | `ask` |
 | `platform-remove` | Removing a component | `ask` |
 | `reach` | A host or credential beyond what the charter gives the team | `ask` |
 | `allocation` | More than the team's share | `ask` |
