@@ -25,6 +25,106 @@ use crate::run::RunResult;
 /// The label that the workload's objects, its runs among them, carry.
 pub const WORKLOAD_LABEL: &str = "tenir.dev/workload";
 
+/// A workload's latest proof, as its changelog entry in the record holds
+/// it: the runs of its scenarios, which are not the workload's own runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Proof {
+    /// The changelog entry, such as `prove-growth-echo-44852950159c`.
+    pub entry: String,
+    pub opened_at: String,
+    /// When its last scenario ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// Whether every scenario passed, so the workload is kept.
+    pub passed: bool,
+    pub scenarios: Vec<ProofScenario>,
+}
+
+/// One scenario of a proof, and its runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProofScenario {
+    pub scenario: String,
+    pub passed: bool,
+    /// As the entry says it, such as `says-its-goal: 2 of 2 runs passed, 2
+    /// needed`.
+    pub summary: String,
+    pub runs: Vec<ProofRun>,
+    /// Why its runs did not all run, when they did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+}
+
+/// One run of a scenario.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProofRun {
+    pub run: String,
+    /// When its result was judged.
+    pub at: String,
+    pub passed: bool,
+    pub evidence: String,
+}
+
+/// The latest proof of `workload` on `cluster` that the record holds: the
+/// newest changelog entry that proves it, whatever version it proved.
+pub fn latest_proof(
+    record: &tenir_record::Snapshot,
+    cluster: &str,
+    workload: &WorkloadRef,
+) -> Option<Proof> {
+    use tenir_record::changelog::{CheckResult, Outcome, StepResult};
+    let stem = format!("prove-{}-{}-", workload.team, workload.name);
+    let (id, entry) = record
+        .changelog
+        .iter()
+        .filter(|((c, id), entry)| {
+            c.as_str() == cluster
+                && id.as_str().starts_with(&stem)
+                && entry.workloads.contains(workload)
+        })
+        .max_by_key(|(_, entry)| entry.opened_at)?;
+    let scenarios = entry
+        .steps
+        .iter()
+        .map(|step| ProofScenario {
+            scenario: step.id.to_string(),
+            passed: step.result == Some(StepResult::Passed),
+            summary: step.summary.clone(),
+            runs: step
+                .checks
+                .iter()
+                .filter_map(|check| {
+                    Some(ProofRun {
+                        run: check.name.strip_prefix("run ")?.to_owned(),
+                        at: check.at.to_string(),
+                        passed: check.result == CheckResult::Passed,
+                        evidence: check.evidence.clone(),
+                    })
+                })
+                .collect(),
+            failed: step
+                .checks
+                .iter()
+                .find(|check| !check.name.starts_with("run "))
+                .map(|check| check.evidence.clone()),
+        })
+        .collect();
+    Some(Proof {
+        entry: id.1.as_str().to_owned(),
+        opened_at: entry.opened_at.to_string(),
+        finished_at: entry
+            .steps
+            .iter()
+            .filter_map(|step| step.finished_at)
+            .max()
+            .map(|at| at.to_string()),
+        passed: entry.outcome == Some(Outcome::Done),
+        scenarios,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunSummary {

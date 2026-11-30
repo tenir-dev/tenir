@@ -153,6 +153,13 @@ pub struct Report {
     /// The record as the last tick read it.
     #[serde(skip)]
     pub record: Option<Arc<tenir_record::Snapshot>>,
+    /// Until when the keeper's requests to GitHub wait for its reset, as
+    /// RFC 3339, while GitHub says the rate limit of Tenir's app is reached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_waits_until: Option<String>,
+    /// Where that wait is read, from the keeper's GitHub client.
+    #[serde(skip)]
+    pub github: Option<tenir_githost::github::RateLimit>,
 }
 
 /// What a tick saw of the workloads and the platform.
@@ -235,7 +242,14 @@ impl Shared {
             slack: None,
             console: None,
             record: None,
+            github_waits_until: None,
+            github: None,
         })))
+    }
+
+    /// Reads the keeper's wait for GitHub's reset from its client.
+    pub async fn watch_github(&self, rate_limit: tenir_githost::github::RateLimit) {
+        self.0.write().await.github = Some(rate_limit);
     }
 
     /// Keeps what the last tick saw of the workloads and the platform.
@@ -312,8 +326,18 @@ impl Shared {
         Ok(())
     }
 
+    /// The report, with the wait for GitHub's reset as it is now: the tick
+    /// that waits does not end until it ends.
     pub async fn report(&self) -> Report {
-        self.0.read().await.clone()
+        let mut report = self.0.read().await.clone();
+        report.github_waits_until = report
+            .github
+            .as_ref()
+            .and_then(tenir_githost::github::RateLimit::until)
+            .and_then(|until| jiff::Timestamp::try_from(until).ok())
+            .and_then(|until| until.round(jiff::Unit::Second).ok())
+            .map(|until| until.to_string());
+        report
     }
 }
 

@@ -163,6 +163,12 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
         report["ticks"].as_u64().unwrap_or_default(),
         report["at"].as_str().unwrap_or("-"),
     );
+    if let Some(until) = report["githubWaitsUntil"].as_str() {
+        let _ = writeln!(
+            out,
+            "GitHub's rate limit for Tenir's app is reached: the keeper's requests to GitHub wait until {until}, GitHub's reset, and go on then."
+        );
+    }
     out.push('\n');
     if components.is_empty() {
         out.push_str("No components yet.\n");
@@ -274,8 +280,23 @@ pub fn workload(body: &Value) -> anyhow::Result<String> {
         (Some(runs), None) => {
             let runs: Vec<RunSummary> =
                 serde_json::from_value(runs.clone()).context("the keeper's runs")?;
+            let proof: Option<tenir_keeper::runs::Proof> = body
+                .get("proof")
+                .filter(|p| !p.is_null())
+                .map(|p| serde_json::from_value(p.clone()))
+                .transpose()
+                .context("the keeper's proof")?;
             if runs.is_empty() {
-                out.push_str("  It has not run yet.\n");
+                match &proof {
+                    Some(proof) => {
+                        let _ = writeln!(
+                            out,
+                            "  It has not run on its own yet. {}",
+                            super::run::proof_line(proof)
+                        );
+                    }
+                    None => out.push_str("  It has not run yet.\n"),
+                }
             } else {
                 let mut rows = vec![vec![
                     "RUN".into(),
@@ -323,6 +344,73 @@ pub fn workload(body: &Value) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn report(waits: Option<&str>) -> Value {
+        let mut report = json!({
+            "cluster": "lab",
+            "version": "0.6.2",
+            "last": { "status": "idle", "revision": "aba5d6d" },
+            "ticks": 3,
+            "at": "2026-11-30T10:30:00Z",
+        });
+        if let Some(until) = waits {
+            report["githubWaitsUntil"] = json!(until);
+        }
+        report
+    }
+
+    /// While the keeper's requests wait for GitHub's reset, `tenir status`
+    /// says until when, under its first line; otherwise it says nothing of it.
+    #[test]
+    fn the_wait_for_github_s_reset_is_named() {
+        let out = platform(&report(Some("2026-11-30T10:37:12Z"))).unwrap();
+        assert_eq!(
+            out.lines().nth(1),
+            Some(
+                "GitHub's rate limit for Tenir's app is reached: the keeper's requests to GitHub wait until 2026-11-30T10:37:12Z, GitHub's reset, and go on then."
+            ),
+            "{out}"
+        );
+        assert!(!platform(&report(None)).unwrap().contains("rate limit"));
+    }
+
+    /// A workload kept with no run of its own names its proof among its
+    /// recent runs.
+    #[test]
+    fn a_workload_without_its_own_runs_names_its_proof() {
+        let body = json!({
+            "workload": { "workload": "growth/echo", "state": "kept", "because": "its scenarios passed" },
+            "runs": [],
+            "proof": {
+                "entry": "prove-growth-echo-222222222222",
+                "openedAt": "2026-11-30T09:28:58Z",
+                "finishedAt": "2026-11-30T09:29:21Z",
+                "passed": true,
+                "scenarios": [{
+                    "scenario": "says-its-goal",
+                    "passed": true,
+                    "summary": "says-its-goal: 2 of 2 runs passed, 2 needed",
+                    "runs": [
+                        { "run": "a", "at": "2026-11-30T09:29:10Z", "passed": true, "evidence": "matched" },
+                        { "run": "b", "at": "2026-11-30T09:29:21Z", "passed": true, "evidence": "matched" },
+                    ],
+                }],
+            },
+        });
+        let out = workload(&body).unwrap();
+        assert!(
+            out.contains("  It has not run on its own yet. Its proof passed on 2026-11-30 at 09:29:21Z: says-its-goal, 2 of 2 runs.\n"),
+            "{out}"
+        );
+        let mut alone = body.clone();
+        alone.as_object_mut().unwrap().remove("proof");
+        assert!(
+            workload(&alone)
+                .unwrap()
+                .contains("  It has not run yet.\n")
+        );
+    }
 
     #[test]
     fn a_pull_request_built_again_says_so() {

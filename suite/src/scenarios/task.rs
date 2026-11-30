@@ -634,7 +634,7 @@ impl<'c> Setup<'c> {
         let runs: serde_json::Value = serde_json::from_str(&tenir(&[
             "runs", workload, "--keeper", &self.url, "--json",
         ])?)?;
-        Ok(runs.as_array().cloned().unwrap_or_default())
+        Ok(runs["runs"].as_array().cloned().unwrap_or_default())
     }
 
     /// The open decisions whose cause starts with `cause`.
