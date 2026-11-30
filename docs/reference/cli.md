@@ -362,6 +362,7 @@ tenir onboard discover [OPTIONS]
 tenir onboard next [OPTIONS]
 tenir onboard status [OPTIONS]
 tenir onboard down [OPTIONS]
+tenir onboard guide
 ```
 
 `tenir onboard discover` runs four probes together. They only read: `discover` changes nothing on the machine, the cluster or GitHub, and writes no state.
@@ -416,6 +417,8 @@ What is done and what was chosen are kept in `~/.config/tenir/onboard/<cluster>.
 
 `tenir onboard next` gives the one step to do now, for an agent that remembers nothing between two calls: what it is, who does it (`tenir`, a `click` on GitHub, or a `choose` that the run takes with its default unless its flag changes it), the command that runs it, and why. When the step waits on you first, it says what for, and the command to run once you have done it: your click on the page that `tenir onboard` opens; your fix of a finding, with the fix; your word for what the step asks, then `tenir onboard --yes`; or your approval of the build or the placement, on GitHub or with `tenir onboard --approve build` or `--approve placement`. `tenir onboard status` gives every step, each `done` with when and its note, `next`, or `to do`, and the next step as `next` gives it. Both only read, as `discover` does; `--json` prints the same as JSON.
 
+`tenir onboard guide` prints what a coding agent follows to take you through onboarding: the commands it runs, what it asks you, and the rules it keeps, such as passing `--yes` and `--approve` only on your word and never reading a key's file. It changes nothing. It is part of the binary, so it always matches the release. To have an agent do it, give it the install line, then the words "run `tenir onboard guide` and follow it".
+
 Its exit status says to an agent what comes next: 0 when done, 1 when something failed, and 2 when it waits on you. `next` and `status` exit with 0 when the next step is the run's to do, or every step is done, and 2 when it waits on you. `discover` exits with 0 when nothing waits on you, and 2 when something missing is yours to fix. `tenir onboard` exits with 0 once every step is done, 2 when it stops at a step that waits on you, and 1 when a step fails, such as a proof that fails, or this release cannot run it. `tenir onboard down` exits with 2 when it waits for your word, and 1 when GitHub could not be asked to remove the runner, which it then says how to remove.
 
 | Flag | Meaning |
@@ -442,6 +445,7 @@ tenir onboard
 tenir onboard --yes
 tenir onboard --yes --approve build,placement
 tenir onboard down
+tenir onboard guide
 ```
 
 ## `tenir pin`
@@ -845,7 +849,7 @@ tenir copy-images [OPTIONS] --to <TO>
 
 When the charter names a registry, the cluster pulls every image the platform runs from there, under the same digest, so the registry must hold them before the build reaches them. `tenir copy-images` copies them: Tenir's own image first, then each image the packs pin. Each goes to `<TO>/<the image's last name>@<digest>`, which is where the generated tree pulls it from.
 
-An index goes whole, with every manifest it lists, so that it keeps its digest. Each manifest's digest is checked as it is read, and each blob's as it streams; the blobs go first, a few at once, then each manifest, then the index. An image that is there already is left alone, so a second run copies nothing. An index that lists another index is refused. Tenir's own image is named by its release's tag: its digest is read once, the image is copied under it, and the last line names it for `tenir install --image`.
+An index goes whole, with every manifest it lists, so that it keeps its digest. Each manifest's digest is checked as it is read, and each blob's as it streams; the blobs go first, a few at once, then each manifest, then the index. An image that is there already is left alone, so a second run copies nothing. An index that lists another index is refused. Tenir's own image is named by its release's tag: its digest is read once, the image is copied under it, and the last line names it for `tenir install --image`. It also goes under that tag, even when it was there already, since the keeper looks for newer releases among the version tags of the repository its own image comes from, and a repository that holds an image by digest alone has no tags to list.
 
 The credentials are your Docker configuration's, for each registry, as `docker pull` and `docker push` use them; when a registry refuses an image for want of them, the last lines name the `docker login` to run. Run it with the `docker` that your shell runs: `tenir copy-images` asks the credential helper that comes first on your `PATH`, as that `docker` does. On a Mac with both Docker Desktop and Rancher Desktop, each has its own `docker-credential-osxkeychain`, and the keychain lets only the helper that saved a sign-in read it without asking: the other one puts a keychain dialog on the screen at each read, or fails with "User canceled the operation (-128)" where no one can answer it. If you signed in with the other Docker, put its helper first, such as `PATH="$HOME/.rd/bin:$PATH"` for Rancher Desktop. A read that a registry throttles, as ECR Public and Docker Hub do to anonymous clients, is made again after a wait of 1, 2, 4 and then 8 seconds. It exits with status 1 when any image could not be copied, after trying the others.
 
