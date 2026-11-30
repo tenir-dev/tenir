@@ -9,7 +9,11 @@
 //! streams.
 //!
 //! An image that is there already is left alone, and a blob that is there
-//! already is not copied again, so a second copy copies nothing. Blobs
+//! already is not copied again, so a second copy copies nothing. A tag
+//! asked for, such as the release's own for Tenir's image, goes beside the
+//! digest, even when the image was there already: a repository that holds
+//! images by digest alone has no tags, and a registry answers that it does
+//! not know such a repository when its tags are listed. Blobs
 //! stream from one registry to the other a few at once, in chunks: memory
 //! holds a few chunks, not the image. A read that the source registry
 //! throttles, as public registries do to anonymous clients, is made again
@@ -80,6 +84,9 @@ pub struct ImageCopy<'a> {
     pub image: &'a str,
     /// The repository it goes to, such as `localhost:5001/acme/agent`.
     pub to: &'a str,
+    /// A tag it also goes under in `to`, such as `0.6.2`, so that the
+    /// repository lists it; by its digest alone when `None`.
+    pub tag: Option<&'a str>,
     pub credentials: &'a CredentialSource,
     pub endpoints: &'a [Endpoint],
     /// Blobs copied at once; 0 counts as 1.
@@ -93,8 +100,9 @@ pub struct Copied {
     /// `<to>@<digest>`.
     pub to: String,
     pub digest: String,
-    /// The image was there already under its digest: nothing else was read
-    /// or written.
+    /// The image was there already under its digest: no blob or manifest
+    /// was copied. The tag asked for may still have been written, as
+    /// `tagged` says.
     pub already_there: bool,
     /// Manifests written: an index's entries, then the index; or the one
     /// manifest.
@@ -104,6 +112,10 @@ pub struct Copied {
     /// How many of them were copied; the others were there already.
     pub copied: usize,
     pub bytes_copied: u64,
+    /// The tag the image was put under in `to`, when one was asked for and
+    /// it did not name this digest already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagged: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -314,6 +326,7 @@ pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
         blobs: 0,
         copied: 0,
         bytes_copied: 0,
+        tagged: None,
     };
     target_client
         .auth(&target, &target_auth, RegistryOperation::Push)
@@ -325,6 +338,13 @@ pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
         .is_ok_and(|found| found == digest)
     {
         copied.already_there = true;
+        if let Some(tag) = copy.tag {
+            // The manifest is read from where it is already, and checked.
+            let there = read(&target_client, &target_auth, &target, &digest, &target_text).await?;
+            copied.tagged = tag_with(&target_client, &target_auth, &target, &there, tag, image)
+                .await
+                .map_err(unwritable)?;
+        }
         return Ok(copied);
     }
 
@@ -409,7 +429,7 @@ pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
     for (manifest, listed_as) in &entries {
         push_manifest(
             &target_client,
-            &target,
+            &target.clone_with_digest(manifest.digest.clone()),
             manifest,
             listed_as.as_deref(),
             image,
@@ -418,16 +438,28 @@ pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
         .map_err(unwritable)?;
         copied.manifests += 1;
     }
-    push_manifest(&target_client, &target, &top, None, image)
-        .await
-        .map_err(unwritable)?;
+    push_manifest(
+        &target_client,
+        &target.clone_with_digest(top.digest.clone()),
+        &top,
+        None,
+        image,
+    )
+    .await
+    .map_err(unwritable)?;
     copied.manifests += 1;
+    if let Some(tag) = copy.tag {
+        copied.tagged = tag_with(&target_client, &target_auth, &target, &top, tag, image)
+            .await
+            .map_err(unwritable)?;
+    }
     Ok(copied)
 }
 
+/// Pushes `manifest` to `at`, a digest or a tag of the target's repository.
 async fn push_manifest(
     client: &Client,
-    target: &Reference,
+    at: &Reference,
     manifest: &Manifest,
     listed_as: Option<&str>,
     image: &str,
@@ -435,13 +467,36 @@ async fn push_manifest(
     let content_type = http::HeaderValue::from_str(&manifest.media_type(listed_as))
         .map_err(|e| OciDistributionError::GenericError(Some(format!("{image}: {e}"))))?;
     client
-        .push_manifest_raw(
-            &target.clone_with_digest(manifest.digest.clone()),
-            manifest.bytes.clone(),
-            content_type,
-        )
+        .push_manifest_raw(at, manifest.bytes.clone(), content_type)
         .await
         .map(|_| ())
+}
+
+/// Puts `manifest`, which the target holds by its digest, under `tag` in the
+/// target's repository too, unless the tag names it already. Gives the tag
+/// when it was written.
+async fn tag_with(
+    client: &Client,
+    auth: &RegistryAuth,
+    target: &Reference,
+    manifest: &Manifest,
+    tag: &str,
+    image: &str,
+) -> Result<Option<String>, OciDistributionError> {
+    let tagged = Reference::with_tag(
+        target.registry().to_owned(),
+        target.repository().to_owned(),
+        tag.to_owned(),
+    );
+    if client
+        .fetch_manifest_digest(&tagged, auth)
+        .await
+        .is_ok_and(|found| found == manifest.digest)
+    {
+        return Ok(None);
+    }
+    push_manifest(client, &tagged, manifest, None, image).await?;
+    Ok(Some(tag.to_owned()))
 }
 
 /// The two registries of one copy.

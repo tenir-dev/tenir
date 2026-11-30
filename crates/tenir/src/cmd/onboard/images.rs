@@ -150,6 +150,7 @@ mod tests {
             blobs: 3,
             copied: if there { 0 } else { 3 },
             bytes_copied: if there { 0 } else { 2_000_000 },
+            tagged: None,
         }
     }
 
