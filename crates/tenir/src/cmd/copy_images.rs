@@ -5,7 +5,10 @@
 //! charter's registry under its digest, so that a cluster that pulls only
 //! from there has them before the build reaches them. The images the packs
 //! pin go by their digest. Tenir's own image is named by its tag; its digest
-//! is read once, and the copy names it for `tenir install --image`.
+//! is read once, and the copy names it for `tenir install --image`. It goes
+//! under that tag too, the release's: the keeper reads newer releases from
+//! the tags of the repository its image comes from, and a repository that
+//! holds an image by digest alone has none.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -118,6 +121,16 @@ fn release(packs: &Index, registry: &RegistryPath, repository: &str) -> Vec<mirr
         .collect()
 }
 
+/// The tag an image also goes under in the registry: the release's own for
+/// Tenir's image, `tenir`, and none for the images the packs pin, which go
+/// by their digest alone.
+fn tag_of(wanted: &mirror::Copy, tenir: Option<&str>) -> Option<String> {
+    if tenir != Some(wanted.from.as_str()) {
+        return None;
+    }
+    ImageRef::parse(&wanted.to).ok()?.tag().map(str::to_owned)
+}
+
 /// A size in bytes, for a person.
 fn size(bytes: u64) -> String {
     let megabytes = bytes as f64 / 1_000_000.0;
@@ -142,11 +155,13 @@ pub async fn copy_release(
     let mut report = Report::default();
     for wanted in release(&packs, registry, repository) {
         let started = Instant::now();
+        let tag = tag_of(&wanted, tenir.as_deref());
         let done = async {
             let image = copy::pin(&wanted.from, credentials, endpoints).await?;
             copy::copy(&ImageCopy {
                 image: &image,
                 to: &target_repository(&wanted.to)?,
+                tag: tag.as_deref(),
                 credentials,
                 endpoints,
                 jobs,
@@ -226,16 +241,22 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
                 return;
             }
             match outcome {
-                Outcome::Copied { copied, .. } if copied.already_there => {
-                    println!("there    {}", copied.to);
-                }
+                Outcome::Copied { copied, .. } if copied.already_there => match &copied.tagged {
+                    Some(tag) => println!("there    {}, now tagged {tag}", copied.to),
+                    None => println!("there    {}", copied.to),
+                },
                 Outcome::Copied { copied, took } => println!(
-                    "copied   {}: {} of {} blobs, {}, in {:.1}s",
+                    "copied   {}: {} of {} blobs, {}, in {:.1}s{}",
                     copied.to,
                     copied.copied,
                     copied.blobs,
                     size(copied.bytes_copied),
-                    took.as_secs_f64()
+                    took.as_secs_f64(),
+                    copied
+                        .tagged
+                        .as_deref()
+                        .map(|tag| format!(", tagged {tag}"))
+                        .unwrap_or_default()
                 ),
                 Outcome::Failed { error } => println!("failed   {error}"),
             }
@@ -269,7 +290,37 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::host;
+    use super::{host, release, tag_of};
+    use tenir_packs::mirror;
+    use tenir_record::values::RegistryPath;
+
+    #[test]
+    fn tenir_s_own_image_goes_under_the_release_the_keeper_runs_and_the_packs_images_under_none() {
+        let packs = crate::cmd::packs().expect("the packs");
+        let registry = RegistryPath::parse("localhost:5001/acme").expect("a registry path");
+        let tenir = mirror::tenir_image(&packs, mirror::TENIR_REPOSITORY);
+        let copies = release(&packs, &registry, mirror::TENIR_REPOSITORY);
+        assert!(copies.len() > 1, "{copies:?}");
+        for wanted in &copies {
+            let tag = tag_of(wanted, tenir.as_deref());
+            if Some(wanted.from.as_str()) == tenir.as_deref() {
+                // The keeper lists the release it runs, and nothing newer.
+                assert_eq!(
+                    tag,
+                    Some(tenir_keeper::self_update::this_release(&packs)),
+                    "{wanted:?}"
+                );
+            } else {
+                assert_eq!(tag, None, "{wanted:?}");
+            }
+        }
+        assert!(
+            copies
+                .iter()
+                .any(|w| Some(w.from.as_str()) == tenir.as_deref()),
+            "Tenir's own image is among the copies"
+        );
+    }
 
     #[test]
     fn an_image_s_registry_is_its_first_name_or_docker_hub() {

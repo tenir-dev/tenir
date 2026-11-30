@@ -5,7 +5,9 @@
 //! then shows that nothing was written. What it copies is shown against a
 //! real registry, `TENIR_TEST_REGISTRY`, such as `localhost:5000`: those
 //! tests are ignored unless asked for; ci.yml and `suite/live.sh` run them
-//! with a `registry:3`, and without one they fail.
+//! with a `registry:3`, and without one they fail. So is the keeper's
+//! reading of Tenir's releases where the copy put its image: the version
+//! tags of the repository, over plain HTTP, as from inside kind.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,6 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tenir_oci::copy::{CHUNK, Copied, CopyError, ImageCopy, copy, pin};
 use tenir_oci::registry::CredentialSource;
+use tenir_oci::releases::{Tagged, versions};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -40,9 +43,23 @@ async fn copied(image: &str, to: &str, jobs: usize) -> Result<Copied, CopyError>
     copy(&ImageCopy {
         image,
         to,
+        tag: None,
         credentials: &CredentialSource::None,
         endpoints: &[],
         jobs,
+    })
+    .await
+}
+
+/// The copy of `image` to `to`, under `tag` too, as Tenir's own image goes.
+async fn copied_under(image: &str, to: &str, tag: &str) -> Result<Copied, CopyError> {
+    copy(&ImageCopy {
+        image,
+        to,
+        tag: Some(tag),
+        credentials: &CredentialSource::None,
+        endpoints: &[],
+        jobs: 4,
     })
     .await
 }
@@ -471,5 +488,122 @@ async fn a_tag_is_pinned_to_the_digest_its_manifest_has() {
             .expect("pinned"),
         given,
         "an image pinned already is given back as it is"
+    );
+}
+
+// Tenir's own image goes under its release's tag too: the keeper reads newer
+// releases from the version tags of the repository its image comes from.
+
+#[tokio::test]
+#[ignore = "needs a registry: TENIR_TEST_REGISTRY"]
+async fn the_release_s_tag_goes_beside_the_digest_and_its_releases_are_read_there() {
+    let registry = registry();
+    let client = client(&registry);
+    let from = repository(&registry, "from");
+    let to = repository(&registry, "to");
+    let (digest, index, _) = push_index(&client, &from, "0.6.2").await;
+    let image = format!("{from}:0.6.2@{digest}");
+
+    let first = copied_under(&image, &to, "0.6.2").await.expect("the copy");
+    assert!(!first.already_there);
+    assert_eq!(first.tagged.as_deref(), Some("0.6.2"));
+    assert_eq!(
+        manifest_at(&client, &format!("{to}:0.6.2")).await,
+        index,
+        "the tag names the index that the digest names"
+    );
+    // As the keeper reads them from inside kind: through the registry's
+    // address, over plain HTTP.
+    let releases = versions(&to, &CredentialSource::None, Some(&registry))
+        .await
+        .expect("the releases are read");
+    assert_eq!(
+        releases,
+        [Tagged {
+            tag: "0.6.2".into(),
+            image: format!("{to}:0.6.2@{digest}"),
+        }],
+        "the release the copy is of, and nothing newer"
+    );
+
+    let second = copied_under(&image, &to, "0.6.2")
+        .await
+        .expect("the second copy");
+    assert!(second.already_there);
+    assert_eq!(
+        second.tagged, None,
+        "the tag names the digest already: nothing is written"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a registry: TENIR_TEST_REGISTRY"]
+async fn an_image_there_by_its_digest_alone_gets_the_tag_and_no_blob_again() {
+    let registry = registry();
+    let client = client(&registry);
+    let from = repository(&registry, "from");
+    let to = repository(&registry, "to");
+    let (digest, index, _) = push_index(&client, &from, "0.6.2").await;
+    let image = format!("{from}:0.6.2@{digest}");
+
+    // As the copy left a cluster's registry before: by digest alone, the
+    // repository has no tags, and the registry does not know it by name.
+    let before = copied(&image, &to, 4)
+        .await
+        .expect("the copy by digest alone");
+    assert_eq!(before.tagged, None);
+    let refused = versions(&to, &CredentialSource::None, Some(&registry))
+        .await
+        .expect_err("a repository without tags has no releases to read");
+    assert!(refused.contains("tags"), "{refused}");
+
+    let after = copied_under(&image, &to, "0.6.2")
+        .await
+        .expect("the copy under the tag");
+    assert!(after.already_there);
+    assert_eq!(
+        (
+            after.manifests,
+            after.blobs,
+            after.copied,
+            after.bytes_copied
+        ),
+        (0, 0, 0, 0),
+        "no manifest of the image is copied again, nor any blob"
+    );
+    assert_eq!(after.tagged.as_deref(), Some("0.6.2"));
+    assert_eq!(manifest_at(&client, &format!("{to}:0.6.2")).await, index);
+    let releases = versions(&to, &CredentialSource::None, Some(&registry))
+        .await
+        .expect("now the releases are read");
+    assert_eq!(
+        releases.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(),
+        ["0.6.2"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a registry: TENIR_TEST_REGISTRY"]
+async fn a_tag_that_names_another_image_is_moved_to_the_one_copied() {
+    let registry = registry();
+    let client = client(&registry);
+    let earlier = repository(&registry, "earlier");
+    let later = repository(&registry, "later");
+    let to = repository(&registry, "to");
+    let (first, _, _) = push_index(&client, &earlier, "0.6.2").await;
+    let (second, index, _) = push_index(&client, &later, "0.6.2").await;
+    assert_ne!(first, second);
+
+    copied_under(&format!("{earlier}:0.6.2@{first}"), &to, "0.6.2")
+        .await
+        .expect("the first build's copy");
+    let moved = copied_under(&format!("{later}:0.6.2@{second}"), &to, "0.6.2")
+        .await
+        .expect("a later build's copy, under the same tag");
+    assert_eq!(moved.tagged.as_deref(), Some("0.6.2"));
+    assert_eq!(
+        manifest_at(&client, &format!("{to}:0.6.2")).await,
+        index,
+        "the tag names the image copied last"
     );
 }

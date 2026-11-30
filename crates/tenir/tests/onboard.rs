@@ -4342,6 +4342,17 @@ async fn holding_registry() -> MockServer {
         .respond_with(Holding)
         .mount(&server)
         .await;
+    // Tenir's own image under the release's tag, where the copy puts it.
+    Mock::given(method("HEAD"))
+        .and(wiremock::matchers::path_regex(
+            r"^/v2/.+/tenir/manifests/[0-9]+\.[0-9]+\.[0-9]+$",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Docker-Content-Digest", tenir_digest().as_str()),
+        )
+        .mount(&server)
+        .await;
     server
 }
 
@@ -4474,6 +4485,18 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
             format!("/v2/{name}/manifests/{digest}")
         })
         .collect();
+    // Tenir's own image is asked for under the release's tag too, which the
+    // copy puts it under beside its digest.
+    let mut looked_up = wanted.clone();
+    let list = stdout(&listed);
+    let tenir_to = list
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .expect("Tenir's own image first");
+    let (_, at) = tenir_to.split_once('/').expect("a registry");
+    let (name, tag) = at.rsplit_once(':').expect("Tenir's own image by its tag");
+    looked_up.insert(format!("/v2/{name}/manifests/{tag}"));
     let requests = images.target.received_requests().await.expect("recorded");
     let asked: std::collections::BTreeSet<String> = requests
         .iter()
@@ -4481,7 +4504,7 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
         .map(|r| r.url.path().to_owned())
         .collect();
     assert!(wanted.len() > 1, "{wanted:?}");
-    assert_eq!(asked, wanted);
+    assert_eq!(asked, looked_up);
     // Each was there already, so nothing was written.
     assert!(
         requests
