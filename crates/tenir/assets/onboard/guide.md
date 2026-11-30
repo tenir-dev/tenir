@@ -66,7 +66,7 @@ It gives the next step: what it is, who does it, the command or the address, and
 
 Then run `tenir onboard next --json` again. Stop when it says that onboarding is done. Onboarding keeps each step it finishes, so after a command that was stopped, `next` goes on from there.
 
-The four clicks make two GitHub apps and install them on the record: create the first app, install it, create the second, install it. Tenir opens the first page in the person's browser.
+The four clicks make two GitHub apps and install them on the record: create the first app, install it, create the second, install it. Tenir prints the address of the first page, on this computer. When you run it, it does not open a browser itself: give the person the address to open in theirs.
 
 A step can run for a long time. To tell the person where it stands, run:
 
