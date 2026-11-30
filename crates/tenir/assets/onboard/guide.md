@@ -1,56 +1,58 @@
 # Onboarding with a coding agent
 
-This guide is for a coding agent, such as Claude Code, that runs on someone's computer. It takes that computer to a task that Tenir keeps. At the end:
+This guide is for a coding agent, such as Claude Code, running on someone's computer. It takes that computer to a task that Tenir keeps: a task placed on the cluster whose latest proof has passed.
 
-- a kind cluster runs on the computer, with Tenir and the platform that Tenir builds there;
-- a private repository on GitHub, the record, holds every change Tenir made, behind a gate that checks each one;
-- a sample agent, `echo`, runs on the cluster, and Tenir keeps it.
+At the end, the person has:
 
-The person decides. You run the commands, show them what Tenir prints, and tell them when a step is theirs. The whole run takes over an hour, most of it the platform's build.
+- a kind cluster on this computer, running Tenir and the platform Tenir built there;
+- a private GitHub repository, the record, holding every change Tenir made, behind a gate that checks each one;
+- a sample agent, `echo`, running on the cluster and kept by Tenir.
+
+The person decides. You run the commands, show them what Tenir prints, and tell them when a step is theirs. Tenir's own steps took under 20 minutes on a Mac in testing. The rest of the time is the person's: four clicks on GitHub and two approvals.
 
 ## Rules
 
-- Never read, print or copy a key, a token or a client secret. Onboarding keeps them in files that only the person can read, and its state names their paths. You never need what is inside them.
-- Pass `--yes` only when the person has agreed, in this conversation, to what it allows: Tenir creates a kind cluster and a registry on this computer, and a private repository with its gate on GitHub.
-- Pass `--approve build,placement` only when the person has agreed, in this conversation, that Tenir approves two pull requests in their name: the platform's first build, and the sample task's placement. They may agree to one of the two, as `--approve build`.
-- Approve nothing else for them. When a step of the build fails, Tenir asks whether to undo it, and that answer is the person's alone. Show them what Tenir printed.
-- Do not work around a command that fails. Show the person what Tenir printed.
+- Never read, print or copy a key, a token or a client secret. Onboarding keeps them in files that only the person can read, and its state names only their paths. You never need what is inside.
+- Pass `--yes` only after the person agrees, in this conversation, to what it allows: Tenir creates a kind cluster and a registry on this computer, and a private repository with its gate on GitHub.
+- Pass `--approve build,placement` only after the person agrees, in this conversation, that Tenir approves two pull requests in their name: the platform's first build and the sample task's placement. They may agree to one of the two, such as `--approve build`.
+- Approve nothing else for them. If a step of the build fails, Tenir asks whether to undo it, and that answer is the person's alone.
+- When a command fails, do not work around it. Show the person what Tenir printed.
 
 ## Exit status
 
-Every `tenir onboard` command exits with one of these:
+Every `tenir onboard` command ends with one of these:
 
 | Status | Meaning | What you do |
 | --- | --- | --- |
 | 0 | Done. | Go on. |
 | 1 | Something failed. | Show the person the error, and stop. |
-| 2 | It waits on the person: a click, an answer, an approval or a fix of theirs. | Tell them what Tenir says. Once they say it is done, run the same command again. |
-| 64 | The command line is wrong. | Fix your command. |
+| 2 | Tenir waits on the person: a click, an answer, an approval or a fix. | Tell them what Tenir says. When they say it is done, run the same command again. |
+| 64 | Your command line is wrong. | Fix the command. |
 
-## 1. Read what is there
+## 1. See what is there
 
 ```bash
 tenir onboard discover
 ```
 
-It changes nothing. Show the person what it found. Each finding is one of these:
+It changes nothing. Show the person what it found. Each finding is in one of four states:
 
 - `found`: there, and right.
-- `missing`: not there. Its line says how to fix it, and who does. A fix of the person's, such as starting Docker or adding a scope with `gh auth refresh`, is theirs to run. Tell them, and run `discover` again once they have.
-- `choose`: a default that the person may change, with the flag that changes it.
-- `unknown`: it could not tell.
+- `missing`: not there. Its line says how to fix it and who does. If the fix is the person's, such as starting Docker or adding a scope with `gh auth refresh`, tell them, and run `discover` again once they have.
+- `choose`: a default the person may change, with the flag that changes it.
+- `unknown`: Tenir could not tell.
 
-Then show the plan: the steps to the task kept. Each step is done by `tenir`, is a `click` of the person's on a GitHub page, or is a `choose`.
+Then show the plan: every step until the task is kept. Tenir does a step itself (`tenir`), or the person clicks through a GitHub page (`click`), or the person picks a value (`choose`).
 
-## 2. Ask once, before any change
+## 2. Ask everything once, before any change
 
-Ask the person for:
+Ask the person, in one message:
 
-- the choices, each with its default: the repository's owner (`--owner`), its name (`--repository`), the cluster's name (`--cluster`) and the first team (`--team`);
-- their agreement to `--yes`, saying what it creates, as the rules say;
-- their agreement to `--approve build,placement`, to one of the two, or to neither. Without it, Tenir stops at each of those pull requests, and the person approves it on GitHub.
+- each choice, with its default: the repository's owner (`--owner`), its name (`--repository`), the cluster's name (`--cluster`) and the first team (`--team`);
+- whether they agree to `--yes`, after you say what it creates, as the rules say;
+- whether they agree to `--approve build,placement`, to one of the two, or to neither. Without it, Tenir stops at each of those pull requests, and the person approves it on GitHub.
 
-Pass the same flags on every command below.
+Pass the same flags to every command below.
 
 ## 3. Take the steps
 
@@ -58,17 +60,17 @@ Pass the same flags on every command below.
 tenir onboard next --json
 ```
 
-It gives the next step: what it is, who does it, the command or the address, and why.
+It returns the next step: what it is, who does it, the command or the address, and why. What you do depends on who does it:
 
 - `tenir`: run the command it gives, with the person's flags.
 - `click`: give the person the address, and say what they will click. Wait until they say it is done.
-- `choose`: ask the person, and pass their answer as the flag it names.
+- `choose`: ask the person, and pass their answer with the flag the step names.
 
-Then run `tenir onboard next --json` again. Stop when it says that onboarding is done. Onboarding keeps each step it finishes, so after a command that was stopped, `next` goes on from there.
+After each step, run `tenir onboard next --json` again. Stop when it says onboarding is done. Tenir records each step it finishes, so after a command that was stopped, `next` goes on from where it was.
 
-The four clicks make two GitHub apps and install them on the record: create the first app, install it, create the second, install it. Tenir prints the address of the first page, on this computer. When you run it, it does not open a browser itself: give the person the address to open in theirs.
+The four clicks create two GitHub apps and install each one on the record: create the first app, install it, create the second, install it. The first page's address is on this computer. Tenir opens it in a browser only when it runs in a terminal, and your commands have none, so give the person the address to open in their browser.
 
-A step can run for a long time. To tell the person where it stands, run:
+A step can take several minutes. To tell the person where it stands, run:
 
 ```bash
 tenir onboard status --json
@@ -76,4 +78,4 @@ tenir onboard status --json
 
 ## 4. When the task is kept
 
-Tell the person what they have, as listed at the top. In a new shell, `tenir status` shows what Tenir keeps. Later, `tenir onboard down` takes the cluster down; it asks first.
+Tell the person what they now have, as listed at the top. In a new shell, `tenir status` shows what Tenir keeps. Later, `tenir onboard down` takes the cluster down, after asking.
