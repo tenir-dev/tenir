@@ -161,6 +161,6 @@ case "$*" in
   ;;
 *)
   echo "tenir: the stand-in does not know: $*" >&2
-  exit 2
+  exit 64
   ;;
 esac
