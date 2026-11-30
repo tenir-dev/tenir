@@ -29,6 +29,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
+      # Two scenarios need the kernel to count memory pressure (PSI), so the
+      # log says first what this runner is.
+      - name: The runner
+        run: |
+          echo "kernel $(uname -r), $(nproc) CPUs"
+          free -h
+          df -h / /mnt
+          if [[ -r /proc/pressure/memory ]]; then
+            echo "the kernel counts memory pressure:"
+            cat /proc/pressure/memory
+          else
+            echo "the kernel has no memory pressure counters (PSI)"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: crane, which copies the pack images into the kind registry
