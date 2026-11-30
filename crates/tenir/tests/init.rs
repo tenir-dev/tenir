@@ -77,6 +77,43 @@ fn init_writes_a_record_that_loads() {
 /// release it judges with, from the repository that the record's variable
 /// `TENIR_IMAGE_REPOSITORY` names, and from tenir-dev's without it. A record
 /// outside the organisation can then judge with a copy it can pull.
+/// The gate's script runs under `set -u`, and a bash before 4.4, such as
+/// macOS's own 3.2 on a self-hosted runner, refuses to expand an empty array
+/// there: the run fails before the gate's app posts any check. So every
+/// array that the script may leave empty is expanded with a guard,
+/// `${name[@]+"${name[@]}"}`, which gives nothing when it is empty.
+#[test]
+fn the_gate_s_script_expands_no_array_that_may_be_empty_without_a_guard() {
+    let repo = tempfile::tempdir().unwrap();
+    let out = init(repo.path(), &["--cluster", "lab", "--ops", "avery"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let workflow =
+        std::fs::read_to_string(repo.path().join(".github/workflows/tenir-verify.yml")).unwrap();
+    let mut emptied: Vec<&str> = workflow
+        .lines()
+        .filter_map(|line| line.trim().strip_suffix("=()"))
+        .filter(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    emptied.sort_unstable();
+    emptied.dedup();
+    assert!(emptied.contains(&"approvals"), "{emptied:?}");
+    for name in emptied {
+        let plain = format!("\"${{{name}[@]}}\"");
+        let guarded = format!("${{{name}[@]+\"${{{name}[@]}}\"}}");
+        let expanded = workflow.matches(plain.as_str()).count();
+        assert!(expanded > 0, "{name} is expanded somewhere");
+        assert_eq!(
+            expanded,
+            workflow.matches(guarded.as_str()).count(),
+            "every expansion of {name}, which may be empty, is {guarded}"
+        );
+    }
+}
+
 #[test]
 fn the_gate_pulls_its_image_from_the_repository_the_record_names() {
     let repo = tempfile::tempdir().unwrap();
