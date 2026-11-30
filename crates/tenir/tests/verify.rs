@@ -395,7 +395,11 @@ fn pushers_are_named_or_unknown_not_both() {
             "--offline",
         ],
     );
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        out.status.code(),
+        Some(64),
+        "a command line that does not parse"
+    );
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("cannot be used with"),
         "{}",

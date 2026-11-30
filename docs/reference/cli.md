@@ -4,6 +4,8 @@ This page lists every `tenir` command, in the order `tenir --help` gives them, w
 
 The text here follows `tenir <command> --help` for Tenir 0.6.2. When the two differ, `--help` is right for the binary you have.
 
+A command line that `tenir` cannot parse, such as an unknown flag or a missing argument, exits with 64, sysexits' `EX_USAGE`, on every command; `--help` and `--version` exit with 0.
+
 ## Overview
 
 | Command | What it does | Who may use it | Where it acts |
@@ -357,6 +359,8 @@ Take this machine, with Docker and a signed-in `gh`, to a task that Tenir keeps 
 ```text
 tenir onboard [OPTIONS]
 tenir onboard discover [OPTIONS]
+tenir onboard next [OPTIONS]
+tenir onboard status [OPTIONS]
 tenir onboard down [OPTIONS]
 ```
 
@@ -410,7 +414,9 @@ Run again, a step finds what it made and goes on. `tenir onboard down` removes t
 
 What is done and what was chosen are kept in `~/.config/tenir/onboard/<cluster>.json`, beside `login.json`, readable by you alone; `$TENIR_HOME/onboard/` when `TENIR_HOME` is set. The apps' keys go into files in `onboard/<cluster>/` beside it, and the state holds their paths: never a key, a token or a client secret, and it refuses to write a state that holds one. A choice changes with its flag until the step that depends on it is done: the owner, the repository and the team until the record repository is created. Another `--image-repository` sets the gate up again and copies Tenir's image anew, until Tenir is installed.
 
-Its exit status says to an agent what comes next: 0 when done, 1 when something failed, and 2 when it waits on you. `discover` exits with 0 when nothing waits on you, and 2 when something missing is yours to fix. `tenir onboard` exits with 0 once every step is done, 2 when it stops at a step that waits on you, and 1 when a step fails, such as a proof that fails, or this release cannot run it. `tenir onboard down` exits with 2 when it waits for your word, and 1 when GitHub could not be asked to remove the runner, which it then says how to remove.
+`tenir onboard next` gives the one step to do now, for an agent that remembers nothing between two calls: what it is, who does it (`tenir`, a `click` on GitHub, or a `choose` that the run takes with its default unless its flag changes it), the command that runs it, and why. When the step waits on you first, it says what for, and the command to run once you have done it: your click on the page that `tenir onboard` opens; your fix of a finding, with the fix; your word for what the step asks, then `tenir onboard --yes`; or your approval of the build or the placement, on GitHub or with `tenir onboard --approve build` or `--approve placement`. `tenir onboard status` gives every step, each `done` with when and its note, `next`, or `to do`, and the next step as `next` gives it. Both only read, as `discover` does; `--json` prints the same as JSON.
+
+Its exit status says to an agent what comes next: 0 when done, 1 when something failed, and 2 when it waits on you. `next` and `status` exit with 0 when the next step is the run's to do, or every step is done, and 2 when it waits on you. `discover` exits with 0 when nothing waits on you, and 2 when something missing is yours to fix. `tenir onboard` exits with 0 once every step is done, 2 when it stops at a step that waits on you, and 1 when a step fails, such as a proof that fails, or this release cannot run it. `tenir onboard down` exits with 2 when it waits for your word, and 1 when GitHub could not be asked to remove the runner, which it then says how to remove.
 
 | Flag | Meaning |
 | --- | --- |
@@ -623,17 +629,25 @@ tenir run growth/notes-agent
 
 ## `tenir runs`
 
-List a workload's recent runs and their results, through the keeper.
+List a workload's recent runs and their results, through the keeper, and the runs of its latest proof.
 
 ```text
 tenir runs [OPTIONS] <WORKLOAD>
+```
+
+The workload's own runs come first: those its schedule starts, and those `tenir run` asks for. Then come the runs of its latest proof, each marked as the proof's, with its scenario and whether it passed. They are the runs that kept it, and they are not its own. The keeper reads the proof from its changelog entry in the record.
+
+A workload that Tenir has just kept may not have run on its own yet. Then the first line says so, and names its proof:
+
+```text
+growth/echo has not run on its own yet. Its proof passed on 2026-11-30 at 09:29:21Z: says-its-goal, 2 of 2 runs.
 ```
 
 | Argument or flag | Meaning |
 | --- | --- |
 | `<WORKLOAD>` | The workload, as `<team>/<name>`. |
 | `--keeper <KEEPER>` | See [Through the keeper](#through-the-keeper). |
-| `--json` | Print the runs as JSON. |
+| `--json` | Print the same as JSON: `{"workload", "runs", "proof"}`, where `runs` are the workload's own runs and `proof` is its latest proof, with each scenario and its runs, or `null`. |
 
 ```bash
 tenir runs growth/notes-agent
@@ -647,7 +661,7 @@ Show the platform, or one workload's card, state, runs and decisions, through th
 tenir status [OPTIONS] [WORKLOAD]
 ```
 
-Without a workload, it shows the platform as the keeper last saw it: its last tick, each component with its version and why it is there, what the charter's pins hold back, the open decisions, and every workload's state. With one, it shows that workload's card, its state and why, its recent runs and its open decisions.
+Without a workload, it shows the platform as the keeper last saw it: its last tick, each component with its version and why it is there, what the charter's pins hold back, the open decisions, and every workload's state. While GitHub says that the rate limit of Tenir's app is reached, it also says until when the keeper's requests to GitHub wait: GitHub names the time, and the keeper goes on then. With a workload, it shows that workload's card, its state and why, its recent runs and its open decisions. A workload that has not run on its own yet has its latest proof named among its recent runs.
 
 | Argument or flag | Meaning |
 | --- | --- |
