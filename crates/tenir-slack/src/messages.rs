@@ -1078,14 +1078,14 @@ mod tests {
     #[test]
     fn a_request_in_a_person_s_name_while_they_connect_github() {
         let asked_for = Request::Declare {
-            image: "ghcr.io/aymensegni/tenir:0.1.0".into(),
+            image: "ghcr.io/acme/agents/probe:0.1.0".into(),
             team: "lab".into(),
             name: "probe".into(),
         };
         insta::assert_snapshot!(shown(&request(
             asked(&asked_for).as_deref(),
             "",
-            &"I asked you, and only you, to connect GitHub. Once you have, I declare ghcr.io/aymensegni/tenir:0.1.0 as lab/probe in your name.".into(),
+            &"I asked you, and only you, to connect GitHub. Once you have, I declare ghcr.io/acme/agents/probe:0.1.0 as lab/probe in your name.".into(),
         )));
     }
 
