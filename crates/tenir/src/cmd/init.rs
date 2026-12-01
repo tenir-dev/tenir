@@ -45,8 +45,8 @@ pub struct InitCommand {
 /// for the charter's `snapshotStorage`. Its keys never go in the record.
 #[derive(Debug, Default, clap::Args)]
 pub struct SnapshotStorageArgs {
-    /// The S3-compatible object store's endpoint, such as
-    /// https://fsn1.your-objectstorage.com, for the charter's snapshotStorage.
+    /// The S3-compatible object store's endpoint, its https:// or http://
+    /// address, for the charter's snapshotStorage.
     #[arg(long, value_name = "URL", requires = "snapshot_bucket")]
     pub snapshot_endpoint: Option<String>,
     /// The bucket where Agent Substrate keeps sandbox snapshots.
