@@ -133,9 +133,7 @@ impl Machine {
             .env_clear()
             .env("PATH", self.path("bin"))
             .env("HOME", self.path("home"))
-            .env("TENIR_HOME", self.path("tenir"))
-            // A test never fetches kind from GitHub, even with a step broken.
-            .env("TENIR_KIND_RELEASES", "http://127.0.0.1:9");
+            .env("TENIR_HOME", self.path("tenir"));
         if let Some(kubeconfig) = kubeconfig {
             command.env("KUBECONFIG", kubeconfig);
         }
@@ -296,35 +294,36 @@ async fn discover_only_reads_and_writes_nothing() {
     let cluster = cluster().await;
     let registry = registry().await;
     let machine = Machine::new();
-    let port = registry.address().port();
-    let node = r#"{"Image":"kindest/node:v1.37.0","Labels":"io.x-k8s.kind.cluster=tenir,io.x-k8s.kind.role=control-plane","Names":"tenir-control-plane","Networks":"kind","Ports":"127.0.0.1:61234->6443/tcp","State":"running"}"#;
-    let ps = format!(
-        r#"{node}
-{{"Image":"registry:3","Labels":"","Names":"kind-registry","Networks":"bridge,kind","Ports":"127.0.0.1:{port}->5000/tcp","State":"running"}}"#
-    );
-    machine.docker(&Docker::answering(&ps));
+    let named = format!("localhost:{}/acme", registry.address().port());
+    machine.docker(&Docker::answering(""));
     machine.gh(true);
     let kubeconfig = machine.kubeconfig(&cluster);
+    // A GKE cluster's context is a context like any other.
+    let args = [
+        "onboard",
+        "discover",
+        "--context",
+        "gke_acme_prod",
+        "--registry",
+        &named,
+        "--api",
+        &github.uri(),
+    ];
 
-    let output = machine.tenir(
-        &["onboard", "discover", "--json", "--api", &github.uri()],
-        Some(&kubeconfig),
-    );
+    let mut json = args.to_vec();
+    json.push("--json");
+    let output = machine.tenir(&json, Some(&kubeconfig));
     let report = parsed(&output);
     assert_eq!(output.status.code(), Some(0), "{report:#}");
     for id in [
         "machine.docker",
-        "machine.memory",
-        "machine.cpus",
-        "machine.kernel",
-        "machine.architecture",
         "github.cli",
         "github.scopes",
         "github.owner",
         "github.rulesets",
-        "cluster.kind",
+        "cluster.context",
         "cluster.preflight",
-        "registry.kind",
+        "registry.named",
     ] {
         assert_eq!(finding(&report, id)["status"], "found", "{id}: {report:#}");
     }
@@ -343,6 +342,7 @@ async fn discover_only_reads_and_writes_nothing() {
             .collect()),
         ["kind-tenir", "gke_acme_prod"]
     );
+    assert_eq!(report["observed"]["cluster"]["context"], "gke_acme_prod");
 
     // No request that writes reached GitHub, the cluster or the registry.
     only_reads(&github, "GitHub").await;
@@ -351,12 +351,7 @@ async fn discover_only_reads_and_writes_nothing() {
     // The programs ran their reads alone.
     for line in machine.log("docker") {
         assert!(
-            [
-                "context ls --format {{json .}}",
-                "info --format {{json .}}",
-                "ps -a --no-trunc --format {{json .}}"
-            ]
-            .contains(&line.as_str()),
+            ["context ls --format {{json .}}", "info --format {{json .}}"].contains(&line.as_str()),
             "docker {line}"
         );
     }
@@ -366,7 +361,7 @@ async fn discover_only_reads_and_writes_nothing() {
             "gh {line}"
         );
     }
-    assert!(machine.log("docker").len() >= 3 && machine.log("gh").len() == 2);
+    assert!(machine.log("docker").len() >= 2 && machine.log("gh").len() == 2);
     // And nothing was written on the machine: no state, no folder.
     assert_eq!(machine.written(), Vec::<PathBuf>::new());
     assert_eq!(report["state"]["exists"], false);
@@ -376,13 +371,10 @@ async fn discover_only_reads_and_writes_nothing() {
     );
 
     // The text says the same.
-    let output = machine.tenir(
-        &["onboard", "discover", "--api", &github.uri()],
-        Some(&kubeconfig),
-    );
+    let output = machine.tenir(&args, Some(&kubeconfig));
     let text = stdout(&output);
     assert!(
-        text.contains("  found    tenir preflight on kind-tenir: "),
+        text.contains("  found    tenir preflight on gke_acme_prod: "),
         "{text}"
     );
     assert!(text.contains("  missing  alice/tenir-record is not there yet.\n           next: the step record creates it, private\n"), "{text}");
@@ -428,7 +420,6 @@ async fn docker_stopped_is_named_with_its_fix() {
     let docker = finding(&report, "machine.docker");
     assert_eq!(docker["status"], "missing");
     assert_eq!(docker["fixBy"], "person");
-    assert_eq!(finding(&report, "machine.memory")["status"], "unknown");
 }
 
 #[tokio::test]
@@ -472,7 +463,8 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
 
     let output = machine.tenir(&["onboard", "discover", "--json", "--api", &api], None);
     let report = parsed(&output);
-    assert_eq!(output.status.code(), Some(0), "{report:#}");
+    // No kubeconfig and no registry: both are the person's to give.
+    assert_eq!(output.status.code(), Some(2), "{report:#}");
     let steps = report["plan"]["steps"].as_array().expect("steps");
     assert_eq!(
         ids(&report["plan"]["steps"]),
@@ -481,13 +473,12 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
             "repository",
             "cluster",
             "team",
-            "kind-cluster",
+            "preflight",
             "record",
             "verify-app",
             "verify-install",
             "tenir-app",
             "tenir-install",
-            "runner",
             "gate",
             "images",
             "install",
@@ -510,7 +501,8 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     assert_eq!(report["plan"]["chosen"]["team"], "growth");
     assert_eq!(machine.written(), Vec::<PathBuf>::new());
 
-    // A run records the four choices, then stops at the kind cluster, which asks first.
+    // A run records the four choices, then stops at preflight, which waits
+    // for a context of the person's cluster and a registry: there is none.
     let output = machine.tenir(&["onboard", "--json", "--api", &api], None);
     let ran = parsed(&output);
     assert_eq!(output.status.code(), Some(2), "{ran:#}");
@@ -518,12 +510,11 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
         ids(&ran["done"]),
         ["owner", "repository", "cluster", "team"]
     );
-    assert_eq!(ran["stopped"]["step"], "kind-cluster");
+    assert_eq!(ran["stopped"]["step"], "preflight");
     assert_eq!(ran["stopped"]["reason"], "waits");
-    assert!(
-        ran["stopped"]["why"]
-            .as_str()
-            .is_some_and(|w| w.starts_with("it asks first: Create the kind cluster tenir")),
+    assert_eq!(
+        ids(&ran["stopped"]["fixes"]),
+        ["cluster.context", "registry.named"],
         "{ran:#}"
     );
     let state_path = machine.path("tenir/onboard/tenir.json");
@@ -550,14 +541,14 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
         ids(&report["plan"]["done"]),
         ["owner", "repository", "cluster", "team"]
     );
-    assert_eq!(report["plan"]["steps"][0]["id"], "kind-cluster");
+    assert_eq!(report["plan"]["steps"][0]["id"], "preflight");
     assert_eq!(report["plan"]["steps"][0]["number"], 5);
-    assert_eq!(report["plan"]["steps"].as_array().expect("steps").len(), 15);
+    assert_eq!(report["plan"]["steps"].as_array().expect("steps").len(), 14);
     // And a run goes on from there, doing nothing again.
     let output = machine.tenir(&["onboard", "--json", "--api", &api], None);
     let ran = parsed(&output);
     assert_eq!(ids(&ran["done"]), Vec::<String>::new());
-    assert_eq!(ran["stopped"]["step"], "kind-cluster");
+    assert_eq!(ran["stopped"]["step"], "preflight");
 
     // A choice changed before the record is made is made again, alone.
     let output = machine.tenir(
@@ -571,137 +562,75 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     assert_eq!(state["chosen"]["team"], "search");
     let output = machine.tenir(&["onboard", "--api", &api], None);
     let text = stdout(&output);
-    assert!(text.contains("4 of 19 steps done"), "{text}");
+    assert!(text.contains("4 of 18 steps done"), "{text}");
     assert!(
-        text.contains("Step 5 of 19, kind-cluster (by tenir): Create the kind cluster tenir"),
+        text.contains(
+            "Step 5 of 18, preflight (by tenir): Read the cluster tenir through its context"
+        ),
         "{text}"
     );
     assert!(
-        text.contains(
-            "It waits on you: it asks first: Create the kind cluster tenir and its registry in Docker, after fetching kind v0.33.0 from GitHub"
-        ),
+        text.contains("then name its context with --context"),
         "{text}"
     );
     only_reads(&github, "GitHub").await;
 }
 
-/// The kind cluster's stand-ins: `docker` and `kind` that keep what they
-/// made as files in `made/`, a cluster that answers `kubeconfig` once kind
-/// has written it, and a registry on `port`.
-struct KindMachine {
+/// The person's machine, with a cluster of their own: `docker` that builds
+/// and pushes the sample agent and keeps what it did in `made/`, `gh`, and a
+/// kubeconfig whose context `k3s-lab` reaches the cluster's stand-in, while
+/// its current context, `minikube`, reaches nothing. No `kind` is on the
+/// PATH: onboarding runs none.
+struct Host {
     machine: Machine,
     kubeconfig: PathBuf,
 }
 
-const REGISTRY_IMAGE: &str =
-    "registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c";
-const NODE_IMAGE: &str =
-    "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5";
-const RUNNER_IMAGE: &str = "tenir-onboard-runner:2.338.2-gh2.105.0";
-/// The runner's container, as `docker ps` lists it once started.
-const RUNNER_CONTAINER: &str = r#"{"Image":"tenir-onboard-runner:2.338.2-gh2.105.0","Labels":"dev.tenir.onboard.cluster=tenir","Names":"tenir-tenir-runner","Networks":"tenir","Ports":"","State":"running"}"#;
-/// A container of the runner's name that onboarding did not make.
-const FOREIGN_CONTAINER: &str = r#"{"Image":"ghcr.io/actions/actions-runner:2.338.2","Labels":"","Names":"tenir-tenir-runner","Networks":"bridge","Ports":"","State":"running"}"#;
+/// The context of the person's cluster, as the tests name it.
+const CONTEXT: &str = "k3s-lab";
 
-impl KindMachine {
-    fn new(cluster: &MockServer, port: u16) -> Self {
+impl Host {
+    fn new(cluster: &MockServer) -> Self {
         let machine = Machine::new();
         let made = machine.path("made");
         std::fs::create_dir_all(&made).expect("made");
         let made = made.display().to_string();
-        let kubeconfig = machine.path("kubeconfig");
-        let registry = format!(
-            r#"{{"Image":"{REGISTRY_IMAGE}","Labels":"dev.tenir.onboard.cluster=tenir","Names":"tenir-registry","Networks":"NETS","Ports":"127.0.0.1:{port}->5000/tcp, [::1]:{port}->5000/tcp","State":"running"}}"#
-        );
-        let node = r#"{"Image":"kindest/node:v1.37.0","Labels":"io.x-k8s.kind.cluster=tenir,io.x-k8s.kind.role=control-plane","Names":"tenir-control-plane","Networks":"tenir","Ports":"127.0.0.1:61234->6443/tcp","State":"running"}"#;
         let docker = r#"D=@MADE@
 if [ "$1" = "--context" ]; then shift 2; fi
 case "$1" in
   context) printf '%s\n' @CONTEXTS@; exit 0 ;;
   info) printf '%s\n' @INFO@; exit 0 ;;
-  ps)
-    if [ -f "$D/registry" ] && [ ! -f "$D/registry-removed" ]; then
-      nets=bridge; [ -f "$D/connected" ] && nets=bridge,tenir
-      line=@REGISTRY@
-      printf '%s\n' "${line%%NETS*}$nets${line#*NETS}"
-    fi
-    if [ -f "$D/cluster" ] && [ ! -f "$D/deleted" ]; then printf '%s\n' @NODE@; fi
-    if [ -f "$D/runner" ] && [ ! -f "$D/runner-removed" ]; then printf '%s\n' @RUNNER@; fi
-    if [ -f "$D/foreign-runner" ]; then printf '%s\n' @FOREIGN@; fi
-    exit 0 ;;
-  image)
-    if [ -f "$D/image" ]; then while IFS= read -r line; do printf '%s\n' "$line"; done < "$D/image"; exit 0; fi
-    printf 'Error response from daemon: No such image\n' >&2; exit 1 ;;
   build)
     last=; for word in "$@"; do last=$word; done
-    if [ -d "$last" ]; then
-      while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$last/Dockerfile" > "$D/echo-Dockerfile"
-      while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$last/agent" > "$D/echo-agent"
-      if [ -x "$last/agent" ]; then : > "$D/echo-agent-runnable"; fi
-      printf '%s\n' "$*" > "$D/echo-build"
-      exit 0
-    fi
-    label=; take=
-    for word in "$@"; do
-      if [ "$take" = 1 ]; then label=$word; take=; fi
-      if [ "$word" = --label ]; then take=1; fi
-    done
-    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done > "$D/dockerfile"
-    printf '{"%s":"%s"}\n' "${label%%=*}" "${label#*=}" > "$D/image"
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$last/Dockerfile" > "$D/echo-Dockerfile"
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$last/agent" > "$D/echo-agent"
+    if [ -x "$last/agent" ]; then : > "$D/echo-agent-runnable"; fi
+    printf '%s\n' "$*" > "$D/echo-build"
     exit 0 ;;
-  run)
-    case " $* " in
-      *" --rm "*) printf '102\n'; exit 0 ;;
-      *" --name tenir-tenir-runner "*) : > "$D/runner"; printf 'c0de\n'; exit 0 ;;
-    esac
-    : > "$D/registry"; printf 'f00d\n'; exit 0 ;;
-  exec)
-    if [ "$2" = "-i" ]; then while IFS= read -r line; do printf '%s\n' "$line" >> "$D/hosts.toml"; done; fi
-    exit 0 ;;
-  network)
-    if [ "$2" = "connect" ]; then : > "$D/connected"; else : > "$D/network-removed"; fi
-    exit 0 ;;
-  rm)
-    if [ "$3" = tenir-tenir-runner ]; then : > "$D/runner-removed"; else : > "$D/registry-removed"; fi
-    exit 0 ;;
-  start) exit 0 ;;
   push) printf '%s\n' "$2" >> "$D/pushed"; exit 0 ;;
 esac
 exit 2
 "#
         .replace("@MADE@", &quoted(&made))
         .replace("@CONTEXTS@", &quoted(ONE_CONTEXT))
-        .replace("@INFO@", &quoted(ENOUGH))
-        .replace("@REGISTRY@", &quoted(&registry))
-        .replace("@NODE@", &quoted(node))
-        .replace("@RUNNER@", &quoted(RUNNER_CONTAINER))
-        .replace("@FOREIGN@", &quoted(FOREIGN_CONTAINER));
+        .replace("@INFO@", &quoted(ENOUGH));
         machine.script("docker", &docker);
+        machine.gh(true);
+        let kubeconfig = machine.path("kubeconfig");
         let config = json!({
             "apiVersion": "v1", "kind": "Config",
-            "clusters": [{ "name": "kind-tenir", "cluster": { "server": cluster.uri() } }],
-            "contexts": [{ "name": "kind-tenir", "context": { "cluster": "kind-tenir", "user": "kind-tenir" } }],
-            "users": [{ "name": "kind-tenir", "user": { "token": "the-person-s-own" } }],
-            "current-context": "kind-tenir",
-        })
-        .to_string();
-        let kind = r#"D=@MADE@
-printf 'env network=%s context=%s\n' "$KIND_EXPERIMENTAL_DOCKER_NETWORK" "$DOCKER_CONTEXT" >> "$D/kind-env"
-case "$1" in
-  version) printf 'kind v0.33.0 go1.26.7 test/arch\n'; exit 0 ;;
-  create) : > "$D/cluster"; printf '%s\n' @CONFIG@ > "$KUBECONFIG"; exit 0 ;;
-  get) printf 'tenir-control-plane\n'; exit 0 ;;
-  delete)
-    : > "$D/deleted"
-    if [ -f "$D/runner-removed" ]; then : > "$D/runner-first"; fi
-    exit 0 ;;
-esac
-exit 2
-"#
-        .replace("@MADE@", &quoted(&made))
-        .replace("@CONFIG@", &quoted(&config));
-        machine.script("kind", &kind);
-        machine.gh(true);
+            "clusters": [
+                { "name": "lab", "cluster": { "server": cluster.uri() } },
+                { "name": "minikube", "cluster": { "server": "http://127.0.0.1:9" } },
+            ],
+            "contexts": [
+                { "name": CONTEXT, "context": { "cluster": "lab", "user": "lab" } },
+                { "name": "minikube", "context": { "cluster": "minikube", "user": "lab" } },
+            ],
+            "users": [{ "name": "lab", "user": { "token": "the-person-s-own" } }],
+            "current-context": "minikube",
+        });
+        std::fs::write(&kubeconfig, config.to_string()).expect("kubeconfig");
         Self {
             machine,
             kubeconfig,
@@ -723,58 +652,12 @@ exit 2
     }
 }
 
-/// The recorded kind cluster, whose node is not Ready at first; and the
-/// ConfigMap that documents the registry, applied.
-async fn kind_cluster() -> MockServer {
-    kind_cluster_ready(false).await
-}
-
-/// The same, with the node Ready from the start when `ready`.
-async fn kind_cluster_ready(ready: bool) -> MockServer {
+/// A cluster that answers the recorded responses of a cluster to GETs, its
+/// nodes Ready.
+async fn cluster_stand_in() -> MockServer {
     let server = MockServer::start().await;
-    if !ready {
-        not_ready_first(&server).await;
-    }
-    applied(&server).await;
-    recorded_nodes_ready(&server).await;
-    server
-}
-
-async fn not_ready_first(server: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/api/v1/nodes"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "apiVersion": "v1", "kind": "NodeList",
-            "items": [{
-                "metadata": { "name": "tenir-control-plane" },
-                "spec": { "taints": [{ "key": "node.kubernetes.io/not-ready", "effect": "NoSchedule" }] },
-                "status": { "conditions": [{ "type": "Ready", "status": "False" }] },
-            }],
-        })))
-        .up_to_n_times(1)
-        .mount(server)
-        .await;
-}
-
-async fn applied(server: &MockServer) {
-    Mock::given(method("PATCH"))
-        .and(path(
-            "/api/v1/namespaces/kube-public/configmaps/local-registry-hosting",
-        ))
-        .and(query_param("fieldManager", "tenir"))
-        .and(query_param("force", "true"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "apiVersion": "v1", "kind": "ConfigMap",
-            "metadata": { "name": "local-registry-hosting", "namespace": "kube-public" },
-        })))
-        .mount(server)
-        .await;
-}
-
-async fn recorded_nodes_ready(server: &MockServer) {
     let mut responses: serde_json::Map<String, Value> =
         serde_json::from_str(RECORDED_CLUSTER).expect("recorded responses");
-    // The recording keeps what the collectors read; the wait reads Ready too.
     for node in responses["/api/v1/nodes"]["items"]
         .as_array_mut()
         .expect("nodes")
@@ -792,448 +675,239 @@ async fn recorded_nodes_ready(server: &MockServer) {
             mock = mock.and(query_param(name, value));
         }
         mock.respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .mount(server)
+            .mount(&server)
             .await;
     }
+    server
 }
 
-fn lines_with(log: &[String], needle: &str) -> usize {
-    log.iter().filter(|l| l.contains(needle)).count()
-}
-
-/// A machine with the kind cluster's stand-ins, GitHub's, the cluster's and
-/// the registry's, and the run's arguments, with and without `--yes`.
-struct Kind {
-    host: KindMachine,
+/// The person's machine and cluster, GitHub's stand-in, a registry, and
+/// the run's arguments.
+struct Own {
+    host: Host,
     github: MockServer,
     cluster: MockServer,
     _registry: MockServer,
-    port: String,
+    /// The registry path the person names.
+    registry: String,
     api: String,
 }
 
-impl Kind {
+impl Own {
     /// Without `workflow`, so the run stops at the record, which needs it.
     async fn new() -> Self {
         let github = github_with("repo, read:org, gist").await;
-        let cluster = kind_cluster().await;
+        let cluster = cluster_stand_in().await;
         let registry = registry().await;
-        let port = registry.address().port().to_string();
-        let host = KindMachine::new(&cluster, registry.address().port());
+        let host = Host::new(&cluster);
         let api = github.uri();
         Self {
             host,
             github,
             cluster,
+            registry: format!("localhost:{}/acme", registry.address().port()),
             _registry: registry,
-            port,
             api,
         }
     }
 
-    fn run(&self, yes: bool) -> Output {
-        let mut args = vec![
-            "onboard",
-            "--json",
-            "--api",
-            &self.api,
-            "--registry-port",
-            &self.port,
-        ];
-        if yes {
-            args.push("--yes");
-        }
+    /// `tenir onboard --json`, with `extra`.
+    fn run(&self, extra: &[&str]) -> Output {
+        let mut args = vec!["onboard", "--json", "--api", &self.api];
+        args.extend(extra);
         self.host.tenir(&args)
     }
 
-    /// The kind cluster made, with the person's word.
-    fn made(&self) -> Value {
-        let output = self.run(true);
+    /// The cluster read through the context, and the registry named.
+    fn read(&self) -> Value {
+        let output = self.run(&["--context", CONTEXT, "--registry", &self.registry]);
         let ran = parsed(&output);
         assert_eq!(
-            ids(&ran["done"]),
-            ["owner", "repository", "cluster", "team", "kind-cluster"],
-            "{ran:#}"
+            ids(&ran["done"]).last().map(String::as_str),
+            Some("preflight"),
+            "{ran:#}\n{}",
+            both(&output)
         );
         ran
     }
 }
 
 #[tokio::test]
-async fn the_kind_cluster_waits_for_the_person_s_word() {
-    let kind = Kind::new().await;
-    let output = kind.run(false);
-    let ran = parsed(&output);
-    assert_eq!(output.status.code(), Some(2), "{ran:#}");
-    assert_eq!(ran["stopped"]["step"], "kind-cluster");
-    assert_eq!(ran["stopped"]["reason"], "waits");
-    assert!(
-        ran["stopped"]["why"]
-            .as_str()
-            .is_some_and(|w| w.starts_with(
-                "it asks first: Create the kind cluster tenir and its registry in Docker?"
-            )),
-        "the kind on the PATH is used, so nothing is fetched: {ran:#}"
-    );
-    assert!(!kind.host.made("registry") && !kind.host.made("cluster"));
-    assert_eq!(lines_with(&kind.host.machine.log("kind"), "create"), 0);
-    assert_eq!(lines_with(&kind.host.machine.log("docker"), " run "), 0);
-}
-
-#[tokio::test]
-async fn the_kind_cluster_is_made_as_the_script_makes_it() {
-    let kind = Kind::new().await;
-    let port = &kind.port;
-    let ran = kind.made();
-    assert_eq!(ran["stopped"]["step"], "record");
-    assert_eq!(ran["stopped"]["reason"], "waits");
+async fn the_context_named_is_taken_and_no_cluster_is_made() {
+    let own = Own::new().await;
+    let ran = own.read();
+    // It goes on to the record, which needs the workflow scope.
+    assert_eq!(ran["stopped"]["step"], "record", "{ran:#}");
     assert_eq!(ran["stopped"]["why"], "it needs github.scopes fixed first");
-    let docker = kind.host.machine.log("docker");
-    let at = |needle: &str| {
-        docker
-            .iter()
-            .position(|l| l.contains(needle))
-            .unwrap_or_else(|| panic!("docker {needle}: {docker:#?}"))
-    };
-    let started = at(&format!(
-        "--context rancher-desktop run -d --restart=always --label dev.tenir.onboard.cluster=tenir -p 127.0.0.1:{port}:5000 -p [::1]:{port}:5000 --network bridge --name tenir-registry {REGISTRY_IMAGE}"
-    ));
-    let arp = at("exec tenir-control-plane sysctl -q net.ipv4.conf.all.proxy_arp=1");
-    let ndp = at("exec tenir-control-plane sysctl -q -e net.ipv6.conf.all.proxy_ndp=1");
-    let hosts = at(&format!(
-        "exec -i tenir-control-plane sh -c mkdir -p \"$1\" && cp /dev/stdin \"$1/$2\" sh /etc/containerd/certs.d/localhost:{port} hosts.toml"
-    ));
-    let connected = at("network connect --alias kind-registry tenir tenir-registry");
-    assert!(started < arp && arp < ndp && ndp < hosts && hosts < connected);
-    let log = kind.host.machine.log("kind");
-    let config = kind.host.machine.path("tenir/tools/kind-config.yaml");
+    let state = own.host.state();
+    assert_eq!(state["chosen"]["context"], CONTEXT, "{state:#}");
+    assert_eq!(state["chosen"]["registry"], own.registry.as_str());
+    let note = state["done"]["preflight"]["note"].as_str().expect("note");
     assert!(
-        log.contains(&format!(
-            "create cluster --name tenir --config {} --image {NODE_IMAGE}",
-            config.display()
-        )),
-        "{log:#?}"
-    );
-    let env = std::fs::read_to_string(kind.host.machine.path("made/kind-env")).expect("kind's env");
-    assert!(
-        env.contains("env network=tenir context=rancher-desktop"),
-        "{env}"
-    );
-    let written = std::fs::read_to_string(&config).expect("the config");
-    for line in [
-        "  ClusterTrustBundle: true",
-        "  ClusterTrustBundleProjection: true",
-        "  PodCertificateRequest: true",
-        "  \"certificates.k8s.io/v1beta1\": \"true\"",
-        "  serializeImagePulls: false",
-        "  maxParallelImagePulls: 4",
-    ] {
-        assert!(written.contains(line), "{line} in {written}");
-    }
-    assert_eq!(
-        std::fs::read_to_string(kind.host.machine.path("made/hosts.toml")).expect("hosts.toml"),
-        "[host.\"http://tenir-registry:5000\"]\n"
-    );
-    let requests = kind.cluster.received_requests().await.expect("recorded");
-    let applied: Vec<_> = requests
-        .iter()
-        .filter(|r| r.method.as_str() == "PATCH")
-        .collect();
-    assert_eq!(applied.len(), 1);
-    let body = String::from_utf8_lossy(&applied[0].body).into_owned();
-    assert!(body.contains(&format!("localhost:{port}")), "{body}");
-    assert!(
-        requests
-            .iter()
-            .filter(|r| r.url.path() == "/api/v1/nodes")
-            .count()
-            >= 2,
-        "it waited for the node"
-    );
-    for r in &requests {
-        assert!(
-            r.method.as_str() == "GET" || r.url.path().ends_with("/local-registry-hosting"),
-            "{} {}",
-            r.method,
-            r.url
-        );
-    }
-    let state = kind.host.state();
-    let made = &state["kind"];
-    assert_eq!(made["registryPath"], format!("localhost:{port}/tenir"));
-    assert_eq!(made["registry"]["name"], "tenir-registry");
-    assert_eq!(made["registry"]["started"], true);
-    assert_eq!(made["network"], "tenir");
-    assert_eq!(made["context"], "kind-tenir");
-    assert_eq!(made["nodeImage"], NODE_IMAGE);
-    assert_eq!(made["kindVersion"], "v0.33.0");
-    assert!(state["agreed"]["cluster"].is_string());
-    let note = state["done"]["kind-cluster"]["note"]
-        .as_str()
-        .expect("note");
-    assert!(
-        note.starts_with("tenir preflight: ") && note.contains(" met, 0 not met, "),
+        note.starts_with(&format!("tenir preflight on {CONTEXT}: "))
+            && note.contains(" met, 0 not met, "),
         "{note}"
     );
+    // Reading the cluster asks nothing, and agrees to nothing.
+    assert!(state["agreed"].get("cluster").is_none(), "{state:#}");
+    // The cluster was only read, through the context named, not the current one.
+    only_reads(&own.cluster, "the cluster").await;
+    // No cluster, registry or runner was made: docker read alone, no kind.
+    for line in own.host.machine.log("docker") {
+        assert!(
+            line.ends_with("context ls --format {{json .}}")
+                || line.ends_with("info --format {{json .}}"),
+            "docker {line}"
+        );
+    }
+    assert!(own.host.machine.log("kind").is_empty());
+    assert!(!own.host.machine.path("tenir/tools").exists());
+    only_reads(&own.github, "GitHub").await;
 
-    // Discover now finds the cluster, preflight's report on it, and the registry.
-    let output = kind
+    // Discover reads the context, and names no provider.
+    let output = own
         .host
-        .tenir(&["onboard", "discover", "--json", "--api", &kind.api]);
+        .tenir(&["onboard", "discover", "--json", "--api", &own.api]);
     let report = parsed(&output);
     assert_eq!(
-        finding(&report, "cluster.kind")["status"],
+        finding(&report, "cluster.context")["status"],
         "found",
         "{report:#}"
     );
     assert_eq!(finding(&report, "cluster.preflight")["status"], "found");
-    assert_eq!(finding(&report, "registry.kind")["status"], "found");
-    assert_eq!(finding(&report, "machine.kind")["status"], "found");
-    only_reads(&kind.github, "GitHub").await;
+    assert_eq!(finding(&report, "registry.named")["status"], "found");
+    assert_eq!(report["observed"]["cluster"]["context"], CONTEXT);
+    assert!(report["observed"].get("kind").is_none(), "{report:#}");
+    for f in report["findings"].as_array().expect("findings") {
+        let id = f["id"].as_str().expect("id");
+        assert!(!id.ends_with(".kind"), "a provider's finding: {id}");
+    }
 }
 
 #[tokio::test]
-async fn a_kind_cluster_made_before_is_found_again() {
-    let kind = Kind::new().await;
-    kind.made();
-    // A run that stopped before the state was saved.
-    let path = kind.host.machine.path("tenir/onboard/tenir.json");
-    let mut state = kind.host.state();
-    state["done"]
-        .as_object_mut()
-        .expect("done")
-        .remove("kind-cluster");
-    state.as_object_mut().expect("state").remove("kind");
-    std::fs::write(&path, serde_json::to_vec(&state).expect("JSON")).expect("state");
-    let output = kind.run(true);
+async fn without_a_context_the_kubeconfig_s_current_one_is_read() {
+    let own = Own::new().await;
+    let output = own.run(&["--registry", &own.registry]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains("tenir preflight could not read minikube: it does not answer"),
+        "{}",
+        both(&output)
+    );
+    assert!(own.host.state()["chosen"].get("context").is_none());
+    // Named, the context is read, and the run goes on.
+    own.read();
+}
+
+#[tokio::test]
+async fn a_context_the_kubeconfig_lacks_and_a_registry_not_named_wait_on_the_person() {
+    let own = Own::new().await;
+    let output = own.run(&["--context", "gke_acme_prod"]);
     let ran = parsed(&output);
-    assert_eq!(ids(&ran["done"]), ["kind-cluster"], "{ran:#}");
-    assert_eq!(
-        (
-            lines_with(&kind.host.machine.log("docker"), " run -d "),
-            lines_with(&kind.host.machine.log("kind"), "create cluster"),
-        ),
-        (1, 1),
-        "no second registry and no second cluster"
-    );
-    assert_eq!(
-        kind.host.state()["kind"]["registry"]["started"],
-        true,
-        "still onboarding's own"
-    );
-}
-
-#[tokio::test]
-async fn down_asks_then_takes_the_cluster_down() {
-    let kind = Kind::new().await;
-    kind.made();
-    let output = kind.host.tenir(&["onboard", "down", "--api", &kind.api]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(
-        stdout(&output).contains(
-            "tenir onboard down asks first: Delete the kind cluster tenir, and the registry tenir-registry with the images in it? Nothing was deleted."
-        ),
-        "{}",
-        stdout(&output)
-    );
-    assert!(!kind.host.made("deleted"));
-    let output = kind
-        .host
-        .tenir(&["onboard", "down", "--yes", "--api", &kind.api]);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        stdout(&output).starts_with(
-            "Deleted the kind cluster tenir, the registry tenir-registry, the network tenir."
-        ),
-        "{}",
-        stdout(&output)
-    );
-    assert!(
-        kind.host.made("deleted")
-            && kind.host.made("registry-removed")
-            && kind.host.made("network-removed")
-    );
-    assert!(
-        kind.host
-            .machine
-            .log("kind")
-            .contains(&"delete cluster --name tenir".to_owned())
-    );
-    let state = kind.host.state();
-    assert!(state.get("kind").is_none() && state["done"].get("kind-cluster").is_none());
-    assert!(state["agreed"].get("cluster").is_none());
-    assert_eq!(state["chosen"]["owner"], "alice", "the choices stay");
-}
-
-#[tokio::test]
-async fn a_run_after_down_starts_the_registry_again_on_the_port_it_had() {
-    let kind = Kind::new().await;
-    let port = &kind.port;
-    let number: u16 = port.parse().expect("a port");
-    kind.made();
-    assert_eq!(kind.host.state()["chosen"]["registryPort"], number);
-
-    // Another port is refused while the registry is on this one.
-    let other = if number == 5999 { "5998" } else { "5999" };
-    let output = kind.host.tenir(&[
+    assert_eq!(output.status.code(), Some(2), "{ran:#}");
+    assert_eq!(ran["stopped"]["step"], "preflight");
+    assert_eq!(ran["stopped"]["reason"], "waits");
+    let fixes = ids(&ran["stopped"]["fixes"]);
+    assert_eq!(fixes, ["cluster.context", "registry.named"], "{ran:#}");
+    let text = stdout(&own.host.tenir(&[
         "onboard",
-        "--json",
+        "discover",
+        "--context",
+        "gke_acme_prod",
         "--api",
-        &kind.api,
-        "--registry-port",
-        other,
-    ]);
+        &own.api,
+    ]));
+    assert!(
+        text.contains("The kubeconfig has no context gke_acme_prod; it has k3s-lab, minikube."),
+        "{text}"
+    );
+    assert!(text.contains("fix: name it with --registry"), "{text}");
+}
+
+#[tokio::test]
+async fn a_state_from_a_release_that_made_a_kind_cluster_is_refused_with_what_to_do() {
+    let own = Own::new().await;
+    let at = json!({ "at": "2026-11-28T00:00:00Z" });
+    let state = json!({
+        "version": 1, "cluster": "tenir",
+        "chosen": { "owner": "alice", "repository": "tenir-record", "team": "growth", "registryPort": 5001 },
+        "done": { "owner": at, "repository": at, "cluster": at, "team": at, "kind-cluster": at },
+        "kind": { "kind": "kind", "context": "kind-tenir", "network": "tenir", "registryPath": "localhost:5001/tenir" },
+    });
+    std::fs::create_dir_all(own.host.machine.path("tenir/onboard")).expect("onboard");
+    let path = own.host.machine.path("tenir/onboard/tenir.json");
+    std::fs::write(&path, state.to_string()).expect("state");
+    for args in [
+        vec!["onboard", "--yes", "--context", CONTEXT, "--api", &own.api],
+        vec!["onboard", "down", "--yes", "--api", &own.api],
+    ] {
+        let output = own.host.tenir(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}", both(&output));
+        let said = both(&output);
+        assert!(
+            said.contains(&format!(
+                "{} was made by an earlier tenir onboard, which made a kind cluster and the gate's runner on this machine: take them down with that release's tenir onboard down, then move {} away",
+                path.display(),
+                path.display()
+            )),
+            "{args:?}: {said}"
+        );
+    }
+    assert!(
+        own.cluster
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty()
+    );
+    assert!(own.host.machine.log("kind").is_empty());
+}
+
+#[tokio::test]
+async fn another_registry_is_refused_once_the_record_names_one() {
+    let own = Own::new().await;
+    own.read();
+    // Before the record, another registry is read again by preflight.
+    let other = own.registry.replace("/acme", "/other");
+    let output = own.run(&["--registry", &other]);
+    let ran = parsed(&output);
+    assert_eq!(ids(&ran["done"]), ["preflight"], "{ran:#}");
+    assert_eq!(own.host.state()["chosen"]["registry"], other.as_str());
+    // Once the record names it, it is refused, with the reason.
+    let path = own.host.machine.path("tenir/onboard/tenir.json");
+    let mut state = own.host.state();
+    state["done"]["record"] = json!({ "at": "2026-11-28T00:00:00Z" });
+    std::fs::write(&path, state.to_string()).expect("state");
+    let output = own.run(&["--registry", &own.registry]);
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
         both(&output).contains(&format!(
-            "--registry-port {other}: the step kind-cluster of tenir is done with its registry on port {port}"
+            "--registry {}: the record's charter of tenir names the registry {other}, which the cluster pulls from",
+            own.registry
         )),
         "{}",
         both(&output)
     );
-
-    let output = kind
-        .host
-        .tenir(&["onboard", "down", "--yes", "--api", &kind.api]);
-    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
-    assert_eq!(
-        kind.host.state()["chosen"]["registryPort"],
-        number,
-        "down keeps the port"
-    );
-
-    // A run again, without --registry-port.
-    let output = kind
-        .host
-        .tenir(&["onboard", "--json", "--api", &kind.api, "--yes"]);
-    let started: Vec<String> = kind
-        .host
-        .machine
-        .log("docker")
-        .into_iter()
-        .filter(|l| l.contains(" run -d "))
-        .collect();
-    assert_eq!(started.len(), 2, "{started:#?}");
-    assert!(
-        started[1].contains(&format!("-p 127.0.0.1:{port}:5000 -p [::1]:{port}:5000")),
-        "the registry is on the port the record names, not the first free one: {started:#?}"
-    );
-    let ran = parsed(&output);
-    assert_eq!(ids(&ran["done"]), ["kind-cluster"], "{ran:#}");
-    let state = kind.host.state();
-    assert_eq!(
-        state["kind"]["registryPath"],
-        format!("localhost:{port}/tenir")
-    );
-    assert_eq!(state["chosen"]["registryPort"], number);
-}
-
-/// A kind cluster made with the registry that `--registry` names: one on
-/// this machine, at the stand-in registry's port, under a path that is not
-/// the cluster's name.
-async fn kind_with_a_named_registry() -> (Kind, String) {
-    let kind = Kind::new().await;
-    let named = format!("localhost:{}/acme", kind.port);
-    std::fs::write(kind.host.machine.path("made/registry"), "").expect("a registry there");
-    let output = kind.host.tenir(&[
-        "onboard",
-        "--json",
-        "--api",
-        &kind.api,
-        "--registry",
-        &named,
-        "--yes",
-    ]);
-    let ran = parsed(&output);
-    assert_eq!(
-        ids(&ran["done"]),
-        ["owner", "repository", "cluster", "team", "kind-cluster"],
-        "{ran:#}"
-    );
-    let state = kind.host.state();
-    assert_eq!(state["kind"]["registryPath"], named.as_str(), "{state:#}");
-    assert_eq!(state["chosen"]["registry"], named.as_str(), "{state:#}");
-    (kind, named)
 }
 
 #[tokio::test]
-async fn a_run_after_down_makes_the_cluster_with_the_registry_named_before() {
-    let (kind, named) = kind_with_a_named_registry().await;
-    let output = kind
-        .host
-        .tenir(&["onboard", "down", "--yes", "--api", &kind.api]);
-    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
-    assert_eq!(
-        kind.host.state()["chosen"]["registry"],
-        named.as_str(),
-        "down keeps the registry"
-    );
-    assert!(
-        !kind.host.made("registry-removed"),
-        "a registry onboarding did not start stays"
-    );
-
-    // A run again, without --registry.
-    let output = kind
-        .host
-        .tenir(&["onboard", "--json", "--api", &kind.api, "--yes"]);
-    let ran = parsed(&output);
-    assert_eq!(ids(&ran["done"]), ["kind-cluster"], "{ran:#}");
-    let state = kind.host.state();
-    assert_eq!(
-        state["kind"]["registryPath"],
-        named.as_str(),
-        "the cluster pulls from the registry the record names: {state:#}"
-    );
-    assert_eq!(
-        lines_with(&kind.host.machine.log("docker"), " run -d "),
-        0,
-        "no registry of onboarding's own is started"
-    );
-}
-
-#[tokio::test]
-async fn the_same_registry_is_accepted_while_the_cluster_is_there() {
-    let (kind, named) = kind_with_a_named_registry().await;
-    let output = kind.host.tenir(&[
-        "onboard",
-        "--json",
-        "--api",
-        &kind.api,
-        "--registry",
-        &named,
-    ]);
-    assert_eq!(output.status.code(), Some(2), "{}", both(&output));
-    let ran = parsed(&output);
-    assert_eq!(ran["stopped"]["step"], "record", "it goes on: {ran:#}");
-}
-
-#[tokio::test]
-async fn another_registry_is_refused_while_the_cluster_is_there_and_the_reason_named() {
-    let (kind, named) = kind_with_a_named_registry().await;
-    let other = format!("localhost:{}/other", kind.port);
-    let output = kind.host.tenir(&[
-        "onboard",
-        "--json",
-        "--api",
-        &kind.api,
-        "--registry",
-        &other,
-    ]);
+async fn another_context_is_refused_once_tenir_is_installed_through_one() {
+    let own = Own::new().await;
+    own.read();
+    let path = own.host.machine.path("tenir/onboard/tenir.json");
+    let mut state = own.host.state();
+    state["done"]["install"] = json!({ "at": "2026-11-28T00:00:00Z" });
+    std::fs::write(&path, state.to_string()).expect("state");
+    let output = own.run(&["--context", "minikube"]);
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
         both(&output).contains(&format!(
-            "--registry {other}: the step kind-cluster of tenir is done with the registry {named}; tenir onboard down takes the cluster down, to make it with another"
+            "--context minikube: Tenir is installed on tenir through the context {CONTEXT}; tenir onboard down removes it, to install it through another"
         )),
         "{}",
         both(&output)
     );
-    assert_eq!(kind.host.state()["chosen"]["registry"], named.as_str());
+    assert_eq!(own.host.state()["chosen"]["context"], CONTEXT);
 }
 
 const BY_HAND: &str = include_str!("../../../docs/guides/onboarding-by-hand.md");
@@ -1267,19 +941,6 @@ fn by_hand_charter(init: &str, login: &str) -> String {
         "# What each team's",
         &allocations,
     )
-}
-
-/// Step 5 of onboarding by hand, for a self-hosted runner on kind: the job on
-/// the record's runner, and `verify`'s container on Docker's host network.
-fn by_hand_workflow(init: &str, label: &str) -> String {
-    let verify =
-        "docker run --rm \"${record[@]}\" \\\n                -v \"${HOME}/.docker/config.json";
-    assert!(init.contains(verify));
-    init.replace(
-        "    runs-on: ubuntu-latest\n",
-        &format!("    runs-on: [self-hosted, {label}]\n"),
-    )
-    .replace(verify, &verify.replace("--rm ", "--rm --network host "))
 }
 
 /// GitHub's stand-in that takes the record's writes.
@@ -1347,34 +1008,20 @@ fn bodies(requests: &[wiremock::Request], verb: &str, at: &str) -> Vec<Value> {
 #[tokio::test]
 async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
     let github = github_taking_the_record().await;
-    let cluster = kind_cluster_ready(true).await;
+    let cluster = cluster_stand_in().await;
     let registry = registry().await;
     let port = registry.address().port();
-    let host = KindMachine::new(&cluster, port);
+    let host = Host::new(&cluster);
     let api = github.uri();
-    // The cluster's side is done, as a run with the person's word leaves it.
-    for made in ["registry", "cluster", "connected"] {
-        std::fs::write(host.machine.path("made").join(made), "").expect("made");
-    }
-    let config = json!({
-        "apiVersion": "v1", "kind": "Config",
-        "clusters": [{ "name": "kind-tenir", "cluster": { "server": cluster.uri() } }],
-        "contexts": [{ "name": "kind-tenir", "context": { "cluster": "kind-tenir", "user": "kind-tenir" } }],
-        "users": [{ "name": "kind-tenir", "user": { "token": "the-person-s-own" } }],
-        "current-context": "kind-tenir",
-    });
-    std::fs::write(&host.kubeconfig, config.to_string()).expect("kubeconfig");
+    // Preflight read the person's cluster through their context.
     let at = json!({ "at": "2026-11-28T00:00:00Z" });
     let state = json!({
         "version": 1, "cluster": "tenir",
-        "chosen": { "owner": "alice", "repository": "tenir-record", "team": "growth" },
-        "done": { "owner": at, "repository": at, "cluster": at, "team": at, "kind-cluster": at },
-        "kind": {
-            "kind": "kind", "kindVersion": "v0.33.0", "nodeImage": NODE_IMAGE, "context": "kind-tenir",
-            "network": "tenir", "registryPath": format!("localhost:{port}/tenir"),
-            "registry": { "name": "tenir-registry", "port": port, "started": true },
+        "chosen": {
+            "owner": "alice", "repository": "tenir-record", "team": "growth",
+            "context": CONTEXT, "registry": format!("localhost:{port}/tenir"),
         },
-        "agreed": { "cluster": "2026-11-28T00:00:00Z" },
+        "done": { "owner": at, "repository": at, "cluster": at, "team": at, "preflight": at },
     });
     std::fs::create_dir_all(host.machine.path("tenir/onboard")).expect("onboard");
     std::fs::write(
@@ -1444,7 +1091,8 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
         [json!({ "sha": "c0ffee0c0ffee0c0ffee", "force": false })]
     );
 
-    // By hand: tenir init from the same report, then the quickstart's edits.
+    // By hand: tenir init from the same report, then the quickstart's edit
+    // of the charter. The gate's workflow is init's: it runs on GitHub's runners.
     let report = host.machine.path("tenir/onboard/tenir/preflight.json");
     let by_hand = host.machine.path("by-hand");
     let output = Command::new(env!("CARGO_BIN_EXE_tenir"))
@@ -1477,7 +1125,6 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
         let init = std::fs::read_to_string(by_hand.join(path)).expect("init's file");
         let content = match path {
             "charter/tenir.yaml" => by_hand_charter(&init, "alice"),
-            ".github/workflows/tenir-verify.yml" => by_hand_workflow(&init, "tenir-tenir"),
             _ => init,
         };
         expected.push((path.to_owned(), content));
@@ -1502,6 +1149,18 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
         "{charter}"
     );
     assert!(charter.contains("bot: tenir-alice[bot]"));
+    let workflow = &committed
+        .iter()
+        .find(|(p, _)| p == ".github/workflows/tenir-verify.yml")
+        .expect("workflow")
+        .1;
+    assert!(
+        workflow.contains("    runs-on: ubuntu-latest\n"),
+        "{workflow}"
+    );
+    assert!(!workflow.contains("self-hosted"), "{workflow}");
+    // Preflight read the cluster through the context named, not the current one.
+    only_reads(&cluster, "the cluster").await;
     assert_eq!(
         mode(&host.machine.path("tenir/onboard/tenir")),
         0o700,
@@ -1511,7 +1170,7 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
     let state = host.state();
     assert_eq!(
         state["record"],
-        json!({ "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee0c0ffee0c0ffee", "runnerLabel": "tenir-tenir" })
+        json!({ "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee0c0ffee0c0ffee" })
     );
     assert!(state["agreed"]["github"].is_string());
     assert_eq!(
@@ -1679,14 +1338,12 @@ fn state_after_the_record() -> Value {
     let at = json!({ "at": "2026-11-28T00:00:00Z" });
     json!({
         "version": 1, "cluster": "tenir",
-        "chosen": { "owner": "alice", "repository": "tenir-record", "team": "growth" },
-        "done": { "owner": at, "repository": at, "cluster": at, "team": at, "kind-cluster": at, "record": at },
-        "kind": {
-            "kind": "kind", "kindVersion": "v0.33.0", "nodeImage": NODE_IMAGE, "context": "kind-tenir",
-            "network": "tenir", "registryPath": "localhost:5002/tenir",
-            "registry": { "name": "tenir-registry", "port": 5002, "started": true },
+        "chosen": {
+            "owner": "alice", "repository": "tenir-record", "team": "growth",
+            "context": CONTEXT, "registry": "localhost:5002/tenir",
         },
-        "record": { "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee", "runnerLabel": "tenir-tenir" },
+        "done": { "owner": at, "repository": at, "cluster": at, "team": at, "preflight": at, "record": at },
+        "record": { "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee" },
         "agreed": { "cluster": "2026-11-28T00:00:00Z", "github": "2026-11-28T00:00:00Z" },
     })
 }
@@ -1742,7 +1399,6 @@ impl Clicks {
             .env("PATH", machine.path("bin"))
             .env("HOME", machine.path("home"))
             .env("TENIR_HOME", machine.path("tenir"))
-            .env("TENIR_KIND_RELEASES", "http://127.0.0.1:9")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2162,20 +1818,16 @@ async fn four_clicks_make_and_install_both_apps_with_nothing_copied() {
     }
 }
 
-/// The registration token the stand-in of GitHub gives, to look for.
-const REGISTRATION: &str = "AABF3JGZDX3P5PMEXLND6TS6FCWO6";
-
-/// What the stand-in of GitHub gets wrong for the runner and the gate.
+/// What the stand-in of GitHub gets wrong, or lacks, for the gate.
 #[derive(Clone, Copy, Default)]
 struct GateWrong {
-    /// The record repository is public.
-    public: bool,
+    /// The owner's plan allows no ruleset on a private repository, as
+    /// GitHub Free's on a personal account.
+    no_rulesets: bool,
     /// The check `tenir/verify` comes from another app.
     other_app: bool,
     /// The gate's workflow run fails before it posts the check.
     run_failed: bool,
-    /// GitHub refuses to remove the runner.
-    removal_refused: bool,
     /// The record holds the gate's variables already.
     variables_set: bool,
 }
@@ -2200,38 +1852,25 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
             repo.to_owned(),
             answer(
                 200,
-                json!({ "id": 99, "private": !wrong.public, "default_branch": "main" }),
+                json!({ "id": 99, "private": true, "default_branch": "main" }),
             ),
         ),
         (
             "GET",
             format!("{repo}/rules/branches/main"),
-            answer(200, json!([])),
+            if wrong.no_rulesets {
+                answer(
+                    403,
+                    json!({ "message": "Upgrade to GitHub Pro or make this repository public to enable this feature." }),
+                )
+            } else {
+                answer(200, json!([]))
+            },
         ),
         (
             "GET",
             "/users/alice".to_owned(),
             answer(200, json!({ "login": "alice", "id": 7, "type": "User" })),
-        ),
-        (
-            "POST",
-            format!("{repo}/actions/runners/registration-token"),
-            answer(
-                201,
-                json!({ "token": REGISTRATION, "expires_at": "2026-11-28T01:00:00Z" }),
-            ),
-        ),
-        (
-            "DELETE",
-            format!("{repo}/actions/runners/42"),
-            if wrong.removal_refused {
-                answer(
-                    403,
-                    json!({ "message": "Must have admin rights to Repository." }),
-                )
-            } else {
-                ResponseTemplate::new(204)
-            },
         ),
         (
             "POST",
@@ -2278,6 +1917,11 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
         (
             "GET",
             format!("{repo}/environments/tenir-verify/secrets/TENIR_VERIFY_PRIVATE_KEY"),
+            answer(200, json!({ "name": "TENIR_VERIFY_PRIVATE_KEY" })),
+        ),
+        (
+            "GET",
+            format!("{repo}/actions/secrets/TENIR_VERIFY_PRIVATE_KEY"),
             answer(200, json!({ "name": "TENIR_VERIFY_PRIVATE_KEY" })),
         ),
         (
@@ -2364,28 +2008,14 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
             .mount(&server)
             .await;
     }
-    // No runner at first; online once it is started.
-    Mock::given(method("GET"))
-        .and(path(format!("{repo}/actions/runners")))
-        .respond_with(answer(200, json!({ "total_count": 0, "runners": [] })))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("{repo}/actions/runners")))
-        .respond_with(answer(
-            200,
-            json!({ "total_count": 1, "runners": [{ "id": 42, "name": "tenir-tenir-runner", "status": "online", "labels": [{ "name": "self-hosted" }, { "name": "tenir-tenir" }] }] }),
-        ))
-        .mount(&server)
-        .await;
     server
 }
 
-/// A machine after the four clicks: the cluster's side done, the record
-/// made, both apps made and installed, their keys in their files.
+/// A machine after the four clicks: preflight done on the person's
+/// cluster, the record made, both apps made and installed, their keys in
+/// their files.
 struct Gate {
-    host: KindMachine,
+    host: Host,
     github: MockServer,
     _cluster: MockServer,
     _registry: MockServer,
@@ -2396,13 +2026,10 @@ struct Gate {
 impl Gate {
     async fn new(wrong: GateWrong) -> Self {
         let github = github_for_the_gate(wrong).await;
-        let cluster = kind_cluster_ready(true).await;
+        let cluster = cluster_stand_in().await;
         let registry = registry().await;
         let port = registry.address().port();
-        let host = KindMachine::new(&cluster, port);
-        for made in ["registry", "cluster", "connected"] {
-            std::fs::write(host.machine.path("made").join(made), "").expect("made");
-        }
+        let host = Host::new(&cluster);
         let keys = host.machine.path("tenir/onboard/tenir");
         std::fs::create_dir_all(&keys).expect("keys' folder");
         std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -2416,9 +2043,12 @@ impl Gate {
         let at = json!({ "at": "2026-11-28T00:00:00Z" });
         let state = json!({
             "version": 1, "cluster": "tenir",
-            "chosen": { "owner": "alice", "repository": "tenir-record", "team": "growth" },
+            "chosen": {
+                "owner": "alice", "repository": "tenir-record", "team": "growth",
+                "context": CONTEXT, "registry": format!("localhost:{port}/tenir"),
+            },
             "done": {
-                "owner": at, "repository": at, "cluster": at, "team": at, "kind-cluster": at,
+                "owner": at, "repository": at, "cluster": at, "team": at, "preflight": at,
                 "record": at, "verify-app": at, "verify-install": at, "tenir-app": at, "tenir-install": at,
             },
             "apps": {
@@ -2431,12 +2061,7 @@ impl Gate {
                     "installationId": 186_604_298, "keyFile": key_file("tenir-alice", &test_key()),
                 },
             },
-            "kind": {
-                "kind": "kind", "kindVersion": "v0.33.0", "nodeImage": NODE_IMAGE, "context": "kind-tenir",
-                "network": "tenir", "registryPath": format!("localhost:{port}/tenir"),
-                "registry": { "name": "tenir-registry", "port": port, "started": true },
-            },
-            "record": { "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee", "runnerLabel": "tenir-tenir" },
+            "record": { "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee" },
             "agreed": { "cluster": "2026-11-28T00:00:00Z", "github": "2026-11-28T00:00:00Z" },
         });
         std::fs::write(
@@ -2460,10 +2085,6 @@ impl Gate {
             .tenir(&["onboard", "--json", "--until", "gate", "--api", &self.api])
     }
 
-    fn work(&self) -> PathBuf {
-        self.host.machine.path("tenir/onboard/tenir/runner")
-    }
-
     async fn requests(&self) -> Vec<wiremock::Request> {
         self.github.received_requests().await.expect("recorded")
     }
@@ -2474,9 +2095,8 @@ fn mode(path: &Path) -> u32 {
 }
 
 #[tokio::test]
-async fn the_runner_and_the_gate_are_what_the_spike_and_the_gate_guide_make_by_hand() {
+async fn the_gate_is_what_the_gate_guide_makes_by_hand_on_github_s_runners() {
     use base64::Engine as _;
-    use sha2::Digest as _;
     let gate = Gate::new(GateWrong::default()).await;
     let output = gate.run();
     let ran = parsed(&output);
@@ -2486,81 +2106,8 @@ async fn the_runner_and_the_gate_are_what_the_spike_and_the_gate_guide_make_by_h
         "{ran:#}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(ids(&ran["done"]), ["runner", "gate"], "{ran:#}");
+    assert_eq!(ids(&ran["done"]), ["gate"], "{ran:#}");
 
-    // The runner's image: GitHub's, and a gh checked by its sum, built once,
-    // labelled with the sum of the file it was built from.
-    let made = gate.host.machine.path("made");
-    let dockerfile = std::fs::read_to_string(made.join("dockerfile")).expect("built");
-    assert!(
-        dockerfile.starts_with(
-            "FROM ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300\nUSER root\n"
-        ),
-        "{dockerfile}"
-    );
-    for sum in [
-        "amd64) sum=79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f",
-        "arm64) sum=b1278c75107423d818f1937fd92cafc9e5e9b606631568f68d7fb816f5885a02",
-        "sha256sum -c -",
-        "releases/download/v2.105.0/gh_2.105.0_linux_${arch}.tar.gz",
-    ] {
-        assert!(dockerfile.contains(sum), "{sum} in {dockerfile}");
-    }
-    let built_from: String = sha2::Sha256::digest(dockerfile.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let work = gate.work().display().to_string();
-    let docker: Vec<String> = gate
-        .host
-        .machine
-        .log("docker")
-        .into_iter()
-        .filter(|l| {
-            ["image ", " build ", " run ", " rm "]
-                .iter()
-                .any(|word| l.contains(word))
-        })
-        .collect();
-    assert_eq!(docker.len(), 4, "{docker:#?}");
-    let context = "--context rancher-desktop";
-    assert_eq!(
-        docker[0],
-        format!("{context} image inspect --format {{{{json .Config.Labels}}}} {RUNNER_IMAGE}")
-    );
-    assert_eq!(
-        docker[1],
-        format!(
-            "{context} build --tag {RUNNER_IMAGE} --label dev.tenir.onboard.dockerfile={built_from} -"
-        )
-    );
-    assert_eq!(
-        docker[2],
-        format!(
-            "{context} run --rm --volume /var/run/docker.sock:/var/run/docker.sock --entrypoint stat {RUNNER_IMAGE} -c %g /var/run/docker.sock"
-        )
-    );
-    // The runner's container: kind's network, Docker's socket and its group,
-    // the work folder at the same path, registered to the record alone.
-    let start = format!(
-        "{context} run -d --name tenir-tenir-runner --restart=unless-stopped --label dev.tenir.onboard.cluster=tenir --network tenir --volume /var/run/docker.sock:/var/run/docker.sock --group-add 102 --volume {work}:{work} --entrypoint sh {RUNNER_IMAGE} -c set -eu; cd /home/runner; printf 'HOME=%s\\n' '{work}/home' > .env; if [ ! -f .runner ]; then token=$(cat '{work}/.registration'); rm -f '{work}/.registration'; ./config.sh --unattended --replace --disableupdate --url 'https://github.com/alice/tenir-record' --token \"$token\" --name 'tenir-tenir-runner' --labels 'tenir-tenir' --work '{work}/_work'; fi; exec ./run.sh"
-    );
-    assert_eq!(docker[3], start);
-
-    // The token, through a file of the person's alone, and nowhere else.
-    for dir in [
-        gate.work(),
-        gate.work().join("home"),
-        gate.work().join("_work"),
-    ] {
-        assert_eq!(mode(&dir), 0o700, "{}", dir.display());
-    }
-    let token = gate.work().join(".registration");
-    assert_eq!(mode(&token), 0o600);
-    assert_eq!(
-        std::fs::read_to_string(&token).expect("token"),
-        REGISTRATION
-    );
     let state_text =
         std::fs::read_to_string(gate.host.machine.path("tenir/onboard/tenir.json")).expect("state");
     for (what, text) in [
@@ -2569,11 +2116,17 @@ async fn the_runner_and_the_gate_are_what_the_spike_and_the_gate_guide_make_by_h
             "standard error",
             String::from_utf8_lossy(&output.stderr).into_owned(),
         ),
-        ("docker's arguments", docker.join("\n")),
         ("the state", state_text.clone()),
     ] {
-        assert!(!text.contains(REGISTRATION), "the token in {what}: {text}");
         assert!(!text.contains("BEGIN"), "a key in {what}: {text}");
+    }
+    // No runner, no container, no image: the workflow runs on GitHub's runners.
+    for line in gate.host.machine.log("docker") {
+        assert!(
+            line.ends_with("context ls --format {{json .}}")
+                || line.ends_with("info --format {{json .}}"),
+            "docker {line}"
+        );
     }
 
     // The gate guide's steps 2, 3, 6 and 7.
@@ -2681,67 +2234,15 @@ async fn the_runner_and_the_gate_are_what_the_spike_and_the_gate_guide_make_by_h
     );
 
     let state = gate.host.state();
-    assert_eq!(
-        state["runner"],
-        json!({ "name": "tenir-tenir-runner", "label": "tenir-tenir", "id": 42, "work": work })
-    );
+    assert!(state.get("runner").is_none(), "{state:#}");
     assert_eq!(
         state["gate"],
         json!({ "ruleset": 77, "checkedWith": 3, "imageRepository": "ghcr.io/tenir-dev/tenir" })
     );
     assert_eq!(
-        state["done"]["runner"]["note"],
-        "tenir-tenir-runner, runner 42 with the label tenir-tenir, online on alice/tenir-record"
-    );
-    assert_eq!(
         state["done"]["gate"]["note"],
         "ruleset tenir-gate 77; the check tenir/verify on pull request 3 came from tenir-verify-alice and passed"
     );
-}
-
-#[tokio::test]
-async fn a_public_record_gets_no_runner() {
-    let gate = Gate::new(GateWrong {
-        public: true,
-        ..GateWrong::default()
-    })
-    .await;
-    let output = gate.run();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(
-        stderr.contains(
-            "alice/tenir-record is public: on kind, the gate's runner holds Docker's socket"
-        ),
-        "{stderr}"
-    );
-    let docker = gate.host.machine.log("docker");
-    assert_eq!(lines_with(&docker, "build"), 0, "{docker:#?}");
-    assert_eq!(lines_with(&docker, "run "), 0, "{docker:#?}");
-    let requests = gate.requests().await;
-    assert!(
-        !requests.iter().any(|r| r.method.as_str() != "GET"),
-        "GitHub saw a change"
-    );
-    assert!(gate.host.state()["done"].get("runner").is_none());
-}
-
-#[tokio::test]
-async fn a_container_of_the_runner_s_name_that_onboarding_did_not_make_is_left_alone() {
-    let gate = Gate::new(GateWrong::default()).await;
-    std::fs::write(gate.host.machine.path("made/foreign-runner"), "").expect("foreign");
-    let output = gate.run();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(
-        stderr.contains(
-            "a container named tenir-tenir-runner is in Docker, and tenir onboard did not make it for tenir"
-        ),
-        "{stderr}"
-    );
-    let docker = gate.host.machine.log("docker");
-    assert_eq!(lines_with(&docker, "rm "), 0, "{docker:#?}");
-    assert_eq!(lines_with(&docker, "run "), 0, "{docker:#?}");
 }
 
 #[tokio::test]
@@ -2776,162 +2277,6 @@ async fn a_check_from_another_app_is_refused_and_the_pull_request_closed() {
 }
 
 #[tokio::test]
-async fn down_removes_the_runner_from_the_record_and_docker_before_the_cluster() {
-    let gate = Gate::new(GateWrong::default()).await;
-    let output = gate.run();
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
-    let output = gate.host.tenir(&["onboard", "down", "--api", &gate.api]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(
-        stdout(&output).contains(
-            "tenir onboard down asks first: Delete the gate's runner tenir-tenir-runner, from Docker and from alice/tenir-record, the kind cluster tenir, and the registry tenir-registry with the images in it? Nothing was deleted."
-        ),
-        "{}",
-        stdout(&output)
-    );
-    let output = gate
-        .host
-        .tenir(&["onboard", "down", "--yes", "--api", &gate.api]);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        stdout(&output).starts_with(
-            "Deleted the gate's runner tenir-tenir-runner, the kind cluster tenir, the registry tenir-registry, the network tenir."
-        ),
-        "{}",
-        stdout(&output)
-    );
-    let requests = gate.requests().await;
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|r| r.method.as_str() == "DELETE"
-                && r.url.path() == "/repos/alice/tenir-record/actions/runners/42")
-            .count(),
-        1
-    );
-    assert!(gate.host.made("runner-removed") && gate.host.made("runner-first"));
-    let state = gate.host.state();
-    assert!(state.get("runner").is_none() && state["done"].get("runner").is_none());
-    assert!(state["done"]["gate"]["at"].is_string(), "the gate stays");
-}
-
-#[tokio::test]
-async fn down_says_how_to_remove_a_runner_that_github_would_not_remove_and_exits_with_1() {
-    let gate = Gate::new(GateWrong {
-        removal_refused: true,
-        ..GateWrong::default()
-    })
-    .await;
-    let output = gate.run();
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
-    let output = gate
-        .host
-        .tenir(&["onboard", "down", "--yes", "--api", &gate.api]);
-    let text = stdout(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(
-        text.contains(
-            "The runner tenir-tenir-runner is still listed on alice/tenir-record, offline, since GitHub could not be asked to remove it"
-        ) && text.contains("remove it on the repository's Settings, Actions, Runners page."),
-        "{text}"
-    );
-    assert!(
-        gate.host.made("runner-removed"),
-        "its container goes all the same"
-    );
-}
-
-/// The requests GitHub's stand-in received from `at` on, as method and path.
-async fn requests_from(gate: &Gate, at: usize) -> Vec<(String, String)> {
-    gate.requests().await[at..]
-        .iter()
-        .map(|r| (r.method.to_string(), r.url.path().to_owned()))
-        .collect()
-}
-
-#[tokio::test]
-async fn down_waits_for_the_job_a_busy_runner_runs_then_removes_it() {
-    let gate = Gate::new(GateWrong::default()).await;
-    let output = gate.run();
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
-    // The gate's job on a merge runs on the runner when down is asked.
-    Mock::given(method("GET"))
-        .and(path("/repos/alice/tenir-record/actions/runners"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "total_count": 1,
-            "runners": [{ "id": 42, "name": "tenir-tenir-runner", "status": "online", "busy": true }],
-        })))
-        .with_priority(1)
-        .up_to_n_times(1)
-        .mount(&gate.github)
-        .await;
-    let before = gate.requests().await.len();
-    let output = gate
-        .host
-        .tenir(&["onboard", "down", "--yes", "--api", &gate.api]);
-    let text = both(&output);
-    assert_eq!(output.status.code(), Some(0), "{text}");
-    assert!(
-        text.contains(
-            "The gate's runner tenir-tenir-runner is running a job on alice/tenir-record: waiting up to 10 minutes for it to end before removing the runner."
-        ),
-        "{text}"
-    );
-    assert!(
-        stdout(&output).contains("Deleted the gate's runner tenir-tenir-runner"),
-        "{text}"
-    );
-    let runners = "/repos/alice/tenir-record/actions/runners";
-    assert_eq!(
-        requests_from(&gate, before).await,
-        [
-            ("GET".to_owned(), runners.to_owned()),
-            ("GET".to_owned(), runners.to_owned()),
-            ("DELETE".to_owned(), format!("{runners}/42")),
-        ],
-        "read busy, read again once its job ended, then removed"
-    );
-    assert!(gate.host.made("runner-removed"));
-}
-
-#[tokio::test]
-async fn down_removes_a_runner_that_github_refused_once_for_the_job_it_ran() {
-    let gate = Gate::new(GateWrong::default()).await;
-    let output = gate.run();
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
-    // A job starts between the wait and the removal.
-    Mock::given(method("DELETE"))
-        .and(path("/repos/alice/tenir-record/actions/runners/42"))
-        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
-            "message": "Runner tenir-tenir-runner is currently running a job and cannot be deleted",
-        })))
-        .with_priority(1)
-        .up_to_n_times(1)
-        .mount(&gate.github)
-        .await;
-    let before = gate.requests().await.len();
-    let output = gate
-        .host
-        .tenir(&["onboard", "down", "--yes", "--api", &gate.api]);
-    let text = both(&output);
-    assert_eq!(output.status.code(), Some(0), "{text}");
-    assert!(!text.contains("still listed"), "{text}");
-    let removals = requests_from(&gate, before)
-        .await
-        .into_iter()
-        .filter(|(verb, at)| verb == "DELETE" && at.ends_with("/actions/runners/42"))
-        .count();
-    assert_eq!(removals, 2, "asked again once refused");
-    let state = gate.host.state();
-    assert!(state.get("runner").is_none(), "{state:#}");
-}
-
-#[tokio::test]
 async fn a_gate_run_that_fails_before_its_check_is_named_at_once() {
     let gate = Gate::new(GateWrong {
         run_failed: true,
@@ -2958,26 +2303,77 @@ async fn a_gate_run_that_fails_before_its_check_is_named_at_once() {
 }
 
 #[tokio::test]
-async fn a_runner_image_built_from_another_file_is_built_again() {
-    let gate = Gate::new(GateWrong::default()).await;
-    // An image of the runner's name, from another build file.
-    std::fs::write(
-        gate.host.machine.path("made/image"),
-        "{\"dev.tenir.onboard.dockerfile\":\"0000\"}\n",
-    )
-    .expect("image");
+async fn where_the_plan_allows_no_ruleset_the_gate_is_set_up_and_the_keeper_enforces_it() {
+    let gate = Gate::new(GateWrong {
+        no_rulesets: true,
+        ..GateWrong::default()
+    })
+    .await;
     let output = gate.run();
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
+    assert_eq!(ids(&ran["done"]), ["gate"], "{ran:#}");
+    let requests = gate.requests().await;
+    let repo = "/repos/alice/tenir-record";
+    assert!(
+        bodies(&requests, "POST", &format!("{repo}/rulesets")).is_empty(),
+        "no ruleset is asked for"
     );
-    let docker = gate.host.machine.log("docker");
-    assert_eq!(lines_with(&docker, " image inspect "), 1, "{docker:#?}");
-    assert_eq!(lines_with(&docker, " build --tag "), 1, "{docker:#?}");
-    let labels = std::fs::read_to_string(gate.host.machine.path("made/image")).expect("built");
-    assert!(!labels.contains("\"0000\""), "{labels}");
+    // No environment either, which the plan allows none of: the gate's key
+    // is the repository's secret, sealed by gh from its file.
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.path().contains("/environments/")),
+        "no environment is asked for"
+    );
+    assert_eq!(
+        gate.host.machine.log("gh").last().map(String::as_str),
+        Some("secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record")
+    );
+    assert_eq!(
+        std::fs::read_to_string(gate.host.machine.path("gh-secret")).expect("sealed by gh"),
+        gate.verify_key,
+        "the gate's app's key, from its file"
+    );
+    // The rest of the gate is set up, and checked on GitHub's runners.
+    assert_eq!(
+        bodies(&requests, "POST", &format!("{repo}/actions/variables")).len(),
+        3
+    );
+    assert_eq!(
+        bodies(&requests, "PATCH", &format!("{repo}/pulls/3")),
+        [json!({ "state": "closed" })]
+    );
+    let state = gate.host.state();
+    assert_eq!(
+        state["gate"],
+        json!({ "checkedWith": 3, "imageRepository": "ghcr.io/tenir-dev/tenir" }),
+        "{state:#}"
+    );
+    let note = state["done"]["gate"]["note"].as_str().expect("note");
+    assert!(note.contains("the keeper enforces the gate"), "{note}");
+    // The person is told, in the step's note that status gives.
+    let status = gate
+        .host
+        .tenir(&["onboard", "status", "--json", "--api", &gate.api]);
+    let report = parsed(&status);
+    let gate_step = report["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["id"] == "gate")
+        .expect("gate");
+    assert!(
+        gate_step["note"].as_str().is_some_and(|n| n.starts_with(
+            "no environment and no ruleset, which alice's plan allows none of on a private repository: the keeper enforces the gate; "
+        )),
+        "{gate_step:#}"
+    );
+    let said = format!("{}{}", both(&output), stdout(&status));
+    for paid in ["GitHub Pro", "GitHub Team", "upgrade"] {
+        assert!(!said.contains(paid), "{paid}: {said}");
+    }
 }
 
 // From the sample task to "kept": a stand-in of the record on GitHub whose
@@ -3840,7 +3236,7 @@ impl wiremock::Respond for Keeper {
 /// A machine whose onboarding is done up to the sample task, with the
 /// person signed in, and the stand-in record.
 struct Sample {
-    host: KindMachine,
+    host: Host,
     world: std::sync::Arc<std::sync::Mutex<World>>,
     _github: MockServer,
     _cluster: MockServer,
@@ -3858,9 +3254,9 @@ impl Sample {
         .respond_with(Keeper(world.clone()))
         .mount(&github)
         .await;
-        let cluster = kind_cluster_ready(true).await;
+        let cluster = cluster_stand_in().await;
         let registry = registry().await;
-        let host = KindMachine::new(&cluster, registry.address().port());
+        let host = Host::new(&cluster);
         let keys = host.machine.path("tenir/onboard/lab");
         std::fs::create_dir_all(&keys).expect("keys' folder");
         let secret_file = keys.join("tenir-alice.client-secret");
@@ -3874,13 +3270,12 @@ impl Sample {
             "repository",
             "cluster",
             "team",
-            "kind-cluster",
+            "preflight",
             "record",
             "verify-app",
             "verify-install",
             "tenir-app",
             "tenir-install",
-            "runner",
             "gate",
             "images",
             "install",
@@ -3890,18 +3285,16 @@ impl Sample {
         }
         let state = json!({
             "version": 1, "cluster": "lab",
-            "chosen": { "owner": "alice", "repository": "tenir-record", "team": "growth" },
+            "chosen": {
+                "owner": "alice", "repository": "tenir-record", "team": "growth",
+                "context": CONTEXT, "registry": "localhost:5002/lab",
+            },
             "done": done,
             "apps": {
                 "verify": { "id": VERIFY_APP, "slug": "tenir-verify-alice", "clientId": "Iv23liVerify", "installationId": 186_604_145, "keyFile": "/nowhere/verify.pem" },
                 "tenir": { "id": 5_957_378, "slug": "tenir-alice", "clientId": "Iv23liTenir", "installationId": 186_604_298, "keyFile": "/nowhere/tenir.pem", "clientSecretFile": secret_file.display().to_string() },
             },
-            "kind": {
-                "kind": "kind", "kindVersion": "v0.33.0", "nodeImage": NODE_IMAGE, "context": "kind-lab",
-                "network": "lab", "registryPath": "localhost:5002/lab",
-                "registry": { "name": "lab-registry", "port": 5002, "started": true },
-            },
-            "record": { "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee", "runnerLabel": "tenir-lab" },
+            "record": { "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee" },
             "agreed": { "cluster": "2026-11-20T00:00:00Z", "github": "2026-11-20T00:00:00Z" },
         });
         std::fs::create_dir_all(host.machine.path("tenir/onboard")).expect("onboard's folder");
@@ -4300,35 +3693,6 @@ async fn no_error_a_run_prints_holds_a_key_a_token_or_a_client_secret() {
     assert_eq!(output.status.code(), Some(1), "{printed}");
     assert!(printed.contains("its scenarios failed at"), "{printed}");
     planted.hidden_in(&printed);
-
-    // The runner's registration token, which GitHub gave earlier in the same
-    // run, in a later answer that the run prints.
-    let gate = Gate::new(GateWrong {
-        run_failed: true,
-        ..GateWrong::default()
-    })
-    .await;
-    Mock::given(method("GET"))
-        .and(path("/repos/alice/tenir-record/actions/runs"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "total_count": 1,
-            "workflow_runs": [{
-                "path": ".github/workflows/tenir-verify.yml", "created_at": "2026-11-28T10:00:02Z",
-                "status": "completed", "conclusion": "failure",
-                "html_url": format!("https://github.com/alice/tenir-record/actions/runs/2#{REGISTRATION}"),
-            }],
-        })))
-        .with_priority(1)
-        .mount(&gate.github)
-        .await;
-    let output = gate.run();
-    let printed = both(&output);
-    assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(!printed.contains(REGISTRATION), "{printed}");
-    assert!(
-        printed.contains("actions/runs/2#[REDACTED_SECRET:registration-token]"),
-        "{printed}"
-    );
 }
 
 #[tokio::test]
@@ -4788,7 +4152,7 @@ impl Images {
             for step in ["images", "install", "context"] {
                 done.remove(step);
             }
-            state["kind"]["registryPath"] = json!(at);
+            state["chosen"]["registry"] = json!(at);
             state["chosen"]["imageRepository"] = json!(repository);
         });
         Self {
@@ -4859,9 +4223,10 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
     let (name, tag) = at.rsplit_once(':').expect("Tenir's own image by its tag");
     looked_up.insert(format!("/v2/{name}/manifests/{tag}"));
     let requests = images.target.received_requests().await.expect("recorded");
+    // Discovery's pull as anyone, of the probe image, aside.
     let asked: std::collections::BTreeSet<String> = requests
         .iter()
-        .filter(|r| r.method.as_str() == "HEAD")
+        .filter(|r| r.method.as_str() == "HEAD" && !r.url.path().contains("/tenir-probe/"))
         .map(|r| r.url.path().to_owned())
         .collect();
     assert!(wanted.len() > 1, "{wanted:?}");
@@ -5091,7 +4456,9 @@ async fn the_images_wait_for_the_gate_to_be_told_the_cluster_s_image_repository(
     assert_eq!(state["gate"]["imageRepository"], "ghcr.io/acme/tenir");
     let requests = images.target.received_requests().await.expect("recorded");
     assert!(
-        requests.iter().all(|r| r.method.as_str() != "HEAD"),
+        requests
+            .iter()
+            .all(|r| r.method.as_str() != "HEAD" || r.url.path().contains("/tenir-probe/")),
         "no image is copied before the gate is told"
     );
 }
@@ -5232,11 +4599,10 @@ async fn the_step_install_applies_tenir_with_the_keeper_s_real_secrets_and_keeps
     let mut state: Value =
         serde_json::from_str(&std::fs::read_to_string(&state_file).expect("the state"))
             .expect("JSON");
-    let registry = state["kind"]["registryPath"]
+    let registry = state["chosen"]["registry"]
         .as_str()
         .expect("registry")
         .to_owned();
-    let port = state["kind"]["registry"]["port"].as_u64().expect("port");
     let image = format!("{registry}/tenir@sha256:{}", "5".repeat(64));
     // The release's images are in the cluster's registry.
     state["done"]["images"] = json!({ "at": "2026-11-28T00:00:00Z" });
@@ -5250,10 +4616,6 @@ async fn the_step_install_applies_tenir_with_the_keeper_s_real_secrets_and_keeps
             "tenir",
             "--repository",
             "https://github.com/alice/tenir-record.git",
-            "--kind-cluster",
-            "tenir",
-            "--registry-endpoint",
-            &format!("localhost:{port}=http://kind-registry:5000"),
             "--image",
             &image,
         ],
@@ -5264,8 +4626,6 @@ async fn the_step_install_applies_tenir_with_the_keeper_s_real_secrets_and_keeps
     let objects: Vec<Value> = objects.into_iter().filter(Value::is_object).collect();
     let holds = Holds::default();
     holding_the_install(&gate._cluster, &holds, &objects).await;
-    // The kubeconfig that kind wrote when it made the cluster.
-    gate.host.machine.kubeconfig(&gate._cluster);
 
     let output = gate.host.tenir(&[
         "onboard", "--json", "--until", "install", "--api", &gate.api,
@@ -5340,7 +4700,7 @@ async fn the_step_install_applies_tenir_with_the_keeper_s_real_secrets_and_keeps
     assert!(state["done"].get("install").is_some(), "{state:#}");
     assert_eq!(
         state["keeper"],
-        json!({ "context": "kind-tenir", "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 })
+        json!({ "context": CONTEXT, "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 })
     );
     // The key is in no output and not in the state.
     let pem_line = key.lines().nth(1).expect("a line of the key");
@@ -5360,7 +4720,7 @@ async fn a_new_shell_reaches_the_keeper_s_service_through_a_port_forward_of_its_
         &context,
         json!({
             "record": "alice/tenir-record",
-            "keeper": { "context": "kind-lab", "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 },
+            "keeper": { "context": "k3s-lab", "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 },
         })
         .to_string(),
     )
@@ -5373,8 +4733,8 @@ async fn a_new_shell_reaches_the_keeper_s_service_through_a_port_forward_of_its_
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
         error.contains(
-            "a port-forward to the keeper, the Service tenir-system/tenir-keeper of the context kind-lab, port 8080"
-        ) && error.contains("kind-lab"),
+            "a port-forward to the keeper, the Service tenir-system/tenir-keeper of the context k3s-lab, port 8080"
+        ) && error.contains("k3s-lab"),
         "{error}"
     );
     // --keeper still comes first, and needs no forward.
@@ -5452,11 +4812,31 @@ async fn a_branch_of_the_declaration_s_name_from_no_pull_request_is_left_and_nam
     );
 }
 
+/// The cluster's answer to a DELETE: done, or not there for the paths in
+/// `missing`.
+async fn deleting(cluster: &MockServer, missing: &[&str]) {
+    for at in missing {
+        Mock::given(method("DELETE"))
+            .and(path(*at))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+                "reason": "NotFound", "code": 404, "message": format!("{at} not found"),
+            })))
+            .mount(cluster)
+            .await;
+    }
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success",
+        })))
+        .mount(cluster)
+        .await;
+}
+
 #[tokio::test]
-async fn down_undoes_what_lived_in_the_cluster_so_that_a_run_again_copies_the_images_and_installs_tenir()
- {
+async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
     let sample = Sample::new(KeepWrong::default()).await;
-    let keeper = json!({ "context": "kind-lab", "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 });
+    let keeper = json!({ "context": CONTEXT, "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 });
     sample.change_state(|state| {
         let at = json!({ "at": "2026-11-20T00:00:00Z" });
         for step in ["sample", "build", "placement", "kept"] {
@@ -5465,6 +4845,7 @@ async fn down_undoes_what_lived_in_the_cluster_so_that_a_run_again_copies_the_im
         state["images"] =
             json!({ "tenirImage": format!("localhost:5002/lab/tenir@sha256:{}", "5".repeat(64)) });
         state["keeper"] = keeper.clone();
+        state["agreed"]["cluster"] = json!("2026-11-20T00:00:00Z");
     });
     let context = sample.host.machine.path("tenir/context.json");
     std::fs::write(
@@ -5473,25 +4854,101 @@ async fn down_undoes_what_lived_in_the_cluster_so_that_a_run_again_copies_the_im
     )
     .expect("context");
     std::fs::set_permissions(&context, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let reader = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/tenir-reader";
+    deleting(&sample._cluster, &[reader]).await;
+
+    // It asks first, and removes nothing without the person's word.
+    let output = sample.run(&["down"]);
+    assert_eq!(output.status.code(), Some(2), "{}", both(&output));
+    assert!(
+        stdout(&output).contains(&format!(
+            "tenir onboard down asks first: Remove Tenir from the cluster lab, through the context {CONTEXT}: "
+        )),
+        "{}",
+        stdout(&output)
+    );
+    let deleted = |requests: Vec<wiremock::Request>| -> Vec<String> {
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect()
+    };
+    assert_eq!(
+        deleted(sample._cluster.received_requests().await.expect("recorded")),
+        Vec::<String>::new()
+    );
 
     let output = sample.run(&["down", "--yes"]);
     assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    // What `tenir install --uninstall` lists, in its order, and nothing else:
+    // not the cluster, not Argo CD, not what the record built on it.
+    let argo = "/apis/argoproj.io/v1alpha1/namespaces/argocd";
+    assert_eq!(
+        deleted(sample._cluster.received_requests().await.expect("recorded")),
+        [
+            format!("DELETE {argo}/applications/tenir-system"),
+            format!("DELETE {argo}/applications/tenir-apps"),
+            format!("DELETE {argo}/appprojects/tenir-system"),
+            format!("DELETE {argo}/appprojects/tenir-apps"),
+            "DELETE /api/v1/namespaces/tenir-system".to_owned(),
+            format!("DELETE {reader}"),
+            "DELETE /apis/rbac.authorization.k8s.io/v1/clusterroles/tenir-reader".to_owned(),
+        ]
+    );
+    let said = stdout(&output);
+    assert!(
+        said.contains(&format!(
+            "Removed from lab, through the context {CONTEXT}: Application argocd/tenir-system, Application argocd/tenir-apps, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, Namespace tenir-system, ClusterRole tenir-reader. The cluster, the registry and the record stay"
+        )),
+        "{said}"
+    );
+    // No program made or removed anything on the machine, and GitHub's
+    // record and apps were left as they are.
+    for line in sample.host.machine.log("docker") {
+        assert!(
+            line.ends_with("context ls --format {{json .}}")
+                || line.ends_with("info --format {{json .}}"),
+            "docker {line}"
+        );
+    }
+    assert!(sample.host.machine.log("kind").is_empty());
+    assert!(
+        !sample
+            .world
+            .lock()
+            .expect("world")
+            .seen
+            .iter()
+            .any(|(v, _, _, _)| v == "DELETE"),
+        "nothing is deleted on GitHub"
+    );
+
     let state = sample.state();
-    for step in ["kind-cluster", "images", "install", "context", "kept"] {
+    for step in ["images", "install", "context", "kept"] {
         assert!(
             state["done"].get(step).is_none(),
             "{step} is undone: {state:#}"
         );
     }
-    for step in ["record", "gate", "sample", "build", "placement"] {
+    for step in [
+        "preflight",
+        "record",
+        "gate",
+        "sample",
+        "build",
+        "placement",
+    ] {
         assert!(
             state["done"].get(step).is_some(),
             "{step} stays done: {state:#}"
         );
     }
-    for slot in ["kind", "images", "keeper"] {
+    for slot in ["images", "keeper"] {
         assert!(state.get(slot).is_none(), "{slot}: {state:#}");
     }
+    assert!(state["agreed"].get("cluster").is_none(), "{state:#}");
+    assert_eq!(state["chosen"]["context"], CONTEXT, "the choices stay");
     let kept: Value =
         serde_json::from_str(&std::fs::read_to_string(&context).expect("context")).expect("JSON");
     assert_eq!(
@@ -5500,7 +4957,7 @@ async fn down_undoes_what_lived_in_the_cluster_so_that_a_run_again_copies_the_im
         "the context names no keeper"
     );
 
-    // A run again makes the cluster, copies the images and installs Tenir.
+    // A run again copies the images and installs Tenir on the same cluster.
     let output = sample.run(&["discover", "--json"]);
     let report = parsed(&output);
     let steps: Vec<&str> = report["plan"]["steps"]
@@ -5509,12 +4966,36 @@ async fn down_undoes_what_lived_in_the_cluster_so_that_a_run_again_copies_the_im
         .iter()
         .filter_map(|s| s["id"].as_str())
         .collect();
-    for step in ["kind-cluster", "images", "install", "context", "kept"] {
+    for step in ["images", "install", "context", "kept"] {
         assert!(steps.contains(&step), "{step} is in the plan: {steps:?}");
     }
+    for step in ["preflight", "sample"] {
+        assert!(!steps.contains(&step), "{step} stays done: {steps:?}");
+    }
+
+    // Down again finds nothing of Tenir's installed, and removes nothing.
+    let before = sample
+        ._cluster
+        .received_requests()
+        .await
+        .expect("recorded")
+        .len();
+    let output = sample.run(&["down", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
     assert!(
-        !steps.contains(&"sample"),
-        "the declaration on the record stays done: {steps:?}"
+        stdout(&output)
+            .contains("Nothing to take down: onboarding has not installed Tenir on lab."),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(
+        sample
+            ._cluster
+            .received_requests()
+            .await
+            .expect("recorded")
+            .len(),
+        before
     );
 }
 
@@ -5653,7 +5134,7 @@ async fn status_gives_every_step_done_or_not_and_the_next_one() {
     assert!(report["next"].get("waits").is_none(), "{report:#}");
     let words = sample.run(&["status"]);
     assert!(
-        stdout(&words).contains("Step 16 of 19, sample (by tenir)"),
+        stdout(&words).contains("Step 15 of 18, sample (by tenir)"),
         "{}",
         stdout(&words)
     );

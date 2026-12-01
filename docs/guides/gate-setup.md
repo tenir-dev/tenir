@@ -23,7 +23,7 @@ The keeper never holds the `tenir-verify` key, so a keeper that is wrong or take
 
 - The [`gh` CLI](https://cli.github.com/), signed in as an owner of the organisation (or the account) that owns the record repository, and `jq`.
 - A browser. GitHub has no API for two steps: registering an app, and installing it.
-- On a private repository, environments and rulesets need GitHub Pro on a personal account, or GitHub Team on an organisation.
+- On a private repository, environments and rulesets need GitHub Pro on a personal account, or GitHub Team on an organisation. Without them, `tenir onboard` sets the gate up all the same: the key goes to a repository secret, no ruleset is added, and the keeper enforces the gate, as the [security model](../security-model.md#the-gate-without-a-ruleset) says.
 - `tenir`, for the record's starting files: the [quickstart](../quickstart.md#1-install-tenir)'s line installs it.
 
 ## What goes where

@@ -133,7 +133,7 @@ pub struct Ctx {
     /// Tenir's bot: the login of Tenir's app.
     pub bot: String,
     pub team: String,
-    /// When the kind cluster was made: an entry of the changelog opened
+    /// When preflight read the cluster: an entry of the changelog opened
     /// before then is of an earlier cluster of the same name.
     pub since: Option<jiff::Timestamp>,
 }

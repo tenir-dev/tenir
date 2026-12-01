@@ -22,7 +22,7 @@ An open source agent that builds, runs and keeps the platform your AI agents nee
 
 ```bash
 curl -fsSL https://dl.tenir.dev/install.sh | bash    # installs tenir, checked against the release's sums
-tenir onboard                                        # a kind cluster, a record behind the gate, an agent kept
+tenir onboard --context <yours> --registry <yours>   # your cluster, a record behind the gate, an agent kept
 ```
 
 With a coding agent, such as Claude Code, give it this and answer what it asks:
@@ -117,7 +117,7 @@ Rust is pinned in [`rust-toolchain.toml`](rust-toolchain.toml); `rustup` picks i
 
 | Command | What it does |
 | --- | --- |
-| `tenir onboard` | Takes a machine with Docker and a signed-in `gh` to a task that Tenir keeps on a kind cluster; `tenir onboard discover` first, which only reads. |
+| `tenir onboard` | Takes your own cluster, through a context of your kubeconfig, and a registry of yours to a task that Tenir keeps; `tenir onboard discover` first, which only reads. It creates no cluster and no registry. |
 | `tenir preflight` | Reads what a cluster offers and judges it against what every pack needs. |
 | `tenir init` | Writes the starting files of a record repository: the charter, the gate's workflow, code owners. |
 | `tenir install` | Prints the manifests that start Tenir on a cluster. |

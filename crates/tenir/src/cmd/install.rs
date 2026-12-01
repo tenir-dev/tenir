@@ -121,7 +121,7 @@ fn apply(args: &Install) -> anyhow::Result<ExitCode> {
 }
 
 /// A pack's namespace, as its parameter's default names it.
-fn namespace(packs: &tenir_packs::Index, pack: &str) -> String {
+pub(crate) fn namespace(packs: &tenir_packs::Index, pack: &str) -> String {
     packs
         .get(pack)
         .and_then(|p| p.parameters.iter().find(|x| x.name == "namespace"))

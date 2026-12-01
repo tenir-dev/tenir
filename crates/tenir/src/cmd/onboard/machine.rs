@@ -1,8 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The machine: whether Docker answers, and through which context; its
-//! memory, CPUs and kernel against the quickstart's table; the architecture.
+//! The machine: whether Docker answers, and through which context, for the
+//! sample agent's build. The cluster's own needs are preflight's to judge.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,10 +12,6 @@ use serde::{Deserialize, Serialize};
 use super::exec::{self, Read};
 use super::finding::{Choice, Finding, Probe};
 
-/// The platform needs about 8 GiB; Docker given 8 GiB reports a little less.
-const MEMORY_BYTES: u64 = 7_500 * 1024 * 1024;
-/// The platform's requests come to more than 4 CPUs before Kubernetes' own.
-const CPUS: u64 = 6;
 const LIMIT: Duration = Duration::from_secs(15);
 
 /// A Docker context, as `docker context ls` lists it.
@@ -80,11 +76,7 @@ pub fn judge(
 ) -> (Vec<Finding>, Observed) {
     let mut observed = Observed::default();
     let id = "machine.docker";
-    let unread = |observed: Observed, finding: Finding| {
-        let mut findings = vec![finding];
-        findings.extend(not_read("Docker does not answer"));
-        (findings, observed)
-    };
+    let unread = |observed: Observed, finding: Finding| (vec![finding], observed);
     if matches!(contexts, Err(exec::Error::NotInstalled(_)))
         || matches!(info, Err(exec::Error::NotInstalled(_)))
     {
@@ -218,7 +210,6 @@ pub fn judge(
     } else {
         findings.push(Finding::found(id, Probe::Machine, answers));
     }
-    findings.extend(resources(&docker));
     observed.docker = Some(docker);
     (findings, observed)
 }
@@ -273,130 +264,6 @@ fn parse_info(stdout: &str) -> Option<Docker> {
     })
 }
 
-fn not_read(why: &str) -> Vec<Finding> {
-    [
-        "machine.memory",
-        "machine.cpus",
-        "machine.kernel",
-        "machine.architecture",
-    ]
-    .into_iter()
-    .map(|id| Finding::unknown(id, Probe::Machine, format!("Not read: {why}.")))
-    .collect()
-}
-
-fn gib(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss)]
-    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    format!("{gib:.1} GiB")
-}
-
-fn resources(docker: &Docker) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    findings.push(if docker.memory_bytes >= MEMORY_BYTES {
-        Finding::found(
-            "machine.memory",
-            Probe::Machine,
-            format!(
-                "Docker has {} of memory; the platform needs about 8 GiB.",
-                gib(docker.memory_bytes)
-            ),
-        )
-    } else {
-        Finding::missing(
-            "machine.memory",
-            Probe::Machine,
-            format!(
-                "Docker has {} of memory; the platform needs about 8 GiB.",
-                gib(docker.memory_bytes)
-            ),
-            "give Docker 8 GiB of memory or more in its settings, then run tenir onboard discover again",
-        )
-    });
-    let cpus = format!(
-        "Docker has {} CPUs; the platform's requests come to more than 4, so it needs {CPUS} or more.",
-        docker.cpus
-    );
-    findings.push(if docker.cpus >= CPUS {
-        Finding::found("machine.cpus", Probe::Machine, cpus)
-    } else {
-        Finding::missing(
-            "machine.cpus",
-            Probe::Machine,
-            cpus,
-            format!(
-                "give Docker {CPUS} CPUs or more in its settings, then run tenir onboard discover again"
-            ),
-        )
-    });
-    let needs = "Agent Substrate needs 6.7 or newer, or 6.6.23 or newer in the 6.6 series";
-    findings.push(match kernel(&docker.kernel) {
-        None => Finding::unknown(
-            "machine.kernel",
-            Probe::Machine,
-            format!(
-                "Docker's kernel is {:?}, which is not a version this reads; {needs}.",
-                docker.kernel
-            ),
-        ),
-        Some(version) if kernel_fits(version) => Finding::found(
-            "machine.kernel",
-            Probe::Machine,
-            format!("Docker's kernel is {}; {needs}.", docker.kernel),
-        ),
-        Some(_) => Finding::missing(
-            "machine.kernel",
-            Probe::Machine,
-            format!("Docker's kernel is {}; {needs}.", docker.kernel),
-            "update Docker, or its virtual machine, to one with a newer kernel",
-        ),
-    });
-    findings.push(match architecture(&docker.architecture) {
-        Some(arch) => Finding::found(
-            "machine.architecture",
-            Probe::Machine,
-            format!("Docker runs {arch}, which the packs' images exist for."),
-        ),
-        None => Finding::missing(
-            "machine.architecture",
-            Probe::Machine,
-            format!(
-                "Docker runs {}; the packs' images exist for amd64 and arm64 alone.",
-                docker.architecture
-            ),
-            "use a machine on amd64 or arm64",
-        ),
-    });
-    findings
-}
-
-/// The architecture as the packs' images name it.
-pub fn architecture(docker: &str) -> Option<&'static str> {
-    match docker {
-        "aarch64" | "arm64" => Some("arm64"),
-        "x86_64" | "amd64" => Some("amd64"),
-        _ => None,
-    }
-}
-
-/// The kernel's major, minor and patch, from a release such as `6.6.87.2-microsoft-standard`.
-fn kernel(release: &str) -> Option<(u32, u32, u32)> {
-    let digits: Vec<u32> = release
-        .split(|c: char| !c.is_ascii_digit())
-        .take(3)
-        .map(|part| part.parse().ok())
-        .collect::<Option<_>>()?;
-    match digits.as_slice() {
-        [major, minor, patch] => Some((*major, *minor, *patch)),
-        [major, minor] => Some((*major, *minor, 0)),
-        _ => None,
-    }
-}
-
-fn kernel_fits((major, minor, patch): (u32, u32, u32)) -> bool {
-    (major, minor) >= (6, 7) || ((major, minor) == (6, 6) && patch >= 23)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn found_when_docker_answers_with_enough() {
+    fn found_when_docker_answers() {
         let (findings, observed) = judge(None, ok(CONTEXTS), ok(INFO), &only_rancher);
         for f in &findings {
             assert_eq!(f.status, Status::Found, "{f:?}");
@@ -476,14 +343,7 @@ mod tests {
             "{}",
             docker.what
         );
-        for id in [
-            "machine.memory",
-            "machine.cpus",
-            "machine.kernel",
-            "machine.architecture",
-        ] {
-            assert_eq!(by_id(&findings, id).status, Status::Unknown);
-        }
+        assert_eq!(findings.len(), 1, "Docker alone: {findings:?}");
     }
 
     #[test]
@@ -544,43 +404,5 @@ mod tests {
         let same = |_: &str| Some(PathBuf::from("/Users/a/.docker/run/docker.sock"));
         let (findings, _) = judge(None, ok(contexts), ok(INFO), &same);
         assert_eq!(by_id(&findings, "machine.docker").status, Status::Found);
-    }
-
-    #[test]
-    fn too_little_is_missing() {
-        let small = r#"{"ServerVersion":"27.0","MemTotal":4100000000,"NCPU":4,"KernelVersion":"6.6.12-linuxkit","Architecture":"x86_64","OperatingSystem":"Docker Desktop"}"#;
-        let (findings, _) = judge(None, ok(CONTEXTS), ok(small), &only_rancher);
-        for id in ["machine.memory", "machine.cpus", "machine.kernel"] {
-            let f = by_id(&findings, id);
-            assert_eq!(f.status, Status::Missing, "{f:?}");
-            assert!(f.blocks());
-        }
-        assert_eq!(
-            by_id(&findings, "machine.architecture").status,
-            Status::Found
-        );
-        let odd = INFO.replace("aarch64", "riscv64");
-        let (findings, _) = judge(None, ok(CONTEXTS), ok(&odd), &only_rancher);
-        assert_eq!(
-            by_id(&findings, "machine.architecture").status,
-            Status::Missing
-        );
-    }
-
-    #[test]
-    fn kernels_against_the_table() {
-        for (release, fits) in [
-            ("6.7.0", true),
-            ("6.18.60-0-virt", true),
-            ("6.6.23", true),
-            ("6.6.87.2-microsoft-standard-WSL2", true),
-            ("6.6.22-linuxkit", false),
-            ("6.5.13", false),
-            ("5.15.0", false),
-            ("7.0", true),
-        ] {
-            assert_eq!(kernel(release).map(kernel_fits), Some(fits), "{release}");
-        }
-        assert_eq!(kernel("linux"), None);
     }
 }

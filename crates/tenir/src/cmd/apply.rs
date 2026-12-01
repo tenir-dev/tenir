@@ -137,6 +137,37 @@ pub async fn apply_objects(
     Ok(applied)
 }
 
+/// Deletes one object by its kind's resource, in the background, without
+/// asking the cluster where the kind is served: `Ok(false)` when it was
+/// not there, or its kind is not served.
+pub async fn delete(
+    client: &Client,
+    api_version: &str,
+    kind: &str,
+    plural: &str,
+    namespace: Option<&str>,
+    name: &str,
+) -> anyhow::Result<bool> {
+    let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
+    let resource =
+        ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(group, version, kind), plural);
+    let api: Api<DynamicObject> = match namespace {
+        Some(namespace) => Api::namespaced_with(client.clone(), namespace, &resource),
+        None => Api::all_with(client.clone(), &resource),
+    };
+    match api
+        .delete(name, &kube::api::DeleteParams::background())
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(kube::Error::Api(status)) if status.code == 404 => Ok(false),
+        Err(e) => Err(e).with_context(|| match namespace {
+            Some(namespace) => format!("deleting the {kind} {namespace}/{name}"),
+            None => format!("deleting the {kind} {name}"),
+        }),
+    }
+}
+
 /// Where each kind is served, as the cluster says.
 #[derive(Default)]
 struct Kinds(BTreeMap<String, (ApiResource, ApiCapabilities)>);
