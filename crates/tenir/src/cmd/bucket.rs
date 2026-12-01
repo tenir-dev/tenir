@@ -25,13 +25,16 @@ const LIMIT: Duration = Duration::from_secs(15);
 /// The hash of an empty payload, which a `HEAD` sends.
 const EMPTY_PAYLOAD: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// The bucket to probe, and the file of keys to sign with.
-#[derive(Debug, Clone)]
+/// The bucket for snapshots, as the charter's `snapshotStorage` names it,
+/// and the file of its keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Bucket {
     /// The store's endpoint, such as `https://fsn1.your-objectstorage.com`.
     pub endpoint: String,
-    pub name: String,
+    pub bucket: String,
     pub region: String,
+    /// The keys file, by its path; never what it holds.
     pub keys: PathBuf,
 }
 
@@ -87,10 +90,10 @@ pub async fn probe(bucket: &Bucket) -> BucketProbe {
         Err(e) => Answer::Unusable {
             reason: format!("{e:#}"),
         },
-        Ok(keys) => head(endpoint, &bucket.name, &bucket.region, &keys).await,
+        Ok(keys) => head(endpoint, &bucket.bucket, &bucket.region, &keys).await,
     };
     BucketProbe {
-        bucket: format!("{endpoint}/{}", bucket.name),
+        bucket: format!("{endpoint}/{}", bucket.bucket),
         region: bucket.region.clone(),
         answer,
     }
@@ -333,7 +336,7 @@ mod tests {
         std::fs::write(&file, keys).expect("the keys file");
         let bucket = Bucket {
             endpoint: format!("{endpoint}/"),
-            name: "snapshots".to_owned(),
+            bucket: "snapshots".to_owned(),
             region: "fsn1".to_owned(),
             keys: file,
         };

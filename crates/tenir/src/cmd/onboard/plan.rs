@@ -201,6 +201,9 @@ pub struct Chosen {
     /// The files of the registry's credentials, by their paths.
     #[serde(skip_serializing_if = "super::credentials::Files::is_empty")]
     pub registry_auth: super::credentials::Files,
+    /// The bucket for snapshots, and its keys' file by its path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<crate::cmd::bucket::Bucket>,
     /// The repository Tenir's own image is pulled from.
     pub image_repository: String,
     /// The OCI image layouts the step `images` reads from, given for this
@@ -525,6 +528,7 @@ pub(crate) mod tests {
             kubeconfig: None,
             registry: Some("registry.example.com/acme".into()),
             registry_auth: Default::default(),
+            snapshot: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
             images_from: None,
             registry_endpoint: None,

@@ -101,6 +101,10 @@ pub struct Choices {
     /// whether Tenir writes a pull secret.
     #[serde(default, skip_serializing_if = "super::credentials::Files::is_empty")]
     pub registry_auth: super::credentials::Files,
+    /// The bucket for snapshots and its keys' file, by its path, once the
+    /// step `preflight` found it answering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<crate::cmd::bucket::Bucket>,
     /// The repository Tenir's own image came from, once the step `gate` or
     /// `images` used it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

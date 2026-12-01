@@ -20,6 +20,7 @@ use tenir_oci::registry::CredentialSource;
 
 use super::gh::GitHub;
 use super::plan;
+use crate::cmd::bucket::Bucket;
 use crate::cmd::init::{self, Init};
 use crate::cmd::preflight;
 
@@ -52,6 +53,8 @@ pub struct Inputs<'a> {
     pub registry: &'a str,
     /// What preflight reads the registry with: the read credentials' file.
     pub credentials: CredentialSource,
+    /// The bucket for snapshots, which preflight asks and the charter names.
+    pub snapshot: Option<&'a Bucket>,
     /// The folder beside the state where the step keeps preflight's report.
     pub keep: &'a Path,
     pub say: &'a dyn Fn(&str),
@@ -92,14 +95,21 @@ fn block(text: &str, start: &str, end: &str) -> anyhow::Result<String> {
 }
 
 /// The record's files: `tenir init`'s from preflight's report, with the
-/// charter as the quickstart's step 4 changes it.
+/// charter as the quickstart's step 4 changes it, and the bucket for
+/// snapshots in its `snapshotStorage`.
 pub fn files(
     cluster: &str,
     login: &str,
     team: &str,
     owner: &str,
     report: &str,
+    snapshot: Option<&Bucket>,
 ) -> anyhow::Result<Vec<(String, String)>> {
+    let storage = init::SnapshotStorageArgs {
+        snapshot_endpoint: snapshot.map(|b| b.endpoint.clone()),
+        snapshot_bucket: snapshot.map(|b| b.bucket.clone()),
+        snapshot_region: snapshot.map(|b| b.region.clone()),
+    };
     let args = Init {
         repo: ".".into(),
         cluster: cluster.to_owned(),
@@ -111,7 +121,7 @@ pub fn files(
         init::files_with_report(&args, Some((report, "the cluster's preflight report")))?;
     for (path, content) in &mut files {
         if path.starts_with("charter/") {
-            *content = charter_for(content, login, team)?;
+            *content = init::charter_with_storage(&charter_for(content, login, team)?, &storage)?;
         }
     }
     Ok(files)
@@ -230,7 +240,7 @@ pub async fn make(
         Some(inputs.registry),
         inputs.credentials.clone(),
         false,
-        None,
+        inputs.snapshot,
     )
     .await?;
     let report = preflight::report_json(observed)?;
@@ -238,7 +248,14 @@ pub async fn make(
     super::state::private_dir(inputs.keep)?;
     std::fs::write(inputs.keep.join("preflight.json"), &report)?;
 
-    let mut files = files(inputs.cluster, &login, inputs.team, inputs.owner, &report)?;
+    let mut files = files(
+        inputs.cluster,
+        &login,
+        inputs.team,
+        inputs.owner,
+        &report,
+        inputs.snapshot,
+    )?;
     // Where the owner's plan has no environments, the gate's workflow
     // names none: its key is a secret of the repository.
     let made = slot.clone().context("the repository is made")?;
@@ -381,6 +398,39 @@ mod tests {
             "{charter}"
         );
         assert!(!charter.contains("teams: {}"));
+    }
+
+    #[test]
+    fn the_charter_names_the_bucket_and_never_its_keys() {
+        let observed = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/preflight/ax-e2e.json"
+        ))
+        .expect("recorded observations");
+        let report = preflight::report_json(observed).expect("report");
+        let report = report.as_str();
+        let bucket = Bucket {
+            endpoint: "https://fsn1.your-objectstorage.com".to_owned(),
+            bucket: "acme-snapshots".to_owned(),
+            region: "fsn1".to_owned(),
+            keys: "/home/alice/snapshot-keys.env".into(),
+        };
+        let charter = |snapshot: Option<&Bucket>| {
+            files("lab", "alice", "growth", "alice", report, snapshot)
+                .expect("files")
+                .into_iter()
+                .find(|(path, _)| path.starts_with("charter/"))
+                .expect("the charter")
+                .1
+        };
+        let named = charter(Some(&bucket));
+        assert!(
+            named.contains(
+                "\nsnapshotStorage: { endpoint: \"https://fsn1.your-objectstorage.com\", bucket: acme-snapshots, region: fsn1 }\n"
+            ),
+            "{named}"
+        );
+        assert!(!named.contains("/home/alice/snapshot-keys.env"), "{named}");
+        assert!(!charter(None).contains("\nsnapshotStorage:"));
     }
 
     #[test]

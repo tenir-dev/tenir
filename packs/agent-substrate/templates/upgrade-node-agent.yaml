@@ -20,9 +20,6 @@ spec:
         - name: ate-setup
           image: {{ images.installer }}
           args: [--no-dev-env, deploy, atelet, --config, /settings/substrate-install.yaml, --rollout-timeout, 1h]
-          env:
-            - name: KIND_CLUSTER_NAME
-              value: {{ params.kindCluster | tojson }}
           volumeMounts:
             - { name: settings, mountPath: /settings, readOnly: true }
       volumes:

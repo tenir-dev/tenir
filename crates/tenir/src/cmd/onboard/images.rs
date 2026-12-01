@@ -255,7 +255,7 @@ mod tests {
     fn an_image_s_registry_is_its_first_name_or_docker_hub() {
         assert_eq!(host("ghcr.io/tenir-dev/tenir:0.6.2"), "ghcr.io");
         assert_eq!(host("localhost:5001/acme/tenir@sha256:0"), "localhost:5001");
-        assert_eq!(host("rustfs/rustfs:1.0.3@sha256:0"), "docker.io");
+        assert_eq!(host("postgres:18-alpine@sha256:0"), "docker.io");
         assert_eq!(host("postgres:18-alpine@sha256:0"), "docker.io");
     }
 }

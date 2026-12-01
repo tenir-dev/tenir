@@ -17,9 +17,6 @@ data:
       authz:
         bootstrapOwners: system:serviceaccount:tenir-install:agent-substrate-installer
     ingressAllowedSPIFFEIDs: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
-    kindCluster:
-      enabled: true
-      name: lab
     rolloutTimeout: 5m
 kind: ConfigMap
 metadata:
@@ -41,7 +38,7 @@ spec:
   template:
     metadata:
       annotations:
-        tenir.dev/settings-sha256: 3f56edd26fb6ca7db6cc72f2c0093ae3a2b7ad1bfe7f20cbfc61920436b1a4c7
+        tenir.dev/settings-sha256: 34610073e811b2080d6d9ba613fdf420e24783fccc3380c3d0d5763402162e21
     spec:
       containers:
       - args:
@@ -50,10 +47,7 @@ spec:
         - ate-system
         - --config
         - /settings/substrate-install.yaml
-        env:
-        - name: KIND_CLUSTER_NAME
-          value: lab
-        image: ghcr.io/acme/agents/substrate-installer:v1.0.0@sha256:d37c2665fe232560cb5c4ebcc6e849f0b07610b88a73d1e31668d9f90a6de595
+        image: ghcr.io/acme/agents/substrate-installer:v1.0.0@sha256:c2077e5d0f58d86e3ead1a0b83ba179f8bbf99ab7fd29e38b9b9585edc7019ae
         name: ate-setup
         volumeMounts:
         - mountPath: /settings

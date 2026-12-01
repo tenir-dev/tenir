@@ -149,12 +149,12 @@ echo "$TENIR_IMAGE"
 
 `tenir install` makes the bootstrap manifests: Argo CD, because the cluster has no GitOps engine, the keeper, and placeholders for the Secrets it expects. They are the only objects you apply by hand, and with `--apply` Tenir applies them for you, with your kubeconfig's credentials for the context you name: server-side, as Argo CD's manifests need, namespaces and Argo CD's resource definitions first, and the rest once the definitions are established. Without `--apply`, it prints them instead.
 
-On a kind cluster with the kind registry, the keeper also needs the kind cluster's name, for Agent Substrate's installer, and the address at which pods reach the kind registry, which the cluster's nodes and the keeper know by different names. `--image` gives it its own image from the kind registry, which the nodes pull without signing in:
+Where pods reach the registry at another address than the nodes do, as with kind's local registry, `--registry-endpoint` names it. `--image` gives the keeper its own image from your registry, and `--snapshot-keys` writes the keys of the bucket that the charter's `snapshotStorage` names:
 
 ```bash
 tenir install --cluster lab --repository https://github.com/acme/record.git \
-  --kind-cluster lab --registry-endpoint localhost:5001=http://kind-registry:5000 \
-  --image "$TENIR_IMAGE" --apply --context kind-lab
+  --registry-endpoint localhost:5001=http://kind-registry:5000 \
+  --image "$TENIR_IMAGE" --snapshot-keys ~/snapshot-keys.env --apply --context kind-lab
 ```
 
 Now replace the two placeholder Secrets on the cluster with the real ones. The keeper signs in to GitHub as the `tenir` app; Argo CD reads the record through the same app. Never put these values in the record repository.

@@ -174,7 +174,7 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
     ) {
         (Some(endpoint), Some(name), Some(keys)) => Some(Bucket {
             endpoint: endpoint.clone(),
-            name: name.clone(),
+            bucket: name.clone(),
             region: args.snapshot_region.clone(),
             keys: keys.clone(),
         }),

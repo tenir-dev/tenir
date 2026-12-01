@@ -216,12 +216,10 @@ fn keeper_settings(objects: &[Value]) -> serde_json::Map<String, Value> {
 }
 
 #[test]
-fn the_keeper_runs_with_its_own_image_and_the_kind_settings_it_is_given() {
+fn the_keeper_runs_with_its_own_image_and_the_settings_it_is_given() {
     let output = install(&[
         "--image",
         "localhost:5001/tenir/tenir:dev",
-        "--kind-cluster",
-        "tenir",
         "--registry-endpoint",
         "localhost:5001=http://kind-registry:5000",
     ]);
@@ -230,7 +228,7 @@ fn the_keeper_runs_with_its_own_image_and_the_kind_settings_it_is_given() {
         settings["TENIR_KEEPER_IMAGE"],
         "localhost:5001/tenir/tenir:dev"
     );
-    assert_eq!(settings["TENIR_KIND_CLUSTER"], "tenir");
+    assert!(!settings.contains_key("TENIR_KIND_CLUSTER"), "{settings:?}");
     assert_eq!(
         settings["TENIR_REGISTRY_ENDPOINTS"],
         "localhost:5001=http://kind-registry:5000"
@@ -238,13 +236,12 @@ fn the_keeper_runs_with_its_own_image_and_the_kind_settings_it_is_given() {
 }
 
 #[test]
-fn without_kind_settings_the_keeper_gets_none_and_this_release_s_image() {
+fn without_settings_the_keeper_gets_none_and_this_release_s_image() {
     let settings = keeper_settings(&objects(&install(&[])));
     assert_eq!(
         settings["TENIR_KEEPER_IMAGE"],
         format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION")).as_str()
     );
-    assert!(!settings.contains_key("TENIR_KIND_CLUSTER"), "{settings:?}");
     assert!(
         !settings.contains_key("TENIR_REGISTRY_ENDPOINTS"),
         "{settings:?}"
