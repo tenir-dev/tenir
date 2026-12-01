@@ -45,7 +45,7 @@ pub struct Preflight {
     #[arg(long, value_name = "FILE", requires = "registry")]
     pub registry_auth: Option<PathBuf>,
     /// The S3-compatible endpoint of the bucket for snapshots, such as
-    /// https://fsn1.your-objectstorage.com.
+    /// `https://fsn1.your-objectstorage.com`.
     #[arg(long, value_name = "URL", requires = "snapshot_bucket")]
     pub snapshot_endpoint: Option<String>,
     /// The bucket for snapshots. Preflight asks it for a HEAD signed with
