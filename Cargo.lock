@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "tenir"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3674,7 +3674,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-api"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "jiff 1.0.3",
@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-ax"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "prost",
  "prost-types",
@@ -3706,7 +3706,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-charter"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde-saphyr",
@@ -3717,7 +3717,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-chat"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "schemars",
  "serde",
@@ -3726,7 +3726,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-cluster"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "futures",
  "http",
@@ -3747,7 +3747,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-console"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3776,7 +3776,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-engine"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "adk-rust",
  "futures",
@@ -3792,7 +3792,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-githost"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "base64 0.23.1",
  "http",
@@ -3809,7 +3809,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-keeper"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "axum",
  "insta",
@@ -3845,7 +3845,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-oci"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "docker_credential",
@@ -3865,7 +3865,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-packs"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "insta",
  "minijinja",
@@ -3882,7 +3882,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-record"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "croner",
  "jiff 1.0.3",
@@ -3898,7 +3898,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-secrets"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "regex",
  "serde",
@@ -3907,7 +3907,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-slack"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -3930,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-substrate"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "k8s-openapi",
  "kube",
@@ -3949,7 +3949,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-suite"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
