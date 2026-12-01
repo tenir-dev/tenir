@@ -26,14 +26,13 @@ pub enum StepId {
     Repository,
     Cluster,
     Team,
-    KindCluster,
+    Preflight,
     Record,
     RulesetCheck,
     VerifyApp,
     VerifyInstall,
     TenirApp,
     TenirInstall,
-    Runner,
     Gate,
     Images,
     Install,
@@ -45,20 +44,19 @@ pub enum StepId {
 }
 
 impl StepId {
-    pub const ALL: [StepId; 21] = [
+    pub const ALL: [StepId; 20] = [
         Self::Docker,
         Self::Owner,
         Self::Repository,
         Self::Cluster,
         Self::Team,
-        Self::KindCluster,
+        Self::Preflight,
         Self::Record,
         Self::RulesetCheck,
         Self::VerifyApp,
         Self::VerifyInstall,
         Self::TenirApp,
         Self::TenirInstall,
-        Self::Runner,
         Self::Gate,
         Self::Images,
         Self::Install,
@@ -76,14 +74,13 @@ impl StepId {
             Self::Repository => "repository",
             Self::Cluster => "cluster",
             Self::Team => "team",
-            Self::KindCluster => "kind-cluster",
+            Self::Preflight => "preflight",
             Self::Record => "record",
             Self::RulesetCheck => "ruleset-check",
             Self::VerifyApp => "verify-app",
             Self::VerifyInstall => "verify-install",
             Self::TenirApp => "tenir-app",
             Self::TenirInstall => "tenir-install",
-            Self::Runner => "runner",
             Self::Gate => "gate",
             Self::Images => "images",
             Self::Install => "install",
@@ -112,10 +109,9 @@ impl StepId {
         matches!(self.by(), By::Choose | By::Click)
             || matches!(
                 self,
-                Self::KindCluster
+                Self::Preflight
                     | Self::Record
                     | Self::RulesetCheck
-                    | Self::Runner
                     | Self::Gate
                     | Self::Images
                     | Self::Install
@@ -129,21 +125,11 @@ impl StepId {
 
     /// The findings that must not be missing for the step to run.
     pub fn needs(self) -> &'static [&'static str] {
-        const MACHINE: &[&str] = &[
-            "machine.docker",
-            "machine.memory",
-            "machine.cpus",
-            "machine.kernel",
-            "machine.architecture",
-            "machine.kind",
-            "cluster.kind",
-            "registry.kind",
-        ];
         match self {
             Self::Docker | Self::Cluster | Self::Team => &[],
             Self::Owner => &["github.cli", "github.owner"],
             Self::Repository => &["github.record"],
-            Self::KindCluster => MACHINE,
+            Self::Preflight => &["cluster.context", "registry.named"],
             Self::Record => &[
                 "github.cli",
                 "github.scopes",
@@ -156,10 +142,10 @@ impl StepId {
             Self::VerifyApp | Self::VerifyInstall | Self::TenirApp | Self::TenirInstall => {
                 &["github.apps"]
             }
-            Self::Runner => &["machine.docker"],
-            Self::Images => &["registry.kind", "registry.named"],
-            Self::Install => &["cluster.kind", "cluster.preflight"],
-            Self::Context | Self::Sample | Self::Build | Self::Placement | Self::Kept => &[],
+            Self::Images => &["registry.named"],
+            Self::Install => &["cluster.context", "cluster.preflight"],
+            Self::Sample => &["machine.docker"],
+            Self::Context | Self::Build | Self::Placement | Self::Kept => &[],
         }
     }
 }
@@ -203,6 +189,13 @@ pub struct Chosen {
     pub team: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docker: Option<String>,
+    /// The context of the person's kubeconfig, or `None` while there is
+    /// none to read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// The kubeconfig that holds it, when it is not the one `kubectl` uses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kubeconfig: Option<std::path::PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
     /// The repository Tenir's own image is pulled from.
@@ -365,7 +358,10 @@ fn command(id: StepId, chosen: &Chosen) -> String {
         ),
         StepId::Owner => flag("--owner", chosen.owner.as_deref().unwrap_or("<owner>")),
         StepId::Repository => flag("--repository", &chosen.repository),
-        StepId::Cluster => flag("--cluster", &chosen.cluster),
+        StepId::Cluster => flag(
+            "--context",
+            chosen.context.as_deref().unwrap_or("<context>"),
+        ),
         StepId::Team => flag("--team", &chosen.team),
         _ => "tenir onboard".to_owned(),
     }
@@ -383,7 +379,7 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
                 "The Docker to use: {}.",
                 chosen.docker.as_deref().unwrap_or("the current context")
             ),
-            "Kind's node, the registry and the gate's runner run in it.".to_owned(),
+            "The sample agent is built in it.".to_owned(),
             None,
         ),
         StepId::Owner => (
@@ -400,8 +396,11 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
             None,
         ),
         StepId::Cluster => (
-            format!("The cluster's name: {cluster}, in kind and in the record; its context is kind-{cluster}."),
-            "The charter is the cluster's, by this name.".to_owned(),
+            format!(
+                "The cluster: {}, a context of your kubeconfig, named {cluster} in the record.",
+                chosen.context.as_deref().unwrap_or("the context you name with --context")
+            ),
+            "Tenir is installed on it, through your own credentials, and the charter is its, by this name.".to_owned(),
             None,
         ),
         StepId::Team => (
@@ -409,10 +408,13 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
             "The sample task is this team's, and the charter gives it a share of the cluster.".to_owned(),
             None,
         ),
-        StepId::KindCluster => (
-            format!("Create the kind cluster {cluster} and its registry, with what Agent Substrate needs."),
-            "Tenir builds the platform on it. Kind is the one here, from v0.33.0 on, or the same pinned release, which Tenir fetches and checks by its sum.".to_owned(),
-            Some(format!("Create the kind cluster {cluster} and its registry in Docker?")),
+        StepId::Preflight => (
+            format!(
+                "Read the cluster {cluster} through its context, and judge what it offers against what this release's packs need, with the registry {}.",
+                chosen.registry.as_deref().unwrap_or("you name with --registry")
+            ),
+            "Tenir builds the platform on it, and onboarding changes nothing on it until Tenir is installed.".to_owned(),
+            None,
         ),
         StepId::Record => (
             format!(
@@ -446,11 +448,6 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
             "The keeper acts through this installation, and you act as yourself through the sign-in.".to_owned(),
             None,
         ),
-        StepId::Runner => (
-            format!("Start the gate's runner in Docker, on the cluster's network, registered to {record} alone."),
-            "On kind, GitHub's own runners cannot read the cluster's registry, so the gate would fail a placement closed.".to_owned(),
-            None,
-        ),
         StepId::Gate => (
             format!(
                 "Set up the gate on {record}: its variables, the environment tenir-verify with the key, the Actions permissions and the ruleset tenir-gate; then a test pull request shows that the check comes from {}.",
@@ -465,7 +462,10 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
             None,
         ),
         StepId::Install => (
-            format!("Install Tenir on the cluster {cluster}, as you, through the context kind-{cluster}: Argo CD, the keeper and its Secrets. Then wait for the keeper."),
+            format!(
+                "Install Tenir on the cluster {cluster}, as you, through the context {}: Argo CD, the keeper and its Secrets. Then wait for the keeper.",
+                chosen.context.as_deref().unwrap_or("you name")
+            ),
             "The keeper builds and keeps the platform from the record.".to_owned(),
             Some(format!("Apply Tenir's bootstrap manifests to the cluster {cluster}?")),
         ),
@@ -510,33 +510,30 @@ pub(crate) mod tests {
             cluster: DEFAULT_CLUSTER.into(),
             team: DEFAULT_TEAM.into(),
             docker: None,
-            registry: None,
+            context: Some("lab".into()),
+            kubeconfig: None,
+            registry: Some("registry.example.com/acme".into()),
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
         }
     }
 
-    /// The findings on a machine with only Docker and a signed-in `gh`.
+    /// The findings on a machine with Docker, a signed-in `gh`, a context
+    /// that answers and a registry named.
     pub(crate) fn only_docker_and_gh() -> Vec<Finding> {
         let mut findings: Vec<Finding> = [
             "machine.docker",
-            "machine.memory",
-            "machine.cpus",
-            "machine.kernel",
-            "machine.architecture",
             "github.cli",
             "github.scopes",
             "github.owner",
             "github.rulesets",
+            "cluster.context",
+            "cluster.preflight",
+            "registry.named",
         ]
         .into_iter()
         .map(|id| Finding::found(id, Probe::Machine, "found"))
         .collect();
-        for id in [
-            "github.record",
-            "github.apps",
-            "cluster.kind",
-            "registry.kind",
-        ] {
+        for id in ["github.record", "github.apps"] {
             findings.push(Finding::made_by_a_step(
                 id,
                 Probe::Github,
@@ -558,13 +555,12 @@ pub(crate) mod tests {
                 "repository",
                 "cluster",
                 "team",
-                "kind-cluster",
+                "preflight",
                 "record",
                 "verify-app",
                 "verify-install",
                 "tenir-app",
                 "tenir-install",
-                "runner",
                 "gate",
                 "images",
                 "install",
@@ -576,7 +572,7 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(plan.clicks(), 4);
-        assert_eq!(plan.total, 19);
+        assert_eq!(plan.total, 18);
         assert!(plan.done.is_empty());
         for step in &plan.steps {
             assert!(step.waits_on.is_empty(), "{step:?}");
@@ -614,7 +610,7 @@ pub(crate) mod tests {
             Some(3),
             "numbers count the done steps"
         );
-        assert_eq!(plan.total, 19);
+        assert_eq!(plan.total, 18);
     }
 
     #[test]
@@ -654,7 +650,7 @@ pub(crate) mod tests {
         let plan = build(&findings, &chosen(), None);
         assert_eq!(plan.steps[0].id, StepId::Docker);
         assert!(plan.steps.iter().any(|s| s.id == StepId::RulesetCheck));
-        assert_eq!(plan.total, 21);
+        assert_eq!(plan.total, 20);
     }
 
     #[test]

@@ -1,27 +1,30 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The cluster: the kube contexts, the kind clusters Docker runs, and, for
-//! the cluster onboarding drives when it is there, what `tenir preflight`
-//! reports. The cluster is read through a client that can only read.
+//! The cluster: a context of the person's kubeconfig, which Tenir creates
+//! nothing for, and what `tenir preflight` reports through it. Any cluster
+//! the person may install on is one: a cloud's, k3s, or kind on a laptop.
+//! The cluster is read through a client that can only read.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
 use tenir_cluster::Reader;
 use tenir_oci::registry::CredentialSource;
 
-use super::docker::{self, Container};
 use super::finding::{Choice, Finding, Probe};
 use crate::cmd::preflight::{self, Judged};
 
 const PREFLIGHT_LIMIT: Duration = Duration::from_secs(45);
 
 pub struct Inputs<'a> {
-    pub cluster: &'a str,
-    /// Whether the cluster's name was chosen, with `--cluster` or in the state.
-    pub chosen: bool,
-    pub docker_context: Option<&'a str>,
+    /// The context named with `--context` or kept in the state.
+    pub context: Option<&'a str>,
+    /// The kubeconfig named with `--kubeconfig` or kept in the state.
+    pub kubeconfig: Option<&'a Path>,
+    /// The registry the cluster pulls from, for preflight to judge.
+    pub registry: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -31,52 +34,55 @@ pub struct KubeContext {
     pub current: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KindCluster {
-    pub name: String,
-    pub nodes: Vec<String>,
-    pub running: bool,
-    pub networks: Vec<String>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Observed {
     pub contexts: Vec<KubeContext>,
-    /// Kind's clusters, or `None` when Docker could not list them.
+    /// The context onboarding reads the cluster through.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind_clusters: Option<Vec<KindCluster>>,
-    /// The context of the cluster onboarding drives.
-    pub context: String,
+    pub context: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preflight: Option<Judged>,
 }
 
 pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
-    let contexts = kube_contexts();
-    let containers = docker::containers(inputs.docker_context).await;
-    let (mut findings, mut observed, read) = judge(inputs, contexts, containers);
-    if read {
-        let judged = read_preflight(None, &observed.context).await;
-        findings.push(preflight_finding(&observed.context, &judged));
+    let contexts = kube_contexts(inputs.kubeconfig);
+    let (mut findings, mut observed) = judge(inputs, contexts);
+    if let Some(context) = observed.context.clone() {
+        let judged = read_preflight(inputs.kubeconfig, &context, inputs.registry).await;
+        findings.push(preflight_finding(&context, &judged));
         observed.preflight = judged.ok();
     }
     (findings, observed)
 }
 
-/// The contexts of the kubeconfig `kubectl` would use; none when there is none.
-fn kube_contexts() -> Result<Vec<KubeContext>, String> {
-    let paths = match std::env::var_os("KUBECONFIG") {
-        Some(value) => std::env::split_paths(&value).collect::<Vec<_>>(),
-        None => std::env::var_os("HOME")
-            .map(|home| vec![std::path::PathBuf::from(home).join(".kube/config")])
-            .unwrap_or_default(),
-    };
-    if !paths.iter().any(|p| p.is_file()) {
-        return Ok(Vec::new());
+/// The kubeconfig files read: the one named, or the ones `kubectl` reads.
+fn kubeconfig_paths(named: Option<&Path>) -> Vec<PathBuf> {
+    if let Some(path) = named {
+        return vec![path.to_path_buf()];
     }
-    let config = kube::config::Kubeconfig::read().map_err(|e| e.to_string())?;
+    match std::env::var_os("KUBECONFIG") {
+        Some(value) => std::env::split_paths(&value).collect(),
+        None => std::env::var_os("HOME")
+            .map(|home| vec![PathBuf::from(home).join(".kube/config")])
+            .unwrap_or_default(),
+    }
+}
+
+/// The contexts of the kubeconfig; none when there is no kubeconfig.
+fn kube_contexts(named: Option<&Path>) -> Result<Vec<KubeContext>, String> {
+    let paths = kubeconfig_paths(named);
+    if !paths.iter().any(|p| p.is_file()) {
+        return match named {
+            Some(path) => Err(format!("{} is not there", path.display())),
+            None => Ok(Vec::new()),
+        };
+    }
+    let config = match named {
+        Some(path) => kube::config::Kubeconfig::read_from(path),
+        None => kube::config::Kubeconfig::read(),
+    }
+    .map_err(|e| e.to_string())?;
     let current = config.current_context.clone();
     Ok(config
         .contexts
@@ -88,152 +94,84 @@ fn kube_contexts() -> Result<Vec<KubeContext>, String> {
         .collect())
 }
 
-/// The kind clusters among the containers, by name.
-fn kind_clusters(containers: &[Container]) -> Vec<KindCluster> {
-    let mut clusters: Vec<KindCluster> = Vec::new();
-    for node in containers {
-        let Some(name) = &node.kind_cluster else {
-            continue;
-        };
-        match clusters.iter_mut().find(|c| c.name == *name) {
-            Some(cluster) => {
-                cluster.nodes.push(node.name.clone());
-                cluster.running &= node.running;
-                for network in &node.networks {
-                    if !cluster.networks.contains(network) {
-                        cluster.networks.push(network.clone());
-                    }
-                }
-            }
-            None => clusters.push(KindCluster {
-                name: name.clone(),
-                nodes: vec![node.name.clone()],
-                running: node.running,
-                networks: node.networks.clone(),
-            }),
-        }
-    }
-    clusters
-}
-
-/// The finding on the kind cluster, what was read, and whether the cluster
-/// answers so that preflight should read it.
+/// The finding on the context, and what was read. The context to read
+/// with preflight is `observed.context`, when the kubeconfig has it.
 pub fn judge(
     inputs: &Inputs<'_>,
     contexts: Result<Vec<KubeContext>, String>,
-    containers: Result<Vec<Container>, String>,
-) -> (Vec<Finding>, Observed, bool) {
-    let name = inputs.cluster;
-    let id = "cluster.kind";
-    let context = format!("kind-{name}");
-    let mut observed = Observed {
-        context: context.clone(),
-        ..Observed::default()
-    };
+) -> (Vec<Finding>, Observed) {
+    let id = "cluster.context";
+    let mut observed = Observed::default();
     let contexts = match contexts {
         Ok(contexts) => contexts,
         Err(why) => {
-            return (
-                vec![
-                    Finding::unknown(
-                        id,
-                        Probe::Cluster,
-                        format!("The kubeconfig could not be read: {why}."),
-                    )
-                    .with_fix("fix or move the kubeconfig that KUBECONFIG or ~/.kube/config names"),
-                ],
-                observed,
-                false,
+            let finding = Finding::missing(
+                id,
+                Probe::Cluster,
+                format!("The kubeconfig could not be read: {why}."),
+                "fix the kubeconfig, or name another with --kubeconfig",
             );
+            return (vec![finding], observed);
         }
     };
     observed.contexts.clone_from(&contexts);
-    let has_context = contexts.iter().any(|c| c.name == context);
-    let others: Vec<&str> = contexts
-        .iter()
-        .map(|c| c.name.as_str())
-        .filter(|c| *c != context)
-        .collect();
-    let among = if others.is_empty() {
-        String::new()
-    } else {
-        format!(" The kubeconfig's other contexts: {}.", others.join(", "))
-    };
-    let clusters = match containers {
-        Ok(containers) => kind_clusters(&containers),
-        Err(why) => {
-            // Docker is the machine probe's to report; read the context alone.
-            let finding = Finding::unknown(
+    let names: Vec<String> = contexts.iter().map(|c| c.name.clone()).collect();
+    let finding = match inputs.context {
+        Some(chosen) if names.iter().any(|n| n == chosen) => {
+            observed.context = Some(chosen.to_owned());
+            Finding::found(
                 id,
                 Probe::Cluster,
-                format!("Kind's clusters could not be listed: {why}."),
-            );
-            return (vec![finding], observed, has_context);
+                format!("The cluster is the context {chosen} of your kubeconfig."),
+            )
         }
-    };
-    observed.kind_clusters = Some(clusters.clone());
-    let finding = match clusters.iter().find(|c| c.name == name) {
-        Some(cluster) if !cluster.running => Finding::missing(
+        Some(chosen) => Finding::missing(
             id,
             Probe::Cluster,
-            format!("The kind cluster {name} is there and stopped."),
-            format!("docker start {}", cluster.nodes.join(" ")),
+            if names.is_empty() {
+                format!("The kubeconfig has no context, and none named {chosen}.")
+            } else {
+                format!(
+                    "The kubeconfig has no context {chosen}; it has {}.",
+                    names.join(", ")
+                )
+            },
+            "name a context it has with --context, or the kubeconfig that has it with --kubeconfig",
         ),
-        Some(_) if !has_context => Finding::missing(
-            id,
-            Probe::Cluster,
-            format!("The kind cluster {name} runs, and the kubeconfig has no context {context}."),
-            format!("kind export kubeconfig --name {name}, with the kind that made it"),
-        ),
-        Some(_) => {
-            let finding = Finding::found(
-                id,
-                Probe::Cluster,
-                format!("The kind cluster {name} runs, and its context is {context}.{among}"),
-            );
-            return (vec![finding], observed, true);
-        }
-        None => {
-            let elsewhere: Vec<&str> = clusters.iter().map(|c| c.name.as_str()).collect();
-            if !inputs.chosen && !elsewhere.is_empty() {
-                let mut options = vec![name.to_owned()];
-                options.extend(elsewhere.iter().map(|c| (*c).to_owned()));
+        None => match contexts.iter().find(|c| c.current).or(contexts.first()) {
+            Some(default) => {
+                observed.context = Some(default.name.clone());
                 Finding::choose(
                     id,
                     Probe::Cluster,
                     format!(
-                        "No kind cluster {name} yet: the step kind-cluster makes it. Kind clusters here already: {}.{among}",
-                        elsewhere.join(", ")
+                        "The cluster Tenir is installed on is a context of your kubeconfig; it creates none. Its current one is {}.",
+                        default.name
                     ),
                     Choice {
-                        flag: "--cluster",
-                        default: name.to_owned(),
-                        options,
+                        flag: "--context",
+                        default: default.name.clone(),
+                        options: names,
                     },
                 )
-            } else {
-                let stale = if has_context {
-                    format!(" The kubeconfig names {context}, which nothing answers for.")
-                } else {
-                    String::new()
-                };
-                Finding::made_by_a_step(
-                    id,
-                    Probe::Cluster,
-                    format!("No kind cluster {name} yet.{stale}{among}"),
-                    "the step kind-cluster creates it, with its registry",
-                )
             }
-        }
+            None => Finding::missing(
+                id,
+                Probe::Cluster,
+                "The kubeconfig has no context: Tenir installs on a cluster you have, which it creates none of.",
+                "get a kubeconfig for your cluster, such as gcloud container clusters get-credentials, or kind create cluster on a laptop, then name its context with --context",
+            ),
+        },
     };
-    (vec![finding], observed, false)
+    (vec![finding], observed)
 }
 
 /// What preflight reports on a context, read through a client that can only
 /// read: the kubeconfig at `kubeconfig`, or the one `kubectl` would use.
 pub async fn read_preflight(
-    kubeconfig: Option<&std::path::Path>,
+    kubeconfig: Option<&Path>,
     context: &str,
+    registry: Option<&str>,
 ) -> Result<Judged, String> {
     let read = async {
         let reader = match kubeconfig {
@@ -241,7 +179,7 @@ pub async fn read_preflight(
             None => Reader::from_default_kubeconfig(Some(context)).await,
         }
         .map_err(|e| e.to_string())?;
-        let observed = preflight::collect(&reader, None, CredentialSource::None, false)
+        let observed = preflight::collect(&reader, registry, CredentialSource::None, false)
             .await
             .map_err(|e| format!("{e:#}"))?;
         preflight::judge(observed).map_err(|e| format!("{e:#}"))
@@ -291,95 +229,56 @@ mod tests {
     use super::*;
     use crate::cmd::onboard::finding::{FixBy, Status};
 
-    fn node(cluster: &str, running: bool) -> Container {
-        Container {
-            name: format!("{cluster}-control-plane"),
-            image: "kindest/node:v1.37.0".into(),
-            running,
-            networks: vec!["kind".into()],
-            ports: vec![],
-            kind_cluster: Some(cluster.into()),
-            onboard_cluster: None,
-        }
-    }
-
-    fn context(name: &str) -> KubeContext {
+    fn context(name: &str, current: bool) -> KubeContext {
         KubeContext {
             name: name.into(),
-            current: false,
+            current,
         }
     }
 
-    fn inputs(chosen: bool) -> Inputs<'static> {
+    fn inputs(context: Option<&str>) -> Inputs<'_> {
         Inputs {
-            cluster: "tenir",
-            chosen,
-            docker_context: None,
+            context,
+            kubeconfig: None,
+            registry: None,
         }
     }
 
     #[test]
-    fn found_when_the_cluster_runs() {
-        let (findings, observed, read) = judge(
-            &inputs(true),
-            Ok(vec![context("kind-tenir"), context("gke_prod")]),
-            Ok(vec![node("tenir", true)]),
+    fn found_when_the_kubeconfig_has_the_context_named() {
+        let (findings, observed) = judge(
+            &inputs(Some("gke-lab")),
+            Ok(vec![context("kind-tenir", true), context("gke-lab", false)]),
         );
-        assert!(read, "preflight reads it");
-        assert_eq!(findings[0].status, Status::Found);
-        assert_eq!(
-            findings[0].what,
-            "The kind cluster tenir runs, and its context is kind-tenir. The kubeconfig's other contexts: gke_prod."
-        );
-        assert_eq!(
-            observed.kind_clusters.expect("listed")[0].nodes,
-            ["tenir-control-plane"]
-        );
+        assert_eq!(findings[0].status, Status::Found, "{findings:?}");
+        assert_eq!(observed.context.as_deref(), Some("gke-lab"));
     }
 
     #[test]
-    fn missing_when_stopped_with_the_start() {
-        let (findings, _, read) = judge(
-            &inputs(true),
-            Ok(vec![context("kind-tenir")]),
-            Ok(vec![node("tenir", false)]),
+    fn missing_when_the_context_named_is_not_there() {
+        let (findings, observed) = judge(&inputs(Some("gke-lab")), Ok(vec![context("k3s", true)]));
+        assert_eq!(findings[0].status, Status::Missing);
+        assert_eq!(findings[0].fix_by, Some(FixBy::Person));
+        assert!(findings[0].what.contains("it has k3s"), "{findings:?}");
+        assert_eq!(observed.context, None, "nothing to read");
+    }
+
+    #[test]
+    fn the_current_context_is_the_default_choice() {
+        let (findings, observed) = judge(
+            &inputs(None),
+            Ok(vec![context("minikube", false), context("k3s", true)]),
         );
-        assert!(!read);
+        assert_eq!(findings[0].status, Status::Choose, "{findings:?}");
+        assert_eq!(observed.context.as_deref(), Some("k3s"));
+    }
+
+    #[test]
+    fn missing_when_the_kubeconfig_has_no_context() {
+        let (findings, _) = judge(&inputs(None), Ok(Vec::new()));
         assert_eq!(findings[0].status, Status::Missing);
         assert!(findings[0].blocks());
-        assert_eq!(
-            findings[0].fix.as_deref(),
-            Some("docker start tenir-control-plane")
-        );
-    }
-
-    #[test]
-    fn missing_made_by_a_step_when_there_is_none() {
-        let (findings, _, read) = judge(&inputs(false), Ok(vec![]), Ok(vec![]));
-        assert!(!read);
-        assert_eq!(findings[0].status, Status::Missing);
-        assert_eq!(findings[0].fix_by, Some(FixBy::Onboard));
-        assert!(!findings[0].blocks());
-    }
-
-    #[test]
-    fn choose_when_other_kind_clusters_are_here() {
-        let (findings, _, _) = judge(
-            &inputs(false),
-            Ok(vec![context("kind-lab")]),
-            Ok(vec![node("lab", true)]),
-        );
-        assert_eq!(findings[0].status, Status::Choose);
-        let choice = findings[0].choice.as_ref().expect("choice");
-        assert_eq!(choice.flag, "--cluster");
-        assert_eq!(choice.default, "tenir");
-        assert_eq!(choice.options, ["tenir", "lab"]);
-        // Once the name is chosen, there is nothing to choose.
-        let (findings, _, _) = judge(
-            &inputs(true),
-            Ok(vec![context("kind-lab")]),
-            Ok(vec![node("lab", true)]),
-        );
+        let (findings, _) = judge(&inputs(None), Err("no such file".into()));
         assert_eq!(findings[0].status, Status::Missing);
     }
 
@@ -388,17 +287,11 @@ mod tests {
         let judged = Ok(Judged {
             met: 9,
             not_met: 1,
-            unknown: 1,
-            not_met_reasons: vec!["agent-substrate/kubernetes: 1.35 is older than 1.36".into()],
+            unknown: 2,
+            not_met_reasons: vec!["kernel: 6.6.12 is below 6.7".into()],
         });
-        let finding = preflight_finding("kind-tenir", &judged);
+        let finding = preflight_finding("lab", &judged);
         assert_eq!(finding.status, Status::Missing);
-        assert!(
-            finding
-                .what
-                .ends_with("First not met: agent-substrate/kubernetes: 1.35 is older than 1.36")
-        );
-        let finding = preflight_finding("kind-tenir", &Err("refused".into()));
-        assert_eq!(finding.status, Status::Unknown);
+        assert!(finding.what.contains("First not met: kernel"), "{}", finding.what);
     }
 }
