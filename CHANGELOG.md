@@ -91,7 +91,7 @@ A record from 0.6.2 reads as before, and a cluster with a platform goes on as it
 - **The console scenario.** It builds the same platform, and no browser was driven from a script for this release.
 - **The onboarding test on this release's commit.** It copies Tenir's own images, which are private. It last kept the sample task on `main` at `4d08085`. Merged after that commit: #138, #139, #140, #141, #142, #143, #144, #145, #146, #147, and this release's version change.
 
-What passed on the release candidate, built from this release's commit by the release workflow: CI's six jobs, the release build, the gate's matrix, the gate through `tenir verify`, and the live contract test against GitHub.
+What passed on the release candidate, which the release workflow built from this release's pull request before its last changes, to the release workflow, Releasing and these notes only: CI's six jobs, the release build, the gate's matrix, the gate through `tenir verify`, and the live contract test against GitHub.
 
 ## [0.6.2] - 2026-11-26
 
