@@ -27,9 +27,9 @@ on:
         required: false
         default: ""
       runner:
-        description: The runner, a label of GitHub's or the name of one of the organisation's larger runners. ubuntu-latest when empty.
+        description: The runner, the name of one of the organisation's larger runners or a label of GitHub's, such as ubuntu-latest.
         required: false
-        default: ""
+        default: tenir-suite-4core
 
 permissions:
   contents: read
@@ -48,8 +48,9 @@ jobs:
   suite:
     # ubuntu-latest's two CPUs and 7.7 GiB, for a private repository, are
     # too few for the platform and the worker pool that most scenarios
-    # build, so a candidate's acceptance names a larger runner.
-    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    # build, so the suite runs on the organisation's larger runner,
+    # tenir-suite-4core: Linux x64, Ubuntu, 4 cores and 16 GB.
+    runs-on: ${{ inputs.runner || 'tenir-suite-4core' }}
     # Every scenario of a full run, with the live tests and the console after
     # them, takes hours. GitHub stops a job at six.
     timeout-minutes: 330

@@ -41,10 +41,10 @@ A release's acceptance needs every scenario run, `conflict-allocation` and `engi
 - **The cluster**, on GitHub's runner. The suite workflow, started with the candidate's run, runs `suite/acceptance.sh v<version> --candidate <run> --only cluster`: every scenario of a full run, the live tests but the contract test, and the console scenario in the runner's Chrome. It keeps the logs as the artifact `acceptance-logs`.
 
   ```bash
-  gh workflow run suite.yml --repo tenir-dev/tenir --ref <its branch> -f candidate=<run> -f runner=<a larger runner>
+  gh workflow run suite.yml --repo tenir-dev/tenir --ref <its branch> -f candidate=<run>
   ```
 
-  It runs on the candidate's own commit, whichever branch it is started from. `ubuntu-latest`, for a private repository, has 2 CPUs and 7.7 GiB, too few for the platform and the worker pool that most scenarios build, so `runner` names one of the organisation's larger runners: Linux x64 on Ubuntu, with at least 4 cores and 16 GB.
+  It runs on the candidate's own commit, whichever branch it is started from. `ubuntu-latest`, for a private repository, has 2 CPUs and 7.7 GiB, too few for the platform and the worker pool that most scenarios build, so the workflow runs on the organisation's larger runner `tenir-suite-4core`, GitHub-hosted, Linux x64 on Ubuntu, with 4 cores and 16 GB; `runner` names another.
 
 - **The rest**, on the machine that holds the keys and the seed: `suite/acceptance.sh v<version> --candidate <run> --except cluster` runs the gate's proofs, the live contract test, and the onboarding test, `suite/onboard.sh`. The onboarding test copies the packs' images, so while they are private it waits until they can be pulled without signing in, and runs on its own then, with `--only onboarding`. The onboarding test installs the candidate with its line, from the candidate's files served on that machine, and runs `tenir onboard` until the sample task is kept. It needs the test's seed in `TENIR_ONBOARD_SEED`, and its record in `TENIR_ONBOARD_RESET`, which the test resets, as [Testing](testing.md#the-onboarding-test) says. The candidate's image goes to `TENIR_IMAGE_REPOSITORY`, a repository that the gate's runner can pull, such as a registry on that machine.
 
