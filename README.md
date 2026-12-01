@@ -22,7 +22,6 @@ An open source agent that builds, runs and keeps the platform your AI agents nee
 
 You need a Kubernetes cluster of your own, a registry of your own and an S3-compatible bucket. The cluster can be any provider's, or kind, k3d or minikube on a laptop. You need no paid GitHub plan and no runner: the gate runs on GitHub's own runners, and the keeper enforces it on every account.
 
-
 ```bash
 curl -fsSL https://dl.tenir.dev/install.sh | bash    # installs tenir, checked against the release's sums
 tenir onboard --context <yours> --registry <yours>   # your cluster, a record behind the gate, an agent kept
