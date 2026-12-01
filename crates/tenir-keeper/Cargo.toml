@@ -41,6 +41,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
 
 [dev-dependencies]
+base64.workspace = true
 insta.workspace = true
 rustls.workspace = true
 wiremock.workspace = true

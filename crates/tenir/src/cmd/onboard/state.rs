@@ -97,6 +97,10 @@ pub struct Choices {
     /// record's charter names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    /// The files of the registry's credentials, by their paths, and
+    /// whether Tenir writes a pull secret.
+    #[serde(default, skip_serializing_if = "super::credentials::Files::is_empty")]
+    pub registry_auth: super::credentials::Files,
     /// The repository Tenir's own image came from, once the step `gate` or
     /// `images` used it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

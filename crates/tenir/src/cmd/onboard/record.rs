@@ -11,6 +11,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -49,6 +50,8 @@ pub struct Inputs<'a> {
     pub kubeconfig: Option<&'a Path>,
     /// The registry the cluster pulls from, which the charter names.
     pub registry: &'a str,
+    /// What preflight reads the registry with: the read credentials' file.
+    pub credentials: CredentialSource,
     /// The folder beside the state where the step keeps preflight's report.
     pub keep: &'a Path,
     pub say: &'a dyn Fn(&str),
@@ -225,7 +228,7 @@ pub async fn make(
     let observed = preflight::collect(
         &reader,
         Some(inputs.registry),
-        CredentialSource::None,
+        inputs.credentials.clone(),
         false,
     )
     .await?;
@@ -234,7 +237,17 @@ pub async fn make(
     super::state::private_dir(inputs.keep)?;
     std::fs::write(inputs.keep.join("preflight.json"), &report)?;
 
-    let files = files(inputs.cluster, &login, inputs.team, inputs.owner, &report)?;
+    let mut files = files(inputs.cluster, &login, inputs.team, inputs.owner, &report)?;
+    // Where the owner's plan has no environments, the gate's workflow
+    // names none: its key is a secret of the repository.
+    let made = slot.clone().context("the repository is made")?;
+    if !rulesets_allowed(github, &made).await? {
+        for (path, content) in &mut files {
+            if path == WORKFLOW_PATH {
+                *content = without_environment(content);
+            }
+        }
+    }
     say(&format!(
         "Committing {} files to {full}: {}.",
         files.len(),
@@ -297,6 +310,34 @@ pub async fn make(
     ))
 }
 
+/// The gate's workflow, as `tenir init` writes it.
+const WORKFLOW_PATH: &str = ".github/workflows/tenir-verify.yml";
+
+/// The gate's workflow without its job's environment and the comment on
+/// it, for a record whose owner's plan has no environments. GitHub makes an
+/// environment, with no secret and no rule, for a job that names one that
+/// is missing, where the plan lets none be configured.
+pub fn without_environment(workflow: &str) -> String {
+    let lines: Vec<&str> = workflow.lines().collect();
+    let Some(at) = lines
+        .iter()
+        .position(|l| l.trim() == "environment: tenir-verify")
+    else {
+        return workflow.to_owned();
+    };
+    let mut from = at;
+    while from > 0 && lines[from - 1].trim_start().starts_with('#') {
+        from -= 1;
+    }
+    let mut out: Vec<&str> = lines[..from].to_vec();
+    out.extend_from_slice(&lines[at + 1..]);
+    let mut text = out.join("\n");
+    if workflow.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
 /// Whether the record may have a ruleset: its plan allows one on a private
 /// repository. `Ok(false)` with GitHub's 403 "Upgrade to GitHub Pro".
 pub async fn rulesets_allowed(github: &GitHub, made: &Made) -> anyhow::Result<bool> {
@@ -339,6 +380,20 @@ mod tests {
             "{charter}"
         );
         assert!(!charter.contains("teams: {}"));
+    }
+
+    #[test]
+    fn without_environments_the_workflow_names_none_and_is_otherwise_the_same() {
+        let without = without_environment(WORKFLOW);
+        assert!(WORKFLOW.contains("    environment: tenir-verify\n"));
+        assert!(!without.contains("environment: tenir-verify"), "{without}");
+        assert!(!without.contains("The environment that holds the gate's key"));
+        assert_eq!(WORKFLOW.lines().count() - 3, without.lines().count());
+        assert!(
+            without.contains("    timeout-minutes: 15\n    env:\n"),
+            "{without}"
+        );
+        assert_eq!(without_environment(&without), without);
     }
 
     #[test]

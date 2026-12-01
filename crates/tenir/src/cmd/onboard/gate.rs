@@ -134,6 +134,12 @@ pub struct Inputs<'a> {
     pub verify: &'a App,
     /// The repository the gate's workflow pulls Tenir's image from.
     pub image_repository: &'a str,
+    /// The charter's registry, whose images the gate reads.
+    pub registry: &'a str,
+    /// The Docker configuration with the registry's pull credentials alone,
+    /// which goes to the record's secret `TENIR_REGISTRY_AUTH`; `None` when
+    /// the person gave none, for a registry anyone may read.
+    pub registry_read: Option<std::path::PathBuf>,
     pub say: &'a dyn Fn(&str),
 }
 
@@ -192,6 +198,10 @@ pub async fn make(
             .await?;
     }
 
+    // The registry's pull credentials, which the workflow signs in with
+    // before tenir verify reads the images it checks.
+    registry_secret(github, inputs, allowed).await?;
+
     // Step 6: a read-only token that cannot approve.
     github
         .expect(
@@ -232,6 +242,48 @@ pub async fn make(
         "{required}; the check tenir/verify on pull request {number} came from {} and passed",
         app.slug
     ))
+}
+
+/// The record's secret `TENIR_REGISTRY_AUTH`, from the file of the
+/// registry's pull credentials: the environment's where the plan has
+/// environments, else the repository's, sealed by `gh` from the file.
+async fn registry_secret(
+    github: &GitHub,
+    inputs: &Inputs<'_>,
+    environments: bool,
+) -> anyhow::Result<()> {
+    let repository = &inputs.record.repository;
+    let name = super::credentials::RECORD_SECRET;
+    let Some(from) = &inputs.registry_read else {
+        (inputs.say)(&format!(
+            "No registry credentials are given: the gate reads {} without signing in.",
+            inputs.registry
+        ));
+        return Ok(());
+    };
+    let (change, at) = if environments {
+        (
+            Change::EnvironmentSecret {
+                repository: repository.clone(),
+                environment: ENVIRONMENT.to_owned(),
+                name: name.to_owned(),
+                from: from.clone(),
+            },
+            format!("/repos/{repository}/environments/{ENVIRONMENT}/secrets/{name}"),
+        )
+    } else {
+        (
+            Change::RepositorySecret {
+                repository: repository.clone(),
+                name: name.to_owned(),
+                from: from.clone(),
+            },
+            format!("/repos/{repository}/actions/secrets/{name}"),
+        )
+    };
+    exec::must(&change, Duration::from_secs(60)).await?;
+    github.expect(Method::GET, &at, None, &[200]).await?;
+    Ok(())
 }
 
 /// Step 3: the environment, for the default branch alone, with the key.

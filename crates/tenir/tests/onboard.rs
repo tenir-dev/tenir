@@ -100,8 +100,12 @@ impl Machine {
         } else {
             "printf 'no oauth token found for github.com\\n' >&2; exit 1".to_owned()
         };
-        // What `gh secret set` reads on its standard input, kept.
-        let secret = quoted(&self.path("gh-secret").display().to_string());
+        // What `gh secret set NAME` reads on its standard input, kept as
+        // gh-secret-NAME.
+        let secret = format!(
+            "{}-\"$3\"",
+            quoted(&self.path("gh-secret").display().to_string())
+        );
         self.script(
             "gh",
             &format!(
@@ -598,7 +602,9 @@ impl Host {
         let docker = r#"D=@MADE@
 if [ "$1" = "--context" ]; then shift 2; fi
 case "$1" in
-  context) printf '%s\n' @CONTEXTS@; exit 0 ;;
+  context)
+    if [ "$2" = inspect ]; then printf 'unix:///stand-in/docker.sock\n'; exit 0; fi
+    printf '%s\n' @CONTEXTS@; exit 0 ;;
   info) printf '%s\n' @INFO@; exit 0 ;;
   build)
     last=; for word in "$@"; do last=$word; done
@@ -607,7 +613,13 @@ case "$1" in
     if [ -x "$last/agent" ]; then : > "$D/echo-agent-runnable"; fi
     printf '%s\n' "$*" > "$D/echo-build"
     exit 0 ;;
-  push) printf '%s\n' "$2" >> "$D/pushed"; exit 0 ;;
+  push)
+    printf '%s\n' "$2" >> "$D/pushed"
+    printf '%s %s\n' "${DOCKER_CONFIG:--}" "${DOCKER_HOST:--}" >> "$D/pushed-with"
+    if [ -n "${DOCKER_CONFIG:-}" ]; then
+      while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$DOCKER_CONFIG/config.json" > "$D/push-config"
+    fi
+    exit 0 ;;
 esac
 exit 2
 "#
@@ -945,10 +957,28 @@ fn by_hand_charter(init: &str, login: &str) -> String {
 
 /// GitHub's stand-in that takes the record's writes.
 async fn github_taking_the_record() -> MockServer {
+    github_taking_the_record_on(true).await
+}
+
+/// The same, on a plan with rulesets and environments on a private
+/// repository, or on a free one without.
+async fn github_taking_the_record_on(pro: bool) -> MockServer {
     let server = github().await;
     let answer = |status: u16, body: Value| ResponseTemplate::new(status).set_body_json(body);
     let repo = "/repos/alice/tenir-record";
     for (verb, at, response) in [
+        (
+            "GET",
+            format!("{repo}/rules/branches/main"),
+            if pro {
+                answer(200, json!([]))
+            } else {
+                answer(
+                    403,
+                    json!({ "message": "Upgrade to GitHub Pro or make this repository public to enable this feature." }),
+                )
+            },
+        ),
         (
             "GET",
             "/users/alice".to_owned(),
@@ -1925,6 +1955,16 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
             answer(200, json!({ "name": "TENIR_VERIFY_PRIVATE_KEY" })),
         ),
         (
+            "GET",
+            format!("{repo}/environments/tenir-verify/secrets/TENIR_REGISTRY_AUTH"),
+            answer(200, json!({ "name": "TENIR_REGISTRY_AUTH" })),
+        ),
+        (
+            "GET",
+            format!("{repo}/actions/secrets/TENIR_REGISTRY_AUTH"),
+            answer(200, json!({ "name": "TENIR_REGISTRY_AUTH" })),
+        ),
+        (
             "PUT",
             format!("{repo}/actions/permissions/workflow"),
             ResponseTemplate::new(204),
@@ -2023,8 +2063,24 @@ struct Gate {
     verify_key: String,
 }
 
+/// The registry's credentials the person gave, as their files hold them.
+#[derive(Default)]
+struct RegistryFiles {
+    push: Option<&'static str>,
+    read: Option<&'static str>,
+    pull_secret: bool,
+}
+
+/// A token for the stand-in registry, which nothing may print.
+const REGISTRY_TOKEN: &str = "registry-push-token-never-to-be-printed-0001";
+const REGISTRY_READ_TOKEN: &str = "registry-read-token-never-to-be-printed-0002";
+
 impl Gate {
     async fn new(wrong: GateWrong) -> Self {
+        Self::with_files(wrong, &RegistryFiles::default()).await
+    }
+
+    async fn with_files(wrong: GateWrong, files: &RegistryFiles) -> Self {
         let github = github_for_the_gate(wrong).await;
         let cluster = cluster_stand_in().await;
         let registry = registry().await;
@@ -2041,11 +2097,23 @@ impl Gate {
             file.display().to_string()
         };
         let at = json!({ "at": "2026-11-28T00:00:00Z" });
+        let mut auth = serde_json::Map::new();
+        for (key, text) in [("push", files.push), ("read", files.read)] {
+            if let Some(text) = text {
+                let file = host.machine.path(&format!("registry-{key}"));
+                std::fs::write(&file, text).expect("credentials' file");
+                auth.insert(key.to_owned(), json!(file.display().to_string()));
+            }
+        }
+        if files.pull_secret {
+            auth.insert("pullSecret".to_owned(), json!(true));
+        }
         let state = json!({
             "version": 1, "cluster": "tenir",
             "chosen": {
                 "owner": "alice", "repository": "tenir-record", "team": "growth",
                 "context": CONTEXT, "registry": format!("localhost:{port}/tenir"),
+                "registryAuth": auth,
             },
             "done": {
                 "owner": at, "repository": at, "cluster": at, "team": at, "preflight": at,
@@ -2163,7 +2231,8 @@ async fn the_gate_is_what_the_gate_guide_makes_by_hand_on_github_s_runners() {
         Some("secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record --env tenir-verify")
     );
     assert_eq!(
-        std::fs::read_to_string(gate.host.machine.path("gh-secret")).expect("sealed by gh"),
+        std::fs::read_to_string(gate.host.machine.path("gh-secret-TENIR_VERIFY_PRIVATE_KEY"))
+            .expect("sealed by gh"),
         gate.verify_key,
         "the gate's app's key, from its file"
     );
@@ -2332,7 +2401,8 @@ async fn where_the_plan_allows_no_ruleset_the_gate_is_set_up_and_the_keeper_enfo
         Some("secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record")
     );
     assert_eq!(
-        std::fs::read_to_string(gate.host.machine.path("gh-secret")).expect("sealed by gh"),
+        std::fs::read_to_string(gate.host.machine.path("gh-secret-TENIR_VERIFY_PRIVATE_KEY"))
+            .expect("sealed by gh"),
         gate.verify_key,
         "the gate's app's key, from its file"
     );
@@ -4254,7 +4324,7 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
 }
 
 #[tokio::test]
-async fn the_step_images_waits_for_a_sign_in_that_a_registry_asks_for_and_names_the_docker_login() {
+async fn the_step_images_waits_for_a_sign_in_that_a_registry_asks_for_and_names_the_file_to_give() {
     let images = Images::new(Source::AsksForASignIn).await;
     let output = images.run();
     let ran = parsed(&output);
@@ -4266,7 +4336,7 @@ async fn the_step_images_waits_for_a_sign_in_that_a_registry_asks_for_and_names_
     assert!(
         why.starts_with("1 of ")
             && why.contains(&format!(
-                "sign in to {host} with `docker login {host}`, then run tenir onboard again"
+                "give {host}'s credentials in the Docker configuration that --registry-auth names, then run tenir onboard again"
             )),
         "{why}"
     );
@@ -5137,5 +5207,353 @@ async fn status_gives_every_step_done_or_not_and_the_next_one() {
         stdout(&words).contains("Step 15 of 18, sample (by tenir)"),
         "{}",
         stdout(&words)
+    );
+}
+
+// The registry's credentials, from the files the person gives alone.
+
+/// The stand-in registry's host, as the gate's state names it.
+fn registry_host(gate: &Gate) -> String {
+    format!("localhost:{}", gate._registry.address().port())
+}
+
+fn basic(user: &str, token: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"))
+}
+
+#[tokio::test]
+async fn the_gate_reads_the_registry_with_read_only_credentials_as_the_record_s_secret() {
+    let push = format!("robot:{REGISTRY_TOKEN}\n");
+    let read = format!("reader:{REGISTRY_READ_TOKEN}\n");
+    let gate = Gate::with_files(
+        GateWrong::default(),
+        &RegistryFiles {
+            push: Some(Box::leak(push.into_boxed_str())),
+            read: Some(Box::leak(read.into_boxed_str())),
+            pull_secret: false,
+        },
+    )
+    .await;
+    let output = gate.run();
+    let printed = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    // The plan has environments: the secret is the environment's, sealed
+    // by gh from the file onboarding wrote for the registry alone.
+    let log = gate.host.machine.log("gh");
+    assert!(
+        log.iter()
+            .any(|l| l
+                == "secret set TENIR_REGISTRY_AUTH --repo alice/tenir-record --env tenir-verify"),
+        "{log:?}"
+    );
+    let sealed: Value = serde_json::from_str(
+        &std::fs::read_to_string(gate.host.machine.path("gh-secret-TENIR_REGISTRY_AUTH"))
+            .expect("sealed by gh"),
+    )
+    .expect("a Docker configuration");
+    assert_eq!(
+        sealed,
+        json!({ "auths": { registry_host(&gate): { "auth": basic("reader", REGISTRY_READ_TOKEN) } } })
+    );
+    assert!(!printed.contains("can push to"), "{printed}");
+    for token in [REGISTRY_TOKEN, REGISTRY_READ_TOKEN] {
+        assert!(!printed.contains(token), "{printed}");
+        assert!(!gate.host.state().to_string().contains(token));
+    }
+}
+
+#[tokio::test]
+async fn without_read_credentials_the_push_file_serves_and_onboarding_says_who_can_push() {
+    let gate = Gate::with_files(
+        GateWrong {
+            no_rulesets: true,
+            ..GateWrong::default()
+        },
+        &RegistryFiles::default(),
+    )
+    .await;
+    // A Docker configuration that names another registry too: only the
+    // charter's registry's entry reaches the record.
+    let host = registry_host(&gate);
+    let push = gate.host.machine.path("registry-push");
+    std::fs::write(
+        &push,
+        json!({ "auths": {
+            "ghcr.io": { "auth": basic("someone", "ghcr-token-not-for-the-record") },
+            host.as_str(): { "auth": basic("robot", REGISTRY_TOKEN) },
+        } })
+        .to_string(),
+    )
+    .expect("push file");
+    let output = gate.host.tenir(&[
+        "onboard",
+        "--json",
+        "--until",
+        "gate",
+        "--api",
+        &gate.api,
+        "--registry-auth",
+        &push.display().to_string(),
+    ]);
+    let printed = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let log = gate.host.machine.log("gh");
+    assert!(
+        log.iter()
+            .any(|l| l == "secret set TENIR_REGISTRY_AUTH --repo alice/tenir-record"),
+        "a repository secret, with no environment: {log:?}"
+    );
+    let sealed = std::fs::read_to_string(gate.host.machine.path("gh-secret-TENIR_REGISTRY_AUTH"))
+        .expect("sealed by gh");
+    let sealed: Value = serde_json::from_str(&sealed).expect("JSON");
+    assert_eq!(
+        sealed,
+        json!({ "auths": { host.as_str(): { "auth": basic("robot", REGISTRY_TOKEN) } } })
+    );
+    assert!(
+        printed.contains(&format!(
+            "No --registry-read-auth: the gate reads {host}/tenir with the push credentials of --registry-auth, so whoever can change the record's workflow can push to {host}/tenir"
+        )),
+        "{printed}"
+    );
+    assert!(!printed.contains(REGISTRY_TOKEN), "{printed}");
+    // The state keeps the file's path, never what it holds.
+    let state = gate.host.state();
+    assert_eq!(
+        state["chosen"]["registryAuth"]["push"],
+        json!(push.display().to_string())
+    );
+    assert!(!state.to_string().contains(REGISTRY_TOKEN));
+}
+
+#[tokio::test]
+async fn a_push_file_left_to_a_credential_helper_is_refused_before_any_step() {
+    let gate = Gate::new(GateWrong::default()).await;
+    let host = registry_host(&gate);
+    let push = gate.host.machine.path("registry-push");
+    std::fs::write(
+        &push,
+        json!({ "auths": { host.as_str(): {} }, "credsStore": "osxkeychain" }).to_string(),
+    )
+    .expect("push file");
+    let output = gate.host.tenir(&[
+        "onboard",
+        "--json",
+        "--until",
+        "gate",
+        "--api",
+        &gate.api,
+        "--registry-auth",
+        &push.display().to_string(),
+    ]);
+    let printed = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert!(printed.contains("--registry-auth: "), "{printed}");
+    assert!(
+        printed
+            .contains("docker-credential-osxkeychain, and Tenir reads no helper and no keychain"),
+        "{printed}"
+    );
+    assert!(
+        gate.host
+            .machine
+            .log("gh")
+            .iter()
+            .all(|l| !l.starts_with("secret"))
+    );
+    assert!(
+        gate.requests()
+            .await
+            .iter()
+            .all(|r| r.method.as_str() == "GET")
+    );
+}
+
+#[tokio::test]
+async fn the_step_install_writes_the_registry_s_secrets_from_the_files_and_a_pull_secret_when_asked()
+ {
+    let push = format!("robot:{REGISTRY_TOKEN}\n");
+    let read = format!("reader:{REGISTRY_READ_TOKEN}\n");
+    let gate = Gate::with_files(
+        GateWrong::default(),
+        &RegistryFiles {
+            push: Some(Box::leak(push.into_boxed_str())),
+            read: Some(Box::leak(read.into_boxed_str())),
+            pull_secret: true,
+        },
+    )
+    .await;
+    let output = gate.run();
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    let host = registry_host(&gate);
+    let image = format!("{host}/tenir/tenir@sha256:{}", "5".repeat(64));
+    let state_file = gate.host.machine.path("tenir/onboard/tenir.json");
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).expect("state")).expect("JSON");
+    state["done"]["images"] = json!({ "at": "2026-11-28T00:00:00Z" });
+    state["images"] = json!({ "tenirImage": image });
+    std::fs::write(&state_file, state.to_string()).expect("state");
+    let printed = gate.host.machine.tenir(
+        &[
+            "install",
+            "--cluster",
+            "tenir",
+            "--repository",
+            "https://github.com/alice/tenir-record.git",
+            "--image",
+            &image,
+        ],
+        None,
+    );
+    assert!(printed.status.success(), "{}", both(&printed));
+    let objects: Vec<Value> = serde_saphyr::from_multiple(&stdout(&printed)).expect("manifests");
+    let objects: Vec<Value> = objects.into_iter().filter(Value::is_object).collect();
+    let holds = Holds::default();
+    holding_the_install(&gate._cluster, &holds, &objects).await;
+
+    let output = gate.host.tenir(&[
+        "onboard", "--json", "--until", "install", "--api", &gate.api,
+    ]);
+    let printed = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let config = |name: &str, namespace: &str| -> Value {
+        let secret = holds.at(&format!("/api/v1/namespaces/{namespace}/secrets/{name}"));
+        assert_eq!(secret["type"], "kubernetes.io/dockerconfigjson", "{name}");
+        serde_json::from_str(
+            secret["stringData"][".dockerconfigjson"]
+                .as_str()
+                .expect("config"),
+        )
+        .expect("JSON")
+    };
+    let pushes = json!({ "auths": { host.as_str(): { "auth": basic("robot", REGISTRY_TOKEN) } } });
+    let reads =
+        json!({ "auths": { host.as_str(): { "auth": basic("reader", REGISTRY_READ_TOKEN) } } });
+    assert_eq!(config("tenir-registry-push", "tenir-system"), pushes);
+    assert_eq!(config("tenir-registry-read", "tenir-system"), reads);
+    // The pull secret, in each of Tenir's namespaces, on every service
+    // account there, the default one too.
+    let namespaces: Vec<&str> = objects
+        .iter()
+        .filter(|o| o["kind"] == "Namespace")
+        .filter_map(|o| o["metadata"]["name"].as_str())
+        .collect();
+    assert!(!namespaces.is_empty());
+    for namespace in &namespaces {
+        assert_eq!(
+            config("tenir-registry-pull", namespace),
+            reads,
+            "{namespace}"
+        );
+        let default = holds.at(&format!(
+            "/api/v1/namespaces/{namespace}/serviceaccounts/default"
+        ));
+        assert_eq!(
+            default["imagePullSecrets"],
+            json!([{ "name": "tenir-registry-pull" }])
+        );
+    }
+    let keeper = holds.at("/api/v1/namespaces/tenir-system/serviceaccounts/tenir-keeper");
+    assert_eq!(
+        keeper["imagePullSecrets"],
+        json!([{ "name": "tenir-registry-pull" }])
+    );
+    assert!(
+        printed.contains("atelet, which pulls the tasks' images, never reads a pull secret"),
+        "{printed}"
+    );
+    for token in [REGISTRY_TOKEN, REGISTRY_READ_TOKEN] {
+        assert!(!printed.contains(token), "{printed}");
+    }
+}
+
+#[tokio::test]
+async fn the_sample_is_pushed_with_tenir_s_file_alone_and_no_credential_is_printed() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    let token_file = sample.host.machine.path("registry-push");
+    std::fs::write(&token_file, format!("robot:{REGISTRY_TOKEN}\n")).expect("token file");
+    sample.change_state(|state| {
+        state["chosen"]["registryAuth"] = json!({ "push": token_file });
+    });
+    // A title that carries the token: shown hidden, by value.
+    sample
+        .world
+        .lock()
+        .expect("the world")
+        .pulls
+        .get_mut(&1)
+        .expect("ops' change")
+        .title = format!("The charter: a second team {REGISTRY_TOKEN}");
+    let output = sample.run(&["--yes", "--approve", "build,placement"]);
+    let printed = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let made = |name: &str| {
+        std::fs::read_to_string(sample.host.machine.path("made").join(name)).expect(name)
+    };
+    let keys = sample.host.machine.path("tenir/onboard/lab/registry-push");
+    assert_eq!(
+        made("pushed-with"),
+        format!("{} unix:///stand-in/docker.sock\n", keys.display()),
+        "Tenir's own Docker configuration, and the daemon the context names"
+    );
+    let config: Value = serde_json::from_str(&made("push-config")).expect("JSON");
+    assert_eq!(
+        config,
+        json!({ "auths": { "localhost:5002": { "auth": basic("robot", REGISTRY_TOKEN) } } })
+    );
+    assert!(!printed.contains(REGISTRY_TOKEN), "{printed}");
+    assert!(
+        printed.contains("[REDACTED_SECRET:registry-credential]"),
+        "{printed}"
+    );
+}
+
+#[tokio::test]
+async fn on_a_free_plan_the_record_s_workflow_names_no_environment() {
+    let github = github_taking_the_record_on(false).await;
+    let cluster = cluster_stand_in().await;
+    let registry = registry().await;
+    let port = registry.address().port();
+    let host = Host::new(&cluster);
+    let at = json!({ "at": "2026-11-28T00:00:00Z" });
+    let state = json!({
+        "version": 1, "cluster": "tenir",
+        "chosen": {
+            "owner": "alice", "repository": "tenir-record", "team": "growth",
+            "context": CONTEXT, "registry": format!("localhost:{port}/tenir"),
+        },
+        "done": { "owner": at, "repository": at, "cluster": at, "team": at, "preflight": at },
+    });
+    std::fs::create_dir_all(host.machine.path("tenir/onboard")).expect("onboard");
+    std::fs::write(
+        host.machine.path("tenir/onboard/tenir.json"),
+        state.to_string(),
+    )
+    .expect("state");
+    let output = host.tenir(&[
+        "onboard",
+        "--json",
+        "--yes",
+        "--until",
+        "record",
+        "--api",
+        &github.uri(),
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    let requests = github.received_requests().await.expect("recorded");
+    let workflow = bodies(&requests, "POST", "/repos/alice/tenir-record/git/blobs")
+        .into_iter()
+        .filter_map(|b| b["content"].as_str().map(str::to_owned))
+        .find(|c| c.starts_with("# The gate."))
+        .expect("the workflow");
+    assert!(!workflow.contains("environment:"), "{workflow}");
+    assert!(
+        workflow.contains("    runs-on: ubuntu-latest\n"),
+        "{workflow}"
+    );
+    assert!(
+        workflow.contains("secrets.TENIR_REGISTRY_AUTH"),
+        "{workflow}"
     );
 }

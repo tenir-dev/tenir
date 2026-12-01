@@ -123,6 +123,26 @@ pub struct Keeper {
     /// tags, when it is private.
     #[arg(long, env = "TENIR_RELEASES_AUTH")]
     pub releases_auth: Option<PathBuf>,
+    /// A Docker configuration file with the pull credentials of the
+    /// charter's registry, read as a file alone: the keeper reads the
+    /// placements' wraps and the declared images with it. The `tenir`
+    /// pack mounts it from the Secret tenir-registry-read, which `tenir
+    /// onboard` writes from the person's read credentials. Without it, or
+    /// while the Secret is missing, the releases' credential, or none.
+    #[arg(long, env = "TENIR_REGISTRY_AUTH")]
+    pub registry_auth: Option<PathBuf>,
+}
+
+/// What the keeper reads the charter's registry with: the registry's pull
+/// credentials, while their file is there, else the releases' credential,
+/// else Docker's own file, as a file alone.
+fn registry_read(args: &Keeper) -> tenir_oci::registry::CredentialSource {
+    use tenir_oci::registry::CredentialSource;
+    match (&args.registry_auth, &args.releases_auth) {
+        (Some(file), _) if file.exists() => CredentialSource::File(file.clone()),
+        (_, Some(file)) => CredentialSource::File(file.clone()),
+        _ => CredentialSource::DockerConfig,
+    }
 }
 
 /// The storage class the cluster marks as its default.
@@ -250,6 +270,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         trial.registry_secret = args.registry_secret.clone();
         trial.endpoints = args.registry_endpoint.clone();
         trial.job_endpoints = args.registry_endpoint.clone();
+        trial.registry_read = registry_read(args);
         let trials = ClusterTrials {
             reader: reader.clone(),
             writer: writer.clone(),
@@ -286,10 +307,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         // the cluster as its Jobs reach the registry.
         let gate_packs = super::packs()?;
         let endpoints = args.registry_endpoint.clone();
-        let credentials = match &args.releases_auth {
-            Some(file) => tenir_oci::registry::CredentialSource::File(file.clone()),
-            None => tenir_oci::registry::CredentialSource::DockerConfig,
-        };
+        let credentials = registry_read(args);
         keeper.judge = Some(tenir_keeper::accepted::Judge::new(std::sync::Arc::new(
             move |base, head| {
                 super::verify::wraps_with(base, head, &gate_packs, &credentials, &endpoints)

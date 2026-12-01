@@ -386,6 +386,8 @@ spec:
         env:
         - name: TENIR_GITHUB_APP_DIR
           value: /var/run/secrets/tenir/github-app
+        - name: TENIR_REGISTRY_AUTH
+          value: /var/run/secrets/tenir/registry-read/.dockerconfigjson
         - name: TENIR_WORKDIR
           value: /var/lib/tenir/record
         - name: POD_NAME
@@ -448,6 +450,9 @@ spec:
         - mountPath: /var/run/secrets/tenir/console-keeper
           name: console-token
           readOnly: true
+        - mountPath: /var/run/secrets/tenir/registry-read
+          name: registry-read
+          readOnly: true
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -472,6 +477,10 @@ spec:
         secret:
           optional: true
           secretName: tenir-console-keeper
+      - name: registry-read
+        secret:
+          optional: true
+          secretName: tenir-registry-read
       - name: ate-token
         projected:
           sources:

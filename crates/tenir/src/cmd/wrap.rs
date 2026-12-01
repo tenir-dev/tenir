@@ -49,7 +49,8 @@ pub struct Common {
     #[arg(long)]
     pub arch: Option<String>,
     /// A Docker configuration file with the registries' credentials. Without
-    /// it, $DOCKER_CONFIG/config.json or ~/.docker/config.json.
+    /// it, $DOCKER_CONFIG/config.json or ~/.docker/config.json, read as a file:
+    /// an entry left to a credential helper is refused.
     #[arg(long, value_name = "FILE")]
     pub registry_config: Option<PathBuf>,
     /// Reach a registry elsewhere than at its name, as the nodes' containerd

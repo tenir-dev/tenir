@@ -28,6 +28,9 @@ pub struct Inputs<'a> {
     /// The repository Tenir's own image is copied from, under this
     /// release's tag.
     pub repository: &'a str,
+    /// What every registry is read and the person's pushed with: the
+    /// Docker configuration of `--registry-auth`, read as a file alone.
+    pub credentials: &'a CredentialSource,
     /// Says how each image ended, as it ends.
     pub say: &'a dyn Fn(&str),
 }
@@ -42,15 +45,15 @@ pub enum Ended {
     Waits(String),
 }
 
-/// Copies the release into the cluster's registry, with the person's own
-/// Docker credentials for the registries it reads.
+/// Copies the release into the cluster's registry, with the credentials of
+/// the person's file for the registries it reads and the one it pushes to.
 pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
     let registry = RegistryPath::parse(inputs.registry)
         .map_err(|e| anyhow::anyhow!("the cluster's registry: {e}"))?;
     let report = copy_images::copy_release(
         &registry,
         inputs.repository,
-        &CredentialSource::DockerConfig,
+        inputs.credentials,
         &[],
         JOBS,
         |outcome| (inputs.say)(&said(&outcome)),
@@ -108,7 +111,11 @@ pub fn ended(report: &Report) -> anyhow::Result<Ended> {
     let sign_in: Vec<String> = report
         .sign_in
         .iter()
-        .map(|host| format!("sign in to {host} with `docker login {host}`"))
+        .map(|host| {
+            format!(
+                "give {host}'s credentials in the Docker configuration that --registry-auth names"
+            )
+        })
         .collect();
     let others: Vec<&str> = report
         .failed
@@ -119,7 +126,7 @@ pub fn ended(report: &Report) -> anyhow::Result<Ended> {
     let failed = report.failed.len();
     if others.is_empty() {
         return Ok(Ended::Waits(format!(
-            "{failed} of {all} images were refused without your credentials for their registry: {}, then run tenir onboard again. Signed in already? Then the `docker-credential-…` helper first on your PATH may not be the one that holds the sign-in. The {copied} in the registry already are left alone.",
+            "{failed} of {all} images were refused without your credentials for their registry: {}, then run tenir onboard again. Tenir reads that file alone, never a credential helper or the keychain. The {copied} in the registry already are left alone.",
             sign_in.join("; ")
         )));
     }
@@ -190,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn refusals_for_want_of_a_sign_in_wait_with_the_docker_login_to_run() {
+    fn refusals_for_want_of_a_sign_in_wait_with_the_file_to_give() {
         let report = Report {
             images: vec![copied("redis", true)],
             failed: vec![
@@ -203,7 +210,7 @@ mod tests {
         assert_eq!(
             ended(&report).expect("waits"),
             Ended::Waits(
-                "2 of 3 images were refused without your credentials for their registry: sign in to ghcr.io with `docker login ghcr.io`, then run tenir onboard again. Signed in already? Then the `docker-credential-…` helper first on your PATH may not be the one that holds the sign-in. The 1 in the registry already are left alone.".to_owned()
+                "2 of 3 images were refused without your credentials for their registry: give ghcr.io's credentials in the Docker configuration that --registry-auth names, then run tenir onboard again. Tenir reads that file alone, never a credential helper or the keychain. The 1 in the registry already are left alone.".to_owned()
             )
         );
     }
@@ -221,7 +228,7 @@ mod tests {
         let error = ended(&report).expect_err("fails").to_string();
         assert_eq!(
             error,
-            "2 of 2 images could not be copied: redis:8@sha256:3: the registry did not give it. Also sign in to ghcr.io with `docker login ghcr.io`"
+            "2 of 2 images could not be copied: redis:8@sha256:3: the registry did not give it. Also give ghcr.io's credentials in the Docker configuration that --registry-auth names"
         );
     }
 

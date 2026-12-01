@@ -302,6 +302,16 @@ impl Validate for Platform {
                     );
                 }
             }
+            // The cluster pulls these while the switch holds: a tag could be
+            // moved to another image, so each names its digest.
+            for (key, image) in c.change.iter().flat_map(|change| &change.wrapped) {
+                if image.digest().is_none() {
+                    errors.push(
+                        format!("{field}.change.wrapped.{key}"),
+                        "must be pinned by digest",
+                    );
+                }
+            }
             for key in c.parameters.keys() {
                 let ok = key.chars().next().is_some_and(|ch| ch.is_ascii_lowercase())
                     && key.chars().all(|ch| ch.is_ascii_alphanumeric());

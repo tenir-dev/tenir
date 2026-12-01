@@ -3,8 +3,9 @@
 
 //! The registry the person names: the cluster pulls from it, onboarding
 //! pushes to it, and the gate reads the images it checks from it, on
-//! GitHub's runners. Tenir creates no registry. The probe only pulls, as
-//! anyone, and reads no credential of the person's.
+//! GitHub's runners. Tenir creates no registry. The probe only pulls: as
+//! anyone, and with the read credentials' file the person gave, read as a
+//! file alone.
 
 use std::time::Duration;
 
@@ -18,6 +19,9 @@ const LIMIT: Duration = Duration::from_secs(20);
 pub struct Inputs<'a> {
     /// The registry path the person named, such as `ghcr.io/acme/agents`.
     pub named: Option<&'a str>,
+    /// The file of the registry's read credentials: `--registry-read-auth`,
+    /// or else `--registry-auth`.
+    pub credentials: Option<&'a std::path::Path>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -35,7 +39,14 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
     let Some(named) = inputs.named else {
         return (vec![unnamed()], Observed::default());
     };
-    let report = pull(named).await;
+    let credentials = match inputs.credentials {
+        Some(path) => CredentialSource::Registry {
+            path: path.to_owned(),
+            host: super::credentials::host(named).to_owned(),
+        },
+        None => CredentialSource::None,
+    };
+    let report = pull(named, credentials).await;
     (
         vec![named_finding(named, &report)],
         Observed {
@@ -45,13 +56,13 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
     )
 }
 
-/// A pull of the probe image, as anyone.
-async fn pull(path: &str) -> Result<ProbeReport, String> {
+/// A pull of the probe image, as anyone, and with the credentials given.
+async fn pull(path: &str, credentials: CredentialSource) -> Result<ProbeReport, String> {
     let probe = OciProbe {
         repository: path.to_owned(),
         image: None,
         push: false,
-        credentials: CredentialSource::None,
+        credentials,
     };
     match tokio::time::timeout(LIMIT, tenir_oci::probe(&probe)).await {
         Err(_) => Err(format!("it did not answer within {} s", LIMIT.as_secs())),
@@ -81,6 +92,34 @@ fn named_finding(named: &str, report: &Result<ProbeReport, String>) -> Finding {
         }
         Ok(report) => report,
     };
+    if let tenir_oci::registry::Credentials::Unusable { reason } = &report.credentials {
+        return Finding::missing(
+            id,
+            Probe::Registry,
+            format!("The credentials given for {named} cannot be used: {reason}"),
+            "give a file that holds them with --registry-auth or --registry-read-auth",
+        );
+    }
+    match &report.pull {
+        Some(Access::Allowed { .. } | Access::Missing) => {
+            return Finding::found(
+                id,
+                Probe::Registry,
+                format!(
+                    "{named} answers a pull with the read credentials given: the gate on GitHub's runners reads it with them, and the cluster's nodes pull as they are set up to."
+                ),
+            );
+        }
+        Some(Access::Denied { reason }) => {
+            return Finding::missing(
+                id,
+                Probe::Registry,
+                format!("{named} refused a pull with the read credentials given: {reason}"),
+                "give credentials that may pull from it with --registry-read-auth or --registry-auth",
+            );
+        }
+        _ => {}
+    }
     match &report.anonymous_pull {
         Access::Allowed { .. } | Access::Missing => Finding::found(
             id,
@@ -93,9 +132,9 @@ fn named_finding(named: &str, report: &Result<ProbeReport, String>) -> Finding {
             id,
             Probe::Registry,
             format!(
-                "{named} needs a sign-in to pull, and this release pulls without one, on the cluster's nodes and on GitHub's runners: {reason}"
+                "{named} needs a sign-in to pull, on the cluster's nodes and on GitHub's runners: {reason}"
             ),
-            "make it readable by anyone, or name another with --registry",
+            "give its credentials as a file with --registry-auth, and read-only ones with --registry-read-auth, or make it readable by anyone",
         ),
         Access::Unreachable { reason } | Access::Failed { reason } => Finding::missing(
             id,
@@ -138,7 +177,11 @@ mod tests {
             .mount(&registry)
             .await;
         let path = format!("localhost:{}/acme", registry.address().port());
-        let (findings, observed) = probe(&Inputs { named: Some(&path) }).await;
+        let (findings, observed) = probe(&Inputs {
+            named: Some(&path),
+            credentials: None,
+        })
+        .await;
         assert_eq!(findings[0].status, Status::Found, "{findings:?}");
         assert!(
             findings[0].what.contains("without signing in"),
@@ -167,7 +210,11 @@ mod tests {
             .mount(&registry)
             .await;
         let path = format!("localhost:{}/acme", registry.address().port());
-        let (findings, _) = probe(&Inputs { named: Some(&path) }).await;
+        let (findings, _) = probe(&Inputs {
+            named: Some(&path),
+            credentials: None,
+        })
+        .await;
         assert_eq!(findings[0].status, Status::Missing, "{findings:?}");
         assert!(findings[0].what.contains("needs a sign-in"), "{findings:?}");
     }

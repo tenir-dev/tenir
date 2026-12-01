@@ -286,6 +286,20 @@ impl Steps for Release<'_> {
 }
 
 impl Release<'_> {
+    /// The registry's credentials, written from the files the person gave
+    /// for `registry`, which the state keeps by their paths from here on.
+    fn credentials(
+        &self,
+        state: &mut State,
+        registry: &str,
+    ) -> anyhow::Result<super::credentials::Prepared> {
+        let files = self.plan.chosen.registry_auth.clone();
+        let keep = self.env.store.keys(&self.plan.chosen.cluster);
+        let prepared = super::credentials::prepare(&files, registry, &keep)?;
+        state.chosen.registry_auth = files;
+        Ok(prepared)
+    }
+
     /// One of the four clicks: the listener, started at the first, then
     /// what the person's click on GitHub made.
     async fn click(&mut self, id: StepId, state: &mut State) -> anyhow::Result<Outcome> {
@@ -458,6 +472,7 @@ impl Release<'_> {
         }
         let github = super::gh::GitHub::from_gh(&self.env.api).await?;
         let keep = self.env.store.keys(&chosen.cluster);
+        let credentials = self.credentials(state, &registry)?.read_source();
         let inputs = super::record::Inputs {
             owner: &owner,
             repository: &chosen.repository,
@@ -466,6 +481,7 @@ impl Release<'_> {
             context: &context,
             kubeconfig: kubeconfig.as_deref(),
             registry: &registry,
+            credentials,
             keep: &keep,
             say: self.env.say,
         };
@@ -501,6 +517,10 @@ impl Release<'_> {
         let (Some(record), Some(verify)) = (state.record.clone(), state.apps.verify.clone()) else {
             anyhow::bail!("the record repository and the app tenir-verify are not made yet");
         };
+        let Some(registry) = state.chosen.registry.clone() else {
+            anyhow::bail!("no registry is named yet");
+        };
+        let prepared = self.credentials(state, &registry)?;
         let github = super::gh::GitHub::from_gh(&self.env.api).await?;
         let image_repository = &self.plan.chosen.image_repository;
         state.chosen.image_repository = Some(image_repository.clone());
@@ -508,8 +528,15 @@ impl Release<'_> {
             record: &record,
             verify: &verify,
             image_repository,
+            registry: &registry,
+            registry_read: prepared.read.as_ref().map(|dir| dir.join("config.json")),
             say: self.env.say,
         };
+        // Who holds the record's secret then holds push rights: told even
+        // in JSON.
+        if prepared.read_is_push {
+            (self.env.tell)(&super::credentials::push_serves_to_read(&registry));
+        }
         match super::gate::make(&github, &inputs, &mut state.gate).await {
             Ok(note) => Ok(Outcome::Done(Some(note))),
             Err(e) => {
@@ -546,9 +573,11 @@ impl Release<'_> {
             }
             self.env.store.save(state)?;
         }
+        let credentials = self.credentials(state, &registry)?.copy_source();
         let inputs = super::images::Inputs {
             registry: &registry,
             repository,
+            credentials: &credentials,
             say: self.env.say,
         };
         Ok(match super::images::make(&inputs).await? {
@@ -583,6 +612,14 @@ impl Release<'_> {
         if let Some(why) = self.env.agree(Side::Cluster, &question, state)? {
             return Ok(Outcome::Waits(why));
         }
+        let Some(registry) = state.chosen.registry.clone() else {
+            anyhow::bail!("no registry is named yet");
+        };
+        let prepared = self.credentials(state, &registry)?;
+        (self.env.tell)(&super::credentials::pulls_line(
+            &registry,
+            &state.chosen.registry_auth,
+        ));
         let inputs = super::install::Inputs {
             cluster: &chosen.cluster,
             context: &context,
@@ -592,6 +629,15 @@ impl Release<'_> {
             tenir: &tenir,
             verify: &verify,
             image: &images.tenir_image,
+            registry: super::install::Registry {
+                push: prepared.push_json()?,
+                read: prepared
+                    .read
+                    .is_some()
+                    .then(|| prepared.read_json())
+                    .transpose()?,
+                pull_secret: state.chosen.registry_auth.pull_secret,
+            },
             say: self.env.say,
         };
         let (note, keeper) = super::install::make(&inputs).await?;
@@ -662,12 +708,14 @@ impl Release<'_> {
             .store
             .keys(&chosen.cluster)
             .join(super::sample::NAME);
+        let push_config = self.credentials(state, &registry)?.push;
         let inputs = super::sample::Inputs {
             api: &self.env.api,
             record: &record.repository,
             team: &chosen.team,
             registry: &registry,
             docker_context: chosen.docker.as_deref(),
+            push_config: push_config.as_deref(),
             folder: &folder,
             verify_app: verify.id,
             say: self.env.say,
@@ -717,16 +765,19 @@ impl Release<'_> {
                 "no registry is named: Tenir creates none, so name the one the cluster pulls from with --registry, such as --registry ghcr.io/acme/agents".to_owned(),
             ));
         };
+        let prepared = self.credentials(state, &registry)?;
         (self.env.say)(&format!(
             "Reading the cluster {} through the context {context} with tenir preflight.",
             chosen.cluster
         ));
-        let judged =
-            super::cluster::read_preflight(chosen.kubeconfig.as_deref(), &context, Some(&registry))
-                .await
-                .map_err(|why| {
-                    anyhow::anyhow!("tenir preflight could not read {context}: {why}")
-                })?;
+        let judged = super::cluster::read_preflight(
+            chosen.kubeconfig.as_deref(),
+            &context,
+            Some(&registry),
+            prepared.read_source(),
+        )
+        .await
+        .map_err(|why| anyhow::anyhow!("tenir preflight could not read {context}: {why}"))?;
         if judged.not_met > 0 {
             anyhow::bail!(
                 "tenir preflight finds {} requirement(s) of the cluster {} not met, through the context {context}: {}",
@@ -764,6 +815,7 @@ mod tests {
             context: None,
             kubeconfig: None,
             registry: None,
+            registry_auth: Default::default(),
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
         }
     }

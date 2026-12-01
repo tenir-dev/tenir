@@ -4,9 +4,12 @@
 # The pull request is read as data; none of it runs. Ops own this file.
 #
 # It needs the variable TENIR_VERIFY_CLIENT_ID and the secret
-# TENIR_VERIFY_PRIVATE_KEY of the environment tenir-verify, which only the
-# default branch may use. The variable TENIR_IMAGE_REPOSITORY may name the
-# repository of a copy of Tenir's image. Tenir's guide sets them up:
+# TENIR_VERIFY_PRIVATE_KEY: of the environment tenir-verify, which only the
+# default branch may use, where the owner's plan has environments, else of
+# the repository. The variable TENIR_IMAGE_REPOSITORY may name the
+# repository of a copy of Tenir's image, and the secret TENIR_REGISTRY_AUTH
+# holds the pull credentials of the charter's registry, a Docker
+# configuration with "auths". Tenir's guide sets them up:
 # https://github.com/tenir-dev/tenir/blob/main/docs/guides/gate-setup.md
 name: tenir-verify
 
@@ -43,6 +46,8 @@ jobs:
       || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The environment that holds the gate's key, where the owner's plan has
+    # environments; without them the key is a secret of the repository.
     environment: tenir-verify
     env:
       # Tenir's image comes from tenir-dev's repository, or from the one that
@@ -62,8 +67,21 @@ jobs:
           private-key: ${{ secrets.TENIR_VERIFY_PRIVATE_KEY }}
           permission-checks: write
       - name: The Tenir image
+        env:
+          REGISTRY_AUTH: ${{ secrets.TENIR_REGISTRY_AUTH }}
         run: |
+          set -euo pipefail
           echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          # The registry's pull credentials join the sign-in above, as written
+          # entries of "auths", so that the gate reads the images it checks.
+          if [ -n "${REGISTRY_AUTH}" ]; then
+            config="${HOME}/.docker/config.json"
+            joined=$(mktemp "${RUNNER_TEMP}/config.XXXXXX")
+            jq -s '.[0] * {auths: ((.[0].auths // {}) + (.[1].auths // {}))}' \
+              "${config}" <(printf '%s' "${REGISTRY_AUTH}") > "${joined}"
+            install -m 600 "${joined}" "${config}"
+            rm -f "${joined}"
+          fi
           docker pull -q "${TENIR_IMAGE_REPOSITORY}:${TENIR_RELEASE}"
       - name: Check each pull request and post tenir/verify
         env:

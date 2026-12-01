@@ -59,6 +59,10 @@ spec:
           env:
             - name: TENIR_GITHUB_APP_DIR
               value: /var/run/secrets/tenir/github-app
+            # The pull credentials of the charter's registry, which the
+            # keeper reads the wraps and the declared images with.
+            - name: TENIR_REGISTRY_AUTH
+              value: /var/run/secrets/tenir/registry-read/.dockerconfigjson
             - name: TENIR_WORKDIR
               value: /var/lib/tenir/record
             - name: POD_NAME
@@ -108,6 +112,9 @@ spec:
             - { name: agent-token, mountPath: /var/run/secrets/tenir/agent, readOnly: true }
             - { name: slack-token, mountPath: /var/run/secrets/tenir/slack-keeper, readOnly: true }
             - { name: console-token, mountPath: /var/run/secrets/tenir/console-keeper, readOnly: true }
+            # The registry's pull credentials, which `tenir onboard` writes
+            # from the person's read file.
+            - { name: registry-read, mountPath: /var/run/secrets/tenir/registry-read, readOnly: true }
       volumes:
         - name: work
           emptyDir: {}
@@ -126,6 +133,10 @@ spec:
         - name: console-token
           secret:
             secretName: tenir-console-keeper
+            optional: true
+        - name: registry-read
+          secret:
+            secretName: tenir-registry-read
             optional: true
         - name: ate-token
           projected:
