@@ -3213,6 +3213,8 @@ struct World {
     variables: std::collections::BTreeMap<String, String>,
     /// GitHub refuses a change of the record's variables.
     variables_refused: bool,
+    /// The title of Tenir's build pull request.
+    build_title: String,
 }
 
 impl World {
@@ -3227,6 +3229,7 @@ impl World {
             branches: Default::default(),
             variables: Default::default(),
             variables_refused: false,
+            build_title: "Build the platform on lab: 9 steps of 5 components".into(),
         };
         world.main.insert("charter/lab.yaml".into(), lab_charter());
         // Ops' change of the charter, made during the run: it waits for ops,
@@ -3385,13 +3388,8 @@ impl World {
     /// The keeper's move once the declaration has merged: the first build.
     fn open_build(&mut self) {
         let n = self.next();
-        let mut build = Pr::new(
-            n,
-            "Build the platform on lab: 9 steps of 5 components",
-            "tenir/build-lab-0-6-2",
-            BOT,
-            sha(0xb1),
-        );
+        let title = self.build_title.clone();
+        let mut build = Pr::new(n, &title, "tenir/build-lab-0-6-2", BOT, sha(0xb1));
         for f in [
             "platform/lab/platform.yaml",
             "platform/lab/system/ax/server.yaml",
@@ -4252,6 +4250,31 @@ async fn nothing_a_run_to_kept_prints_holds_a_key_a_token_or_a_client_secret() {
             planted.none_in(&ran.to_string());
         }
     }
+}
+
+#[tokio::test]
+async fn nothing_a_run_that_waits_prints_in_json_holds_a_key_a_token_or_a_client_secret() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    let planted = ThreeSecrets::plant(&sample);
+    // Tenir's build pull request, titled with them: without --approve, the
+    // run stops at it and says why in its JSON, which quotes the title.
+    sample.world.lock().expect("the world").build_title = format!(
+        "Build the platform on lab: 9 steps of 5 components {}",
+        planted.words()
+    );
+    let output = sample.run(&["--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(2), "{}", both(&output));
+    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    let ran: Value = serde_json::from_str(&printed).expect("the JSON");
+    assert_eq!(ran["stopped"]["step"], "build", "{ran:#}");
+    assert!(
+        ran["stopped"]["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("Build the platform on lab: 9 steps of 5 components")),
+        "the title is in the JSON: {ran:#}"
+    );
+    planted.hidden_in(&printed);
+    planted.none_in(&both(&output));
 }
 
 #[tokio::test]
