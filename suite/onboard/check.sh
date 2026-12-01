@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
-# Runs suite/onboard.sh against stand-ins of tenir, gh, Docker and the
-# suite's secret filter, which standins/ holds, in one case after another.
+# Runs suite/onboard.sh against stand-ins of tenir, gh, Docker, the
+# stand-ins' script and the suite's secret filter, which standins/ holds, in
+# one case after another.
 # Each case has a folder of its own: the stand-ins on its PATH, a seed, the
-# record as the stand-in gh holds it, and a release of the stand-in tenir,
-# which the test's install line installs from 127.0.0.1. Each check reports
+# record as the stand-in gh holds it, a release of the stand-in tenir, which
+# the test's install line installs from 127.0.0.1, and the files of a
+# cluster, a registry and a bucket, which WHERE names to suite/onboard.sh. Each check reports
 # PASS or FAIL. When a case fails, its output follows, and the script exits
 # with 1 once every case has run.
 #
@@ -80,15 +82,20 @@ setup() {
   c=${work}/$1
   local made=${3:-${work}/$1/seed} keys s file
   mkdir -p "${c}/bin" "${c}/gh/pulls" "${c}/release" "${c}/home"
-  for s in gh docker tenir-suite; do bake "${here}/standins/${s}.sh" "${c}/bin/${s}"; done
+  for s in gh docker tenir-suite stand-ins; do bake "${here}/standins/${s}.sh" "${c}/bin/${s}"; done
   bake "${here}/standins/tenir.sh" "${c}/tenir" "behaviour=$2"
   tar -C "${c}" -czf "${c}/release/tenir-${version}-$(platform).tar.gz" tenir
   (cd "${c}/release" && sums "tenir-${version}-$(platform).tar.gz" >SHA256SUMS)
 
   keys=${c}/seed/onboard/onboard-test
-  mkdir -p "${keys}/runner"
+  mkdir -p "${keys}" "${c}/where"
   chmod 700 "${c}/seed" "${c}/seed/onboard" "${keys}"
-  for file in verify.pem tenir.pem tenir.client-secret tenir.webhook-secret runner/.credentials; do
+  echo "a stand-in kubeconfig" >"${c}/where/kubeconfig"
+  echo '{"auths": {"registry.test": {"auth": "c3RhbmQtaW4="}}}' >"${c}/where/registry-auth.json"
+  printf 'AWS_ACCESS_KEY_ID=a\nAWS_SECRET_ACCESS_KEY=b\n' >"${c}/where/snapshot-keys"
+  WHERE="--kubeconfig ${c}/where/kubeconfig --context lab --registry registry.test/agents --registry-auth ${c}/where/registry-auth.json"
+  WHERE="${WHERE} --snapshot-endpoint https://s3.test --snapshot-bucket snapshots --snapshot-region auto --snapshot-keys ${c}/where/snapshot-keys"
+  for file in verify.pem tenir.pem tenir.client-secret tenir.webhook-secret; do
     echo "a stand-in, not a key" >"${keys}/${file}"
     chmod 600 "${keys}/${file}"
   done
@@ -113,7 +120,7 @@ setup() {
     "tenir": {"id": 2, "slug": "tenir-alice", "clientId": "Iv1.tenir", "installationId": 22, "keyFile": "${made}/tenir.pem",
       "clientSecretFile": "${made}/tenir.client-secret", "webhookSecretFile": "${made}/tenir.webhook-secret"}
   },
-  "record": {"repository": "alice/onboard-test", "defaultBranch": "main", "commit": "${base}", "runnerLabel": "tenir-onboard-test"},
+  "record": {"repository": "alice/onboard-test", "defaultBranch": "main", "commit": "${base}"},
   "gate": {"ruleset": 7},
   "agreed": {"github": "2026-11-01T00:00:00Z"}
 }
@@ -143,23 +150,24 @@ with open(path, "w") as f:
 EOF
 }
 
-# Runs suite/onboard.sh in the case's folder with the arguments ARGS, and
-# with the variables $@ added; in the background with BACKGROUND=1, which
-# sets pid.
+# Runs suite/onboard.sh in the case's folder with the arguments ARGS and
+# WHERE, and with the variables $@ added; in the background with
+# BACKGROUND=1, which sets pid.
 run() {
   local -a call
   [[ ! -d ${c}/seed ]] || fingerprint "${c}/seed" >"${c}/seed.before"
   call=(env -i HOME="${c}/home" PATH="${c}/bin:${system}" TMPDIR="${TMPDIR:-/tmp}"
     TENIR_ONBOARD_SEED="${c}/seed" TENIR_ONBOARD_WORK="${c}/work" TENIR_ONBOARD_RELEASE_DIR="${c}/release"
     TENIR_SUITE_BIN="${c}/bin/tenir-suite" TENIR_IMAGE_REPOSITORY=registry.test/tenir TENIR_GITHUB_TOKEN=leaked
+    TENIR_ONBOARD_STAND_INS="${c}/bin/stand-ins" DOCKER_CONFIG="${c}/home/.docker" DOCKER_CONTEXT=desktop-linux
     "$@" "${shell}" "${root}/suite/onboard.sh")
   if [[ -n ${BACKGROUND:-} ]]; then
-    # shellcheck disable=SC2086 # ARGS is the script's words, split on purpose
-    "${call[@]}" ${ARGS} >"${c}/out" 2>&1 &
+    # shellcheck disable=SC2086 # ARGS and WHERE are the script's words, split on purpose
+    "${call[@]}" ${ARGS} ${WHERE} >"${c}/out" 2>&1 &
     pid=$!
   else
-    # shellcheck disable=SC2086 # ARGS is the script's words, split on purpose
-    "${call[@]}" ${ARGS} >"${c}/out" 2>&1
+    # shellcheck disable=SC2086 # ARGS and WHERE are the script's words, split on purpose
+    "${call[@]}" ${ARGS} ${WHERE} >"${c}/out" 2>&1
     echo $? >"${c}/status"
   fi
 }
@@ -198,7 +206,7 @@ summary() { cat "${c}"/work/*/logs/summary.txt 2>/dev/null; }
 summary_says() { summary | grep -qF -- "$1"; }
 summary_says_match() { summary | grep -qE -- "$1"; }
 never_onboarded() { silent "${c}/tenir.log" "argv: onboard --yes"; }
-down_ran() { says_line "${c}/tenir.log" "argv: onboard down --yes"; }
+down_ran() { says_line "${c}/tenir.log" "argv: onboard down --yes --kubeconfig ${c}/where/kubeconfig --context lab"; }
 not_down() { silent "${c}/tenir.log" "argv: onboard down"; }
 # The four files the state names are the seed's own, and there.
 keys_in_seed() {
@@ -229,10 +237,12 @@ case_kept() {
   check "the record's main is put back at the base, the ruleset lifted meanwhile" reset_only
   check "the record ends at the base, its ruleset active" at_base
   check "the install line installs the release" says "${c}/out" "PASS the install line installed tenir ${version}"
-  check "tenir onboard is typed as the person types it" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement"
+  check "tenir onboard is typed as the person types it, given the cluster, the registry and the bucket" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement ${WHERE}"
   check "it runs in Tenir's folder of the run" says_match "${c}/tenir.log" "^TENIR_HOME=${run_dir}/home\$"
   check "it runs with the fresh PATH" says_match "${c}/tenir.log" "^PATH=${run_dir}/bin:${run_dir}/tools:${system}\$"
-  check "it runs with a kubeconfig of the run's" says_match "${c}/tenir.log" "^KUBECONFIG=${run_dir}/kubeconfig\$"
+  check "it runs with the kubeconfig given" says_line "${c}/tenir.log" "KUBECONFIG=${c}/where/kubeconfig"
+  check "Docker's config is an empty folder of the run's, not this machine's" says_match "${c}/tenir.log" "^DOCKER_CONFIG=${run_dir}/docker\$"
+  check "it reads no credential store" says_line "${c}/tenir.log" "DOCKER_CONFIG: an empty folder"
   check "it is given TENIR_IMAGE_REPOSITORY" says_line "${c}/tenir.log" "TENIR_IMAGE_REPOSITORY=registry.test/tenir"
   check "it is given nothing else of this environment" says_line "${c}/tenir.log" "TENIR_GITHUB_TOKEN="
   check "it has no terminal to ask at" says_line "${c}/tenir.log" "stdin: not a terminal"
@@ -244,11 +254,13 @@ case_kept() {
   check "Tenir's first pull request is the run's, not an earlier run's" summary_says "Tenir's first pull request: #7 \"Build the platform on onboard-test: 9 steps of 4 components\","
   check "two commands are typed" summary_says "commands typed: 2"
   check "the line is counted as typed" summary_says "| TENIR_DOWNLOAD_URL=http://127.0.0.1:"
-  check "tenir onboard is counted as typed" summary_says "  tenir onboard --yes --approve build,placement"
+  check "tenir onboard is counted as typed" summary_says "  tenir onboard --yes --approve build,placement ${WHERE}"
+  check "the summary names the cluster, the registry and the bucket" summary_says "the cluster, the registry and the bucket: lab in ${c}/where/kubeconfig, registry.test/agents, snapshots at https://s3.test"
   check "kept is timed" summary_says_match "^kept: [0-9]+s after the start\$"
   check "the summary names the tools of this machine that the fresh PATH holds" summary_says "$(others)"
   check "the result is kept" summary_says "result: kept"
-  check "tenir onboard down takes the cluster down" down_ran
+  check "tenir onboard down takes Tenir off the cluster given" down_ran
+  check "it makes no stand-ins" [ ! -e "${c}/stand-ins.log" ]
   check "the logs pass the secret filter" says_match "${c}/checker.log" "^argv: --check-logs ${run_dir}/logs\$"
   check "the run's copy goes" copy_gone
   check "the seed is as it was" seed_unchanged
@@ -278,12 +290,17 @@ case_pastgate() {
 state["kind"] = {"kind": "/nowhere/kind", "kindVersion": "v0.33.0", "nodeImage": "kindest/node", "context": "kind-onboard-test", "network": "kind", "registryPath": "localhost:5001/tenir"}
 state["runner"] = {"name": "tenir-onboard-test-runner", "label": "tenir-onboard-test", "work": "/nowhere/runner"}
 state["keeper"] = "http://127.0.0.1:18080"
+state["images"] = {"tenir": "localhost:5001/tenir/tenir@sha256:00"}
+state["chosen"].update({"context": "kind-onboard-test", "registry": "localhost:5001/tenir", "registryPort": 5001})
+state["record"]["runnerLabel"] = "tenir-onboard-test"
 state["agreed"]["cluster"] = "2026-11-02T00:00:00Z"'
   run
   check "it ends with 0" status_is 0
   check "it says which steps it does again" says "${c}/out" "the seed's steps after the gate are done again: build context images install kept kind-cluster placement runner sample"
   check "its state starts after the gate" says_line "${c}/tenir.log" "${github_side}"
-  check "its state has no cluster, runner or keeper of the seed's" says_line "${c}/tenir.log" "slots: agreed apps chosen cluster done gate record version"
+  check "its state has no cluster, runner, keeper or images of the seed's" says_line "${c}/tenir.log" "slots: agreed apps chosen cluster done gate record version"
+  check "its choices name no context or registry of the seed's" says_line "${c}/tenir.log" "chosen: docker owner repository team"
+  check "its record names no runner" says_line "${c}/tenir.log" "record: commit defaultBranch repository"
   check "its state has the GitHub side agreed, not the cluster" says_line "${c}/tenir.log" "agreed: github"
   check "the seed is as it was" seed_unchanged
 }
@@ -313,7 +330,7 @@ case_failed() {
   check "it ends with 1" status_is 1
   check "it says how tenir onboard ended" says "${c}/out" "FAIL tenir onboard ended with 1: tenir: the step build failed"
   check "the result says why" summary_says "result: not kept: tenir onboard ended with 1"
-  check "it still takes the cluster down" down_ran
+  check "it still takes Tenir off the cluster" down_ran
   check "the record ends at the base, its ruleset active" at_base
   check "the run's copy goes" copy_gone
 }
@@ -323,7 +340,7 @@ case_waits() {
   run
   check "it ends with 1" status_is 1
   check "it says that tenir onboard waits on a person" says "${c}/out" "FAIL tenir onboard ended with 2: it waits on a person"
-  check "it still takes the cluster down" down_ran
+  check "it still takes Tenir off the cluster" down_ran
 }
 
 case_nokept() {
@@ -371,7 +388,7 @@ case_slow() {
   # What the stand-in started holds its output for 30 seconds more.
   check "it does not wait on what tenir onboard started" [ $((SECONDS - began)) -lt 25 ]
   check "it stops tenir onboard at the limit" says "${c}/out" "FAIL tenir onboard did not keep the task within 2s, and was stopped"
-  check "it still takes the cluster down" down_ran
+  check "it still takes Tenir off the cluster" down_ran
 }
 
 case_keep() {
@@ -379,7 +396,7 @@ case_keep() {
   run TENIR_ONBOARD_KEEP=1
   check "it ends with 0" status_is 0
   check "the cluster stays" not_down
-  check "it says how to take it down" says_match "${c}/out" "TENIR_HOME=${c}/work/[0-9TZ]*/home KUBECONFIG=.* onboard down --yes"
+  check "it says how to take it down" says_match "${c}/out" "TENIR_HOME=${c}/work/[0-9TZ]*/home .*/tenir onboard down --yes --kubeconfig ${c}/where/kubeconfig --context lab"
   check "the run's copy stays, for that" copy_kept
 }
 
@@ -387,7 +404,7 @@ case_downfails() {
   setup downfails downfails
   run
   check "it ends with 1" status_is 1
-  check "it says the cluster is not taken down" says "${c}/out" "FAIL tenir onboard down did not take the cluster down"
+  check "it says Tenir is not taken off the cluster" says "${c}/out" "FAIL tenir onboard down did not take Tenir off the cluster"
 }
 
 case_nomove() {
@@ -530,7 +547,7 @@ case_usage() {
   ARGS="--reset"
   run
   check "it ends with 2" status_is 2
-  check "it says how it is run" says "${c}/out" "usage: suite/onboard.sh --reset <owner>/<name>, or suite/onboard.sh seed"
+  check "it says how it is run" says "${c}/out" "usage: suite/onboard.sh --reset <owner>/<name> WHERE [--until <step>], or suite/onboard.sh seed WHERE,"
   check "it changes nothing on the record" no_writes
 }
 
@@ -646,10 +663,10 @@ case_seed() {
   ARGS=seed
   run TENIR_ONBOARD_SEED="${c}/made" TENIR_ONBOARD_RECORD=alice/onboard-test
   check "it ends with 0" status_is 0
-  check "tenir onboard runs until the gate, for the record and cluster asked" says_line "${c}/tenir.log" "argv: onboard --cluster onboard-test --owner alice --repository onboard-test --until gate"
+  check "tenir onboard runs until the gate, for the record and cluster asked" says_line "${c}/tenir.log" "argv: onboard --cluster onboard-test --owner alice --repository onboard-test --until gate ${WHERE}"
   check "in the seed's folder, as Tenir's" says_line "${c}/tenir.log" "TENIR_HOME=${c}/made"
-  check "then takes the cluster down" down_ran
-  check "it says what the seed holds" says "${c}/out" "PASS the seed is in ${c}/made: alice/onboard-test with its gate, from its first commit 1111111, and the cluster onboard-test taken down"
+  check "then takes Tenir off the cluster" down_ran
+  check "it says what the seed holds" says "${c}/out" "PASS the seed is in ${c}/made: alice/onboard-test with its gate, from its first commit 1111111, and Tenir taken off the cluster"
   check "the seed is yours alone" [ "$(mode "${c}/made")" = 700 ]
   check "it changes nothing on the record" no_writes
 }
@@ -663,11 +680,138 @@ case_seedthere() {
   check "tenir onboard never runs" silent "${c}/tenir.log" "argv: onboard"
 }
 
+case_until() {
+  setup until kept
+  ARGS="${record_reset} --until context"
+  run
+  check "it ends with 0" status_is 0
+  check "tenir onboard runs until the step, with no approval" says_line "${c}/tenir.log" "argv: onboard --yes --until context ${WHERE}"
+  check "it passes once the step is done" says "${c}/out" "PASS tenir onboard did the step context, and was given no approval"
+  check "the result is the step" summary_says "result: context done"
+  check "it takes Tenir off the cluster after" down_ran
+}
+
+case_untilnot() {
+  setup untilnot nokept
+  ARGS="${record_reset} --until context"
+  run
+  check "it ends with 1" status_is 1
+  check "it fails when the step is not done" says "${c}/out" "FAIL tenir onboard ended with 0, without the step context done"
+  check "the result says so" summary_says "result: context not done: tenir onboard ended with 0, without the step context done"
+}
+
+case_standins() {
+  setup standins kept
+  WHERE="--stand-ins"
+  ARGS="${record_reset} --until install"
+  run
+  local where_dir="${c}/work/[0-9TZ]*/where"
+  check "it ends with 0" status_is 0
+  check "the test makes the stand-ins, into the run's folder" says_match "${c}/stand-ins.log" "^argv: up ${where_dir}\$"
+  check "tenir onboard is given the stand-ins" says_match "${c}/tenir.log" "^argv: onboard --yes --until install --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test --registry localhost:5021/tenir --registry-auth ${where_dir}/registry-auth.json --snapshot-endpoint http://tenir-any-s3:9000 --snapshot-bucket tenir-any-snapshots --snapshot-region us-east-1 --snapshot-keys ${where_dir}/snapshot-keys\$"
+  check "it takes Tenir off the stand-in cluster" says_match "${c}/tenir.log" "^argv: onboard down --yes --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test\$"
+  check "then takes the stand-ins down" says_match "${c}/stand-ins.log" "^argv: down ${where_dir}\$"
+  check "the summary says the run was on stand-ins" summary_says "the cluster, the registry and the bucket: the stand-ins, kind-tenir-any-test"
+}
+
+case_standinskept() {
+  setup standinskept kept
+  WHERE="--stand-ins"
+  ARGS="${record_reset} --until install"
+  run TENIR_ONBOARD_KEEP=1
+  check "it ends with 0" status_is 0
+  check "the stand-ins stay" silent "${c}/stand-ins.log" "argv: down"
+  check "it says how to take them down" says "${c}/out" "the stand-ins stay, with TENIR_ONBOARD_KEEP=1. To take them down: ${c}/bin/stand-ins down"
+}
+
+case_standinsfail() {
+  setup standinsfail kept
+  WHERE="--stand-ins"
+  : >"${c}/stand-ins-fail"
+  run
+  check "it ends with 1" status_is 1
+  check "it says why" says "${c}/out" "FAIL making the stand-ins: FAIL a container tenir-any-registry is there already"
+  check "tenir onboard never runs" never_onboarded
+  check "it does not touch the record" no_writes
+  check "it takes down what it made" says "${c}/stand-ins.log" "argv: down"
+}
+
+case_standinsandwhere() {
+  setup standinsandwhere kept
+  WHERE="--stand-ins ${WHERE}"
+  run
+  check "it ends with 2" status_is 2
+  check "it says the stand-ins are the cluster, the registry and the bucket" says "${c}/out" "--stand-ins makes the cluster, the registry and the bucket: name none of them with it"
+  check "it makes no stand-ins" [ ! -e "${c}/stand-ins.log" ]
+}
+
+case_nowhere() {
+  setup nowhere kept
+  WHERE=""
+  run
+  check "it ends with 2" status_is 2
+  check "it asks for the cluster" says "${c}/out" "the cluster: --kubeconfig <file> and --context <name>, or --stand-ins"
+  check "it changes nothing on the record" no_writes
+}
+
+case_noregistry() {
+  setup noregistry kept
+  WHERE="--kubeconfig ${c}/where/kubeconfig --context lab"
+  run
+  check "it ends with 2" status_is 2
+  check "it asks for the registry" says "${c}/out" "the registry: --registry <path> and --registry-auth <file>, or --stand-ins"
+}
+
+case_halfbucket() {
+  setup halfbucket kept
+  WHERE="${WHERE% --snapshot-keys *}"
+  run
+  check "it ends with 2" status_is 2
+  check "it asks for all four of the bucket" says "${c}/out" "the bucket: --snapshot-endpoint, --snapshot-bucket, --snapshot-region and --snapshot-keys, all four or none"
+}
+
+case_nobucket() {
+  setup nobucket kept
+  WHERE="${WHERE% --snapshot-endpoint *}"
+  run
+  check "it ends with 0" status_is 0
+  check "tenir onboard is given no bucket" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement ${WHERE}"
+}
+
+case_readauth() {
+  setup readauth kept
+  echo "a stand-in token" >"${c}/where/read-token"
+  WHERE="${WHERE/ --snapshot-endpoint/ --registry-read-auth ${c}/where/read-token --snapshot-endpoint}"
+  run
+  check "it ends with 0" status_is 0
+  check "tenir onboard is given the read credentials" says "${c}/tenir.log" "--registry-read-auth ${c}/where/read-token --snapshot-endpoint"
+}
+
+case_nokubeconfig() {
+  setup nokubeconfig kept
+  rm "${c}/where/kubeconfig"
+  run
+  check "it ends with 2" status_is 2
+  check "it says the file is not there" says "${c}/out" "NOT STARTED: --kubeconfig ${c}/where/kubeconfig: there is no file there that this user may read"
+  check "it changes nothing on the record" no_writes
+}
+
+case_credstore() {
+  setup credstore kept
+  echo '{"auths": {"registry.test": {}}, "credsStore": "osxkeychain"}' >"${c}/where/registry-auth.json"
+  run
+  check "it ends with 2" status_is 2
+  check "it refuses a Docker config that reads a credential store" says "${c}/out" "NOT STARTED: --registry-auth ${c}/where/registry-auth.json: a Docker config there needs \"auths\", and no credsStore or credHelpers"
+  check "it changes nothing on the record" no_writes
+  check "tenir onboard never runs" never_onboarded
+}
+
 cases=("$@")
 if ((${#cases[@]} == 0)); then
   cases=(kept renewed moved pastgate leftopen lifted failed waits nokept nopull tampered secret slow keep downfails
     nomove norestore stopped liftlost noonboard liftrefused url urlwrongpin pinned wrongpin usage noreset wrongreset noseed
-    notseed nogate version twoclusters signedout notadmin diverged nodocker locked seed seedthere)
+    notseed nogate version twoclusters signedout notadmin diverged nodocker locked seed seedthere until untilnot standins
+    standinskept standinsfail standinsandwhere nowhere noregistry halfbucket nobucket readauth nokubeconfig credstore)
 fi
 echo "suite/onboard.sh with ${shell}: $("${shell}" --version | head -n 1)"
 for name in "${cases[@]}"; do
