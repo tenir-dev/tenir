@@ -198,7 +198,7 @@ pub async fn read_preflight(
             .apiserver_version()
             .await
             .map_err(|e| format!("it does not answer: {e}"))?;
-        let observed = preflight::collect(&reader, registry, credentials, false)
+        let observed = preflight::collect(&reader, registry, credentials, false, None)
             .await
             .map_err(|e| format!("{e:#}"))?;
         preflight::judge(observed).map_err(|e| format!("{e:#}"))
