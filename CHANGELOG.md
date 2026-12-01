@@ -82,7 +82,6 @@ A record from 0.6.2 reads as before, and a cluster with a platform goes on as it
 - **Slack during a rollout.** `tenir slack` stops only when Kubernetes kills it, so each rollout of the Slack process leaves Slack without Tenir for about 30 seconds.
 - **A free personal account.** GitHub gives a private repository of a free personal account no ruleset, so the gate's check cannot be required there. `tenir onboard discover` says so and names the ways out.
 - **What Tenir reaches on the network is not measured yet.** The security model lists the hosts each component reaches, read from its code and its packs; no run has watched their traffic.
-- **Preflight reads a node that is not ready yet as having no room.** Wait until the node is Ready, and run it again.
 
 ## [0.6.2] - 2026-11-26
 
