@@ -61,6 +61,13 @@ impl std::fmt::Display for Endpoint {
     }
 }
 
+/// As its text, `<registry>=http://<host>`, wherever a plan shows it.
+impl Serialize for Endpoint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 impl std::str::FromStr for Endpoint {
     type Err = String;
 

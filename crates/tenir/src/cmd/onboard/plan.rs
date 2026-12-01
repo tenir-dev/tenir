@@ -207,6 +207,10 @@ pub struct Chosen {
     /// run alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub images_from: Option<std::path::PathBuf>,
+    /// Where the cluster's pods reach the registry when not at its own
+    /// name, given for this run alone: the step `install` tells the keeper.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry_endpoint: Option<tenir_oci::wrap::Endpoint>,
 }
 
 impl Chosen {
@@ -523,6 +527,7 @@ pub(crate) mod tests {
             registry_auth: Default::default(),
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
             images_from: None,
+            registry_endpoint: None,
         }
     }
 

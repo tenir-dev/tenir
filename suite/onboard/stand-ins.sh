@@ -236,6 +236,7 @@ kubeconfig=${dir}/kubeconfig
 context=kind-${cluster}
 registry=localhost:${registry_port}/tenir
 registry_auth=${dir}/registry-auth.json
+registry_endpoint=http://${registry}:5000
 snapshot_endpoint=http://${s3}:9000
 snapshot_bucket=${bucket}
 snapshot_region=${region}
