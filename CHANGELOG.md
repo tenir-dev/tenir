@@ -34,6 +34,7 @@ A record from 0.6.2 reads as before, and a cluster with a platform goes on as it
 
 ### Changed
 
+- A release made while the repository is private copies nothing to `dl.tenir.dev`, which anyone can read: the release workflow's job `downloads` runs only for a public repository, whatever its environment holds.
 - A release's notes are its entry in this changelog, after the line that names its image by digest, as `scripts/release-notes.sh` writes them, so they say what moving to it asks and what it does not do yet. They were that one line. A release or a candidate whose version has no entry stops before anything is built.
 - A release made while its repository is private no longer fails when its image pulls without signing in: its package may be public before the repository, as going public makes it, and the release job says so in a notice. A public repository whose image cannot be pulled without signing in still fails its release.
 - The quickstart is one page: what you need, the line that installs `tenir`, `tenir onboard` or the words to give a coding agent, the four pages on GitHub that you click, and what you have at the end. The quickstart of before is the guide "Onboarding by hand", `docs/guides/onboarding-by-hand.md`, which names under each step the step of `tenir onboard` that does it. The README's "Try Tenir" is the two lines. Where a `docker login` is named, the pages say to run it with the `docker` that your shell runs, since on a Mac with both Docker Desktop and Rancher Desktop the other one's keychain helper cannot read the sign-in without asking.
@@ -83,6 +84,14 @@ A record from 0.6.2 reads as before, and a cluster with a platform goes on as it
 - **Slack during a rollout.** `tenir slack` stops only when Kubernetes kills it, so each rollout of the Slack process leaves Slack without Tenir for about 30 seconds.
 - **A free personal account.** GitHub gives a private repository of a free personal account no ruleset, so the gate's check cannot be required there. `tenir onboard discover` says so and names the ways out.
 - **What Tenir reaches on the network is not measured yet.** The security model lists the hosts each component reaches, read from its code and its packs; no run has watched their traffic.
+
+### Not run on 0.7.0
+
+- **The end-to-end scenarios and the live tests.** No machine with memory pressure counters (PSI) and room enough was at hand for the 19 scenarios of a full run. GitHub's Linux runner for a private repository counts memory pressure, but on its 2 CPUs every scenario that builds the worker pool failed for want of CPU alone: 3 passed and 16 failed, and no fault of Tenir's was found. The live tests, which run on the platform the scenarios leave, did not run either.
+- **The console scenario.** It builds the same platform, and no browser was driven from a script for this release.
+- **The onboarding test on this release's commit.** It copies Tenir's own images, which are private. It last kept the sample task on `main` at `4d08085`. Merged after that commit: #138, #139, #140, #141, #142, #143, #144, #145, #146, #147, and this release's version change.
+
+What passed on the release candidate, built from this release's commit by the release workflow: CI's six jobs, the release build, the gate's matrix, the gate through `tenir verify`, and the live contract test against GitHub.
 
 ## [0.6.2] - 2026-11-26
 
