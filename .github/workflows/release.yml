@@ -7,7 +7,9 @@ name: release
 # macOS binary too and keeps what the release would publish as artifacts:
 # `candidate`, the three archives and SHA256SUMS, and `image`, Tenir's image
 # as an OCI layout. That is the release before its tag, which
-# suite/acceptance.sh --candidate tries on the commit the tag will name.
+# suite/acceptance.sh --candidate tries on the commit the tag will name. A
+# release keeps `image` too, for 90 days, for a registry that cannot read
+# ghcr.io/tenir-dev; release-images.yml exports it with the packs' images.
 #
 # Nothing is published unless ci.yml, the four commands among it, passes on
 # the tagged commit: the image and the release wait for it. A tag whose
@@ -223,10 +225,31 @@ jobs:
             cat anonymous.txt
             if [[ "${PRIVATE}" != "true" ]]; then echo "the image of a public repository cannot be pulled without signing in"; exit 1; fi
           fi
-      # REFERENCE names the image as suite/cluster/load-images.sh reads it, by
-      # the digest it must arrive under.
-      - name: The candidate's image, named by its digest
-        if: inputs.candidate
+      # A release keeps its image as an OCI layout too, read back by the
+      # digest it was pushed under, for a registry that cannot read
+      # ghcr.io/tenir-dev: tenir copy-images --from-layouts.
+      - name: crane
+        if: needs.version.outputs.publish == 'true'
+        run: |
+          curl -fsSL -o crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tar.gz" | sha256sum -c -
+          tar -xzf crane.tar.gz crane && sudo mv crane /usr/local/bin/crane && rm crane.tar.gz
+      - name: The release's image as an OCI layout
+        if: needs.version.outputs.publish == 'true'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          [[ "${DIGEST}" == sha256:* ]] || { echo "the build gave no digest for the image"; exit 1; }
+          crane auth login ghcr.io -u "${ACTOR}" --password-stdin <<< "${TOKEN}"
+          crane pull --format=oci "${IMAGE}:${VERSION}@${DIGEST}" "layouts/tenir-${VERSION}"
+          crane auth logout ghcr.io
+      # REFERENCE names the image as suite/cluster/load-images.sh and tenir
+      # copy-images --from-layouts read it, by the digest it must arrive under.
+      - name: The image, named by its digest
+        if: inputs.candidate || needs.version.outputs.publish == 'true'
         env:
           VERSION: ${{ needs.version.outputs.version }}
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -235,12 +258,15 @@ jobs:
           [[ "${DIGEST}" == sha256:* ]] || { echo "the build gave no digest for the image"; exit 1; }
           echo "${IMAGE}:${VERSION}@${DIGEST}" > "layouts/tenir-${VERSION}/REFERENCE"
           cat "layouts/tenir-${VERSION}/REFERENCE"
+      # A candidate's for its acceptance run; a release's for the longest
+      # GitHub allows.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.candidate
+        if: inputs.candidate || needs.version.outputs.publish == 'true'
         with:
           name: image
           path: layouts/
-          retention-days: 7
+          retention-days: ${{ inputs.candidate && 7 || 90 }}
+          compression-level: 0
           if-no-files-found: error
 
   release:

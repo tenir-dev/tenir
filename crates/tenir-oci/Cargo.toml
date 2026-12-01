@@ -24,7 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "time"] }
 
 [dev-dependencies]
 oci-spec.workspace = true

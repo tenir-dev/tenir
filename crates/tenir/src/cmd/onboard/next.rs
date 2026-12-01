@@ -303,6 +303,7 @@ mod tests {
             registry: None,
             registry_auth: Default::default(),
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
+            images_from: None,
         };
         plan::all(&[], &chosen, None)
             .into_iter()

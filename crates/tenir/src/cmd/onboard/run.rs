@@ -578,6 +578,7 @@ impl Release<'_> {
             registry: &registry,
             repository,
             credentials: &credentials,
+            layouts: self.plan.chosen.images_from.as_deref(),
             say: self.env.say,
         };
         Ok(match super::images::make(&inputs).await? {
@@ -817,6 +818,7 @@ mod tests {
             registry: None,
             registry_auth: Default::default(),
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
+            images_from: None,
         }
     }
 
