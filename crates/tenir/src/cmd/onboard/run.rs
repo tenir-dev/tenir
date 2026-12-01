@@ -639,6 +639,7 @@ impl Release<'_> {
                     .transpose()?,
                 pull_secret: state.chosen.registry_auth.pull_secret,
             },
+            registry_endpoint: self.plan.chosen.registry_endpoint.as_ref(),
             say: self.env.say,
         };
         let (note, keeper) = super::install::make(&inputs).await?;
@@ -819,6 +820,7 @@ mod tests {
             registry_auth: Default::default(),
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
             images_from: None,
+            registry_endpoint: None,
         }
     }
 

@@ -708,7 +708,7 @@ case_standins() {
   local where_dir="${c}/work/[0-9TZ]*/where"
   check "it ends with 0" status_is 0
   check "the test makes the stand-ins, into the run's folder" says_match "${c}/stand-ins.log" "^argv: up ${where_dir}\$"
-  check "tenir onboard is given the stand-ins" says_match "${c}/tenir.log" "^argv: onboard --yes --until install --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test --registry localhost:5021/tenir --registry-auth ${where_dir}/registry-auth.json --snapshot-endpoint http://tenir-any-s3:9000 --snapshot-bucket tenir-any-snapshots --snapshot-region us-east-1 --snapshot-keys ${where_dir}/snapshot-keys\$"
+  check "tenir onboard is given the stand-ins" says_match "${c}/tenir.log" "^argv: onboard --yes --until install --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test --registry localhost:5021/tenir --registry-auth ${where_dir}/registry-auth.json --registry-endpoint http://tenir-any-registry:5000 --snapshot-endpoint http://tenir-any-s3:9000 --snapshot-bucket tenir-any-snapshots --snapshot-region us-east-1 --snapshot-keys ${where_dir}/snapshot-keys\$"
   check "it takes Tenir off the stand-in cluster" says_match "${c}/tenir.log" "^argv: onboard down --yes --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test\$"
   check "then takes the stand-ins down" says_match "${c}/stand-ins.log" "^argv: down ${where_dir}\$"
   check "the summary says the run was on stand-ins" summary_says "the cluster, the registry and the bucket: the stand-ins, kind-tenir-any-test"

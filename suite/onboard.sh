@@ -25,6 +25,9 @@
 #                                              config with `auths` to push
 #   [--registry-read-auth <file>]              credentials the record's gate
 #                                              reads the registry with
+#   [--registry-endpoint <url>]                where the cluster's pods reach
+#                                              the registry, when not at its
+#                                              own name
 #   --snapshot-endpoint <url> --snapshot-bucket <name>
 #   --snapshot-region <region> --snapshot-keys <file>
 #                                              the bucket of Agent
@@ -108,10 +111,10 @@ suite=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "${suite}/.." && pwd)
 usage="usage: suite/onboard.sh --reset <owner>/<name> WHERE [--until <step>], or suite/onboard.sh seed WHERE,
 where WHERE is --stand-ins, or --kubeconfig <file> --context <name> --registry <path> --registry-auth <file>
-[--registry-read-auth <file>] [--snapshot-endpoint <url> --snapshot-bucket <name> --snapshot-region <region>
+[--registry-read-auth <file>] [--registry-endpoint <url>] [--snapshot-endpoint <url> --snapshot-bucket <name> --snapshot-region <region>
 --snapshot-keys <file>]"
 mode="" reset="" until="" stand_ins=""
-kubeconfig="" context="" registry="" registry_auth="" registry_read_auth=""
+kubeconfig="" context="" registry="" registry_auth="" registry_read_auth="" registry_endpoint=""
 snapshot_endpoint="" snapshot_bucket="" snapshot_region="" snapshot_keys=""
 bad() {
   echo "$1" >&2
@@ -122,7 +125,7 @@ while (($# > 0)); do
   case "$1" in
   seed) [[ -z ${mode} ]] || bad "seed or --reset, once"; mode=seed; shift; continue ;;
   --stand-ins) stand_ins=1; shift; continue ;;
-  --reset | --until | --kubeconfig | --context | --registry | --registry-auth | --registry-read-auth | \
+  --reset | --until | --kubeconfig | --context | --registry | --registry-auth | --registry-read-auth | --registry-endpoint | \
     --snapshot-endpoint | --snapshot-bucket | --snapshot-region | --snapshot-keys)
     (($# >= 2)) && [[ -n $2 ]] || bad "$1 takes a value"
     ;;
@@ -136,6 +139,7 @@ while (($# > 0)); do
   --registry) registry=$2 ;;
   --registry-auth) registry_auth=$2 ;;
   --registry-read-auth) registry_read_auth=$2 ;;
+  --registry-endpoint) registry_endpoint=$2 ;;
   --snapshot-endpoint) snapshot_endpoint=$2 ;;
   --snapshot-bucket) snapshot_bucket=$2 ;;
   --snapshot-region) snapshot_region=$2 ;;
@@ -147,7 +151,7 @@ done
 [[ -n ${mode} ]] || mode=run
 [[ -z ${until} || ${mode} == run ]] || bad "--until is for a run"
 [[ -z ${until} || ${until} =~ ^[a-z-]+$ ]] || bad "--until names a step of tenir onboard, not ${until}"
-given="${kubeconfig}${context}${registry}${registry_auth}${registry_read_auth}${snapshot_endpoint}${snapshot_bucket}${snapshot_region}${snapshot_keys}"
+given="${kubeconfig}${context}${registry}${registry_auth}${registry_read_auth}${registry_endpoint}${snapshot_endpoint}${snapshot_bucket}${snapshot_region}${snapshot_keys}"
 if [[ -n ${stand_ins} ]]; then
   [[ -z ${given} ]] || bad "--stand-ins makes the cluster, the registry and the bucket: name none of them with it"
 else
@@ -550,6 +554,7 @@ show() {
 where_args() {
   where=(--kubeconfig "${kubeconfig}" --context "${context}" --registry "${registry}" --registry-auth "${registry_auth}")
   [[ -z ${registry_read_auth} ]] || where+=(--registry-read-auth "${registry_read_auth}")
+  [[ -z ${registry_endpoint} ]] || where+=(--registry-endpoint "${registry_endpoint}")
   [[ -z ${snapshot_endpoint} ]] || where+=(--snapshot-endpoint "${snapshot_endpoint}" --snapshot-bucket "${snapshot_bucket}" \
     --snapshot-region "${snapshot_region}" --snapshot-keys "${snapshot_keys}")
 }
@@ -669,7 +674,7 @@ stand_ins_up() {
   local key value
   while IFS='=' read -r key value; do
     case "${key}" in
-    kubeconfig | context | registry | registry_auth | snapshot_endpoint | snapshot_bucket | snapshot_region | snapshot_keys)
+    kubeconfig | context | registry | registry_auth | registry_endpoint | snapshot_endpoint | snapshot_bucket | snapshot_region | snapshot_keys)
       printf -v "${key}" '%s' "${value}"
       ;;
     esac

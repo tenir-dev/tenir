@@ -327,10 +327,19 @@ async fn discover_only_reads_and_writes_nothing() {
         "github.rulesets",
         "cluster.context",
         "cluster.preflight",
-        "registry.named",
     ] {
         assert_eq!(finding(&report, id)["status"], "found", "{id}: {report:#}");
     }
+    // The stand-in registry is on this machine, which GitHub's runners
+    // cannot reach.
+    let named = finding(&report, "registry.named");
+    assert_eq!(named["status"], "unknown", "{report:#}");
+    assert!(
+        named["what"]
+            .as_str()
+            .is_some_and(|w| w.contains("GitHub's runners cannot reach")),
+        "{report:#}"
+    );
     for id in ["github.record", "github.apps"] {
         assert_eq!(finding(&report, id)["status"], "missing");
         assert_eq!(finding(&report, id)["fixBy"], "onboard");
@@ -787,7 +796,8 @@ async fn the_context_named_is_taken_and_no_cluster_is_made() {
         "{report:#}"
     );
     assert_eq!(finding(&report, "cluster.preflight")["status"], "found");
-    assert_eq!(finding(&report, "registry.named")["status"], "found");
+    // On this machine: beyond GitHub's runners, and no block.
+    assert_eq!(finding(&report, "registry.named")["status"], "unknown");
     assert_eq!(report["observed"]["cluster"]["context"], CONTEXT);
     assert!(report["observed"].get("kind").is_none(), "{report:#}");
     for f in report["findings"].as_array().expect("findings") {

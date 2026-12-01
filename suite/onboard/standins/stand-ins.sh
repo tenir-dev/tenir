@@ -22,6 +22,7 @@ kubeconfig=$2/kubeconfig
 context=kind-tenir-any-test
 registry=localhost:5021/tenir
 registry_auth=$2/registry-auth.json
+registry_endpoint=http://tenir-any-registry:5000
 snapshot_endpoint=http://tenir-any-s3:9000
 snapshot_bucket=tenir-any-snapshots
 snapshot_region=us-east-1

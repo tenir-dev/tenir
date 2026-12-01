@@ -48,6 +48,9 @@ pub struct Inputs<'a> {
     pub image: &'a str,
     /// The registry's credentials, as Docker configurations for it alone.
     pub registry: Registry,
+    /// Where the keeper and its Jobs reach the registry when not at its
+    /// own name.
+    pub registry_endpoint: Option<&'a tenir_oci::wrap::Endpoint>,
     pub say: &'a dyn Fn(&str),
 }
 
@@ -67,25 +70,41 @@ pub struct Registry {
     pub pull_secret: bool,
 }
 
-/// Installs Tenir, waits for the keeper, and gives the step's note and
-/// where the keeper answers.
-pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
-    let manifests = bootstrap::manifests(&Install {
-        cluster: inputs.cluster.to_owned(),
-        repository: Some(format!(
-            "{}/{}.git",
-            inputs.web.trim_end_matches('/'),
-            inputs.record.repository
-        )),
+/// Tenir's bootstrap manifests for the cluster, as `tenir install` prints
+/// them, with where the keeper reaches the registry when one is given.
+fn manifests(
+    cluster: &str,
+    repository: String,
+    image: &str,
+    endpoint: Option<&tenir_oci::wrap::Endpoint>,
+) -> anyhow::Result<String> {
+    bootstrap::manifests(&Install {
+        cluster: cluster.to_owned(),
+        repository: Some(repository),
         gitops: Gitops::None,
-        image: Some(inputs.image.to_owned()),
+        image: Some(image.to_owned()),
         kind_cluster: None,
-        registry_endpoint: Vec::new(),
+        registry_endpoint: endpoint.into_iter().cloned().collect(),
         uninstall: false,
         apply: false,
         context: None,
         kubeconfig: None,
-    })?;
+    })
+}
+
+/// Installs Tenir, waits for the keeper, and gives the step's note and
+/// where the keeper answers.
+pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
+    let manifests = manifests(
+        inputs.cluster,
+        format!(
+            "{}/{}.git",
+            inputs.web.trim_end_matches('/'),
+            inputs.record.repository
+        ),
+        inputs.image,
+        inputs.registry_endpoint,
+    )?;
     let objects = apply::objects(&manifests)?;
     let keeper = KeeperService {
         context: inputs.context.to_owned(),
@@ -400,6 +419,26 @@ mod tests {
         assert!(!available(&deployment(2, 2, 0, 1)), "not updated yet");
         assert!(!available(&deployment(2, 2, 1, 0)), "not available yet");
         assert!(!available(&Deployment::default()), "no status yet");
+    }
+
+    /// The stand-in registry the machine pushes to at localhost:5021, which
+    /// pods reach as tenir-any-registry: the keeper is told where.
+    #[test]
+    fn the_keeper_is_told_where_pods_reach_the_registry() {
+        let endpoint: tenir_oci::wrap::Endpoint = "localhost:5021=http://tenir-any-registry:5000"
+            .parse()
+            .expect("an endpoint");
+        let repository = "https://github.com/acme/record.git".to_owned();
+        let image = "localhost:5021/tenir/tenir@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let told = manifests("onb", repository.clone(), image, Some(&endpoint)).expect("manifests");
+        assert!(
+            told.contains(
+                "TENIR_REGISTRY_ENDPOINTS: localhost:5021=http://tenir-any-registry:5000"
+            ),
+            "{told}"
+        );
+        let untold = manifests("onb", repository, image, None).expect("manifests");
+        assert!(!untold.contains("TENIR_REGISTRY_ENDPOINTS"), "{untold}");
     }
 
     #[test]

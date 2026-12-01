@@ -133,6 +133,13 @@ pub struct Options {
     /// provider, or anonymously.
     #[arg(long, global = true)]
     pub pull_secret: bool,
+    /// Where the cluster's pods reach the registry when not at its own
+    /// name, such as `http://registry.internal:5000` for a registry this
+    /// machine reaches at `localhost:5021`: the keeper and its Jobs read and
+    /// push there, and the images keep the registry's own name. A bare
+    /// `<host>:<port>` is reached over https. Given for this run alone.
+    #[arg(long, global = true, value_name = "URL")]
+    pub registry_endpoint: Option<String>,
     /// The repository Tenir's own image is pulled from, under this
     /// release's tag: the step `gate` names it to the gate's workflow, and
     /// the step `images` copies Tenir's image from it. Another one serves a
@@ -250,6 +257,26 @@ struct Resolved {
     image_repository: String,
     /// The image layouts given for this run.
     images_from: Option<PathBuf>,
+    /// Where the cluster's pods reach the registry, given for this run.
+    registry_endpoint: Option<tenir_oci::wrap::Endpoint>,
+}
+
+/// Where the cluster's pods reach `registry`, from `--registry-endpoint`:
+/// `http://<host>:<port>`, `https://<host>:<port>`, or a bare
+/// `<host>:<port>`, reached over https.
+fn registry_endpoint(registry: &str, given: &str) -> anyhow::Result<tenir_oci::wrap::Endpoint> {
+    let url = if given.contains("://") {
+        given.to_owned()
+    } else {
+        format!("https://{given}")
+    };
+    format!("{}={url}", credentials::host(registry))
+        .parse()
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "--registry-endpoint {given:?} is not <host>:<port>, http://<host>:<port> or https://<host>:<port>"
+            )
+        })
 }
 
 /// A repository of Tenir's image, as `--image-repository` takes it: the
@@ -344,6 +371,17 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             credentials::check("--registry-read-auth", path, registry)?;
         }
     }
+    let registry_endpoint = match &options.registry_endpoint {
+        None => None,
+        Some(given) => {
+            let registry = options
+                .registry
+                .as_ref()
+                .or(kept.registry.as_ref())
+                .context("--registry-endpoint says where the cluster reaches the registry: name the registry with --registry")?;
+            Some(registry_endpoint(registry, given)?)
+        }
+    };
     Ok(Resolved {
         store,
         cluster,
@@ -374,6 +412,7 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .or(kept.image_repository)
             .unwrap_or_else(|| mirror::TENIR_REPOSITORY.to_owned()),
         images_from: options.images_from.as_ref().map(whole),
+        registry_endpoint,
         state,
     })
 }
@@ -623,6 +662,7 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
         registry_auth: resolved.registry_auth.clone(),
         image_repository: resolved.image_repository.clone(),
         images_from: resolved.images_from.clone(),
+        registry_endpoint: resolved.registry_endpoint.clone(),
     }
 }
 
@@ -1097,5 +1137,23 @@ mod tests {
         assert_eq!(status(None), 0);
         assert_eq!(status(Some(&stopped("waits"))), 2);
         assert_eq!(status(Some(&stopped("not-built"))), 1);
+    }
+
+    #[test]
+    fn the_registry_endpoint_is_for_the_registry_s_host() {
+        let registry = "localhost:5021/tenir";
+        let plain = registry_endpoint(registry, "http://tenir-any-registry:5000").expect("plain");
+        assert_eq!(
+            plain.to_string(),
+            "localhost:5021=http://tenir-any-registry:5000"
+        );
+        let bare = registry_endpoint(registry, "registry.internal:443").expect("bare");
+        assert_eq!(
+            bare.to_string(),
+            "localhost:5021=https://registry.internal:443"
+        );
+        for wrong in ["ftp://x:1", "http://", "http://x:1/path"] {
+            assert!(registry_endpoint(registry, wrong).is_err(), "{wrong}");
+        }
     }
 }
