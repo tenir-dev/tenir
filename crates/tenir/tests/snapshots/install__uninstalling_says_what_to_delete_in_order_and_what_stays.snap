@@ -10,6 +10,7 @@ expression: text
 #    so the objects they applied stay as they are.
 kubectl -n argocd delete application tenir-system tenir-apps --ignore-not-found
 kubectl -n argocd delete appproject tenir-system tenir-apps --ignore-not-found
+kubectl -n argocd delete rolebinding,role tenir-keeper-pin --ignore-not-found
 
 # 2. The keeper, its settings, its Secrets and its accounts.
 kubectl delete namespace tenir-system --ignore-not-found

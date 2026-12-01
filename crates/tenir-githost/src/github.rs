@@ -25,8 +25,8 @@ use tokio::sync::Mutex;
 use crate::drafted;
 use crate::repo::{Identity, Workdir};
 use crate::{
-    ChangeRef, ChangeStatus, Comment, Error, Files, Gate, GitHost, NewChange, Revision, State,
-    is_under,
+    Brought, ChangeRef, ChangeStatus, Comment, Error, Files, Gate, GitHost, NewChange, Revision,
+    State, is_under,
 };
 
 const MAIN: &str = "main";
@@ -501,6 +501,85 @@ impl GitHost for GitHub {
             .await
             .map_err(host)?;
         Ok(())
+    }
+
+    /// The pull request merged into main as `revision`, with who opened
+    /// it, who pushed to it and who approved its head, as the gate's
+    /// workflow reads them; otherwise who pushed `revision` onto main, from
+    /// the repository's activity.
+    async fn brought(&self, revision: &Revision) -> Result<Option<Brought>, Error> {
+        let base = self.base();
+        let pulls = self
+            .get(format!("{base}/commits/{}/pulls", revision.0))
+            .await?;
+        let merged = pulls.as_array().into_iter().flatten().find(|p| {
+            p["merge_commit_sha"].as_str() == Some(revision.0.as_str())
+                && p["merged_at"].is_string()
+                && p["base"]["ref"].as_str() == Some(MAIN)
+        });
+        let Some(pull) = merged else {
+            let route = format!(
+                "{base}/activity?ref={}&activity_type=push&direction=desc&per_page=100",
+                url_encoded(&format!("refs/heads/{MAIN}"))
+            );
+            let activity = self.get(route).await?;
+            let push = activity
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|a| a["after"].as_str() == Some(revision.0.as_str()));
+            return Ok(push.and_then(|push| {
+                let actor = push["actor"]["login"].as_str()?.to_owned();
+                Some(Brought {
+                    pushers: Some(vec![actor.clone()]),
+                    actor,
+                    approvals: Vec::new(),
+                    at: push["timestamp"]
+                        .as_str()
+                        .and_then(|at| Timestamp::parse(at).ok()),
+                    change: None,
+                })
+            }));
+        };
+        let number = pull["number"].as_u64().unwrap_or_default();
+        let head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
+        let at = pull["merged_at"]
+            .as_str()
+            .and_then(|at| Timestamp::parse(at).ok());
+        let reviews = self
+            .every_page(&format!("{base}/pulls/{number}/reviews"))
+            .await?;
+        let of_head = Value::Array(
+            reviews
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["commit_id"].as_str() == Some(head.as_str()))
+                .cloned()
+                .collect(),
+        );
+        // Everyone who pushed to its branch, up to its merge, since the
+        // branch was last created; a fork's pushes are not in the activity.
+        let same_repository = pull["head"]["repo"]["id"].as_u64().is_some()
+            && pull["head"]["repo"]["id"] == pull["base"]["repo"]["id"];
+        let mut pushers = None;
+        if same_repository && let Some(branch) = pull["head"]["ref"].as_str() {
+            let route = format!(
+                "{base}/activity?ref={}&direction=desc&per_page=100",
+                url_encoded(&format!("refs/heads/{branch}"))
+            );
+            pushers = pushed(&self.get(route).await?, at);
+        }
+        Ok(Some(Brought {
+            actor: pull["user"]["login"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            pushers,
+            approvals: approvals(&of_head),
+            at,
+            change: Some(number),
+        }))
     }
 
     /// Starts the gate's workflow from the main branch for one pull request,
@@ -1417,6 +1496,49 @@ fn report(run: &Value) -> String {
     }
 }
 
+/// The logins that pushed to a branch, from its activity, newest first: the
+/// pushes, force pushes and its creation up to `until`, since it was last
+/// created. `None` when the activity does not reach its creation or names
+/// an account GitHub no longer has.
+fn pushed(activity: &Value, until: Option<Timestamp>) -> Option<Vec<String>> {
+    let mut logins: Vec<String> = Vec::new();
+    for entry in activity.as_array().into_iter().flatten() {
+        let at = entry["timestamp"]
+            .as_str()
+            .and_then(|at| Timestamp::parse(at).ok());
+        if let (Some(at), Some(until)) = (at, until)
+            && at > until
+        {
+            continue;
+        }
+        let kind = entry["activity_type"].as_str().unwrap_or_default();
+        if !matches!(kind, "push" | "force_push" | "branch_creation") {
+            continue;
+        }
+        let login = entry["actor"]["login"].as_str()?.to_owned();
+        if !logins.iter().any(|l| l.eq_ignore_ascii_case(&login)) {
+            logins.push(login);
+        }
+        if kind == "branch_creation" {
+            logins.sort();
+            return Some(logins);
+        }
+    }
+    None
+}
+
+/// `text` as one component of a URL's query.
+fn url_encoded(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// The logins whose latest review approves.
 fn approvals(reviews: &Value) -> Vec<String> {
     let mut latest: BTreeMap<String, String> = BTreeMap::new();
@@ -1556,6 +1678,35 @@ mod tests {
     use ring::signature::{KeyPair, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 
     use super::*;
+
+    #[test]
+    fn who_pushed_is_read_up_to_the_merge_since_the_branch_was_created() {
+        let activity = json!([
+            { "activity_type": "push", "timestamp": "2026-12-01T10:00:00Z", "actor": { "login": "later" } },
+            { "activity_type": "push", "timestamp": "2026-12-01T08:00:00Z", "actor": { "login": "bob" } },
+            { "activity_type": "pr_merge", "timestamp": "2026-12-01T07:30:00Z", "actor": { "login": "carol" } },
+            { "activity_type": "force_push", "timestamp": "2026-12-01T07:00:00Z", "actor": { "login": "alice" } },
+            { "activity_type": "branch_creation", "timestamp": "2026-12-01T06:00:00Z", "actor": { "login": "alice" } },
+            { "activity_type": "push", "timestamp": "2026-11-30T06:00:00Z", "actor": { "login": "before" } }
+        ]);
+        let merged = Timestamp::parse("2026-12-01T09:00:00Z").ok();
+        assert_eq!(
+            pushed(&activity, merged),
+            Some(vec!["alice".to_owned(), "bob".to_owned()])
+        );
+        // Without the branch's creation, or with an account GitHub no longer
+        // names, who pushed is not known.
+        assert_eq!(pushed(&json!([activity[1].clone()]), merged), None);
+        let gone = json!([
+            { "activity_type": "push", "timestamp": "2026-12-01T08:00:00Z", "actor": null },
+            activity[4].clone()
+        ]);
+        assert_eq!(pushed(&gone, merged), None);
+        assert_eq!(
+            url_encoded("refs/heads/tenir/a b"),
+            "refs%2Fheads%2Ftenir%2Fa%20b"
+        );
+    }
 
     /// A throwaway key made for the test, never written to the repository.
     fn test_key() -> Option<String> {

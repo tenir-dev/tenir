@@ -1,22 +1,84 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Argo CD: an Application's sync and health, from its status.
+//! Argo CD: an Application's sync and health, from its status, and the
+//! commit the keeper pins it to.
 
-use kube::api::ApiResource;
+use kube::api::{ApiResource, DynamicObject, Patch, PatchParams};
 use kube::core::GroupVersionKind;
-use serde_json::Value;
+use kube::{Api, Client};
+use serde_json::{Value, json};
 
-use super::{AppRef, Applied, GitOpsEngine, ObjectRef, ObjectsApplied};
-use crate::{Error, Reader};
+use super::{AppRef, Applied, GitOpsEngine, ObjectRef, ObjectsApplied, Target};
+use crate::{Error, Reader, Writer};
+
+/// The field the keeper pins, which the application `tenir-system` leaves
+/// as the keeper set it, by its `ignoreDifferences`.
+pub const PINNED_FIELD: &str = "/spec/source/targetRevision";
 
 pub struct ArgoCd<'r> {
     reader: &'r Reader,
+    writer: Option<Client>,
 }
 
 impl<'r> ArgoCd<'r> {
     pub fn new(reader: &'r Reader) -> Self {
-        Self { reader }
+        Self {
+            reader,
+            writer: None,
+        }
+    }
+
+    /// Pins the applications through `writer`'s account, whose rights are
+    /// to patch Tenir's two applications and nothing else in Argo CD.
+    pub fn pinning_with(mut self, writer: &Writer) -> Self {
+        self.writer = Some(writer.client.clone());
+        self
+    }
+
+    async fn application(&self, app: &AppRef) -> Result<Value, Error> {
+        Ok(self
+            .reader
+            .get_dynamic(&applications(), Some(&app.namespace), &app.name)
+            .await?
+            .ok_or_else(|| Error::Missing(format!("application {}/{}", app.namespace, app.name)))?
+            .data)
+    }
+}
+
+/// Where an Application takes the record from, from its spec and status.
+/// It keeps a pin when an application leaves its revision alone: Argo CD
+/// ignores the field on Applications and respects that when it syncs.
+pub fn target_of(application: &Value, apps: &[Value]) -> Target {
+    let ignores = |app: &Value| {
+        let ignored = app["spec"]["ignoreDifferences"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|rule| {
+                rule["kind"].as_str() == Some("Application")
+                    && rule["jsonPointers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|p| p.as_str() == Some(PINNED_FIELD))
+            });
+        let respected = app["spec"]["syncPolicy"]["syncOptions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|o| o.as_str() == Some("RespectIgnoreDifferences=true"));
+        ignored && respected
+    };
+    Target {
+        revision: application["spec"]["source"]["targetRevision"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        synced: application["status"]["sync"]["revision"]
+            .as_str()
+            .map(str::to_owned),
+        keeps_a_pin: apps.iter().any(ignores),
     }
 }
 
@@ -28,6 +90,37 @@ fn applications() -> ApiResource {
 }
 
 impl GitOpsEngine for ArgoCd<'_> {
+    /// The application's revision, what it last synced, and whether an
+    /// application of its namespace, the one that applies Tenir's
+    /// applications, leaves the revision as the keeper pins it.
+    async fn target(&self, app: &AppRef) -> Result<Target, Error> {
+        let application = self.application(app).await?;
+        let all = self
+            .reader
+            .list_dynamic(
+                &applications(),
+                Some(&app.namespace),
+                &kube::api::ListParams::default(),
+            )
+            .await?;
+        let apps: Vec<Value> = all.items.into_iter().map(|o| o.data).collect();
+        Ok(target_of(&application, &apps))
+    }
+
+    async fn pin(&self, app: &AppRef, revision: &str) -> Result<(), Error> {
+        let Some(client) = &self.writer else {
+            return Err(Error::Unpinned(
+                "the keeper has no account to pin Argo CD's applications with".into(),
+            ));
+        };
+        let api: Api<DynamicObject> =
+            Api::namespaced_with(client.clone(), &app.namespace, &applications());
+        let patch = json!({ "spec": { "source": { "targetRevision": revision } } });
+        api.patch(&app.name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await?;
+        Ok(())
+    }
+
     async fn applied(&self, app: &AppRef, revision: &str) -> Result<Applied, Error> {
         let object = self
             .reader
@@ -389,5 +482,33 @@ mod tests {
             applied.message.as_deref(),
             Some("Job has reached the specified backoff limit")
         );
+    }
+
+    #[test]
+    fn a_pin_is_kept_only_where_argo_cd_leaves_the_revision_alone() {
+        let system = json!({
+            "spec": {
+                "source": { "targetRevision": REVISION },
+                "ignoreDifferences": [
+                    { "group": "argoproj.io", "kind": "Application", "jsonPointers": [PINNED_FIELD] }
+                ],
+                "syncPolicy": { "syncOptions": ["ApplyOutOfSyncOnly=true", "RespectIgnoreDifferences=true"] }
+            },
+            "status": { "sync": { "revision": REVISION } }
+        });
+        let apps = json!({ "spec": { "source": { "targetRevision": "main" } } });
+        let target = target_of(&apps, &[system.clone(), apps.clone()]);
+        assert_eq!(target.revision, "main");
+        assert_eq!(target.synced, None);
+        assert!(target.keeps_a_pin);
+        let target = target_of(&system, std::slice::from_ref(&system));
+        assert_eq!(target.revision, REVISION);
+        assert_eq!(target.synced.as_deref(), Some(REVISION));
+        assert!(target.keeps_a_pin);
+        // Without respecting it at sync, Argo CD would put the record's back.
+        let mut ignored_only = system.clone();
+        ignored_only["spec"]["syncPolicy"]["syncOptions"] = json!(["ApplyOutOfSyncOnly=true"]);
+        assert!(!target_of(&apps, &[ignored_only, apps.clone()]).keeps_a_pin);
+        assert!(!target_of(&apps, std::slice::from_ref(&apps)).keeps_a_pin);
     }
 }

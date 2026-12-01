@@ -128,6 +128,19 @@ pub fn to_check<'a>(base: &Snapshot, head: &'a Snapshot) -> (Vec<ToCheck<'a>>, V
 /// original's own. An image the registry does not give fails the change:
 /// what the gate cannot check does not pass.
 fn wraps(base: &Snapshot, head: &Snapshot, packs: &tenir_packs::Index) -> Vec<RecordError> {
+    wraps_with(base, head, packs, &CredentialSource::DockerConfig, &[])
+}
+
+/// As the gate checks the wraps, reading the registry with `credentials`,
+/// and through `endpoints` where a registry is reached other than by its
+/// name: the keeper checks main's commits so, from inside the cluster.
+pub fn wraps_with(
+    base: &Snapshot,
+    head: &Snapshot,
+    packs: &tenir_packs::Index,
+    credentials: &CredentialSource,
+    endpoints: &[tenir_oci::wrap::Endpoint],
+) -> Vec<RecordError> {
     let Some(runner) = packs.get("ax").and_then(|p| p.images.get("runnerLayer")) else {
         return Vec::new();
     };
@@ -158,8 +171,8 @@ fn wraps(base: &Snapshot, head: &Snapshot, packs: &tenir_packs::Index) -> Vec<Re
             original: &original,
             runner: &runner,
             architecture: "",
-            credentials: &CredentialSource::DockerConfig,
-            endpoints: &[],
+            credentials,
+            endpoints,
         }));
         errors.extend(wrap_errors(cluster, i, &placed, found));
     }

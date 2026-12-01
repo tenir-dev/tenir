@@ -21,6 +21,15 @@ spec:
   destination:
     server: https://kubernetes.default.svc
     namespace: {{ params.namespace }}
+  # The keeper pins both applications to the commit of the record that it
+  # judged and accepted, so a commit on main that did not pass the gate is
+  # never applied. Argo CD leaves the revision as the keeper set it; the
+  # record's own value only starts an application.
+  ignoreDifferences:
+    - group: argoproj.io
+      kind: Application
+      jsonPointers:
+        - /spec/source/targetRevision
   syncPolicy:
     automated:
       prune: true
@@ -35,6 +44,7 @@ spec:
 {%- endif %}
     syncOptions:
       - ApplyOutOfSyncOnly=true
+      - RespectIgnoreDifferences=true
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: Application
@@ -63,3 +73,30 @@ spec:
       selfHeal: true
     syncOptions:
       - ApplyOutOfSyncOnly=true
+---
+# The keeper's one right in Argo CD's namespace: to pin Tenir's two
+# applications to the commit it accepted.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tenir-keeper-pin
+  namespace: {{ params.namespace }}
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    resourceNames: [tenir-system, tenir-apps]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tenir-keeper-pin
+  namespace: {{ params.namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tenir-keeper-pin
+subjects:
+  - kind: ServiceAccount
+    name: tenir-keeper
+    namespace: tenir-system

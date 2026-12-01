@@ -72,6 +72,16 @@ pub enum Status {
     HeldBack {
         component: String,
     },
+    /// A commit on main did not pass the gate, so the GitOps engine stays
+    /// on the last commit that did, and Tenir moves nothing on until main
+    /// passes again or ops answer the decision about it.
+    Refused {
+        /// The first commit since `applied` that did not pass.
+        revision: String,
+        /// The commit the cluster stays on.
+        applied: String,
+        why: String,
+    },
     /// The cluster runs something Tenir may not take over; Tenir stops.
     Foreign {
         component: String,

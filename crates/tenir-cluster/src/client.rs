@@ -48,6 +48,10 @@ pub enum Error {
     Missing(String),
     #[error("the keeper does not write in namespace {0}")]
     OutOfScope(String),
+    /// The GitOps engine's application cannot keep the revision the keeper
+    /// pins it to, with why.
+    #[error("{0}")]
+    Unpinned(String),
 }
 
 /// A cluster client that can only read.

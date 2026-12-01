@@ -97,6 +97,12 @@ fn last(status: &Value) -> String {
         ),
         "materialising" => format!("placing {}: {}", field("workload"), field("why")),
         "heldBack" => format!("holding {} back for a decision", field("component")),
+        "refused" => format!(
+            "refused {} on the default branch, which did not pass the gate; the cluster stays on {}: {}",
+            short(&field("revision")),
+            short(&field("applied")),
+            field("why")
+        ),
         "held" => "held by ops".to_owned(),
         "standby" => format!("standing by while {} keeps the cluster", field("holder")),
         "declined" => format!("declined: {}", field("title")),

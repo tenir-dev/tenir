@@ -70,6 +70,11 @@ pub fn sentence(last: &Value) -> Sentence {
             field(last, "why")
         ),
         "held" => "Ops hold Tenir. Runs continue, and changes wait.".to_owned(),
+        "refused" => format!(
+            "A commit on main did not pass the gate, so the cluster stays on {}, and changes wait: {}.",
+            field(last, "applied").chars().take(12).collect::<String>(),
+            field(last, "why").trim_end_matches('.')
+        ),
         "heldBack" => format!(
             "A decision about {}'s checks is open.",
             field(last, "component")

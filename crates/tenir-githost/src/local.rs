@@ -15,8 +15,8 @@ use tenir_record::values::Timestamp;
 
 use crate::repo::{Identity, Workdir, run};
 use crate::{
-    ChangeRef, ChangeStatus, Comment, Error, Files, Gate, GitHost, NewChange, Revision, State,
-    is_under,
+    Brought, ChangeRef, ChangeStatus, Comment, Error, Files, Gate, GitHost, NewChange, Revision,
+    State, is_under,
 };
 
 const MAIN: &str = "main";
@@ -56,6 +56,9 @@ struct Pull {
     /// When it was merged, once it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merged_at: Option<Timestamp>,
+    /// The commit its merge made on the main branch, once it is merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merged_as: Option<Revision>,
     /// The gate's last verdict and the head it judged, when the gate judges
     /// only when it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,6 +205,7 @@ impl LocalHost {
             author: author.to_owned(),
             pushed: vec![author.to_owned()],
             merged_at: None,
+            merged_as: None,
             verdict: None,
             gate_runs: Vec::new(),
         };
@@ -497,6 +501,7 @@ impl GitHost for LocalHost {
         self.work.push(MAIN)?;
         pull.state = State::Merged;
         pull.merged_at = Some(Timestamp::now());
+        pull.merged_as = Some(merged.clone());
         self.save(&pull)?;
         // Main moved, so GitHub's workflow judges every open pull request
         // again.
@@ -534,6 +539,37 @@ impl GitHost for LocalHost {
             body: body.to_owned(),
         });
         self.save(&pull)
+    }
+
+    /// The pull request merged as `revision`. A commit pushed straight to
+    /// main has none, and this host cannot say who pushed it.
+    async fn brought(&self, revision: &Revision) -> Result<Option<Brought>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        for number in self.numbers()? {
+            let pull = self.load(number)?;
+            if pull.merged_as.as_ref() != Some(revision) {
+                continue;
+            }
+            let actor = if pull.author.is_empty() {
+                self.actor.clone()
+            } else {
+                pull.author.clone()
+            };
+            let mut pushers = vec![actor.clone()];
+            for login in &pull.pushed {
+                if !pushers.iter().any(|p| p.eq_ignore_ascii_case(login)) {
+                    pushers.push(login.clone());
+                }
+            }
+            return Ok(Some(Brought {
+                actor,
+                pushers: Some(pushers),
+                approvals: pull.approvals.clone(),
+                at: pull.merged_at,
+                change: Some(pull.number),
+            }));
+        }
+        Ok(None)
     }
 
     /// Keeps the request, and runs the gate when it judges only when it
