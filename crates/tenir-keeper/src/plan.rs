@@ -31,8 +31,6 @@ pub struct Inputs {
     pub keeper_identity: String,
     /// The record repository, as the GitOps engine clones it.
     pub record_repository: String,
-    /// The cluster's name in kind, on kind.
-    pub kind_cluster: Option<String>,
     /// The cluster's default StorageClass, when it has one.
     pub default_storage_class: Option<String>,
     /// Whether a GitOps engine that is not Tenir's is on the cluster. A
@@ -138,9 +136,6 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             text("system:serviceaccount:ax-system:ax-server"),
         ),
     ]);
-    if let Some(kind) = &inputs.kind_cluster {
-        substrate.insert("kindCluster".into(), text(kind));
-    }
     if let Some(storage) = &charter.snapshot_storage {
         substrate.insert("snapshotEndpoint".into(), text(storage.endpoint.as_str()));
         substrate.insert("snapshotBucket".into(), text(storage.bucket.as_str()));
@@ -180,9 +175,6 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             ]);
             // The keeper's own settings, so that its Deployment keeps them
             // once the record holds it.
-            if let Some(kind) = &inputs.kind_cluster {
-                tenir.insert("kindCluster".into(), text(kind));
-            }
             if !inputs.registry_endpoints.is_empty() {
                 tenir.insert(
                     "registryEndpoints".into(),

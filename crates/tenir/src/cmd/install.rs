@@ -44,12 +44,9 @@ pub struct Install {
     /// The keeper's image. By default, this release's.
     #[arg(long)]
     pub image: Option<String>,
-    /// The cluster's name in kind, on a kind cluster.
-    #[arg(long)]
-    pub kind_cluster: Option<String>,
     /// Where the keeper and its Jobs reach a registry other than by its own
-    /// name, as <registry>=http://<host> or <registry>=https://<host>; on
-    /// kind, localhost:5001=http://kind-registry:5000. Repeat for more.
+    /// name, as <registry>=http://<host> or <registry>=https://<host>, such
+    /// as localhost:5001=http://kind-registry:5000. Repeat for more.
     #[arg(long)]
     pub registry_endpoint: Vec<tenir_oci::wrap::Endpoint>,
     /// Print what to delete, in order, to remove Tenir, and what stays.
@@ -229,9 +226,6 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
     let mut tenir = BTreeMap::from([("recordRepository".to_owned(), text(repository))]);
     if let Some(image) = &args.image {
         tenir.insert("image".to_owned(), text(image));
-    }
-    if let Some(kind) = &args.kind_cluster {
-        tenir.insert("kindCluster".to_owned(), text(kind));
     }
     if !args.registry_endpoint.is_empty() {
         let endpoints: Vec<String> = args

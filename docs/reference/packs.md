@@ -599,7 +599,6 @@ components:
     pack: agent-substrate
     version: v1.0.0
     parameters:
-      kindCluster: lab
       routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
       globalOwners: system:serviceaccount:ax-system:ax-server
     reason: Tasks run in gVisor sandboxes on Agent Substrate.
@@ -615,8 +614,7 @@ Every parameter of the shipped packs, with what fills it:
 | Pack | Parameter | `from` | Default | Change | The planner fills it with |
 | --- | --- | --- | --- | --- | --- |
 | `agent-substrate` | `namespace` | | `ate-system` | `platform-upgrade`, `restore` | |
-| | `kindCluster` | `cluster.kindName` | empty | `platform-upgrade`, `revert` | the kind cluster's name, on kind |
-| | `snapshotEndpoint`, `snapshotBucket`, `snapshotRegion` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the charter's `snapshotStorage`, with the region `us-east-1` when it names none; empty means the installer's own snapshot store on kind |
+| | `snapshotEndpoint`, `snapshotBucket`, `snapshotRegion` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the charter's `snapshotStorage`, with the region `us-east-1` when it names none. Every cluster, kind's too, needs one: the installer has no store of its own |
 | | `imageCredentialProviderConfig`, `imageCredentialProviderBinDir` | | empty | `platform-upgrade`, `revert` | nothing: ops set them in `platform.yaml`, and an upgrade keeps them. Host paths of the kubelet's image credential provider config and plugins, for atelet's pulls from a private registry; both or neither |
 | | `routerIdentities` | `platform.routerIdentities` | | `reach`, `revert` | AX's server and the keeper, as SPIFFE IDs |
 | | `globalOwners` | `platform.globalOwners` | | `reach`, `revert` | AX's server account |
@@ -638,7 +636,6 @@ Every parameter of the shipped packs, with what fills it:
 | | `gitHost` | | `github` | `platform-swap`, `revert` | |
 | | `engineModelCidrs` | | empty | `reach`, `revert` | |
 | | `engineModelPorts` | | `443` | `reach`, `revert` | |
-| | `kindCluster` | `keeper.kindCluster` | empty | `platform-upgrade`, `revert` | the kind cluster's name, from `tenir keeper --kind-cluster` |
 | | `registryEndpoints` | `keeper.registryEndpoints` | empty | `reach`, `revert` | where the keeper and its Jobs reach a registry elsewhere than at its name, from `tenir keeper --registry-endpoint` |
 | | `gitopsEngine` | | `argo-cd` | `platform-swap`, `revert` | |
 

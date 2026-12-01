@@ -42,7 +42,7 @@ class Pin(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             after = copy.read_text()
         old, new = images(before), images(after)
-        self.assertEqual(len(old), 12, "the pack pins twelve images")
+        self.assertEqual(len(old), 11, "the pack pins eleven images")
         self.assertEqual(new.pop("installer"), f"ghcr.io/tenir-dev/tenir-packs/substrate-installer:{tag}@{DIGEST}")
         old.pop("installer")
         self.assertEqual(new, old, "the other eleven images stay")

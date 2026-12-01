@@ -20,11 +20,6 @@ storage:
   bucketName: {{ params.snapshotBucket }}
   snapshotLocation: s3://{{ params.snapshotBucket }}/
 {%- endif %}
-{%- if params.kindCluster %}
-kindCluster:
-  enabled: true
-  name: {{ params.kindCluster }}
-{%- endif %}
 rolloutTimeout: {{ params.rolloutTimeout }}
 {% endset -%}
 {#- The settings both object-store sidecars read, beside the keys Secret
@@ -81,9 +76,6 @@ spec:
         - name: ate-setup
           image: {{ images.installer }}
           args: [--no-dev-env, deploy, ate-system, --config, /settings/substrate-install.yaml]
-          env:
-            - name: KIND_CLUSTER_NAME
-              value: {{ params.kindCluster | tojson }}
           volumeMounts:
             - { name: settings, mountPath: /settings, readOnly: true }
       volumes:

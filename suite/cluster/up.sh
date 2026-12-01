@@ -15,6 +15,13 @@
 # second cluster with the same script. Beside another cluster whose registry
 # holds 5001 on this machine, KIND_REGISTRY_PORT names another port, which
 # Agent Substrate's script and the suite then use.
+#
+# It also starts the S3-compatible store that Agent Substrate keeps
+# snapshots in, as a person brings their own bucket: RustFS in the container
+# tenir-any-s3, on the cluster's network, which pods reach by that name, as
+# the build record's charter names it in snapshotStorage. Its keys go to
+# <work>/snapshot-keys, the file `tenir install --snapshot-keys` reads
+# (suite/cluster/s3.sh).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -78,6 +85,8 @@ if ! docker exec "${registry}" wget -q --spider "http://localhost:5000/v2/tenir-
   exit 1
 fi
 
+"${here}/s3.sh" up "${network}" "${work}"
+
 if [[ ! -f "${work}/git-admin" ]]; then
   ssh-keygen -q -t ed25519 -N '' -C tenir-suite -f "${work}/git-admin"
 fi
@@ -88,4 +97,4 @@ kubectl -n tenir-suite create secret generic git-server-admin \
 kubectl apply -f "${here}/git-server.yaml"
 kubectl -n tenir-suite rollout status deployment/git-server --timeout=5m
 
-echo "The suite's cluster is up: KUBECONFIG=${KUBECONFIG}, context kind-${cluster}, registry ${registry} on network ${network}"
+echo "The suite's cluster is up: KUBECONFIG=${KUBECONFIG}, context kind-${cluster}, registry ${registry} and S3 store tenir-any-s3 on network ${network}"

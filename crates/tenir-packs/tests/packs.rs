@@ -62,8 +62,8 @@ fn settings(tree: &Generated) -> (Settings, String) {
 }
 
 #[test]
-fn agent_substrate_on_kind() {
-    insta::assert_snapshot!(rendered("agent-substrate/kind").to_text());
+fn agent_substrate_without_a_bucket() {
+    insta::assert_snapshot!(rendered("agent-substrate/without-a-bucket").to_text());
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn agent_substrate_with_s3_snapshots() {
         Some("s3://acme-ate-snapshots/")
     );
     assert_eq!(settings.get("storage.transferGSAName"), None);
-    assert_eq!(settings.get("kindCluster.enabled"), None);
+    assert_eq!(settings.get("kindCluster.enabled"), None, "no kind profile");
     // The ConfigMap both object-store sidecars read, for the installer to
     // apply in its own namespace, and the credential provider's host paths.
     let install = objects(&tree, "platform/lab/system/agent-substrate/install.yaml");
@@ -110,8 +110,8 @@ fn agent_substrate_with_s3_snapshots() {
 }
 
 #[test]
-fn on_kind_the_installer_keeps_its_own_store() {
-    let tree = rendered("agent-substrate/kind");
+fn without_a_bucket_nothing_names_a_store() {
+    let tree = rendered("agent-substrate/without-a-bucket");
     let install = objects(&tree, "platform/lab/system/agent-substrate/install.yaml");
     let data = install[0]["data"].as_object().unwrap();
     assert_eq!(
@@ -130,7 +130,7 @@ fn an_install_renders_its_steps_in_order() {
             "platform/lab/system/agent-substrate/installer-access.yaml",
         ]
     );
-    let built = rendered("agent-substrate/kind");
+    let built = rendered("agent-substrate/without-a-bucket");
     let wave = |file: &str| {
         objects(&built, file)[0]["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"]
             .as_str()
@@ -149,7 +149,7 @@ fn an_install_renders_its_steps_in_order() {
 
 #[test]
 fn the_settings_follow_the_installer_and_tenir_rules() {
-    for case in ["agent-substrate/kind", "agent-substrate/s3"] {
+    for case in ["agent-substrate/without-a-bucket", "agent-substrate/s3"] {
         let (settings, _) = settings(&rendered(case));
         assert!(
             settings.problems().is_empty(),
@@ -434,10 +434,10 @@ fn argo_cd_s_projects_and_applications() {
 
 #[test]
 fn the_install_job_changes_when_its_settings_do() {
-    let (kind, kind_hash) = settings(&rendered("agent-substrate/kind"));
+    let (none, none_hash) = settings(&rendered("agent-substrate/without-a-bucket"));
     let (s3, s3_hash) = settings(&rendered("agent-substrate/s3"));
-    assert_ne!(kind, s3);
-    assert_ne!(kind_hash, s3_hash);
+    assert_ne!(none, s3);
+    assert_ne!(none_hash, s3_hash);
 }
 
 #[test]
@@ -815,7 +815,7 @@ fn the_keeper_mounts_agent_substrate_s_certificate_once_agent_substrate_is_insta
     .unwrap();
     let keeper = |substrate_change: &str| -> Value {
         let platform = format!(
-            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.5.0\ncomponents:\n  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git }}\n    reason: Tenir keeps this cluster.\n  - name: agent-substrate\n    pack: agent-substrate\n    version: {}\n    parameters: {{ kindCluster: lab, routerIdentities: \"spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper\", globalOwners: \"system:serviceaccount:ax-system:ax-server\" }}\n    reason: Tasks run in gVisor sandboxes on Agent Substrate.\n{substrate_change}",
+            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.5.0\ncomponents:\n  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git }}\n    reason: Tenir keeps this cluster.\n  - name: agent-substrate\n    pack: agent-substrate\n    version: {}\n    parameters: {{ routerIdentities: \"spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper\", globalOwners: \"system:serviceaccount:ax-system:ax-server\" }}\n    reason: Tasks run in gVisor sandboxes on Agent Substrate.\n{substrate_change}",
             tenir.pin.version(),
             substrate.pin.version(),
         );

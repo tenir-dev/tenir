@@ -24,7 +24,6 @@ fn inputs(gitops_present: bool) -> Inputs {
         keeper_image: "ghcr.io/tenir-dev/tenir:0.3.0".into(),
         keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
         record_repository: "https://github.com/acme/record.git".into(),
-        kind_cluster: Some("lab".into()),
         default_storage_class: Some("standard".into()),
         gitops_present,
         today: None,
@@ -88,9 +87,10 @@ fn an_empty_platform_with_a_task_workload_gives_the_build() {
                 .into()
         )
     );
-    assert_eq!(
-        substrate.parameters["kindCluster"],
-        Parameter::Text("lab".into())
+    assert!(
+        !substrate.parameters.contains_key("kindCluster"),
+        "no kind profile: {:?}",
+        substrate.parameters
     );
     let ax = &plan.components[2].component;
     assert_eq!(
@@ -456,10 +456,10 @@ fn a_pack_ops_set_the_keeper_up_to_carry_is_planned_with_the_others() {
 }
 
 #[test]
-fn tenir_itself_keeps_the_keeper_s_kind_settings() {
+fn tenir_itself_keeps_the_keeper_s_registry_endpoints() {
     // Once the record holds Tenir's own component, the keeper renders its
-    // Deployment: the kind cluster and the registry endpoints it was
-    // installed with stay in its settings.
+    // Deployment: the registry endpoints it was installed with stay in its
+    // settings.
     let packs = Index::builtin().unwrap();
     let mut keeping = inputs(true);
     keeping.also = vec!["tenir".into()];
@@ -479,7 +479,6 @@ fn tenir_itself_keeps_the_keeper_s_kind_settings() {
         .find(|c| c.component.name.as_str() == "tenir")
         .expect("Tenir in the plan");
     let parameters = &tenir.component.parameters;
-    assert_eq!(parameters["kindCluster"], Parameter::Text("lab".into()));
     assert_eq!(
         parameters["registryEndpoints"],
         Parameter::Text(

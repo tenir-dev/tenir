@@ -462,6 +462,7 @@ impl Release<'_> {
             anyhow::bail!("preflight has not read the cluster {} yet", chosen.cluster);
         };
         let kubeconfig = state.chosen.kubeconfig.clone();
+        let snapshot = state.chosen.snapshot.clone();
         let full = format!("{owner}/{}", chosen.repository);
         let question = format!(
             "Create the private repository {full} on GitHub, with the charter of {} as its first commit?",
@@ -482,6 +483,7 @@ impl Release<'_> {
             kubeconfig: kubeconfig.as_deref(),
             registry: &registry,
             credentials,
+            snapshot: snapshot.as_ref(),
             keep: &keep,
             say: self.env.say,
         };
@@ -617,6 +619,12 @@ impl Release<'_> {
             anyhow::bail!("no registry is named yet");
         };
         let prepared = self.credentials(state, &registry)?;
+        let snapshot_keys = state
+            .chosen
+            .snapshot
+            .as_ref()
+            .map(|bucket| crate::cmd::snapshot_keys::Keys::read(&bucket.keys))
+            .transpose()?;
         (self.env.tell)(&super::credentials::pulls_line(
             &registry,
             &state.chosen.registry_auth,
@@ -640,6 +648,7 @@ impl Release<'_> {
                 pull_secret: state.chosen.registry_auth.pull_secret,
             },
             registry_endpoint: self.plan.chosen.registry_endpoint.as_ref(),
+            snapshot_keys: snapshot_keys.as_ref(),
             say: self.env.say,
         };
         let (note, keeper) = super::install::make(&inputs).await?;
@@ -777,6 +786,7 @@ impl Release<'_> {
             &context,
             Some(&registry),
             prepared.read_source(),
+            chosen.snapshot.as_ref(),
         )
         .await
         .map_err(|why| anyhow::anyhow!("tenir preflight could not read {context}: {why}"))?;
@@ -791,6 +801,7 @@ impl Release<'_> {
         state.chosen.context = Some(context.clone());
         state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
         state.chosen.registry = Some(registry);
+        state.chosen.snapshot.clone_from(&chosen.snapshot);
         Ok(Outcome::Done(Some(format!(
             "tenir preflight on {context}: {} met, 0 not met, {} unknown",
             judged.met, judged.unknown
@@ -818,6 +829,7 @@ mod tests {
             kubeconfig: None,
             registry: None,
             registry_auth: Default::default(),
+            snapshot: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
             images_from: None,
             registry_endpoint: None,

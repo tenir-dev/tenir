@@ -269,7 +269,6 @@ impl<H, S> Keeper<H, S> {
                 keeper_image: format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION")),
                 keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
                 record_repository: String::new(),
-                kind_cluster: None,
                 default_storage_class: None,
                 gitops_present: true,
                 today: None,
