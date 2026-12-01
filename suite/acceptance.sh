@@ -55,6 +55,10 @@
 #        TENIR_ONBOARD_SEED       the onboarding test's seed, and
 #        TENIR_ONBOARD_RESET      its record, owner/name, which the test
 #                                 resets: suite/onboard.sh says how.
+#        TENIR_ONBOARD_WHERE      the cluster, the registry and the bucket
+#                                 of the onboarding test, as the words
+#                                 suite/onboard.sh takes for them, such as
+#                                 --stand-ins --until install
 #        TENIR_IMAGE_REPOSITORY   with --candidate, for the onboarding test:
 #                                 a repository that the gate's runner can
 #                                 pull and this machine can push to. The
@@ -302,9 +306,11 @@ onboarding() {
     echo "the candidate's image: ${TENIR_IMAGE_REPOSITORY}:${version}@${pushed}"
     served=(TENIR_ONBOARD_RELEASE_DIR="${release}")
   fi
+  # shellcheck disable=SC2086 # TENIR_ONBOARD_WHERE is the test's words, split on purpose
   env ${served[@]+"${served[@]}"} TENIR_ONBOARD_VERSION="${version}" TENIR_ONBOARD_LOGS="${logs}/onboard" \
     TENIR_SUITE_BIN="${tenir_suite}" \
-    "${suite}/onboard.sh" ${TENIR_ONBOARD_RESET:+--reset "${TENIR_ONBOARD_RESET}"} > "${logs}/onboard.log" 2>&1 || code=$?
+    "${suite}/onboard.sh" ${TENIR_ONBOARD_RESET:+--reset "${TENIR_ONBOARD_RESET}"} ${TENIR_ONBOARD_WHERE:-} \
+    > "${logs}/onboard.log" 2>&1 || code=$?
   case "${code}" in
   0) echo "PASS onboarding in $(took "${began}")" ;;
   2)

@@ -1,30 +1,56 @@
 #!/usr/bin/env bash
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
-# The onboarding a new person makes, with nobody at the keyboard. On this
-# machine, made fresh for the run, the install line installs a release, then
-# `tenir onboard --yes --approve build,placement` runs until Tenir keeps the
+# The onboarding a new person makes, with nobody at the keyboard, on a
+# cluster, a registry and a bucket that the person brings: Tenir creates
+# none of them. On this machine, made fresh for the run, the install line
+# installs a release, then `tenir onboard --yes --approve build,placement`,
+# given the cluster, the registry and the bucket, runs until Tenir keeps the
 # sample task. The two GitHub apps and the record repository are made
 # beforehand, in a seed. The run records how long Tenir took to open its
-# first pull request and to keep the task, and the commands the person typed.
-# It exits with 0 once the task is kept, 1 when it is not, and 2 when it
-# could not start, before it changed anything.
+# first pull request and to keep the task, and the commands the person
+# typed. It exits with 0 once the task is kept, 1 when it is not, and 2 when
+# it could not start, before it changed anything.
 #
-#   suite/onboard.sh --reset <owner>/<name>   one run, from the seed to "kept"
-#   suite/onboard.sh seed                     makes a seed, with you at the
-#                                             keyboard for what tenir onboard
-#                                             asks and GitHub's pages
+#   suite/onboard.sh --reset <owner>/<name> WHERE   one run, from the seed to
+#                                                   "kept"
+#   suite/onboard.sh seed WHERE                     makes a seed, with you at
+#                                                   the keyboard for what tenir
+#                                                   onboard asks and GitHub's
+#                                                   pages
+#
+# WHERE is the cluster, the registry and the bucket, as files and names:
+#   --kubeconfig <file> --context <name>       the cluster
+#   --registry <path> --registry-auth <file>   the registry, and a Docker
+#                                              config with `auths` to push
+#   [--registry-read-auth <file>]              credentials the record's gate
+#                                              reads the registry with
+#   --snapshot-endpoint <url> --snapshot-bucket <name>
+#   --snapshot-region <region> --snapshot-keys <file>
+#                                              the bucket of Agent
+#                                              Substrate's snapshots, all
+#                                              four or none
+# or --stand-ins, with which the test makes them itself in Docker, by
+# suite/onboard/stand-ins.sh: the kind cluster tenir-any-test, the registry
+# tenir-any-registry that takes a push only with credentials, and the S3
+# store tenir-any-s3, all taken down after the run. GitHub's runners cannot
+# reach a registry on this machine, so with stand-ins the record's gate
+# cannot judge a placement: a run on them stops with --until.
+#
+#   --until <step>   ends once tenir onboard has done the step, and gives no
+#                    approval: the run passes when the step is done
 #
 # The seed is Tenir's folder, a TENIR_HOME, as `tenir onboard --until gate`
 # and then `tenir onboard down --yes` leave it: the choices, the two apps
 # and their keys, your sign-in, and the record repository with its gate. A
-# run reads from its state the cluster, the record, and the record's first
-# commit, which is the base. The run's own Tenir folder holds a copy of that
-# state, in which every step after the gate is to be done again, and a link
-# to the seed's sign-in. The keys stay in the seed's folder, where the copy
-# names them. A run changes the seed in one way, besides a lock while it
-# runs: when it renews the sign-in, the seed keeps the new one, since GitHub
-# takes each refresh token once.
+# run reads from its state the cluster's name, the record, and the record's
+# first commit, which is the base. The run's own Tenir folder holds a copy
+# of that state, in which every step after the gate is to be done again,
+# without the cluster, the registry or the runner that the seed's onboarding
+# chose or made, and a link to the seed's sign-in. The keys stay in the
+# seed's folder, where the copy names them. A run changes the seed in one
+# way, besides a lock while it runs: when it renews the sign-in, the seed
+# keeps the new one, since GitHub takes each refresh token once.
 #
 # A run resets the seed's record, and only with --reset naming it. It says
 # what it is about to do, then lifts the ruleset tenir-gate, moves main back
@@ -34,33 +60,45 @@
 # branches of earlier runs stay as they are, for the keeper never opens
 # again a pull request that a person closed.
 #
-# The fresh machine is an install folder, Tenir's folder and a kubeconfig of
-# the run's own, and a PATH with docker, gh and the system's own folders
-# alone, so that tenir onboard finds none of this machine's kind, kubectl,
-# crane, jq or Go. Each command the person types runs with a clean
-# environment, which keeps of this one only the home, the terminal, Docker's
-# and gh's settings, and TENIR_IMAGE_REPOSITORY. Docker and gh are signed in
-# as they are here.
+# The fresh machine is an install folder, Tenir's folder, and a PATH with
+# docker, gh and the system's own folders alone, so that tenir onboard finds
+# none of this machine's kind, kubectl, crane, jq or Go. Each command the
+# person types runs with a clean environment, which keeps of this one only
+# the home, the terminal, DOCKER_HOST, gh's settings and
+# TENIR_IMAGE_REPOSITORY. No credential store is read: Docker runs, here and
+# for the person, with an empty DOCKER_CONFIG of the run's own, and every
+# credential reaches the run as a file that tenir onboard reads itself. gh
+# is signed in as it is here.
 #
 # It needs Docker, gh signed in as an administrator of the record, curl,
-# python3, and cargo unless TENIR_SUITE_BIN is set. In the environment:
+# python3, and cargo unless TENIR_SUITE_BIN is set; with --stand-ins also
+# kind from v0.33.0 on (KIND names one), kubectl and openssl, and with
+# TENIR_ONBOARD_IMAGES crane. In the environment:
 #   TENIR_ONBOARD_SEED         the seed: Tenir's folder, as above
 # and optionally:
-#   TENIR_ONBOARD_CLUSTER      the cluster, when the seed onboards more than one;
-#                              for `seed`, the one to make [onboard-test]
+#   TENIR_ONBOARD_CLUSTER      the cluster's name in the seed, when it
+#                              onboards more than one; for `seed`, the name
+#                              to give [onboard-test]
 #   TENIR_ONBOARD_VERSION      the release to install [the newest]
 #   TENIR_DOWNLOAD_URL         where the line downloads from [https://dl.tenir.dev]
 #   TENIR_ONBOARD_RELEASE_DIR  a release's archives and its SHA256SUMS, as
 #                              `gh release download` leaves them, which the
 #                              line then downloads from 127.0.0.1
+#   TENIR_ONBOARD_IMAGES       OCI layouts of Tenir's images, as `gh run
+#                              download` leaves the release workflow's
+#                              artifact `image` or pack-export.yml's: each
+#                              is pushed to the registry, with its
+#                              credentials, under its last name and tag, and
+#                              Tenir's own names TENIR_IMAGE_REPOSITORY
 #   TENIR_IMAGE_REPOSITORY     the repository of Tenir's image, for tenir onboard
 #   TENIR_ONBOARD_WORK         where each run's folder goes
-#                              [~/.cache/tenir-onboard-test]; on a Mac it must be
-#                              under your home, which Docker's VM can mount for
-#                              the gate's runner
+#                              [~/.cache/tenir-onboard-test]
 #   TENIR_ONBOARD_LOGS         the run's logs [logs/ in the run's folder]
 #   TENIR_ONBOARD_LIMIT        seconds before a run that is not kept stops [10800]
-#   TENIR_ONBOARD_KEEP=1       keep the cluster after the run
+#   TENIR_ONBOARD_KEEP=1       keep what onboarding installed, and the
+#                              stand-ins, after the run
+#   TENIR_ONBOARD_STAND_INS    the script that makes the stand-ins
+#                              [suite/onboard/stand-ins.sh]
 #   TENIR_SUITE_BIN            the suite's binary, whose --check-logs passes the
 #                              logs through the secret filter [built by cargo]
 # and for `seed` alone:
@@ -68,21 +106,63 @@
 set -uo pipefail
 suite=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "${suite}/.." && pwd)
-mode="" reset=""
-case "$#:${1:-}" in
-0:) mode=run ;;
-2:--reset) mode=run reset=$2 ;;
-1:seed) mode=seed ;;
-esac
-if [[ -z ${mode} ]]; then
-  echo "usage: suite/onboard.sh --reset <owner>/<name>, or suite/onboard.sh seed" >&2
+usage="usage: suite/onboard.sh --reset <owner>/<name> WHERE [--until <step>], or suite/onboard.sh seed WHERE,
+where WHERE is --stand-ins, or --kubeconfig <file> --context <name> --registry <path> --registry-auth <file>
+[--registry-read-auth <file>] [--snapshot-endpoint <url> --snapshot-bucket <name> --snapshot-region <region>
+--snapshot-keys <file>]"
+mode="" reset="" until="" stand_ins=""
+kubeconfig="" context="" registry="" registry_auth="" registry_read_auth=""
+snapshot_endpoint="" snapshot_bucket="" snapshot_region="" snapshot_keys=""
+bad() {
+  echo "$1" >&2
+  echo "${usage}" >&2
   exit 2
+}
+while (($# > 0)); do
+  case "$1" in
+  seed) [[ -z ${mode} ]] || bad "seed or --reset, once"; mode=seed; shift; continue ;;
+  --stand-ins) stand_ins=1; shift; continue ;;
+  --reset | --until | --kubeconfig | --context | --registry | --registry-auth | --registry-read-auth | \
+    --snapshot-endpoint | --snapshot-bucket | --snapshot-region | --snapshot-keys)
+    (($# >= 2)) && [[ -n $2 ]] || bad "$1 takes a value"
+    ;;
+  *) bad "suite/onboard.sh does not take $1" ;;
+  esac
+  case "$1" in
+  --reset) [[ -z ${mode} ]] || bad "seed or --reset, once"; mode=run reset=$2 ;;
+  --until) until=$2 ;;
+  --kubeconfig) kubeconfig=$2 ;;
+  --context) context=$2 ;;
+  --registry) registry=$2 ;;
+  --registry-auth) registry_auth=$2 ;;
+  --registry-read-auth) registry_read_auth=$2 ;;
+  --snapshot-endpoint) snapshot_endpoint=$2 ;;
+  --snapshot-bucket) snapshot_bucket=$2 ;;
+  --snapshot-region) snapshot_region=$2 ;;
+  --snapshot-keys) snapshot_keys=$2 ;;
+  esac
+  shift 2
+done
+# Without --reset, a run says what it would do to the record, and stops.
+[[ -n ${mode} ]] || mode=run
+[[ -z ${until} || ${mode} == run ]] || bad "--until is for a run"
+[[ -z ${until} || ${until} =~ ^[a-z-]+$ ]] || bad "--until names a step of tenir onboard, not ${until}"
+given="${kubeconfig}${context}${registry}${registry_auth}${registry_read_auth}${snapshot_endpoint}${snapshot_bucket}${snapshot_region}${snapshot_keys}"
+if [[ -n ${stand_ins} ]]; then
+  [[ -z ${given} ]] || bad "--stand-ins makes the cluster, the registry and the bucket: name none of them with it"
+else
+  [[ -n ${kubeconfig} && -n ${context} ]] || bad "the cluster: --kubeconfig <file> and --context <name>, or --stand-ins"
+  [[ -n ${registry} && -n ${registry_auth} ]] || bad "the registry: --registry <path> and --registry-auth <file>, or --stand-ins"
+  snapshot="${snapshot_endpoint:+e}${snapshot_bucket:+b}${snapshot_region:+r}${snapshot_keys:+k}"
+  [[ -z ${snapshot} || ${snapshot} == ebrk ]] ||
+    bad "the bucket: --snapshot-endpoint, --snapshot-bucket, --snapshot-region and --snapshot-keys, all four or none"
 fi
 seed=${TENIR_ONBOARD_SEED:-}
 seed=${seed%/}
 work=${TENIR_ONBOARD_WORK:-${HOME}/.cache/tenir-onboard-test}
 limit=${TENIR_ONBOARD_LIMIT:-10800}
 keep=${TENIR_ONBOARD_KEEP:-}
+stand_ins_script=${TENIR_ONBOARD_STAND_INS:-${suite}/onboard/stand-ins.sh}
 [[ ${limit} =~ ^[1-9][0-9]*$ ]] || {
   echo "TENIR_ONBOARD_LIMIT is a number of seconds, not ${limit}" >&2
   exit 2
@@ -94,6 +174,11 @@ else
   logs=${TENIR_ONBOARD_LOGS:-${run}/logs}
 fi
 mkdir -p "${run}" "${logs}" || exit 2
+# Docker reads no credential store, here or for the person: its config is an
+# empty folder of the run's own.
+mkdir -p "${run}/docker" && chmod 700 "${run}/docker" || exit 2
+export DOCKER_CONFIG=${run}/docker
+unset DOCKER_CONTEXT
 status=0
 first_failure=""
 typed=0
@@ -101,6 +186,7 @@ server=""
 lifted=""
 locked=""
 sign_in_left=""
+made_stand_ins=""
 # What take_facts sets from the seed.
 cluster="" record="" base="" ruleset="" slug="" made=""
 
@@ -269,24 +355,14 @@ EOF
   fi
 }
 
-# The fresh machine's PATH: the install folder $1, and in $2 docker, gh and
-# the credential helpers Docker finds on the PATH, before the system's own
-# folders. Sets fresh.
+# The fresh machine's PATH: the install folder $1, and in $2 docker and gh,
+# before the system's own folders. Sets fresh.
 fresh_path() {
-  local name found dir helper
-  local -a dirs
+  local name found
   mkdir -p "$1" "$2" || return 1
   for name in docker gh; do
     found=$(command -v "${name}") || stop "${name} is needed, and it is not on the PATH"
     ln -sf "${found}" "$2/${name}"
-  done
-  IFS=: read -r -a dirs <<<"${PATH}"
-  for dir in "${dirs[@]}"; do
-    for helper in "${dir}"/docker-credential-*; do
-      [[ -x ${helper} ]] || continue
-      name=${helper##*/}
-      [[ -e "$2/${name}" ]] || ln -s "${helper}" "$2/${name}"
-    done
   done
   fresh="$1:$2:/usr/bin:/bin:/usr/sbin:/sbin"
 }
@@ -295,8 +371,8 @@ fresh_path() {
 # kubeconfig $2. Sets person.
 person_env() {
   local name
-  person=(env -i "HOME=${HOME}" "PATH=${fresh}" "TENIR_HOME=$1" "KUBECONFIG=$2")
-  for name in USER LOGNAME SHELL TERM LANG LC_ALL TMPDIR DOCKER_CONTEXT DOCKER_HOST DOCKER_CONFIG \
+  person=(env -i "HOME=${HOME}" "PATH=${fresh}" "TENIR_HOME=$1" "KUBECONFIG=$2" "DOCKER_CONFIG=${DOCKER_CONFIG}")
+  for name in USER LOGNAME SHELL TERM LANG LC_ALL TMPDIR DOCKER_HOST \
     GH_TOKEN GH_HOST GH_CONFIG_DIR TENIR_IMAGE_REPOSITORY; do
     if [[ -n ${!name:-} ]]; then person+=("${name}=${!name}"); fi
   done
@@ -349,10 +425,18 @@ state = json.load(open(os.path.join(now, "onboard", cluster + ".json")))
 done = state.get("done", {})
 undone = sorted(step for step in done if step not in kept)
 state["done"] = {step: when for step, when in done.items() if step in kept}
-for slot in ("kind", "runner", "keeper"):
+# What the seed's onboarding chose or made of a cluster, a registry and a
+# runner: the run brings its own, and an onboarding from before Tenir took
+# the person's cluster made kind and the runner here.
+for slot in ("kind", "runner", "keeper", "images"):
     state.pop(slot, None)
 if isinstance(state.get("agreed"), dict):
     state["agreed"].pop("cluster", None)
+if isinstance(state.get("chosen"), dict):
+    for choice in ("context", "kubeconfig", "registry", "registryPort"):
+        state["chosen"].pop(choice, None)
+if isinstance(state.get("record"), dict):
+    state["record"].pop("runnerLabel", None)
 missing = []
 def move(key, value):
     if isinstance(value, dict):
@@ -461,18 +545,34 @@ show() {
   shown=${upto}
 }
 
+# What tenir onboard is given of the cluster, the registry and the bucket,
+# as words of its command line. Sets where_args.
+where_args() {
+  where=(--kubeconfig "${kubeconfig}" --context "${context}" --registry "${registry}" --registry-auth "${registry_auth}")
+  [[ -z ${registry_read_auth} ]] || where+=(--registry-read-auth "${registry_read_auth}")
+  [[ -z ${snapshot_endpoint} ]] || where+=(--snapshot-endpoint "${snapshot_endpoint}" --snapshot-bucket "${snapshot_bucket}" \
+    --snapshot-region "${snapshot_region}" --snapshot-keys "${snapshot_keys}")
+}
+
 # tenir onboard as the person types it, until it ends or the limit is up.
 # It prints into a file, which is read once a second, so that what it
 # starts and leaves running holds nothing open here. Sets onboarded to its
 # status.
 onboard() {
   local raw=${run}/onboard.out timed_out="" shown=0 pid end
-  typed_onboard="tenir onboard --yes --approve build,placement"
+  local -a how
+  if [[ -n ${until} ]]; then
+    how=(--yes --until "${until}")
+  else
+    how=(--yes --approve "build,placement")
+  fi
+  where_args
+  typed_onboard="tenir onboard ${how[*]} ${where[*]}"
   typed=$((typed + 1))
   say "the person types: ${typed_onboard}"
   : >"${raw}"
   : >"${logs}/onboard.log"
-  "${person[@]}" "${run}/bin/tenir" onboard --yes --approve build,placement </dev/null >"${raw}" 2>&1 &
+  "${person[@]}" "${run}/bin/tenir" onboard "${how[@]}" "${where[@]}" </dev/null >"${raw}" 2>&1 &
   pid=$!
   echo "${pid}" >"${run}/onboard.pid"
   end=$(($(date +%s) + limit))
@@ -490,18 +590,20 @@ onboard() {
   show all
   # The log holds it now, where the secret filter reads it.
   rm -f "${raw}"
-  local last
+  local last goal=${until:-kept}
   last=$(tail -n 1 "${logs}/onboard.log" | cut -d' ' -f2-)
   if [[ -n ${timed_out} ]]; then
-    fail "tenir onboard did not keep the task within $(took "${limit}"), and was stopped"
+    fail "tenir onboard did not ${until:+do the step }${until:-keep the task} within $(took "${limit}"), and was stopped"
   elif [[ ${onboarded} == 2 ]]; then
     fail "tenir onboard ended with 2: it waits on a person: ${last}"
   elif [[ ${onboarded} == 64 ]]; then
     fail "tenir onboard ended with 64: it refused its command line: ${last}"
   elif [[ ${onboarded} != 0 ]]; then
     fail "tenir onboard ended with ${onboarded}: ${last}"
-  elif [[ -z "$(field "${run}/home/onboard/${cluster}.json" done.kept.at)" ]]; then
-    fail "tenir onboard ended with 0, without the step kept done: ${last}"
+  elif [[ -z "$(field "${run}/home/onboard/${cluster}.json" "done.${goal}.at")" ]]; then
+    fail "tenir onboard ended with 0, without the step ${goal} done: ${last}"
+  elif [[ -n ${until} ]]; then
+    pass "tenir onboard did the step ${until}, and was given no approval"
   else
     pass "tenir onboard kept the sample task"
   fi
@@ -528,7 +630,7 @@ measure() {
     if [[ -n ${first} ]]; then
       IFS=$'\t' read -r number at title <<<"${first}"
       first_pr="#${number} \"${title}\", $(took $(($(epoch "${at}") - start))) after the start"
-    else
+    elif [[ -z ${until} ]]; then
       fail "Tenir's app, ${bot}, opened no pull request on ${record} during the run"
     fi
   else
@@ -538,19 +640,125 @@ measure() {
   [[ -z ${kept} ]] || kept_after="$(took $(($(epoch "${kept}") - start))) after the start"
 }
 
-# The cluster, its registry and the gate's runner, taken down by tenir
-# onboard itself.
+# What onboarding installed on the cluster, taken off by tenir onboard
+# itself. The cluster, the registry and the bucket stay: they are the
+# person's, or the stand-ins, which the test takes down itself.
 down() {
   if [[ ${keep} == 1 ]]; then
-    say "the cluster stays, with TENIR_ONBOARD_KEEP=1. To take it down:"
-    say "  TENIR_HOME=${run}/home KUBECONFIG=${run}/kubeconfig ${run}/bin/tenir onboard down --yes"
+    say "what onboarding installed stays, with TENIR_ONBOARD_KEEP=1. To take it off:"
+    say "  TENIR_HOME=${run}/home ${run}/bin/tenir onboard down --yes --kubeconfig ${kubeconfig} --context ${context}"
     return 0
   fi
-  if "${person[@]}" "${run}/bin/tenir" onboard down --yes </dev/null >"${logs}/down.log" 2>&1; then
-    pass "tenir onboard down took the cluster down: $(tail -n 1 "${logs}/down.log")"
+  if "${person[@]}" "${run}/bin/tenir" onboard down --yes --kubeconfig "${kubeconfig}" --context "${context}" \
+    </dev/null >"${logs}/down.log" 2>&1; then
+    pass "tenir onboard down took Tenir off the cluster: $(tail -n 1 "${logs}/down.log")"
   else
-    fail "tenir onboard down did not take the cluster down: $(tail -n 1 "${logs}/down.log")"
+    fail "tenir onboard down did not take Tenir off the cluster: $(tail -n 1 "${logs}/down.log")"
   fi
+}
+
+# The stand-ins, made by suite/onboard/stand-ins.sh into the run's folder
+# where/, and what they are as WHERE.
+stand_ins_up() {
+  say "the test makes the stand-ins: the kind cluster tenir-any-test, the registry tenir-any-registry and the S3 store tenir-any-s3"
+  made_stand_ins=1
+  if ! "${stand_ins_script}" up "${run}/where" >"${logs}/stand-ins.log" 2>&1; then
+    fail "making the stand-ins: $(tail -n 1 "${logs}/stand-ins.log")"
+    return 1
+  fi
+  local key value
+  while IFS='=' read -r key value; do
+    case "${key}" in
+    kubeconfig | context | registry | registry_auth | snapshot_endpoint | snapshot_bucket | snapshot_region | snapshot_keys)
+      printf -v "${key}" '%s' "${value}"
+      ;;
+    esac
+  done <"${run}/where/stand-ins.env"
+  pass "the stand-ins are up: ${context} in ${kubeconfig}, the registry ${registry}, the bucket ${snapshot_bucket} at ${snapshot_endpoint}"
+}
+
+# shellcheck disable=SC2329 # cleanup runs it
+stand_ins_down() {
+  [[ -n ${made_stand_ins} ]] || return 0
+  if [[ ${keep} == 1 ]]; then
+    say "the stand-ins stay, with TENIR_ONBOARD_KEEP=1. To take them down: ${stand_ins_script} down ${run}/where"
+    return 0
+  fi
+  if "${stand_ins_script}" down "${run}/where" >>"${logs}/stand-ins.log" 2>&1; then
+    say "the stand-ins are down"
+  else
+    say "FAIL taking the stand-ins down: $(tail -n 1 "${logs}/stand-ins.log"); ${stand_ins_script} down removes them"
+  fi
+  made_stand_ins=""
+}
+
+# The files WHERE names, made absolute and checked: each there and
+# readable, and a registry's credentials either a token or a Docker config
+# with `auths` that names no credential store, which would read the
+# keychain. None of them is printed.
+check_where() {
+  local name file
+  for name in kubeconfig registry_auth registry_read_auth snapshot_keys; do
+    file=${!name}
+    [[ -n ${file} ]] || continue
+    [[ -f ${file} && -r ${file} ]] || stop "--${name//_/-} ${file}: there is no file there that this user may read"
+    file=$(cd "$(dirname "${file}")" && printf '%s/%s' "$(pwd)" "$(basename "${file}")")
+    printf -v "${name}" '%s' "${file}"
+  done
+  for name in registry_auth registry_read_auth; do
+    file=${!name}
+    [[ -n ${file} ]] || continue
+    python3 -I - "${file}" <<'EOF' || stop "--${name//_/-} ${file}: a Docker config there needs \"auths\", and no credsStore or credHelpers"
+import json, sys
+try:
+    config = json.load(open(sys.argv[1]))
+except ValueError:
+    sys.exit(0)  # a token
+ok = isinstance(config, dict) and isinstance(config.get("auths"), dict) and config["auths"]
+sys.exit(0 if ok and not config.get("credsStore") and not config.get("credHelpers") else 1)
+EOF
+  done
+}
+
+# Tenir's images from the OCI layouts in TENIR_ONBOARD_IMAGES, pushed to the
+# registry with its credentials under their last name and tag, as
+# suite/cluster/load-images.sh does, each by the digest it must arrive
+# under. Tenir's own then names TENIR_IMAGE_REPOSITORY.
+push_images() {
+  local dir=${TENIR_ONBOARD_IMAGES%/} layout ref name want got target config
+  command -v crane >/dev/null || { fail "crane pushes TENIR_ONBOARD_IMAGES, and it is not on the PATH"; return 1; }
+  config=$(mktemp -d "${run}/push.XXXXXX") && chmod 700 "${config}" || return 1
+  if python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "${registry_auth}" 2>/dev/null; then
+    cp "${registry_auth}" "${config}/config.json"
+  else
+    fail "TENIR_ONBOARD_IMAGES: pushing them takes a Docker config as --registry-auth, not a token"
+    rm -rf "${config}"
+    return 1
+  fi
+  for layout in "${dir}"/*/; do
+    [[ -f "${layout}REFERENCE" ]] || continue
+    ref=$(cat "${layout}REFERENCE")
+    name=${ref%@*}
+    want=${ref#*@}
+    [[ ${want} != "${ref}" ]] || want=""
+    name=${name##*/}
+    target=${registry}/${name}
+    if ! got=$(DOCKER_CONFIG=${config} crane push "${layout}" "${target}" 2>"${run}/push.err" | tail -n 1); then
+      fail "pushing ${ref} to ${target}: $(tail -n 1 "${run}/push.err")"
+      rm -rf "${config}"
+      return 1
+    fi
+    got=$(DOCKER_CONFIG=${config} crane digest "${target}" 2>/dev/null)
+    if [[ -n ${want} && ${got} != "${want}" ]]; then
+      fail "${target} arrived as ${got:-nothing}, not ${want}"
+      rm -rf "${config}"
+      return 1
+    fi
+    say "pushed ${ref} to ${target}"
+    case "${name}" in tenir:*) export TENIR_IMAGE_REPOSITORY=${registry}/tenir ;; esac
+  done
+  rm -rf "${config}"
+  [[ -n ${TENIR_IMAGE_REPOSITORY:-} ]] || say "TENIR_ONBOARD_IMAGES holds no layout of Tenir's own image"
 }
 
 # Keeps the sign-in that the run renewed, so that the next run starts from
@@ -582,6 +790,7 @@ cleanup() {
     [[ ${keep} == 1 || -n ${sign_in_left} ]] || rm -rf "${run:?}/home"
   fi
   [[ -z ${locked} ]] || rmdir "${seed}/onboard-test.lock" 2>/dev/null
+  stand_ins_down
   if [[ -n ${lifted} ]]; then
     if restore; then
       say "the ruleset tenir-gate of ${record} is on again"
@@ -607,19 +816,22 @@ if [[ ${mode} == seed ]]; then
   [[ -n ${seed} ]] || stop "TENIR_ONBOARD_SEED names the folder to make the seed in"
   [[ ${record} =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || stop "TENIR_ONBOARD_RECORD names the record repository to make, as owner/name"
   [[ ! -e "${seed}/onboard" ]] || stop "${seed} holds an onboarding already: set TENIR_ONBOARD_SEED to another folder"
+  check_where
   release
   if ! { mkdir -p "${seed}" && chmod 700 "${seed}"; }; then stop "making ${seed}"; fi
+  [[ -z ${stand_ins} ]] || stand_ins_up || exit 1
   fresh_path "${run}/bin" "${run}/tools"
-  person_env "${seed}" "${run}/kubeconfig"
+  person_env "${seed}" "${kubeconfig}"
   line "${run}/bin" || exit 1
+  where_args
   say "tenir onboard, until the gate is set up: answer what it asks, and click through GitHub's pages"
   "${person[@]}" "${run}/bin/tenir" onboard --cluster "${cluster}" --owner "${record%%/*}" \
-    --repository "${record#*/}" --until gate || {
+    --repository "${record#*/}" --until gate "${where[@]}" || {
     fail "tenir onboard --until gate did not end with 0"
     exit 1
   }
-  "${person[@]}" "${run}/bin/tenir" onboard down --yes </dev/null || {
-    fail "tenir onboard down did not take the cluster down"
+  "${person[@]}" "${run}/bin/tenir" onboard down --yes --kubeconfig "${kubeconfig}" --context "${context}" </dev/null || {
+    fail "tenir onboard down did not take Tenir off the cluster"
     exit 1
   }
   facts=$(seed_facts "${seed}" "${cluster}") || {
@@ -627,7 +839,7 @@ if [[ ${mode} == seed ]]; then
     exit 1
   }
   take_facts "${facts}"
-  pass "the seed is in ${seed}: ${record} with its gate, from its first commit ${base:0:7}, and the cluster ${cluster} taken down"
+  pass "the seed is in ${seed}: ${record} with its gate, from its first commit ${base:0:7}, and Tenir taken off the cluster"
   exit 0
 fi
 
@@ -639,6 +851,7 @@ take_facts "${facts}"
 [[ ${record} =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ && ${cluster} =~ ^[a-z0-9-]+$ && ${base} =~ ^[0-9a-f]{40}$ && ${ruleset} =~ ^[0-9]+$ ]] ||
   stop "the seed's state names a record, a cluster, a first commit or a ruleset that is not one"
 bot="${slug}[bot]"
+check_where
 [[ -n ${reset} ]] ||
   stop "a run moves main of ${record}, the seed's record, back to its first commit ${base:0:7}, with its ruleset lifted meanwhile: run suite/onboard.sh --reset ${record} to agree"
 [[ ${reset} == "${record}" ]] || stop "--reset ${reset}: the seed's record is ${record}, and a run resets that one alone"
@@ -677,8 +890,6 @@ fresh_path "${run}/bin" "${run}/tools"
 copied=$(copy_seed "${made}" "${seed}" "${run}/home" "${cluster}") ||
   stop "the seed's onboarding names files that are not there: $(sed -n 's/^missing //p' <<<"${copied}" | tr '\n' ' ')"
 undone=$(sed -n 's/^undone //p' <<<"${copied}")
-: >"${run}/kubeconfig"
-person_env "${run}/home" "${run}/kubeconfig"
 others=""
 IFS=: read -r -a fresh_dirs <<<"${fresh}"
 for tool in kind kubectl crane jq go cargo; do
@@ -690,11 +901,14 @@ for tool in kind kubectl crane jq go cargo; do
   done
 done
 
-say "the onboarding test of tenir ${version}, on ${record} and the kind cluster ${cluster}, in ${run}"
+say "the onboarding test of tenir ${version}, on ${record} and the cluster ${cluster}${stand_ins:+ on stand-ins}${until:+, until the step ${until}}, in ${run}"
 [[ -z ${undone} ]] || say "the seed's steps after the gate are done again: ${undone}"
 [[ ${enforcement} == active ]] ||
   say "the ruleset tenir-gate of ${record} is ${enforcement:-unknown} now, as a run stopped while it was lifted leaves it: this run turns it on again"
-reset_record
+[[ -z ${stand_ins} ]] || stand_ins_up
+if ((status == 0)) && [[ -n ${TENIR_ONBOARD_IMAGES:-} ]]; then push_images; fi
+person_env "${run}/home" "${kubeconfig}"
+((status != 0)) || reset_record
 if ((status == 0)); then
   read -r start start_iso < <(date -u '+%s %Y-%m-%dT%H:%M:%SZ')
   if line "${run}/bin"; then
@@ -709,12 +923,21 @@ fi
   echo "commands typed: ${typed}"
   [[ -z ${typed_line:-} ]] || echo "  ${typed_line}"
   [[ -z ${typed_onboard:-} ]] || echo "  ${typed_onboard}"
-  echo "set by the test: TENIR_INSTALL_DIR=${run}/bin, TENIR_HOME=${run}/home, KUBECONFIG=${run}/kubeconfig"
+  echo "set by the test: TENIR_INSTALL_DIR=${run}/bin, TENIR_HOME=${run}/home, KUBECONFIG=${kubeconfig:-none}, an empty DOCKER_CONFIG"
+  echo "the cluster, the registry and the bucket: ${stand_ins:+the stand-ins, }${context:-none} in ${kubeconfig:-none}, ${registry:-none}, ${snapshot_bucket:-no bucket}${snapshot_endpoint:+ at ${snapshot_endpoint}}"
   echo "Tenir's image repository: ${TENIR_IMAGE_REPOSITORY:-as the release names it}"
   echo "the fresh PATH holds, besides docker and gh:${others:- none of kind, kubectl, crane, jq, go and cargo}"
   echo "Tenir's first pull request: ${first_pr:-none}"
   echo "kept: ${kept_after:-no}"
-  if ((status == 0)); then echo "result: kept"; else echo "result: not kept: ${first_failure}"; fi
+  if ((status != 0)) && [[ -n ${until} ]]; then
+    echo "result: ${until} not done: ${first_failure}"
+  elif ((status != 0)); then
+    echo "result: not kept: ${first_failure}"
+  elif [[ -n ${until} ]]; then
+    echo "result: ${until} done"
+  else
+    echo "result: kept"
+  fi
 } >"${logs}/summary.txt"
 sed 's/^/  /' "${logs}/summary.txt"
 if "${checker}" --check-logs "${logs}" >"${run}/check-logs.txt" 2>&1; then

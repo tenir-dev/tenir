@@ -27,6 +27,12 @@ note() {
     echo "PATH=${PATH:-}"
     echo "TENIR_IMAGE_REPOSITORY=${TENIR_IMAGE_REPOSITORY:-}"
     echo "TENIR_GITHUB_TOKEN=${TENIR_GITHUB_TOKEN:-}"
+    echo "DOCKER_CONFIG=${DOCKER_CONFIG:-}"
+    if [ -n "${DOCKER_CONFIG:-}" ] && [ -z "$(ls -A "${DOCKER_CONFIG}" 2>/dev/null)" ]; then
+      echo "DOCKER_CONFIG: an empty folder"
+    else
+      echo "DOCKER_CONFIG: not an empty folder"
+    fi
     if [ -t 0 ]; then echo "stdin: a terminal"; else echo "stdin: not a terminal"; fi
   } >>"${log}"
 }
@@ -48,7 +54,9 @@ keys() {
 state = json.load(open(sys.argv[1]))
 print("done: " + " ".join(sorted(state["done"])))
 print("slots: " + " ".join(sorted(state)))
-print("agreed: " + " ".join(sorted(state.get("agreed", {}))))' "${state}" >>"${log}"
+print("agreed: " + " ".join(sorted(state.get("agreed", {}))))
+print("chosen: " + " ".join(sorted(state.get("chosen", {}))))
+print("record: " + " ".join(sorted(state.get("record", {}))))' "${state}" >>"${log}"
 }
 
 # A pull request on the stand-in record: its number, author and title.
@@ -60,15 +68,20 @@ pull() {
 }
 
 # The step kept done in the state, as tenir onboard marks it.
-kept() {
-  python3 -I - "${state}" "$(now)" <<'EOF'
+# The step $1 [kept] done now.
+mark() {
+  python3 -I - "${state}" "$(now)" "${1:-kept}" <<'EOF'
 import json, sys
-path, at = sys.argv[1], sys.argv[2]
+path, at, step = sys.argv[1], sys.argv[2], sys.argv[3]
 state = json.load(open(path))
-state["done"]["kept"] = {"at": at[:-1] + ".123456789Z"}
+state["done"][step] = {"at": at[:-1] + ".123456789Z"}
 with open(path, "w") as f:
     json.dump(state, f, indent=2)
 EOF
+}
+
+kept() {
+  mark kept
   echo "Tenir keeps growth/echo on onboard-test."
 }
 
@@ -94,7 +107,7 @@ seeded() {
     "tenir": {"id": 2, "slug": "tenir-alice", "clientId": "Iv1.tenir", "installationId": 22, "keyFile": "${keys}/tenir.pem",
       "clientSecretFile": "${keys}/tenir.client-secret", "webhookSecretFile": "${keys}/tenir.webhook-secret"}
   },
-  "record": {"repository": "alice/onboard-test", "defaultBranch": "main", "commit": "${base}", "runnerLabel": "tenir-onboard-test"},
+  "record": {"repository": "alice/onboard-test", "defaultBranch": "main", "commit": "${base}"},
   "gate": {"ruleset": 7}
 }
 EOF
@@ -111,11 +124,11 @@ case "$*" in
   fi
   echo "Onboards you: from an empty machine to a task that Tenir keeps"
   ;;
-"onboard --yes --approve build,placement")
+"onboard --yes --approve build,placement --kubeconfig "*)
   note "$@"
   keys
   echo "ruleset: $(cat "${gh}/enforcement")" >>"${log}"
-  echo "the step kind-cluster: the kind cluster onboard-test is made"
+  echo "the step preflight: the cluster lab has room for Tenir"
   if [ "${behaviour}" = nopull ]; then
     pull 7 alice "A person's change"
   else
@@ -147,15 +160,25 @@ case "$*" in
   slow) sleep 30 ;;
   esac
   ;;
-"onboard down --yes")
+"onboard --yes --until "*)
+  note "$@"
+  keys
+  if [ "${behaviour}" = nokept ]; then
+    echo "the step before $4 is done"
+  else
+    mark "$4"
+    echo "the step $4 is done"
+  fi
+  ;;
+"onboard down --yes --kubeconfig "*)
   note "$@"
   if [ "${behaviour}" = downfails ]; then
-    echo "tenir: deleting the kind cluster onboard-test: kind answered 1" >&2
+    echo "tenir: deleting the namespace tenir-system: the cluster answered 403" >&2
     exit 1
   fi
-  echo "Deleted the kind cluster onboard-test. The choices stay, and tenir onboard makes the cluster again."
+  echo "Took Tenir off the cluster lab. The cluster, the registry and the record stay."
   ;;
-"onboard --cluster onboard-test --owner alice --repository onboard-test --until gate")
+"onboard --cluster onboard-test --owner alice --repository onboard-test --until gate --kubeconfig "*)
   note "$@"
   seeded
   ;;

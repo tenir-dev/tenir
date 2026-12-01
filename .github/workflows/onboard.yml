@@ -4,8 +4,12 @@ name: onboard
 
 # The onboarding test, suite/onboard.sh. A pull request that changes it runs
 # its checks against stand-ins, which need nothing but the runner. Started
-# by hand, it runs the test itself on a hosted Linux runner: the install
-# line, then tenir onboard on a kind cluster until the sample task is kept.
+# by hand, it runs the test itself on a hosted Linux runner, on stand-ins
+# that the test makes there: the install line, then tenir onboard on the
+# kind cluster tenir-any-test, with the stand-in registry and bucket, until
+# the step the input `until` names. Another runner cannot reach a registry
+# on this one, so the record's gate cannot judge a placement here, and the
+# run stops before the approvals.
 # It starts from the seed in the secret TENIR_ONBOARD_SEED, with gh signed
 # in as TENIR_ONBOARD_GH_TOKEN, an administrator of the seed's record.
 # docs/contributing/testing.md says how both are made, and why the seed is
@@ -42,6 +46,10 @@ on:
         description: The repository of Tenir's image, for tenir onboard. The release's own when empty.
         required: false
         default: ""
+      until:
+        description: The step of tenir onboard the run ends after, before the approvals.
+        required: false
+        default: preflight
 
 permissions:
   contents: read
@@ -88,13 +96,14 @@ jobs:
           chmod 700 "${seed}"
           base64 -d <<< "${SEED}" | tar -xzf - -C "${seed}"
           echo "TENIR_ONBOARD_SEED=${seed}" >> "${GITHUB_ENV}"
-      # Until Tenir's packages are public, tenir onboard copies them into
-      # the kind registry with Docker's sign-in.
-      - name: Docker reads Tenir's images
-        env:
-          TOKEN: ${{ github.token }}
-          ACTOR: ${{ github.actor }}
-        run: docker login ghcr.io -u "${ACTOR}" --password-stdin <<< "${TOKEN}"
+      # The stand-ins' kind cluster runs Kubernetes 1.37, which kind writes
+      # a config for from v0.33.0 on.
+      - name: kind v0.33.0
+        run: |
+          curl -fsSLo "${RUNNER_TEMP}/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  ${RUNNER_TEMP}/kind" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/kind"
+          echo "KIND=${RUNNER_TEMP}/kind" >> "${GITHUB_ENV}"
       - name: inotify instances for kind
         run: sudo sysctl -w fs.inotify.max_user_instances=512 fs.inotify.max_user_watches=524288
       - name: Toolchain from rust-toolchain.toml
@@ -114,9 +123,10 @@ jobs:
           TENIR_IMAGE_REPOSITORY: ${{ inputs.image-repository }}
           TENIR_ONBOARD_LOGS: ${{ runner.temp }}/onboard-logs
           RECORD: ${{ inputs.record }}
+          UNTIL: ${{ inputs.until }}
         run: |
           mkdir -p "${TENIR_ONBOARD_LOGS}"
-          suite/onboard.sh --reset "${RECORD}" > "${TENIR_ONBOARD_LOGS}/output.txt" 2>&1
+          suite/onboard.sh --reset "${RECORD}" --stand-ins --until "${UNTIL}" > "${TENIR_ONBOARD_LOGS}/output.txt" 2>&1
       - id: filtered
         name: The output and the logs pass the secret filter
         if: always()

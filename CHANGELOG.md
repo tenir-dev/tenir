@@ -20,6 +20,7 @@ A record from 0.7.0 reads as before, and a cluster goes on as it did. The keeper
 - Where the owner's plan has no environments on a private repository, the gate's workflow that onboarding commits names no `environment:`: GitHub would make an empty environment for it, with no secret and no rule.
 - A platform whose switch names a workload's wrapped image by a tag is refused, as a placement's image already was: the cluster pulls only images named by digest.
 - A state that an earlier `tenir onboard` left, when it made a kind cluster and the gate's runner on your machine, is refused, with what to do: take them down with that release's `tenir onboard down`, move the state away, and onboard again with `--context`.
+- The onboarding test, `suite/onboard.sh`, takes the cluster, the registry and the bucket as files and names, `--kubeconfig`, `--context`, `--registry`, `--registry-auth`, `--registry-read-auth` and the four `--snapshot-` options, and passes them to `tenir onboard`. With `--stand-ins` it makes them itself in Docker, by `suite/onboard/stand-ins.sh`: the kind cluster `tenir-any-test`, a registry that takes a push only with credentials, and an S3 store with a bucket. `--until <step>` ends a run after that step, with no approval. Docker runs with an empty `DOCKER_CONFIG` of the run's own, and a registry's Docker config that names a credential store is refused. `TENIR_ONBOARD_IMAGES` pushes OCI layouts of Tenir's images, from `gh run download`, to the registry.
 
 ## [0.7.0] - 2026-12-01
 
