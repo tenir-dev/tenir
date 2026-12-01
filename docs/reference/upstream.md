@@ -67,7 +67,7 @@ Agent Substrate v1.0.0 publishes no installer binary or image, so Tenir builds o
 - a setting that holds JSON is a quoted string; a nested map is read as more keys;
 - an unknown key is refused.
 
-On kind, inside a pod, the installer first checks `docker info`. Tenir's installer image carries a `docker` stand-in that answers `info` and refuses anything else, and an entrypoint that writes a kubeconfig for the pod's own service account. The setting `sandboxClasses: gvisor` skips the one kind step that needs the real Docker engine.
+Tenir never sets the installer's `kindCluster` profile, so its kind checks, `docker info` and a `kind-<name>` context, never run, and every cluster is installed alike, through the pod's own service account. The image still carries a `docker` stand-in that answers `info` and refuses anything else.
 
 Run again over a working install, the installer converges in about half a minute without making new key material. The installer creates CRDs, cluster roles and their bindings, namespaces and trust bundles, which is why its service account is cluster-admin. Its default bootstrap owners include `ate-system:ate-client`, which the installer itself warns makes anyone who can mint that account's token a global owner; Tenir names the bootstrap owners itself and leaves that account out.
 
@@ -77,8 +77,7 @@ The installer's storage settings (`storage.bucketName`, `storage.snapshotLocatio
 
 Tenir's installer image therefore carries its own patch of the base manifests (`packs/agent-substrate/installer/base.patch`). Both sidecars read the ConfigMap `ate-snapshot-store` and the Secret `ate-snapshot-store-keys` in `ate-system`, both optional, in place of the literal; without them the backend is unset, which is GCS, as before. The pack renders the ConfigMap from the charter's `snapshotStorage` (`ATE_STORAGE_BACKEND=s3`, `AWS_ENDPOINT_URL`, `AWS_REGION`, `AWS_S3_USE_PATH_STYLE=true`) into the installer's settings, and the installer's entrypoint (`tenir-manifests`) applies it with atelet, since `ate-system` exists only once the installer runs; its digest on both pod templates rolls them when it changes. `tenir install --snapshot-keys` writes the Secret. The location is `s3://<bucket>/`. S3 has no per-actor credential: every node's sidecar holds the bucket-wide key.
 
-- **On kind,** without `snapshotStorage`, the installer brings RustFS and sets both sidecars to it with literal keys, which win over the ConfigMap.
-- **Anywhere else,** the charter names an S3-compatible bucket: AWS S3, Hetzner Object Storage, Cloudflare R2, MinIO, GCS through its S3 interoperability, or any other.
+Every cluster, kind's among them, gets the same base manifests: Tenir never sets the installer's `kindCluster` profile, which would bring RustFS and kind's own manifests. The charter names an S3-compatible bucket: AWS S3, Hetzner Object Storage, Cloudflare R2, MinIO, GCS through its S3 interoperability, or any other. The installer asks for a GCS transfer service account on every install but kind's, so the same patch lets an install whose snapshot location is `s3://` go without one.
 
 The same patch drops atelet's image credential provider flags, mounts and host paths, which are GKE's (`/home/kubernetes/bin`, `/etc/srv/kubernetes/cri_auth_config.yaml`) and, created empty on another node, keep atelet from starting. They come back, with the node's own paths, when the pack's `imageCredentialProviderConfig` and `imageCredentialProviderBinDir` name them; without them atelet pulls images anonymously. The image build applies the patch with no fuzz and renders the base and kind overlays, with and without these settings, in a test (`tenir_render_test.go`), so an image whose manifests render otherwise is never pushed.
 

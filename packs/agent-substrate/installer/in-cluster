@@ -2,32 +2,8 @@
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
 # Starts ate-setup in a pod. It first puts what the install's settings name
-# into the manifests (tenir-manifests). On kind, with KIND_CLUSTER_NAME set,
-# it also writes a kubeconfig for the pod's own service account whose current
-# context is kind-<name>, which ate-setup's kind check expects.
+# into the manifests (tenir-manifests). Every cluster, kind's too, gets the
+# same base manifests, through the pod's own service account.
 set -eu
 /usr/local/bin/tenir-manifests /settings /substrate/manifests/ate-install
-if [ -n "${KIND_CLUSTER_NAME:-}" ]; then
-  sa=/var/run/secrets/kubernetes.io/serviceaccount
-  context="kind-${KIND_CLUSTER_NAME}"
-  mkdir -p "${HOME}/.kube"
-  cat > "${HOME}/.kube/config" <<EOF
-apiVersion: v1
-kind: Config
-clusters:
-  - name: in-cluster
-    cluster:
-      server: https://kubernetes.default.svc
-      certificate-authority: ${sa}/ca.crt
-users:
-  - name: installer
-    user:
-      tokenFile: ${sa}/token
-contexts:
-  - name: ${context}
-    context: { cluster: in-cluster, user: installer }
-current-context: ${context}
-EOF
-  export KUBECONFIG="${HOME}/.kube/config"
-fi
 exec /usr/local/bin/ate-setup "$@"

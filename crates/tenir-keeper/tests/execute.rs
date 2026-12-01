@@ -95,7 +95,6 @@ fn inputs() -> Inputs {
         keeper_image: "ghcr.io/tenir-dev/tenir:0.3.0".into(),
         keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
         record_repository: "https://github.com/acme/record.git".into(),
-        kind_cluster: None,
         default_storage_class: Some("standard".into()),
         gitops_present: true,
         today: None,

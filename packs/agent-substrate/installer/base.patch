@@ -7,6 +7,9 @@
 # ATE_STORAGE_BACKEND=gcs; atelet's image credential provider flags, mounts
 # and GKE host paths go, so that atelet starts on any node. The markers it
 # leaves are where tenir-manifests puts what the install's settings name.
+# ate-setup asks for a GCS transfer service account on every install but
+# kind's; an install whose snapshot location is s3:// needs none, so that an
+# S3-compatible bucket serves any cluster, kind among them.
 --- a/manifests/ate-install/ate-api-server.yaml
 +++ b/manifests/ate-install/ate-api-server.yaml
 @@ -78,6 +78,7 @@ spec:
@@ -151,3 +154,18 @@
        # Identity for mutual TLS with the ate-apiserver. atelet is not behind a
        # Service, so it uses a podidentity (SPIFFE) cert rather than a servicedns
        # serving cert (which requires DNS SANs it would not have); the
+--- a/cmd/ate-setup/internal/config/config.go
++++ b/cmd/ate-setup/internal/config/config.go
+@@ -304,9 +304,10 @@
+ // RequireTransferServiceAccount fails when the install would deploy
+ // ate-api-server on GCS without a transfer service account. Its credential
+ // exchange impersonates the account and refuses to start without one.
+-// ate-setup installs GCS everywhere but kind, which uses S3.
++// ate-setup installs GCS everywhere but kind, which uses S3, and Tenir's
++// installs, whose s3:// location names an S3-compatible bucket.
+ func (c *Config) RequireTransferServiceAccount() error {
+-	if c.Kind {
++	if c.Kind || strings.HasPrefix(c.SnapshotLocation, "s3://") {
+ 		return nil
+ 	}
+ 	if c.TransferGSAName == "" {

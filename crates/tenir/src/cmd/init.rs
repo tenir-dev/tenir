@@ -98,16 +98,26 @@ pub fn files_with_storage(
     args: &Init,
     storage: &SnapshotStorageArgs,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    let line = storage_line(storage)?;
+    storage_line(storage)?;
     let mut files = files_from(args)?;
-    if let Some(line) = line {
-        let (_, charter) = &mut files[0];
-        if !charter.contains(STORAGE_LINE) {
-            bail!("the charter template no longer has the line --snapshot-endpoint fills");
-        }
-        *charter = charter.replacen(STORAGE_LINE, &line, 1);
-    }
+    let (_, charter) = &mut files[0];
+    *charter = charter_with_storage(charter, storage)?;
     Ok(files)
+}
+
+/// The charter `init` writes, with its `snapshotStorage` line for the
+/// bucket `storage` names, or as it is without one.
+pub fn charter_with_storage(
+    charter: &str,
+    storage: &SnapshotStorageArgs,
+) -> anyhow::Result<String> {
+    let Some(line) = storage_line(storage)? else {
+        return Ok(charter.to_owned());
+    };
+    if !charter.contains(STORAGE_LINE) {
+        bail!("the charter template no longer has the line --snapshot-endpoint fills");
+    }
+    Ok(charter.replacen(STORAGE_LINE, &line, 1))
 }
 
 fn files_from(args: &Init) -> anyhow::Result<Vec<(String, String)>> {

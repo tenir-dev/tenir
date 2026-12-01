@@ -48,9 +48,6 @@ spec:
         - ate-system
         - --config
         - /settings/substrate-install.yaml
-        env:
-        - name: KIND_CLUSTER_NAME
-          value: ""
         image: ghcr.io/acme/agents/substrate-installer:v1.0.0@sha256:d37c2665fe232560cb5c4ebcc6e849f0b07610b88a73d1e31668d9f90a6de595
         name: ate-setup
         volumeMounts:

@@ -88,9 +88,6 @@ pub fn inputs() -> anyhow::Result<Inputs> {
         keeper_image: std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?,
         keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
         record_repository: IN_CLUSTER_URL.into(),
-        kind_cluster: Some(
-            std::env::var("TENIR_SUITE_CLUSTER").unwrap_or_else(|_| "tenir-suite".into()),
-        ),
         default_storage_class: Some("standard".into()),
         gitops_present: false,
         today: Some(jiff::Timestamp::now().strftime("%Y-%m-%d").to_string()),
@@ -220,6 +217,44 @@ pub fn install_tenir(cluster: &Cluster, image: &str, argo: ArgoImages) -> anyhow
             "--timeout=10m",
         ])?;
     }
+    put_snapshot_keys(cluster)
+}
+
+/// The keys of the suite's S3 store, `tenir-any-s3`, in the Secret both
+/// object-store sidecars read, as `tenir install --snapshot-keys` writes it.
+/// `suite/cluster/up.sh` makes the store and the keys file.
+pub fn put_snapshot_keys(cluster: &Cluster) -> anyhow::Result<()> {
+    let keys = std::env::var("TENIR_SUITE_WORK")
+        .map(|work| PathBuf::from(work).join("snapshot-keys"))
+        .context("TENIR_SUITE_WORK is not set")?;
+    ensure!(
+        keys.is_file(),
+        "{} is not there: suite/cluster/up.sh makes the S3 store and its keys",
+        keys.display()
+    );
+    let namespace = cluster.kubectl(&[
+        "create",
+        "namespace",
+        "ate-system",
+        "--dry-run=client",
+        "-o",
+        "yaml",
+    ])?;
+    cluster.kubectl_with(&APPLY, Some(namespace.as_bytes()))?;
+    let from = format!("--from-env-file={}", keys.display());
+    let secret = cluster.kubectl(&[
+        "-n",
+        "ate-system",
+        "create",
+        "secret",
+        "generic",
+        "ate-snapshot-store-keys",
+        &from,
+        "--dry-run=client",
+        "-o",
+        "yaml",
+    ])?;
+    cluster.kubectl_with(&APPLY, Some(secret.as_bytes()))?;
     Ok(())
 }
 

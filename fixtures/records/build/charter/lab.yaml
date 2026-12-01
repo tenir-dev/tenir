@@ -19,6 +19,9 @@ reach:
     hosts: [api.github.com]
 mustReuse:
   registry: localhost:5001/tenir
+# The end-to-end suite's S3 store, which suite/cluster/up.sh starts on the
+# cluster's Docker network.
+snapshotStorage: { endpoint: "http://tenir-any-s3:9000", bucket: tenir-suite-snapshots, region: us-east-1 }
 authority:
   workload-same-version: alone
   platform-patch: alone

@@ -26,11 +26,16 @@ fn a_change_of_two_parameters_waits_for_the_stricter_one() {
     assert!(charter.contains("platform-upgrade: alone"), "{charter}");
     base.insert("charter/lab.yaml".into(), charter.into_bytes());
     let mut head = base.clone();
-    // kindCluster is a platform upgrade, rolloutTimeout a patch.
-    let platform = text(&base, "platform/lab/platform.yaml").replace(
-        "      kindCluster: lab\n",
-        "      kindCluster: lab-two\n      rolloutTimeout: 10m\n",
+    // imageCredentialProviderBinDir is a platform upgrade, rolloutTimeout a patch.
+    let owners = "      globalOwners: system:serviceaccount:ax-system:ax-server\n";
+    let platform = text(&base, "platform/lab/platform.yaml").replacen(
+        owners,
+        &format!(
+            "{owners}      imageCredentialProviderBinDir: /opt/bin\n      rolloutTimeout: 10m\n"
+        ),
+        1,
     );
+    assert!(platform.contains("rolloutTimeout: 10m"), "{platform}");
     head.insert("platform/lab/platform.yaml".into(), platform.into_bytes());
     let (base, base_errors) = Snapshot::from_files(base);
     let (head, head_errors) = Snapshot::from_files(head);

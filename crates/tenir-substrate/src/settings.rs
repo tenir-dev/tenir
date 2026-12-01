@@ -198,13 +198,16 @@ sandboxClasses: gvisor
 atenet: { egress: { credentialProvider: '{"name":"k8s.io"}' } }
 ateapi: { authz: { bootstrapOwners: "system:serviceaccount:tenir-install:agent-substrate-installer" } }
 ingressAllowedSPIFFEIDs: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
-kindCluster: { enabled: true, name: lab }
+storage: { bucketName: acme-ate-snapshots, snapshotLocation: "s3://acme-ate-snapshots/" }
 "#;
 
     #[test]
     fn reads_dotted_keys_and_lists() {
         let settings = Settings::parse(GOOD).expect("valid");
-        assert_eq!(settings.get("kindCluster.enabled").as_deref(), Some("true"));
+        assert_eq!(
+            settings.get("storage.bucketName").as_deref(),
+            Some("acme-ate-snapshots")
+        );
         assert_eq!(settings.list("ingressAllowedSPIFFEIDs").len(), 2);
         assert_eq!(
             settings.get("atenet.egress.credentialProvider").as_deref(),

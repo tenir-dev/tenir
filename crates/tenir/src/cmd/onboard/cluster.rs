@@ -14,6 +14,7 @@ use tenir_cluster::Reader;
 use tenir_oci::registry::CredentialSource;
 
 use super::finding::{Choice, Finding, Probe};
+use crate::cmd::bucket::Bucket;
 use crate::cmd::preflight::{self, Judged};
 
 const PREFLIGHT_LIMIT: Duration = Duration::from_secs(45);
@@ -28,6 +29,8 @@ pub struct Inputs<'a> {
     /// The file of the registry's read credentials, which preflight signs
     /// its pull with.
     pub registry_auth: Option<&'a Path>,
+    /// The bucket for snapshots, which preflight asks with its keys.
+    pub bucket: Option<&'a Bucket>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -59,8 +62,14 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
             },
             _ => CredentialSource::None,
         };
-        let judged =
-            read_preflight(inputs.kubeconfig, &context, inputs.registry, credentials).await;
+        let judged = read_preflight(
+            inputs.kubeconfig,
+            &context,
+            inputs.registry,
+            credentials,
+            inputs.bucket,
+        )
+        .await;
         findings.push(preflight_finding(&context, &judged));
         observed.preflight = judged.ok();
     }
@@ -184,6 +193,7 @@ pub async fn read_preflight(
     context: &str,
     registry: Option<&str>,
     credentials: CredentialSource,
+    bucket: Option<&Bucket>,
 ) -> Result<Judged, String> {
     let read = async {
         let reader = match kubeconfig {
@@ -198,7 +208,7 @@ pub async fn read_preflight(
             .apiserver_version()
             .await
             .map_err(|e| format!("it does not answer: {e}"))?;
-        let observed = preflight::collect(&reader, registry, credentials, false, None)
+        let observed = preflight::collect(&reader, registry, credentials, false, bucket)
             .await
             .map_err(|e| format!("{e:#}"))?;
         preflight::judge(observed).map_err(|e| format!("{e:#}"))
@@ -261,6 +271,7 @@ mod tests {
             kubeconfig: None,
             registry: None,
             registry_auth: None,
+            bucket: None,
         }
     }
 

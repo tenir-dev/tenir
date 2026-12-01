@@ -132,6 +132,7 @@ record() {
   "$T" preflight --context "$CTX" --registry "$REG" --json > "$W/preflight.json" || fail "preflight: a requirement is not met"
   rm -rf "$W/record"
   git clone -q "https://x-access-token:$TENIR_GITHUB_TOKEN@github.com/$R.git" "$W/record" || fail "cloning the record"
+  "$root/suite/cluster/s3.sh" up "$NET" "$W" || fail "the S3 store for snapshots"
   python3 -I - "$W/record/charter/$CLUSTER.yaml" "$REG" "$ME" <<'EOF' || fail "editing the charter: is it as tenir init wrote it?"
 import re, sys
 p, reg, me = sys.argv[1:4]
@@ -140,7 +141,9 @@ t = re.sub(r"(?m)^  teams: \{\}$", "  teams:\n    growth: [" + me + "]", t, coun
 t = re.sub(r"(?m)^  draft: \{[^}]*\}$",
            '  growth: { cpu: "1", memory: 1Gi, atOnce: 1 }\n  draft: { cpu: 500m, memory: 512Mi, atOnce: 1, expiresAfter: 72h }', t, count=1)
 t = re.sub(r"(?m)^mustReuse: \{\}$", "mustReuse: { registry: " + reg + " }", t, count=1)
-assert "growth: [" + me + "]" in t and "growth: { cpu" in t and "registry: " + reg in t
+t = re.sub(r"(?m)^# snapshotStorage: .*$",
+           'snapshotStorage: { endpoint: "http://tenir-any-s3:9000", bucket: tenir-suite-snapshots, region: us-east-1 }', t, count=1)
+assert "growth: [" + me + "]" in t and "growth: { cpu" in t and "registry: " + reg in t and "\nsnapshotStorage:" in t
 open(p, "w").write(t)
 EOF
   local g="git -C $W/record" pr c
@@ -162,7 +165,7 @@ install_tenir() {
   local digest; digest=$(awk -v v="/tenir:$version" 'substr($1, length($1) - length(v) + 1) == v {print $2}' "$W/images.txt" | head -1)
   [ -n "$digest" ] || fail "no digest for Tenir's image $version in $W/images.txt"
   say "tenir install, as it prints, with Tenir's image by digest: $REG/tenir@$digest"
-  "$T" install --cluster "$CLUSTER" --repository "https://github.com/$R.git" --kind-cluster "$CLUSTER" \
+  "$T" install --cluster "$CLUSTER" --repository "https://github.com/$R.git" \
     --registry-endpoint "localhost:$PORT=http://kind-registry:5000" --image "$REG/tenir@$digest" > "$W/install.yaml" || fail "tenir install"
   k apply --server-side --force-conflicts -f "$W/install.yaml" > "$W/apply-1.txt" 2>&1
   k wait --for=condition=Established --timeout=2m crd/applications.argoproj.io crd/appprojects.argoproj.io || fail "Argo CD's definitions"
@@ -172,6 +175,9 @@ install_tenir() {
   k -n tenir-system create secret generic tenir-github-app --from-literal=app-id="$TENIR_BUILD_APP_ID" \
     --from-literal=installation-id="$TENIR_BUILD_INSTALLATION" --from-file=private-key.pem="$TENIR_BUILD_KEY_FILE" \
     --from-literal=verify-app-id="$VERIFY" > /dev/null || fail "the tenir-github-app Secret"
+  k create namespace ate-system --dry-run=client -o yaml | k apply -f - > /dev/null
+  k -n ate-system create secret generic ate-snapshot-store-keys --from-env-file="$W/snapshot-keys" \
+    --dry-run=client -o yaml | k apply -f - > /dev/null || fail "the snapshot bucket's keys Secret"
   k -n argocd delete secret tenir-record-repository --ignore-not-found > /dev/null
   k -n argocd create secret generic tenir-record-repository --from-literal=type=git \
     --from-literal=url="https://github.com/$R.git" --from-literal=githubAppID="$TENIR_BUILD_APP_ID" \
@@ -256,6 +262,7 @@ evidence() {
 down() {
   pkill -f "context $CTX -n tenir-system port-forward deploy/tenir-keeper $FWD:8080" || true
   kind delete cluster --name "$CLUSTER"
+  "$root/suite/cluster/s3.sh" down "$W"
   docker rm -f "$NET-registry" > /dev/null 2>&1 || true
   docker network rm "$NET" > /dev/null 2>&1 || true
 }

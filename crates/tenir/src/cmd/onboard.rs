@@ -50,6 +50,9 @@ use finding::{Finding, FixBy, Probe, Status};
 use plan::{By, Chosen, Plan, StepId};
 use state::{State, Store};
 
+use super::bucket::Bucket;
+use super::snapshot_keys;
+
 #[derive(Debug, clap::Args)]
 pub struct Onboard {
     #[command(subcommand)]
@@ -133,6 +136,31 @@ pub struct Options {
     /// provider, or anonymously.
     #[arg(long, global = true)]
     pub pull_secret: bool,
+    /// The S3-compatible endpoint of the bucket Agent Substrate keeps
+    /// sandbox snapshots in, such as `https://fsn1.your-objectstorage.com`.
+    /// Default: the one chosen before.
+    #[arg(long, global = true, value_name = "URL", requires = "snapshot_bucket")]
+    pub snapshot_endpoint: Option<String>,
+    /// The bucket for snapshots: preflight asks it for a request signed
+    /// with the keys, the charter names it in `snapshotStorage`, and the
+    /// step `install` writes the keys beside the sidecars that read it.
+    /// Default: the one chosen before.
+    #[arg(long, global = true, value_name = "NAME", requires_all = ["snapshot_endpoint", "snapshot_keys"])]
+    pub snapshot_bucket: Option<String>,
+    /// The bucket's region. Default: the one chosen before, or `us-east-1`.
+    #[arg(
+        long,
+        global = true,
+        value_name = "REGION",
+        requires = "snapshot_bucket"
+    )]
+    pub snapshot_region: Option<String>,
+    /// The file of the bucket's keys, two lines, `AWS_ACCESS_KEY_ID=...`
+    /// and `AWS_SECRET_ACCESS_KEY=...`, as `tenir install --snapshot-keys`
+    /// reads it. Tenir reads the file alone and never prints it. Default:
+    /// the one given before.
+    #[arg(long, global = true, value_name = "FILE", requires = "snapshot_bucket")]
+    pub snapshot_keys: Option<PathBuf>,
     /// The repository Tenir's own image is pulled from, under this
     /// release's tag: the step `gate` names it to the gate's workflow, and
     /// the step `images` copies Tenir's image from it. Another one serves a
@@ -246,11 +274,37 @@ struct Resolved {
     registry: Option<String>,
     /// The registry's credentials' files: given, or kept.
     registry_auth: credentials::Files,
+    /// The bucket for snapshots and its keys' file: given, or kept.
+    snapshot: Option<Bucket>,
     /// Where Tenir's own image comes from: given, kept, or tenir-dev's.
     image_repository: String,
     /// The image layouts given for this run.
     images_from: Option<PathBuf>,
 }
+
+/// The bucket for snapshots that the flags name, with its keys' file as a
+/// whole path, so that a run from another folder finds it.
+fn given_bucket(options: &Options) -> Option<Bucket> {
+    let (Some(endpoint), Some(bucket), Some(keys)) = (
+        &options.snapshot_endpoint,
+        &options.snapshot_bucket,
+        &options.snapshot_keys,
+    ) else {
+        return None;
+    };
+    Some(Bucket {
+        endpoint: endpoint.trim_end_matches('/').to_owned(),
+        bucket: bucket.clone(),
+        region: options
+            .snapshot_region
+            .clone()
+            .unwrap_or_else(|| DEFAULT_SNAPSHOT_REGION.to_owned()),
+        keys: std::path::absolute(keys).unwrap_or_else(|_| keys.clone()),
+    })
+}
+
+/// The region of a bucket named without one, as the charter's default.
+const DEFAULT_SNAPSHOT_REGION: &str = "us-east-1";
 
 /// A repository of Tenir's image, as `--image-repository` takes it: the
 /// repository alone, without a tag or a digest.
@@ -333,6 +387,13 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .or(kept.registry_auth.read.clone()),
         pull_secret: options.pull_secret || kept.registry_auth.pull_secret,
     };
+    let snapshot = given_bucket(options).or(kept.snapshot);
+    // A keys file that cannot be used is refused before any step, by its
+    // path and line alone.
+    if let Some(bucket) = &snapshot {
+        snapshot_keys::Keys::read(&bucket.keys)
+            .map_err(|e| anyhow::anyhow!("--snapshot-keys: {e:#}"))?;
+    }
     // What the files hold is hidden from here on, and a file that holds
     // no credentials of the registry's own is refused before any step.
     credentials::hold(&registry_auth);
@@ -369,6 +430,7 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .or(kept.kubeconfig),
         registry: options.registry.clone().or(kept.registry),
         registry_auth,
+        snapshot,
         image_repository: given_repository
             .map(str::to_owned)
             .or(kept.image_repository)
@@ -490,6 +552,27 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
         }
         state.undo(StepId::Preflight);
     }
+    // Another bucket is checked again by preflight, until the record's
+    // charter names it; other keys are written again by the step install.
+    if let Some(given) = given_bucket(options)
+        && state.chosen.snapshot.as_ref() != Some(&given)
+    {
+        let same_bucket = state.chosen.snapshot.as_ref().is_some_and(|kept| {
+            (&kept.endpoint, &kept.bucket, &kept.region)
+                == (&given.endpoint, &given.bucket, &given.region)
+        });
+        if !same_bucket {
+            if state.is_done(StepId::Record) {
+                bail!(
+                    "--snapshot-bucket {}: the record's charter of {} names the snapshot storage, which changes in a pull request to the charter",
+                    given.bucket,
+                    state.cluster
+                );
+            }
+            state.undo(StepId::Preflight);
+        }
+        state.undo(StepId::Install);
+    }
     // Other credentials' files, or a pull secret asked for, are given again
     // to the record's gate and to the cluster.
     let whole = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone());
@@ -558,6 +641,7 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         kubeconfig: resolved.kubeconfig.as_deref(),
         registry: resolved.registry.as_deref(),
         registry_auth: resolved.registry_auth.reader(),
+        bucket: resolved.snapshot.as_ref(),
     };
     let registry = registry::Inputs {
         named: resolved.registry.as_deref(),
@@ -621,6 +705,7 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
         kubeconfig: resolved.kubeconfig.clone(),
         registry: resolved.registry.clone(),
         registry_auth: resolved.registry_auth.clone(),
+        snapshot: resolved.snapshot.clone(),
         image_repository: resolved.image_repository.clone(),
         images_from: resolved.images_from.clone(),
     }

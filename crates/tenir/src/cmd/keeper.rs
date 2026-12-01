@@ -79,9 +79,6 @@ pub struct Keeper {
         default_value = "http://ax-server.ax-system.svc:8080"
     )]
     pub ax_endpoint: String,
-    /// The kind cluster's name, when the cluster is a kind cluster.
-    #[arg(long, env = "TENIR_KIND_CLUSTER")]
-    pub kind_cluster: Option<String>,
     /// The Secret in Tenir's namespace, of type kubernetes.io/dockerconfigjson,
     /// that the wrap Job pushes to the charter's registry with. Ops create it.
     #[arg(
@@ -91,7 +88,7 @@ pub struct Keeper {
     )]
     pub registry_secret: String,
     /// Where pods reach a registry elsewhere than at its name, such as
-    /// localhost:5001=http://kind-registry:5000 in kind.
+    /// localhost:5001=http://kind-registry:5000.
     #[arg(long, env = "TENIR_REGISTRY_ENDPOINTS", value_delimiter = ',')]
     pub registry_endpoint: Vec<tenir_oci::wrap::Endpoint>,
     /// The worker pool whose log holds scenario runs' lines, as the
@@ -249,7 +246,6 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
             }),
             keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
             record_repository: url.clone(),
-            kind_cluster: args.kind_cluster.clone(),
             default_storage_class: default_storage_class(&reader).await?,
             gitops_present: false,
             today: Some(jiff::Timestamp::now().strftime("%Y-%m-%d").to_string()),
