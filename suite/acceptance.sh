@@ -20,21 +20,26 @@
 # --candidate names that run, and its files and image stand for the
 # release's.
 #
-# The run has two halves, which can run on two machines at once. The cluster
-# half needs a kernel that counts memory pressure (PSI), for two scenarios,
-# and no key: the suite workflow runs it on GitHub's runner. The rest needs
-# the keys and the onboarding test's seed, so it runs where they are.
+# The run has four parts, which can run on two machines, and at different
+# times. The cluster part needs a kernel that counts memory pressure (PSI),
+# for two scenarios, and no key: the suite workflow runs it on GitHub's
+# runner. The contract and onboarding parts need the keys and the onboarding
+# test's seed, so they run where those are.
 #
-# usage: suite/acceptance.sh v0.7.0 [--candidate <run>] [--only gate | --only cluster | --except cluster]
+# usage: suite/acceptance.sh v0.7.0 [--candidate <run>] [--only <part>]... [--except cluster]
 #   --candidate <run>  the ID of a manual run of the release workflow, with
 #                      candidate set, on the commit checked out here.
-#   --only gate        the gate's two proofs: no cluster, no release.
-#   --only cluster     the cluster half: every scenario of a full run, the
-#                      live tests but the contract test, and the console
-#                      scenario. It stops before the scenarios when a node's
-#                      kernel has no memory pressure counters.
-#   --except cluster   the rest: the gate's two proofs, the live contract
-#                      test, then the onboarding test.
+#   --only <part>      the part named, or the parts, given more than once:
+#     gate             the gate's two proofs: no cluster, no release;
+#     cluster          every scenario of a full run, the live tests but the
+#                      contract test, and the console scenario. It stops
+#                      before the scenarios when a node's kernel has no
+#                      memory pressure counters;
+#     contract         the live contract test, which reaches GitHub with the
+#                      gate's app and needs no cluster;
+#     onboarding       the onboarding test.
+#   --except cluster   every part but the cluster.
+#   Without either, every part, in that order.
 # env:   TENIR_ACCEPTANCE_LOGS    where the logs go (default: the work
 #                                 directory's logs-<version>).
 #        TENIR_ACCEPTANCE_SCENARIOS  the scenarios to run instead of every
@@ -65,13 +70,12 @@
 set -euo pipefail
 tag="${1:?the release tag, such as v0.7.0}"
 shift
-candidate="" part=all
+candidate="" only="" except=""
 while (($#)); do
   case "$1:${2:-}" in
   --candidate:?*) candidate="$2" ;;
-  --only:gate) part=gate ;;
-  --only:cluster) part=cluster ;;
-  --except:cluster) part=rest ;;
+  --only:gate | --only:cluster | --only:contract | --only:onboarding) only+=" $2" ;;
+  --except:cluster) except=cluster ;;
   *)
     echo "unknown option: $*"
     exit 2
@@ -79,6 +83,14 @@ while (($#)); do
   esac
   shift 2
 done
+if [[ -n "${only}" && -n "${except}" ]]; then
+  echo "--only and --except do not go together"
+  exit 2
+fi
+parts="${only:- gate cluster contract onboarding}"
+[[ -z "${except}" ]] || parts=" gate contract onboarding"
+# Whether this run takes a part.
+has() { [[ "${parts} " == *" $1 "* ]]; }
 version="${tag#v}"
 suite="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "${suite}/.." && pwd)"
@@ -129,7 +141,7 @@ gate() {
     status=1
   fi
 }
-if [[ "${part}" != cluster ]]; then gate; fi
+if has gate; then gate; fi
 # The suite runs the keeper in its own process, so it is built with
 # optimisations: the suite profile, in the workspace's Cargo.toml.
 cargo build --quiet --locked --profile suite -p tenir-suite
@@ -144,39 +156,41 @@ finish() {
   fi
   exit "${status}"
 }
-if [[ "${part}" == gate ]]; then finish; fi
+# The gate's proofs and the contract test need no release; the cluster and
+# the onboarding test run the release's CLI and image.
+if has cluster || has onboarding; then
+  # The release's files: its archives and SHA256SUMS, or the candidate's.
+  rm -rf "${release}" "${images}"
+  mkdir -p "${release}"
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  arch="$(uname -m)"
+  case "${arch}" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
+  asset="tenir-${version}-${os}-${arch}.tar.gz"
+  if [[ -n "${candidate}" ]]; then
+    gh run download "${candidate}" --repo "${repository}" -n candidate -D "${release}"
+    gh run download "${candidate}" --repo "${repository}" -n image -D "${images}"
+  else
+    (cd "${release}" && gh release download "${tag}" --repo "${repository}" --pattern "${asset}" --pattern SHA256SUMS)
+  fi
+  (
+    cd "${release}"
+    grep " ${asset}\$" SHA256SUMS | shasum -a 256 -c -
+    mkdir cli
+    tar -xzf "${asset}" -C cli
+  )
+  export TENIR_SUITE_TENIR="${release}/cli/tenir"
+  "${TENIR_SUITE_TENIR}" --version | grep -qx "tenir ${version}"
+  echo "the release's CLI: $("${TENIR_SUITE_TENIR}" --version)"
 
-# The release's files: its archives and SHA256SUMS, or the candidate's.
-rm -rf "${release}" "${images}"
-mkdir -p "${release}"
-os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-arch="$(uname -m)"
-case "${arch}" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
-asset="tenir-${version}-${os}-${arch}.tar.gz"
-if [[ -n "${candidate}" ]]; then
-  gh run download "${candidate}" --repo "${repository}" -n candidate -D "${release}"
-  gh run download "${candidate}" --repo "${repository}" -n image -D "${images}"
-else
-  (cd "${release}" && gh release download "${tag}" --repo "${repository}" --pattern "${asset}" --pattern SHA256SUMS)
+  # The image's digest: the one the release's notes name, or the candidate's.
+  if [[ -n "${candidate}" ]]; then
+    layout="${images}/tenir-${version}"
+    named="$(sed -n 's/.*@\(sha256:[0-9a-f]\{64\}\)$/\1/p' "${layout}/REFERENCE")"
+  else
+    named="$(gh release view "${tag}" --repo "${repository}" --json body -q .body | grep -o 'sha256:[0-9a-f]\{64\}' | head -1)"
+  fi
+  [[ -n "${named}" ]] || { echo "no digest is named for the release's image"; exit 1; }
 fi
-(
-  cd "${release}"
-  grep " ${asset}\$" SHA256SUMS | shasum -a 256 -c -
-  mkdir cli
-  tar -xzf "${asset}" -C cli
-)
-export TENIR_SUITE_TENIR="${release}/cli/tenir"
-"${TENIR_SUITE_TENIR}" --version | grep -qx "tenir ${version}"
-echo "the release's CLI: $("${TENIR_SUITE_TENIR}" --version)"
-
-# The image's digest: the one the release's notes name, or the candidate's.
-if [[ -n "${candidate}" ]]; then
-  layout="${images}/tenir-${version}"
-  named="$(sed -n 's/.*@\(sha256:[0-9a-f]\{64\}\)$/\1/p' "${layout}/REFERENCE")"
-else
-  named="$(gh release view "${tag}" --repo "${repository}" --json body -q .body | grep -o 'sha256:[0-9a-f]\{64\}' | head -1)"
-fi
-[[ -n "${named}" ]] || { echo "no digest is named for the release's image"; exit 1; }
 
 # One scenario, into its own log. Each line of the log starts with the time
 # it was printed, and the result says how long the scenario took, so that
@@ -212,7 +226,8 @@ scenario() {
 # The cluster half: a fresh cluster, the release's image in its registry
 # under the digest named above, every scenario of a full run, the live tests
 # on the platform they left, then the console, which builds a platform of
-# its own. The contract test needs a key and no cluster, so it is the rest's.
+# its own. The contract test needs a key and no cluster, so it is a part of
+# its own.
 cluster() {
   "${suite}/cluster/up.sh"
   # Two scenarios need every node's kernel to count memory pressure (PSI),
@@ -303,19 +318,11 @@ onboarding() {
   esac
 }
 
-# The rest: the live contract test, which reaches GitHub with the gate's app
-# and needs no cluster, then the onboarding test.
-rest() {
+if has cluster; then cluster; fi
+# The live contract test reaches GitHub with the gate's app, and needs no
+# cluster.
+if has contract; then
   TENIR_LIVE_LOGS="${logs}/live" "${suite}/live.sh" contract || status=1
-  onboarding
-}
-
-case "${part}" in
-cluster) cluster ;;
-rest) rest ;;
-all)
-  cluster
-  rest
-  ;;
-esac
+fi
+if has onboarding; then onboarding; fi
 finish

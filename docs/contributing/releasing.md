@@ -12,14 +12,14 @@ How a release of Tenir is made, and what it carries. Releases are made by the re
 
 ## Making a release
 
-1. Update `version` in the workspace's `Cargo.toml` and move the `[Unreleased]` entries of [CHANGELOG.md](../../CHANGELOG.md) under the new version, in a pull request. The version's entry is the release's notes, after the line that names the image by digest, as `scripts/release-notes.sh` writes them: its opening paragraph says what moving to it asks, and it lists what the release does not do yet. From its opening until the tag, nothing else merges into `main`, so that the commit tried is the commit tagged.
-2. Once it is merged and CI is green on `main`, build the candidate, a manual run of the release workflow with candidate set, and run its acceptance, below:
+1. Update `version` in the workspace's `Cargo.toml` and move the `[Unreleased]` entries of [CHANGELOG.md](../../CHANGELOG.md) under the new version, in a pull request. The version's entry is the release's notes, after the line that names the image by digest, as `scripts/release-notes.sh` writes them: its opening paragraph says what moving to it asks, and it lists what the release does not do yet. From its opening until the tag, nothing else merges into `main`, so that what is tried is what is tagged.
+2. Once CI is green on it, build the candidate from its head, a manual run of the release workflow with candidate set, and run its acceptance, below:
 
    ```bash
-   gh workflow run release.yml --repo tenir-dev/tenir --ref main -f candidate=true
+   gh workflow run release.yml --repo tenir-dev/tenir --ref <its branch> -f candidate=true
    ```
 
-3. Once the acceptance has passed, tag that commit and push the tag:
+3. Once the acceptance has passed, squash-merge the pull request, check that the merge commit's tree is the tree of the head that was tried, and tag the merge commit:
 
    ```bash
    git tag -s v0.4.1 -m "Tenir 0.4.1"
@@ -34,19 +34,19 @@ A manual run of the release workflow builds everything and publishes nothing, wh
 
 ## The acceptance run
 
-`suite/acceptance.sh <tag>` runs a release through the gate's proofs, every scenario of a full run, the live tests, the console scenario and the onboarding test, with the release's own artifacts; its opening comment says what it needs. Before the tag, `--candidate <run>` runs it on a candidate's files and image instead, on the commit the run was made from.
+`suite/acceptance.sh <tag>` runs a release through the gate's proofs, every scenario of a full run, the live tests, the console scenario and the onboarding test, with the release's own artifacts; its opening comment says what it needs. Before the tag, `--candidate <run>` runs it on a candidate's files and image instead, on the commit the run was made from. `--only <part>`, given once or more, runs the parts named: `gate`, `cluster`, `contract` and `onboarding`.
 
-A release's acceptance needs every scenario run, `conflict-allocation` and `engine-eval` among them, so the scenarios run where the nodes' kernel counts memory pressure (PSI). Where it does not, the run stops before the scenarios. GitHub's Linux runner counts it; Rancher Desktop's VM does not. The onboarding test and the live contract test need the keys and the onboarding test's seed, which stay on the machine that holds them. So the run has two halves, which run at once:
+A release's acceptance needs every scenario run, `conflict-allocation` and `engine-eval` among them, so the scenarios run where the nodes' kernel counts memory pressure (PSI). Where it does not, the run stops before the scenarios. GitHub's Linux runner counts it; Rancher Desktop's VM does not. The onboarding test and the live contract test need the keys and the onboarding test's seed, which stay on the machine that holds them. So the run is split, and its parts can run at once:
 
-- **The cluster half**, on GitHub's runner. The suite workflow, started with the candidate's run, runs `suite/acceptance.sh v<version> --candidate <run> --only cluster`: every scenario of a full run, the live tests but the contract test, and the console scenario in the runner's Chrome. It keeps the logs as the artifact `acceptance-logs`.
+- **The cluster**, on GitHub's runner. The suite workflow, started with the candidate's run, runs `suite/acceptance.sh v<version> --candidate <run> --only cluster`: every scenario of a full run, the live tests but the contract test, and the console scenario in the runner's Chrome. It keeps the logs as the artifact `acceptance-logs`.
 
   ```bash
-  gh workflow run suite.yml --repo tenir-dev/tenir --ref main -f candidate=<run>
+  gh workflow run suite.yml --repo tenir-dev/tenir --ref <its branch> -f candidate=<run>
   ```
 
-- **The rest**, on the machine that holds the keys and the seed: `suite/acceptance.sh v<version> --candidate <run> --except cluster` runs the gate's proofs, the live contract test, and the onboarding test, `suite/onboard.sh`. The onboarding test installs the candidate with its line, from the candidate's files served on that machine, and runs `tenir onboard` until the sample task is kept. It needs the test's seed in `TENIR_ONBOARD_SEED`, and its record in `TENIR_ONBOARD_RESET`, which the test resets, as [Testing](testing.md#the-onboarding-test) says. The candidate's image goes to `TENIR_IMAGE_REPOSITORY`, a repository that the gate's runner can pull.
+- **The rest**, on the machine that holds the keys and the seed: `suite/acceptance.sh v<version> --candidate <run> --except cluster` runs the gate's proofs, the live contract test, and the onboarding test, `suite/onboard.sh`. The onboarding test copies the packs' images, so while they are private it waits until they can be pulled without signing in, and runs on its own then, with `--only onboarding`. The onboarding test installs the candidate with its line, from the candidate's files served on that machine, and runs `tenir onboard` until the sample task is kept. It needs the test's seed in `TENIR_ONBOARD_SEED`, and its record in `TENIR_ONBOARD_RESET`, which the test resets, as [Testing](testing.md#the-onboarding-test) says. The candidate's image goes to `TENIR_IMAGE_REPOSITORY`, a repository that the gate's runner can pull, such as a registry on that machine.
 
-Without `--only` or `--except`, one machine runs both halves. For a published release, the onboarding test installs from `dl.tenir.dev`.
+Without `--only` or `--except`, one machine runs every part. For a published release, the onboarding test installs from `dl.tenir.dev`.
 
 ## dl.tenir.dev
 
