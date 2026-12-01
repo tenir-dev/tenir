@@ -53,7 +53,7 @@ steps:
     at: '2026-11-21T09:08:00Z'
     evidence: 'Argo CD ended the sync Failed: one or more synchronization tasks completed unsuccessfully'
 - id: tenir-keeper
-  summary: The keeper step of tenir v0.6.2, a platform-install change
+  summary: The keeper step of tenir v0.7.0, a platform-install change
   startedAt: '2026-11-21T09:00:00Z'
   change: acme/record#12
   finishedAt: '2026-11-21T09:08:00Z'

@@ -2,7 +2,7 @@
 source: crates/tenir/tests/install.rs
 expression: "String::from_utf8(output.stdout.clone()).unwrap()"
 ---
-# Tenir 0.6.2's bootstrap manifests for cluster lab. Apply them once.
+# Tenir 0.7.0's bootstrap manifests for cluster lab. Apply them once.
 ---
 apiVersion: v1
 kind: Namespace
@@ -310,7 +310,7 @@ data:
   TENIR_CLUSTER: lab
   TENIR_GITOPS: argo-cd
   TENIR_GIT_HOST: github
-  TENIR_KEEPER_IMAGE: ghcr.io/tenir-dev/tenir:0.6.2
+  TENIR_KEEPER_IMAGE: ghcr.io/tenir-dev/tenir:0.7.0
   TENIR_REPOSITORY: https://github.com/acme/record.git
 kind: ConfigMap
 metadata:
@@ -365,7 +365,7 @@ spec:
         envFrom:
         - configMapRef:
             name: tenir-keeper
-        image: ghcr.io/tenir-dev/tenir:0.6.2
+        image: ghcr.io/tenir-dev/tenir:0.7.0
         livenessProbe:
           httpGet:
             path: /healthz

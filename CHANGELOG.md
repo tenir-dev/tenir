@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
+A record from 0.6.2 reads as before, and a cluster with a platform goes on as it did. The first build of an empty cluster is now one pull request, and while it is under way `platform.yaml` holds `build`, which a release before this one cannot read: its gate fails such a pull request closed. So bring the gate's workflow to 0.7.0 before a keeper of 0.7.0 builds an empty cluster, and let a build under way end before going back to 0.6, as [upgrading](docs/guides/upgrading.md#a-first-build-is-one-pull-request) says. A change under way at the upgrade goes on step by step. A script that read `tenir`'s exit status 2 as a refused command line reads 64 now.
+
 ### Added
 
 - A release is tried before its tag, as a candidate: a manual run of the release workflow with `candidate` set keeps the files the release would publish, its notes among them, and its image, as artifacts, and publishes nothing. `suite/acceptance.sh <tag> --candidate <run>` runs on them, on the commit the run was made from, in parts that can run on two machines: `--only cluster`, every scenario, the live tests and the console, which the suite workflow runs on GitHub's runner, whose kernel counts memory pressure; and `--except cluster`, the gate's proofs, the live contract test and the onboarding test, where the keys and the onboarding test's seed are. `--only` takes `gate`, `cluster`, `contract` or `onboarding`, once or more, so the onboarding test can run on its own. `suite/live.sh contract` runs the contract test with no cluster. [Releasing](docs/contributing/releasing.md#the-acceptance-run) says how.
@@ -30,6 +34,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ### Changed
 
+- A release made while the repository is private copies nothing to `dl.tenir.dev`, which anyone can read: the release workflow's job `downloads` runs only for a public repository, whatever its environment holds.
 - A release's notes are its entry in this changelog, after the line that names its image by digest, as `scripts/release-notes.sh` writes them, so they say what moving to it asks and what it does not do yet. They were that one line. A release or a candidate whose version has no entry stops before anything is built.
 - A release made while its repository is private no longer fails when its image pulls without signing in: its package may be public before the repository, as going public makes it, and the release job says so in a notice. A public repository whose image cannot be pulled without signing in still fails its release.
 - The quickstart is one page: what you need, the line that installs `tenir`, `tenir onboard` or the words to give a coding agent, the four pages on GitHub that you click, and what you have at the end. The quickstart of before is the guide "Onboarding by hand", `docs/guides/onboarding-by-hand.md`, which names under each step the step of `tenir onboard` that does it. The README's "Try Tenir" is the two lines. Where a `docker login` is named, the pages say to run it with the `docker` that your shell runs, since on a Mac with both Docker Desktop and Rancher Desktop the other one's keychain helper cannot read the sign-in without asking.
@@ -71,6 +76,22 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 - Tenir's refusal to change a charter names the part in code's words, whatever the model wrote. The agent's `amend` request names the part from a fixed set, `reach`, `share`, `people`, `authority` or `channels`, or `charter` for any other, with the team whose part it is and the workload it is for. It no longer carries `what`, the model's own few words, which Slack and the console put into code's sentence: a model that wrote an action there gave "I cannot change add example.com to nosy's reach: …". Slack's "Open the decision" button now finds the workload's open decision however the request names the workload, as `team/name` or its label, or by its name alone where only one team's workload has it, in any case and quoted or not; before, only the exact `team/name` found it. The Slack process logs the part, the workload as the model wrote it, and the decision it found. An `amend` from an agent older than this release reads as a change to the charter as a whole.
 - The gate judges a component that a change brings onto the platform by each step it brings, each by its own class and undo kind, as it already judged each later step of a change. Its report lists them, such as `component lab/ax at step database of its install`. Before, it judged the whole install as one `platform-install` change. So under a charter that lets Tenir install alone, with `platform-install: alone`, while another class asks, such as `reach: ask`, a pull request of Tenir's that installed Agent Substrate with its `access-policy` step, a `reach` change, or that opened Agent Substrate's install at that step, passed with no approval. A record needs nothing, and only such a charter sees a difference: a pull request that brings a step of a class that asks now waits for that class's crew, Tenir's adoption of an Agent Substrate that runs already included. The keeper's own install, which opens at a component's first step, passes as before. Under the charter that `tenir init` writes, every class of an install step asks ops, as before.
 - An answer that reaches the agent's limit of turns still answers. Its last turn offers the model no tool: what the model read so far is given to it as text, and it is asked to answer from that, naming its request when the person asked for something. Before, a model that kept looking stopped at the limit with no answer, and Slack showed "Max iterations (12) exceeded". The agent's instructions now say to name a request as soon as it is clear what it is for, and where a team's workloads run: in its runs namespace, `tenir-runs-<team>`, each as a CronJob and each of its runs as a Job. The `objects` tool says the same, and no longer gives Deployment as an example of a kind. Asked to "run nosy once", a model had read a Deployment in `growth`, where no workload runs, then the workload's runs, and used up its turns.
+
+### Known limits
+
+- **No signatures yet.** A release carries SHA-256 sums, which the install line checks, and no signature, SBOM or provenance. The sums guard against a damaged download, not against a `dl.tenir.dev` that someone takes over, since the script and the sums are served from the same place.
+- **GitHub's rate limit.** The keeper reads GitHub every 30 seconds: about 4 requests for each open pull request, and up to 3 more for a person's pull request on a workload. So an hour stays under the 5,000 requests GitHub gives an app's installation with up to six pull requests open. Past the limit, the keeper's requests wait for the reset GitHub names, its log and `tenir status` say until when, and nothing moves meanwhile. A wait that outlasts the app's one-hour token fails one tick; the next tick takes a new token.
+- **Slack during a rollout.** `tenir slack` stops only when Kubernetes kills it, so each rollout of the Slack process leaves Slack without Tenir for about 30 seconds.
+- **A free personal account.** GitHub gives a private repository of a free personal account no ruleset, so the gate's check cannot be required there. `tenir onboard discover` says so and names the ways out.
+- **What Tenir reaches on the network is not measured yet.** The security model lists the hosts each component reaches, read from its code and its packs; no run has watched their traffic.
+
+### Not run on 0.7.0
+
+- **The end-to-end scenarios and the live tests.** No machine with memory pressure counters (PSI) and room enough was at hand for the 19 scenarios of a full run. GitHub's Linux runner for a private repository counts memory pressure, but on its 2 CPUs every scenario that builds the worker pool failed for want of CPU alone: 3 passed and 16 failed, and no fault of Tenir's was found. The live tests, which run on the platform the scenarios leave, did not run either.
+- **The console scenario.** It builds the same platform, and no browser was driven from a script for this release.
+- **The onboarding test on this release's commit.** It copies Tenir's own images, which are private. It last kept the sample task on `main` at `4d08085`. Merged after that commit: #138, #139, #140, #141, #142, #143, #144, #145, #146, #147, and this release's version change.
+
+What passed on the release candidate, which the release workflow built from this release's pull request before its last changes, to the release workflow, Releasing and these notes only: CI's six jobs, the release build, the gate's matrix, the gate through `tenir verify`, and the live contract test against GitHub.
 
 ## [0.6.2] - 2026-11-26
 
@@ -192,7 +213,8 @@ The first release from this repository. Tenir was developed privately before; it
 
 See the [security model](docs/security-model.md) for what this release does not protect against.
 
-[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/tenir-dev/tenir/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/tenir-dev/tenir/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/tenir-dev/tenir/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/tenir-dev/tenir/compare/v0.5.0...v0.6.0

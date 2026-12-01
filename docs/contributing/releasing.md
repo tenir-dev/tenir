@@ -50,7 +50,7 @@ Without `--only` or `--except`, one machine runs every part. For a published rel
 
 ## dl.tenir.dev
 
-The release workflow's last job, `downloads`, copies each release to the store behind `dl.tenir.dev` with [`scripts/publish-downloads.sh`](../../scripts/publish-downloads.sh): the release's own files under `v<version>/` first, read back and checked against `SHA256SUMS`, then the root. The root moves only to a release newer than the one it names, and never to a pre-release, so a release that failed earlier, or an older one copied again, leaves it as it was. A version's files are copied once: other sums under the same version are refused. While the store's key is not set, the job says so in a notice and copies nothing.
+The release workflow's last job, `downloads`, copies each release to the store behind `dl.tenir.dev` with [`scripts/publish-downloads.sh`](../../scripts/publish-downloads.sh): the release's own files under `v<version>/` first, read back and checked against `SHA256SUMS`, then the root. The root moves only to a release newer than the one it names, and never to a pre-release, so a release that failed earlier, or an older one copied again, leaves it as it was. A version's files are copied once: other sums under the same version are refused. While the store's key is not set, the job says so in a notice and copies nothing. `dl.tenir.dev` is public, so the job runs only for a public repository: a release made while the repository is private copies nothing to it.
 
 The store is a Cloudflare R2 bucket, written through the S3 API. It is set up once:
 

@@ -319,10 +319,11 @@ jobs:
   # and copies nothing. It runs after the release, so a release that fails
   # earlier leaves dl.tenir.dev as it was, and scripts/publish-downloads.sh
   # writes the root last. docs/contributing/releasing.md says what the store
-  # needs.
+  # needs. dl.tenir.dev is public, so a release made while the repository is
+  # private copies nothing to it, whatever the environment holds.
   downloads:
     needs: [version, release]
-    if: needs.version.outputs.publish == 'true'
+    if: needs.version.outputs.publish == 'true' && !github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
