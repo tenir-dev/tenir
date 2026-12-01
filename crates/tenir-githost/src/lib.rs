@@ -85,6 +85,23 @@ pub struct ChangeStatus {
     pub merged_at: Option<Timestamp>,
 }
 
+/// Who brought a commit onto the main branch, as the gate judges a change by:
+/// the pull request merged as that commit, or the push that made it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Brought {
+    /// The login of the pull request's author, or of who pushed the commit.
+    pub actor: String,
+    /// The logins that pushed to the pull request, or `None` when the host
+    /// cannot say, as for a pull request from a fork.
+    pub pushers: Option<Vec<String>>,
+    /// The logins whose latest review approved the pull request's head.
+    pub approvals: Vec<String>,
+    /// When the commit reached the main branch.
+    pub at: Option<Timestamp>,
+    /// The pull request, when one was merged as the commit.
+    pub change: Option<u64>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// `args` is the git subcommand alone, never its arguments.
@@ -166,6 +183,17 @@ pub trait GitHost {
         change: &ChangeRef,
         body: &str,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Who brought `revision`, a commit of the main branch: the pull
+    /// request merged as it, or who pushed it; `None` when the host cannot
+    /// say. A host that cannot tell says `None` for every commit, so each is
+    /// judged as one nobody may vouch for.
+    fn brought(
+        &self,
+        revision: &Revision,
+    ) -> impl Future<Output = Result<Option<Brought>, Error>> + Send {
+        let _ = revision;
+        async { Ok(None) }
+    }
 }
 
 /// Whether `path` lies under the record path `under`: a file itself, or

@@ -8,6 +8,7 @@
 //! the open pull request is on the Git host, so a restarted keeper picks up
 //! where the last one stopped.
 
+pub mod accepted;
 pub mod addressed;
 pub mod adopt;
 pub mod asked;
@@ -69,6 +70,16 @@ pub trait RecordSource {
         &self,
         revision: &Revision,
     ) -> impl Future<Output = Result<(Snapshot, Vec<RecordError>), Error>> + Send;
+
+    /// A Git repository that holds the main branch's commits, as the gate
+    /// reads them. A source without one cannot have main's commits judged.
+    fn repository(&self) -> impl Future<Output = Result<PathBuf, Error>> + Send {
+        async {
+            Err(Error::Record(
+                "this record source has no Git repository to judge main's commits in".into(),
+            ))
+        }
+    }
 }
 
 /// A Git repository on disk, such as the local host's bare repository or the
@@ -80,6 +91,10 @@ impl RecordSource for GitDir {
     async fn record(&self, revision: &Revision) -> Result<(Snapshot, Vec<RecordError>), Error> {
         Snapshot::from_git(&self.0, &revision.0).map_err(|e| Error::Record(e.to_string()))
     }
+
+    async fn repository(&self) -> Result<PathBuf, Error> {
+        Ok(self.0.clone())
+    }
 }
 
 /// GitHub: the keeper's working copy, fetched before each read. The main
@@ -88,6 +103,10 @@ impl RecordSource for tenir_githost::github::GitHub {
     async fn record(&self, revision: &Revision) -> Result<(Snapshot, Vec<RecordError>), Error> {
         let dir = self.fetched().await?;
         Snapshot::from_git(&dir, &revision.0).map_err(|e| Error::Record(e.to_string()))
+    }
+
+    async fn repository(&self) -> Result<PathBuf, Error> {
+        Ok(self.fetched().await?)
     }
 }
 
@@ -216,6 +235,15 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// a tick, where there were four or five, keeps an hour of ticks under
     /// its limit.
     open_read: Mutex<Option<Vec<ChangeStatus>>>,
+    /// Judges each commit on main before the GitOps engine may apply it,
+    /// when set: the engine's applications are pinned to the last commit
+    /// that passed, and a commit that did not is refused with a decision.
+    pub judge: Option<accepted::Judge>,
+    /// What main's commits were refused for, by the commit they were judged
+    /// from and the commit: a cache, made again by judging anew.
+    refused: Mutex<BTreeMap<(String, String), String>>,
+    /// Whether the keeper said that the engine cannot keep a pin.
+    said_unpinned: std::sync::atomic::AtomicBool,
 }
 
 impl<H, S> Keeper<H, S> {
@@ -269,6 +297,9 @@ impl<H, S> Keeper<H, S> {
             asked: Mutex::new(BTreeMap::new()),
             build_checks: Mutex::new(BTreeMap::new()),
             open_read: Mutex::new(None),
+            judge: None,
+            refused: Mutex::new(BTreeMap::new()),
+            said_unpinned: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -309,6 +340,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             asked: self.asked,
             build_checks: self.build_checks,
             open_read: Mutex::new(None),
+            judge: self.judge,
+            refused: self.refused,
+            said_unpinned: self.said_unpinned,
         }
     }
 
@@ -1844,6 +1878,14 @@ where
     async fn decide(&self) -> Result<Status, Error> {
         self.forget_open();
         let head = self.host.head().await?;
+        // A commit on main that did not pass the gate never reaches the
+        // cluster: the keeper judges it first, and Tenir moves nothing on
+        // while main holds one.
+        if let Some(judge) = &self.judge
+            && let Some(status) = self.keep_main(judge, &head).await?
+        {
+            return Ok(status);
+        }
         let (record, errors) = self.source.record(&head).await?;
         if !errors.is_empty() {
             return Ok(Status::Invalid {
@@ -1861,6 +1903,11 @@ where
             return Ok(Status::Held {
                 cluster: self.cluster.to_string(),
             });
+        }
+        if self.judge.is_some()
+            && let Some(status) = self.withdraw_refused(&record, &head).await?
+        {
+            return Ok(status);
         }
         if let Some(status) = self.bypass(&record).await? {
             return Ok(status);

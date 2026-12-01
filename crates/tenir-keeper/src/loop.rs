@@ -589,6 +589,7 @@ async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {
         Status::Checking { .. } => "checking",
         Status::Declined { .. } => "declined",
         Status::HeldBack { .. } => "held_back",
+        Status::Refused { .. } => "refused",
         Status::Foreign { .. } => "foreign",
         Status::Failed { .. } => "failed",
     };

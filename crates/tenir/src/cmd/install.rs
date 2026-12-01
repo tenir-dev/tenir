@@ -154,6 +154,7 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
          #    so the objects they applied stay as they are.\n\
          kubectl -n {argo} delete application tenir-system tenir-apps --ignore-not-found\n\
          kubectl -n {argo} delete appproject tenir-system tenir-apps --ignore-not-found\n\
+         kubectl -n {argo} delete rolebinding,role tenir-keeper-pin --ignore-not-found\n\
          \n\
          # 2. The keeper, its settings, its Secrets and its accounts.\n\
          kubectl delete namespace {tenir} --ignore-not-found\n\

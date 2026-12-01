@@ -6,7 +6,7 @@ This page lists what Tenir does not protect against and what it has not proven y
 
 | Risk | In short | On the roadmap |
 | --- | --- | --- |
-| [A repository where GitHub does not enforce the gate](../security-model.md#people-and-github) | Without the ruleset and the environment, nothing stops a merge the gate never passed, and Argo CD applies whatever is on `main`. | |
+| [A repository where GitHub does not enforce the gate](../security-model.md#people-and-github) | Without the ruleset and the environment, nothing on GitHub stops a merge the gate never passed. The keeper judges each commit on `main` itself and pins Argo CD to the last one that passed, so such a commit is not applied; it holds Tenir's changes until `main` passes again. | |
 | [The gate proven on one repository](../security-model.md#people-and-github) | The gate's cases ran on GitHub with both apps and a ruleset on one record repository, with release 0.6.0; a case that needs three people has not. | |
 | [Who pushed is what GitHub's activity says](../security-model.md#people-and-github) | The gate counts everyone who pushed to a pull request, but a fork's pushes and those older than GitHub keeps are not seen, and a pull request Tenir's identity pushed to is judged as Tenir's, whoever else pushed to it. | |
 | [The judging image by tag](../security-model.md#people-and-github) | Whoever can push a tag to Tenir's image repository decides what judges every pull request. | [The judging image pinned by digest](../../ROADMAP.md#now-ready-for-a-real-cluster) |

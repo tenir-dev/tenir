@@ -271,7 +271,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
             now: jiff::Timestamp::now,
         };
         let mut keeper = Core::new(cluster, github, source, packs)
-            .with(ArgoCd::new(&reader), checks, inputs)
+            .with(ArgoCd::new(&reader).pinning_with(&writer), checks, inputs)
             .with_ax(std::sync::Arc::new(tenir_keeper::ax_sync::AxAt(
                 args.ax_endpoint.clone(),
             )))
@@ -281,6 +281,20 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                 reader: reader.clone(),
                 substrate_namespace: args.substrate_namespace.clone(),
             }));
+        // The keeper judges each commit on main with the gate's own
+        // judgement before Argo CD may apply it, the wraps read from inside
+        // the cluster as its Jobs reach the registry.
+        let gate_packs = super::packs()?;
+        let endpoints = args.registry_endpoint.clone();
+        let credentials = match &args.releases_auth {
+            Some(file) => tenir_oci::registry::CredentialSource::File(file.clone()),
+            None => tenir_oci::registry::CredentialSource::DockerConfig,
+        };
+        keeper.judge = Some(tenir_keeper::accepted::Judge::new(std::sync::Arc::new(
+            move |base, head| {
+                super::verify::wraps_with(base, head, &gate_packs, &credentials, &endpoints)
+            },
+        )));
         keeper.app.namespace = args.argocd_namespace.clone();
         keeper.apps.namespace = args.argocd_namespace.clone();
         let releases = args.releases.clone().unwrap_or_else(|| {

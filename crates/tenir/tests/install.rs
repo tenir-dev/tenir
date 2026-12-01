@@ -197,12 +197,13 @@ fn uninstalling_says_what_to_delete_in_order_and_what_stays() {
     let text = String::from_utf8(output.stdout).unwrap();
     insta::assert_snapshot!(text);
     let commands: Vec<&str> = text.lines().filter(|l| l.starts_with("kubectl")).collect();
-    assert_eq!(commands.len(), 4, "{commands:#?}");
+    assert_eq!(commands.len(), 5, "{commands:#?}");
     assert!(
         commands[0].contains("delete application"),
         "Argo CD stops applying the record before the keeper goes"
     );
-    assert!(commands[2].contains("delete namespace tenir-system"));
+    assert!(commands[2].contains("delete rolebinding,role tenir-keeper-pin"));
+    assert!(commands[3].contains("delete namespace tenir-system"));
 }
 
 /// The keeper's settings, from the ConfigMap that its Deployment reads.

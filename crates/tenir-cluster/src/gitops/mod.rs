@@ -1,9 +1,10 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The GitOps engine, read only: whether it applied a revision of the record,
-//! and whether what it applied is healthy. The engine's ordering marks belong
-//! to the renderer (`tenir_packs::render`), not to this adapter.
+//! The GitOps engine: whether it applied a revision of the record, and
+//! whether what it applied is healthy; and the one write, the commit of the
+//! record that the keeper pins its applications to. The engine's ordering
+//! marks belong to the renderer (`tenir_packs::render`), not to this adapter.
 
 pub mod argo;
 
@@ -12,6 +13,19 @@ use std::future::Future;
 use serde::Serialize;
 
 use crate::Error;
+
+/// Where one of the engine's applications takes the record from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Target {
+    /// The revision it follows: a branch, or the commit it is pinned to.
+    pub revision: String,
+    /// The commit it last synced.
+    pub synced: Option<String>,
+    /// Whether it keeps a pin: the engine leaves its revision as the keeper
+    /// set it, rather than putting back the one the record renders.
+    pub keeps_a_pin: bool,
+}
 
 /// One of the engine's applications.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +109,29 @@ pub struct ObjectsApplied {
 }
 
 pub trait GitOpsEngine: Sync {
+    /// Where `app` takes the record from. An engine that cannot say cannot
+    /// be pinned.
+    fn target(&self, app: &AppRef) -> impl Future<Output = Result<Target, Error>> + Send {
+        async move {
+            Err(Error::Unpinned(format!(
+                "the GitOps engine cannot say where {}/{} takes the record from",
+                app.namespace, app.name
+            )))
+        }
+    }
+
+    /// Pins `app` to the commit `revision`: it applies that commit of the
+    /// record and nothing else until it is pinned again.
+    fn pin(&self, app: &AppRef, revision: &str) -> impl Future<Output = Result<(), Error>> + Send {
+        let _ = revision;
+        async move {
+            Err(Error::Unpinned(format!(
+                "the GitOps engine cannot pin {}/{}",
+                app.namespace, app.name
+            )))
+        }
+    }
+
     /// What the engine reports for `app` against the revision `revision`.
     /// An application that does not exist is an error.
     fn applied(
