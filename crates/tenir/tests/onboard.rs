@@ -4158,6 +4158,156 @@ async fn a_build_that_changes_a_file_outside_the_platform_is_not_approved() {
     assert!(sample.approvals().is_empty(), "{:?}", sample.approvals());
 }
 
+/// A GitHub token of a shape the secret filter knows, planted.
+const PLANTED_TOKEN: &str = "ghp_PlantedTokenThatMustNeverBePrinted12";
+/// A GitHub app's client secret: 40 hex digits, a shape no rule tells from
+/// a commit.
+const PLANTED_CLIENT_SECRET: &str = "4f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6";
+
+/// A key, a token and a client secret: the key and the client secret are
+/// the gate's app's, in the files onboarding keeps beside its state, and
+/// the token is one onboarding never held.
+struct ThreeSecrets {
+    key_line: String,
+}
+
+impl ThreeSecrets {
+    fn plant(sample: &Sample) -> Self {
+        let key = test_key();
+        let key_line = key.lines().nth(1).expect("a line of the key").to_owned();
+        let keys = sample.host.machine.path("tenir/onboard/lab");
+        let key_file = keys.join("tenir-verify-alice.private-key.pem");
+        let secret_file = keys.join("tenir-verify-alice.client-secret");
+        for (file, text) in [
+            (&key_file, key),
+            (&secret_file, format!("{PLANTED_CLIENT_SECRET}\n")),
+        ] {
+            std::fs::write(file, text).expect("a secret's file");
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+        sample.change_state(|state| {
+            state["apps"]["verify"]["keyFile"] = json!(key_file);
+            state["apps"]["verify"]["clientSecretFile"] = json!(secret_file);
+        });
+        Self { key_line }
+    }
+
+    /// The three, as text that GitHub's answers carry.
+    fn words(&self) -> String {
+        format!("{} {PLANTED_TOKEN} {PLANTED_CLIENT_SECRET}", self.key_line)
+    }
+
+    /// `printed` holds none of the three.
+    fn none_in(&self, printed: &str) {
+        for value in [self.key_line.as_str(), PLANTED_TOKEN, PLANTED_CLIENT_SECRET] {
+            assert!(!printed.contains(value), "{value} is printed: {printed}");
+        }
+    }
+
+    /// `printed` shows each of the three redacted, and none of them.
+    fn hidden_in(&self, printed: &str) {
+        self.none_in(printed);
+        for marker in [
+            "[REDACTED_SECRET:private-key]",
+            "[REDACTED_SECRET:github-pat:",
+            "[REDACTED_SECRET:client-secret]",
+        ] {
+            assert!(
+                printed.contains(marker),
+                "{marker} is not printed: {printed}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_a_run_to_kept_prints_holds_a_key_a_token_or_a_client_secret() {
+    for json in [false, true] {
+        let sample = Sample::new(KeepWrong::default()).await;
+        let planted = ThreeSecrets::plant(&sample);
+        // Ops' change of the charter, which the run names, titled with them.
+        sample
+            .world
+            .lock()
+            .expect("the world")
+            .pulls
+            .get_mut(&1)
+            .expect("ops' change")
+            .title = format!("The charter: a second team {}", planted.words());
+        let mut flags = vec!["--yes", "--approve", "build,placement"];
+        if json {
+            flags.push("--json");
+        }
+        let output = sample.run(&flags);
+        let printed = both(&output);
+        assert_eq!(output.status.code(), Some(0), "{printed}");
+        assert!(printed.contains("Every step is done.") || json, "{printed}");
+        assert!(
+            printed.contains("The charter: a second team"),
+            "the title is printed: {printed}"
+        );
+        planted.hidden_in(&printed);
+        if json {
+            let ran: Value = serde_json::from_slice(&output.stdout).expect("the JSON");
+            planted.none_in(&ran.to_string());
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_error_a_run_prints_holds_a_key_a_token_or_a_client_secret() {
+    // The keeper's reason for a failed proof, as the record words it.
+    let sample = Sample::new(KeepWrong {
+        from: From::ProofFailed,
+        ..KeepWrong::default()
+    })
+    .await;
+    let planted = ThreeSecrets::plant(&sample);
+    {
+        let mut world = sample.world.lock().expect("the world");
+        let at = format!("changelog/lab/prove-growth-echo-{}.yaml", "f".repeat(12));
+        let entry = world.main.get_mut(&at).expect("the proof");
+        *entry = entry.replace(
+            "0 of 2 runs passed, 2 needed",
+            &format!("0 of 2 runs passed, 2 needed, {}", planted.words()),
+        );
+    }
+    let output = sample.run(&["--yes", "--approve", "build,placement", "--json"]);
+    let printed = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert!(printed.contains("its scenarios failed at"), "{printed}");
+    planted.hidden_in(&printed);
+
+    // The runner's registration token, which GitHub gave earlier in the same
+    // run, in a later answer that the run prints.
+    let gate = Gate::new(GateWrong {
+        run_failed: true,
+        ..GateWrong::default()
+    })
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/alice/tenir-record/actions/runs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "workflow_runs": [{
+                "path": ".github/workflows/tenir-verify.yml", "created_at": "2026-11-28T10:00:02Z",
+                "status": "completed", "conclusion": "failure",
+                "html_url": format!("https://github.com/alice/tenir-record/actions/runs/2#{REGISTRATION}"),
+            }],
+        })))
+        .with_priority(1)
+        .mount(&gate.github)
+        .await;
+    let output = gate.run();
+    let printed = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert!(!printed.contains(REGISTRATION), "{printed}");
+    assert!(
+        printed.contains("actions/runs/2#[REDACTED_SECRET:registration-token]"),
+        "{printed}"
+    );
+}
+
 #[tokio::test]
 async fn a_failed_proof_ends_the_run_with_the_keeper_s_reason() {
     let sample = Sample::new(KeepWrong {

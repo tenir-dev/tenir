@@ -123,7 +123,10 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
                 "gh auth login",
             ))
         }
-        Ok(output) => with_token(inputs, output.stdout.trim()).await,
+        Ok(output) => {
+            super::shown::hold("token", &output.stdout);
+            with_token(inputs, output.stdout.trim()).await
+        }
     }
 }
 

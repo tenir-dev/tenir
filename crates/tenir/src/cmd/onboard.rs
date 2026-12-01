@@ -34,6 +34,7 @@ mod registry;
 mod run;
 mod runner;
 mod sample;
+mod shown;
 mod state;
 
 use std::fmt::Write as _;
@@ -160,6 +161,10 @@ pub struct Options {
 /// the person, so that an agent knows which: an error is told on the
 /// standard error, through the secret filter, and exits with 1.
 pub fn run(args: &Onboard) -> anyhow::Result<ExitCode> {
+    // A panic is told as an error is, through the secret filter.
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("tenir: {}", shown::shown(&info.to_string()));
+    }));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -176,7 +181,7 @@ pub fn run(args: &Onboard) -> anyhow::Result<ExitCode> {
         None => runtime.block_on(go(&args.options)),
     };
     Ok(ran.unwrap_or_else(|e| {
-        eprintln!("tenir: {}", tenir_secrets::filter(&format!("{e:#}")).text);
+        eprintln!("tenir: {}", shown::shown(&format!("{e:#}")));
         failed()
     }))
 }
@@ -273,6 +278,8 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
         }
     };
     let mut state = store.load(&cluster)?;
+    // The secrets kept beside the state, hidden from here on in all that is shown.
+    shown::hold_kept(state.as_ref());
     if let Some(state) = &mut state {
         revise(state, options)?;
     }
@@ -572,10 +579,10 @@ struct Report<'a> {
     observed: &'a Observed,
 }
 
-/// Prints through the secret filter, so that nothing that looks like a
-/// secret is printed, even by a mistake.
+/// Prints through the secret filter, and without the secrets onboarding
+/// holds, so that no secret is printed, even by a mistake.
 fn print(text: &str) {
-    print!("{}", tenir_secrets::filter(text).text);
+    print!("{}", shown::shown(text));
 }
 
 /// Exits with 0 when nothing waits on the person, and 2 when something
@@ -765,7 +772,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
     };
     // What the person must do is told even in JSON, on the standard error.
     let tell = |line: &str| {
-        let line = tenir_secrets::filter(line).text;
+        let line = shown::shown(line);
         if json {
             eprintln!("{line}");
         } else {

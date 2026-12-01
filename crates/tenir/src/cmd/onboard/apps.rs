@@ -230,7 +230,10 @@ impl Shared {
 
     fn fail(&self, error: String) -> Response {
         self.update(|p| p.error = Some(error.clone()));
-        page("Onboarding stopped", &format!("<p>{}</p>", html(&error)))
+        page(
+            "Onboarding stopped",
+            &format!("<p>{}</p>", html(&super::shown::shown(&error))),
+        )
     }
 
     fn name(&self, which: Which) -> &str {
@@ -399,6 +402,18 @@ async fn convert(s: &Shared, which: Which, code: &str) -> anyhow::Result<App> {
     let id = answer["id"]
         .as_u64()
         .ok_or_else(|| anyhow::anyhow!("the app's exchange gave no ID"))?;
+    // The app's secrets, hidden from here on in all that is shown.
+    if let Some(pem) = answer["pem"].as_str() {
+        super::shown::hold_key(pem);
+    }
+    for (what, key) in [
+        ("client-secret", "client_secret"),
+        ("webhook-secret", "webhook_secret"),
+    ] {
+        if let Some(secret) = answer[key].as_str() {
+            super::shown::hold(what, secret);
+        }
+    }
     let key_file = private_file(&s.keys, &format!("{slug}.private-key.pem"), &text("pem")?)?;
     let client_secret_file = private_file(
         &s.keys,
@@ -515,6 +530,7 @@ async fn sign_in(s: &Shared, app: &App, code: &str) -> anyhow::Result<String> {
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Tenir's app has no client secret's file"))?;
     let secret = std::fs::read_to_string(secret_file)?;
+    super::shown::hold("client-secret", &secret);
     let response = s
         .http
         .post(format!("{}/login/oauth/access_token", s.web))
@@ -529,6 +545,11 @@ async fn sign_in(s: &Shared, app: &App, code: &str) -> anyhow::Result<String> {
         .await
         .map_err(|e| anyhow::anyhow!("GitHub did not answer the sign-in: {}", e.without_url()))?;
     let answer: Value = response.json().await.unwrap_or(Value::Null);
+    for key in ["access_token", "refresh_token"] {
+        if let Some(token) = answer[key].as_str() {
+            super::shown::hold("token", token);
+        }
+    }
     let Some(token) = answer["access_token"].as_str() else {
         anyhow::bail!(
             "GitHub gave no sign-in for the install: {}",
@@ -578,6 +599,7 @@ async fn check_installation(
         anyhow::anyhow!("GitHub's answer after the install named no installation")
     })?;
     let pem = std::fs::read_to_string(&app.key_file)?;
+    super::shown::hold_key(&pem);
     let jwt = tenir_githost::github::jwt(
         &tenir_githost::github::App {
             id: app.id.to_string(),
@@ -628,6 +650,7 @@ async fn check_installation(
     let token = token["token"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("GitHub gave the app no token for its installation"))?;
+    super::shown::hold("token", token);
     let repositories: Value = s
         .http
         .get(format!("{}/installation/repositories", s.api))
@@ -659,6 +682,7 @@ async fn check_installation(
 /// The permissions an app has, read with its own key, against the gate guide's.
 pub async fn permissions(api: &str, app: &App) -> anyhow::Result<Vec<(String, String)>> {
     let pem = std::fs::read_to_string(&app.key_file)?;
+    super::shown::hold_key(&pem);
     let jwt = tenir_githost::github::jwt(
         &tenir_githost::github::App {
             id: app.id.to_string(),
