@@ -73,11 +73,14 @@ Run again over a working install, the installer converges in about half a minute
 
 ## Snapshot storage
 
-The installer's three storage settings (`storage.bucketName`, `storage.snapshotLocation` and `storage.transferGSAName`) name the bucket and the location, but not the backend. The backend is chosen by environment variables of the object-store plugin, a sidecar beside `atelet` and beside `ate-api-server`; `ATE_STORAGE_BACKEND=s3` selects S3, and anything else selects GCS with ambient credentials. No setting reaches the sidecars, and the installer applies its manifests with forced server-side apply, so a patch applied afterwards does not last.
+The installer's storage settings (`storage.bucketName`, `storage.snapshotLocation` and GCS's `storage.transferGSAName`) name the bucket and the location, but not the backend. The backend is chosen by environment variables of the object-store plugin, a sidecar beside `atelet` and beside `ate-api-server`; `ATE_STORAGE_BACKEND=s3` selects S3, read through the standard `AWS_*` variables, and anything else selects GCS with ambient credentials. Upstream's base manifests set `ATE_STORAGE_BACKEND: gcs` as a literal on both sidecars, no setting reaches them, and the installer applies its manifests with forced server-side apply, so a patch applied afterwards does not last.
 
-- **On kind,** the installer brings RustFS and sets both sidecars to it. The kind profile uses the bucket `ate-snapshots` and the location `gs://ate-snapshots/`; the location's scheme is never read.
-- **With GCS,** the three settings are enough.
-- **An S3-compatible store outside kind** needs the installer image to carry patched base manifests, and every node's sidecar then holds the bucket-wide key. Tenir does not support it yet.
+Tenir's installer image therefore carries its own patch of the base manifests (`packs/agent-substrate/installer/base.patch`). Both sidecars read the ConfigMap `ate-snapshot-store` and the Secret `ate-snapshot-store-keys` in `ate-system`, both optional, in place of the literal; without them the backend is unset, which is GCS, as before. The pack renders the ConfigMap from the charter's `snapshotStorage` (`ATE_STORAGE_BACKEND=s3`, `AWS_ENDPOINT_URL`, `AWS_REGION`, `AWS_S3_USE_PATH_STYLE=true`) into the installer's settings, and the installer's entrypoint (`tenir-manifests`) applies it with atelet, since `ate-system` exists only once the installer runs; its digest on both pod templates rolls them when it changes. `tenir install --snapshot-keys` writes the Secret. The location is `s3://<bucket>/`. S3 has no per-actor credential: every node's sidecar holds the bucket-wide key.
+
+- **On kind,** without `snapshotStorage`, the installer brings RustFS and sets both sidecars to it with literal keys, which win over the ConfigMap.
+- **Anywhere else,** the charter names an S3-compatible bucket: AWS S3, Hetzner Object Storage, Cloudflare R2, MinIO, GCS through its S3 interoperability, or any other.
+
+The same patch drops atelet's image credential provider flags, mounts and host paths, which are GKE's (`/home/kubernetes/bin`, `/etc/srv/kubernetes/cri_auth_config.yaml`) and, created empty on another node, keep atelet from starting. They come back, with the node's own paths, when the pack's `imageCredentialProviderConfig` and `imageCredentialProviderBinDir` name them; without them atelet pulls images anonymously. The image build applies the patch with no fuzz and renders the base and kind overlays, with and without these settings, in a test (`tenir_render_test.go`), so an image whose manifests render otherwise is never pushed.
 
 ## Commands inside a task
 

@@ -24,6 +24,7 @@
 //! notify: { ops: tenir-notify-ops, teams: { growth: tenir-notify-growth } }
 //! slack: { channels: [C0123456789], actForPeople: false }
 //! console: { address: https://tenir.example.com, actForPeople: false }
+//! snapshotStorage: { endpoint: https://fsn1.your-objectstorage.com, bucket: acme-ate-snapshots, region: fsn1 }
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +37,8 @@ use crate::Version;
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{
-    ConsoleAddress, Date, Duration, Host, Login, Quantity, RegistryPath, SlackChannel,
+    BucketName, ConsoleAddress, Date, Duration, Host, Login, Quantity, RegistryPath, SlackChannel,
+    StorageEndpoint, StorageRegion,
 };
 
 /// The key under `allocations` that holds the allocation for draft
@@ -86,6 +88,11 @@ pub struct Charter {
     /// Tenir's console, in this cluster. Without it, no console runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console: Option<Console>,
+    /// The S3-compatible bucket where Agent Substrate keeps sandbox
+    /// snapshots. Its keys are not in the record: `tenir install
+    /// --snapshot-keys` puts them on the cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_storage: Option<SnapshotStorage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -362,6 +369,32 @@ pub struct Console {
     /// one's GitHub sign-in.
     #[serde(default)]
     pub act_for_people: bool,
+}
+
+/// Where Agent Substrate keeps sandbox snapshots: a bucket in any
+/// S3-compatible object store. The cluster's object-store sidecars reach it
+/// at the endpoint, with the keys of the Secret `ate-snapshot-store-keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SnapshotStorage {
+    /// Where the object store answers, such as
+    /// `https://fsn1.your-objectstorage.com`.
+    pub endpoint: StorageEndpoint,
+    /// The bucket, which must exist.
+    pub bucket: BucketName,
+    /// The store's region. Without it, `us-east-1`, which stores with no
+    /// regions of their own accept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<StorageRegion>,
+}
+
+impl SnapshotStorage {
+    /// The region the store is asked in.
+    pub fn region(&self) -> &str {
+        self.region
+            .as_ref()
+            .map_or("us-east-1", StorageRegion::as_str)
+    }
 }
 
 impl Charter {

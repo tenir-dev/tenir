@@ -468,6 +468,149 @@ string_schema!(
     "Where people open the console: `https://` and a host, or `http://127.0.0.1` and a port for a port-forward."
 );
 
+/// Where an S3-compatible object store answers, such as
+/// `https://fsn1.your-objectstorage.com` or, for a store in the cluster,
+/// `http://minio.storage.svc:9000`: `https://` or `http://`, a host and an
+/// optional port, with no path, query or user.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StorageEndpoint {
+    text: String,
+}
+
+impl StorageEndpoint {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let wrong = |why: &str| {
+            Err(format!(
+                "{text:?} is not an object store's endpoint: {why}. Give https://<host>, or http://<host>:<port>"
+            ))
+        };
+        let origin = text.strip_suffix('/').unwrap_or(text);
+        let Some(rest) = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+        else {
+            return wrong("it is neither https:// nor http://");
+        };
+        if rest.contains(['/', '?', '#', '@']) {
+            return wrong("it has a path, a query or a user");
+        }
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((host, port)) if !port.contains(']') => (host, Some(port)),
+            _ => (rest, None),
+        };
+        if let Some(port) = port
+            && !matches!(port.parse::<u16>(), Ok(p) if p > 0 && port.len() <= 5 && !port.starts_with('0'))
+        {
+            return wrong("its port is not a number from 1 to 65535");
+        }
+        let label = |l: &str| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        if host.len() > 253 || !host.split('.').all(label) {
+            return wrong("its host is not a host name in lower case or an IPv4 address");
+        }
+        Ok(Self {
+            text: origin.to_owned(),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+text_value!(StorageEndpoint);
+string_deserialize!(StorageEndpoint);
+string_schema!(
+    StorageEndpoint,
+    "^https?://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[1-9][0-9]{0,4})?/?$",
+    "Where an S3-compatible object store answers: `https://` or `http://`, a host and an optional port."
+);
+
+/// An S3 bucket's name, such as `acme-ate-snapshots`: 3 to 63 lower-case
+/// letters, digits, dots and hyphens, starting and ending with a letter or
+/// a digit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BucketName {
+    text: String,
+}
+
+impl BucketName {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        let ok = (3..=63).contains(&text.len())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+            && edge(text.as_bytes().first())
+            && edge(text.as_bytes().last())
+            && !text.contains("..");
+        if ok {
+            Ok(Self {
+                text: text.to_owned(),
+            })
+        } else {
+            Err(format!(
+                "{text:?} is not a bucket's name: 3 to 63 lower-case letters, digits, dots and hyphens, starting and ending with a letter or a digit"
+            ))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+text_value!(BucketName);
+string_deserialize!(BucketName);
+string_schema!(
+    BucketName,
+    "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$",
+    "An S3 bucket's name."
+);
+
+/// An object store's region, such as `us-east-1`, `fsn1` or `auto`: lower-case
+/// letters, digits and hyphens.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StorageRegion {
+    text: String,
+}
+
+impl StorageRegion {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let ok = (1..=64).contains(&text.len())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if ok {
+            Ok(Self {
+                text: text.to_owned(),
+            })
+        } else {
+            Err(format!(
+                "{text:?} is not a region: lower-case letters, digits and hyphens, such as us-east-1"
+            ))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+text_value!(StorageRegion);
+string_deserialize!(StorageRegion);
+string_schema!(
+    StorageRegion,
+    "^[a-z0-9-]{1,64}$",
+    "An object store's region, such as `us-east-1`."
+);
+
 /// A login on the Git host, such as `alice`, or an app's bot such as
 /// `tenir[bot]`. Logins compare without regard to case, as GitHub's do.
 #[derive(Debug, Clone)]
@@ -1052,6 +1195,49 @@ mod tests {
             "ftp://tenir.example.com",
         ] {
             assert!(ConsoleAddress::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn snapshot_storage_values() {
+        for ok in [
+            "https://fsn1.your-objectstorage.com",
+            "https://s3.us-east-1.amazonaws.com/",
+            "http://minio.storage.svc:9000",
+            "http://10.0.0.7:9000",
+        ] {
+            let endpoint = StorageEndpoint::parse(ok).unwrap_or_else(|e| panic!("{e}"));
+            assert!(!endpoint.as_str().ends_with('/'));
+        }
+        for bad in [
+            "s3.amazonaws.com",
+            "ftp://store.example.com",
+            "https://store.example.com/bucket",
+            "https://key:secret@store.example.com",
+            "https://Store.example.com",
+            "https://store.example.com:0",
+        ] {
+            assert!(StorageEndpoint::parse(bad).is_err(), "{bad}");
+        }
+        for ok in ["ate", "acme-ate-snapshots", "acme.snapshots.1"] {
+            assert!(BucketName::parse(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "ab",
+            "Acme",
+            "-acme",
+            "acme-",
+            "acme..x",
+            "acme_x",
+            &"a".repeat(64),
+        ] {
+            assert!(BucketName::parse(bad).is_err(), "{bad}");
+        }
+        for ok in ["us-east-1", "fsn1", "auto"] {
+            assert!(StorageRegion::parse(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "US-EAST-1", "eu west"] {
+            assert!(StorageRegion::parse(bad).is_err(), "{bad}");
         }
     }
 }

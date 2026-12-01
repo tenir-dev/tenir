@@ -20,6 +20,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `pins` | list of `Pin` | no | Components that must stay where they are. |
 | `reach` | object | no | What each team's workloads may reach. |
 | `slack` | `Slack` | no | Tenir in Slack. Without it, Tenir is in no channel. |
+| `snapshotStorage` | `SnapshotStorage` | no | The S3-compatible bucket where Agent Substrate keeps sandbox snapshots. Its keys are not in the record: `tenir install --snapshot-keys` puts them on the cluster. |
 | `state` | `CharterState` | no | `held` stops every change from Tenir until ops sets `active` again. |
 | `version` | `Version` | yes |  |
 
@@ -35,6 +36,12 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 ### `Authority`
 
 One of: `alone` or `ask` or `never`.
+
+### `BucketName`
+
+An S3 bucket's name.
+
+One of: string.
 
 ### `CharterKind`
 
@@ -179,6 +186,28 @@ Tenir in Slack, for a cluster whose team created Tenir's Slack app.
 ### `SlackChannel`
 
 A Slack channel's id such as C0123456789.
+
+One of: string.
+
+### `SnapshotStorage`
+
+Where Agent Substrate keeps sandbox snapshots: a bucket in any S3-compatible object store. The cluster's object-store sidecars reach it at the endpoint, with the keys of the Secret `ate-snapshot-store-keys`.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `bucket` | `BucketName` | yes | The bucket, which must exist. |
+| `endpoint` | `StorageEndpoint` | yes | Where the object store answers, such as `https://fsn1.your-objectstorage.com`. |
+| `region` | `StorageRegion` | no | The store's region. Without it, `us-east-1`, which stores with no regions of their own accept. |
+
+### `StorageEndpoint`
+
+Where an S3-compatible object store answers: `https://` or `http://`, a host and an optional port.
+
+One of: string.
+
+### `StorageRegion`
+
+An object store's region, such as `us-east-1`.
 
 One of: string.
 

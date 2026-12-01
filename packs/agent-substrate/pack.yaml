@@ -9,7 +9,7 @@ pin:
 # worker pool's WorkerPool, is in the same sync as the Job that defines it.
 defines: [ate.dev/WorkerPool, ate.dev/SandboxConfig, ate.dev/CSIDriverConfig]
 images:
-  installer: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.0@sha256:97ac78869dfccf2e8df512663e20c9a1f47bc1d926fde151fa0dd654bb1ab579
+  installer: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.0@sha256:d37c2665fe232560cb5c4ebcc6e849f0b07610b88a73d1e31668d9f90a6de595
   # What the installer runs, as Agent Substrate v1.0.0's manifests pin it.
   # The keeper's platform check compares the running workloads with these.
   apiServer: ghcr.io/agent-substrate/substrate/ateapi:v1.0.0@sha256:2f1ee444b126b6e3620045b61d2a87507fb0f889da0249656c474ab59dc2beaf
@@ -73,19 +73,32 @@ parameters:
     from: cluster.kindName
     default: ""
     change: { class: platform-upgrade, undo: revert }
-  # On kind the installer's own RustFS holds snapshots, and these stay empty.
+  # The S3-compatible bucket where both object-store sidecars keep snapshots,
+  # from the charter's snapshotStorage; its keys are the Secret
+  # ate-snapshot-store-keys that `tenir install --snapshot-keys` writes. On
+  # kind, without it, the installer's own RustFS holds them.
+  - name: snapshotEndpoint
+    from: charter.snapshotStorage
+    default: ""
+    change: { class: platform-upgrade, undo: restore }
   - name: snapshotBucket
     from: charter.snapshotStorage
     default: ""
     change: { class: platform-upgrade, undo: restore }
-  - name: snapshotLocation
+  - name: snapshotRegion
     from: charter.snapshotStorage
     default: ""
     change: { class: platform-upgrade, undo: restore }
-  - name: snapshotTransferAccount
-    from: charter.snapshotStorage
+  # Host paths of the kubelet's image credential provider config and plugins
+  # on the nodes, for atelet's own image pulls from a private registry. Both
+  # or neither; without them atelet pulls anonymously. On GKE they are
+  # /etc/srv/kubernetes/cri_auth_config.yaml and /home/kubernetes/bin.
+  - name: imageCredentialProviderConfig
     default: ""
-    change: { class: platform-upgrade, undo: restore }
+    change: { class: platform-upgrade, undo: revert }
+  - name: imageCredentialProviderBinDir
+    default: ""
+    change: { class: platform-upgrade, undo: revert }
   # AX's server and the keeper, comma-separated SPIFFE IDs.
   - name: routerIdentities
     from: platform.routerIdentities
@@ -111,7 +124,7 @@ steps:
       class: platform-install
       undo: revert
       renders: [install.yaml]
-      checks: [installed, api-server, controller, idp-server, router, egress, credential-provider, snapshot-store, database, atelet, crds, trust-bundles]
+      checks: [installed, api-server, controller, idp-server, router, egress, credential-provider, database, atelet, crds, trust-bundles]
     - id: access-policy
       class: reach
       undo: revert
@@ -173,7 +186,7 @@ steps:
       class: platform-upgrade
       undo: restore
       renders: [upgrade-rest.yaml]
-      checks: [rest-moved, idp-server, credential-provider, snapshot-store, database, crds]
+      checks: [rest-moved, idp-server, credential-provider, database, crds]
   remove:
     - id: uninstall
       class: platform-remove
@@ -229,9 +242,6 @@ checks:
   - id: credential-provider
     check:
       ready: { kind: Deployment, namespace: ate-system, name: k8s-credential-provider }
-  - id: snapshot-store
-    check:
-      ready: { kind: Deployment, namespace: ate-system, name: rustfs }
   - id: database
     check:
       ready: { kind: StatefulSet, namespace: ate-system, name: postgres }

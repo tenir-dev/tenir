@@ -18,10 +18,7 @@ ingressAllowedSPIFFEIDs: {{ params.routerIdentities }}
 {%- if params.snapshotBucket %}
 storage:
   bucketName: {{ params.snapshotBucket }}
-  snapshotLocation: {{ params.snapshotLocation }}
-{%- if params.snapshotTransferAccount %}
-  transferGSAName: {{ params.snapshotTransferAccount }}
-{%- endif %}
+  snapshotLocation: s3://{{ params.snapshotBucket }}/
 {%- endif %}
 {%- if params.kindCluster %}
 kindCluster:
@@ -30,6 +27,25 @@ kindCluster:
 {%- endif %}
 rolloutTimeout: {{ params.rolloutTimeout }}
 {% endset -%}
+{#- The settings both object-store sidecars read, beside the keys Secret
+    ate-snapshot-store-keys. The installer applies it with atelet, in its own
+    namespace, which exists only once the installer runs (tenir-manifests). #}
+{%- set store -%}
+{%- if params.snapshotBucket -%}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ate-snapshot-store
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+data:
+  ATE_STORAGE_BACKEND: s3
+  AWS_ENDPOINT_URL: {{ params.snapshotEndpoint | tojson }}
+  AWS_REGION: {{ params.snapshotRegion | tojson }}
+  AWS_S3_USE_PATH_STYLE: "true"
+{% endif -%}
+{%- endset -%}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -37,6 +53,15 @@ metadata:
   namespace: tenir-install
 data:
   substrate-install.yaml: {{ settings | tojson }}
+{%- if store %}
+  snapshot-store.yaml: {{ store | tojson }}
+{%- endif %}
+{%- if params.imageCredentialProviderConfig %}
+  image-credential-provider-config: {{ params.imageCredentialProviderConfig | tojson }}
+{%- endif %}
+{%- if params.imageCredentialProviderBinDir %}
+  image-credential-provider-bin-dir: {{ params.imageCredentialProviderBinDir | tojson }}
+{%- endif %}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -48,7 +73,7 @@ spec:
   template:
     metadata:
       annotations:
-        tenir.dev/settings-sha256: {{ settings | sha256 }}
+        tenir.dev/settings-sha256: {{ (settings ~ store ~ params.imageCredentialProviderConfig ~ params.imageCredentialProviderBinDir) | sha256 }}
     spec:
       serviceAccountName: agent-substrate-installer
       restartPolicy: Never

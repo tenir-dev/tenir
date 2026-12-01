@@ -7,9 +7,11 @@ components:
     pack: agent-substrate
     version: v1.0.0
     parameters:
+      snapshotEndpoint: https://fsn1.your-objectstorage.com
       snapshotBucket: acme-ate-snapshots
-      snapshotLocation: gs://acme-ate-snapshots/
-      snapshotTransferAccount: ate-transfer@acme.iam.gserviceaccount.com
+      snapshotRegion: fsn1
+      imageCredentialProviderConfig: /etc/kubelet/credential-providers.yaml
+      imageCredentialProviderBinDir: /usr/libexec/kubelet-plugins
       routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
       globalOwners: system:serviceaccount:ax-system:ax-server
     reason: growth/release-notes runs as a task in a gVisor sandbox.

@@ -141,6 +141,11 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     if let Some(kind) = &inputs.kind_cluster {
         substrate.insert("kindCluster".into(), text(kind));
     }
+    if let Some(storage) = &charter.snapshot_storage {
+        substrate.insert("snapshotEndpoint".into(), text(storage.endpoint.as_str()));
+        substrate.insert("snapshotBucket".into(), text(storage.bucket.as_str()));
+        substrate.insert("snapshotRegion".into(), text(storage.region()));
+    }
     wanted.push((
         "agent-substrate",
         "Tasks run in gVisor sandboxes on Agent Substrate.",
@@ -198,7 +203,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     let platform = record.platforms.get(cluster);
     let mut components = Vec::new();
     let mut blocked = Vec::new();
-    for (pack_name, reason, parameters) in wanted {
+    for (pack_name, reason, mut parameters) in wanted {
         let Some(pack) = packs.get(pack_name) else {
             continue;
         };
@@ -217,13 +222,24 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             Some(found) if found.change.is_some() => continue,
             // The release that plans an upgrade is the one it moves to, so the
             // steps that the release moved from renders are not its own.
-            Some(found) => (
-                Phase::Upgrade,
-                pack.upgrade_steps(&found.version)
-                    .into_iter()
-                    .filter(|s| !s.by_current)
-                    .collect(),
-            ),
+            Some(found) => {
+                // What ops set themselves, a parameter that nothing fills,
+                // moves with the component.
+                for parameter in pack.parameters.iter().filter(|p| p.from.is_none()) {
+                    if let Some(value) = found.parameters.get(&parameter.name) {
+                        parameters
+                            .entry(parameter.name.clone())
+                            .or_insert_with(|| value.clone());
+                    }
+                }
+                (
+                    Phase::Upgrade,
+                    pack.upgrade_steps(&found.version)
+                        .into_iter()
+                        .filter(|s| !s.by_current)
+                        .collect(),
+                )
+            }
         };
         if let Some(pin) = pin
             && pin.version != version

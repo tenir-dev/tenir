@@ -35,9 +35,9 @@ enum Command {
     /// The commit each change under way began from, at a revision.
     Starts(cmd::starts::Starts),
     /// Write the starting files of a record repository.
-    Init(cmd::init::Init),
+    Init(cmd::init::InitCommand),
     /// Print the bootstrap manifests that start Tenir on a cluster, or apply them.
-    Install(cmd::install::Install),
+    Install(cmd::install::InstallCommand),
     /// Stop every change Tenir makes to a cluster, in your name; ops only.
     Hold(cmd::pin::Hold),
     /// Run the keeper, inside the cluster.

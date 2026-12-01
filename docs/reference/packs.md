@@ -616,7 +616,8 @@ Every parameter of the shipped packs, with what fills it:
 | --- | --- | --- | --- | --- | --- |
 | `agent-substrate` | `namespace` | | `ate-system` | `platform-upgrade`, `restore` | |
 | | `kindCluster` | `cluster.kindName` | empty | `platform-upgrade`, `revert` | the kind cluster's name, on kind |
-| | `snapshotBucket`, `snapshotLocation`, `snapshotTransferAccount` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | nothing yet; empty means the installer's own snapshot store on kind |
+| | `snapshotEndpoint`, `snapshotBucket`, `snapshotRegion` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the charter's `snapshotStorage`, with the region `us-east-1` when it names none; empty means the installer's own snapshot store on kind |
+| | `imageCredentialProviderConfig`, `imageCredentialProviderBinDir` | | empty | `platform-upgrade`, `revert` | nothing: ops set them in `platform.yaml`, and an upgrade keeps them. Host paths of the kubelet's image credential provider config and plugins, for atelet's pulls from a private registry; both or neither |
 | | `routerIdentities` | `platform.routerIdentities` | | `reach`, `revert` | AX's server and the keeper, as SPIFFE IDs |
 | | `globalOwners` | `platform.globalOwners` | | `reach`, `revert` | AX's server account |
 | | `rolloutTimeout` | | `5m` | `platform-patch`, `revert` | |
@@ -739,7 +740,7 @@ The tests in `crates/tenir-packs/tests/` render the shipped packs against fixtur
 
 | Test file | What it shows |
 | --- | --- |
-| `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind and with GCS snapshots, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
+| `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind and with S3 snapshots, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
 | `classes.rs` | Every parameter of every shipped pack has a `change`, and removing one stops the packs from loading. |
 | `render.rs` | The renderer's rules: an install renders its steps so far, a removal keeps the install's files and adds its own, an upgrade renders at the target, the same input gives the same bytes, every error names its file, and a patch names one object. |
 | `upgrade.rs` | During an upgrade, a file stays as committed until its step and moves there; the gate holds a file the upgrade has not reached; the pools roll at Agent Substrate's `worker-pools` step; a minor move backs the database up at the `backup` step. |

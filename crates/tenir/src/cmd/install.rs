@@ -71,13 +71,35 @@ pub struct Install {
     pub kubeconfig: Option<PathBuf>,
 }
 
-pub fn run(args: &Install) -> anyhow::Result<ExitCode> {
+/// `tenir install`'s flags: [`Install`]'s, which onboarding fills too, and
+/// the snapshot bucket's keys.
+#[derive(Debug, clap::Args)]
+pub struct InstallCommand {
+    #[command(flatten)]
+    pub install: Install,
+    /// A file with the keys of the bucket the charter's snapshotStorage
+    /// names, as two lines, AWS_ACCESS_KEY_ID=... and
+    /// AWS_SECRET_ACCESS_KEY=...: Tenir writes them to the Secret
+    /// ate-snapshot-store-keys in ate-system, replacing keys that are there,
+    /// and never prints them.
+    #[arg(long, value_name = "FILE", requires = "apply")]
+    pub snapshot_keys: Option<PathBuf>,
+}
+
+pub fn run(command: &InstallCommand) -> anyhow::Result<ExitCode> {
+    let args = &command.install;
     if args.uninstall {
         print!("{}", uninstall(args)?);
         return Ok(ExitCode::SUCCESS);
     }
     if args.apply {
-        return apply(args);
+        // A wrong keys file stops the install before anything is applied.
+        let keys = command
+            .snapshot_keys
+            .as_deref()
+            .map(super::snapshot_keys::Keys::read)
+            .transpose()?;
+        return apply(args, keys.as_ref());
     }
     print!("{}", manifests(args)?);
     if args.gitops == Gitops::None {
@@ -88,8 +110,9 @@ pub fn run(args: &Install) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Applies the manifests to the cluster of `--context`.
-fn apply(args: &Install) -> anyhow::Result<ExitCode> {
+/// Applies the manifests to the cluster of `--context`, then writes the
+/// snapshot bucket's keys when there are some.
+fn apply(args: &Install, keys: Option<&super::snapshot_keys::Keys>) -> anyhow::Result<ExitCode> {
     let manifests = manifests(args)?;
     let context = args.context.as_deref().context("--apply needs --context")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -103,8 +126,17 @@ fn apply(args: &Install) -> anyhow::Result<ExitCode> {
             env!("CARGO_PKG_VERSION"),
             super::apply::FIELD_MANAGER
         );
-        super::apply::apply(&client, &manifests, super::apply::WAIT).await
+        let applied = super::apply::apply(&client, &manifests, super::apply::WAIT).await?;
+        let wrote = match keys {
+            Some(keys) => {
+                let namespace = namespace(&super::packs()?, "agent-substrate");
+                Some(super::snapshot_keys::write(&client, &namespace, keys).await?)
+            }
+            None => None,
+        };
+        anyhow::Ok((applied, wrote))
     })?;
+    let (applied, wrote) = applied;
     let waited = applied.waited_ms as f64 / 1000.0;
     println!(
         "{} objects: {} applied, {} unchanged, {} left as they were; waited {waited:.1}s for {} resource definitions.",
@@ -116,6 +148,9 @@ fn apply(args: &Install) -> anyhow::Result<ExitCode> {
     );
     for kept in &applied.kept {
         println!("Left as it is, since it is there already: {kept}.");
+    }
+    if let Some(wrote) = wrote {
+        println!("{wrote}");
     }
     Ok(ExitCode::SUCCESS)
 }

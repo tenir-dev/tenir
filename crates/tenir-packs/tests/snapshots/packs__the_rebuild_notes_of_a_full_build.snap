@@ -47,7 +47,6 @@ kubectl -n ate-system wait --for=create --timeout=15m deployment/ate-idp-server 
 kubectl -n ate-system wait --for=create --timeout=15m deployment/atenet-router && kubectl -n ate-system rollout status deployment/atenet-router --timeout=15m
 kubectl -n ate-system wait --for=create --timeout=15m deployment/atenet-egress && kubectl -n ate-system rollout status deployment/atenet-egress --timeout=15m
 kubectl -n ate-system wait --for=create --timeout=15m deployment/k8s-credential-provider && kubectl -n ate-system rollout status deployment/k8s-credential-provider --timeout=15m
-kubectl -n ate-system wait --for=create --timeout=15m deployment/rustfs && kubectl -n ate-system rollout status deployment/rustfs --timeout=15m
 kubectl -n ate-system wait --for=create --timeout=15m statefulset/postgres && kubectl -n ate-system rollout status statefulset/postgres --timeout=15m
 kubectl -n ate-system wait --for=create --timeout=15m daemonset/atelet && kubectl -n ate-system rollout status daemonset/atelet --timeout=15m
 kubectl wait --for=condition=Established --timeout=5m crd/workerpools.ate.dev crd/sandboxconfigs.ate.dev crd/csidriverconfigs.ate.dev
