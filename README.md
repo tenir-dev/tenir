@@ -20,12 +20,15 @@ An open source agent that builds, runs and keeps the platform your AI agents nee
 
 ### Try Tenir
 
-You need a Kubernetes cluster of your own, a registry of your own and an S3-compatible bucket. The cluster can be any provider's, or kind, k3d or minikube on a laptop. You need no paid GitHub plan and no runner: the gate runs on GitHub's own runners, and the keeper enforces it on every account.
+You need a Kubernetes cluster of your own, a registry of your own and an S3-compatible bucket. The cluster can be any provider's, or kind, k3d or minikube on a laptop. You need no paid GitHub plan and no runner: the gate runs on GitHub's own runners, and the keeper enforces it on every account. On a free plan, give a read-only file for the registry with `--registry-read-auth`: the record's writers can read the gate's credentials. The cluster's nodes must read the registry themselves, because Agent Substrate's `atelet` pulls sandbox images through the node's credentials or anonymously, never through a pull secret.
 
 ```bash
 curl -fsSL https://dl.tenir.dev/install.sh | bash    # installs tenir, checked against the release's sums
-tenir onboard --context <yours> --registry <yours>   # your cluster, a record behind the gate, an agent kept
+tenir onboard --context <yours> --registry <yours> --registry-auth <push file> \
+  --snapshot-endpoint <url> --snapshot-bucket <name> --snapshot-keys <keys file>
 ```
+
+That takes your cluster, a record behind the gate and an agent kept. `tenir preflight` checks each requirement first.
 
 With a coding agent, such as Claude Code, give it this and answer what it asks:
 
