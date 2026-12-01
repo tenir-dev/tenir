@@ -4,6 +4,7 @@
 pub mod accept;
 pub mod agent;
 pub mod apply;
+pub mod bucket;
 pub mod console;
 pub mod copy_images;
 pub mod decide;

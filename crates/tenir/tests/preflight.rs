@@ -129,7 +129,42 @@ fn something_not_met_exits_with_1() {
         ),
         "{text}"
     );
-    assert!(text.ends_with("9 met, 1 not met, 2 unknown.\n"), "{text}");
+    assert!(text.ends_with("8 met, 1 not met, 3 unknown.\n"), "{text}");
+}
+
+#[test]
+fn the_snapshot_bucket_is_judged_by_its_answer_alone() {
+    let mut observations = recorded();
+    let output = preflight(&observations, false);
+    let text = stdout(&output);
+    assert!(
+        text.contains(
+            "unknown  agent-substrate/snapshot-storage: no bucket is named for snapshots"
+        ),
+        "{text}"
+    );
+    observations["bucket"] = json!({
+        "bucket": "https://s3.example.net/snapshots",
+        "region": "fsn1",
+        "answer": { "result": "refused", "status": 403 }
+    });
+    let output = preflight(&observations, false);
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(
+        text.contains(
+            "not met  agent-substrate/snapshot-storage: https://s3.example.net/snapshots refused the keys given (HTTP 403)."
+        ),
+        "{text}"
+    );
+    observations["bucket"]["answer"] = json!({ "result": "answered" });
+    let text = stdout(&preflight(&observations, false));
+    assert!(
+        text.contains(
+            "met      agent-substrate/snapshot-storage: https://s3.example.net/snapshots answers a request signed with the keys given."
+        ),
+        "{text}"
+    );
 }
 
 #[test]

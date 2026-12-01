@@ -504,15 +504,17 @@ It only reads. For each requirement of each pack in this release, it reports `me
 | `--registry <REGISTRY>` | The charter's registry path to probe, such as `ghcr.io/acme/agents`. |
 | `--push` | Also push a small probe image to the registry path. Needs `--registry`. |
 | `--registry-auth <FILE>` | The file of credentials the registry is read, and with `--push` pushed, with: a Docker configuration whose `auths` hold them, or a token file, one line `<user>:<token>`. Read as a file alone: an entry left to a credential helper is refused. Without it the probe reads as anyone. The registry check is met by a pull that the registry serves, signed with these credentials or made as anyone, and not met when the registry refuses the signed one; on any cluster alike. Needs `--registry`. |
-| `--snapshot-bucket <SNAPSHOT_BUCKET>` | The GCS bucket for snapshots, the installer's `storage.bucketName`. |
-| `--snapshot-location <SNAPSHOT_LOCATION>` | The snapshot location, the installer's `storage.snapshotLocation`, such as `gs://bucket/`. |
-| `--snapshot-transfer-account <SNAPSHOT_TRANSFER_ACCOUNT>` | The Google service account for snapshot transfers, the installer's `storage.transferGSAName`. |
-| `--snapshot-s3 <SNAPSHOT_S3>` | An S3-compatible endpoint for snapshots, which this release cannot use yet. It cannot be combined with the three GCS flags above. |
-| `--observations <FILE>` | Judge observations saved from an earlier run instead of reading the cluster. It cannot be combined with `--kubeconfig`, `--context` or `--registry`. |
+| `--snapshot-endpoint <URL>` | The S3-compatible endpoint of the bucket for snapshots, such as `https://fsn1.your-objectstorage.com`. Needs `--snapshot-bucket`. |
+| `--snapshot-bucket <NAME>` | The bucket for snapshots. Preflight asks it, from this machine, for a `HEAD` on the bucket, path-style, signed with AWS Signature Version 4 and the keys file: the check is met when the bucket answers, and not met when it refuses the keys, does not exist or cannot be reached. Without it the check is unknown, and says what to give. Any S3-compatible store is asked alike. Needs `--snapshot-endpoint` and `--snapshot-keys`. |
+| `--snapshot-region <REGION>` | The bucket's region, which the signature names, such as `fsn1`, as the charter's `snapshotStorage.region` names it. Defaults to `us-east-1`. Needs `--snapshot-bucket`. |
+| `--snapshot-keys <FILE>` | The file of the bucket's keys that `tenir install --snapshot-keys` reads: two lines, `AWS_ACCESS_KEY_ID=...` and `AWS_SECRET_ACCESS_KEY=...`. Preflight never prints them, and a file it cannot use is named by its line, never its text. Needs `--snapshot-bucket`. |
+| `--observations <FILE>` | Judge observations saved from an earlier run instead of reading the cluster. It cannot be combined with `--kubeconfig`, `--context`, `--registry` or `--snapshot-bucket`. |
 | `--json` | Print the report as JSON. [`tenir init --from-preflight`](#tenir-init) reads this form. |
 
 ```bash
-tenir preflight --context kind-lab --registry localhost:5001/acme
+tenir preflight --context lab --registry registry.example.com/acme --registry-auth ~/registry-auth.json \
+  --snapshot-endpoint https://fsn1.your-objectstorage.com --snapshot-bucket acme-snapshots \
+  --snapshot-region fsn1 --snapshot-keys ~/snapshot-keys.env
 ```
 
 ## `tenir release`

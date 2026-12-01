@@ -54,6 +54,16 @@ impl Keys {
         Self::parse(&text).with_context(|| format!("the snapshot keys file {}", path.display()))
     }
 
+    /// The access key's ID, for a request's signature alone.
+    pub(crate) fn access_key_id(&self) -> &str {
+        &self.access_key_id
+    }
+
+    /// The secret access key, for a request's signature alone.
+    pub(crate) fn secret_access_key(&self) -> &str {
+        &self.secret_access_key
+    }
+
     /// The keys in a file's text.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let mut access = None;

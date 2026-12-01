@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `tenir preflight`: what the cluster offers, against what every pack needs.
-//! It only reads: the cluster through a client that can only read, and the
-//! registry with a pull, or a push of a probe image when asked.
+//! It only reads: the cluster through a client that can only read, the
+//! registry with a pull, or a push of a probe image when asked, and the
+//! snapshot bucket with a signed `HEAD`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -16,9 +17,11 @@ use tenir_cluster::collect::{Collection, Installed};
 use tenir_cluster::{Ask, Collector, Reader};
 use tenir_oci::registry::{CredentialSource, Probe, ProbeReport};
 use tenir_packs::requirements::{
-    Capacity, HeldBack, Node, Provider, RegistryAccess, ServerVersion, SnapshotStore, StorageClass,
+    BucketAccess, Capacity, HeldBack, Node, RegistryAccess, ServerVersion, StorageClass,
 };
 use tenir_packs::{Finding, Index, Observations, Status, evaluate};
+
+use super::bucket::{Bucket, BucketProbe};
 
 #[derive(Debug, clap::Args)]
 pub struct Preflight {
@@ -41,33 +44,46 @@ pub struct Preflight {
     /// as anyone.
     #[arg(long, value_name = "FILE", requires = "registry")]
     pub registry_auth: Option<PathBuf>,
-    /// The GCS bucket for snapshots, the installer's storage.bucketName.
-    #[arg(long)]
+    /// The S3-compatible endpoint of the bucket for snapshots, such as
+    /// https://fsn1.your-objectstorage.com.
+    #[arg(long, value_name = "URL", requires = "snapshot_bucket")]
+    pub snapshot_endpoint: Option<String>,
+    /// The bucket for snapshots. Preflight asks it for a HEAD signed with
+    /// the keys file, from this machine.
+    #[arg(long, value_name = "NAME", requires_all = ["snapshot_endpoint", "snapshot_keys"])]
     pub snapshot_bucket: Option<String>,
-    /// The snapshot location, the installer's storage.snapshotLocation, such as gs://bucket/.
-    #[arg(long)]
-    pub snapshot_location: Option<String>,
-    /// The Google service account for snapshot transfers, the installer's storage.transferGSAName.
-    #[arg(long)]
-    pub snapshot_transfer_account: Option<String>,
-    /// An S3-compatible endpoint for snapshots, which this release cannot use yet.
-    #[arg(long, conflicts_with_all = ["snapshot_bucket", "snapshot_location", "snapshot_transfer_account"])]
-    pub snapshot_s3: Option<String>,
+    /// The bucket's region, such as fsn1, as the charter's
+    /// snapshotStorage.region names it.
+    #[arg(
+        long,
+        value_name = "REGION",
+        requires = "snapshot_bucket",
+        default_value = "us-east-1"
+    )]
+    pub snapshot_region: String,
+    /// The file of the bucket's keys, as tenir install --snapshot-keys reads
+    /// it: two lines, AWS_ACCESS_KEY_ID=... and AWS_SECRET_ACCESS_KEY=....
+    /// Never printed.
+    #[arg(long, value_name = "FILE", requires = "snapshot_bucket")]
+    pub snapshot_keys: Option<PathBuf>,
     /// Judge observations saved from an earlier run instead of reading the cluster.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["kubeconfig", "context", "registry"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["kubeconfig", "context", "registry", "snapshot_bucket"])]
     pub observations: Option<PathBuf>,
     /// Print the report as JSON.
     #[arg(long)]
     pub json: bool,
 }
 
-/// What preflight read: the cluster's facts and the registry probe's answers.
+/// What preflight read: the cluster's facts, and the registry's and the
+/// snapshot bucket's answers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Observed {
     pub collection: Collection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<ProbeReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<BucketProbe>,
 }
 
 #[derive(Debug, Serialize)]
@@ -125,7 +141,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
             .block_on(observe(args))?,
     };
     let index = super::packs()?;
-    let report = report(&index, observed, snapshot_store(args));
+    let report = report(&index, observed);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -151,16 +167,38 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
         },
         _ => CredentialSource::None,
     };
-    collect(&reader, args.registry.as_deref(), credentials, args.push).await
+    let bucket = match (
+        &args.snapshot_endpoint,
+        &args.snapshot_bucket,
+        &args.snapshot_keys,
+    ) {
+        (Some(endpoint), Some(name), Some(keys)) => Some(Bucket {
+            endpoint: endpoint.clone(),
+            name: name.clone(),
+            region: args.snapshot_region.clone(),
+            keys: keys.clone(),
+        }),
+        _ => None,
+    };
+    collect(
+        &reader,
+        args.registry.as_deref(),
+        credentials,
+        args.push,
+        bucket.as_ref(),
+    )
+    .await
 }
 
-/// What a cluster offers, read through `reader`, and the registry path's
-/// answers when one is given, with the credentials of `credentials`.
+/// What a cluster offers, read through `reader`, the registry path's
+/// answers when one is given, with the credentials of `credentials`, and
+/// the snapshot bucket's when one is named.
 pub(crate) async fn collect(
     reader: &Reader,
     registry: Option<&str>,
     credentials: CredentialSource,
     push: bool,
+    bucket: Option<&Bucket>,
 ) -> anyhow::Result<Observed> {
     let index = super::packs()?;
     let mut ask = Ask::default();
@@ -186,9 +224,14 @@ pub(crate) async fn collect(
         ),
         None => None,
     };
+    let bucket = match bucket {
+        Some(bucket) => Some(super::bucket::probe(bucket).await),
+        None => None,
+    };
     Ok(Observed {
         collection,
         registry,
+        bucket,
     })
 }
 
@@ -203,22 +246,16 @@ pub(crate) struct Judged {
     pub not_met_reasons: Vec<String>,
 }
 
-/// The report of `tenir preflight --json` on what was observed, with no
-/// snapshot storage named, as on kind.
+/// The report of `tenir preflight --json` on what was observed.
 pub(crate) fn report_json(observed: Observed) -> anyhow::Result<String> {
     let index = super::packs()?;
-    Ok(serde_json::to_string_pretty(&report(
-        &index,
-        observed,
-        SnapshotStore::NotSet,
-    ))?)
+    Ok(serde_json::to_string_pretty(&report(&index, observed))?)
 }
 
-/// The judgement of what was observed, with no snapshot storage named, as
-/// on kind.
+/// The judgement of what was observed.
 pub(crate) fn judge(observed: Observed) -> anyhow::Result<Judged> {
     let index = super::packs()?;
-    let report = report(&index, observed, SnapshotStore::NotSet);
+    let report = report(&index, observed);
     Ok(Judged {
         met: report.summary.met,
         not_met: report.summary.not_met,
@@ -232,27 +269,8 @@ pub(crate) fn judge(observed: Observed) -> anyhow::Result<Judged> {
     })
 }
 
-fn snapshot_store(args: &Preflight) -> SnapshotStore {
-    if let Some(endpoint) = &args.snapshot_s3 {
-        return SnapshotStore::S3 {
-            endpoint: endpoint.clone(),
-        };
-    }
-    if args.snapshot_bucket.is_none()
-        && args.snapshot_location.is_none()
-        && args.snapshot_transfer_account.is_none()
-    {
-        return SnapshotStore::NotSet;
-    }
-    SnapshotStore::Gcs {
-        bucket: args.snapshot_bucket.clone(),
-        location: args.snapshot_location.clone(),
-        transfer_account: args.snapshot_transfer_account.clone(),
-    }
-}
-
-fn report(index: &Index, observed: Observed, snapshot_storage: SnapshotStore) -> Report {
-    let observations = observations(&observed, snapshot_storage);
+fn report(index: &Index, observed: Observed) -> Report {
+    let observations = observations(&observed);
     let findings: Vec<Finding> = index
         .packs()
         .flat_map(|pack| evaluate(pack, &observations))
@@ -286,7 +304,7 @@ fn report(index: &Index, observed: Observed, snapshot_storage: SnapshotStore) ->
     }
 }
 
-fn observations(observed: &Observed, snapshot_storage: SnapshotStore) -> Observations {
+fn observations(observed: &Observed) -> Observations {
     let collection = &observed.collection;
     let nodes = collection.nodes.value();
     let api_resources = collection.api_groups.value().and_then(|_| {
@@ -354,14 +372,15 @@ fn observations(observed: &Observed, snapshot_storage: SnapshotStore) -> Observa
                 .collect()
         }),
         capacity,
-        provider: nodes
-            .and_then(|nodes| provider(nodes.iter().filter_map(|n| n.provider_id.as_deref()))),
         registry: observed.registry.as_ref().map(|probe| RegistryAccess {
             registry: probe.repository.clone(),
             anonymous_pull: probe.anonymous_pull_allowed(),
             signed_pull: signed_pull(probe),
         }),
-        snapshot_storage,
+        bucket: observed.bucket.as_ref().map(|probe| BucketAccess {
+            bucket: probe.bucket.clone(),
+            answer: probe.answer(),
+        }),
     }
 }
 
@@ -380,26 +399,6 @@ fn signed_pull(probe: &ProbeReport) -> Option<Result<(), String>> {
             ),
         ) => Some(Err(reason.clone())),
         (_, None) => None,
-    }
-}
-
-/// Kind or GKE when every node says so in its provider ID.
-fn provider<'a>(ids: impl Iterator<Item = &'a str>) -> Option<Provider> {
-    let kinds: BTreeSet<Provider> = ids
-        .map(|id| {
-            if id.starts_with("kind://") {
-                Provider::Kind
-            } else if id.starts_with("gce://") {
-                Provider::Gke
-            } else {
-                Provider::Other
-            }
-        })
-        .collect();
-    match kinds.len() {
-        0 => Some(Provider::Other),
-        1 => kinds.into_iter().next(),
-        _ => Some(Provider::Other),
     }
 }
 

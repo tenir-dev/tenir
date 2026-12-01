@@ -230,6 +230,7 @@ pub async fn make(
         Some(inputs.registry),
         inputs.credentials.clone(),
         false,
+        None,
     )
     .await?;
     let report = preflight::report_json(observed)?;

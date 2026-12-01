@@ -1,0 +1,25 @@
+---
+source: crates/tenir/tests/preflight.rs
+assertion_line: 62
+expression: stdout(&output)
+---
+Requirements
+  met      agent-substrate/kubernetes-version: Kubernetes v1.37.0 is within 1.36 to 1.37. Source: Agent Substrate v1.0.0, README.md, Supported Kubernetes Releases: the latest stable release and the previous minor
+  met      agent-substrate/certificate-apis: certificates.k8s.io serves clustertrustbundles and podcertificaterequests. Source: Agent Substrate v1.0.0, hack/create-kind-cluster.sh: the pod certificate controller depends on ClusterTrustBundle and PodCertificateRequest, not on by default as of Kubernetes 1.36
+  unknown  agent-substrate/trust-bundle-projection: the API does not show feature gates: check that ClusterTrustBundleProjection is on. Source: Agent Substrate v1.0.0, hack/create-kind-cluster.sh: the feature gates it turns on
+  met      agent-substrate/node-architecture: every node is arm64. Source: Agent Substrate v1.0.0: release images for linux/amd64 and linux/arm64. Tenir runs on one node architecture for now
+  met      agent-substrate/kernel: every node's kernel is at least 6.7 (or 6.6.23 in the 6.6 series). Source: Agent Substrate v1.0.0, internal/imagecache/README.md: minimum supported kernel Linux 6.7, or 6.6.23, for overlayfs's lowerdir+ option
+  met      agent-substrate/default-storage-class: standard is the default StorageClass. Source: Agent Substrate v1.0.0, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a ReadWriteOnce volume without a storage class
+  met      agent-substrate/room: 10250m CPU and 5.3 GiB are free, it needs 1810m CPU and 2.6 GiB. Source: Tenir, docs/reference/upstream.md, Resources on one kind node
+  unknown  agent-substrate/snapshot-storage: no bucket is named for snapshots: give an S3-compatible bucket's endpoint, name, region and keys file (--snapshot-endpoint, --snapshot-bucket, --snapshot-region and --snapshot-keys). Source: Agent Substrate v1.0.0, docs/guides/operator-install.md, Settings: storage.*. Tenir, docs/reference/upstream.md, Snapshot storage
+  met      ax/default-storage-class: standard is the default StorageClass. Source: AX [pinned commit], docs/installation.md, Prerequisites: a default StorageClass for PostgreSQL's 10 GiB ReadWriteOnce volume
+  met      ax/registry: localhost:5001/tenir allows pulls without credentials. Source: AX [pinned commit], docs/installation.md, Prerequisites: a registry the cluster can pull from. Tenir, docs/reference/upstream.md, Private images on kind
+  met      ax/node-architecture: every node is arm64. Source: Tenir builds AX's images for linux/amd64 and linux/arm64 (.github/workflows/pack-ax.yml)
+  unknown  worker-pool/memory-pressure: the API does not show whether the nodes' kernels count memory pressure (PSI): check that /proc/pressure/memory exists on each node. Without it, Tenir does not learn that a run was killed for memory. Source: Agent Substrate v1.0.0, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records
+
+GitOps engine: none found
+  No GitOps engine found: the platform build installs Argo CD.
+
+Platform already there: agent-substrate v1.0.0 in ate-system (7 of 7 workloads ready); ax sha256:f5a9f2d3c830… in ax-system (1 of 1 workloads ready)
+
+9 met, 0 not met, 3 unknown.

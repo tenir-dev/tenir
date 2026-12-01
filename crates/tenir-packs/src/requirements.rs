@@ -25,11 +25,10 @@ pub struct Observations {
     pub storage_classes: Option<Vec<StorageClass>>,
     /// The nodes' allocatable CPU and memory, and what pods already request.
     pub capacity: Option<Capacity>,
-    pub provider: Option<Provider>,
     /// The registry probe's result for the charter's registry.
     pub registry: Option<RegistryAccess>,
-    /// Where the installer's settings say snapshots go.
-    pub snapshot_storage: SnapshotStore,
+    /// The snapshot bucket probe's result. `None` when no bucket is named.
+    pub bucket: Option<BucketAccess>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,13 +102,6 @@ impl std::fmt::Display for HeldBack {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Provider {
-    Kind,
-    Gke,
-    Other,
-}
-
 #[derive(Debug, Clone)]
 pub struct RegistryAccess {
     pub registry: String,
@@ -120,19 +112,14 @@ pub struct RegistryAccess {
     pub signed_pull: Option<Result<(), String>>,
 }
 
-/// Where the installer's settings put snapshots.
-#[derive(Debug, Clone, Default)]
-pub enum SnapshotStore {
-    #[default]
-    NotSet,
-    /// GCS, with whichever of the installer's three storage settings are given.
-    Gcs {
-        bucket: Option<String>,
-        location: Option<String>,
-        transfer_account: Option<String>,
-    },
-    /// An S3-compatible store.
-    S3 { endpoint: String },
+/// What the S3-compatible bucket named for snapshots answered.
+#[derive(Debug, Clone)]
+pub struct BucketAccess {
+    /// The bucket, as `<endpoint>/<bucket>`.
+    pub bucket: String,
+    /// `Ok` when the bucket answered a request signed with the keys given,
+    /// else why not.
+    pub answer: Result<(), String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -474,54 +461,25 @@ fn registry(observed: &Observations) -> (Status, String) {
 }
 
 fn snapshot_storage(observed: &Observations) -> (Status, String) {
-    match observed.provider {
-        None => return (Status::Unknown, format!("the cluster's provider {UNREAD}")),
-        Some(Provider::Kind) => {
-            return (
-                Status::Met,
-                "on kind the installer brings RustFS".to_owned(),
-            );
-        }
-        Some(_) => {}
-    }
-    match &observed.snapshot_storage {
-        SnapshotStore::NotSet => (
-            Status::NotMet,
-            "no snapshot storage is set: give the installer's three GCS storage settings"
+    match &observed.bucket {
+        None => (
+            Status::Unknown,
+            "no bucket is named for snapshots: give an S3-compatible bucket's endpoint, name, \
+             region and keys file (--snapshot-endpoint, --snapshot-bucket, --snapshot-region and \
+             --snapshot-keys)"
                 .to_owned(),
         ),
-        SnapshotStore::Gcs {
+        Some(BucketAccess {
             bucket,
-            location,
-            transfer_account,
-        } => {
-            let missing: Vec<&str> = [
-                ("storage.bucketName", bucket),
-                ("storage.snapshotLocation", location),
-                ("storage.transferGSAName", transfer_account),
-            ]
-            .into_iter()
-            .filter(|(_, value)| value.as_deref().is_none_or(|v| v.trim().is_empty()))
-            .map(|(setting, _)| setting)
-            .collect();
-            if missing.is_empty() {
-                (
-                    Status::Met,
-                    "GCS, with the installer's three storage settings".to_owned(),
-                )
-            } else {
-                (
-                    Status::NotMet,
-                    format!("GCS without {}", missing.join(" or ")),
-                )
-            }
-        }
-        SnapshotStore::S3 { endpoint } => (
-            Status::NotMet,
-            format!(
-                "{endpoint} is S3-compatible, which needs a patch to the installer image that this release does not have"
-            ),
+            answer: Ok(()),
+        }) => (
+            Status::Met,
+            format!("{bucket} answers a request signed with the keys given"),
         ),
+        Some(BucketAccess {
+            bucket,
+            answer: Err(why),
+        }) => (Status::NotMet, format!("{bucket} {why}")),
     }
 }
 
@@ -586,8 +544,8 @@ mod tests {
     }
 
     #[test]
-    fn server_version_takes_a_provider_suffix() {
-        let parsed = ServerVersion::parse("1", "36+", "v1.36.4-gke.1").expect("parsed");
+    fn server_version_takes_a_vendor_suffix() {
+        let parsed = ServerVersion::parse("1", "36+", "v1.36.4-vendor.1").expect("parsed");
         assert_eq!((parsed.major, parsed.minor), (1, 36));
         assert!(ServerVersion::parse("1", "x", "").is_none());
     }
@@ -722,10 +680,10 @@ mod tests {
             )
         );
         assert_eq!(
-            status(check(), &with(&["5.15.0-1050-gke"])),
+            status(check(), &with(&["5.15.0-1050-vendor"])),
             (
                 Status::Unknown,
-                "vendor kernel older than 6.7 (or 6.6.23 in the 6.6 series) on n0 (5.15.0-1050-gke): it may carry the backport, which the API does not show"
+                "vendor kernel older than 6.7 (or 6.6.23 in the 6.6 series) on n0 (5.15.0-1050-vendor): it may carry the backport, which the API does not show"
                     .to_owned()
             )
         );
@@ -865,14 +823,13 @@ mod tests {
     }
 
     #[test]
-    fn registry_anonymous_signed_refused_and_unprobed_on_any_provider() {
+    fn registry_anonymous_signed_refused_and_unprobed() {
         let with = |anonymous_pull: bool, signed_pull: Option<Result<(), String>>| Observations {
             registry: Some(RegistryAccess {
                 registry: "ghcr.io/acme".to_owned(),
                 anonymous_pull,
                 signed_pull,
             }),
-            provider: Some(Provider::Kind),
             ..Observations::default()
         };
         assert_eq!(status(Check::Registry, &with(true, None)).0, Status::Met);
@@ -894,13 +851,6 @@ mod tests {
             status(Check::Registry, &with(false, None)).0,
             Status::Unknown
         );
-        // The provider changes nothing.
-        let mut other = with(false, None);
-        other.provider = Some(Provider::Other);
-        assert_eq!(
-            status(Check::Registry, &other),
-            status(Check::Registry, &with(false, None))
-        );
         assert_eq!(
             status(Check::Registry, &Observations::default()).0,
             Status::Unknown
@@ -908,61 +858,34 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_storage_kind_gcs_s3_and_unset() {
-        let on = |provider: Provider, store: SnapshotStore| Observations {
-            provider: Some(provider),
-            snapshot_storage: store,
+    fn snapshot_storage_answered_refused_and_unnamed() {
+        let with = |answer: Result<(), String>| Observations {
+            bucket: Some(BucketAccess {
+                bucket: "https://s3.example.net/snapshots".to_owned(),
+                answer,
+            }),
             ..Observations::default()
         };
-        let gcs = |bucket: Option<&str>| SnapshotStore::Gcs {
-            bucket: bucket.map(str::to_owned),
-            location: Some("gs://snapshots/".to_owned()),
-            transfer_account: Some("transfer@project.iam".to_owned()),
-        };
         assert_eq!(
-            status(
-                Check::SnapshotStorage,
-                &on(Provider::Kind, SnapshotStore::NotSet)
+            status(Check::SnapshotStorage, &with(Ok(()))),
+            (
+                Status::Met,
+                "https://s3.example.net/snapshots answers a request signed with the keys given"
+                    .to_owned()
             )
-            .0,
-            Status::Met
         );
         assert_eq!(
             status(
                 Check::SnapshotStorage,
-                &on(Provider::Gke, gcs(Some("snapshots")))
+                &with(Err("refused the keys given (HTTP 403)".to_owned()))
+            ),
+            (
+                Status::NotMet,
+                "https://s3.example.net/snapshots refused the keys given (HTTP 403)".to_owned()
             )
-            .0,
-            Status::Met
         );
-        assert_eq!(
-            status(Check::SnapshotStorage, &on(Provider::Gke, gcs(None))),
-            (Status::NotMet, "GCS without storage.bucketName".to_owned())
-        );
-        assert_eq!(
-            status(
-                Check::SnapshotStorage,
-                &on(
-                    Provider::Other,
-                    SnapshotStore::S3 {
-                        endpoint: "https://s3.example.net".to_owned()
-                    }
-                )
-            )
-            .0,
-            Status::NotMet
-        );
-        assert_eq!(
-            status(
-                Check::SnapshotStorage,
-                &on(Provider::Gke, SnapshotStore::NotSet)
-            )
-            .0,
-            Status::NotMet
-        );
-        assert_eq!(
-            status(Check::SnapshotStorage, &Observations::default()).0,
-            Status::Unknown
-        );
+        let (unnamed, why) = status(Check::SnapshotStorage, &Observations::default());
+        assert_eq!(unnamed, Status::Unknown);
+        assert!(why.contains("--snapshot-bucket"), "{why}");
     }
 }
