@@ -30,7 +30,19 @@ How a release of Tenir is made, and what it carries. Releases are made by the re
 
 A tag whose release failed is never moved. That version is skipped, and the next patch release replaces it, with notes that say so.
 
-A manual run of the release workflow builds everything and publishes nothing, which is how a change to the workflow itself is tried. With candidate set, it builds the macOS binary too, and keeps the files the release would publish, as the artifact `candidate`, and its image, as the OCI layout `image`.
+A manual run of the release workflow builds everything and publishes nothing, which is how a change to the workflow itself is tried. With candidate set, it builds the macOS binary too, and keeps the files the release would publish, as the artifact `candidate`, and its image, as the OCI layout `image`, for 7 days. A tagged release keeps its image as the OCI layout `image` too, for 90 days, the longest GitHub allows.
+
+## Tenir's images as files
+
+Tenir's images, its own and those its packs build, are private packages on `ghcr.io/tenir-dev` for now, so a registry of your own gets them from files. The workflow `.github/workflows/release-images.yml`, started by hand, exports one artifact, `tenir-images-<version>`, that holds Tenir's own image of a release and every image the packs pin at the commit it runs on, each an OCI layout in a folder of its own with a `REFERENCE` file that names it; it is kept for 90 days. Start it on the release's tag, or on `main` for main's pins, with the version whose image it takes; it defaults to the workspace's version:
+
+```bash
+gh workflow run release-images.yml --repo tenir-dev/tenir --ref v0.7.0 -f release=0.7.0
+gh run download --repo tenir-dev/tenir --name tenir-images-0.7.0 --dir tenir-images
+tenir copy-images --to registry.example.com/acme --registry-config push.json --from-layouts tenir-images
+```
+
+`gh run download` needs read access to `tenir-dev/tenir`. `tenir onboard --images-from tenir-images` copies from the same folder in its step `images`. Every manifest and blob is checked against its digest as it is read.
 
 ## The acceptance run
 

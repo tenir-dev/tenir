@@ -4,7 +4,11 @@
 //! The step `images`: every image this release runs, copied into the
 //! cluster's registry by digest, Tenir's own first, so that the cluster
 //! pulls only from the registry its owners chose. An image there already is
-//! left alone, so a run again copies only what is missing.
+//! left alone, so a run again copies only what is missing. With
+//! `--images-from`, the images come from OCI image layouts on disk, for a
+//! machine that cannot read the registries that hold them.
+
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tenir_oci::copy::JOBS;
@@ -31,6 +35,9 @@ pub struct Inputs<'a> {
     /// What every registry is read and the person's pushed with: the
     /// Docker configuration of `--registry-auth`, read as a file alone.
     pub credentials: &'a CredentialSource,
+    /// A folder of OCI image layouts the images are read from, when the
+    /// person gave one: those it does not hold come from their registries.
+    pub layouts: Option<&'a Path>,
     /// Says how each image ended, as it ends.
     pub say: &'a dyn Fn(&str),
 }
@@ -50,12 +57,14 @@ pub enum Ended {
 pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
     let registry = RegistryPath::parse(inputs.registry)
         .map_err(|e| anyhow::anyhow!("the cluster's registry: {e}"))?;
+    let layouts = inputs.layouts.map(copy_images::open_layouts).transpose()?;
     let report = copy_images::copy_release(
         &registry,
         inputs.repository,
         inputs.credentials,
         &[],
         JOBS,
+        layouts.as_ref(),
         |outcome| (inputs.say)(&said(&outcome)),
     )
     .await?;
@@ -124,9 +133,18 @@ pub fn ended(report: &Report) -> anyhow::Result<Ended> {
         .map(|f| f.error.as_str())
         .collect();
     let failed = report.failed.len();
+    let files = if report
+        .failed
+        .iter()
+        .any(|f| copy_images::tenir_s_own(&f.image))
+    {
+        format!(" {}.", copy_images::layouts_hint("--images-from"))
+    } else {
+        String::new()
+    };
     if others.is_empty() {
         return Ok(Ended::Waits(format!(
-            "{failed} of {all} images were refused without your credentials for their registry: {}, then run tenir onboard again. Tenir reads that file alone, never a credential helper or the keychain. The {copied} in the registry already are left alone.",
+            "{failed} of {all} images were refused without your credentials for their registry: {}, then run tenir onboard again. Tenir reads that file alone, never a credential helper or the keychain. The {copied} in the registry already are left alone.{files}",
             sign_in.join("; ")
         )));
     }
@@ -209,9 +227,10 @@ mod tests {
         };
         assert_eq!(
             ended(&report).expect("waits"),
-            Ended::Waits(
-                "2 of 3 images were refused without your credentials for their registry: give ghcr.io's credentials in the Docker configuration that --registry-auth names, then run tenir onboard again. Tenir reads that file alone, never a credential helper or the keychain. The 1 in the registry already are left alone.".to_owned()
-            )
+            Ended::Waits(format!(
+                "2 of 3 images were refused without your credentials for their registry: give ghcr.io's credentials in the Docker configuration that --registry-auth names, then run tenir onboard again. Tenir reads that file alone, never a credential helper or the keychain. The 1 in the registry already are left alone. Tenir's own images can be read as files instead: download the release's images, `gh run download --repo tenir-dev/tenir --name tenir-images-{v} --dir tenir-images`, and give that folder to --images-from.",
+                v = env!("CARGO_PKG_VERSION")
+            ))
         );
     }
 

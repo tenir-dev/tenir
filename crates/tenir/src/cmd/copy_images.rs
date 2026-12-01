@@ -9,14 +9,20 @@
 //! under that tag too, the release's: the keeper reads newer releases from
 //! the tags of the repository its image comes from, and a repository that
 //! holds an image by digest alone has none.
+//!
+//! With `--from-layouts`, the images come from OCI image layouts on disk
+//! instead, as the release workflows export them, for a machine that
+//! cannot read the registries that hold them; an image the layouts do not
+//! hold is still read from its registry.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde::Serialize;
 use tenir_oci::copy::{self, Copied, CopyError, ImageCopy};
+use tenir_oci::layout::Layouts;
 use tenir_oci::registry::{Access, CredentialSource};
 use tenir_oci::wrap::Endpoint;
 use tenir_packs::{Index, mirror};
@@ -49,6 +55,13 @@ pub struct CopyImages {
     /// credential helper is refused, and no helper or keychain is asked.
     #[arg(long, value_name = "FILE")]
     pub registry_config: Option<PathBuf>,
+    /// A folder of OCI image layouts to read the images from instead of
+    /// their registries: one layout, or a folder of them, each image named
+    /// by its reference annotation or found by its digest, as the release's
+    /// image export holds them (docs/contributing/releasing.md). An image
+    /// the layouts do not hold is read from its registry.
+    #[arg(long, value_name = "DIR")]
+    pub from_layouts: Option<PathBuf>,
     /// Reach a registry elsewhere than at its name, such as
     /// localhost:5001=http://kind-registry:5000 from inside kind.
     #[arg(long, value_name = "REGISTRY=URL")]
@@ -133,6 +146,33 @@ fn tag_of(wanted: &mirror::Copy, tenir: Option<&str>) -> Option<String> {
     ImageRef::parse(&wanted.to).ok()?.tag().map(str::to_owned)
 }
 
+/// The repository of Tenir's own images, which is private for now.
+const TENIR_IMAGES: &str = "ghcr.io/tenir-dev/";
+
+/// Whether an image that failed is one of Tenir's own, which a person
+/// without access to tenir-dev's packages cannot read.
+pub fn tenir_s_own(image: &str) -> bool {
+    image.starts_with(TENIR_IMAGES)
+}
+
+/// Where a person gets Tenir's images as files, for `flag`.
+pub fn layouts_hint(flag: &str) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!(
+        "Tenir's own images can be read as files instead: download the release's images, `gh run download --repo tenir-dev/tenir --name tenir-images-{version} --dir tenir-images`, and give that folder to {flag}"
+    )
+}
+
+/// The image to copy from a layout: `wanted`, pinned to the digest the
+/// layout holds it under.
+fn pinned_to(wanted: &str, digest: &str) -> String {
+    if wanted.contains('@') {
+        wanted.to_owned()
+    } else {
+        format!("{wanted}@{digest}")
+    }
+}
+
 /// A size in bytes, for a person.
 fn size(bytes: u64) -> String {
     let megabytes = bytes as f64 / 1_000_000.0;
@@ -143,13 +183,15 @@ fn size(bytes: u64) -> String {
 /// from `repository` under this release's tag, such as
 /// [`mirror::TENIR_REPOSITORY`], then each image the packs pin. It uses the
 /// credentials `credentials` gives for each registry, and tells `each` how
-/// each image ended. An image that fails does not stop the others.
+/// each image ended. An image that fails does not stop the others. An image
+/// that `layouts` holds is read from there, not from its registry.
 pub async fn copy_release(
     registry: &RegistryPath,
     repository: &str,
     credentials: &CredentialSource,
     endpoints: &[Endpoint],
     jobs: usize,
+    layouts: Option<&Layouts>,
     mut each: impl FnMut(Outcome<'_>),
 ) -> anyhow::Result<Report> {
     let packs = super::packs()?;
@@ -159,16 +201,24 @@ pub async fn copy_release(
         let started = Instant::now();
         let tag = tag_of(&wanted, tenir.as_deref());
         let done = async {
-            let image = copy::pin(&wanted.from, credentials, endpoints).await?;
-            copy::copy(&ImageCopy {
+            let to = target_repository(&wanted.to)?;
+            let found = layouts.and_then(|l| l.find(&wanted.from));
+            let image = match found {
+                Some(found) => pinned_to(&wanted.from, &found.digest),
+                None => copy::pin(&wanted.from, credentials, endpoints).await?,
+            };
+            let copy = ImageCopy {
                 image: &image,
-                to: &target_repository(&wanted.to)?,
+                to: &to,
                 tag: tag.as_deref(),
                 credentials,
                 endpoints,
                 jobs,
-            })
-            .await
+            };
+            match found {
+                Some(found) => copy::copy_from_layout(&copy, &found.layout).await,
+                None => copy::copy(&copy).await,
+            }
         }
         .await;
         match done {
@@ -204,6 +254,11 @@ pub async fn copy_release(
     Ok(report)
 }
 
+/// The images of the layouts in `dir`.
+pub fn open_layouts(dir: &Path) -> anyhow::Result<Layouts> {
+    Layouts::open(dir).with_context(|| format!("reading the image layouts in {}", dir.display()))
+}
+
 /// Exits with 0 when every image is in the registry, and 1 when any could
 /// not be copied.
 pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
@@ -224,6 +279,7 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    let layouts = args.from_layouts.as_deref().map(open_layouts).transpose()?;
     let credentials = args
         .registry_config
         .clone()
@@ -238,6 +294,7 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
         &credentials,
         &args.endpoint,
         args.jobs,
+        layouts.as_ref(),
         |outcome| {
             if args.json {
                 return;
@@ -282,6 +339,9 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
                 "{host} refused images without your credentials for it: give them in the Docker configuration that --registry-config names, as \"auths\": {{\"{host}\": {{\"auth\": \"<base64 of user:token>\"}}}}, then run this again. What is copied already is left alone."
             );
         }
+        if report.failed.iter().any(|f| tenir_s_own(&f.image)) && args.from_layouts.is_none() {
+            println!("{}.", layouts_hint("--from-layouts"));
+        }
     }
     Ok(if report.failed.is_empty() {
         ExitCode::SUCCESS
@@ -292,7 +352,7 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::{host, release, tag_of};
+    use super::{host, pinned_to, release, tag_of};
     use tenir_packs::mirror;
     use tenir_record::values::RegistryPath;
 
@@ -321,6 +381,21 @@ mod tests {
                 .iter()
                 .any(|w| Some(w.from.as_str()) == tenir.as_deref()),
             "Tenir's own image is among the copies"
+        );
+    }
+
+    #[test]
+    fn an_image_from_a_layout_goes_by_the_digest_the_layout_holds() {
+        assert_eq!(
+            pinned_to("ghcr.io/tenir-dev/tenir:0.7.0", "sha256:1"),
+            "ghcr.io/tenir-dev/tenir:0.7.0@sha256:1"
+        );
+        assert_eq!(
+            pinned_to(
+                "ghcr.io/tenir-dev/tenir-packs/ax-server:1@sha256:2",
+                "sha256:2"
+            ),
+            "ghcr.io/tenir-dev/tenir-packs/ax-server:1@sha256:2"
         );
     }
 

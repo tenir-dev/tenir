@@ -18,8 +18,16 @@
 //! holds a few chunks, not the image. A read that the source registry
 //! throttles, as public registries do to anonymous clients, is made again
 //! after a wait.
+//!
+//! The image may come from an OCI image layout on disk instead of a
+//! registry, as where no registry that holds it can be read: the same
+//! digests are pushed, and every manifest and blob read from the files is
+//! checked against its digest; a blob that is not its digest is never
+//! committed.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{Stream, StreamExt, TryStreamExt};
@@ -28,7 +36,10 @@ use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference, RegistryOperation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncReadExt as _;
 
+use crate::layout;
 use crate::registry::{self, Access, CredentialSource};
 use crate::wrap::{self, Endpoint};
 
@@ -254,6 +265,56 @@ impl Manifest {
     }
 }
 
+/// Where the image is read from.
+enum Source {
+    Registry {
+        client: Client,
+        auth: RegistryAuth,
+        at: Reference,
+    },
+    /// An OCI image layout: the folder of its `index.json`.
+    Layout(PathBuf),
+}
+
+/// Reads the manifest `digest` from `source`, and checks that its bytes are
+/// that digest.
+async fn read_source(source: &Source, digest: &str, image: &str) -> Result<Manifest, CopyError> {
+    let dir = match source {
+        Source::Registry { client, auth, at } => {
+            return read(client, auth, at, digest, image).await;
+        }
+        Source::Layout(dir) => dir,
+    };
+    let path = layout::blob_path(dir, digest)
+        .ok_or_else(|| malformed(image, format!("{digest} is not a SHA-256 digest")))?;
+    let bytes = tokio::fs::read(&path).await.map_err(|e| {
+        malformed(
+            image,
+            format!("the layout {} has no manifest {digest}: {e}", dir.display()),
+        )
+    })?;
+    checked(bytes::Bytes::from(bytes), digest, image)
+}
+
+/// `bytes` as the manifest `digest`, once they are found to be it.
+fn checked(bytes: bytes::Bytes, digest: &str, image: &str) -> Result<Manifest, CopyError> {
+    let found = wrap::sha256(&bytes);
+    if found != digest {
+        return Err(CopyError::Digest {
+            reference: image.to_owned(),
+            wanted: digest.to_owned(),
+            found,
+        });
+    }
+    let document = serde_json::from_slice(&bytes)
+        .map_err(|e| malformed(image, format!("manifest {digest} is not JSON: {e}")))?;
+    Ok(Manifest {
+        digest: digest.to_owned(),
+        bytes,
+        document,
+    })
+}
+
 /// Reads the manifest `digest` of `at`, and checks that its bytes are that
 /// digest.
 async fn read(
@@ -281,25 +342,22 @@ async fn read(
                 access: registry::access(&error),
             },
         })?;
-    let found = wrap::sha256(&bytes);
-    if found != digest {
-        return Err(CopyError::Digest {
-            reference: image.to_owned(),
-            wanted: digest.to_owned(),
-            found,
-        });
-    }
-    let document = serde_json::from_slice(&bytes)
-        .map_err(|e| malformed(image, format!("manifest {digest} is not JSON: {e}")))?;
-    Ok(Manifest {
-        digest: digest.to_owned(),
-        bytes,
-        document,
-    })
+    checked(bytes, digest, image)
 }
 
 /// Copies `copy.image`, which must name a digest, to `copy.to`.
 pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
+    copy_from(copy, None).await
+}
+
+/// Copies `copy.image`, which must name a digest, to `copy.to`, reading it
+/// from the OCI image layout `layout`, the folder of its `index.json`,
+/// instead of its registry: no registry but `copy.to`'s is reached.
+pub async fn copy_from_layout(copy: &ImageCopy<'_>, layout: &Path) -> Result<Copied, CopyError> {
+    copy_from(copy, Some(layout)).await
+}
+
+async fn copy_from(copy: &ImageCopy<'_>, layout: Option<&Path>) -> Result<Copied, CopyError> {
     let image = copy.image;
     let name = parse(image)?;
     let digest = name
@@ -310,7 +368,13 @@ pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
         })?;
     let target_text = format!("{}@{digest}", copy.to.trim_end_matches('/'));
     let target_name = parse(&target_text)?;
-    let (source_client, source_auth, source) = open(&name, copy.credentials, copy.endpoints)?;
+    let source = match layout {
+        Some(dir) => Source::Layout(dir.to_path_buf()),
+        None => {
+            let (client, auth, at) = open(&name, copy.credentials, copy.endpoints)?;
+            Source::Registry { client, auth, at }
+        }
+    };
     let (target_client, target_auth, target) =
         open(&target_name, copy.credentials, copy.endpoints)?;
     let unwritable = |error: OciDistributionError| CopyError::Unwritable {
@@ -352,7 +416,7 @@ pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
     }
 
     // Every manifest is read, and checked, before anything is written.
-    let top = read(&source_client, &source_auth, &source, &digest, image).await?;
+    let top = read_source(&source, &digest, image).await?;
     let mut entries: Vec<(Manifest, Option<String>)> = Vec::new();
     if top.is_index() {
         let listed = top
@@ -378,7 +442,7 @@ pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
                     entry: entry.to_owned(),
                 });
             }
-            let manifest = read(&source_client, &source_auth, &source, entry, image).await?;
+            let manifest = read_source(&source, entry, image).await?;
             if manifest.is_index() {
                 return Err(CopyError::Nested {
                     reference: image.to_owned(),
@@ -407,7 +471,7 @@ pub async fn copy(copy: &ImageCopy<'_>) -> Result<Copied, CopyError> {
     let (count, bytes) = futures::stream::iter(blobs.iter().map(|(blob, size)| {
         copy_blob(
             Ends {
-                source: (&source_client, &source),
+                source: &source,
                 target: (&target_client, &target),
                 image,
                 target_text: &target_text,
@@ -504,7 +568,7 @@ async fn tag_names(
 /// The two registries of one copy.
 #[derive(Clone, Copy)]
 struct Ends<'a> {
-    source: (&'a Client, &'a Reference),
+    source: &'a Source,
     target: (&'a Client, &'a Reference),
     image: &'a str,
     target_text: &'a str,
@@ -513,7 +577,6 @@ struct Ends<'a> {
 /// Streams one blob across, unless it is there already. Gives its size when
 /// it was copied.
 async fn copy_blob(ends: Ends<'_>, digest: &str, size: u64) -> Result<Option<u64>, CopyError> {
-    let (source_client, source) = ends.source;
     let (target_client, target) = ends.target;
     let unwritable = |error: OciDistributionError| CopyError::Unwritable {
         reference: ends.target_text.to_owned(),
@@ -526,6 +589,10 @@ async fn copy_blob(ends: Ends<'_>, digest: &str, size: u64) -> Result<Option<u64
     {
         return Ok(None);
     }
+    let (source_client, source) = match ends.source {
+        Source::Registry { client, at, .. } => (client, at),
+        Source::Layout(dir) => return copy_file(ends, dir, digest, size).await,
+    };
     let stream = patiently(|| source_client.pull_blob_stream(source, digest))
         .await
         .map_err(|error| CopyError::Unreadable {
@@ -537,6 +604,102 @@ async fn copy_blob(ends: Ends<'_>, digest: &str, size: u64) -> Result<Option<u64
         .await
         .map_err(unwritable)?;
     Ok(Some(size))
+}
+
+/// Streams one blob from the layout `dir` to the target, checking it
+/// against its digest as it goes: a blob that is not its digest ends its
+/// upload before the registry commits it.
+async fn copy_file(
+    ends: Ends<'_>,
+    dir: &Path,
+    digest: &str,
+    size: u64,
+) -> Result<Option<u64>, CopyError> {
+    let (target_client, target) = ends.target;
+    let image = ends.image;
+    let path = layout::blob_path(dir, digest)
+        .ok_or_else(|| malformed(image, format!("{digest} is not a SHA-256 digest")))?;
+    let missing = |e: std::io::Error| {
+        malformed(
+            image,
+            format!("the layout {} has no blob {digest}: {e}", dir.display()),
+        )
+    };
+    let file = tokio::fs::File::open(&path).await.map_err(missing)?;
+    let length = file.metadata().await.map_err(missing)?.len();
+    if length != size {
+        return Err(malformed(
+            image,
+            format!(
+                "blob {digest} is {length} bytes in the layout, where its manifest says {size}"
+            ),
+        ));
+    }
+    let found = Arc::new(Mutex::new(None));
+    let stream = file_stream(file, digest.to_owned(), Arc::clone(&found));
+    match target_client
+        .push_blob_stream(target, chunks(stream, CHUNK), digest, Some(size))
+        .await
+    {
+        Ok(_) => Ok(Some(size)),
+        Err(error) => match found.lock().ok().and_then(|mut f| f.take()) {
+            Some(found) => Err(CopyError::Digest {
+                reference: image.to_owned(),
+                wanted: digest.to_owned(),
+                found,
+            }),
+            None => Err(CopyError::Unwritable {
+                reference: ends.target_text.to_owned(),
+                access: registry::access(&error),
+            }),
+        },
+    }
+}
+
+/// `file` read in pieces, hashed as it goes. At its end, when its bytes are
+/// not `digest`, the digest they are goes in `found` and the stream ends
+/// with an error instead.
+fn file_stream(
+    file: tokio::fs::File,
+    digest: String,
+    found: Arc<Mutex<Option<String>>>,
+) -> impl Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + Unpin + 'static {
+    Box::pin(futures::stream::unfold(
+        Some((file, Sha256::new())),
+        move |state| {
+            let digest = digest.clone();
+            let found = Arc::clone(&found);
+            async move {
+                let (mut file, mut hasher) = state?;
+                let mut buffer = bytes::BytesMut::with_capacity(CHUNK);
+                match file.read_buf(&mut buffer).await {
+                    Ok(0) => {
+                        let hex: String = hasher
+                            .finalize()
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        let actual = format!("sha256:{hex}");
+                        if actual == digest {
+                            return None;
+                        }
+                        let error = std::io::Error::other(format!(
+                            "the blob's bytes are {actual}, not {digest}"
+                        ));
+                        if let Ok(mut slot) = found.lock() {
+                            *slot = Some(actual);
+                        }
+                        Some((Err(error), None))
+                    }
+                    Ok(_) => {
+                        hasher.update(&buffer);
+                        Some((Ok(buffer.freeze()), Some((file, hasher))))
+                    }
+                    Err(error) => Some((Err(error), None)),
+                }
+            }
+        },
+    ))
 }
 
 /// `stream` cut and joined into pieces of `size` bytes, the last one

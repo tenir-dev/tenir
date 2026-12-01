@@ -145,6 +145,13 @@ pub struct Options {
         value_name = "REPOSITORY"
     )]
     pub image_repository: Option<String>,
+    /// A folder of OCI image layouts that the step `images` reads Tenir's
+    /// images from instead of their registry, for a machine that cannot
+    /// read it: the release's image export, which `gh run download` gives
+    /// (docs/contributing/releasing.md). Images it does not hold are read
+    /// from their registries.
+    #[arg(long, global = true, value_name = "DIR")]
+    pub images_from: Option<PathBuf>,
     /// Agree beforehand to what onboarding asks before its first change on
     /// each side: installing Tenir on the cluster, and taking it off with
     /// `down`; creating the record repository on GitHub, and its gate. It
@@ -241,6 +248,8 @@ struct Resolved {
     registry_auth: credentials::Files,
     /// Where Tenir's own image comes from: given, kept, or tenir-dev's.
     image_repository: String,
+    /// The image layouts given for this run.
+    images_from: Option<PathBuf>,
 }
 
 /// A repository of Tenir's image, as `--image-repository` takes it: the
@@ -364,6 +373,7 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .map(str::to_owned)
             .or(kept.image_repository)
             .unwrap_or_else(|| mirror::TENIR_REPOSITORY.to_owned()),
+        images_from: options.images_from.as_ref().map(whole),
         state,
     })
 }
@@ -612,6 +622,7 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
         registry: resolved.registry.clone(),
         registry_auth: resolved.registry_auth.clone(),
         image_repository: resolved.image_repository.clone(),
+        images_from: resolved.images_from.clone(),
     }
 }
 
