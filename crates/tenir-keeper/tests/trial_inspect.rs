@@ -19,10 +19,11 @@ use tenir_cluster::{Reader, Scope, Writer};
 use tenir_githost::{ChangeRef, Revision};
 use tenir_keeper::declare::Declaration;
 use tenir_keeper::trial::{ClusterTrials, Progress, TrialSettings, Trials};
+use tenir_oci::registry::CredentialSource;
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::Workload;
 use tenir_record::{Name, Snapshot};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// A registry name that no resolver knows, so that only its endpoint reaches it.
@@ -65,7 +66,27 @@ async fn cluster() -> MockServer {
 /// A registry with one image for linux/arm64 under `acme/notes-agent:1.0`,
 /// and the image's manifest digest.
 async fn registry() -> (MockServer, String) {
+    registry_signed(None).await
+}
+
+/// The same registry, answering only requests signed with `auth`, an
+/// `Authorization` header, when it is given.
+async fn registry_signed(auth: Option<&str>) -> (MockServer, String) {
     let server = MockServer::start().await;
+    let signed = |builder: wiremock::MockBuilder| match auth {
+        Some(auth) => builder.and(header("authorization", auth)),
+        None => builder,
+    };
+    if auth.is_some() {
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("WWW-Authenticate", r#"Basic realm="stand-in""#),
+            )
+            .with_priority(10)
+            .mount(&server)
+            .await;
+    }
     let config = serde_json::to_vec(&json!({
         "architecture": "arm64",
         "os": "linux",
@@ -85,31 +106,31 @@ async fn registry() -> (MockServer, String) {
     }))
     .unwrap();
     let manifest_digest = digest(&manifest);
-    Mock::given(method("GET"))
-        .and(path("/v2/"))
+    signed(Mock::given(method("GET")).and(path("/v2/")))
         .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;
     for reference in ["1.0", manifest_digest.as_str()] {
-        Mock::given(method("GET"))
-            .and(path(format!("/v2/acme/notes-agent/manifests/{reference}")))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
-                    .insert_header("docker-content-digest", manifest_digest.as_str())
-                    .set_body_bytes(manifest.clone()),
-            )
-            .mount(&server)
-            .await;
-    }
-    Mock::given(method("GET"))
-        .and(path(format!(
-            "/v2/acme/notes-agent/blobs/{}",
-            digest(&config)
-        )))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(config))
+        signed(
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/acme/notes-agent/manifests/{reference}"))),
+        )
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                .insert_header("docker-content-digest", manifest_digest.as_str())
+                .set_body_bytes(manifest.clone()),
+        )
         .mount(&server)
         .await;
+    }
+    signed(Mock::given(method("GET")).and(path(format!(
+        "/v2/acme/notes-agent/blobs/{}",
+        digest(&config)
+    ))))
+    .respond_with(ResponseTemplate::new(200).set_body_bytes(config))
+    .mount(&server)
+    .await;
     (server, manifest_digest)
 }
 
@@ -183,6 +204,15 @@ fn declaration() -> Declaration {
 /// The keeper's progress on the declaration, with its own endpoints and its
 /// Jobs', each mapping the registry to `keeper` or `jobs` when set.
 async fn advance(keeper: Option<&MockServer>, jobs: Option<&MockServer>) -> Progress {
+    advance_reading(keeper, jobs, CredentialSource::None).await
+}
+
+/// The same, the keeper reading the registry with `read`.
+async fn advance_reading(
+    keeper: Option<&MockServer>,
+    jobs: Option<&MockServer>,
+    read: CredentialSource,
+) -> Progress {
     let cluster = cluster().await;
     let dir = TempDir::new().unwrap();
     let kubeconfig = kubeconfig(&dir, &cluster);
@@ -197,6 +227,7 @@ async fn advance(keeper: Option<&MockServer>, jobs: Option<&MockServer>) -> Prog
     let mut settings = TrialSettings::new("ghcr.io/tenir-dev/tenir:test", "http://ax.invalid");
     settings.endpoints = keeper.map(at).unwrap_or_default();
     settings.job_endpoints = jobs.map(at).unwrap_or_default();
+    settings.registry_read = read;
     let trials = ClusterTrials {
         reader,
         writer,
@@ -271,4 +302,40 @@ async fn the_keeper_does_not_inspect_at_its_jobs_endpoint() {
         jobs.received_requests().await.is_some_and(|r| r.is_empty()),
         "the keeper read at its Jobs' endpoint"
     );
+}
+
+/// A private registry: the keeper reads the declared image with the pull
+/// credentials of the Secret tenir-registry-read, mounted as a file, and
+/// without them it cannot.
+#[tokio::test]
+async fn the_keeper_reads_a_private_registry_with_the_read_secret_s_file() {
+    use base64::Engine as _;
+    let pair = base64::engine::general_purpose::STANDARD.encode("reader:read-token-0123456789");
+    let (registry, _) = registry_signed(Some(&format!("Basic {pair}"))).await;
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join(".dockerconfigjson");
+    std::fs::write(
+        &file,
+        json!({ "auths": { REGISTRY: { "auth": pair } } }).to_string(),
+    )
+    .unwrap();
+
+    let progress =
+        advance_reading(Some(&registry), None, CredentialSource::File(file.clone())).await;
+    let Progress::Done(found) = progress else {
+        panic!("{progress:?}");
+    };
+    assert!(
+        found.inspection.is_some(),
+        "the image was not read: {:#?}",
+        found.notes
+    );
+
+    let progress = advance(Some(&registry), None).await;
+    let Progress::Done(found) = progress else {
+        panic!("{progress:?}");
+    };
+    assert!(found.inspection.is_none(), "read without credentials");
+    let notes = format!("{:?}", found.notes);
+    assert!(!notes.contains("read-token-0123456789"), "{notes}");
 }

@@ -14,8 +14,8 @@ homepage.workspace = true
 readme.workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
-docker_credential.workspace = true
 futures.workspace = true
 http.workspace = true
 oci-client.workspace = true

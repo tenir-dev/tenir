@@ -115,6 +115,9 @@ pub struct RegistryAccess {
     pub registry: String,
     /// Whether a pull without credentials worked.
     pub anonymous_pull: bool,
+    /// What a pull signed with the credentials given answered: `Ok` when
+    /// the registry served it, else why not. `None` without credentials.
+    pub signed_pull: Option<Result<(), String>>,
 }
 
 /// Where the installer's settings put snapshots.
@@ -441,24 +444,29 @@ fn registry(observed: &Observations) -> (Status, String) {
     let Some(access) = &observed.registry else {
         return (Status::Unknown, "the registry was not probed".to_owned());
     };
-    if access.anonymous_pull {
-        return (
+    match &access.signed_pull {
+        Some(Ok(())) => (
             Status::Met,
-            format!("{} allows pulls without credentials", access.registry),
-        );
-    }
-    match observed.provider {
-        Some(Provider::Kind) => (
-            Status::NotMet,
             format!(
-                "{} needs credentials, and kind nodes have no image credential plugin",
+                "{} answers a pull signed with the credentials given",
                 access.registry
             ),
         ),
-        _ => (
+        Some(Err(why)) => (
+            Status::NotMet,
+            format!(
+                "{} refused a pull signed with the credentials given: {why}",
+                access.registry
+            ),
+        ),
+        None if access.anonymous_pull => (
+            Status::Met,
+            format!("{} allows pulls without credentials", access.registry),
+        ),
+        None => (
             Status::Unknown,
             format!(
-                "{} needs credentials: whether the nodes' image credential plugin covers it does not show in the API",
+                "{} needs credentials: give them as a file, and whether the nodes pull with their own does not show in the API",
                 access.registry
             ),
         ),
@@ -857,30 +865,41 @@ mod tests {
     }
 
     #[test]
-    fn registry_anonymous_kind_other_and_unprobed() {
-        let with = |anonymous_pull: bool, provider: Provider| Observations {
+    fn registry_anonymous_signed_refused_and_unprobed_on_any_provider() {
+        let with = |anonymous_pull: bool, signed_pull: Option<Result<(), String>>| Observations {
             registry: Some(RegistryAccess {
                 registry: "ghcr.io/acme".to_owned(),
                 anonymous_pull,
+                signed_pull,
             }),
-            provider: Some(provider),
+            provider: Some(Provider::Kind),
             ..Observations::default()
         };
+        assert_eq!(status(Check::Registry, &with(true, None)).0, Status::Met);
         assert_eq!(
-            status(Check::Registry, &with(true, Provider::Kind)).0,
-            Status::Met
-        );
-        assert_eq!(
-            status(Check::Registry, &with(false, Provider::Kind)),
+            status(Check::Registry, &with(false, Some(Ok(())))),
             (
-                Status::NotMet,
-                "ghcr.io/acme needs credentials, and kind nodes have no image credential plugin"
-                    .to_owned()
+                Status::Met,
+                "ghcr.io/acme answers a pull signed with the credentials given".to_owned()
             )
         );
         assert_eq!(
-            status(Check::Registry, &with(false, Provider::Gke)).0,
+            status(Check::Registry, &with(true, Some(Err("denied".to_owned())))),
+            (
+                Status::NotMet,
+                "ghcr.io/acme refused a pull signed with the credentials given: denied".to_owned()
+            )
+        );
+        assert_eq!(
+            status(Check::Registry, &with(false, None)).0,
             Status::Unknown
+        );
+        // The provider changes nothing.
+        let mut other = with(false, None);
+        other.provider = Some(Provider::Other);
+        assert_eq!(
+            status(Check::Registry, &other),
+            status(Check::Registry, &with(false, None))
         );
         assert_eq!(
             status(Check::Registry, &Observations::default()).0,

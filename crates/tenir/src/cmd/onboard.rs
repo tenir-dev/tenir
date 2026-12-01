@@ -15,6 +15,7 @@
 mod approve;
 mod apps;
 mod cluster;
+mod credentials;
 mod exec;
 mod finding;
 mod gate;
@@ -114,6 +115,24 @@ pub struct Options {
     /// the images in it. Default: the one chosen before.
     #[arg(long, global = true)]
     pub registry: Option<String>,
+    /// A file of credentials that push to the registry: a Docker
+    /// configuration whose "auths" hold them, or a token file, one line
+    /// `<user>:<token>`. Tenir reads the file alone, never a credential
+    /// helper or the keychain. The image copy, the sample's push and the
+    /// keeper's Jobs push with it. Default: the one given before.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub registry_auth: Option<PathBuf>,
+    /// A file of read-only credentials for the registry, in the same forms:
+    /// the gate on GitHub's runners and the keeper read the registry with
+    /// it, and preflight checks it. Without it the push file serves.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub registry_read_auth: Option<PathBuf>,
+    /// Write a pull secret from the read credentials, for kubelet's pulls
+    /// of Tenir's own images. Agent Substrate's atelet never reads it: the
+    /// tasks' images are pulled through the nodes' image credential
+    /// provider, or anonymously.
+    #[arg(long, global = true)]
+    pub pull_secret: bool,
     /// The repository Tenir's own image is pulled from, under this
     /// release's tag: the step `gate` names it to the gate's workflow, and
     /// the step `images` copies Tenir's image from it. Another one serves a
@@ -218,6 +237,8 @@ struct Resolved {
     context: Option<String>,
     kubeconfig: Option<PathBuf>,
     registry: Option<String>,
+    /// The registry's credentials' files: given, or kept.
+    registry_auth: credentials::Files,
     /// Where Tenir's own image comes from: given, kept, or tenir-dev's.
     image_repository: String,
 }
@@ -289,6 +310,31 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
         revise(state, options)?;
     }
     let kept = state.as_ref().map(|s| s.chosen.clone()).unwrap_or_default();
+    let whole = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone());
+    let registry_auth = credentials::Files {
+        push: options
+            .registry_auth
+            .as_ref()
+            .map(whole)
+            .or(kept.registry_auth.push.clone()),
+        read: options
+            .registry_read_auth
+            .as_ref()
+            .map(whole)
+            .or(kept.registry_auth.read.clone()),
+        pull_secret: options.pull_secret || kept.registry_auth.pull_secret,
+    };
+    // What the files hold is hidden from here on, and a file that holds
+    // no credentials of the registry's own is refused before any step.
+    credentials::hold(&registry_auth);
+    if let Some(registry) = options.registry.as_ref().or(kept.registry.as_ref()) {
+        if let Some(path) = &registry_auth.push {
+            credentials::check("--registry-auth", path, registry)?;
+        }
+        if let Some(path) = &registry_auth.read {
+            credentials::check("--registry-read-auth", path, registry)?;
+        }
+    }
     Ok(Resolved {
         store,
         cluster,
@@ -313,6 +359,7 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .map(|path| std::path::absolute(&path).unwrap_or(path))
             .or(kept.kubeconfig),
         registry: options.registry.clone().or(kept.registry),
+        registry_auth,
         image_repository: given_repository
             .map(str::to_owned)
             .or(kept.image_repository)
@@ -433,6 +480,23 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
         }
         state.undo(StepId::Preflight);
     }
+    // Other credentials' files, or a pull secret asked for, are given again
+    // to the record's gate and to the cluster.
+    let whole = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone());
+    let files = &state.chosen.registry_auth;
+    let changed = options
+        .registry_auth
+        .as_ref()
+        .is_some_and(|given| files.push.as_ref() != Some(&whole(given)))
+        || options
+            .registry_read_auth
+            .as_ref()
+            .is_some_and(|given| files.read.as_ref() != Some(&whole(given)))
+        || (options.pull_secret && !files.pull_secret);
+    if changed {
+        state.undo(StepId::Gate);
+        state.undo(StepId::Install);
+    }
     // The gate judges with Tenir's image from this repository, and the
     // cluster runs it: both are made again with another one, until Tenir is
     // installed.
@@ -483,9 +547,11 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         context: resolved.context.as_deref(),
         kubeconfig: resolved.kubeconfig.as_deref(),
         registry: resolved.registry.as_deref(),
+        registry_auth: resolved.registry_auth.reader(),
     };
     let registry = registry::Inputs {
         named: resolved.registry.as_deref(),
+        credentials: resolved.registry_auth.reader(),
     };
     let ((m, machine), (g, github), (c, cluster), (r, registry)) = tokio::join!(
         machine::probe(resolved.docker.as_deref()),
@@ -544,6 +610,7 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
             .or_else(|| observed.cluster.context.clone()),
         kubeconfig: resolved.kubeconfig.clone(),
         registry: resolved.registry.clone(),
+        registry_auth: resolved.registry_auth.clone(),
         image_repository: resolved.image_repository.clone(),
     }
 }

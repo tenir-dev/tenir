@@ -1,0 +1,25 @@
+# expect: components[1].change.wrapped.growth/release-notes | must be pinned by digest
+# An image the cluster pulls during a switch, named by a tag that could be
+# moved to another image.
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.0
+    reason: found at adoption
+  - name: ax
+    pack: ax
+    version: 68877621f9e2
+    reason: Tasks are AX tasks.
+    workloads: [growth/release-notes]
+    change:
+      phase: upgrade
+      target: 1a2b3c4d5e6f
+      step: switch-images
+      entry: 20261201t090000-upgrade-ax
+      wrapped:
+        growth/release-notes: ghcr.io/acme/release-notes-agent:wrapped
+      switched: true

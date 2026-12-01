@@ -5,6 +5,7 @@
 //! inspection, the wrap that appends the runner layer to an image, and the
 //! copy of an image into another registry under its digest.
 
+pub mod auth;
 pub mod check;
 pub mod copy;
 pub mod inspect;

@@ -19,6 +19,9 @@ pub enum Read {
     /// `docker info`: the daemon's version, memory, CPUs, kernel and
     /// architecture, through a context or the current one.
     DockerInfo { context: Option<String> },
+    /// `docker context inspect`: where a context, or the current one,
+    /// reaches the daemon, for a push with a configuration of Tenir's.
+    DockerHost { context: Option<String> },
     /// `gh --version`.
     GhVersion,
     /// `gh auth token`: the token `gh` signs in to github.com with. It is
@@ -52,10 +55,16 @@ pub enum Change {
         tag: String,
         folder: PathBuf,
     },
-    /// `docker push` of an image to its registry.
+    /// `docker push` of an image to its registry. With `config`, the
+    /// folder of a Docker configuration that holds the registry's push
+    /// credentials alone, as `DOCKER_CONFIG`, and the daemon reached at
+    /// `host`, as `DOCKER_HOST`, since the person's contexts live in their
+    /// own configuration.
     Push {
         context: Option<String>,
         tag: String,
+        config: Option<PathBuf>,
+        host: Option<String>,
     },
 }
 
@@ -116,13 +125,18 @@ impl Read {
             Self::DockerInfo { context } => {
                 docker(context, words(&["info", "--format", "{{json .}}"]))
             }
+            Self::DockerHost { context } => {
+                let mut args = words(&["context", "inspect"]);
+                args.extend(context.clone());
+                args.extend(words(&["--format", "{{.Endpoints.docker.Host}}"]));
+                docker(&None, args)
+            }
             Self::GhVersion => gh(words(&["--version"])),
             Self::GhToken => gh(words(&["auth", "token", "--hostname", "github.com"])),
         }
     }
 
     /// The command line as the person would type it, without the format.
-    #[cfg(test)]
     pub fn shown(&self) -> String {
         shown(&self.invocation())
     }
@@ -187,7 +201,29 @@ impl Change {
                     folder.display().to_string(),
                 ],
             ),
-            Self::Push { context, tag } => docker(context, words(&["push", tag.as_str()])),
+            Self::Push {
+                context,
+                tag,
+                config,
+                host,
+            } => match config {
+                None => docker(context, words(&["push", tag.as_str()])),
+                Some(config) => {
+                    let mut invocation = docker(
+                        if host.is_some() { &None } else { context },
+                        words(&["push", tag.as_str()]),
+                    );
+                    invocation
+                        .env
+                        .push(("DOCKER_CONFIG".to_owned(), config.display().to_string()));
+                    if let Some(host) = host {
+                        invocation
+                            .env
+                            .push(("DOCKER_HOST".to_owned(), host.clone()));
+                    }
+                    invocation
+                }
+            },
         }
     }
 
@@ -351,6 +387,9 @@ mod tests {
             Read::DockerInfo {
                 context: Some("rancher-desktop".into()),
             },
+            Read::DockerHost {
+                context: Some("rancher-desktop".into()),
+            },
             Read::GhVersion,
             Read::GhToken,
         ];
@@ -361,6 +400,7 @@ mod tests {
                 "docker context ls",
                 "docker info",
                 "docker --context rancher-desktop info",
+                "docker context inspect rancher-desktop",
                 "gh --version",
                 "gh auth token --hostname github.com",
             ]
@@ -379,6 +419,14 @@ mod tests {
             Change::Push {
                 context: None,
                 tag: "localhost:5001/lab/echo:1.0".into(),
+                config: None,
+                host: None,
+            },
+            Change::Push {
+                context: context.clone(),
+                tag: "registry.example.net/lab/echo:1.0".into(),
+                config: Some(PathBuf::from("/k/registry-push")),
+                host: Some("unix:///Users/a/.rd/docker.sock".into()),
             },
             Change::EnvironmentSecret {
                 repository: "alice/tenir-record".into(),
@@ -398,6 +446,7 @@ mod tests {
             [
                 "docker --context rancher-desktop build --tag localhost:5001/lab/echo:1.0 /Users/a/.config/tenir/onboard/lab/echo",
                 "docker push localhost:5001/lab/echo:1.0",
+                "DOCKER_CONFIG=/k/registry-push DOCKER_HOST=unix:///Users/a/.rd/docker.sock docker push registry.example.net/lab/echo:1.0",
                 "gh secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record --env tenir-verify",
                 "gh secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record",
             ]

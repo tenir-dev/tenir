@@ -43,8 +43,10 @@ pub struct CopyImages {
     /// Blobs copied at once.
     #[arg(long, default_value_t = copy::JOBS)]
     pub jobs: usize,
-    /// A Docker configuration file with the registries' credentials. Without
-    /// it, $DOCKER_CONFIG/config.json or ~/.docker/config.json.
+    /// A Docker configuration file whose "auths" hold the registries'
+    /// credentials. Without it, $DOCKER_CONFIG/config.json or
+    /// ~/.docker/config.json. Read as a file: an entry left to a
+    /// credential helper is refused, and no helper or keychain is asked.
     #[arg(long, value_name = "FILE")]
     pub registry_config: Option<PathBuf>,
     /// Reach a registry elsewhere than at its name, such as
@@ -277,7 +279,7 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
         }
         for host in &report.sign_in {
             println!(
-                "{host} refused images without your credentials for it: sign in with `docker login {host}`, then run this again. What is copied already is left alone."
+                "{host} refused images without your credentials for it: give them in the Docker configuration that --registry-config names, as \"auths\": {{\"{host}\": {{\"auth\": \"<base64 of user:token>\"}}}}, then run this again. What is copied already is left alone."
             );
         }
     }

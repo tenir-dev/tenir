@@ -1,0 +1,19 @@
+# expect: workloads[0].image | must be pinned by digest
+# The image a placement runs, named by a tag that could be moved to another
+# image once the gate has judged it.
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.1.0
+components:
+  - name: argo-cd
+    pack: argo-cd
+    version: v3.2.1
+    reason: The cluster has no GitOps engine.
+workloads:
+  - workload: growth/release-notes
+    image: ghcr.io/acme/agents/release-notes:wrapped
+    original: ghcr.io/acme/agents/release-notes@sha256:2222222222222222222222222222222222222222222222222222222222222222
+    command: [/agent]
+    finishWithin: 30m
+    allocation: { cpu: 500m, memory: 512Mi, atOnce: 1 }

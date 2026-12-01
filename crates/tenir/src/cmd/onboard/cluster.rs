@@ -25,6 +25,9 @@ pub struct Inputs<'a> {
     pub kubeconfig: Option<&'a Path>,
     /// The registry the cluster pulls from, for preflight to judge.
     pub registry: Option<&'a str>,
+    /// The file of the registry's read credentials, which preflight signs
+    /// its pull with.
+    pub registry_auth: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -49,7 +52,15 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
     let contexts = kube_contexts(inputs.kubeconfig);
     let (mut findings, mut observed) = judge(inputs, contexts);
     if let Some(context) = observed.context.clone() {
-        let judged = read_preflight(inputs.kubeconfig, &context, inputs.registry).await;
+        let credentials = match (inputs.registry_auth, inputs.registry) {
+            (Some(path), Some(registry)) => CredentialSource::Registry {
+                path: path.to_owned(),
+                host: super::credentials::host(registry).to_owned(),
+            },
+            _ => CredentialSource::None,
+        };
+        let judged =
+            read_preflight(inputs.kubeconfig, &context, inputs.registry, credentials).await;
         findings.push(preflight_finding(&context, &judged));
         observed.preflight = judged.ok();
     }
@@ -172,6 +183,7 @@ pub async fn read_preflight(
     kubeconfig: Option<&Path>,
     context: &str,
     registry: Option<&str>,
+    credentials: CredentialSource,
 ) -> Result<Judged, String> {
     let read = async {
         let reader = match kubeconfig {
@@ -186,7 +198,7 @@ pub async fn read_preflight(
             .apiserver_version()
             .await
             .map_err(|e| format!("it does not answer: {e}"))?;
-        let observed = preflight::collect(&reader, registry, CredentialSource::None, false)
+        let observed = preflight::collect(&reader, registry, credentials, false)
             .await
             .map_err(|e| format!("{e:#}"))?;
         preflight::judge(observed).map_err(|e| format!("{e:#}"))
@@ -248,6 +260,7 @@ mod tests {
             context,
             kubeconfig: None,
             registry: None,
+            registry_auth: None,
         }
     }
 

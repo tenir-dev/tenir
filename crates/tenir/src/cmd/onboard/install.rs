@@ -46,7 +46,25 @@ pub struct Inputs<'a> {
     pub verify: &'a App,
     /// Tenir's own image in the cluster's registry, pinned by its digest.
     pub image: &'a str,
+    /// The registry's credentials, as Docker configurations for it alone.
+    pub registry: Registry,
     pub say: &'a dyn Fn(&str),
+}
+
+/// The registry's credentials the cluster gets, each a Docker
+/// configuration of the registry alone, written from the person's files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registry {
+    /// What the keeper's Jobs push with, in `tenir-registry-push`: empty
+    /// `auths` without a push file.
+    pub push: String,
+    /// What the keeper reads the registry with, in `tenir-registry-read`:
+    /// the read file's, or else the push file's.
+    pub read: Option<String>,
+    /// Whether the read credentials also go to the pull secret
+    /// `tenir-registry-pull`, on every service account of Tenir's
+    /// namespaces, for kubelet's pulls.
+    pub pull_secret: bool,
 }
 
 /// Installs Tenir, waits for the keeper, and gives the step's note and
@@ -74,12 +92,16 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
         ..service(&objects)?
     };
     let objects = with_credentials(objects, inputs)?;
+    let (objects, secrets) = with_registry(objects, &inputs.registry);
     let (client, server) = apply::client(inputs.kubeconfig, inputs.context).await?;
     (inputs.say)(&format!(
         "applying Tenir's bootstrap manifests to {server}, through the context {}",
         inputs.context
     ));
     let applied = apply::apply_objects(&client, objects, apply::WAIT).await?;
+    // The registry's credentials replace what a run before wrote: the
+    // person may have given other files since.
+    put_secrets(&client, &secrets).await?;
     (inputs.say)("waiting for the keeper to be ready");
     ready(&client, &keeper, READY).await?;
     let note = format!(
@@ -116,8 +138,7 @@ fn service(objects: &[Value]) -> anyhow::Result<KeeperService> {
 }
 
 /// The objects with the keeper's and Argo CD's real credentials in place of
-/// the placeholders, and the push credential the keeper's Jobs use, empty
-/// until the person gives one.
+/// the placeholders.
 fn with_credentials(objects: Vec<Value>, inputs: &Inputs<'_>) -> anyhow::Result<Vec<Value>> {
     let tenir = inputs.tenir;
     let Some(installation) = tenir.installation_id else {
@@ -139,19 +160,7 @@ fn with_credentials(objects: Vec<Value>, inputs: &Inputs<'_>) -> anyhow::Result<
                     "private-key.pem": key,
                     "verify-app-id": inputs.verify.id.to_string(),
                 });
-                let push = json!({
-                    "apiVersion": "v1",
-                    "kind": "Secret",
-                    "metadata": {
-                        "name": "tenir-registry-push",
-                        "namespace": object["metadata"]["namespace"].clone(),
-                        "labels": { "app.kubernetes.io/managed-by": "tenir" },
-                    },
-                    "type": "kubernetes.io/dockerconfigjson",
-                    "stringData": { ".dockerconfigjson": r#"{"auths":{}}"# },
-                });
                 with.push(object);
-                with.push(push);
                 keeper = true;
             }
             Some("tenir-record-repository") if secret => {
@@ -171,6 +180,93 @@ fn with_credentials(objects: Vec<Value>, inputs: &Inputs<'_>) -> anyhow::Result<
         );
     }
     Ok(with)
+}
+
+/// A `kubernetes.io/dockerconfigjson` Secret of the registry's.
+fn registry_secret(name: &str, namespace: &str, config: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": { "app.kubernetes.io/managed-by": "tenir" },
+        },
+        "type": "kubernetes.io/dockerconfigjson",
+        "stringData": { ".dockerconfigjson": config },
+    })
+}
+
+/// The registry's Secrets for the keeper's namespace, and, with a pull
+/// secret, one in each namespace of the manifests, named on each of their
+/// service accounts and on their `default` one, for kubelet's pulls.
+fn with_registry(mut objects: Vec<Value>, registry: &Registry) -> (Vec<Value>, Vec<Value>) {
+    let keeper_namespace = objects
+        .iter()
+        .find(|o| o["kind"] == "Secret" && o["metadata"]["name"] == "tenir-github-app")
+        .and_then(|o| o["metadata"]["namespace"].as_str())
+        .unwrap_or("tenir-system")
+        .to_owned();
+    let mut secrets = vec![registry_secret(
+        super::credentials::PUSH_SECRET,
+        &keeper_namespace,
+        &registry.push,
+    )];
+    let Some(read) = &registry.read else {
+        return (objects, secrets);
+    };
+    secrets.push(registry_secret(
+        super::credentials::READ_SECRET,
+        &keeper_namespace,
+        read,
+    ));
+    if !registry.pull_secret {
+        return (objects, secrets);
+    }
+    let namespaces: Vec<String> = objects
+        .iter()
+        .filter(|o| o["kind"] == "Namespace")
+        .filter_map(|o| o["metadata"]["name"].as_str().map(str::to_owned))
+        .collect();
+    let pull = json!([{ "name": super::credentials::PULL_SECRET }]);
+    for object in &mut objects {
+        if object["kind"] == "ServiceAccount" {
+            object["imagePullSecrets"] = pull.clone();
+        }
+    }
+    for namespace in &namespaces {
+        secrets.push(registry_secret(
+            super::credentials::PULL_SECRET,
+            namespace,
+            read,
+        ));
+        objects.push(json!({
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": { "name": "default", "namespace": namespace },
+            "imagePullSecrets": pull,
+        }));
+    }
+    (objects, secrets)
+}
+
+/// Each Secret applied as Tenir's, in place of what the cluster had.
+async fn put_secrets(client: &kube::Client, secrets: &[Value]) -> anyhow::Result<()> {
+    use k8s_openapi::api::core::v1::Secret;
+    use kube::api::{Patch, PatchParams};
+    for secret in secrets {
+        let name = secret["metadata"]["name"].as_str().unwrap_or_default();
+        let namespace = secret["metadata"]["namespace"].as_str().unwrap_or_default();
+        let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+        api.patch(
+            name,
+            &PatchParams::apply(apply::FIELD_MANAGER).force(),
+            &Patch::Apply(secret),
+        )
+        .await
+        .with_context(|| format!("writing the Secret {namespace}/{name}"))?;
+    }
+    Ok(())
 }
 
 /// What `tenir install --uninstall` lists, deleted through the context, in

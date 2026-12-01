@@ -73,6 +73,9 @@ pub struct TrialSettings {
     /// The runner layer the wrap Jobs append, instead of this release's
     /// AX pack's: for a cluster that two releases share in a test.
     pub runner_layer: Option<tenir_record::values::ImageRef>,
+    /// What the keeper reads a declared image with: the registry's pull
+    /// credentials, from the Secret `tenir-registry-read`.
+    pub registry_read: CredentialSource,
 }
 
 impl TrialSettings {
@@ -90,6 +93,7 @@ impl TrialSettings {
             wrap_memory: "1Gi".into(),
             deadline: Duration::from_secs(900),
             runner_layer: None,
+            registry_read: CredentialSource::None,
         }
     }
 }
@@ -272,7 +276,8 @@ impl ClusterTrials {
             .ok_or_else(|| "the cluster has no node".to_owned())
     }
 
-    /// Inspection alone, with no credentials, for a draft without a trial.
+    /// Inspection alone, with the registry's pull credentials, for a draft
+    /// without a trial.
     async fn inspected(&self, declaration: &Declaration, note: String) -> Progress {
         let mut notes = vec![note];
         let inspection = match self.architecture().await {
@@ -280,7 +285,7 @@ impl ClusterTrials {
                 match tenir_oci::inspect(
                     &declaration.image,
                     &architecture,
-                    &CredentialSource::None,
+                    &self.settings.registry_read,
                     &self.settings.endpoints,
                 )
                 .await

@@ -23,7 +23,6 @@ base64 = "0.23.1"
 bytes = "1.12.1"
 clap = { version = "4.6", features = ["derive", "env"] }
 croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
-docker_credential = "1.4.0"
 futures = "0.3.34"
 http = "1.5.0"
 insta = "1.49.0"

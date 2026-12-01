@@ -34,6 +34,13 @@ pub struct Preflight {
     /// Also push a small probe image to the registry path.
     #[arg(long, requires = "registry")]
     pub push: bool,
+    /// The file of credentials the registry is read, and with --push
+    /// pushed, with: a Docker configuration whose "auths" hold them, or a
+    /// token file, one line <user>:<token>. Read as a file alone: an entry
+    /// left to a credential helper is refused. Without it, the probe reads
+    /// as anyone.
+    #[arg(long, value_name = "FILE", requires = "registry")]
+    pub registry_auth: Option<PathBuf>,
     /// The GCS bucket for snapshots, the installer's storage.bucketName.
     #[arg(long)]
     pub snapshot_bucket: Option<String>,
@@ -137,13 +144,14 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
         (None, Some(context)) => Reader::from_default_kubeconfig(Some(context)).await?,
         (None, None) => Reader::infer().await?,
     };
-    collect(
-        &reader,
-        args.registry.as_deref(),
-        CredentialSource::DockerConfig,
-        args.push,
-    )
-    .await
+    let credentials = match (&args.registry_auth, &args.registry) {
+        (Some(path), Some(registry)) => CredentialSource::Registry {
+            path: path.clone(),
+            host: registry.split('/').next().unwrap_or(registry).to_owned(),
+        },
+        _ => CredentialSource::None,
+    };
+    collect(&reader, args.registry.as_deref(), credentials, args.push).await
 }
 
 /// What a cluster offers, read through `reader`, and the registry path's
@@ -351,8 +359,27 @@ fn observations(observed: &Observed, snapshot_storage: SnapshotStore) -> Observa
         registry: observed.registry.as_ref().map(|probe| RegistryAccess {
             registry: probe.repository.clone(),
             anonymous_pull: probe.anonymous_pull_allowed(),
+            signed_pull: signed_pull(probe),
         }),
         snapshot_storage,
+    }
+}
+
+/// What the pull signed with the credentials given answered, if any were.
+fn signed_pull(probe: &ProbeReport) -> Option<Result<(), String>> {
+    use tenir_oci::registry::{Access, Credentials};
+    match (&probe.credentials, &probe.pull) {
+        (Credentials::Unusable { reason }, _) => Some(Err(reason.clone())),
+        (_, Some(Access::Allowed { .. } | Access::Missing)) => Some(Ok(())),
+        (
+            _,
+            Some(
+                Access::Denied { reason }
+                | Access::Unreachable { reason }
+                | Access::Failed { reason },
+            ),
+        ) => Some(Err(reason.clone())),
+        (_, None) => None,
     }
 }
 

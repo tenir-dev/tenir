@@ -198,6 +198,9 @@ pub struct Chosen {
     pub kubeconfig: Option<std::path::PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    /// The files of the registry's credentials, by their paths.
+    #[serde(skip_serializing_if = "super::credentials::Files::is_empty")]
+    pub registry_auth: super::credentials::Files,
     /// The repository Tenir's own image is pulled from.
     pub image_repository: String,
 }
@@ -513,6 +516,7 @@ pub(crate) mod tests {
             context: Some("lab".into()),
             kubeconfig: None,
             registry: Some("registry.example.com/acme".into()),
+            registry_auth: Default::default(),
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
         }
     }

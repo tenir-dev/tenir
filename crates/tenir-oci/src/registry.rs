@@ -4,14 +4,13 @@
 //! The registry probe: can the caller, and can anyone, pull from a registry
 //! path, and can the caller push to it?
 //!
-//! The caller's credentials come from their Docker configuration, the way
-//! `docker` finds them, helpers included. The report says which kind of
+//! The caller's credentials come from a Docker configuration file, read as
+//! a file alone: an entry left to a credential helper is refused, and no
+//! helper and no keychain is asked. The report says which kind of
 //! credential was found and never its value.
 
-use std::fs::File;
 use std::path::PathBuf;
 
-use docker_credential::{CredentialRetrievalError, DockerCredential};
 use oci_client::client::{ClientConfig, ClientProtocol, Config, ImageLayer};
 use oci_client::errors::{OciDistributionError, OciErrorCode};
 use oci_client::manifest::{IMAGE_CONFIG_MEDIA_TYPE, IMAGE_LAYER_MEDIA_TYPE};
@@ -19,16 +18,23 @@ use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference};
 use serde::{Deserialize, Serialize};
 
+use crate::auth::{self, AuthFile, Entry};
+
 /// The image the probe pushes and pulls, under the registry path.
 pub const PROBE_IMAGE: &str = "tenir-probe:probe";
 
 /// Where to look for the caller's credentials.
 #[derive(Debug, Clone)]
 pub enum CredentialSource {
-    /// `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`, with its helpers.
+    /// `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`, as a file:
+    /// its helpers are refused, never asked.
     DockerConfig,
     /// A Docker configuration file at this path.
     File(PathBuf),
+    /// A file of credentials given for the registry at `host` alone: a
+    /// Docker configuration, or a token file, one line `<user>:<token>`.
+    /// Any other registry is read without credentials.
+    Registry { path: PathBuf, host: String },
     /// No credentials: probe as anyone.
     None,
 }
@@ -193,11 +199,13 @@ pub(crate) fn client_with(host: &str, plain_http: bool) -> Client {
     })
 }
 
-/// The key Docker files a registry's credentials under.
-fn server_key(host: &str) -> &str {
-    match host {
-        "docker.io" | "index.docker.io" | "registry-1.docker.io" => "https://index.docker.io/v1/",
-        other => other,
+/// The Docker configuration file that `docker` reads by default.
+fn default_config() -> Option<PathBuf> {
+    match std::env::var_os("DOCKER_CONFIG").filter(|d| !d.is_empty()) {
+        Some(dir) => Some(PathBuf::from(dir).join("config.json")),
+        None => std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|home| PathBuf::from(home).join(".docker").join("config.json")),
     }
 }
 
@@ -205,33 +213,44 @@ pub(crate) fn credentials(
     source: &CredentialSource,
     host: &str,
 ) -> (Credentials, Option<RegistryAuth>) {
-    let found = match source {
+    let (path, given) = match source {
         CredentialSource::None => return (Credentials::None, None),
-        CredentialSource::DockerConfig => docker_credential::get_credential(server_key(host)),
-        CredentialSource::File(path) => match File::open(path) {
-            Ok(file) => docker_credential::get_credential_from_reader(file, server_key(host)),
-            Err(_) => Err(CredentialRetrievalError::ConfigReadError),
+        CredentialSource::DockerConfig => match default_config() {
+            Some(path) => (path, false),
+            None => return (Credentials::None, None),
         },
+        CredentialSource::File(path) => (path.clone(), true),
+        CredentialSource::Registry { path, host: given } if given == host => (path.clone(), true),
+        CredentialSource::Registry { .. } => return (Credentials::None, None),
     };
-    match found {
-        Ok(DockerCredential::UsernamePassword(user, password)) => (
+    // Docker's default file may well be missing; a file given must be there.
+    if !given && !path.exists() {
+        return (Credentials::None, None);
+    }
+    let unusable = |reason: String| (Credentials::Unusable { reason }, None);
+    let file = match auth::read(&path) {
+        Ok(file) => file,
+        Err(e) => return unusable(e.to_string()),
+    };
+    if matches!(file, AuthFile::Token { .. })
+        && !matches!(source, CredentialSource::Registry { .. })
+    {
+        return unusable(format!(
+            "{} is a token file, which says no registry: give a Docker configuration whose \"auths\" name the registries",
+            path.display()
+        ));
+    }
+    match file.entry(&path, host) {
+        Ok(Some(Entry::Basic { user, password })) => (
             Credentials::UsernameAndPassword,
             Some(RegistryAuth::Basic(user, password)),
         ),
-        Ok(DockerCredential::IdentityToken(token)) => (
+        Ok(Some(Entry::IdentityToken(token))) => (
             Credentials::IdentityToken,
             Some(RegistryAuth::Bearer(token)),
         ),
-        Err(
-            CredentialRetrievalError::NoCredentialConfigured
-            | CredentialRetrievalError::ConfigNotFound,
-        ) => (Credentials::None, None),
-        Err(other) => (
-            Credentials::Unusable {
-                reason: other.to_string(),
-            },
-            None,
-        ),
+        Ok(None) => (Credentials::None, None),
+        Err(e) => unusable(e.to_string()),
     }
 }
 
@@ -351,8 +370,39 @@ mod tests {
 
     #[test]
     fn docker_hub_is_filed_under_its_index() {
-        assert_eq!(server_key("docker.io"), "https://index.docker.io/v1/");
-        assert_eq!(server_key("ghcr.io"), "ghcr.io");
+        assert_eq!(auth::server_key("docker.io"), "https://index.docker.io/v1/");
+        assert_eq!(auth::server_key("ghcr.io"), "ghcr.io");
+    }
+
+    #[test]
+    fn a_token_file_given_for_a_registry_answers_for_it_alone() {
+        let token = config_file("robot:not-a-real-token");
+        let source = CredentialSource::Registry {
+            path: token.path().to_owned(),
+            host: "registry.example.net".to_owned(),
+        };
+        let (found, auth) = credentials(&source, "registry.example.net");
+        assert_eq!(found, Credentials::UsernameAndPassword);
+        assert!(matches!(auth, Some(RegistryAuth::Basic(user, _)) if user == "robot"));
+        assert_eq!(credentials(&source, "ghcr.io"), (Credentials::None, None));
+    }
+
+    #[test]
+    fn a_helper_is_unusable_and_a_token_file_names_no_registry() {
+        let file = config_file(r#"{"auths":{"ghcr.io":{}},"credsStore":"desktop"}"#);
+        let (found, auth) = credentials(&CredentialSource::File(file.path().to_owned()), "ghcr.io");
+        assert!(matches!(found, Credentials::Unusable { .. }), "{found:?}");
+        assert!(auth.is_none());
+        let token = config_file("robot:not-a-real-token");
+        let (found, auth) =
+            credentials(&CredentialSource::File(token.path().to_owned()), "ghcr.io");
+        assert!(matches!(found, Credentials::Unusable { .. }), "{found:?}");
+        assert!(auth.is_none());
+        assert!(
+            !serde_json::to_string(&found)
+                .expect("json")
+                .contains("not-a-real-token")
+        );
     }
 
     #[test]

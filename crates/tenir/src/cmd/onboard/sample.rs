@@ -52,11 +52,29 @@ pub struct Inputs<'a> {
     /// The cluster's registry, as the charter names it.
     pub registry: &'a str,
     pub docker_context: Option<&'a str>,
+    /// The folder of the Docker configuration that holds the registry's
+    /// push credentials alone, from `--registry-auth`.
+    pub push_config: Option<&'a Path>,
     /// The image's build folder.
     pub folder: &'a Path,
     /// The app tenir-verify, whose check alone is the gate's.
     pub verify_app: u64,
     pub say: &'a (dyn Fn(&str) + Sync),
+}
+
+/// Where the Docker context, or the current one, reaches the daemon.
+async fn docker_host(context: Option<String>) -> anyhow::Result<String> {
+    let read = exec::Read::DockerHost { context };
+    let output = exec::run(&read, Duration::from_secs(30)).await?;
+    let host = output.stdout.trim().to_owned();
+    if !output.success || host.is_empty() {
+        anyhow::bail!(
+            "{} named no daemon to push with: {}",
+            read.shown(),
+            output.error_lines()
+        );
+    }
+    Ok(host)
 }
 
 /// The image the sample is pushed as.
@@ -128,10 +146,19 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
                 BUILD_LIMIT,
             )
             .await?;
+            // The push reads the registry's credentials from Tenir's file
+            // alone, never from the person's Docker configuration and its
+            // helpers: the daemon is reached where the context points.
+            let daemon = match inputs.push_config {
+                Some(_) => Some(docker_host(context.clone()).await?),
+                None => None,
+            };
             exec::must(
                 &Change::Push {
                     context,
                     tag: image.clone(),
+                    config: inputs.push_config.map(Path::to_owned),
+                    host: daemon,
                 },
                 BUILD_LIMIT,
             )
