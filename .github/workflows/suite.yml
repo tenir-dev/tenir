@@ -23,7 +23,11 @@ on:
         required: false
         default: ""
       candidate:
-        description: The ID of a manual run of the release workflow on this commit, with candidate set, whose acceptance to run. Empty runs the scenarios on this checkout.
+        description: The ID of a manual run of the release workflow, with candidate set, whose acceptance to run on the commit it was made from. Empty runs the scenarios on this checkout.
+        required: false
+        default: ""
+      runner:
+        description: The runner, a label of GitHub's or the name of one of the organisation's larger runners. ubuntu-latest when empty.
         required: false
         default: ""
 
@@ -42,9 +46,12 @@ env:
 
 jobs:
   suite:
-    runs-on: ubuntu-latest
-    # Every scenario of a full run, on this runner's two CPUs, with the live
-    # tests and the console after them, takes hours. GitHub stops a job at six.
+    # ubuntu-latest's two CPUs and 7.7 GiB, for a private repository, are
+    # too few for the platform and the worker pool that most scenarios
+    # build, so a candidate's acceptance names a larger runner.
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    # Every scenario of a full run, with the live tests and the console after
+    # them, takes hours. GitHub stops a job at six.
     timeout-minutes: 330
     steps:
       # Two scenarios need the kernel to count memory pressure (PSI), so the
@@ -67,7 +74,21 @@ jobs:
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
+      # A candidate's acceptance runs on the commit the candidate was made
+      # from, whichever branch this workflow was started from.
+      - id: candidate
+        name: The candidate's commit
+        if: inputs.candidate != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          sha="$(gh run view "${CANDIDATE}" --repo "${GITHUB_REPOSITORY}" --json headSha -q .headSha)"
+          echo "the candidate's commit: ${sha}"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.candidate.outputs.sha || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: crane, which copies the pack images into the kind registry
         run: |
@@ -122,6 +143,7 @@ jobs:
           for kubeconfig in suite/.tmp/kubeconfig suite/.tmp-acceptance/kubeconfig; do
             [[ -f "${kubeconfig}" ]] || continue
             kubectl --kubeconfig "${kubeconfig}" get pods -A -o wide || true
+            kubectl --kubeconfig "${kubeconfig}" describe nodes | sed -n '/Allocated resources/,/Events/p' || true
             kubectl --kubeconfig "${kubeconfig}" get events -A --sort-by=.lastTimestamp | tail -n 100 || true
             kubectl --kubeconfig "${kubeconfig}" -n argocd get applications -o yaml || true
           done
