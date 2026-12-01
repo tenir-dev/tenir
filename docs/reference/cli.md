@@ -227,7 +227,7 @@ Write the starting files of a record repository.
 tenir init [OPTIONS] --cluster <CLUSTER> --ops <LOGIN>
 ```
 
-It writes four files: `charter/<cluster>.yaml`, the gate's workflow `.github/workflows/tenir-verify.yml`, `CODEOWNERS` and `README.md`. It never overwrites a file, so running it again changes nothing. With `--from-preflight`, the charter's `mustReuse` is filled in from what preflight found: the GitOps engine and the registry.
+It writes four files: `charter/<cluster>.yaml`, the gate's workflow `.github/workflows/tenir-verify.yml`, `CODEOWNERS` and `README.md`. It never overwrites a file, so running it again changes nothing. With `--from-preflight`, the charter's `mustReuse` is filled in from what preflight found: the GitOps engine and the registry. With `--snapshot-endpoint` and `--snapshot-bucket`, the charter's `snapshotStorage` names the bucket where Agent Substrate keeps sandbox snapshots; its keys never go in the record (see `tenir install --snapshot-keys`).
 
 | Flag | Meaning |
 | --- | --- |
@@ -236,6 +236,9 @@ It writes four files: `charter/<cluster>.yaml`, the gate's workflow `.github/wor
 | `--bot <BOT>` | The login that Tenir's pull requests come from: the `tenir` GitHub App's bot. Default: `tenir[bot]`. |
 | `--from-preflight <FILE>` | A report of `tenir preflight --json`, to fill in what the charter must reuse. |
 | `--repo <REPO>` | The record repository to write into, as a local directory. Default: `.`. |
+| `--snapshot-endpoint <URL>` | The S3-compatible object store's endpoint, such as `https://fsn1.your-objectstorage.com`, for the charter's `snapshotStorage`. Needs `--snapshot-bucket`. |
+| `--snapshot-bucket <BUCKET>` | The bucket where Agent Substrate keeps sandbox snapshots. Needs `--snapshot-endpoint`. |
+| `--snapshot-region <REGION>` | The object store's region. Without it, `us-east-1`, which stores with no regions of their own accept. |
 
 ```console
 $ tenir init --cluster lab --ops avery --from-preflight ../preflight.json
@@ -259,6 +262,15 @@ With `--gitops none`, it also says on standard error that the manifests must be 
 
 With `--apply` and `--context`, it applies them itself instead of printing them, with the credentials of that context of your kubeconfig, as `kubectl apply --server-side --force-conflicts` does: server-side, as the field manager `tenir`. Namespaces and resource definitions go first; then, once every definition in the manifests is `Established`, the rest. It waits for the definitions up to two minutes. A Secret that is on the cluster already is left as it is, so the placeholders never replace a credential you have put there. An object that is as the manifests say is left unchanged, so running it again changes nothing. It ends with a count of what it applied, what it left unchanged and which Secrets it left as they were. The keeper gets no right from it: it is your apply, through your kubeconfig.
 
+With `--apply` and `--snapshot-keys <FILE>`, it then writes the snapshot bucket's keys to the Secret `ate-snapshot-store-keys` in `ate-system`, creating the namespace when there is none. Unlike the placeholders, it replaces keys that are there, so new keys take effect by running it again and restarting `atelet` and `ate-api-server`. The file holds two lines, as an environment file would; blank lines and lines starting with `#` are skipped, a line may start with `export `, and a value may be quoted:
+
+```text
+AWS_ACCESS_KEY_ID=<the access key's id>
+AWS_SECRET_ACCESS_KEY=<the secret key>
+```
+
+A file with anything else, or without both, stops the install before anything is applied. Tenir never prints the keys, and an error names a line of the file, never its text.
+
 With `--uninstall`, it prints the commands that remove Tenir instead, in order, and what stays. See [Uninstalling](../guides/uninstalling.md).
 
 | Flag | Meaning |
@@ -273,10 +285,12 @@ With `--uninstall`, it prints the commands that remove Tenir instead, in order, 
 | `--apply` | Apply the manifests to the cluster instead of printing them, with your own kubeconfig's credentials. Needs `--context`. |
 | `--context <CONTEXT>` | The kubeconfig context of the cluster to apply to, such as `kind-lab`. With `--apply` only. |
 | `--kubeconfig <FILE>` | The kubeconfig file. Without it, `$KUBECONFIG` or `~/.kube/config`, as kubectl reads them. With `--apply` only. |
+| `--snapshot-keys <FILE>` | The keys of the bucket the charter's `snapshotStorage` names, written to the Secret `ate-snapshot-store-keys` in `ate-system` after the manifests. With `--apply` only. See below for the file. |
 
 ```bash
 tenir install --cluster lab --repository https://github.com/acme/record.git > install.yaml
 tenir install --cluster lab --repository https://github.com/acme/record.git --apply --context kind-lab
+tenir install --cluster lab --repository https://github.com/acme/record.git --apply --context hetzner --snapshot-keys ~/snapshot-keys.env
 ```
 
 ## `tenir hold`

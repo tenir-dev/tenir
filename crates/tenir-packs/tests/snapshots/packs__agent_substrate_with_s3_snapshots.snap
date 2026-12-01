@@ -71,6 +71,21 @@ spec:
 ---
 apiVersion: v1
 data:
+  image-credential-provider-bin-dir: /usr/libexec/kubelet-plugins
+  image-credential-provider-config: /etc/kubelet/credential-providers.yaml
+  snapshot-store.yaml: |
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: ate-snapshot-store
+      namespace: ate-system
+      labels:
+        app.kubernetes.io/managed-by: tenir
+    data:
+      ATE_STORAGE_BACKEND: s3
+      AWS_ENDPOINT_URL: "https://fsn1.your-objectstorage.com"
+      AWS_REGION: "fsn1"
+      AWS_S3_USE_PATH_STYLE: "true"
   substrate-install.yaml: |
     apiVersion: install.ate.dev/v1alpha1
     kind: SubstrateInstall
@@ -88,8 +103,7 @@ data:
     ingressAllowedSPIFFEIDs: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
     storage:
       bucketName: acme-ate-snapshots
-      snapshotLocation: gs://acme-ate-snapshots/
-      transferGSAName: ate-transfer@acme.iam.gserviceaccount.com
+      snapshotLocation: s3://acme-ate-snapshots/
     rolloutTimeout: 5m
 kind: ConfigMap
 metadata:
@@ -111,7 +125,7 @@ spec:
   template:
     metadata:
       annotations:
-        tenir.dev/settings-sha256: 80803b18c0ff8b46af8d95415bccb8e4d04d503d7c25bec9050a1cc4889c755f
+        tenir.dev/settings-sha256: ce8cde4ffea9d04f3c670eb8e7d0cc66be8054665ab79cf2ec48dccbcfd1ef0e
     spec:
       containers:
       - args:

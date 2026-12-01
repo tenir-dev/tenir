@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use tenir_record::Name;
-use tenir_record::values::{Login, RegistryPath};
+use tenir_record::values::{BucketName, Login, RegistryPath, StorageEndpoint, StorageRegion};
 
 #[derive(Debug, clap::Args)]
 pub struct Init {
@@ -31,13 +31,86 @@ pub struct Init {
     pub from_preflight: Option<PathBuf>,
 }
 
+/// `tenir init`'s flags: [`Init`]'s, which onboarding fills too, and the
+/// snapshot bucket.
+#[derive(Debug, clap::Args)]
+pub struct InitCommand {
+    #[command(flatten)]
+    pub init: Init,
+    #[command(flatten)]
+    pub snapshot_storage: SnapshotStorageArgs,
+}
+
+/// The S3-compatible bucket where Agent Substrate keeps sandbox snapshots,
+/// for the charter's `snapshotStorage`. Its keys never go in the record.
+#[derive(Debug, Default, clap::Args)]
+pub struct SnapshotStorageArgs {
+    /// The S3-compatible object store's endpoint, such as
+    /// https://fsn1.your-objectstorage.com, for the charter's snapshotStorage.
+    #[arg(long, value_name = "URL", requires = "snapshot_bucket")]
+    pub snapshot_endpoint: Option<String>,
+    /// The bucket where Agent Substrate keeps sandbox snapshots.
+    #[arg(long, value_name = "BUCKET", requires = "snapshot_endpoint")]
+    pub snapshot_bucket: Option<String>,
+    /// The object store's region. Without it, us-east-1.
+    #[arg(long, value_name = "REGION", requires = "snapshot_endpoint")]
+    pub snapshot_region: Option<String>,
+}
+
 const CHARTER: &str = include_str!("../../assets/init/charter.yaml");
 const WORKFLOW: &str = include_str!("../../assets/init/tenir-verify.yml");
 const CODEOWNERS: &str = include_str!("../../assets/init/CODEOWNERS");
 const README: &str = include_str!("../../assets/init/README.md");
 
-/// The files `init` writes, by path, filled in for these arguments.
-pub fn files(args: &Init) -> anyhow::Result<Vec<(String, String)>> {
+/// The commented line of the charter template that `--snapshot-endpoint`
+/// and `--snapshot-bucket` replace.
+const STORAGE_LINE: &str = "# snapshotStorage: { endpoint: https://objects.example.com, bucket: acme-ate-snapshots, region: us-east-1 }\n";
+
+/// The charter's `snapshotStorage` line for these flags, checked as the
+/// charter checks it; none without them.
+fn storage_line(args: &SnapshotStorageArgs) -> anyhow::Result<Option<String>> {
+    let (Some(endpoint), Some(bucket)) = (&args.snapshot_endpoint, &args.snapshot_bucket) else {
+        return Ok(None);
+    };
+    let endpoint = StorageEndpoint::parse(endpoint)
+        .map_err(anyhow::Error::msg)
+        .context("--snapshot-endpoint")?;
+    let bucket = BucketName::parse(bucket)
+        .map_err(anyhow::Error::msg)
+        .context("--snapshot-bucket")?;
+    let region = match &args.snapshot_region {
+        Some(region) => format!(
+            ", region: {}",
+            StorageRegion::parse(region)
+                .map_err(anyhow::Error::msg)
+                .context("--snapshot-region")?
+        ),
+        None => String::new(),
+    };
+    Ok(Some(format!(
+        "snapshotStorage: {{ endpoint: \"{endpoint}\", bucket: {bucket}{region} }}\n"
+    )))
+}
+
+/// The files `init` writes, by path, filled in for these arguments and the
+/// charter's snapshot bucket.
+pub fn files_with_storage(
+    args: &Init,
+    storage: &SnapshotStorageArgs,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let line = storage_line(storage)?;
+    let mut files = files_from(args)?;
+    if let Some(line) = line {
+        let (_, charter) = &mut files[0];
+        if !charter.contains(STORAGE_LINE) {
+            bail!("the charter template no longer has the line --snapshot-endpoint fills");
+        }
+        *charter = charter.replacen(STORAGE_LINE, &line, 1);
+    }
+    Ok(files)
+}
+
+fn files_from(args: &Init) -> anyhow::Result<Vec<(String, String)>> {
     let report = match &args.from_preflight {
         Some(file) => Some((
             std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?,
@@ -104,8 +177,9 @@ pub fn files_with_report(
     ])
 }
 
-pub fn run(args: &Init) -> anyhow::Result<ExitCode> {
-    for (path, content) in files(args)? {
+pub fn run(command: &InitCommand) -> anyhow::Result<ExitCode> {
+    let args = &command.init;
+    for (path, content) in files_with_storage(args, &command.snapshot_storage)? {
         let target = args.repo.join(&path);
         if exists(&target)? {
             println!("kept    {path}");

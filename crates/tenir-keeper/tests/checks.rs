@@ -241,7 +241,7 @@ async fn every_platform_check_passes_after_the_build() {
     let names: Vec<&str> = row.iter().map(|r| r.name.as_str()).collect();
     for expected in [
         "agent-substrate/api-server",
-        "agent-substrate/snapshot-store",
+        "agent-substrate/atelet",
         "agent-substrate/trust-bundles",
         "agent-substrate/versions",
         "tenir-workers/workers",
@@ -311,8 +311,8 @@ async fn an_image_no_pack_pins_fails_the_versions_check() {
     let record = built(&packs);
     let mut fake = Fake::healthy(&packs);
     fake.images.insert(
-        ("ate-system".into(), "rustfs".into()),
-        vec!["rustfs/rustfs:1.0.4@sha256:0000000000000000000000000000000000000000000000000000000000000000".into()],
+        ("ate-system".into(), "postgres".into()),
+        vec!["postgres:18.1-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000".into()],
     );
     let row = checks(fake).platform(&record, &lab(), &packs).await;
     let versions = row
@@ -323,7 +323,7 @@ async fn an_image_no_pack_pins_fails_the_versions_check() {
     assert!(
         versions
             .evidence
-            .contains("ate-system/rustfs runs rustfs/rustfs:1.0.4@sha256:0000"),
+            .contains("ate-system/postgres runs postgres:18.1-alpine@sha256:0000"),
         "{}",
         versions.evidence
     );

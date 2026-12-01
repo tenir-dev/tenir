@@ -100,6 +100,17 @@
         }
       ]
     },
+    "snapshotStorage": {
+      "description": "The S3-compatible bucket where Agent Substrate keeps sandbox\nsnapshots. Its keys are not in the record: `tenir install\n--snapshot-keys` puts them on the cluster.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SnapshotStorage"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "state": {
       "description": "`held` stops every change from Tenir until ops sets `active` again.",
       "$ref": "#/$defs/CharterState",
@@ -172,6 +183,11 @@
           "const": "never"
         }
       ]
+    },
+    "BucketName": {
+      "description": "An S3 bucket's name.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
     },
     "CharterKind": {
       "type": "string",
@@ -486,6 +502,46 @@
       "description": "A Slack channel's id such as C0123456789.",
       "type": "string",
       "pattern": "^[CG][A-Z0-9]{8,20}$"
+    },
+    "SnapshotStorage": {
+      "description": "Where Agent Substrate keeps sandbox snapshots: a bucket in any\nS3-compatible object store. The cluster's object-store sidecars reach it\nat the endpoint, with the keys of the Secret `ate-snapshot-store-keys`.",
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "description": "The bucket, which must exist.",
+          "$ref": "#/$defs/BucketName"
+        },
+        "endpoint": {
+          "description": "Where the object store answers, such as\n`https://fsn1.your-objectstorage.com`.",
+          "$ref": "#/$defs/StorageEndpoint"
+        },
+        "region": {
+          "description": "The store's region. Without it, `us-east-1`, which stores with no\nregions of their own accept.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StorageRegion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "endpoint",
+        "bucket"
+      ]
+    },
+    "StorageEndpoint": {
+      "description": "Where an S3-compatible object store answers: `https://` or `http://`, a host and an optional port.",
+      "type": "string",
+      "pattern": "^https?://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[1-9][0-9]{0,4})?/?$"
+    },
+    "StorageRegion": {
+      "description": "An object store's region, such as `us-east-1`.",
+      "type": "string",
+      "pattern": "^[a-z0-9-]{1,64}$"
     },
     "Version": {
       "description": "The version of every record file. A change to the shape of a file after\nthe first tagged release comes with a new version and a migration note.",

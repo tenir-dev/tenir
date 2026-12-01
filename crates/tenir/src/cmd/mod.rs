@@ -27,6 +27,7 @@ pub mod retire;
 pub mod run;
 pub mod run_driver;
 pub mod slack;
+pub mod snapshot_keys;
 pub mod starts;
 pub mod status;
 pub mod verify;

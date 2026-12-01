@@ -1,0 +1,153 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# Tenir's patch of Agent Substrate v1.0.0's manifests, applied when the
+# installer image is built. Both object-store sidecars read the storage
+# backend, endpoint, region and keys from the ConfigMap ate-snapshot-store
+# and the Secret ate-snapshot-store-keys, in place of the literal
+# ATE_STORAGE_BACKEND=gcs; atelet's image credential provider flags, mounts
+# and GKE host paths go, so that atelet starts on any node. The markers it
+# leaves are where tenir-manifests puts what the install's settings name.
+--- a/manifests/ate-install/ate-api-server.yaml
++++ b/manifests/ate-install/ate-api-server.yaml
+@@ -78,6 +78,7 @@ spec:
+       annotations:
+         prometheus.io/scrape: "true"
+         prometheus.io/port: "9090"
++        # tenir:snapshot-store-annotation
+     spec:
+       # TODO: Add topologySpreadConstraints to spread replicas across nodes and zones.
+       serviceAccountName: ate-api-server
+@@ -137,10 +138,8 @@ spec:
+         # refers to any more, so it needs the same backend atelet's sidecar
+         # reads and writes them through. Unset or "gcs" selects GCS with
+         # ambient credentials; "s3" with the AWS_* variables selects S3 (see
+-        # the kind overlay). ate-api-server exits if ATE_STORAGE_BACKEND is
+-        # set on it.
+-        - name: ATE_STORAGE_BACKEND
+-          value: "gcs"
++        # the kind overlay), from envFrom below. ate-api-server exits if
++        # ATE_STORAGE_BACKEND is set on it.
+         - name: ATE_API_ACTOR_JWT_ISSUER
+           valueFrom:
+             configMapKeyRef:
+@@ -160,6 +159,17 @@ spec:
+         envFrom:
+         - configMapRef:
+             name: ate-otel-config
++        # Tenir: the object storage settings, ATE_STORAGE_BACKEND and the
++        # AWS_* variables, come from the ConfigMap ate-snapshot-store, and
++        # the keys from the Secret ate-snapshot-store-keys, both written by
++        # Tenir. Without them ATE_STORAGE_BACKEND is unset, which selects GCS
++        # with ambient credentials, as the literal "gcs" this replaces did.
++        - configMapRef:
++            name: ate-snapshot-store
++            optional: true
++        - secretRef:
++            name: ate-snapshot-store-keys
++            optional: true
+         volumeMounts:
+         - name: objectstore-plugin
+           mountPath: /run/objectstore-plugin
+--- a/manifests/ate-install/atelet.yaml
++++ b/manifests/ate-install/atelet.yaml
+@@ -141,6 +141,7 @@ spec:
+       annotations:
+         prometheus.io/scrape: "true"
+         prometheus.io/port: "9090"
++        # tenir:snapshot-store-annotation
+     spec:
+       serviceAccountName: atelet
+       priorityClassName: system-cluster-critical
+@@ -216,13 +217,9 @@ spec:
+             cpu: 50m
+             memory: 128Mi
+         env:
+-        # Object storage settings for snapshot transfers and sandbox assets.
+-        # Unset or "gcs" selects GCS with ambient credentials; "s3" with the
+-        # AWS_* variables selects S3 (see the kind overlay). atelet has no
+-        # storage settings of its own and exits if ATE_STORAGE_BACKEND is set
+-        # on it.
+-        - name: ATE_STORAGE_BACKEND
+-          value: "gcs"
++        # Object storage settings for snapshot transfers and sandbox assets
++        # come from envFrom below. atelet has no storage settings of its own
++        # and exits if ATE_STORAGE_BACKEND is set on it.
+         # On GCS each transfer runs on a token scoped to its actor, from the
+         # credential exchange the control sidecar serves on the ate-api-server
+         # Service. The plugin derives the exchange's address and certificate
+@@ -235,6 +232,17 @@ spec:
+         envFrom:
+         - configMapRef:
+             name: ate-otel-config
++        # Tenir: the object storage settings, ATE_STORAGE_BACKEND and the
++        # AWS_* variables, come from the ConfigMap ate-snapshot-store, and
++        # the keys from the Secret ate-snapshot-store-keys, both written by
++        # Tenir. Without them ATE_STORAGE_BACKEND is unset, which selects GCS
++        # with ambient credentials, as the literal "gcs" this replaces did.
++        - configMapRef:
++            name: ate-snapshot-store
++            optional: true
++        - secretRef:
++            name: ate-snapshot-store-keys
++            optional: true
+         volumeMounts:
+         # HostToContainer so we also see mounts made under /var/lib/ate after
+         # the pod starts, e.g. a snapshots disk or CSI volumes.
+@@ -256,11 +264,14 @@ spec:
+         image: ko://go.ate.dev/substrate/cmd/atelet
+         args:
+         # Pull credentials come from the node's own kubelet credential provider
+-        # plugin (mounted read-only below) rather than a cloud SDK compiled into
+-        # atelet, so the same atelet authenticates to Artifact Registry on GKE
+-        # and to ECR on EKS.
+-        - --image-credential-provider-config=/run/image-credential-provider/config.yaml
+-        - --image-credential-provider-bin-dir=/run/image-credential-provider/bin
++        # plugin rather than a cloud SDK compiled into atelet, so the same
++        # atelet authenticates to Artifact Registry on GKE and to ECR on EKS.
++        # Tenir: the plugin's config and bin dir are host paths that differ
++        # from one node distribution to the next (upstream's are GKE's), so
++        # they are a setting, unset by default, and atelet then pulls
++        # anonymously. Tenir's installer adds the flags, mounts and volumes
++        # below each marker when the setting names both paths.
++        # tenir:image-credential-provider-args
+         - --grpc-server-cred-bundle=/run/podidentity.podcert.ate.dev/credential-bundle.pem
+         - --client-ca-certs=/run/podidentity.podcert.ate.dev/trust-bundle.pem
+         - --ateapi-ca-file=/run/servicedns.podcert.ate.dev/trust-bundle.pem
+@@ -377,12 +388,7 @@ spec:
+         - name: host-dev
+           mountPath: /host/dev
+           readOnly: true
+-        - name: image-credential-provider-bin
+-          mountPath: /run/image-credential-provider/bin
+-          readOnly: true
+-        - name: image-credential-provider-config
+-          mountPath: /run/image-credential-provider/config.yaml
+-          readOnly: true
++        # tenir:image-credential-provider-mounts
+       volumes:
+       - name: objectstore-plugin
+         emptyDir: {}
+@@ -415,19 +421,10 @@ spec:
+         hostPath:
+           path: /dev
+           type: Directory
+-      # The kubelet's own credential provider bin dir and config; these paths
+-      # are GKE's, other node distributions differ. The bin dir also holds the
+-      # node's other kubelet-installed binaries -- the plugin contract is
+-      # directory-scoped, so a narrower mount would have to hard-code the
+-      # provider name and give up being cloud-agnostic.
+-      - name: image-credential-provider-bin
+-        hostPath:
+-          path: /home/kubernetes/bin
+-          type: DirectoryOrCreate
+-      - name: image-credential-provider-config
+-        hostPath:
+-          path: /etc/srv/kubernetes/cri_auth_config.yaml
+-          type: FileOrCreate
++      # The kubelet's own credential provider bin dir and config, when the
++      # setting names them. The bin dir also holds the node's other
++      # kubelet-installed binaries -- the plugin contract is directory-scoped.
++      # tenir:image-credential-provider-volumes
+       # Identity for mutual TLS with the ate-apiserver. atelet is not behind a
+       # Service, so it uses a podidentity (SPIFFE) cert rather than a servicedns
+       # serving cert (which requires DNS SANs it would not have); the

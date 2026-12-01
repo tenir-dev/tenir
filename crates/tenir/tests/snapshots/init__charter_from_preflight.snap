@@ -47,3 +47,7 @@ notify: {}
 # ingress, or http://127.0.0.1:8070 through a port-forward. With
 # actForPeople, a person who is signed in acts there in their own name.
 # console: { address: https://tenir.example.com, actForPeople: false }
+# Where Agent Substrate keeps sandbox snapshots: a bucket in any S3-compatible
+# object store. Its keys never go here: tenir install --snapshot-keys puts
+# them on the cluster.
+# snapshotStorage: { endpoint: https://objects.example.com, bucket: acme-ate-snapshots, region: us-east-1 }

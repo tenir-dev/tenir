@@ -488,3 +488,91 @@ fn tenir_itself_keeps_the_keeper_s_kind_settings() {
         )
     );
 }
+
+#[test]
+fn the_charter_s_snapshot_storage_fills_agent_substrate_s_parameters() {
+    let packs = Index::builtin().unwrap();
+    let substrate = |record: &Snapshot| {
+        plan(record, &lab(), &packs, &inputs(true))
+            .components
+            .into_iter()
+            .find(|c| c.component.name.as_str() == "agent-substrate")
+            .unwrap()
+            .component
+            .parameters
+    };
+    let without = substrate(&with_platform(record(), Vec::new()));
+    assert!(
+        without.keys().all(|k| !k.starts_with("snapshot")),
+        "no snapshot parameters without the charter's entry: {without:?}"
+    );
+
+    let mut with = with_platform(record(), Vec::new());
+    let charter = with.charters.get_mut(&lab()).unwrap();
+    charter.snapshot_storage = Some(
+        serde_saphyr::from_str(
+            "{ endpoint: 'https://fsn1.your-objectstorage.com', bucket: acme-ate-snapshots }",
+        )
+        .unwrap(),
+    );
+    let parameters = substrate(&with);
+    let text = |s: &str| Parameter::Text(s.into());
+    assert_eq!(
+        parameters["snapshotEndpoint"],
+        text("https://fsn1.your-objectstorage.com")
+    );
+    assert_eq!(parameters["snapshotBucket"], text("acme-ate-snapshots"));
+    assert_eq!(
+        parameters["snapshotRegion"],
+        text("us-east-1"),
+        "the region stores without regions accept"
+    );
+}
+
+#[test]
+fn an_upgrade_keeps_what_ops_set_and_nothing_fills() {
+    let packs = Index::builtin().unwrap();
+    let full = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let mut built: Vec<_> = full
+        .components
+        .iter()
+        .map(|c| c.component.clone())
+        .collect();
+    let substrate = built
+        .iter_mut()
+        .find(|c| c.name.as_str() == "agent-substrate")
+        .unwrap();
+    substrate.version = "v0.9.3".into();
+    let text = |s: &str| Parameter::Text(s.into());
+    substrate.parameters.insert(
+        "imageCredentialProviderConfig".into(),
+        text("/etc/srv/kubernetes/cri_auth_config.yaml"),
+    );
+    // A parameter the charter fills does not outlive the charter's entry.
+    substrate
+        .parameters
+        .insert("snapshotBucket".into(), text("gone"));
+    let upgrade = plan(
+        &with_platform(record(), built),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let parameters = &upgrade
+        .components
+        .iter()
+        .find(|c| c.component.name.as_str() == "agent-substrate")
+        .unwrap()
+        .component
+        .parameters;
+    assert_eq!(
+        parameters["imageCredentialProviderConfig"],
+        text("/etc/srv/kubernetes/cri_auth_config.yaml")
+    );
+    assert!(!parameters.contains_key("snapshotBucket"));
+}

@@ -293,3 +293,82 @@ fn init_refuses_bad_names_and_bot_ops() {
         "nothing is written when an argument is wrong"
     );
 }
+
+#[test]
+fn init_names_the_snapshot_bucket_when_asked() {
+    let repo = tempfile::tempdir().unwrap();
+    let out = init(
+        repo.path(),
+        &[
+            "--cluster",
+            "lab",
+            "--ops",
+            "avery",
+            "--snapshot-endpoint",
+            "https://fsn1.your-objectstorage.com",
+            "--snapshot-bucket",
+            "acme-ate-snapshots",
+            "--snapshot-region",
+            "fsn1",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let charter = std::fs::read_to_string(repo.path().join("charter/lab.yaml")).unwrap();
+    assert!(
+        charter.contains("\nsnapshotStorage: { endpoint: \"https://fsn1.your-objectstorage.com\", bucket: acme-ate-snapshots, region: fsn1 }\n"),
+        "{charter}"
+    );
+    let (snapshot, errors) = Snapshot::from_dir(repo.path()).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let storage = snapshot
+        .charters
+        .values()
+        .next()
+        .unwrap()
+        .snapshot_storage
+        .clone()
+        .unwrap();
+    assert_eq!(storage.bucket.as_str(), "acme-ate-snapshots");
+    assert_eq!(storage.region(), "fsn1");
+
+    for (args, why) in [
+        (
+            &["--snapshot-endpoint", "https://objects.example.com"][..],
+            "--snapshot-bucket",
+        ),
+        (
+            &[
+                "--snapshot-endpoint",
+                "https://objects.example.com",
+                "--snapshot-bucket",
+                "Acme_Snapshots",
+            ][..],
+            "not a bucket's name",
+        ),
+        (
+            &[
+                "--snapshot-endpoint",
+                "objects.example.com",
+                "--snapshot-bucket",
+                "acme",
+            ][..],
+            "neither https:// nor http://",
+        ),
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        let mut all = vec!["--cluster", "lab", "--ops", "avery"];
+        all.extend_from_slice(args);
+        let out = init(repo.path(), &all);
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(why), "{args:?}: {stderr}");
+        assert!(
+            !repo.path().join("charter").exists(),
+            "{args:?} wrote a charter"
+        );
+    }
+}

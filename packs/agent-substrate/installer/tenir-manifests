@@ -1,0 +1,81 @@
+#!/bin/sh
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# Puts what the install's settings name into Agent Substrate's manifests,
+# below the markers base.patch left in them, before ate-setup reads them.
+# Usage: tenir-manifests [SETTINGS] [MANIFESTS]; by default the settings the
+# installer's Jobs mount, /settings, and the image's manifests. Each file is
+# optional, and without them the manifests stay as base.patch left them:
+#
+#   snapshot-store.yaml  The ConfigMap ate-snapshot-store that both
+#     object-store sidecars read. It goes first in atelet.yaml, which every
+#     run that applies atelet applies, before the pods that read it, and its
+#     digest goes on both pod templates, so that a change rolls them.
+#   image-credential-provider-config, image-credential-provider-bin-dir
+#     Host paths of the kubelet's credential provider config and plugins on
+#     the nodes. With both, atelet gets the flags, mounts and volumes that
+#     upstream gives it with GKE's paths.
+set -eu
+settings="${1:-/settings}"
+dir="${2:-/substrate/manifests/ate-install}"
+atelet="${dir}/atelet.yaml"
+api="${dir}/ate-api-server.yaml"
+
+store="${settings}/snapshot-store.yaml"
+if [ -s "${store}" ]; then
+  sum=$(sha256sum "${store}" | cut -d ' ' -f 1)
+  for f in "${atelet}" "${api}"; do
+    sed -i "s|^\( *\)# tenir:snapshot-store-annotation\$|\1tenir.dev/snapshot-store-sha256: \"${sum}\"|" "${f}"
+  done
+  { cat "${store}"; printf '\n---\n'; cat "${atelet}"; } > "${atelet}.tenir"
+  mv "${atelet}.tenir" "${atelet}"
+fi
+
+read_path() {
+  value=""
+  if [ -s "${settings}/$1" ]; then
+    value=$(cat "${settings}/$1")
+    case "${value}" in
+      /*) ;;
+      *) echo "tenir-manifests: $1 must be an absolute host path" >&2; exit 1 ;;
+    esac
+    case "${value}" in
+      *'"'* | *\\* | *' '*) echo "tenir-manifests: $1 must hold no quote, backslash or space" >&2; exit 1 ;;
+    esac
+  fi
+  printf '%s' "${value}"
+}
+config=$(read_path image-credential-provider-config)
+bins=$(read_path image-credential-provider-bin-dir)
+if [ -n "${config}" ] && [ -n "${bins}" ]; then
+  work=$(mktemp -d)
+  cat > "${work}/args" <<'EOF'
+        - --image-credential-provider-config=/run/image-credential-provider/config.yaml
+        - --image-credential-provider-bin-dir=/run/image-credential-provider/bin
+EOF
+  cat > "${work}/mounts" <<'EOF'
+        - name: image-credential-provider-bin
+          mountPath: /run/image-credential-provider/bin
+          readOnly: true
+        - name: image-credential-provider-config
+          mountPath: /run/image-credential-provider/config.yaml
+          readOnly: true
+EOF
+  cat > "${work}/volumes" <<EOF
+      - name: image-credential-provider-bin
+        hostPath:
+          path: "${bins}"
+          type: Directory
+      - name: image-credential-provider-config
+        hostPath:
+          path: "${config}"
+          type: File
+EOF
+  for part in args mounts volumes; do
+    sed -i "/# tenir:image-credential-provider-${part}\$/r ${work}/${part}" "${atelet}"
+  done
+  rm -rf "${work}"
+elif [ -n "${config}${bins}" ]; then
+  echo "tenir-manifests: name both image-credential-provider-config and image-credential-provider-bin-dir, or neither" >&2
+  exit 1
+fi
