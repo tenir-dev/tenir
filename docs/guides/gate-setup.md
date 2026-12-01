@@ -2,11 +2,13 @@
 
 This guide sets up the gate on a record repository of your own on GitHub: the two GitHub apps, where each key and variable goes, the protected environment, the ruleset, and naming Tenir's bot in the charter. It is for ops, before Tenir is installed on a cluster. The examples use `acme/record` as the record repository; replace it with yours.
 
-On a kind cluster, [`tenir onboard`](../quickstart.md) does every step of this guide but the four pages that make and install the two apps, which you click. This guide does them by hand, as for a cluster that is not kind.
+On a cluster of yours, [`tenir onboard`](../quickstart.md) does every step of this guide but the four pages that make and install the two apps, which you click. This guide does them by hand.
+
+You need no paid GitHub plan and no runner of your own. The gate runs on GitHub's runners, and the keeper enforces it on every account. A ruleset, which some plans allow on a private repository, adds GitHub's own enforcement.
 
 ## What the gate promises
 
-A pull request on the record repository merges only when the check `tenir/verify` has passed on it, and only the `tenir-verify` GitHub app can post that check. The check runs [`tenir verify`](../reference/cli.md#tenir-verify), which judges the change against the charter of the base revision and names who still has to approve it.
+A change reaches the cluster only when the check `tenir/verify` has passed on it, and only the `tenir-verify` GitHub app can post that check. Where a ruleset is on, GitHub also refuses a merge without it. Where it is not, the keeper judges each commit on the default branch itself and applies only the commits that passed. The check runs [`tenir verify`](../reference/cli.md#tenir-verify), which judges the change against the charter of the base revision and names who still has to approve it.
 
 A workflow that someone adds to the repository can report a check of its own called `tenir/verify`, but that report comes from GitHub Actions, not from the app. The ruleset accepts the check from the app alone, and so does the keeper, so such a report moves nothing.
 
@@ -23,7 +25,7 @@ The keeper never holds the `tenir-verify` key, so a keeper that is wrong or take
 
 - The [`gh` CLI](https://cli.github.com/), signed in as an owner of the organisation (or the account) that owns the record repository, and `jq`.
 - A browser. GitHub has no API for two steps: registering an app, and installing it.
-- On a private repository, environments and rulesets need GitHub Pro on a personal account, or GitHub Team on an organisation. Without them, `tenir onboard` sets the gate up all the same: the key goes to a repository secret, no ruleset is added, and the keeper enforces the gate, as the [security model](../security-model.md#the-gate-without-a-ruleset) says.
+- Any GitHub plan. Where the plan allows environments and rulesets on a private repository, follow every step. Where it does not, skip the environment and step 7: put the `tenir-verify` key in a repository secret, and the keeper enforces the gate, as `tenir onboard` sets it and as the [security model](../security-model.md#the-gate-without-a-ruleset) says.
 - `tenir`, for the record's starting files: the [quickstart](../quickstart.md#1-install-tenir)'s line installs it.
 
 ## What goes where
@@ -82,6 +84,8 @@ cd ..
    Keep the App ID at hand: it is also `verify-app-id` in the keeper's Secret.
 
 ## 3. The environment that holds the check's key
+
+Where your plan allows no environment on a private repository, set the key as a repository secret instead, with `gh secret set TENIR_VERIFY_PRIVATE_KEY --repo "$REPO"`, and everyone with write access is trusted with it, as [the security model](../security-model.md#the-gate-without-a-ruleset) says.
 
 The key goes into an environment that only a workflow run from the default branch may use. The gate's workflow runs on `pull_request_target`, which always runs the default branch's copy of the workflow, never the pull request's, so a pull request cannot change what runs with the key.
 
@@ -165,6 +169,8 @@ Whoever may set the repository's variables chooses the image that judges every p
 If the image is in a private package, give the record repository read access to it: in the package's settings, choose **Add Repository** under **Manage Actions access**, pick the record repository and give it the role **Read**.
 
 ## 7. The ruleset
+
+Skip this step where your plan allows no ruleset on the repository; the keeper then enforces the gate alone.
 
 A pull request is required, with no approvals, because the check decides who has to approve, from the charter. `tenir/verify` is required from the `tenir-verify` app only. Nobody may bypass it, force-push to the default branch or delete it.
 

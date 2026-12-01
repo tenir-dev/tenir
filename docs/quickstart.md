@@ -12,9 +12,10 @@ This page takes you from a Kubernetes cluster and a registry of your own to an a
 | A Kubernetes cluster you may install on, as a context of your kubeconfig, with about 6 CPUs and 8 GiB of memory free | Tenir and the platform it builds run there. Any cluster is one: a cloud's, k3s, or kind, k3d or minikube on a laptop. The platform's requests alone come to more than 4 CPUs. |
 | A Linux kernel 6.7 or newer, or 6.6.23 or newer in the 6.6 series, on the cluster's nodes | Agent Substrate's image cache needs overlayfs's `lowerdir+` option |
 | A registry path, such as `ghcr.io/acme/agents`, that the cluster's nodes and GitHub's runners can read | The cluster pulls every image it runs from it, and the gate checks the images in it. The images that onboarding copies there take 4.6 GB. |
+| An S3-compatible bucket | Agent Substrate keeps its snapshots there |
 | Docker | Builds the sample agent |
 | [`gh`](https://cli.github.com/), signed in, with the scopes `repo`, `read:org` and `workflow` | Creates the record repository and its gate, as you. `gh auth login` gives the first two, and `gh auth refresh -h github.com -s workflow` adds the third. |
-| A GitHub account or organisation, on any plan | Holds the record. Where the plan allows a ruleset on a private repository, onboarding adds one that requires the gate; where it does not, the keeper enforces the gate. The gate runs on GitHub's own runners. |
+| A GitHub account or organisation, on any plan | Holds the record. No paid plan and no runner of yours: the gate runs on GitHub's own runners, and the keeper enforces it on every account. Where the plan allows a ruleset on a private repository, onboarding adds one, so that GitHub enforces the gate too. |
 
 `tenir onboard discover`, in step 2, checks each of these and says what to change. It does not need the kernel's memory pressure counters (PSI), but without them Tenir does not learn that a run was killed for memory. Rancher Desktop's VM has them off; [onboarding by hand](guides/onboarding-by-hand.md#what-you-need) says how to see them.
 

@@ -1,14 +1,17 @@
 # Onboarding by hand
 
-This page does by hand, one step after another, what `tenir onboard` does in the [quickstart](../quickstart.md): it takes you from an empty kind cluster on your own machine to an agent that Tenir runs and keeps, a task in a gVisor sandbox, with its scenario proven. It is for someone who wants to see what each step does, or to do one of them by hand. Each step names the step of `tenir onboard` that does it, by the name that `--until` takes: `tenir onboard --until record` stops once the record is made. The [concepts](../concepts.md) page has the words in one place.
+This page does by hand, one step after another, what `tenir onboard` does in the [quickstart](../quickstart.md): it takes you from a Kubernetes cluster and a registry of your own to an agent that Tenir runs and keeps, a task in a gVisor sandbox, with its scenario proven. It is for someone who wants to see what each step does, or to do one of them by hand. Each step names the step of `tenir onboard` that does it, by the name that `--until` takes: `tenir onboard --until record` stops once the record is made. The [concepts](../concepts.md) page has the words in one place.
 
-> **Before you start.** This page has been run from start to finish once, with release 0.6.0, the keeper inside the cluster and the gate on a self-hosted runner (step 5); `suite/gate/build.sh` runs it. Tenir's own suite runs every stage of it on a kind cluster too, with the keeper in the suite's own process. [What this page does not show](#what-this-page-does-not-show) lists the other gaps.
+> **Before you start.** This page has been run from start to finish once, with release 0.6.0, the keeper inside the cluster and the gate on a self-hosted runner, as a kind registry on a laptop needed then; `suite/gate/build.sh` runs it. Tenir's own suite runs every stage of it on a kind cluster too, with the keeper in the suite's own process. [What this page does not show](#what-this-page-does-not-show) lists the other gaps.
 
 ## What you need
 
 | What | Version | Why |
 | --- | --- | --- |
-| Docker | Any recent release, with about 8 GiB of memory given to it | Runs the kind node and the local registry |
+| A Kubernetes cluster | One you may install on, with about 6 CPUs and 8 GiB of memory free; any provider's, or kind, k3d or minikube on a laptop | Tenir and the platform it builds run there. Step 2 shows one way to have a cluster on a laptop. |
+| A registry | A path, such as `ghcr.io/acme/agents`, that the cluster's nodes and GitHub's runners can read | The cluster pulls every image it runs from it, and the gate checks the images in it |
+| An S3-compatible bucket | | Agent Substrate keeps its snapshots there |
+| Docker | Any recent release | Builds the sample agent; on a laptop, it also runs a kind node |
 | A Linux kernel in Docker's VM or host | 6.7 or newer, or 6.6.23 or newer in the 6.6 series | Agent Substrate's image cache needs overlayfs's `lowerdir+` option. `docker run --rm alpine uname -r` shows it. |
 | Memory pressure counters (PSI) in that kernel | On | Without them, Tenir does not learn that a run was killed for memory. `docker run --rm alpine cat /proc/pressure/memory` shows them, or says there is no such file. Rancher Desktop's VM has them off; a kernel that has them built in turns them on with `psi=1` on its command line. |
 | A machine | amd64 or arm64 | The packs' images exist for these two |
@@ -16,7 +19,7 @@ This page does by hand, one step after another, what `tenir onboard` does in the
 | git, kubectl | kubectl for Kubernetes 1.36 or 1.37 | Agent Substrate v1.0.0 supports these two releases |
 | Rust | 1.100.0; `rustup` installs it from `rust-toolchain.toml` | Builds `tenir` from source in step 1, unless you install a release |
 | [`gh`](https://cli.github.com/), `jq` | | Creating the record repository and setting up the gate |
-| A GitHub organisation or account | GitHub Team for an organisation, or Pro for a personal account, to use environments and rulesets on a private repository | The record repository and the two GitHub apps |
+| A GitHub organisation or account | Any plan. A ruleset and a protected environment on a private repository need a paid plan; without them the keeper enforces the gate. | The record repository and the two GitHub apps |
 
 About memory and CPU: with Agent Substrate and AX on one kind node, Tenir measured 3.0 to 3.2 GiB of memory in use, and requests of 1.8 CPUs and 2.6 GiB. They were taken with Docker given 12 CPUs and 7.75 GiB, and leave out Argo CD, the keeper and the runs. With the charter below, the worker pool adds three workers of 750m CPU and 768 MiB each. Those requests alone come to more than 4 CPUs, before Argo CD and Kubernetes' own pods, so a Docker with 4 CPUs cannot hold the pool. Give it more. The [measurements of the upstream projects](../reference/upstream.md#resources-on-one-kind-node) have the details, including Docker's disk: 18 GB, of which 10 GB were build images that this page does not make.
 
@@ -45,11 +48,11 @@ tenir --version
 
 Or install a release with the [quickstart](../quickstart.md#1-install-tenir)'s line: releases are built for Linux on amd64 and arm64 and for macOS on arm64.
 
-## 2. Create the cluster
+## 2. Have a cluster
 
 > `tenir onboard` creates no cluster: it takes one you have, through a context of your kubeconfig, such as this one with `--context kind-lab`, and the registry the cluster pulls from with `--registry`.
 
-Agent Substrate needs Kubernetes features that a plain `kind create cluster` leaves off: `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest`, with the `certificates.k8s.io/v1beta1` API. Agent Substrate's own script turns them on, and also starts a local registry, `kind-registry`, that the nodes pull from at `localhost:5001` without signing in. Use the script from the release that Tenir pins:
+Use a cluster you have, and skip to step 3. The rest of this step is one way to have one on a laptop, with kind. Agent Substrate needs Kubernetes features that a plain `kind create cluster` leaves off: `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest`, with the `certificates.k8s.io/v1beta1` API. Agent Substrate's own script turns them on, and also starts a local registry, `kind-registry`, that the nodes pull from at `localhost:5001` without signing in. Use the script from the release that Tenir pins:
 
 ```bash
 git clone --depth 1 --branch v1.0.0 https://github.com/agent-substrate/substrate.git
@@ -118,17 +121,15 @@ cd ..
 
 Every change to the record is a pull request, and the gate, the check `tenir/verify`, judges each one against the charter. Follow [Setting up the gate on GitHub](gate-setup.md) from its step 2; step 1 is done. When you finish, you have:
 
-- the `tenir-verify` app installed on `acme/record`, with its key in the environment `tenir-verify` and its IDs in the repository's variables;
+- the `tenir-verify` app installed on `acme/record`, with its key in the environment `tenir-verify` (a repository secret where the plan allows no environment) and its IDs in the repository's variables;
 - the `tenir` app installed on `acme/record`, with its device flow on, and its App ID, Client ID, installation ID and private key file at hand;
 - Tenir's bot named in the charter, if your `tenir` app's slug is not `tenir`;
-- the ruleset `tenir-gate`, and a test pull request that showed the check comes from your `tenir-verify` app.
+- the ruleset `tenir-gate`, where the plan allows one, and a test pull request that showed the check comes from your `tenir-verify` app. Without a ruleset the keeper enforces the gate, and the test pull request still shows the check.
 
-On kind, the gate must also reach the kind registry. It checks every image that a pull request places, in the charter's registry. `localhost:5001` is on your machine, and GitHub's own runners cannot reach it, so they fail the workload's placement closed: its check says that the image "cannot be checked". So run the gate's job on a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners) on this machine, added to `acme/record` alone:
+The gate checks every image that a pull request places, in the charter's registry, from GitHub's own runners. A registry they can read, such as `ghcr.io`, needs nothing more. A registry on your machine, such as the kind registry at `localhost:5001`, they cannot reach, so they fail the workload's placement closed: its check says that the image "cannot be checked". Only then, run the gate's job on a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners) on this machine, added to `acme/record` alone:
 
 - In `.github/workflows/tenir-verify.yml`, set `runs-on: self-hosted`, and add `--network host` to the `docker run` that runs `verify`, so that the gate's container reaches the registry. Only ops change the gate, so the gate waits for an approval from ops on this pull request.
 - On macOS, start the runner with a `DOCKER_CONFIG` of its own that already holds an entry, and with `GIT_CONFIG_NOSYSTEM=1`. Otherwise its first `docker login` and `git fetch` wait on the keychain.
-
-A registry that GitHub's runners can read needs neither.
 
 ## 6. Copy the images
 
@@ -148,7 +149,7 @@ echo "$TENIR_IMAGE"
 
 `tenir install` makes the bootstrap manifests: Argo CD, because the cluster has no GitOps engine, the keeper, and placeholders for the Secrets it expects. They are the only objects you apply by hand, and with `--apply` Tenir applies them for you, with your kubeconfig's credentials for the context you name: server-side, as Argo CD's manifests need, namespaces and Argo CD's resource definitions first, and the rest once the definitions are established. Without `--apply`, it prints them instead.
 
-On kind, the keeper also needs the kind cluster's name, for Agent Substrate's installer, and the address at which pods reach the kind registry, which the cluster's nodes and the keeper know by different names. `--image` gives it its own image from the kind registry, which the nodes pull without signing in:
+On a kind cluster with the kind registry, the keeper also needs the kind cluster's name, for Agent Substrate's installer, and the address at which pods reach the kind registry, which the cluster's nodes and the keeper know by different names. `--image` gives it its own image from the kind registry, which the nodes pull without signing in:
 
 ```bash
 tenir install --cluster lab --repository https://github.com/acme/record.git \
@@ -277,19 +278,21 @@ From then on, Tenir keeps it. When a promise stops holding, Tenir says why on th
 
 ## Clean up
 
+If you made the cluster with the kind script in step 2, delete it as below; a cluster you brought stays as it is.
+
 > `tenir onboard down` removes from the cluster what `tenir install --uninstall` lists, through the context onboarding installed Tenir through. It deletes no cluster: the cluster, its registry and what the platform built stay.
 
 ```bash
 (cd substrate && hack/kind.sh delete cluster --name lab)
 ```
 
-The registry container `kind-registry` stays, because other kind clusters may share it. Remove it with `docker rm -f kind-registry` if nothing else uses it. The record repository and the two GitHub apps stay on GitHub until you delete them. To take Tenir off a cluster you keep, see [Uninstalling](uninstalling.md).
+The registry container `kind-registry`, if step 2 started it, stays, because other kind clusters may share it. Remove it with `docker rm -f kind-registry` if nothing else uses it. The record repository and the two GitHub apps stay on GitHub until you delete them. To take Tenir off a cluster you keep, see [Uninstalling](uninstalling.md).
 
 ## What this page does not show
 
 What this page leaves out:
 
-- **A real cluster.** One kind node, on one architecture, with an open local registry and Agent Substrate's own snapshot store. A cluster with private registries, GCS snapshot storage or more than one node is not shown. Snapshot storage on S3 is not supported yet.
+- **Every kind of cluster.** This page was run on one kind node, on one architecture, with an open local registry and Agent Substrate's own snapshot store. A cluster with private registries, S3 snapshot storage or more than one node is not shown.
 - **A model.** The keeper that this page installs is not started with `--engine-model-secret`, so it runs no engine: it drafts from what it measures and from the image's labels, and explains nothing in words of its own.
 - **Notifications.** The charter's `notify` sends decisions to webhooks; this page sets none.
 - **Reach and credentials.** The sample agent reaches nothing. A workload that calls a model or an API needs the charter's `reach` and `credentials`, and ops to approve them.

@@ -58,6 +58,8 @@ The keeper writes only in its own namespace, and starts runs in the teams' runs 
 
 The **gate** is a required check on the record repository, named `tenir/verify`. On every pull request a GitHub Actions workflow runs `tenir verify`, and a GitHub App of its own, `tenir-verify`, posts the result. The keeper does not hold that app's key.
 
+The gate runs on GitHub's own runners, and needs no paid plan. The keeper also judges each commit on `main` with the gate's own judgement, and applies only the commits that passed, so the gate binds on every account. A GitHub ruleset adds GitHub's enforcement where the plan allows one.
+
 The gate judges a pull request with the charter as it stands on the default branch, never as the pull request changes it. It passes the pull request when the charter lets it merge as it is. Otherwise it names who still has to approve, or it refuses. The [security model](security-model.md#what-the-gate-enforces) lists its rules, and [setting up the gate](guides/gate-setup.md) says how to install it.
 
 ## The charter

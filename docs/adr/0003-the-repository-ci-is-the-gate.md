@@ -2,7 +2,7 @@
 
 This record explains why the check that judges Tenir's changes runs in the record repository's CI rather than in the keeper, and what makes it hold. It is for operators setting up a record repository and for contributors changing `tenir verify`.
 
-- **Status:** Accepted, amended on 2026-11-21 and 2026-11-28
+- **Status:** Accepted, amended on 2026-11-21, 2026-11-28 and 2026-12-01
 - **Date:** 2026-11-18
 
 ## Context
@@ -38,7 +38,7 @@ As it stands today, these rules make the check hold against a keeper that is wro
 
 ### Bad
 
-- **The gate binds only where the Git host enforces it.** The default branch needs a ruleset that requires a pull request and the `tenir/verify` check from the `tenir-verify` app, with nobody allowed to bypass it. On a private GitHub repository, environments and rulesets need GitHub Pro on a personal account, or Team on an organisation. Without them, nothing on GitHub stops a change that skips the gate. [Setting up the gate](../guides/gate-setup.md) gives the steps.
+- **GitHub enforces the gate only where the plan allows a ruleset.** A ruleset that requires a pull request and the `tenir/verify` check from the `tenir-verify` app, with nobody allowed to bypass it, makes GitHub refuse a change that skips the gate. Some plans allow none on a private repository. There the keeper holds the limit, as the 2026-12-01 note says. [Setting up the gate](../guides/gate-setup.md) gives the steps.
 - **Authorship is only as good as GitHub's record of who pushed.** Being the author meets a crew's need only when the opener and everyone who pushed to the pull request are in that crew, and a change that Tenir's identity pushed to is judged as Tenir's. The gate reads who pushed from the repository's activity, which holds no fork's pushes and keeps nothing past GitHub's retention, so a pull request from a fork always needs an approval. So that a person can accept Tenir's draft of their own workload, the keeper no longer pushes its draft onto their pull request: it puts it in its card, and `tenir accept` commits it in the person's name.
 - **The judging image is named by tag.** The gate's workflow runs Tenir's image, and the judging release's, by tag and not by digest. It has no source of a release's digest that neither a pull request nor Tenir's identity can write.
 - **One approval from ops covers the whole first build.** Every step is still judged by its own class, but a single approval meets them all, and Argo CD applies each step's objects once the earlier ones are healthy, before Tenir's own checks of them.
@@ -48,3 +48,7 @@ As it stands today, these rules make the check hold against a keeper that is wro
 ## Alternatives considered
 
 - **Let the keeper check itself.** One place fewer to set up and run, and no limit at all once the keeper is compromised.
+
+## Note, 2026-12-01
+
+The gate now binds on every account. The keeper judges each commit on `main` with the gate's own judgement, and pins Argo CD to the last commit that passed. A failing commit is not applied, and opens a decision to revert it or keep it. A ruleset adds GitHub's enforcement where the plan allows one, and the gate runs on GitHub's own runners, so a person needs no paid plan and no runner. [The security model](../security-model.md#the-gate-without-a-ruleset) says what remains. Onboarding takes the person's own cluster and creates none.

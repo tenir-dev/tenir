@@ -29,7 +29,7 @@ This page lists what Tenir has to work within: what it builds on, what a cluster
 | Constraint | What follows | Source |
 | --- | --- | --- |
 | GitHub is the only Git host | The keeper refuses any other. The record's branch is `main`, which the keeper reads and merges into. | [`tenir keeper`](../reference/cli.md#tenir-keeper) |
-| The gate binds only where GitHub enforces it | A ruleset, a protected environment and read-only workflow tokens are needed; on a private repository they need GitHub Team for an organisation, or Pro for a personal account. | [Setting up the gate](../guides/gate-setup.md) |
+| The gate binds on every account | The keeper judges each commit on `main` with the gate's own judgement and applies only what passed. A ruleset and a protected environment add GitHub's own enforcement where the plan allows them; no paid plan and no runner of the person's is needed. | [Setting up the gate](../guides/gate-setup.md) |
 | Argo CD is the only GitOps engine | Tenir installs Argo CD, or adds its projects and applications to the one already there. | [Decision record 0006](../adr/0006-outside-systems-through-adapters.md) |
 | A record holds one charter | One record keeps one cluster. | [Concepts](../concepts.md#the-charter) |
 

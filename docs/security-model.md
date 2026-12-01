@@ -18,7 +18,7 @@ Each of these has limits. The [last section](#what-tenir-does-not-protect-agains
 | Boundary | What crosses it | What guards it |
 | --- | --- | --- |
 | People and GitHub | Pull requests, approvals and merges | GitHub's sign-in. Tenir knows people only by their GitHub login, and the charter says who is ops and who is on each team. |
-| GitHub and the cluster | What merges to the record's default branch | The gate, enforced by a GitHub ruleset. Argo CD applies only the default branch. |
+| GitHub and the cluster | What merges to the record's default branch | The gate, enforced by the keeper on every account, and by a GitHub ruleset where the plan allows one. Argo CD applies only the default branch, up to the last commit that passed. |
 | The gate and the keeper | The `tenir/verify` check | Two GitHub Apps. The keeper holds Tenir's app, never the gate's, and counts a check only from the gate's app. |
 | The keeper and the rest of the cluster | Kubernetes API calls | The keeper's service account and its roles. |
 | The sandbox and everything else | The agent's processes and its network traffic | gVisor, and Agent Substrate's egress gateway. |
@@ -112,13 +112,13 @@ A person's change to a workload always needs the workload's team, and declaring 
 
 ### What GitHub must enforce
 
-The gate only advises unless GitHub requires it. [Setting up the gate](guides/gate-setup.md) installs what makes it binding:
+The gate binds on every account, because the keeper judges each commit on the default branch itself, as [the next section](#the-gate-without-a-ruleset) says. Where the plan allows it, GitHub enforces the gate as well, and then a failing change never reaches the default branch. [Setting up the gate](guides/gate-setup.md) installs what makes that so:
 
 - a ruleset on the default branch: a pull request is required, `tenir/verify` is required from the `tenir-verify` app only, nobody may bypass, force-push or delete;
 - the environment `tenir-verify`, which holds the gate app's key and admits only the default branch;
 - workflows with a read-only token that cannot approve pull requests.
 
-On a private repository, rulesets and environments need a paid GitHub plan. The keeper adds its own two guards: it counts `tenir/verify` only from the app whose ID its Secret names (`verify-app-id`), and it merges only pull requests whose author is the charter's bot. `tenir accept` merges only the declaration's own pull request, and only once that app's check has passed on its head.
+On a private repository, rulesets and environments need a paid GitHub plan, and the gate does not need one: no plan and no runner of yours is required. The keeper adds its own guards: the judgement of each commit on the default branch, and two checks: it counts `tenir/verify` only from the app whose ID its Secret names (`verify-app-id`), and it merges only pull requests whose author is the charter's bot. `tenir accept` merges only the declaration's own pull request, and only once that app's check has passed on its head.
 
 ## What runs where, and with what rights
 
@@ -213,7 +213,7 @@ Each item below is true of the code today.
 
 - **Ops.** Any one person in the charter's `people.ops` can change the charter, approve any change and answer any ops decision, alone. Tenir has no two-person rule. Whoever administers the record repository can change its ruleset and its environment, and whoever has `cluster-admin` can change the cluster around Tenir.
 - **A stolen sign-in.** Tenir knows people only by their GitHub login. Whoever holds a person's GitHub session, or the sign-in the CLI keeps on their machine, acts as them.
-- **A repository where GitHub does not enforce the gate.** Without the ruleset and the environment, which a private repository has only on a paid plan, nothing on GitHub stops a merge or a push to the default branch that the gate never passed, by a person with write access or by Tenir's identity, and anyone who holds the gate's key can post a passing `tenir/verify`. The keeper holds the limit instead: it judges each commit on the default branch with the gate's own judgement, as the pull request that brought it, before Argo CD may apply it, and pins Tenir's two Argo CD applications to the last commit that passed. A commit that did not pass is not applied: the cluster stays on what passed, ops get a decision, and Tenir changes nothing until the default branch passes again. Only someone with rights in the cluster can move the pin.
+- **A repository where GitHub does not enforce the gate.** Without the ruleset and the environment, which some plans allow on a private repository, nothing on GitHub stops a merge or a push to the default branch that the gate never passed, by a person with write access or by Tenir's identity, and anyone who holds the gate's key can post a passing `tenir/verify`. The keeper holds the limit instead: it judges each commit on the default branch with the gate's own judgement, as the pull request that brought it, before Argo CD may apply it, and pins Tenir's two Argo CD applications to the last commit that passed. A commit that did not pass is not applied: the cluster stays on what passed, ops get a decision, and Tenir changes nothing until the default branch passes again. Only someone with rights in the cluster can move the pin.
 - **Who pushed is what GitHub's activity says.** The gate's workflow reads who pushed to a pull request's branch from the repository's activity: each push, force push and the branch's creation, since the branch was last created. Being the author then meets a crew's need only when the opener and each of them are in that crew, and a pull request that Tenir's identity pushed to is judged as Tenir's, so a commit someone else pushes onto a person's pull request needs an approval from the crew. Tenir never pushes onto a person's pull request: its draft of a declaration is in its card, and `tenir accept` commits it in the person's name. What this does not cover:
   - A pull request from a fork. Its pushes are not in the repository's activity, so who pushed is not known and being its author meets no need: it always needs an approval.
   - What GitHub no longer keeps. A push older than the activity GitHub keeps is not seen. A pull request whose activity names nobody, or names an account GitHub no longer has, is judged as one from a fork, but one whose older pushes alone have aged out is judged by the pushes that remain.
@@ -228,7 +228,7 @@ Each item below is true of the code today.
 
 ### The gate without a ruleset
 
-The gate runs on GitHub's own runners, `ubuntu-latest`, so no runner of the person's holds anything of theirs. Where the record's owner's plan allows no environment and no ruleset on a private repository, as on a free personal account, `tenir onboard` adds neither and says so. The `tenir-verify` app's key is then a secret of the repository, not of an environment that only the default branch may use. GitHub lets anyone with write access push to the default branch, merge a pull request whose check did not pass, or read that key from a workflow of their own and post the check as the app. The keeper is what keeps a commit that did not pass from reaching the cluster, and on such a record everyone with write access is trusted with the gate's key.
+The gate runs on GitHub's own runners, `ubuntu-latest`, so no runner of the person's holds anything of theirs. Where the record's owner's plan allows no environment and no ruleset on a private repository, as on a free account, `tenir onboard` adds neither and says so. The `tenir-verify` app's key is then a secret of the repository, not of an environment that only the default branch may use. GitHub lets anyone with write access push to the default branch, merge a pull request whose check did not pass, or read that key from a workflow of their own and post the check as the app. The keeper is what keeps a commit that did not pass from reaching the cluster, and on such a record everyone with write access is trusted with the gate's key.
 
 ### The keeper and the Jobs it starts
 
