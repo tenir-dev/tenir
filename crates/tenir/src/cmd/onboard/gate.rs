@@ -7,9 +7,12 @@
 //! the default branch may use, with the app's key as its secret, which `gh`
 //! seals for the environment as the guide does, from the key's file;
 //! workflows with a read-only token that cannot approve; and the ruleset
-//! `tenir-gate`, which requires `tenir/verify` from that app alone. Then a
-//! pull request that changes only the README shows that the check comes
-//! from the app, on the record's runner, and passes. The ruleset is made
+//! `tenir-gate`, which requires `tenir/verify` from that app alone, where
+//! the owner's plan allows a ruleset on a private repository. Where it does
+//! not, as on a free personal account, there is no ruleset, and the keeper
+//! enforces the gate: it lets nothing that did not pass reach the cluster.
+//! Then a pull request that changes only the README shows that the check
+//! comes from the app, on GitHub's runners, and passes. The ruleset is made
 //! after the app is installed on the record, since GitHub accepts only an
 //! app installed there.
 
@@ -43,7 +46,10 @@ const IMAGE_VARIABLE: &str = "TENIR_IMAGE_REPOSITORY";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Made {
-    pub ruleset: u64,
+    /// The ruleset `tenir-gate`, or `None` where the owner's plan allows
+    /// none and the keeper alone enforces the gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruleset: Option<u64>,
     /// The test pull request, closed once its check is posted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_with: Option<u64>,
@@ -139,7 +145,6 @@ pub async fn make(
     slot: &mut Option<Made>,
 ) -> anyhow::Result<String> {
     let repository = &inputs.record.repository;
-    let branch = &inputs.record.default_branch;
     let app = inputs.verify;
 
     // Step 2: the app's IDs.
@@ -157,7 +162,83 @@ pub async fn make(
     variable(github, repository, IMAGE_VARIABLE, inputs.image_repository).await?;
     let image_repository = Some(inputs.image_repository.to_owned());
 
-    // Step 3: the environment, for the default branch alone, with the key.
+    // The owner's plan: environments and rulesets on a private repository
+    // come with GitHub Pro or Team. Without them, the key is a repository
+    // secret, and the keeper enforces the gate.
+    let allowed = record::rulesets_allowed(github, inputs.record).await?;
+    if allowed {
+        environment(github, inputs).await?;
+    } else {
+        (inputs.say)(&format!(
+            "{}'s plan allows no environment and no ruleset on a private repository: the gate's key goes to a secret of {repository}, and the keeper enforces the gate there.",
+            repository.split('/').next().unwrap_or_default()
+        ));
+        exec::must(
+            &Change::RepositorySecret {
+                repository: repository.clone(),
+                name: KEY_SECRET.to_owned(),
+                from: app.key_file.clone(),
+            },
+            Duration::from_secs(60),
+        )
+        .await?;
+        github
+            .expect(
+                Method::GET,
+                &format!("/repos/{repository}/actions/secrets/{KEY_SECRET}"),
+                None,
+                &[200],
+            )
+            .await?;
+    }
+
+    // Step 6: a read-only token that cannot approve.
+    github
+        .expect(
+            Method::PUT,
+            &format!("/repos/{repository}/actions/permissions/workflow"),
+            Some(&json!({ "default_workflow_permissions": "read", "can_approve_pull_request_reviews": false })),
+            &[204],
+        )
+        .await?;
+
+    // Step 7: the ruleset, once, where the owner's plan allows it.
+    let ruleset_id = if allowed {
+        Some(ruleset_made(github, inputs).await?)
+    } else {
+        None
+    };
+    *slot = Some(Made {
+        ruleset: ruleset_id,
+        checked_with: None,
+        image_repository: image_repository.clone(),
+    });
+
+    // Step 8: a pull request that changes only the README.
+    let number = check(github, inputs).await?;
+    *slot = Some(Made {
+        ruleset: ruleset_id,
+        checked_with: Some(number),
+        image_repository,
+    });
+    let required = match ruleset_id {
+        Some(id) => format!("ruleset tenir-gate {id}"),
+        None => format!(
+            "no environment and no ruleset, which {}'s plan allows none of on a private repository: the keeper enforces the gate",
+            repository.split('/').next().unwrap_or_default()
+        ),
+    };
+    Ok(format!(
+        "{required}; the check tenir/verify on pull request {number} came from {} and passed",
+        app.slug
+    ))
+}
+
+/// Step 3: the environment, for the default branch alone, with the key.
+async fn environment(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<()> {
+    let repository = &inputs.record.repository;
+    let branch = &inputs.record.default_branch;
+    let app = inputs.verify;
     let environment = format!("/repos/{repository}/environments/{ENVIRONMENT}");
     github
         .expect(
@@ -209,18 +290,12 @@ pub async fn make(
             &[200],
         )
         .await?;
+    Ok(())
+}
 
-    // Step 6: a read-only token that cannot approve.
-    github
-        .expect(
-            Method::PUT,
-            &format!("/repos/{repository}/actions/permissions/workflow"),
-            Some(&json!({ "default_workflow_permissions": "read", "can_approve_pull_request_reviews": false })),
-            &[204],
-        )
-        .await?;
-
-    // Step 7: the ruleset, once.
+/// The ruleset `tenir-gate` on the record, found or made: its ID.
+async fn ruleset_made(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
+    let repository = &inputs.record.repository;
     let rulesets = github
         .expect(
             Method::GET,
@@ -235,7 +310,7 @@ pub async fn make(
         .flatten()
         .find(|r| r["name"].as_str() == Some("tenir-gate"))
         .and_then(|r| r["id"].as_u64());
-    let ruleset_id = match found {
+    Ok(match found {
         Some(id) => id,
         None => {
             (inputs.say)(&format!("Creating the ruleset tenir-gate on {repository}."));
@@ -243,31 +318,14 @@ pub async fn make(
                 .expect(
                     Method::POST,
                     &format!("/repos/{repository}/rulesets"),
-                    Some(&ruleset(app.id)),
+                    Some(&ruleset(inputs.verify.id)),
                     &[201],
                 )
                 .await?["id"]
                 .as_u64()
                 .unwrap_or_default()
         }
-    };
-    *slot = Some(Made {
-        ruleset: ruleset_id,
-        checked_with: None,
-        image_repository: image_repository.clone(),
-    });
-
-    // Step 8: a pull request that changes only the README.
-    let number = check(github, inputs).await?;
-    *slot = Some(Made {
-        ruleset: ruleset_id,
-        checked_with: Some(number),
-        image_repository,
-    });
-    Ok(format!(
-        "ruleset tenir-gate {ruleset_id}; the check tenir/verify on pull request {number} came from {} and passed",
-        app.slug
-    ))
+    })
 }
 
 /// The test pull request, or the one a run before left open: its check must
@@ -293,7 +351,7 @@ async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
         None => open_pull(github, inputs).await?,
     };
     (inputs.say)(&format!(
-        "Waiting for the gate's check on pull request {number}, which runs on the record's runner."
+        "Waiting for the gate's check on pull request {number}, which runs on GitHub's runners."
     ));
     let deadline = tokio::time::Instant::now() + CHECK_LIMIT;
     let found = loop {
@@ -343,7 +401,7 @@ async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
         }
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!(
-                "no check tenir/verify on pull request {number} within {} minutes: is the record's runner online? It stays open, and tenir onboard checks it again",
+                "no check tenir/verify on pull request {number} within {} minutes: did the workflow run on GitHub's runners? It stays open, and tenir onboard checks it again",
                 CHECK_LIMIT.as_secs() / 60
             );
         }

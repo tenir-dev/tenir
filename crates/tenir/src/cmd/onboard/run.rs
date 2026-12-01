@@ -99,7 +99,7 @@ pub async fn run_until(
 /// Which change the person agrees to, once, before onboarding makes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
-    /// The kind cluster, its registry, and what is applied to it.
+    /// The person's cluster, and what is applied to it through their context.
     Cluster,
     /// The record repository, and the gate on GitHub.
     Github,
@@ -134,10 +134,6 @@ pub struct Env<'a> {
     /// Whether a question can be asked at a prompt.
     pub interactive: bool,
     pub store: &'a Store,
-    /// Where kind's releases are fetched from.
-    pub releases: String,
-    /// A registry port the person chose, for the registry onboarding starts.
-    pub registry_port: Option<u16>,
     /// GitHub's API, and its pages.
     pub api: String,
     pub web: String,
@@ -234,9 +230,9 @@ pub fn ask(question: &str) -> anyhow::Result<bool> {
     ))
 }
 
-/// The steps this release runs: the choices, the kind cluster, the record,
-/// the two apps, the gate's runner and the gate, and from the sample task to
-/// "kept". Every other step says that it is not built yet.
+/// The steps this release runs: the choices, preflight on the person's
+/// cluster, the record, the two apps and the gate, and from the sample task
+/// to "kept". Every other step says that it is not built yet.
 pub struct Release<'a> {
     pub plan: &'a Plan,
     pub env: &'a Env<'a>,
@@ -264,13 +260,12 @@ impl Steps for Release<'_> {
             StepId::Docker => state.chosen.docker.clone_from(&chosen.docker),
             // The state is the cluster's, by its name.
             StepId::Cluster => {}
-            StepId::KindCluster => return self.kind_cluster(state).await,
+            StepId::Preflight => return self.preflight(state).await,
             StepId::Record => return self.record(state).await,
             StepId::RulesetCheck => return self.ruleset_check(state).await,
             StepId::VerifyApp | StepId::VerifyInstall | StepId::TenirApp | StepId::TenirInstall => {
                 return self.click(step.id, state).await;
             }
-            StepId::Runner => return self.runner(state).await,
             StepId::Gate => return self.gate(state).await,
             StepId::Images => return self.images(state).await,
             StepId::Install => return self.install(state).await,
@@ -447,9 +442,12 @@ impl Release<'_> {
                     .to_owned(),
             ));
         };
-        let Some(cluster_made) = state.kind.clone() else {
-            anyhow::bail!("the kind cluster of {} is not made yet", chosen.cluster);
+        let (Some(context), Some(registry)) =
+            (state.chosen.context.clone(), state.chosen.registry.clone())
+        else {
+            anyhow::bail!("preflight has not read the cluster {} yet", chosen.cluster);
         };
+        let kubeconfig = state.chosen.kubeconfig.clone();
         let full = format!("{owner}/{}", chosen.repository);
         let question = format!(
             "Create the private repository {full} on GitHub, with the charter of {} as its first commit?",
@@ -465,7 +463,9 @@ impl Release<'_> {
             repository: &chosen.repository,
             cluster: &chosen.cluster,
             team: &chosen.team,
-            cluster_made: &cluster_made,
+            context: &context,
+            kubeconfig: kubeconfig.as_deref(),
+            registry: &registry,
             keep: &keep,
             say: self.env.say,
         };
@@ -490,37 +490,11 @@ impl Release<'_> {
                 made.repository
             ))));
         }
-        Ok(Outcome::Waits(format!(
-            "{}'s plan has no rulesets on a private repository, so the gate cannot be required on {}: move it to GitHub Pro or Team, then run tenir onboard again",
+        Ok(Outcome::Done(Some(format!(
+            "{}'s plan allows no ruleset on a private repository, so the keeper enforces the gate on {}",
             made.repository.split('/').next().unwrap_or_default(),
             made.repository
-        )))
-    }
-
-    async fn runner(&self, state: &mut State) -> anyhow::Result<Outcome> {
-        let chosen = &self.plan.chosen;
-        let (Some(record), Some(cluster_made)) = (state.record.clone(), state.kind.clone()) else {
-            anyhow::bail!("the kind cluster and the record repository are not made yet");
-        };
-        let github = super::gh::GitHub::from_gh(&self.env.api).await?;
-        let work = self.env.store.runner(&chosen.cluster);
-        let inputs = super::runner::Inputs {
-            cluster: &chosen.cluster,
-            record: &record,
-            network: &cluster_made.network,
-            docker_context: chosen.docker.as_deref(),
-            work: &work,
-            web: &self.env.web,
-            say: self.env.say,
-        };
-        match super::runner::make(&github, &inputs, &mut state.runner).await {
-            Ok(note) => Ok(Outcome::Done(Some(note))),
-            Err(e) => {
-                // What was started stays known, for a run again and for down.
-                self.env.store.save(state)?;
-                Err(e)
-            }
-        }
+        ))))
     }
 
     async fn gate(&self, state: &mut State) -> anyhow::Result<Outcome> {
@@ -548,8 +522,8 @@ impl Release<'_> {
     /// The release's images, copied into the cluster's registry, and Tenir's
     /// own kept, pinned by digest, for the step `install`.
     async fn images(&self, state: &mut State) -> anyhow::Result<Outcome> {
-        let Some(cluster) = state.kind.clone() else {
-            anyhow::bail!("the kind cluster is not made yet");
+        let Some(registry) = state.chosen.registry.clone() else {
+            anyhow::bail!("no registry is named yet");
         };
         let repository = &self.plan.chosen.image_repository;
         state.chosen.image_repository = Some(repository.clone());
@@ -573,7 +547,7 @@ impl Release<'_> {
             self.env.store.save(state)?;
         }
         let inputs = super::images::Inputs {
-            registry: &cluster.registry_path,
+            registry: &registry,
             repository,
             say: self.env.say,
         };
@@ -586,20 +560,20 @@ impl Release<'_> {
         })
     }
 
-    /// Tenir installed on the kind cluster, in the person's name, with the
+    /// Tenir installed on the person's cluster, through their context, with the
     /// keeper's real credentials; then the keeper's Service, kept for the
     /// commands that reach it.
     async fn install(&self, state: &mut State) -> anyhow::Result<Outcome> {
         let chosen = &self.plan.chosen;
-        let (Some(cluster), Some(record), Some(images), Some(tenir), Some(verify)) = (
-            state.kind.clone(),
+        let (Some(context), Some(record), Some(images), Some(tenir), Some(verify)) = (
+            state.chosen.context.clone(),
             state.record.clone(),
             state.images.clone(),
             state.apps.tenir.clone(),
             state.apps.verify.clone(),
         ) else {
             anyhow::bail!(
-                "the kind cluster, the record repository, the release's images and the two apps are not made yet"
+                "the cluster's context, the record repository, the release's images and the two apps are not there yet"
             );
         };
         let question = format!(
@@ -611,13 +585,13 @@ impl Release<'_> {
         }
         let inputs = super::install::Inputs {
             cluster: &chosen.cluster,
-            context: &cluster.context,
+            context: &context,
+            kubeconfig: state.chosen.kubeconfig.as_deref(),
             web: &self.env.web,
             record: &record,
             tenir: &tenir,
             verify: &verify,
             image: &images.tenir_image,
-            registry_port: cluster.registry.as_ref().map(|r| r.port),
             say: self.env.say,
         };
         let (note, keeper) = super::install::make(&inputs).await?;
@@ -674,13 +648,13 @@ impl Release<'_> {
 
     async fn sample(&self, state: &mut State) -> anyhow::Result<Outcome> {
         let chosen = &self.plan.chosen;
-        let (Some(record), Some(made), Some(verify)) = (
+        let (Some(record), Some(registry), Some(verify)) = (
             state.record.clone(),
-            state.kind.clone(),
+            state.chosen.registry.clone(),
             state.apps.verify.clone(),
         ) else {
             anyhow::bail!(
-                "the record repository, the kind cluster and the app tenir-verify are not made yet"
+                "the record repository, the registry and the app tenir-verify are not there yet"
             );
         };
         let folder = self
@@ -692,7 +666,7 @@ impl Release<'_> {
             api: &self.env.api,
             record: &record.repository,
             team: &chosen.team,
-            registry: &made.registry_path,
+            registry: &registry,
             docker_context: chosen.docker.as_deref(),
             folder: &folder,
             verify_app: verify.id,
@@ -723,67 +697,49 @@ impl Release<'_> {
             },
             bot: format!("{}[bot]", tenir.slug),
             team: chosen.team.clone(),
-            since: state.done.get(StepId::KindCluster.name()).map(|d| d.at),
+            since: state.done.get(StepId::Preflight.name()).map(|d| d.at),
         })
     }
 
-    async fn kind_cluster(&self, state: &mut State) -> anyhow::Result<Outcome> {
+    /// The person's cluster, read through their context with preflight,
+    /// and the registry it pulls from: kept among the choices once
+    /// preflight finds every requirement met. It changes nothing on the
+    /// cluster, so it asks nothing.
+    async fn preflight(&self, state: &mut State) -> anyhow::Result<Outcome> {
         let chosen = &self.plan.chosen;
-        let tools = self.env.store.tools();
-        let fetching = match super::kind::present(&tools).await {
-            Ok(_) => String::new(),
-            Err(_) => format!(
-                ", after fetching kind {} from GitHub and checking it by its sum",
-                super::kind::VERSION
-            ),
+        let Some(context) = chosen.context.clone() else {
+            return Ok(Outcome::Waits(
+                "no context of your kubeconfig is named, and none is current: name the cluster Tenir is installed on with --context, and its kubeconfig with --kubeconfig".to_owned(),
+            ));
         };
-        let question = format!(
-            "Create the kind cluster {} and its registry in Docker{fetching}?",
+        let Some(registry) = chosen.registry.clone() else {
+            return Ok(Outcome::Waits(
+                "no registry is named: Tenir creates none, so name the one the cluster pulls from with --registry, such as --registry ghcr.io/acme/agents".to_owned(),
+            ));
+        };
+        (self.env.say)(&format!(
+            "Reading the cluster {} through the context {context} with tenir preflight.",
             chosen.cluster
-        );
-        if let Some(why) = self.env.agree(Side::Cluster, &question, state)? {
-            return Ok(Outcome::Waits(why));
-        }
-        let inputs = super::kind::Inputs {
-            cluster: &chosen.cluster,
-            docker_context: chosen.docker.as_deref(),
-            registry: chosen.registry.as_deref(),
-            registry_port: self.env.registry_port,
-            tools: &tools,
-            releases: &self.env.releases,
-            say: self.env.say,
-        };
-        let made = super::kind::make(&inputs, &mut state.kind).await;
-        // The cluster's registry is kept among the choices from the moment
-        // it is there, the one the person named and the port of the one
-        // onboarding started, so that a run after down makes the cluster
-        // with the same registry, which the record names.
-        if let Some(made) = &state.kind {
-            state.chosen.registry.clone_from(&chosen.registry);
-            if let Some(registry) = made.registry.as_ref().filter(|r| r.started) {
-                state.chosen.registry_port = Some(registry.port);
-            }
-        }
-        let judged = match made {
-            Ok(judged) => judged,
-            Err(e) => {
-                // What was made stays known, for a run again and for down.
-                self.env.store.save(state)?;
-                return Err(e);
-            }
-        };
+        ));
+        let judged =
+            super::cluster::read_preflight(chosen.kubeconfig.as_deref(), &context, Some(&registry))
+                .await
+                .map_err(|why| {
+                    anyhow::anyhow!("tenir preflight could not read {context}: {why}")
+                })?;
         if judged.not_met > 0 {
-            // Kept, so that a run again finds the cluster it made.
-            self.env.store.save(state)?;
             anyhow::bail!(
-                "the cluster {} is made, and tenir preflight finds {} requirement(s) not met: {}",
-                chosen.cluster,
+                "tenir preflight finds {} requirement(s) of the cluster {} not met, through the context {context}: {}",
                 judged.not_met,
+                chosen.cluster,
                 judged.not_met_reasons.join("; ")
             );
         }
+        state.chosen.context = Some(context.clone());
+        state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
+        state.chosen.registry = Some(registry);
         Ok(Outcome::Done(Some(format!(
-            "tenir preflight: {} met, 0 not met, {} unknown",
+            "tenir preflight on {context}: {} met, 0 not met, {} unknown",
             judged.met, judged.unknown
         ))))
     }
@@ -805,6 +761,8 @@ mod tests {
             cluster: plan::DEFAULT_CLUSTER.into(),
             team: plan::DEFAULT_TEAM.into(),
             docker: None,
+            context: None,
+            kubeconfig: None,
             registry: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
         }
@@ -823,8 +781,6 @@ mod tests {
             approve: Vec::new(),
             interactive: false,
             store,
-            releases: String::new(),
-            registry_port: None,
             api: "http://127.0.0.1:9".to_owned(),
             web: "http://127.0.0.1:9".to_owned(),
             tell: &nothing,
@@ -860,7 +816,7 @@ mod tests {
             .iter()
             .map(|s| s.id)
             .collect();
-        assert_eq!(all.len(), 19);
+        assert_eq!(all.len(), 18);
         for (k, killed_at) in all.iter().enumerate() {
             let dir = tempfile::TempDir::new().expect("temp dir");
             let store = Store::at(dir.path());
@@ -974,23 +930,9 @@ mod tests {
                     let parent = parent.parent().expect("parent").parent().expect("parent");
                     std::fs::write(parent.join("login.json"), login).expect("login");
                 }
-                StepId::Runner => {
-                    // The registration token goes through a file of the person's.
-                    let token = "AABF3JGZDX3P5PMEXLND6TS6FCWO6".to_owned();
-                    self.secrets.push(token.clone());
-                    let work = self.store.runner("tenir");
-                    std::fs::create_dir_all(&work).expect("runner's folder");
-                    std::fs::write(work.join(".registration"), token).expect("token");
-                    state.runner = Some(super::super::runner::Made {
-                        name: "tenir-tenir-runner".into(),
-                        label: "tenir-tenir".into(),
-                        id: Some(42),
-                        work,
-                    });
-                }
                 StepId::Gate => {
                     state.gate = Some(super::super::gate::Made {
-                        ruleset: 77,
+                        ruleset: Some(77),
                         checked_with: Some(3),
                         image_repository: None,
                     });
@@ -1028,7 +970,7 @@ mod tests {
             .expect("run");
         assert_eq!(end, End::Kept);
         let text = std::fs::read_to_string(store.path("tenir")).expect("state");
-        assert_eq!(making.secrets.len(), 8);
+        assert_eq!(making.secrets.len(), 7);
         for secret in &making.secrets {
             assert!(
                 !text.contains(secret.as_str()),
@@ -1051,7 +993,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn this_release_records_the_choices_then_asks_before_the_cluster() {
+    async fn this_release_records_the_choices_then_waits_for_a_context() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let store = Store::at(dir.path());
         let mut state = State::new("tenir");
@@ -1084,21 +1026,12 @@ mod tests {
         let End::Waits { step, why } = end else {
             panic!("{end:?}")
         };
-        assert_eq!(step.id, StepId::KindCluster);
-        assert!(
-            why.starts_with(
-                "it asks first: Create the kind cluster tenir and its registry in Docker"
-            ),
-            "{why}"
-        );
-        assert!(
-            why.ends_with("Run tenir onboard --yes once you agree"),
-            "{why}"
-        );
+        assert_eq!(step.id, StepId::Preflight);
+        assert!(why.contains("--context"), "{why}");
         let state = store.load("tenir").expect("load").expect("state");
         assert_eq!(state.chosen.repository.as_deref(), Some("tenir-record"));
         assert_eq!(state.chosen.team.as_deref(), Some("growth"));
         assert!(state.agreed.cluster.is_none(), "nothing was agreed");
-        assert!(state.kind.is_none(), "nothing was made");
+        assert!(state.chosen.context.is_none(), "no context was read");
     }
 }

@@ -4,9 +4,8 @@
 //! What onboarding shows. Every line it prints, every question it asks and
 //! every error it tells goes through the secret filter, and then past the
 //! secrets onboarding holds, which are hidden by value. An app's client
-//! secret and its webhook secret are hex, and a runner's registration token
-//! is letters and digits: shapes that no rule of the filter can tell from a
-//! commit or an ID. So each is held from the moment onboarding reads it or
+//! secret and its webhook secret are hex: a shape that no rule of the
+//! filter can tell from a commit or an ID. So each is held from the moment onboarding reads it or
 //! GitHub gives it, and hidden as itself in everything shown after.
 
 use std::path::Path;

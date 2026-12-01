@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The step `install`: Tenir's bootstrap manifests, as `tenir install`
-//! prints them, applied to the kind cluster through the person's own
-//! kubeconfig, with the keeper's real credentials in place of the
+//! prints them, applied to the person's cluster through their own
+//! kubeconfig's context, with the keeper's real credentials in place of the
 //! placeholders, so that the keeper starts on them and nothing is restarted
 //! by hand. Then it waits until the keeper is ready, and keeps where it
 //! answers: its Service, which a later command reaches through a
-//! port-forward of the person's own.
+//! port-forward of the person's own. `down` removes what `tenir install
+//! --uninstall` lists, through the same context, and nothing else.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
@@ -28,10 +30,12 @@ const KEEPER: &str = "tenir-keeper";
 const READY: Duration = Duration::from_secs(300);
 
 pub struct Inputs<'a> {
-    /// The cluster's name, in kind and in the record.
+    /// The cluster's name in the record.
     pub cluster: &'a str,
-    /// The kubeconfig's context of the kind cluster.
+    /// The context of the person's kubeconfig, and the kubeconfig when it
+    /// is not the one `kubectl` uses.
     pub context: &'a str,
+    pub kubeconfig: Option<&'a Path>,
     /// GitHub's pages, where Argo CD clones the record from.
     pub web: &'a str,
     pub record: &'a record::Made,
@@ -42,23 +46,12 @@ pub struct Inputs<'a> {
     pub verify: &'a App,
     /// Tenir's own image in the cluster's registry, pinned by its digest.
     pub image: &'a str,
-    /// The port of the registry onboarding started on this machine, which
-    /// the cluster's pods reach as `kind-registry:5000`.
-    pub registry_port: Option<u16>,
     pub say: &'a dyn Fn(&str),
 }
 
 /// Installs Tenir, waits for the keeper, and gives the step's note and
 /// where the keeper answers.
 pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
-    let registry_endpoint = match inputs.registry_port {
-        Some(port) => vec![
-            format!("localhost:{port}=http://kind-registry:5000")
-                .parse()
-                .map_err(|e| anyhow::anyhow!("the registry's endpoint: {e}"))?,
-        ],
-        None => Vec::new(),
-    };
     let manifests = bootstrap::manifests(&Install {
         cluster: inputs.cluster.to_owned(),
         repository: Some(format!(
@@ -68,8 +61,8 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
         )),
         gitops: Gitops::None,
         image: Some(inputs.image.to_owned()),
-        kind_cluster: Some(inputs.cluster.to_owned()),
-        registry_endpoint,
+        kind_cluster: None,
+        registry_endpoint: Vec::new(),
         uninstall: false,
         apply: false,
         context: None,
@@ -81,7 +74,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
         ..service(&objects)?
     };
     let objects = with_credentials(objects, inputs)?;
-    let (client, server) = apply::client(None, inputs.context).await?;
+    let (client, server) = apply::client(inputs.kubeconfig, inputs.context).await?;
     (inputs.say)(&format!(
         "applying Tenir's bootstrap manifests to {server}, through the context {}",
         inputs.context
@@ -123,8 +116,8 @@ fn service(objects: &[Value]) -> anyhow::Result<KeeperService> {
 }
 
 /// The objects with the keeper's and Argo CD's real credentials in place of
-/// the placeholders, and the push credential the keeper's Jobs use, which
-/// the kind registry needs none in.
+/// the placeholders, and the push credential the keeper's Jobs use, empty
+/// until the person gives one.
 fn with_credentials(objects: Vec<Value>, inputs: &Inputs<'_>) -> anyhow::Result<Vec<Value>> {
     let tenir = inputs.tenir;
     let Some(installation) = tenir.installation_id else {
@@ -178,6 +171,75 @@ fn with_credentials(objects: Vec<Value>, inputs: &Inputs<'_>) -> anyhow::Result<
         );
     }
     Ok(with)
+}
+
+/// What `tenir install --uninstall` lists, deleted through the context, in
+/// its order: Argo CD's applications and projects of the record, then the
+/// keeper's namespace and its cluster-wide reader. What the record built
+/// stays, and so do the cluster and Argo CD. The objects deleted, by name.
+pub async fn remove(
+    kubeconfig: Option<&Path>,
+    context: &str,
+    say: &dyn Fn(&str),
+) -> anyhow::Result<Vec<String>> {
+    let packs = crate::cmd::packs()?;
+    let argo = bootstrap::namespace(&packs, "argo-cd");
+    let tenir = bootstrap::namespace(&packs, "tenir");
+    let (client, server) = apply::client(kubeconfig, context).await?;
+    say(&format!(
+        "removing what Tenir installed from {server}, through the context {context}"
+    ));
+    let argo_cd = "argoproj.io/v1alpha1";
+    let rbac = "rbac.authorization.k8s.io/v1";
+    let objects: [(&str, &str, &str, Option<&str>, &str); 7] = [
+        (
+            argo_cd,
+            "Application",
+            "applications",
+            Some(&argo),
+            "tenir-system",
+        ),
+        (
+            argo_cd,
+            "Application",
+            "applications",
+            Some(&argo),
+            "tenir-apps",
+        ),
+        (
+            argo_cd,
+            "AppProject",
+            "appprojects",
+            Some(&argo),
+            "tenir-system",
+        ),
+        (
+            argo_cd,
+            "AppProject",
+            "appprojects",
+            Some(&argo),
+            "tenir-apps",
+        ),
+        ("v1", "Namespace", "namespaces", None, &tenir),
+        (
+            rbac,
+            "ClusterRoleBinding",
+            "clusterrolebindings",
+            None,
+            "tenir-reader",
+        ),
+        (rbac, "ClusterRole", "clusterroles", None, "tenir-reader"),
+    ];
+    let mut gone = Vec::new();
+    for (api_version, kind, plural, namespace, name) in objects {
+        if apply::delete(&client, api_version, kind, plural, namespace, name).await? {
+            gone.push(match namespace {
+                Some(namespace) => format!("{kind} {namespace}/{name}"),
+                None => format!("{kind} {name}"),
+            });
+        }
+    }
+    Ok(gone)
 }
 
 /// Whether the keeper's Deployment runs its latest version, ready.

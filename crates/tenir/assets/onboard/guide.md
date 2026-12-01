@@ -1,10 +1,10 @@
 # Onboarding with a coding agent
 
-This guide is for a coding agent, such as Claude Code, running on someone's computer. It takes that computer to a task that Tenir keeps: a task placed on the cluster whose latest proof has passed.
+This guide is for a coding agent, such as Claude Code, running on someone's computer. It takes the person's own Kubernetes cluster, reached through a context of their kubeconfig, and a registry of theirs, to a task that Tenir keeps: a task placed on the cluster whose latest proof has passed. Tenir creates no cluster and no registry: a cloud's cluster, k3s, or kind, k3d or minikube on a laptop is a context like any other.
 
 At the end, the person has:
 
-- a kind cluster on this computer, running Tenir and the platform Tenir built there;
+- Tenir on their cluster, and the platform Tenir built there;
 - a private GitHub repository, the record, holding every change Tenir made, behind a gate that checks each one;
 - a sample agent, `echo`, running on the cluster and kept by Tenir.
 
@@ -13,7 +13,7 @@ The person decides. You run the commands, show them what Tenir prints, and tell 
 ## Rules
 
 - Never read, print or copy a key, a token or a client secret. Onboarding keeps them in files that only the person can read, and its state names only their paths. You never need what is inside.
-- Pass `--yes` only after the person agrees, in this conversation, to what it allows: Tenir creates a kind cluster and a registry on this computer, and a private repository with its gate on GitHub.
+- Pass `--yes` only after the person agrees, in this conversation, to what it allows: Tenir installs itself on their cluster through the context they name, and creates a private repository with its gate on GitHub.
 - Pass `--approve build,placement` only after the person agrees, in this conversation, that Tenir approves two pull requests in their name: the platform's first build and the sample task's placement. They may agree to one of the two, such as `--approve build`.
 - Approve nothing else for them. If a step of the build fails, Tenir asks whether to undo it, and that answer is the person's alone.
 - When a command fails, do not work around it. Show the person what Tenir printed.
@@ -48,7 +48,8 @@ Then show the plan: every step until the task is kept. Tenir does a step itself 
 
 Ask the person, in one message:
 
-- each choice, with its default: the repository's owner (`--owner`), its name (`--repository`), the cluster's name (`--cluster`) and the first team (`--team`);
+- the context of the cluster Tenir is installed on (`--context`, and `--kubeconfig` when it is not in their usual kubeconfig), and the registry the cluster pulls from (`--registry`);
+- each choice, with its default: the repository's owner (`--owner`), its name (`--repository`), the cluster's name in the record (`--cluster`) and the first team (`--team`);
 - whether they agree to `--yes`, after you say what it creates, as the rules say;
 - whether they agree to `--approve build,placement`, to one of the two, or to neither. Without it, Tenir stops at each of those pull requests, and the person approves it on GitHub.
 
@@ -80,4 +81,4 @@ tenir onboard status --json
 
 ## 4. When the task is kept
 
-Tell the person what they now have, as listed at the top. In a new shell, `tenir status` shows what Tenir keeps. Later, `tenir onboard down` takes the cluster down, after asking.
+Tell the person what they now have, as listed at the top. In a new shell, `tenir status` shows what Tenir keeps. Later, `tenir onboard down` removes Tenir from the cluster, after asking; the cluster, the registry and the record stay.

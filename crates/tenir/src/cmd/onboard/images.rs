@@ -23,7 +23,7 @@ pub struct Made {
 }
 
 pub struct Inputs<'a> {
-    /// The cluster's registry path, such as `localhost:5001/tenir`.
+    /// The registry the person named, such as `ghcr.io/acme/agents`.
     pub registry: &'a str,
     /// The repository Tenir's own image is copied from, under this
     /// release's tag.

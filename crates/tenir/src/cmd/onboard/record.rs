@@ -3,12 +3,10 @@
 
 //! The step `record`: the private record repository and its first commit,
 //! with what the quickstart's step 4 makes by hand: what `tenir init` writes
-//! from preflight's report on the kind cluster, with the team and its share
-//! in the charter. On kind the commit also holds the gate's workflow as its
-//! runner needs it, the two changes of the quickstart's step 5: the job runs
-//! on the runner of this record alone, and `verify` reads the kind registry
-//! from Docker's host network. The commit goes through GitHub's API, so the
-//! person needs no `git`.
+//! from preflight's report on the person's cluster, read through their
+//! context, with the team and its share in the charter. The gate's workflow
+//! is `tenir init`'s as it is: it runs on GitHub's own runners. The commit
+//! goes through GitHub's API, so the person needs no `git`.
 
 use std::path::Path;
 use std::time::Duration;
@@ -20,7 +18,6 @@ use tenir_cluster::Reader;
 use tenir_oci::registry::CredentialSource;
 
 use super::gh::GitHub;
-use super::kind;
 use super::plan;
 use crate::cmd::init::{self, Init};
 use crate::cmd::preflight;
@@ -39,8 +36,6 @@ pub struct Made {
     /// The first commit, once it is there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
-    /// The label of the gate's runner, which the workflow runs on.
-    pub runner_label: String,
 }
 
 pub struct Inputs<'a> {
@@ -48,15 +43,15 @@ pub struct Inputs<'a> {
     pub repository: &'a str,
     pub cluster: &'a str,
     pub team: &'a str,
-    pub cluster_made: &'a kind::Made,
+    /// The context of the person's kubeconfig, and the kubeconfig when it
+    /// is not the one `kubectl` uses.
+    pub context: &'a str,
+    pub kubeconfig: Option<&'a Path>,
+    /// The registry the cluster pulls from, which the charter names.
+    pub registry: &'a str,
     /// The folder beside the state where the step keeps preflight's report.
     pub keep: &'a Path,
     pub say: &'a dyn Fn(&str),
-}
-
-/// The runner's label for a cluster's record.
-pub fn runner_label(cluster: &str) -> String {
-    format!("tenir-{cluster}")
 }
 
 /// The charter's `people` and `allocations` as the quickstart's step 4
@@ -81,21 +76,6 @@ pub fn charter_for(charter: &str, login: &str, team: &str) -> anyhow::Result<Str
         ))
 }
 
-/// The gate's workflow as the quickstart's step 5 changes it for kind.
-pub fn workflow_for_kind(workflow: &str, label: &str) -> anyhow::Result<String> {
-    const RUNS_ON: &str = "    runs-on: ubuntu-latest\n";
-    const VERIFY: &str =
-        "docker run --rm \"${record[@]}\" \\\n                -v \"${HOME}/.docker/config.json";
-    if !workflow.contains(RUNS_ON) || !workflow.contains(VERIFY) {
-        anyhow::bail!("the gate's workflow no longer has the lines that kind changes");
-    }
-    Ok(workflow.replacen(RUNS_ON, &format!("    runs-on: [self-hosted, {label}]\n"), 1).replacen(
-        VERIFY,
-        "docker run --rm --network host \"${record[@]}\" \\\n                -v \"${HOME}/.docker/config.json",
-        1,
-    ))
-}
-
 /// From `start` to just before `end`.
 fn block(text: &str, start: &str, end: &str) -> anyhow::Result<String> {
     let from = text
@@ -108,8 +88,8 @@ fn block(text: &str, start: &str, end: &str) -> anyhow::Result<String> {
     Ok(text[from..to].to_owned())
 }
 
-/// The record's files: `tenir init`'s from preflight's report, as the
-/// quickstart's steps 4 and 5 change them for kind.
+/// The record's files: `tenir init`'s from preflight's report, with the
+/// charter as the quickstart's step 4 changes it.
 pub fn files(
     cluster: &str,
     login: &str,
@@ -129,8 +109,6 @@ pub fn files(
     for (path, content) in &mut files {
         if path.starts_with("charter/") {
             *content = charter_for(content, login, team)?;
-        } else if path == ".github/workflows/tenir-verify.yml" {
-            *content = workflow_for_kind(content, &runner_label(cluster))?;
         }
     }
     Ok(files)
@@ -206,7 +184,6 @@ pub async fn make(
         repository: full.clone(),
         default_branch: branch.clone(),
         commit: slot.as_ref().and_then(|m| m.commit.clone()),
-        runner_label: runner_label(inputs.cluster),
     });
 
     // The branch's head: the commit GitHub made the repository with.
@@ -240,12 +217,14 @@ pub async fn make(
     }
 
     // Preflight's report on the cluster, kept beside the state.
-    let reader = Reader::from_default_kubeconfig(Some(&inputs.cluster_made.context))
-        .await
-        .map_err(|e| anyhow::anyhow!("reading {}: {e}", inputs.cluster_made.context))?;
+    let reader = match inputs.kubeconfig {
+        Some(path) => Reader::from_kubeconfig(path, Some(inputs.context)).await,
+        None => Reader::from_default_kubeconfig(Some(inputs.context)).await,
+    }
+    .map_err(|e| anyhow::anyhow!("reading {}: {e}", inputs.context))?;
     let observed = preflight::collect(
         &reader,
-        Some(&inputs.cluster_made.registry_path),
+        Some(inputs.registry),
         CredentialSource::None,
         false,
     )
@@ -363,21 +342,8 @@ mod tests {
     }
 
     #[test]
-    fn the_workflow_runs_on_the_record_s_runner_and_verify_on_the_host_network() {
-        let workflow = workflow_for_kind(WORKFLOW, "tenir-lab").expect("workflow");
-        assert!(workflow.contains("    runs-on: [self-hosted, tenir-lab]\n"));
-        assert!(!workflow.contains("ubuntu-latest"));
-        assert_eq!(
-            workflow.matches("--network host").count(),
-            1,
-            "on verify's docker run alone"
-        );
-        let verify = workflow.find("--network host").expect("there");
-        assert!(
-            workflow[verify..]
-                .trim_start()
-                .contains("verify --repo /record")
-        );
-        assert!(workflow_for_kind("jobs: {}", "x").is_err());
+    fn the_workflow_tenir_init_writes_runs_on_github_s_own_runners() {
+        assert!(WORKFLOW.contains("    runs-on: ubuntu-latest\n"));
+        assert!(!WORKFLOW.contains("self-hosted"));
     }
 }

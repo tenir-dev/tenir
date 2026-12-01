@@ -4,6 +4,13 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Changed
+
+- `tenir onboard` takes your own cluster, a context of your kubeconfig, and creates no cluster, no registry and no runner. `--context` names the context and `--kubeconfig` the file that holds it; without them it reads the kubeconfig's current context, as `kubectl` does. A cloud's cluster, k3s, or kind, k3d or minikube on a laptop is a context like any other, and nothing depends on the cluster's provider. `--registry` names the registry the cluster pulls from and onboarding pushes to, which the cluster's nodes and GitHub's runners must reach. The step `kind-cluster` is now `preflight`, which reads the cluster through the context and changes nothing on it, so it asks nothing; the step `runner` is gone, and `--registry-port` with it. `tenir onboard discover` reads a context, never a provider.
+- The record's gate runs on GitHub's own runners, `ubuntu-latest`, as `tenir init` writes the workflow; onboarding no longer rewrites it to a runner of yours. Where the owner's plan allows a ruleset on a private repository, the step `gate` adds `tenir-gate` as before. Where it does not, as on a free personal account, onboarding goes on: it adds no ruleset and no environment, puts the gate's key in a secret of the repository, and says that the keeper enforces the gate there. No step asks for GitHub Pro or Team.
+- `tenir onboard down` removes from the cluster what `tenir install --uninstall` lists, through the context Tenir was installed through: Argo CD's applications and projects of the record, the keeper's namespace and its cluster-wide reader. It deletes no cluster, and leaves Argo CD and what the record built. A run again copies the images and installs Tenir on the same cluster.
+- A state that an earlier `tenir onboard` left, when it made a kind cluster and the gate's runner on your machine, is refused, with what to do: take them down with that release's `tenir onboard down`, move the state away, and onboard again with `--context`.
+
 ## [0.7.0] - 2026-12-01
 
 A record from 0.6.2 reads as before, and a cluster with a platform goes on as it did. The first build of an empty cluster is now one pull request, and while it is under way `platform.yaml` holds `build`, which a release before this one cannot read: its gate fails such a pull request closed. So bring the gate's workflow to 0.7.0 before a keeper of 0.7.0 builds an empty cluster, and let a build under way end before going back to 0.6, as [upgrading](docs/guides/upgrading.md#a-first-build-is-one-pull-request) says. A change under way at the upgrade goes on step by step. A script that read `tenir`'s exit status 2 as a refused command line reads 64 now.

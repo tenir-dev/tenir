@@ -47,7 +47,7 @@ Or install a release with the [quickstart](../quickstart.md#1-install-tenir)'s l
 
 ## 2. Create the cluster
 
-> `tenir onboard`'s step `kind-cluster` makes the same cluster with Docker and a released kind, without Go or a clone of Agent Substrate: the node image pinned by its digest, the script's feature gates, and a registry of the cluster's own, `<cluster>-registry`, on the first free port from 5001.
+> `tenir onboard` creates no cluster: it takes one you have, through a context of your kubeconfig, such as this one with `--context kind-lab`, and the registry the cluster pulls from with `--registry`.
 
 Agent Substrate needs Kubernetes features that a plain `kind create cluster` leaves off: `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest`, with the `certificates.k8s.io/v1beta1` API. Agent Substrate's own script turns them on, and also starts a local registry, `kind-registry`, that the nodes pull from at `localhost:5001` without signing in. Use the script from the release that Tenir pins:
 
@@ -61,7 +61,7 @@ The script deletes a kind cluster called `lab` first, if there is one.
 
 ## 3. Check the cluster
 
-> `tenir onboard discover` reports the same preflight among its findings, and `tenir onboard`'s step `kind-cluster` stops on a requirement that is not met.
+> `tenir onboard discover` reports the same preflight among its findings, and `tenir onboard`'s step `preflight` stops on a requirement that is not met.
 
 `tenir preflight` reads what the cluster offers and judges it against what every pack in this release needs. It only reads. `--registry` names the registry path that will hold the images Tenir runs; on kind, it has to be one that a worker can read without signing in, which the kind registry is.
 
@@ -76,7 +76,7 @@ Tenir installs gVisor, Agent Substrate and AX itself; do not install them by han
 
 ## 4. Write the record
 
-> `tenir onboard`'s step `record` makes the same repository and its first commit through GitHub's API, as you, with `gh`'s token, the gate's workflow of step 5 included.
+> `tenir onboard`'s step `record` makes the same repository and its first commit through GitHub's API, as you, with `gh`'s token, with the gate's workflow as `tenir init` writes it, on GitHub's own runners.
 
 The record is a Git repository that holds everything Tenir knows and everything it has done. Create it, private, and write its starting files. `--ops` names someone in the ops crew; repeat it for each.
 
@@ -114,7 +114,7 @@ cd ..
 
 ## 5. Set up the gate
 
-> `tenir onboard`'s steps `verify-app`, `verify-install`, `tenir-app` and `tenir-install` are the four pages you click; its step `gate` does the guide's other steps, and its step `runner` starts the gate's runner on this machine.
+> `tenir onboard`'s steps `verify-app`, `verify-install`, `tenir-app` and `tenir-install` are the four pages you click; its step `gate` does the guide's other steps. It starts no runner: its gate runs on GitHub's own runners, so the registry you name must be one they can read, and it adds the ruleset only where the owner's plan allows one.
 
 Every change to the record is a pull request, and the gate, the check `tenir/verify`, judges each one against the charter. Follow [Setting up the gate on GitHub](gate-setup.md) from its step 2; step 1 is done. When you finish, you have:
 
@@ -277,7 +277,7 @@ From then on, Tenir keeps it. When a promise stops holding, Tenir says why on th
 
 ## Clean up
 
-> `tenir onboard down` takes down what onboarding made on this machine: the kind cluster, its registry and network, and the gate's runner, whose registration on the record repository it removes too.
+> `tenir onboard down` removes from the cluster what `tenir install --uninstall` lists, through the context onboarding installed Tenir through. It deletes no cluster: the cluster, its registry and what the platform built stay.
 
 ```bash
 (cd substrate && hack/kind.sh delete cluster --name lab)

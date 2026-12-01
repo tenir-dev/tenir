@@ -1,8 +1,9 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `tenir onboard`: from a machine with Docker and a signed-in `gh` to a
-//! task that Tenir keeps, on a kind cluster behind the real gate.
+//! `tenir onboard`: from a signed-in `gh`, a context of the person's
+//! kubeconfig and a registry of theirs to a task that Tenir keeps on that
+//! cluster, behind the real gate. It creates no cluster and no registry.
 //!
 //! `tenir onboard discover` runs four probes together, the machine, GitHub,
 //! the cluster and the registry, which only read: it changes nothing on the
@@ -14,7 +15,6 @@
 mod approve;
 mod apps;
 mod cluster;
-mod docker;
 mod exec;
 mod finding;
 mod gate;
@@ -24,7 +24,6 @@ mod guide;
 mod images;
 mod install;
 mod kept;
-mod kind;
 mod machine;
 mod next;
 mod plan;
@@ -32,12 +31,12 @@ mod pulls;
 mod record;
 mod registry;
 mod run;
-mod runner;
 mod sample;
 mod shown;
 mod state;
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
@@ -63,8 +62,9 @@ pub enum Command {
     /// Read the machine, GitHub, the cluster and the registry, and print
     /// what is there and the plan to "kept". It changes nothing.
     Discover,
-    /// Take down what onboarding made on this machine: the kind cluster,
-    /// and the registry it started. It asks first, unless `--yes`.
+    /// Remove from the cluster what onboarding installed on it, as `tenir
+    /// install --uninstall` lists it, through the context. The cluster, the
+    /// registry and the record stay. It asks first, unless `--yes`.
     Down,
     /// The step to do now: what it is, who does it, the command, why, and
     /// what waits on you first. It changes nothing.
@@ -79,10 +79,20 @@ pub enum Command {
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct Options {
-    /// The cluster's name, in kind and in the record. Default: the one being
-    /// onboarded on this machine, or `tenir`.
+    /// The cluster's name in the record. Default: the one being onboarded
+    /// on this machine, or `tenir`.
     #[arg(long, global = true)]
     pub cluster: Option<String>,
+    /// The context of your kubeconfig that Tenir is installed through: any
+    /// cluster you may install on, such as a GKE cluster, k3s, or kind on
+    /// your laptop. Tenir creates no cluster. Default: the one chosen
+    /// before, or the kubeconfig's current context.
+    #[arg(long, global = true)]
+    pub context: Option<String>,
+    /// The kubeconfig that holds the context. Default: $KUBECONFIG, or
+    /// ~/.kube/config, as kubectl reads them.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub kubeconfig: Option<PathBuf>,
     /// The record's owner: your GitHub account or an organisation you own.
     /// Default: the first of them whose plan has rulesets on private
     /// repositories, your account first.
@@ -94,20 +104,16 @@ pub struct Options {
     /// The first team, which the sample task is for. Default: `growth`.
     #[arg(long, global = true)]
     pub team: Option<String>,
-    /// The Docker context to use. Default: the current one.
+    /// The Docker context the sample agent is built with. Default: the
+    /// current one.
     #[arg(long, global = true)]
     pub docker_context: Option<String>,
-    /// A registry path the cluster pulls from instead of a registry on this
-    /// machine, such as `ghcr.io/acme/agents`. Kind's workers pull from it
-    /// without signing in. Default: the one named before, which `tenir
-    /// onboard down` keeps.
+    /// The registry path the cluster pulls from and onboarding pushes to,
+    /// such as `ghcr.io/acme/agents`: one you run or rent, which both the
+    /// cluster's nodes and GitHub's runners can reach, since the gate checks
+    /// the images in it. Default: the one chosen before.
     #[arg(long, global = true)]
     pub registry: Option<String>,
-    /// The port of the registry onboarding starts for the cluster on this
-    /// machine. Default: the port it started the registry on before, which
-    /// `tenir onboard down` keeps, else the first free one from 5001.
-    #[arg(long, global = true)]
-    pub registry_port: Option<u16>,
     /// The repository Tenir's own image is pulled from, under this
     /// release's tag: the step `gate` names it to the gate's workflow, and
     /// the step `images` copies Tenir's image from it. Another one serves a
@@ -121,10 +127,10 @@ pub struct Options {
     )]
     pub image_repository: Option<String>,
     /// Agree beforehand to what onboarding asks before its first change on
-    /// each side: creating the kind cluster and its registry, and taking
-    /// them down with the gate's runner; creating the record repository on
-    /// GitHub, and its gate. It gives none of the approvals that
-    /// `--approve` names. Pass it only on the person's word.
+    /// each side: installing Tenir on the cluster, and taking it off with
+    /// `down`; creating the record repository on GitHub, and its gate. It
+    /// gives none of the approvals that `--approve` names. Pass it only on
+    /// the person's word.
     #[arg(long, global = true)]
     pub yes: bool,
     /// Approve beforehand, in your name as ops, what onboarding otherwise
@@ -200,8 +206,6 @@ fn waits() -> ExitCode {
 struct Resolved {
     store: Store,
     cluster: String,
-    /// Whether the cluster's name came from `--cluster` or a state.
-    cluster_chosen: bool,
     /// The clusters with a state, when there is more than one and none was named.
     others: Vec<String>,
     /// The state, with the choices that the flags change undone.
@@ -210,9 +214,10 @@ struct Resolved {
     repository: String,
     team: String,
     docker: Option<String>,
+    /// The kubeconfig's context: given or kept; else discovery's default.
+    context: Option<String>,
+    kubeconfig: Option<PathBuf>,
     registry: Option<String>,
-    /// The port of the registry onboarding starts: given, or kept.
-    registry_port: Option<u16>,
     /// Where Tenir's own image comes from: given, kept, or tenir-dev's.
     image_repository: String,
 }
@@ -264,17 +269,17 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
         .map(image_repository)
         .transpose()?;
     let under_way = store.clusters()?;
-    let (cluster, cluster_chosen, others) = match (&options.cluster, under_way.as_slice()) {
-        (Some(cluster), _) => (cluster.clone(), true, Vec::new()),
-        (None, []) => (plan::DEFAULT_CLUSTER.to_owned(), false, Vec::new()),
-        (None, [one]) => (one.clone(), true, Vec::new()),
+    let (cluster, others) = match (&options.cluster, under_way.as_slice()) {
+        (Some(cluster), _) => (cluster.clone(), Vec::new()),
+        (None, []) => (plan::DEFAULT_CLUSTER.to_owned(), Vec::new()),
+        (None, [one]) => (one.clone(), Vec::new()),
         (None, many) => {
             let cluster = if many.iter().any(|c| c == plan::DEFAULT_CLUSTER) {
                 plan::DEFAULT_CLUSTER.to_owned()
             } else {
                 many[0].clone()
             };
-            (cluster, true, many.to_vec())
+            (cluster, many.to_vec())
         }
     };
     let mut state = store.load(&cluster)?;
@@ -287,7 +292,6 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
     Ok(Resolved {
         store,
         cluster,
-        cluster_chosen,
         others,
         owner: options.owner.clone().or(kept.owner),
         repository: options
@@ -301,8 +305,14 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .or(kept.team)
             .unwrap_or_else(|| plan::DEFAULT_TEAM.to_owned()),
         docker: options.docker_context.clone().or(kept.docker),
+        context: options.context.clone().or(kept.context),
+        // Kept as a whole path, so that a run from another folder finds it.
+        kubeconfig: options
+            .kubeconfig
+            .clone()
+            .map(|path| std::path::absolute(&path).unwrap_or(path))
+            .or(kept.kubeconfig),
         registry: options.registry.clone().or(kept.registry),
-        registry_port: options.registry_port.or(kept.registry_port),
         image_repository: given_repository
             .map(str::to_owned)
             .or(kept.image_repository)
@@ -356,7 +366,7 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
             "--docker-context",
             options.docker_context.as_ref(),
             state.chosen.docker.clone(),
-            StepId::KindCluster,
+            StepId::Sample,
         ),
     ];
     for (step, flag, given, kept, after) in changes {
@@ -379,40 +389,49 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
         }
         state.undo(step);
     }
-    if let Some(given) = &options.registry
-        && state.is_done(StepId::KindCluster)
-    {
-        let used = state
-            .kind
+    // The cluster Tenir is installed on, and the registry the charter names,
+    // change only before they are used; then down, or a new record.
+    let context_given = options.context.as_ref().is_some_and(|given| {
+        state
+            .chosen
+            .context
             .as_ref()
-            .map(|made| made.registry_path.clone())
-            .or_else(|| state.chosen.registry.clone());
-        if used.as_ref() != Some(given) {
+            .is_some_and(|kept| kept != given)
+    }) || options.kubeconfig.as_ref().is_some_and(|given| {
+        let given = std::path::absolute(given).unwrap_or_else(|_| given.clone());
+        state
+            .chosen
+            .kubeconfig
+            .as_ref()
+            .is_some_and(|kept| *kept != given)
+    });
+    if context_given {
+        if state.is_done(StepId::Install) {
             bail!(
-                "--registry {given}: the step kind-cluster of {} is done with the registry {}; tenir onboard down takes the cluster down, to make it with another",
+                "--context {}: Tenir is installed on {} through the context {}; tenir onboard down removes it, to install it through another",
+                options
+                    .context
+                    .as_deref()
+                    .or(state.chosen.context.as_deref())
+                    .unwrap_or_default(),
                 state.cluster,
-                used.as_deref().unwrap_or("of its own")
+                state.chosen.context.as_deref().unwrap_or_default()
             );
         }
+        state.undo(StepId::Cluster);
+        state.undo(StepId::Preflight);
     }
-    if let Some(given) = options.registry_port
-        && state.is_done(StepId::KindCluster)
+    if let Some(given) = &options.registry
+        && let Some(kept) = state.chosen.registry.clone()
+        && *given != kept
     {
-        let started = state
-            .kind
-            .as_ref()
-            .and_then(|made| made.registry.as_ref())
-            .map(|registry| registry.port);
-        if started != Some(given) {
+        if state.is_done(StepId::Record) {
             bail!(
-                "--registry-port {given}: the step kind-cluster of {} is done with {}",
-                state.cluster,
-                started.map_or_else(
-                    || "a registry elsewhere".to_owned(),
-                    |port| format!("its registry on port {port}")
-                )
+                "--registry {given}: the record's charter of {} names the registry {kept}, which the cluster pulls from",
+                state.cluster
             );
         }
+        state.undo(StepId::Preflight);
     }
     // The gate judges with Tenir's image from this repository, and the
     // cluster runs it: both are made again with another one, until Tenir is
@@ -442,8 +461,6 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
 #[serde(rename_all = "camelCase")]
 struct Observed {
     machine: machine::Observed,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kind: Option<kind::Seen>,
     github: github::Observed,
     cluster: cluster::Observed,
     registry: registry::Observed,
@@ -463,26 +480,21 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         apps_kept,
     };
     let cluster = cluster::Inputs {
-        cluster: &resolved.cluster,
-        chosen: resolved.cluster_chosen,
-        docker_context: resolved.docker.as_deref(),
+        context: resolved.context.as_deref(),
+        kubeconfig: resolved.kubeconfig.as_deref(),
+        registry: resolved.registry.as_deref(),
     };
     let registry = registry::Inputs {
-        cluster: &resolved.cluster,
         named: resolved.registry.as_deref(),
-        docker_context: resolved.docker.as_deref(),
     };
-    let tools = resolved.store.tools();
-    let ((m, machine), kind_present, (g, github), (c, cluster), (r, registry)) = tokio::join!(
+    let ((m, machine), (g, github), (c, cluster), (r, registry)) = tokio::join!(
         machine::probe(resolved.docker.as_deref()),
-        kind::present(&tools),
         github::probe(&github),
         cluster::probe(&cluster),
         registry::probe(&registry),
     );
     let mut findings = Vec::new();
     findings.extend(m);
-    findings.push(kind::finding(&kind_present));
     findings.extend(g);
     if !resolved.others.is_empty() {
         findings.push(Finding::choose(
@@ -506,7 +518,6 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         findings,
         Observed {
             machine,
-            kind: kind_present.ok().map(|b| kind::Seen::from(&b)),
             github,
             cluster,
             registry,
@@ -527,6 +538,11 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
             .docker
             .clone()
             .or_else(|| observed.machine.context.clone()),
+        context: resolved
+            .context
+            .clone()
+            .or_else(|| observed.cluster.context.clone()),
+        kubeconfig: resolved.kubeconfig.clone(),
         registry: resolved.registry.clone(),
         image_repository: resolved.image_repository.clone(),
     }
@@ -784,8 +800,6 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
         approve: options.approve.clone(),
         interactive: !json && std::io::IsTerminal::is_terminal(&std::io::stdin()),
         store: &resolved.store,
-        releases: kind::releases(),
-        registry_port: resolved.registry_port,
         api: options.api.clone(),
         web: options.github.clone(),
         tell: &tell,
@@ -913,11 +927,12 @@ fn status(stopped: Option<&Stopped>) -> u8 {
     }
 }
 
-/// Takes down what the step `kind-cluster` made: the kind cluster, and the
-/// registry and network when onboarding made them. The steps whose result
-/// lived there are undone with them; the choices and the steps that the
-/// record shows stay in the state. Exits with 2 when it waits on the
-/// person's word, and 1 when GitHub could not be asked to remove the runner.
+/// Removes from the person's cluster what the step `install` put there, as
+/// `tenir install --uninstall` lists it, through the context it was
+/// installed through. The cluster, the registry and the record stay; the
+/// steps whose result lived in the cluster are undone, so that a run again
+/// copies the images and installs Tenir. Exits with 2 when it waits on the
+/// person's word.
 async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     let resolved = resolve(options)?;
     let cluster = resolved.cluster.clone();
@@ -927,129 +942,34 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         ));
         return Ok(ExitCode::SUCCESS);
     };
-    let Some(made) = state.kind.clone() else {
+    let installed = state.is_done(StepId::Install) || state.keeper.is_some();
+    let Some(context) = state.chosen.context.clone().filter(|_| installed) else {
         print(&format!(
-            "Nothing to take down: onboarding has made no kind cluster {cluster}.\n"
+            "Nothing to take down: onboarding has not installed Tenir on {cluster}. Tenir created no cluster and no registry, so there is nothing else to remove.\n"
         ));
         return Ok(ExitCode::SUCCESS);
     };
-    let started = made.registry.as_ref().filter(|r| r.started);
-    let runner = state.runner.clone();
-    let repository = state.record.as_ref().map(|r| r.repository.clone());
-    let mut what = Vec::new();
-    if let Some(runner) = &runner {
-        what.push(format!(
-            "the gate's runner {}, from Docker and from {}",
-            runner.name,
-            repository.as_deref().unwrap_or("the record repository")
-        ));
-    }
-    what.push(format!("the kind cluster {cluster}"));
+    let kubeconfig = state.chosen.kubeconfig.clone();
     let question = format!(
-        "Delete {}{}?",
-        what.join(", "),
-        started
-            .map(|r| format!(", and the registry {} with the images in it", r.name))
-            .unwrap_or_default()
+        "Remove Tenir from the cluster {cluster}, through the context {context}: Argo CD's applications and projects of the record, the keeper's namespace and its reader? The cluster, what the record built on it, the registry and the record stay."
     );
     if !options.yes {
         let interactive = !options.json && std::io::IsTerminal::is_terminal(&std::io::stdin());
         if !interactive || !run::ask(&question)? {
             print(&format!(
-                "tenir onboard down asks first: {question} Nothing was deleted. Run it with --yes once you agree.\n"
+                "tenir onboard down asks first: {question} Nothing was removed. Run it with --yes once you agree.\n"
             ));
             return Ok(waits());
         }
     }
-    let context = resolved.docker.clone();
-    let limit = std::time::Duration::from_secs(300);
-    let mut gone = Vec::new();
-    let mut left = None;
-    if let Some(kept) = &runner {
-        // Off GitHub first, so that the record lists no runner without its
-        // container; then the container, which is on the cluster's network.
-        let unregistered = match &repository {
-            Some(repository) => match gh::GitHub::from_gh(&options.api).await {
-                Ok(github) => {
-                    // GitHub refuses to remove a runner while it runs a job,
-                    // such as the gate's on a merge: the job ends first.
-                    let say = |line: &str| print(&format!("{line}\n"));
-                    let busy = runner::BUSY;
-                    if let Ok(false) =
-                        runner::idle(&github, repository, &kept.name, busy, &say).await
-                    {
-                        print(&format!(
-                            "The gate's runner {} still runs a job after {}: removing it all the same.\n",
-                            kept.name,
-                            runner::minutes(busy.limit)
-                        ));
-                    }
-                    runner::unregister(&github, repository, kept).await
-                }
-                Err(e) => Err(e),
-            },
-            None => Ok(()),
-        };
-        if let Err(e) = unregistered {
-            left = Some(format!(
-                "The runner {} is still listed on {}, offline, since GitHub could not be asked to remove it ({e:#}): remove it on the repository's Settings, Actions, Runners page.",
-                kept.name,
-                repository.as_deref().unwrap_or("the record repository")
-            ));
-        }
-        exec::must(
-            &exec::Change::Remove {
-                context: context.clone(),
-                name: kept.name.clone(),
-            },
-            limit,
-        )
-        .await?;
-        gone.push(format!("the gate's runner {}", kept.name));
-        state.runner = None;
-        state.undo(StepId::Runner);
-        resolved.store.save(&state)?;
-    }
-    exec::must(
-        &exec::Change::DeleteCluster {
-            kind: made.kind.clone(),
-            context: context.clone(),
-            cluster: cluster.clone(),
-        },
-        limit,
-    )
-    .await?;
-    gone.push(format!("the kind cluster {cluster}"));
-    if let Some(registry) = started {
-        exec::must(
-            &exec::Change::Remove {
-                context: context.clone(),
-                name: registry.name.clone(),
-            },
-            limit,
-        )
-        .await?;
-        gone.push(format!("the registry {}", registry.name));
-    }
-    // Kind made the network for the cluster; another container may still use it.
-    let network = exec::change(
-        &exec::Change::RemoveNetwork {
-            context,
-            network: made.network.clone(),
-        },
-        limit,
-    )
-    .await;
-    if matches!(&network, Ok(output) if output.success) {
-        gone.push(format!("the network {}", made.network));
-    }
-    state.kind = None;
+    let say = |line: &str| print(&format!("{line}\n"));
+    let gone = install::remove(kubeconfig.as_deref(), &context, &say).await?;
     state.agreed.cluster = None;
-    state.undo(StepId::KindCluster);
-    // What lived in the cluster and its registry goes with them: the images,
-    // Tenir installed, the keeper's Service that the context named, and the
-    // sample task kept there. What the record shows stays done: the
-    // declaration, and the build and the placement it holds.
+    // What lived in the cluster goes with Tenir: Tenir installed, the
+    // keeper's Service that the context named, and the sample task kept
+    // there. The images stay in the person's registry, and are found again.
+    // What the record shows stays done: the declaration, and the build and
+    // the placement it holds.
     state.images = None;
     state.keeper = None;
     for step in [
@@ -1061,20 +981,20 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         state.undo(step);
     }
     resolved.store.save(&state)?;
-    if let Some(mut context) = crate::cmd::login::context()?
-        && context.keeper.is_some()
+    if let Some(mut login_context) = crate::cmd::login::context()?
+        && login_context.keeper.is_some()
     {
-        context.keeper = None;
-        crate::cmd::login::save_context(&context)?;
+        login_context.keeper = None;
+        crate::cmd::login::save_context(&login_context)?;
     }
-    print(&format!(
-        "Deleted {}. The choices stay, and tenir onboard makes the cluster again, copies the images into it and installs Tenir.\n",
+    let removed = if gone.is_empty() {
+        "nothing: none of what Tenir installs was there".to_owned()
+    } else {
         gone.join(", ")
+    };
+    print(&format!(
+        "Removed from {cluster}, through the context {context}: {removed}. The cluster, the registry and the record stay, and tenir onboard installs Tenir again.\n"
     ));
-    if let Some(left) = left {
-        print(&format!("{left}\n"));
-        return Ok(failed());
-    }
     Ok(ExitCode::SUCCESS)
 }
 

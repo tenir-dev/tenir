@@ -563,31 +563,21 @@ fn owner_finding(
     )
 }
 
+/// A plan with no rulesets on a private repository, such as GitHub Free:
+/// onboarding goes on, adds no ruleset, and the keeper enforces the gate.
 fn no_rulesets(owner: &Owner) -> Finding {
-    let (what, fix) = if owner.kind == "organization" {
-        (
-            format!(
-                "{} is on GitHub Free, which has no rulesets on a private repository, so the gate cannot be required.",
-                owner.login
-            ),
-            format!(
-                "move {} to GitHub Team, or choose another owner with --owner",
-                owner.login
-            ),
-        )
+    let plan = if owner.kind == "organization" {
+        format!("{} is on GitHub Free, which has", owner.login)
     } else {
-        (
-            format!(
-                "{}'s plan has no rulesets on a private repository, so the gate cannot be required: GitHub answers \"Upgrade to GitHub Pro\".",
-                owner.login
-            ),
-            format!(
-                "upgrade {} to GitHub Pro, or choose an organisation on GitHub Team with --owner",
-                owner.login
-            ),
-        )
+        format!("{}'s plan has", owner.login)
     };
-    Finding::missing("github.rulesets", Probe::Github, what, fix)
+    Finding::found(
+        "github.rulesets",
+        Probe::Github,
+        format!(
+            "{plan} no rulesets on a private repository, so onboarding adds no ruleset to the record: the keeper enforces the gate there, and lets nothing reach the cluster that did not pass it."
+        ),
+    )
 }
 
 fn owner_rulesets(owner: &Owner) -> Finding {
@@ -1002,14 +992,14 @@ mod tests {
         };
         let (findings, _) = with_token(&chosen, TOKEN).await;
         let rulesets = by_id(&findings, "github.rulesets");
-        assert_eq!(rulesets.status, Status::Missing);
-        assert!(rulesets.blocks());
-        assert_eq!(
-            rulesets.fix.as_deref(),
-            Some(
-                "upgrade alice to GitHub Pro, or choose an organisation on GitHub Team with --owner"
-            )
+        assert_eq!(rulesets.status, Status::Found, "no paid plan is needed");
+        assert!(!rulesets.blocks());
+        assert!(
+            rulesets.what.contains("the keeper enforces the gate"),
+            "{}",
+            rulesets.what
         );
+        assert!(!rulesets.what.contains("Pro"), "{}", rulesets.what);
         let chosen = Inputs {
             owner: Some("free-org"),
             ..inputs(&uri)

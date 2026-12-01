@@ -100,9 +100,7 @@ pub fn judge(step: &Step, findings: &[Finding], state: Option<&State>) -> Next {
         })
     } else {
         match step.id {
-            StepId::KindCluster | StepId::Install if !cluster_agreed => {
-                Some(word("tenir onboard --yes"))
-            }
+            StepId::Install if !cluster_agreed => Some(word("tenir onboard --yes")),
             StepId::Record if !github_agreed => Some(word("tenir onboard --yes")),
             StepId::Build => Some(approval("build")),
             StepId::Placement => Some(approval("placement")),
@@ -300,6 +298,8 @@ mod tests {
             cluster: plan::DEFAULT_CLUSTER.into(),
             team: plan::DEFAULT_TEAM.into(),
             docker: None,
+            context: None,
+            kubeconfig: None,
             registry: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
         };
@@ -334,11 +334,7 @@ mod tests {
 
     #[test]
     fn a_question_waits_until_its_side_is_agreed() {
-        for (id, side) in [
-            (StepId::KindCluster, "cluster"),
-            (StepId::Install, "cluster"),
-            (StepId::Record, "github"),
-        ] {
+        for (id, side) in [(StepId::Install, "cluster"), (StepId::Record, "github")] {
             let wait = judge(&step(id), &[], None).waits.expect("waits");
             assert!(wait.what.starts_with("your word: "), "{id}: {wait:?}");
             assert_eq!(wait.then, "tenir onboard --yes", "{id}");
@@ -362,8 +358,8 @@ mod tests {
 
     #[test]
     fn a_missing_finding_of_the_person_s_waits_with_its_fix() {
-        let mut kind = step(StepId::KindCluster);
-        kind.waits_on = vec!["machine.docker"];
+        let mut sample = step(StepId::Sample);
+        sample.waits_on = vec!["machine.docker"];
         let finding = Finding::missing(
             "machine.docker",
             Probe::Machine,
@@ -371,7 +367,7 @@ mod tests {
             "start Docker",
         );
         assert_eq!(finding.status, Status::Missing);
-        let wait = judge(&kind, &[finding], Some(&agreed()))
+        let wait = judge(&sample, &[finding], Some(&agreed()))
             .waits
             .expect("waits");
         assert_eq!(

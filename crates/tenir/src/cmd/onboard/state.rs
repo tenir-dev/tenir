@@ -34,15 +34,9 @@ pub struct State {
     pub done: BTreeMap<String, Done>,
     #[serde(default, skip_serializing_if = "Apps::is_empty")]
     pub apps: Apps,
-    /// The kind cluster and registry the step `kind-cluster` made or found.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<super::kind::Made>,
     /// The record repository the step `record` made or found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<super::record::Made>,
-    /// The gate's runner the step `runner` started or found.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runner: Option<super::runner::Made>,
     /// The gate the step `gate` set up on the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<super::gate::Made>,
@@ -65,7 +59,7 @@ pub struct State {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Agreed {
-    /// To create the kind cluster and its registry, and to apply to it.
+    /// To install Tenir on the cluster, through the person's context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<jiff::Timestamp>,
     /// To create the record repository and set up the gate on GitHub.
@@ -91,16 +85,18 @@ pub struct Choices {
     pub team: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker: Option<String>,
-    /// The registry path `--registry` named, once the step `kind-cluster`
-    /// made the cluster with it. `down` keeps it.
+    /// The context of the person's kubeconfig that onboarding installs Tenir
+    /// through, once the step `preflight` read the cluster through it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// The kubeconfig that holds the context, when it is not the one
+    /// `kubectl` would use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubeconfig: Option<PathBuf>,
+    /// The registry the cluster pulls from and onboarding pushes to, as the
+    /// record's charter names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
-    /// The port of the registry the step `kind-cluster` started for the
-    /// cluster on this machine: `--registry-port`'s, or the free one it
-    /// found. `down` keeps it, so that a run again starts the registry on
-    /// the same port, which the record's charter names.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry_port: Option<u16>,
     /// The repository Tenir's own image came from, once the step `gate` or
     /// `images` used it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,9 +163,7 @@ impl State {
             chosen: Choices::default(),
             done: BTreeMap::new(),
             apps: Apps::default(),
-            kind: None,
             record: None,
-            runner: None,
             gate: None,
             images: None,
             keeper: None,
@@ -223,23 +217,9 @@ impl Store {
         self.dir.join(format!("{cluster}.json"))
     }
 
-    /// Tenir's own tools, such as its pinned kind, beside `login.json`.
-    pub fn tools(&self) -> PathBuf {
-        self.dir
-            .parent()
-            .map_or_else(|| self.dir.join("tools"), |parent| parent.join("tools"))
-    }
-
     /// The folder beside the state where its keys' files go.
     pub fn keys(&self, cluster: &str) -> PathBuf {
         self.dir.join(cluster)
-    }
-
-    /// The gate's runner's work folder, which holds the job's HOME: in the
-    /// keys' folder, which Docker's host can mount, and the container sees
-    /// it alone.
-    pub fn runner(&self, cluster: &str) -> PathBuf {
-        self.keys(cluster).join("runner")
     }
 
     /// The clusters with a state here.
@@ -282,6 +262,23 @@ impl Store {
                 "{} is the state of the cluster {}, not {cluster}",
                 path.display(),
                 state.cluster
+            );
+        }
+        // Onboarding made a kind cluster and the gate's runner on this
+        // machine before it took the person's cluster, and the record's
+        // workflow ran on that runner.
+        let earlier: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let made_here = ["kind-cluster", "runner"]
+            .iter()
+            .any(|step| state.done.contains_key(*step))
+            || !earlier["kind"].is_null()
+            || !earlier["runner"].is_null()
+            || !earlier["record"]["runnerLabel"].is_null();
+        if made_here {
+            bail!(
+                "{} was made by an earlier tenir onboard, which made a kind cluster and the gate's runner on this machine: take them down with that release's tenir onboard down, then move {} away and onboard again with --context naming a cluster of yours",
+                path.display(),
+                path.display()
             );
         }
         Ok(Some(state))
@@ -450,6 +447,21 @@ mod tests {
         .expect("write");
         let error = Store::at(dir.path()).load("tenir").expect_err("refused");
         assert!(error.to_string().contains("newer tenir"), "{error}");
+    }
+
+    #[test]
+    fn a_state_that_made_a_kind_cluster_is_refused_with_what_to_do() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(
+            dir.path().join("tenir.json"),
+            r#"{"version": 1, "cluster": "tenir", "done": {"kind-cluster": {"at": "2026-11-30T10:00:00Z"}}, "kind": {"context": "kind-tenir"}}"#,
+        )
+        .expect("write");
+        let error = Store::at(dir.path()).load("tenir").expect_err("refused");
+        let error = error.to_string();
+        assert!(error.contains("made a kind cluster"), "{error}");
+        assert!(error.contains("tenir onboard down"), "{error}");
+        assert!(error.contains("move"), "{error}");
     }
 
     #[test]
