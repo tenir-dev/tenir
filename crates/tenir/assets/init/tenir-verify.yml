@@ -151,12 +151,14 @@ jobs:
             set +e
             if [ "${found}" -eq 0 ]; then
               # The registry sign-in of the step above, so that the gate can
-              # read the images it checks: a wrap it cannot check fails.
+              # read the images it checks: a wrap it cannot check fails. An
+              # array that may be empty is expanded with a guard, since a bash
+              # before 4.4, as macOS's own, refuses an empty one under set -u.
               docker run --rm "${record[@]}" \
                 -v "${HOME}/.docker/config.json:/docker/config.json:ro" -e DOCKER_CONFIG=/docker \
                 "${image}" verify --repo /record --base refs/tenir/base --head refs/tenir/head \
                 --base-branch "${into}" --default-branch "${default}" \
-                --actor "${author}" "${pushers[@]}" "${approvals[@]}" > report.txt 2>&1
+                --actor "${author}" ${pushers[@]+"${pushers[@]}"} ${approvals[@]+"${approvals[@]}"} > report.txt 2>&1
               code=$?
             else
               { echo "The release to judge with cannot be read:"; cat follows.txt; } > report.txt

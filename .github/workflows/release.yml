@@ -205,9 +205,10 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=Apache-2.0
             org.opencontainers.image.url=https://tenir.dev
-      # The image is as visible as the repository: private while the
-      # repository is private, and pulled by anyone once it is public.
-      - name: The image runs, and only those it should reach can pull it
+      # Anyone can pull the image once the repository is public. While the
+      # repository is private, its package may be public already, as going
+      # public makes it before the repository: then the job says so.
+      - name: The image runs, and anyone can pull it once the repository is public
         if: needs.version.outputs.publish == 'true'
         env:
           REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
@@ -217,7 +218,7 @@ jobs:
           docker run --rm --entrypoint git "${REF}" --version
           docker logout ghcr.io
           if docker pull "${REF}" 2> anonymous.txt; then
-            if [[ "${PRIVATE}" == "true" ]]; then echo "the image of a private repository can be pulled without signing in"; exit 1; fi
+            if [[ "${PRIVATE}" == "true" ]]; then echo "::notice title=image::The image pulls without signing in: its package is public before the repository."; fi
           else
             cat anonymous.txt
             if [[ "${PRIVATE}" != "true" ]]; then echo "the image of a public repository cannot be pulled without signing in"; exit 1; fi

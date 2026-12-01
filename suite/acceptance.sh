@@ -218,9 +218,15 @@ cluster() {
   # Two scenarios need every node's kernel to count memory pressure (PSI),
   # and a release needs every scenario run, so a cluster without it stops
   # here rather than after the others.
-  local node lacking=""
+  local node nodes lacking=""
   if [[ -z "${rehearsal}" ]]; then
-    for node in $(docker ps --filter "label=io.x-k8s.kind.cluster=${TENIR_SUITE_CLUSTER}" --format '{{.Names}}'); do
+    nodes="$(docker ps --filter "label=io.x-k8s.kind.cluster=${TENIR_SUITE_CLUSTER}" --format '{{.Names}}')"
+    if [[ -z "${nodes}" ]]; then
+      echo "FAIL the scenarios: Docker runs no node of the kind cluster ${TENIR_SUITE_CLUSTER}, so no kernel could be read"
+      status=1
+      return
+    fi
+    for node in ${nodes}; do
       docker exec "${node}" test -r /proc/pressure/memory || lacking+=" ${node}"
     done
     if [[ -n "${lacking}" ]]; then

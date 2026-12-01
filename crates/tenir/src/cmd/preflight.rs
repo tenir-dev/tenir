@@ -16,7 +16,7 @@ use tenir_cluster::collect::{Collection, Installed};
 use tenir_cluster::{Ask, Collector, Reader};
 use tenir_oci::registry::{CredentialSource, Probe, ProbeReport};
 use tenir_packs::requirements::{
-    Capacity, Node, Provider, RegistryAccess, ServerVersion, SnapshotStore, StorageClass,
+    Capacity, HeldBack, Node, Provider, RegistryAccess, ServerVersion, SnapshotStore, StorageClass,
 };
 use tenir_packs::{Finding, Index, Observations, Status, evaluate};
 
@@ -306,6 +306,16 @@ fn observations(observed: &Observed, snapshot_storage: SnapshotStore) -> Observa
                 allocatable_memory_bytes: memory,
                 requested_cpu_millis: requests.cpu_millis.into(),
                 requested_memory_bytes: requests.memory_bytes.into(),
+                taking_pods: nodes.iter().filter(|n| n.schedulable).count(),
+                held_back: nodes
+                    .iter()
+                    .filter(|n| !n.schedulable)
+                    .map(|n| HeldBack {
+                        node: n.name.clone(),
+                        cordoned: n.cordoned,
+                        taints: n.taints.clone(),
+                    })
+                    .collect(),
             })
         }
         _ => None,

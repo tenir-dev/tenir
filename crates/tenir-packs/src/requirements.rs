@@ -68,12 +68,39 @@ pub struct StorageClass {
 }
 
 /// CPU in millicores and memory in bytes, summed over the schedulable nodes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Capacity {
     pub allocatable_cpu_millis: u128,
     pub allocatable_memory_bytes: u128,
     pub requested_cpu_millis: u128,
     pub requested_memory_bytes: u128,
+    /// How many nodes new pods can land on.
+    pub taking_pods: usize,
+    /// The nodes that new pods cannot land on, and why.
+    pub held_back: Vec<HeldBack>,
+}
+
+/// A node that new pods cannot land on: cordoned, or with taints that keep
+/// them off, each as kubectl shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldBack {
+    pub node: String,
+    pub cordoned: bool,
+    pub taints: Vec<String>,
+}
+
+impl std::fmt::Display for HeldBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut why = Vec::new();
+        if self.cordoned {
+            why.push("is cordoned".to_owned());
+        }
+        why.extend(self.taints.iter().map(|t| format!("has the taint {t}")));
+        if why.is_empty() {
+            why.push("takes no pods".to_owned());
+        }
+        write!(f, "{} {}", self.node, why.join(" and "))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -353,7 +380,7 @@ fn default_storage_class(observed: &Observations) -> (Status, String) {
 }
 
 fn room(cpu_millis: u128, memory_bytes: u128, observed: &Observations) -> (Status, String) {
-    let Some(capacity) = observed.capacity else {
+    let Some(capacity) = &observed.capacity else {
         return (
             Status::Unknown,
             format!("the nodes' capacity or the pods' requests {UNREAD}"),
@@ -368,10 +395,28 @@ fn room(cpu_millis: u128, memory_bytes: u128, observed: &Observations) -> (Statu
     let needs = format!("needs {} and {}", cpu(cpu_millis), memory(memory_bytes));
     let free = format!("{} and {} are free", cpu(free_cpu), memory(free_memory));
     if free_cpu >= cpu_millis && free_memory >= memory_bytes {
-        (Status::Met, format!("{free}, it {needs}"))
-    } else {
-        (Status::NotMet, format!("only {free}, it {needs}"))
+        return (Status::Met, format!("{free}, it {needs}"));
     }
+    let held: Vec<String> = capacity.held_back.iter().map(ToString::to_string).collect();
+    if capacity.taking_pods == 0 {
+        // Not that the cluster is too small: no node takes pods, such as a
+        // node whose not-ready taint Kubernetes has not lifted yet.
+        let why = if held.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", held.join("; "))
+        };
+        return (
+            Status::NotMet,
+            format!("no node can take pods{why}; it {needs}"),
+        );
+    }
+    let also = if held.is_empty() {
+        String::new()
+    } else {
+        format!("; not counted: {}", held.join("; "))
+    };
+    (Status::NotMet, format!("only {free}, it {needs}{also}"))
 }
 
 fn cpu(millis: u128) -> String {
@@ -731,6 +776,8 @@ mod tests {
                 allocatable_memory_bytes: 8 << 30,
                 requested_cpu_millis: 12_000 - cpu_free,
                 requested_memory_bytes: (8 << 30) - (memory_free_mib << 20),
+                taking_pods: 1,
+                held_back: Vec::new(),
             }),
             ..Observations::default()
         };
@@ -752,6 +799,61 @@ mod tests {
             "too little memory"
         );
         assert_eq!(status(check(), &Observations::default()).0, Status::Unknown);
+    }
+
+    /// A node that Kubernetes has not opened to pods yet, as right after
+    /// `kind create cluster`, is no room at all, and the words say why, not
+    /// that the cluster is too small.
+    #[test]
+    fn room_names_the_nodes_that_take_no_pods_and_why() {
+        let check = || Check::Room {
+            cpu: quantity("1810m"),
+            memory: quantity("2626Mi"),
+        };
+        let not_ready = HeldBack {
+            node: "room-control-plane".into(),
+            cordoned: false,
+            taints: vec!["node.kubernetes.io/not-ready:NoSchedule".into()],
+        };
+        let with = |taking_pods: usize, held_back: Vec<HeldBack>| Observations {
+            capacity: Some(Capacity {
+                allocatable_cpu_millis: if taking_pods == 0 { 0 } else { 1_000 },
+                allocatable_memory_bytes: if taking_pods == 0 { 0 } else { 1 << 30 },
+                requested_cpu_millis: 0,
+                requested_memory_bytes: 0,
+                taking_pods,
+                held_back,
+            }),
+            ..Observations::default()
+        };
+        assert_eq!(
+            status(check(), &with(0, vec![not_ready])),
+            (
+                Status::NotMet,
+                "no node can take pods: room-control-plane has the taint \
+                 node.kubernetes.io/not-ready:NoSchedule; it needs 1810m CPU and 2.6 GiB"
+                    .to_owned()
+            )
+        );
+        let cordoned = HeldBack {
+            node: "worker-2".into(),
+            cordoned: true,
+            taints: vec!["dedicated=gpu:NoExecute".into()],
+        };
+        assert_eq!(
+            status(check(), &with(1, vec![cordoned])),
+            (
+                Status::NotMet,
+                "only 1 CPU and 1.0 GiB are free, it needs 1810m CPU and 2.6 GiB; not counted: \
+                 worker-2 is cordoned and has the taint dedicated=gpu:NoExecute"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            status(check(), &with(0, Vec::new())).1,
+            "no node can take pods; it needs 1810m CPU and 2.6 GiB",
+            "a cluster with no node"
+        );
     }
 
     #[test]
