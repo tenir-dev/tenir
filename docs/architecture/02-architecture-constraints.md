@@ -19,7 +19,7 @@ This page lists what Tenir has to work within: what it builds on, what a cluster
 | Kubernetes 1.36 or 1.37, the releases Agent Substrate `v1.0.0` supports | The Agent Substrate pack's requirements; [`tenir preflight`](../reference/cli.md#tenir-preflight) checks them |
 | Nodes on amd64 or arm64, the architectures the packs' images exist for | [Onboarding by hand](../guides/onboarding-by-hand.md#what-you-need) |
 | A Linux kernel 6.7 or newer, or 6.6.23 or newer in the 6.6 series, for Agent Substrate's image cache | The Agent Substrate pack's requirements |
-| The features `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest`, with `certificates.k8s.io/v1beta1` | [Onboarding by hand](../guides/onboarding-by-hand.md#2-create-the-cluster) |
+| The features `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest`, with `certificates.k8s.io/v1beta1` | [Onboarding by hand](../guides/onboarding-by-hand.md#2-have-a-cluster) |
 | Room for Agent Substrate and AX: about 1.8 CPUs and 2.6 GiB of requests | [Resources on one kind node](../reference/upstream.md#resources-on-one-kind-node) |
 | A registry the workers can pull from: without signing in on kind, and over TLS elsewhere | [Private images on kind](../reference/upstream.md#private-images-on-kind) |
 | A network plugin that enforces network policies, which carry AX's guard and the engine's limits | [Security model](../security-model.md#reach-secrets-and-the-network) |
@@ -29,7 +29,7 @@ This page lists what Tenir has to work within: what it builds on, what a cluster
 | Constraint | What follows | Source |
 | --- | --- | --- |
 | GitHub is the only Git host | The keeper refuses any other. The record's branch is `main`, which the keeper reads and merges into. | [`tenir keeper`](../reference/cli.md#tenir-keeper) |
-| The gate binds only where GitHub enforces it | A ruleset, a protected environment and read-only workflow tokens are needed; on a private repository they need GitHub Team for an organisation, or Pro for a personal account. | [Setting up the gate](../guides/gate-setup.md) |
+| The gate binds on every account | The keeper judges each commit on `main` with the gate's own judgement and applies only what passed. A ruleset and a protected environment add GitHub's own enforcement where the plan allows them; no paid plan and no runner of the person's is needed. | [Setting up the gate](../guides/gate-setup.md) |
 | Argo CD is the only GitOps engine | Tenir installs Argo CD, or adds its projects and applications to the one already there. | [Decision record 0006](../adr/0006-outside-systems-through-adapters.md) |
 | A record holds one charter | One record keeps one cluster. | [Concepts](../concepts.md#the-charter) |
 

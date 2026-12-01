@@ -20,6 +20,8 @@ An open source agent that builds, runs and keeps the platform your AI agents nee
 
 ### Try Tenir
 
+You need a Kubernetes cluster of your own, a registry of your own and an S3-compatible bucket. The cluster can be any provider's, or kind, k3d or minikube on a laptop. You need no paid GitHub plan and no runner: the gate runs on GitHub's own runners, and the keeper enforces it on every account.
+
 ```bash
 curl -fsSL https://dl.tenir.dev/install.sh | bash    # installs tenir, checked against the release's sums
 tenir onboard --context <yours> --registry <yours>   # your cluster, a record behind the gate, an agent kept
@@ -31,7 +33,7 @@ With a coding agent, such as Claude Code, give it this and answer what it asks:
 Install Tenir with `curl -fsSL https://dl.tenir.dev/install.sh | bash`, then run `tenir onboard guide` and follow it.
 ```
 
-The [quickstart](docs/quickstart.md) says what you need, what you will click and what you have at the end. `tenir onboard` comes with Tenir's next release; until then, [onboarding by hand](docs/guides/onboarding-by-hand.md) takes each step yourself.
+The [quickstart](docs/quickstart.md) says what you need in full, what you will click and what you have at the end. `tenir onboard` comes with Tenir's next release; until then, [onboarding by hand](docs/guides/onboarding-by-hand.md) takes each step yourself.
 
 ---
 
@@ -39,7 +41,7 @@ You can't give an AI agent the keys to your cluster. One wrong step, and product
 Tenir is built so that you never have to:
 
 - **Every change is a pull request.** Tenir writes nothing to your cluster outside its own namespaces. Every other change is a commit to a Git repository you own, applied by the GitOps engine you already trust.
-- **A gate that knows your rules.** A required check in your own CI, `tenir verify`, judges each change against your charter: what Tenir may do alone, what needs the team's or ops' approval, and what it must never do. It holds even when the model is wrong.
+- **A gate that knows your rules.** A check in your own CI, `tenir verify`, judges each change against your charter: what Tenir may do alone, what needs the team's or ops' approval, and what it must never do. The keeper judges every commit on `main` the same way before Argo CD applies it, so the gate holds on every account, and even when the model is wrong.
 - **The record is the platform.** The charter, the workloads, the platform and every step's evidence live in Git. Remove Tenir and your runs keep going; the repository alone rebuilds the platform.
 
 ## 🔍 How it works
