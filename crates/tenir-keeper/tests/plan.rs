@@ -529,6 +529,44 @@ fn the_charter_s_snapshot_storage_fills_agent_substrate_s_parameters() {
 }
 
 #[test]
+fn the_charter_s_image_credential_provider_fills_agent_substrate_s_parameters() {
+    let packs = Index::builtin().unwrap();
+    let substrate = |record: &Snapshot| {
+        plan(record, &lab(), &packs, &inputs(true))
+            .components
+            .into_iter()
+            .find(|c| c.component.name.as_str() == "agent-substrate")
+            .unwrap()
+            .component
+            .parameters
+    };
+    let mut with = with_platform(record(), Vec::new());
+    let without = substrate(&with);
+    assert!(
+        without
+            .keys()
+            .all(|k| !k.starts_with("imageCredentialProvider")),
+        "the pack's defaults without the charter's entry: {without:?}"
+    );
+
+    let charter = with.charters.get_mut(&lab()).unwrap();
+    charter.image_credential_provider = Some(
+        serde_saphyr::from_str("{ config: /etc/kubelet/providers.yaml, binDir: /opt/bin }")
+            .unwrap(),
+    );
+    let parameters = substrate(&with);
+    let text = |s: &str| Parameter::Text(s.into());
+    assert_eq!(
+        parameters["imageCredentialProviderConfig"],
+        text("/etc/kubelet/providers.yaml")
+    );
+    assert_eq!(
+        parameters["imageCredentialProviderBinDir"],
+        text("/opt/bin")
+    );
+}
+
+#[test]
 fn an_upgrade_keeps_what_ops_set_and_nothing_fills() {
     let packs = Index::builtin().unwrap();
     let full = plan(

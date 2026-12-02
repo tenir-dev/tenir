@@ -463,6 +463,7 @@ impl Release<'_> {
         };
         let kubeconfig = state.chosen.kubeconfig.clone();
         let snapshot = state.chosen.snapshot.clone();
+        let provider = state.chosen.image_credential_provider.clone();
         let full = format!("{owner}/{}", chosen.repository);
         let question = format!(
             "Create the private repository {full} on GitHub, with the charter of {} as its first commit?",
@@ -484,6 +485,7 @@ impl Release<'_> {
             registry: &registry,
             credentials,
             snapshot: snapshot.as_ref(),
+            image_credential_provider: provider.as_ref(),
             keep: &keep,
             say: self.env.say,
         };
@@ -802,6 +804,10 @@ impl Release<'_> {
         state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
         state.chosen.registry = Some(registry);
         state.chosen.snapshot.clone_from(&chosen.snapshot);
+        state
+            .chosen
+            .image_credential_provider
+            .clone_from(&chosen.image_credential_provider);
         Ok(Outcome::Done(Some(format!(
             "tenir preflight on {context}: {} met, 0 not met, {} unknown",
             judged.met, judged.unknown
@@ -830,6 +836,7 @@ mod tests {
             registry: None,
             registry_auth: Default::default(),
             snapshot: None,
+            image_credential_provider: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
             images_from: None,
             registry_endpoint: None,

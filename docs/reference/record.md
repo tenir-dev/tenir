@@ -12,6 +12,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `cluster` | `Name` | yes | The cluster this charter governs. It names the file: `charter/<cluster>.yaml`. |
 | `console` | `Console` | no | Tenir's console, in this cluster. Without it, no console runs. |
 | `credentials` | object | no | What each credential named under `reach` is, by name. |
+| `imageCredentialProvider` | `ImageCredentialProvider` | no | The nodes' image credential provider, for a registry that asks the nodes to sign in. Without it, Agent Substrate pulls sandbox images anonymously. |
 | `kind` | `CharterKind` | yes |  |
 | `mayRun` | list of `MayRun` | yes | The kinds of workload that may run on the cluster. |
 | `mustReuse` | `MustReuse` | no | What Tenir must reuse instead of installing its own. |
@@ -100,6 +101,15 @@ A host name such as api.github.com.
 
 One of: string.
 
+### `ImageCredentialProvider`
+
+The kubelet's image credential provider, as it is set up on the nodes. Agent Substrate's `atelet` uses it to pull sandbox images.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `binDir` | `NodePath` | yes | The folder of the provider's plugins on the nodes. |
+| `config` | `NodePath` | yes | The provider's config file on the nodes. |
+
 ### `Login`
 
 A GitHub login, or an app's bot such as tenir[bot].
@@ -123,6 +133,12 @@ One of: string.
 ### `Name`
 
 Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.
+
+One of: string.
+
+### `NodePath`
+
+An absolute path on the cluster's nodes.
 
 One of: string.
 

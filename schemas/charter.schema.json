@@ -49,6 +49,17 @@
         }
       }
     },
+    "imageCredentialProvider": {
+      "description": "The nodes' image credential provider, for a registry that asks the\nnodes to sign in. Without it, Agent Substrate pulls sandbox images\nanonymously.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ImageCredentialProvider"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "kind": {
       "$ref": "#/$defs/CharterKind"
     },
@@ -283,6 +294,25 @@
       "type": "string",
       "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
     },
+    "ImageCredentialProvider": {
+      "description": "The kubelet's image credential provider, as it is set up on the nodes.\nAgent Substrate's `atelet` uses it to pull sandbox images.",
+      "type": "object",
+      "properties": {
+        "binDir": {
+          "description": "The folder of the provider's plugins on the nodes.",
+          "$ref": "#/$defs/NodePath"
+        },
+        "config": {
+          "description": "The provider's config file on the nodes.",
+          "$ref": "#/$defs/NodePath"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "config",
+        "binDir"
+      ]
+    },
     "Login": {
       "description": "A GitHub login, or an app's bot such as tenir[bot].",
       "type": "string",
@@ -337,6 +367,11 @@
       "type": "string",
       "maxLength": 63,
       "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "NodePath": {
+      "description": "An absolute path on the cluster's nodes.",
+      "type": "string",
+      "pattern": "^(/[A-Za-z0-9._-]+)+/?$"
     },
     "Notify": {
       "type": "object",

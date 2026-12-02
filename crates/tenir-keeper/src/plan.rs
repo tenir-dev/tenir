@@ -141,6 +141,16 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         substrate.insert("snapshotBucket".into(), text(storage.bucket.as_str()));
         substrate.insert("snapshotRegion".into(), text(storage.region()));
     }
+    if let Some(provider) = &charter.image_credential_provider {
+        substrate.insert(
+            "imageCredentialProviderConfig".into(),
+            text(provider.config.as_str()),
+        );
+        substrate.insert(
+            "imageCredentialProviderBinDir".into(),
+            text(provider.bin_dir.as_str()),
+        );
+    }
     wanted.push((
         "agent-substrate",
         "Tasks run in gVisor sandboxes on Agent Substrate.",

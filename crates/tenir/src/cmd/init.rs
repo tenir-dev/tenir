@@ -10,7 +10,10 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use tenir_record::Name;
-use tenir_record::values::{BucketName, Login, RegistryPath, StorageEndpoint, StorageRegion};
+use tenir_record::charter::ImageCredentialProvider;
+use tenir_record::values::{
+    BucketName, Login, NodePath, RegistryPath, StorageEndpoint, StorageRegion,
+};
 
 #[derive(Debug, clap::Args)]
 pub struct Init {
@@ -31,14 +34,57 @@ pub struct Init {
     pub from_preflight: Option<PathBuf>,
 }
 
-/// `tenir init`'s flags: [`Init`]'s, which onboarding fills too, and the
-/// snapshot bucket.
+/// `tenir init`'s flags: [`Init`]'s, which onboarding fills too, the
+/// snapshot bucket and the nodes' image credential provider.
 #[derive(Debug, clap::Args)]
 pub struct InitCommand {
     #[command(flatten)]
     pub init: Init,
     #[command(flatten)]
     pub snapshot_storage: SnapshotStorageArgs,
+    #[command(flatten)]
+    pub image_credential_provider: ImageCredentialProviderArgs,
+}
+
+/// The nodes' image credential provider, for the charter's
+/// `imageCredentialProvider`: both paths, or neither.
+#[derive(Debug, Default, clap::Args)]
+pub struct ImageCredentialProviderArgs {
+    /// The config file of the image credential provider on the nodes, for
+    /// the charter's imageCredentialProvider. Needed when the nodes must
+    /// sign in to your registry to pull from it.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "image_credential_provider_bin_dir"
+    )]
+    pub image_credential_provider_config: Option<String>,
+    /// The folder of the image credential provider's plugins on the nodes.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "image_credential_provider_config"
+    )]
+    pub image_credential_provider_bin_dir: Option<String>,
+}
+
+/// The image credential provider that the two flags name, checked as the
+/// charter checks it; none without them.
+pub fn image_credential_provider(
+    config: Option<&str>,
+    bin_dir: Option<&str>,
+) -> anyhow::Result<Option<ImageCredentialProvider>> {
+    let (Some(config), Some(bin_dir)) = (config, bin_dir) else {
+        return Ok(None);
+    };
+    Ok(Some(ImageCredentialProvider {
+        config: NodePath::parse(config)
+            .map_err(anyhow::Error::msg)
+            .context("--image-credential-provider-config")?,
+        bin_dir: NodePath::parse(bin_dir)
+            .map_err(anyhow::Error::msg)
+            .context("--image-credential-provider-bin-dir")?,
+    }))
 }
 
 /// The S3-compatible bucket where Agent Substrate keeps sandbox snapshots,
@@ -66,6 +112,10 @@ const README: &str = include_str!("../../assets/init/README.md");
 /// and `--snapshot-bucket` replace.
 const STORAGE_LINE: &str = "# snapshotStorage: { endpoint: https://objects.example.com, bucket: acme-ate-snapshots, region: us-east-1 }\n";
 
+/// The commented line of the charter template that the two flags of the
+/// image credential provider replace.
+const PROVIDER_LINE: &str = "# imageCredentialProvider: { config: /etc/kubelet/credential-providers.yaml, binDir: /usr/libexec/kubelet-plugins }\n";
+
 /// The charter's `snapshotStorage` line for these flags, checked as the
 /// charter checks it; none without them.
 fn storage_line(args: &SnapshotStorageArgs) -> anyhow::Result<Option<String>> {
@@ -92,17 +142,42 @@ fn storage_line(args: &SnapshotStorageArgs) -> anyhow::Result<Option<String>> {
     )))
 }
 
-/// The files `init` writes, by path, filled in for these arguments and the
-/// charter's snapshot bucket.
-pub fn files_with_storage(
-    args: &Init,
-    storage: &SnapshotStorageArgs,
-) -> anyhow::Result<Vec<(String, String)>> {
+/// The files `init` writes, by path, filled in for these arguments, the
+/// charter's snapshot bucket and the nodes' image credential provider.
+fn files_for(command: &InitCommand) -> anyhow::Result<Vec<(String, String)>> {
+    let storage = &command.snapshot_storage;
+    let provider = &command.image_credential_provider;
     storage_line(storage)?;
-    let mut files = files_from(args)?;
+    let provider = image_credential_provider(
+        provider.image_credential_provider_config.as_deref(),
+        provider.image_credential_provider_bin_dir.as_deref(),
+    )?;
+    let mut files = files_from(&command.init)?;
     let (_, charter) = &mut files[0];
     *charter = charter_with_storage(charter, storage)?;
+    *charter = charter_with_provider(charter, provider.as_ref())?;
     Ok(files)
+}
+
+/// The charter `init` writes, with its `imageCredentialProvider` line for
+/// `provider`, or as it is without one.
+pub fn charter_with_provider(
+    charter: &str,
+    provider: Option<&ImageCredentialProvider>,
+) -> anyhow::Result<String> {
+    let Some(provider) = provider else {
+        return Ok(charter.to_owned());
+    };
+    if !charter.contains(PROVIDER_LINE) {
+        bail!(
+            "the charter template no longer has the line --image-credential-provider-config fills"
+        );
+    }
+    let line = format!(
+        "imageCredentialProvider: {{ config: \"{}\", binDir: \"{}\" }}\n",
+        provider.config, provider.bin_dir
+    );
+    Ok(charter.replacen(PROVIDER_LINE, &line, 1))
 }
 
 /// The charter `init` writes, with its `snapshotStorage` line for the
@@ -189,7 +264,7 @@ pub fn files_with_report(
 
 pub fn run(command: &InitCommand) -> anyhow::Result<ExitCode> {
     let args = &command.init;
-    for (path, content) in files_with_storage(args, &command.snapshot_storage)? {
+    for (path, content) in files_for(command)? {
         let target = args.repo.join(&path);
         if exists(&target)? {
             println!("kept    {path}");

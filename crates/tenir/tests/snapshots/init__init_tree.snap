@@ -268,3 +268,6 @@ notify: {}
 # object store. Its keys never go here: tenir install --snapshot-keys puts
 # them on the cluster.
 # snapshotStorage: { endpoint: https://objects.example.com, bucket: acme-ate-snapshots, region: us-east-1 }
+# The image credential provider on the nodes, when your registry asks the nodes
+# to sign in: its config file and its plugins' folder, as paths on the nodes.
+# imageCredentialProvider: { config: /etc/kubelet/credential-providers.yaml, binDir: /usr/libexec/kubelet-plugins }

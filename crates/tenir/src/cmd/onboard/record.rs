@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tenir_cluster::Reader;
 use tenir_oci::registry::CredentialSource;
+use tenir_record::charter::ImageCredentialProvider;
 
 use super::gh::GitHub;
 use super::plan;
@@ -55,6 +56,8 @@ pub struct Inputs<'a> {
     pub credentials: CredentialSource,
     /// The bucket for snapshots, which preflight asks and the charter names.
     pub snapshot: Option<&'a Bucket>,
+    /// The nodes' image credential provider, which the charter names.
+    pub image_credential_provider: Option<&'a ImageCredentialProvider>,
     /// The folder beside the state where the step keeps preflight's report.
     pub keep: &'a Path,
     pub say: &'a dyn Fn(&str),
@@ -95,8 +98,9 @@ fn block(text: &str, start: &str, end: &str) -> anyhow::Result<String> {
 }
 
 /// The record's files: `tenir init`'s from preflight's report, with the
-/// charter as the quickstart's step 4 changes it, and the bucket for
-/// snapshots in its `snapshotStorage`.
+/// charter as the quickstart's step 4 changes it, the bucket for snapshots
+/// in its `snapshotStorage`, and the nodes' image credential provider in its
+/// `imageCredentialProvider`.
 pub fn files(
     cluster: &str,
     login: &str,
@@ -104,6 +108,7 @@ pub fn files(
     owner: &str,
     report: &str,
     snapshot: Option<&Bucket>,
+    provider: Option<&ImageCredentialProvider>,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let storage = init::SnapshotStorageArgs {
         snapshot_endpoint: snapshot.map(|b| b.endpoint.clone()),
@@ -121,7 +126,9 @@ pub fn files(
         init::files_with_report(&args, Some((report, "the cluster's preflight report")))?;
     for (path, content) in &mut files {
         if path.starts_with("charter/") {
-            *content = init::charter_with_storage(&charter_for(content, login, team)?, &storage)?;
+            let charter = charter_for(content, login, team)?;
+            let charter = init::charter_with_storage(&charter, &storage)?;
+            *content = init::charter_with_provider(&charter, provider)?;
         }
     }
     Ok(files)
@@ -255,6 +262,7 @@ pub async fn make(
         inputs.owner,
         &report,
         inputs.snapshot,
+        inputs.image_credential_provider,
     )?;
     // Where the owner's plan has no environments, the gate's workflow
     // names none: its key is a secret of the repository.
@@ -415,7 +423,7 @@ mod tests {
             keys: "/home/alice/snapshot-keys.env".into(),
         };
         let charter = |snapshot: Option<&Bucket>| {
-            files("lab", "alice", "growth", "alice", report, snapshot)
+            files("lab", "alice", "growth", "alice", report, snapshot, None)
                 .expect("files")
                 .into_iter()
                 .find(|(path, _)| path.starts_with("charter/"))
@@ -431,6 +439,34 @@ mod tests {
         );
         assert!(!named.contains("/home/alice/snapshot-keys.env"), "{named}");
         assert!(!charter(None).contains("\nsnapshotStorage:"));
+    }
+
+    #[test]
+    fn the_charter_names_the_nodes_image_credential_provider() {
+        let observed = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/preflight/ax-e2e.json"
+        ))
+        .expect("recorded observations");
+        let report = preflight::report_json(observed).expect("report");
+        let provider =
+            init::image_credential_provider(Some("/etc/kubelet/providers.yaml"), Some("/opt/bin"))
+                .expect("two paths");
+        let charter = |provider: Option<&ImageCredentialProvider>| {
+            files("lab", "alice", "growth", "alice", &report, None, provider)
+                .expect("files")
+                .into_iter()
+                .find(|(path, _)| path.starts_with("charter/"))
+                .expect("the charter")
+                .1
+        };
+        let named = charter(provider.as_ref());
+        assert!(
+            named.contains(
+                "\nimageCredentialProvider: { config: \"/etc/kubelet/providers.yaml\", binDir: \"/opt/bin\" }\n"
+            ),
+            "{named}"
+        );
+        assert!(!charter(None).contains("\nimageCredentialProvider:"));
     }
 
     #[test]

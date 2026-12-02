@@ -25,6 +25,7 @@
 //! slack: { channels: [C0123456789], actForPeople: false }
 //! console: { address: https://tenir.example.com, actForPeople: false }
 //! snapshotStorage: { endpoint: https://fsn1.your-objectstorage.com, bucket: acme-ate-snapshots, region: fsn1 }
+//! imageCredentialProvider: { config: /etc/kubelet/credential-providers.yaml, binDir: /usr/libexec/kubelet-plugins }
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,8 +38,8 @@ use crate::Version;
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{
-    BucketName, ConsoleAddress, Date, Duration, Host, Login, Quantity, RegistryPath, SlackChannel,
-    StorageEndpoint, StorageRegion,
+    BucketName, ConsoleAddress, Date, Duration, Host, Login, NodePath, Quantity, RegistryPath,
+    SlackChannel, StorageEndpoint, StorageRegion,
 };
 
 /// The key under `allocations` that holds the allocation for draft
@@ -93,6 +94,11 @@ pub struct Charter {
     /// --snapshot-keys` puts them on the cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_storage: Option<SnapshotStorage>,
+    /// The nodes' image credential provider, for a registry that asks the
+    /// nodes to sign in. Without it, Agent Substrate pulls sandbox images
+    /// anonymously.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_credential_provider: Option<ImageCredentialProvider>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -395,6 +401,17 @@ impl SnapshotStorage {
             .as_ref()
             .map_or("us-east-1", StorageRegion::as_str)
     }
+}
+
+/// The kubelet's image credential provider, as it is set up on the nodes.
+/// Agent Substrate's `atelet` uses it to pull sandbox images.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ImageCredentialProvider {
+    /// The provider's config file on the nodes.
+    pub config: NodePath,
+    /// The folder of the provider's plugins on the nodes.
+    pub bin_dir: NodePath,
 }
 
 impl Charter {
