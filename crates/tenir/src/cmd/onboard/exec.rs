@@ -49,9 +49,11 @@ pub enum Change {
         name: String,
         from: PathBuf,
     },
-    /// `docker build` of an image from a folder that holds its build file.
+    /// `docker build` of an image for a platform, such as `linux/amd64`, from
+    /// a folder that holds its build file.
     BuildFolder {
         context: Option<String>,
+        platform: String,
         tag: String,
         folder: PathBuf,
     },
@@ -190,12 +192,18 @@ impl Change {
             }
             Self::BuildFolder {
                 context,
+                platform,
                 tag,
                 folder,
             } => docker(
                 context,
+                // Without --pull, a builder without BuildKit takes the base
+                // image it has, of whatever platform, for the one asked for.
                 vec![
                     "build".into(),
+                    "--pull".into(),
+                    "--platform".into(),
+                    platform.clone(),
                     "--tag".into(),
                     tag.clone(),
                     folder.display().to_string(),
@@ -413,6 +421,7 @@ mod tests {
         let changes = [
             Change::BuildFolder {
                 context: context.clone(),
+                platform: "linux/amd64".into(),
                 tag: "localhost:5001/lab/echo:1.0".into(),
                 folder: PathBuf::from("/Users/a/.config/tenir/onboard/lab/echo"),
             },
@@ -444,7 +453,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "docker --context rancher-desktop build --tag localhost:5001/lab/echo:1.0 /Users/a/.config/tenir/onboard/lab/echo",
+                "docker --context rancher-desktop build --pull --platform linux/amd64 --tag localhost:5001/lab/echo:1.0 /Users/a/.config/tenir/onboard/lab/echo",
                 "docker push localhost:5001/lab/echo:1.0",
                 "DOCKER_CONFIG=/k/registry-push DOCKER_HOST=unix:///Users/a/.rd/docker.sock docker push registry.example.net/lab/echo:1.0",
                 "gh secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record --env tenir-verify",

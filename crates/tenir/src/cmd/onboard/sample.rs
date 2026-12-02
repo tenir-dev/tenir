@@ -7,6 +7,7 @@
 //! quickstart's steps 9 and 10 do by hand. The draft that `tenir accept`
 //! commits is in Tenir's card, so accepting waits for the card first.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,9 @@ pub struct Inputs<'a> {
     pub team: &'a str,
     /// The cluster's registry, as the charter names it.
     pub registry: &'a str,
+    /// The cluster's context, and the kubeconfig that holds it.
+    pub context: &'a str,
+    pub kubeconfig: Option<&'a Path>,
     pub docker_context: Option<&'a str>,
     /// The folder of the Docker configuration that holds the registry's
     /// push credentials alone, from `--registry-auth`.
@@ -80,6 +84,23 @@ async fn docker_host(context: Option<String>) -> anyhow::Result<String> {
 /// The image the sample is pushed as.
 pub fn image(registry: &str) -> String {
     format!("{}/{NAME}:{TAG}", registry.trim_end_matches('/'))
+}
+
+/// The platform the sample is built for: the one architecture of the
+/// cluster's nodes, never the machine's own by default.
+fn platform(context: &str, architectures: &BTreeSet<String>) -> anyhow::Result<String> {
+    let found: Vec<&str> = architectures.iter().map(String::as_str).collect();
+    match found[..] {
+        [one] => Ok(format!("linux/{one}")),
+        [] => anyhow::bail!(
+            "the cluster's nodes, read through {context}, report no architecture, so the sample agent cannot be built for them: check with kubectl --context {context} get nodes that a node is there, then run tenir onboard again"
+        ),
+        _ => anyhow::bail!(
+            "the cluster's nodes, read through {context}, are of {} architectures, {}, and Tenir runs agents on one per cluster: leave nodes of one architecture on the cluster, then run tenir onboard again, or onboard another cluster",
+            found.len(),
+            found.join(" and ")
+        ),
+    }
 }
 
 /// Builds, pushes, declares and accepts echo, each part once: a run again
@@ -131,15 +152,19 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
         }
         None => {
             leftover(&github, inputs.record, &branch, &found).await?;
+            let architectures =
+                super::cluster::architectures(inputs.kubeconfig, inputs.context).await?;
+            let platform = platform(inputs.context, &architectures)?;
             let image = image(inputs.registry);
             folder(inputs.folder)?;
             say(&format!(
-                "building the sample agent echo as {image}, and pushing it"
+                "building the sample agent echo as {image} for {platform}, the cluster's nodes, and pushing it"
             ));
             let context = inputs.docker_context.map(str::to_owned);
             exec::must(
                 &Change::BuildFolder {
                     context: context.clone(),
+                    platform,
                     tag: image.clone(),
                     folder: inputs.folder.to_owned(),
                 },
@@ -341,13 +366,47 @@ mod tests {
 
     #[test]
     fn the_sample_is_the_repository_s_echo_tagged_as_the_quickstart_does() {
-        assert!(DOCKERFILE.contains("COPY --chmod=0755 agent /usr/local/bin/agent"));
         assert!(AGENT.starts_with("#!"));
         assert_eq!(image("localhost:5001/lab"), "localhost:5001/lab/echo:1.0");
         assert_eq!(
             image("ghcr.io/acme/agents/"),
             "ghcr.io/acme/agents/echo:1.0"
         );
+    }
+
+    /// A Docker without BuildKit refuses `--chmod`.
+    #[test]
+    fn the_agents_build_files_ask_for_no_buildkit_and_their_agents_are_executable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let agents = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/agents");
+        for name in ["echo", "chat"] {
+            let file = std::fs::read_to_string(agents.join(name).join("Dockerfile"))
+                .expect("the build file");
+            assert!(
+                file.lines().any(|l| l == "COPY agent /usr/local/bin/agent"),
+                "{name}: {file}"
+            );
+            for only in ["--chmod", "--mount", "--link", "<<"] {
+                assert!(!file.contains(only), "{name}: {only}");
+            }
+            let mode = std::fs::metadata(agents.join(name).join("agent"))
+                .expect("the agent")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111, "{name}: {mode:o}");
+        }
+    }
+
+    #[test]
+    fn the_sample_is_built_for_the_one_architecture_of_the_nodes() {
+        let of =
+            |names: &[&str]| platform("gke-lab", &names.iter().map(|n| (*n).to_owned()).collect());
+        assert_eq!(of(&["amd64"]).expect("amd64"), "linux/amd64");
+        assert_eq!(of(&["arm64"]).expect("arm64"), "linux/arm64");
+        let none = of(&[]).expect_err("no architecture").to_string();
+        assert!(none.contains("report no architecture"), "{none}");
+        let two = of(&["arm64", "amd64"]).expect_err("two").to_string();
+        assert!(two.contains("2 architectures, amd64 and arm64"), "{two}");
     }
 
     #[test]

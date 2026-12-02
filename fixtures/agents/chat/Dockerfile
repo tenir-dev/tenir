@@ -14,7 +14,8 @@ RUN mkdir -p /etc/chat-agent \
     && printf '%s\n' "${MODEL_URL}" > /etc/chat-agent/url \
     && printf '%s\n' "${MODEL}" > /etc/chat-agent/model
 
-COPY --chmod=0755 agent /usr/local/bin/agent
+# The file is executable here, and COPY keeps its mode.
+COPY agent /usr/local/bin/agent
 
 # What Tenir drafts from: the host it calls, whose credential the charter
 # names, and the example it keeps passing.

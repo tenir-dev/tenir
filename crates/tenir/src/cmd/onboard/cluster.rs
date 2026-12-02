@@ -6,9 +6,13 @@
 //! the person may install on is one: a cloud's, k3s, or kind on a laptop.
 //! The cluster is read through a client that can only read.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::Context as _;
+use k8s_openapi::api::core::v1::Node;
+use kube::api::ListParams;
 use serde::Serialize;
 use tenir_cluster::Reader;
 use tenir_oci::registry::CredentialSource;
@@ -186,6 +190,38 @@ pub fn judge(
     (vec![finding], observed)
 }
 
+/// The architectures of the cluster's nodes, such as `amd64`, each once.
+/// Tenir picks one for the cluster from any node, tainted or not, so each
+/// node counts.
+pub async fn architectures(
+    kubeconfig: Option<&Path>,
+    context: &str,
+) -> anyhow::Result<BTreeSet<String>> {
+    let read = async {
+        let reader = reader(kubeconfig, context).await?;
+        anyhow::Ok(reader.list::<Node>(&ListParams::default()).await?)
+    };
+    let nodes = tokio::time::timeout(PREFLIGHT_LIMIT, read)
+        .await
+        .map_err(|_| anyhow::anyhow!("no answer within {} s", PREFLIGHT_LIMIT.as_secs()))
+        .flatten()
+        .with_context(|| format!("reading the nodes of {context}"))?;
+    Ok(nodes
+        .items
+        .into_iter()
+        .filter_map(|node| Some(node.status?.node_info?.architecture))
+        .filter(|architecture| !architecture.is_empty())
+        .collect())
+}
+
+/// A client of the context that can only read.
+async fn reader(kubeconfig: Option<&Path>, context: &str) -> Result<Reader, tenir_cluster::Error> {
+    match kubeconfig {
+        Some(path) => Reader::from_kubeconfig(path, Some(context)).await,
+        None => Reader::from_default_kubeconfig(Some(context)).await,
+    }
+}
+
 /// What preflight reports on a context, read through a client that can only
 /// read: the kubeconfig at `kubeconfig`, or the one `kubectl` would use.
 pub async fn read_preflight(
@@ -196,11 +232,9 @@ pub async fn read_preflight(
     bucket: Option<&Bucket>,
 ) -> Result<Judged, String> {
     let read = async {
-        let reader = match kubeconfig {
-            Some(path) => Reader::from_kubeconfig(path, Some(context)).await,
-            None => Reader::from_default_kubeconfig(Some(context)).await,
-        }
-        .map_err(|e| e.to_string())?;
+        let reader = reader(kubeconfig, context)
+            .await
+            .map_err(|e| e.to_string())?;
         // A cluster that does not answer is not judged: each requirement
         // would be unknown, and none would be not met.
         reader
