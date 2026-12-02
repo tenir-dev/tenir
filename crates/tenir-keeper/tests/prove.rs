@@ -280,6 +280,141 @@ fn proving(dir: &TempDir) -> (Keeper<LocalHost, GitDir, Applies, NoChecks>, Arc<
     (keeper, stand)
 }
 
+/// Passes each scenario once it may: until then its runs go on.
+#[derive(Default)]
+struct Slow {
+    stand: Stand,
+    may_end: tokio::sync::Notify,
+    stopped: Arc<Mutex<u32>>,
+}
+
+impl Scenarios for Slow {
+    fn run<'a>(
+        &'a self,
+        plan: &'a ScenarioPlan,
+    ) -> Pin<Box<dyn Future<Output = ScenarioOutcome> + Send + 'a>> {
+        /// Counts the runs that were stopped or that ended.
+        struct Ended(Arc<Mutex<u32>>);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() += 1;
+            }
+        }
+        Box::pin(async move {
+            let _ended = Ended(self.stopped.clone());
+            self.may_end.notified().await;
+            self.stand.run(plan).await
+        })
+    }
+}
+
+/// A proof that takes long does not hold the keeper's tick: each tick ends
+/// and says how it goes, the proof runs once, and its evidence is written
+/// when it has ended.
+#[tokio::test]
+async fn a_long_proof_runs_beside_the_ticks() {
+    let dir = TempDir::new().unwrap();
+    let (keeper, _) = proving(&dir);
+    let slow = Arc::new(Slow::default());
+    let mut keeper = keeper.with_scenarios(slow.clone());
+    keeper.proofs.wait = std::time::Duration::from_millis(50);
+    for _ in 0..3 {
+        let status = keeper.tick().await;
+        let Status::Proving { workload, why } = &status else {
+            panic!("{status:?}");
+        };
+        assert_eq!(workload, "growth/notes");
+        assert!(
+            why.starts_with("its scenario exits-three runs; the proof has taken "),
+            "{why}"
+        );
+    }
+    slow.may_end.notify_one();
+    let status = loop {
+        let status = keeper.tick().await;
+        match &status {
+            Status::Proving { why, .. } if why.contains("writes-notes") => {
+                slow.may_end.notify_one();
+            }
+            Status::Proving { .. } => {}
+            _ => break status,
+        }
+    };
+    assert!(matches!(status, Status::Opened { .. }), "{status:?}");
+    assert_eq!(
+        *slow.stand.ran.lock().unwrap(),
+        ["exits-three", "writes-notes"],
+        "each scenario ran once"
+    );
+}
+
+/// A keeper that no longer leads stops its proof, and makes it again once
+/// it leads.
+#[tokio::test]
+async fn a_proof_stops_with_the_keeper_s_lead() {
+    let dir = TempDir::new().unwrap();
+    let (keeper, _) = proving(&dir);
+    let slow = Arc::new(Slow::default());
+    let mut keeper = keeper.with_scenarios(slow.clone());
+    keeper.proofs.wait = std::time::Duration::from_millis(50);
+    let status = keeper.tick().await;
+    assert!(matches!(status, Status::Proving { .. }), "{status:?}");
+    keeper.stop_proof().await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(*slow.stopped.lock().unwrap(), 1, "the run stopped");
+    let status = keeper.tick().await;
+    assert!(matches!(status, Status::Proving { .. }), "{status:?}");
+}
+
+/// Never ends.
+struct Stuck;
+
+impl Scenarios for Stuck {
+    fn run<'a>(
+        &'a self,
+        _: &'a ScenarioPlan,
+    ) -> Pin<Box<dyn Future<Output = ScenarioOutcome> + Send + 'a>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A scenario whose runs never end is stopped at its limit, and its
+/// evidence and its workload's state say why.
+#[tokio::test]
+async fn a_proof_that_never_ends_fails_at_its_limit() {
+    let dir = TempDir::new().unwrap();
+    let (keeper, _) = proving(&dir);
+    let mut keeper = keeper.with_scenarios(Arc::new(Stuck));
+    keeper.proofs.wait = std::time::Duration::from_millis(50);
+    let status = keeper.tick().await;
+    assert!(matches!(status, Status::Proving { .. }), "{status:?}");
+    // The two scenarios' limits pass.
+    tokio::time::pause();
+    for _ in 0..2 {
+        tokio::time::advance(std::time::Duration::from_secs(24 * 60 * 60)).await;
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    let status = keeper.tick().await;
+    let Status::Opened { title, .. } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(title, "growth/notes fails its scenarios on lab");
+    let merged = keeper.tick().await;
+    assert!(matches!(merged, Status::Merged { .. }), "{merged:?}");
+    let head = keeper.host.head().await.unwrap();
+    let (record, errors) = Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let views = tenir_keeper::state::workload_views(&record, &Name::new("lab").unwrap(), &[], &[]);
+    let notes = views.iter().find(|v| v.workload == "growth/notes").unwrap();
+    assert!(
+        notes.because.contains("its runs did not end within ")
+            && notes.because.contains("so Tenir stopped them"),
+        "{}",
+        notes.because
+    );
+}
+
 /// Takes a merged change off main, as a person's `git revert` of its merge
 /// does, pushed to main: the record is then as a reset of main to before
 /// the change leaves it.

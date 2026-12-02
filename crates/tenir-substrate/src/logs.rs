@@ -16,6 +16,19 @@
 
 use serde_json::Value;
 
+/// Where a worker writes an actor's labels. On Google's machines, GKE's
+/// nodes among them, Agent Substrate uses the key that Cloud Logging reads.
+/// It writes one of the two and takes the other out of what the agent
+/// prints, so a line holds only its worker's own.
+const LABEL_KEYS: [&str; 2] = ["labels", "logging.googleapis.com/labels"];
+
+/// The labels of a line of a worker's log, when it has any.
+fn labels(entry: &Value) -> Option<&Value> {
+    LABEL_KEYS
+        .iter()
+        .find_map(|key| entry.get(key).filter(|labels| labels.is_object()))
+}
+
 /// Which actor's lines to keep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActorRef {
@@ -53,16 +66,16 @@ pub fn actor_lines(worker_log: &str, actor: &ActorRef) -> Vec<LogLine> {
     worker_log
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|entry| actor.matches(&entry["labels"]))
         .filter_map(|entry| {
+            let labels = labels(&entry).filter(|labels| actor.matches(labels))?;
             Some(LogLine {
                 time: entry["time"].as_str().unwrap_or_default().to_owned(),
                 message: entry["message"].as_str()?.to_owned(),
-                actor: entry["labels"]["ate.actor.uid"]
+                actor: labels["ate.actor.uid"]
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
-                container: entry["labels"]["ate.actor.container.name"]
+                container: labels["ate.actor.container.name"]
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
@@ -276,6 +289,20 @@ mod tests {
         let lines = actor_lines(&log(), &actor());
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[1].message, "tenir");
+    }
+
+    /// The same lines as a worker on a GKE node writes them.
+    #[test]
+    fn keeps_the_actor_s_lines_where_the_worker_labels_them_for_cloud_logging() {
+        let on_gke = log().replace("\"labels\":", "\"logging.googleapis.com/labels\":");
+        assert_eq!(
+            actor_lines(&on_gke, &actor()),
+            actor_lines(&log(), &actor())
+        );
+        let lines = actor_lines(&on_gke, &actor());
+        assert_eq!(lines[1].actor, "37f96da5-1835-4c8e-9651-f7f728941ae0");
+        assert_eq!(lines[1].container, "guest");
+        assert_eq!(exit_record(&lines, &SPEC), Some(Exit { pid: 9, code: 0 }));
     }
 
     #[test]

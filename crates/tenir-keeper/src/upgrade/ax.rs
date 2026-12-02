@@ -186,7 +186,7 @@ async fn prove(
             Err(e) => return Acted::Failed(format!("{}: {e}", placed.workload)),
         };
         for plan in &plans {
-            let outcome = scenarios.run(plan).await;
+            let outcome = scenario::run_within(scenarios, plan).await;
             let line = format!(
                 "{}'s scenario {}: {} runs passed with the new runner",
                 placed.workload,

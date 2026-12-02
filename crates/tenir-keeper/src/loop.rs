@@ -32,7 +32,8 @@ use crate::{Keeper, RecordSource};
 use tenir_cluster::gitops::GitOpsEngine;
 
 /// How long one tick may take, by default: past it, the tick stops and
-/// says so. A proof's runs are within it.
+/// says so. A workload's proof runs beside the ticks, within its own limit;
+/// the runs that prove AX's upgrade are within the tick.
 pub const TICK_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// How often a keeper on standby asks for the lease between two ticks, as
@@ -92,6 +93,7 @@ pub async fn run<H, S, G, C, L, F>(
                 ticker.reset();
             }
         }
+        let mut lost = false;
         let status = match led {
             Ok(None) => {
                 let renew = async {
@@ -117,14 +119,20 @@ pub async fn run<H, S, G, C, L, F>(
                             ),
                         })
                     }
-                    holder = renew => Status::Failed {
-                        error: format!("the lease went to {holder} during the tick, so the tick stopped"),
-                    },
+                    holder = renew => {
+                        lost = true;
+                        Status::Failed {
+                            error: format!("the lease went to {holder} during the tick, so the tick stopped"),
+                        }
+                    }
                 }
             }
             Ok(Some(holder)) => Status::Standby { holder },
             Err(error) => Status::Failed { error },
         };
+        if lost || matches!(status, Status::Standby { .. }) {
+            keeper.stop_proof().await;
+        }
         shared.record(status).await;
         if let Some(synced) = keeper.last_ax_sync() {
             shared.record_ax(synced).await;
@@ -585,6 +593,7 @@ async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {
         Status::Rebuilt { .. } => "rebuilt",
         Status::Merged { .. } => "merged",
         Status::Materialising { .. } => "materialising",
+        Status::Proving { .. } => "proving",
         Status::Applying { .. } => "applying",
         Status::Checking { .. } => "checking",
         Status::Declined { .. } => "declined",
