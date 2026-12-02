@@ -317,7 +317,7 @@ async fn a_long_proof_runs_beside_the_ticks() {
     let (keeper, _) = proving(&dir);
     let slow = Arc::new(Slow::default());
     let mut keeper = keeper.with_scenarios(slow.clone());
-    keeper.proof_wait = std::time::Duration::from_millis(50);
+    keeper.proofs.wait = std::time::Duration::from_millis(50);
     for _ in 0..3 {
         let status = keeper.tick().await;
         let Status::Proving { workload, why } = &status else {
@@ -356,7 +356,7 @@ async fn a_proof_stops_with_the_keeper_s_lead() {
     let (keeper, _) = proving(&dir);
     let slow = Arc::new(Slow::default());
     let mut keeper = keeper.with_scenarios(slow.clone());
-    keeper.proof_wait = std::time::Duration::from_millis(50);
+    keeper.proofs.wait = std::time::Duration::from_millis(50);
     let status = keeper.tick().await;
     assert!(matches!(status, Status::Proving { .. }), "{status:?}");
     keeper.stop_proof().await;
@@ -385,7 +385,7 @@ async fn a_proof_that_never_ends_fails_at_its_limit() {
     let dir = TempDir::new().unwrap();
     let (keeper, _) = proving(&dir);
     let mut keeper = keeper.with_scenarios(Arc::new(Stuck));
-    keeper.proof_wait = std::time::Duration::from_millis(50);
+    keeper.proofs.wait = std::time::Duration::from_millis(50);
     let status = keeper.tick().await;
     assert!(matches!(status, Status::Proving { .. }), "{status:?}");
     // The two scenarios' limits pass.

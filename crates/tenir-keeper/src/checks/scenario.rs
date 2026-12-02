@@ -343,8 +343,24 @@ fn not_run(plan: &ScenarioPlan, started: Timestamp, why: String) -> ScenarioOutc
 /// The proof that runs beside the keeper's ticks: a tick starts it, the
 /// ticks after it say how it goes, and the one that finds it ended writes
 /// its evidence. While it runs, the keeper changes nothing else.
-#[derive(Default)]
-pub struct Proofs(tokio::sync::Mutex<Option<UnderWay>>);
+pub struct Proofs {
+    /// How long one tick waits for the proof under way.
+    pub wait: Duration,
+    under_way: tokio::sync::Mutex<Option<UnderWay>>,
+}
+
+/// How long one tick waits, by default, for the proof under way: a quick
+/// one ends in the tick that starts it.
+pub const PROOF_WAIT: Duration = Duration::from_secs(10);
+
+impl Default for Proofs {
+    fn default() -> Self {
+        Self {
+            wait: PROOF_WAIT,
+            under_way: tokio::sync::Mutex::default(),
+        }
+    }
+}
 
 struct UnderWay {
     /// What it proves: a proof of anything else is another one.
@@ -434,19 +450,19 @@ impl UnderWay {
 
 impl Proofs {
     /// How the proof under way goes, when there is one and it has not ended
-    /// within `wait`.
-    pub async fn going_on(&self, wait: Duration) -> Option<Status> {
-        self.0.lock().await.as_mut()?.wait(wait).await
+    /// within the tick's wait.
+    pub async fn going_on(&self) -> Option<Status> {
+        self.under_way.lock().await.as_mut()?.wait(self.wait).await
     }
 
     /// Stops the proof under way and forgets it: another keeper leads now,
     /// and makes it again.
     pub async fn stop(&self) {
-        *self.0.lock().await = None;
+        *self.under_way.lock().await = None;
     }
 
     /// The outcomes of the proof of `plans` and when it was started; how it
-    /// goes, when it has not ended within `wait`. It is kept until
+    /// goes, when it has not ended within the tick's wait. It is kept until
     /// [`Proofs::stop`], so that evidence which could not be written is
     /// written without running it again.
     async fn outcomes(
@@ -455,15 +471,14 @@ impl Proofs {
         stem: &str,
         plans: Vec<ScenarioPlan>,
         scenarios: &Arc<dyn Scenarios>,
-        wait: Duration,
     ) -> Result<(Vec<ScenarioOutcome>, Timestamp), Status> {
         let key = format!("{stem} {plans:?}");
-        let mut held = self.0.lock().await;
+        let mut held = self.under_way.lock().await;
         let mut proof = match held.take() {
             Some(proof) if proof.key == key => proof,
             _ => UnderWay::start(key, workload.clone(), plans, scenarios.clone()),
         };
-        let status = proof.wait(wait).await;
+        let status = proof.wait(self.wait).await;
         let found = (proof.ended.clone().unwrap_or_default(), proof.opened);
         *held = Some(proof);
         match status {
@@ -752,13 +767,12 @@ pub fn pending(record: &Snapshot, cluster: &Name, platform: &Platform) -> bool {
 
 /// Proves the first placed workload that has scenarios and no proof for its
 /// image, or moves its proof's change on; nothing when every one is proven.
-/// A proof that takes longer than `wait` goes on beside the ticks, in
-/// `proofs`.
+/// A proof that takes longer than the tick's wait goes on beside the ticks,
+/// in `proofs`.
 pub async fn prove<H: GitHost + Sync>(
     host: &H,
     scenarios: &Arc<dyn Scenarios>,
     proofs: &Proofs,
-    wait: Duration,
     record: &Snapshot,
     cluster: &Name,
     platform: &Platform,
@@ -808,7 +822,7 @@ pub async fn prove<H: GitHost + Sync>(
         }
         let plans = plans(record, cluster, placed).map_err(Error::Change)?;
         let (outcomes, opened) = match proofs
-            .outcomes(&placed.workload, &stem(placed), plans, scenarios, wait)
+            .outcomes(&placed.workload, &stem(placed), plans, scenarios)
             .await
         {
             Ok(ended) => ended,
