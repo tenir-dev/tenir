@@ -12,7 +12,7 @@ This page does by hand, one step after another, what `tenir onboard` does in the
 | A registry, and a file of credentials that push to it | A path, such as `ghcr.io/acme/agents`, that GitHub's runners can read, and that the cluster's nodes can read themselves: public images, GKE with Artifact Registry, or an image credential provider on each k3s node. The file is a Docker configuration whose `auths` hold the credentials, or one line `<user>:<token>`. | The cluster pulls every image it runs from it, and the gate checks the images in it. Agent Substrate's `atelet` pulls the sandboxes' images through the node's own credentials or anonymously, never through a pull secret. |
 | A read-only file for the same registry | The same forms. Optional on a paid plan; on a free one, give it. | The gate reads the registry with it. Without it the push file serves, and the record's writers can read that. |
 | An S3-compatible bucket, and a file of its keys | The file has two lines, `AWS_ACCESS_KEY_ID=...` and `AWS_SECRET_ACCESS_KEY=...` | Agent Substrate keeps its snapshots there |
-| Docker | Any recent release | Builds the sample agent |
+| A tool that builds a Dockerfile, such as Podman | Any recent release | Builds the sample agent. `tenir onboard` needs none: it makes the image itself. |
 | A Linux kernel on the cluster's nodes | 6.7 or newer, or 6.6.23 or newer in the 6.6 series | Agent Substrate's image cache needs overlayfs's `lowerdir+` option. `uname -r` on a node shows it; on a laptop, `docker run --rm alpine uname -r` does. |
 | Memory pressure counters (PSI) in that kernel | On | Without them, Tenir does not learn that a run was killed for memory. `cat /proc/pressure/memory` on a node shows them, or says there is no such file. Rancher Desktop's VM has them off; a kernel that has them built in turns them on with `psi=1` on its command line. |
 | A machine | amd64 or arm64 | The packs' images exist for these two |
@@ -247,15 +247,16 @@ tenir whoami
 
 ## 9. Declare a task
 
-> `tenir onboard`'s step `sample` declares and accepts the same task, steps 9 and 10, in your name.
+> `tenir onboard`'s step `sample` declares and accepts the same task, steps 9 and 10, in your name. It makes and pushes the sample's image itself, with no Docker or other builder.
 
-Tenir's repository holds a sample agent with no model: it reads its goal, writes a result and exits. Its image carries labels that propose one scenario and how many of its runs must pass. Build it for your nodes' architecture, `linux/amd64` here, and push it to your registry, signed in with the same credentials:
+Tenir's repository holds a sample agent with no model: it reads its goal, writes a result and exits. Its image carries labels that propose one scenario and how many of its runs must pass. Build it for your nodes' architecture, `linux/amd64` here, and push it to your registry with the same credentials:
 
 ```bash
-docker login registry.example.com   # or a docker login that reads ~/registry-push.json
-docker build --pull --platform linux/amd64 -t registry.example.com/acme/echo:1.0 tenir/fixtures/agents/echo
-docker push registry.example.com/acme/echo:1.0
+podman build --platform linux/amd64 -t registry.example.com/acme/echo:1.0 tenir/fixtures/agents/echo
+podman push --authfile ~/registry-push.json registry.example.com/acme/echo:1.0
 ```
+
+Any other tool that builds a Dockerfile does too, such as Buildah or Docker.
 
 Declare the image as team `growth`'s workload. `tenir declare` opens a pull request in your name, from the branch `declare/growth/echo`, that adds `workloads/growth/echo/workload.yaml`:
 

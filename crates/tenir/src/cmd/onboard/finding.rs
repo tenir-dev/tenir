@@ -7,11 +7,10 @@
 
 use serde::Serialize;
 
-/// The four probes, which run together.
+/// The three probes, which run together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Probe {
-    Machine,
     Github,
     Cluster,
     Registry,
@@ -20,7 +19,6 @@ pub enum Probe {
 impl Probe {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Machine => "Machine",
             Self::Github => "GitHub",
             Self::Cluster => "Cluster",
             Self::Registry => "Registry",
@@ -74,7 +72,7 @@ pub struct Choice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Finding {
-    /// Stable, such as `machine.docker`: the plan's steps name the findings they need.
+    /// Stable, such as `github.cli`: the plan's steps name the findings they need.
     pub id: &'static str,
     pub probe: Probe,
     pub status: Status,

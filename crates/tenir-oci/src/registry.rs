@@ -318,6 +318,12 @@ pub fn access(error: &OciDistributionError) -> Access {
         OciDistributionError::ServerError {
             code: 401 | 403, ..
         } => Access::Denied { reason },
+        // A HEAD, which has no body to say why.
+        OciDistributionError::RequestError(e)
+            if e.status().is_some_and(|s| matches!(s.as_u16(), 401 | 403)) =>
+        {
+            Access::Denied { reason }
+        }
         OciDistributionError::RequestError(e) if e.is_connect() || e.is_timeout() => {
             Access::Unreachable { reason }
         }

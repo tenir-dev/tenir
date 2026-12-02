@@ -78,7 +78,7 @@ AWS_ENDPOINT_URL=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=tenir-test AWS_SECRET_A
 
 ## The onboarding test
 
-`suite/onboard.sh` does what a new person does, with nobody at the keyboard, on a cluster, a registry and a bucket the person brings. On this machine, made fresh for the run, the install line installs a release, then `tenir onboard --yes --approve build,placement`, given the cluster, the registry and the bucket, runs until Tenir keeps the sample task. Fresh means that the run has its own install folder and Tenir's folder, and a PATH that holds Docker, `gh` and the system's own folders alone. So `tenir onboard` finds none of this machine's kind, kubectl, crane or Go. Nothing reads a credential store: Docker runs with an empty `DOCKER_CONFIG` of the run's own, and every credential is a file that `tenir onboard` reads. `gh` is signed in as it is on the machine.
+`suite/onboard.sh` does what a new person does, with nobody at the keyboard, on a cluster, a registry and a bucket the person brings. On this machine, made fresh for the run, the install line installs a release, then `tenir onboard --yes --approve build,placement`, given the cluster, the registry and the bucket, runs until Tenir keeps the sample task. Fresh means that the run has its own install folder and Tenir's folder, and a PATH that holds `gh` and the system's own folders alone. So `tenir onboard` finds none of this machine's Docker, kind, kubectl, crane or Go. A run on a cluster, a registry and a bucket given needs no Docker; `--stand-ins` and `--stand-in-cluster` do. Nothing reads a credential store: `DOCKER_CONFIG` is an empty folder of the run's own, and every credential is a file that `tenir onboard` reads. `gh` is signed in as it is on the machine.
 
 The cluster, the registry and the bucket are files and names, which the run passes on to `tenir onboard`:
 
@@ -89,7 +89,7 @@ TENIR_ONBOARD_SEED=~/onboard-seed suite/onboard.sh --reset <owner>/<name> \
   --snapshot-endpoint <url> --snapshot-bucket <bucket> --snapshot-region <region> --snapshot-keys ~/snapshot-keys
 ```
 
-`--registry-auth` is a Docker config with `auths` for pushing, or a token file, and `--registry-read-auth` may add the credentials the record's gate reads the registry with. A Docker config that names a `credsStore` or `credHelpers` is refused. With `--stand-ins` in their place, the test makes them itself in Docker with `suite/onboard/stand-ins.sh`, and takes them down after the run: the kind cluster `tenir-any-test`, the registry `tenir-any-registry`, which anyone may pull from and which takes a push only with the credentials the test writes, and the S3 store `tenir-any-s3` with a bucket and its keys file. GitHub's runners cannot reach a registry on this machine, so a run on stand-ins ends with `--until <step>`, which gives no approval and passes once the step is done. `TENIR_ONBOARD_IMAGES` names OCI layouts of Tenir's images, as `gh run download` leaves the release workflow's artifact `image` or `pack-export.yml`'s: the run pushes them to the registry with its credentials, by digest, so that no sign-in to ghcr.io is needed.
+`--registry-auth` is a Docker config with `auths` for pushing, or a token file, and `--registry-read-auth` may add the credentials the record's gate reads the registry with. A Docker config that names a `credsStore` or `credHelpers` is refused. With `--stand-ins` in their place, the test makes them itself in Docker with `suite/onboard/stand-ins.sh`, and takes them down after the run: the kind cluster `tenir-any-test`, the registry `tenir-any-registry`, which anyone may pull from and which takes a push only with the credentials the test writes, and the S3 store `tenir-any-s3` with a bucket and its keys file. GitHub's runners cannot reach a registry on this machine, so a run on stand-ins ends with `--until <step>`, which gives no approval and passes once the step is done. `TENIR_ONBOARD_IMAGES` names OCI layouts of Tenir's images, as `gh run download` leaves the release workflow's artifact `image` or `pack-export.yml`'s: the run gives them to `tenir onboard` as `--images-from`, so that no sign-in to ghcr.io is needed.
 
 The two GitHub apps and the record repository are made once, beforehand, in a seed. The seed is Tenir's folder, a `TENIR_HOME`, as `tenir onboard --until gate` and then `tenir onboard down --yes` leave it. That folder holds the apps' keys and a sign-in, so it stays readable by you alone. `suite/onboard.sh seed` makes one: it runs those two commands, and `tenir onboard` asks before its first change on each side and opens GitHub's four pages for you to click.
 
@@ -116,11 +116,11 @@ A run takes over an hour. It shows what `tenir onboard` prints, then a summary:
 
 - the commands typed;
 - how long Tenir took to open its first pull request, and to keep the task;
-- what the fresh PATH held besides Docker and `gh`.
+- what the fresh PATH held besides `gh`.
 
 Its logs pass through the secret filter. It exits with 0 once the task is kept, with 1 when it is not, and with 2 when it could not start, before it changed anything.
 
-The run uses the `docker` that comes first on your PATH, and the Docker credential helpers that come first there. `tenir onboard` reads Docker's sign-in to a registry, such as ghcr.io, through them. So the sign-in must be made with that same `docker`. On a Mac with two Dockers, a helper other than the one that stored the sign-in makes macOS ask for the keychain at each read. With Rancher Desktop beside Docker Desktop, put Rancher's first: `export PATH="$HOME/.rd/bin:$PATH"`. A run renews the seed's sign-in once that sign-in is eight hours old. GitHub takes each refresh token once, so the seed keeps the new one. Docker keeps the images that a run pulled or built, so a second run on the same machine takes less time than a first. A release's acceptance run ends with this test, with `TENIR_ONBOARD_SEED` and `TENIR_ONBOARD_RESET` set.
+A run renews the seed's sign-in once that sign-in is eight hours old. GitHub takes each refresh token once, so the seed keeps the new one. A registry keeps the images that a run copied, so a second run to the same one takes less time than a first. A release's acceptance run ends with this test, with `TENIR_ONBOARD_SEED` and `TENIR_ONBOARD_RESET` set.
 
 `suite/onboard/check.sh` runs the test against stand-ins of `tenir`, `gh`, Docker and the secret filter. Each case takes a few seconds:
 
@@ -138,4 +138,4 @@ Started by hand, the workflow runs the test itself on a GitHub runner, for the r
 - `TENIR_ONBOARD_SEED`, the seed as `tar -czf - -C <seed> . | base64` prints it;
 - `TENIR_ONBOARD_GH_TOKEN`, a token of an administrator of the seed's record, which `gh` signs in with.
 
-A seed keeps the Docker context it was made with. So the workflow's seed is made on a Linux machine whose Docker context is `default`, as a runner's is. A sign-in that a run renews on a runner goes with the runner, so the secret needs a new seed after such a run.
+A sign-in that a run renews on a runner goes with the runner, so the secret needs a new seed after such a run.

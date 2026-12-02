@@ -137,6 +137,8 @@ pub struct Env<'a> {
     /// GitHub's API, and its pages.
     pub api: String,
     pub web: String,
+    /// Where the step `sample` reaches registries not at their own names.
+    pub sample_endpoints: Vec<tenir_oci::Endpoint>,
     /// Tells the person what to do, even when the run prints JSON.
     pub tell: &'a (dyn Fn(&str) + Sync),
     /// Says what a step is doing, as it does it.
@@ -257,7 +259,6 @@ impl Steps for Release<'_> {
             },
             StepId::Repository => state.chosen.repository = Some(chosen.repository.clone()),
             StepId::Team => state.chosen.team = Some(chosen.team.clone()),
-            StepId::Docker => state.chosen.docker.clone_from(&chosen.docker),
             // The state is the cluster's, by its name.
             StepId::Cluster => {}
             StepId::Preflight => return self.preflight(state).await,
@@ -723,16 +724,11 @@ impl Release<'_> {
                 "the record repository, the registry and the app tenir-verify are not there yet"
             );
         };
-        let folder = self
-            .env
-            .store
-            .keys(&chosen.cluster)
-            .join(super::sample::NAME);
         let Some(context) = state.chosen.context.clone() else {
             anyhow::bail!("preflight has not read the cluster {} yet", chosen.cluster);
         };
         let kubeconfig = state.chosen.kubeconfig.clone();
-        let push_config = self.credentials(state, &registry)?.push;
+        let credentials = self.credentials(state, &registry)?.push_source(&registry);
         let inputs = super::sample::Inputs {
             api: &self.env.api,
             record: &record.repository,
@@ -740,9 +736,8 @@ impl Release<'_> {
             registry: &registry,
             context: &context,
             kubeconfig: kubeconfig.as_deref(),
-            docker_context: chosen.docker.as_deref(),
-            push_config: push_config.as_deref(),
-            folder: &folder,
+            credentials: &credentials,
+            endpoints: &self.env.sample_endpoints,
             verify_app: verify.id,
             say: self.env.say,
         };
@@ -843,7 +838,6 @@ mod tests {
             repository: plan::DEFAULT_REPOSITORY.into(),
             cluster: plan::DEFAULT_CLUSTER.into(),
             team: plan::DEFAULT_TEAM.into(),
-            docker: None,
             context: None,
             kubeconfig: None,
             registry: None,
@@ -857,7 +851,7 @@ mod tests {
     }
 
     fn findings() -> Vec<Finding> {
-        plan::tests::only_docker_and_gh()
+        plan::tests::only_gh()
     }
 
     fn nothing(_: &str) {}
@@ -871,6 +865,7 @@ mod tests {
             store,
             api: "http://127.0.0.1:9".to_owned(),
             web: "http://127.0.0.1:9".to_owned(),
+            sample_endpoints: Vec::new(),
             tell: &nothing,
             say: &nothing,
         }

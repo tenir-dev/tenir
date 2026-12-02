@@ -79,21 +79,20 @@
 # branches of earlier runs stay as they are, for the keeper never opens
 # again a pull request that a person closed.
 #
-# The fresh machine is an install folder, Tenir's folder, and a PATH with
-# docker, gh and the system's own folders alone, so that tenir onboard finds
-# none of this machine's kind, kubectl, crane, jq or Go. Each command the
+# The fresh machine is an install folder, Tenir's folder, and a PATH with gh
+# and the system's own folders alone, so that tenir onboard finds none of
+# this machine's docker, kind, kubectl, crane, jq or Go. Each command the
 # person types runs with a clean environment, which keeps of this one only
-# the home, the terminal, DOCKER_HOST, gh's settings and
-# TENIR_IMAGE_REPOSITORY. No credential store is read: Docker runs, here and
-# for the person, with an empty DOCKER_CONFIG of the run's own, and every
-# credential reaches the run as a file that tenir onboard reads itself. gh
-# is signed in as it is here.
+# the home, the terminal, gh's settings and TENIR_IMAGE_REPOSITORY. No
+# credential store is read: DOCKER_CONFIG, here and for the person, is an
+# empty folder of the run's own, and every credential reaches the run as a
+# file that tenir onboard reads itself. gh is signed in as it is here.
 #
-# It needs Docker, gh signed in as an administrator of the record, curl,
-# python3, and cargo unless TENIR_SUITE_BIN is set; with --stand-ins
-# or --stand-in-cluster also kind from v0.33.0 on (KIND names one), with
-# --stand-ins kubectl and openssl, and with
-# TENIR_ONBOARD_IMAGES crane. In the environment:
+# It needs gh signed in as an administrator of the record, curl, python3,
+# and cargo unless TENIR_SUITE_BIN is set. It runs no docker, no kind and no
+# crane when WHERE names the cluster, the registry and the bucket. Two modes
+# need Docker, and kind from v0.33.0 on (KIND names one): --stand-ins, which
+# also needs kubectl and openssl, and --stand-in-cluster. In the environment:
 #   TENIR_ONBOARD_SEED         the seed: Tenir's folder, as above
 # and optionally:
 #   TENIR_ONBOARD_CLUSTER      the cluster's name in the seed, when it
@@ -106,10 +105,11 @@
 #                              line then downloads from 127.0.0.1
 #   TENIR_ONBOARD_IMAGES       OCI layouts of Tenir's images, as `gh run
 #                              download` leaves the release workflow's
-#                              artifact `image` or pack-export.yml's: each
-#                              is pushed to the registry, with its
-#                              credentials, under its last name and tag, and
-#                              Tenir's own names TENIR_IMAGE_REPOSITORY
+#                              artifact `image` or pack-export.yml's: given
+#                              to tenir onboard as --images-from, which
+#                              copies them to the registry, and
+#                              TENIR_IMAGE_REPOSITORY names the registry's
+#                              tenir
 #   TENIR_IMAGE_REPOSITORY     the repository of Tenir's image, for tenir onboard
 #   TENIR_ONBOARD_WORK         where each run's folder goes
 #                              [~/.cache/tenir-onboard-test]
@@ -209,7 +209,7 @@ else
   logs=${TENIR_ONBOARD_LOGS:-${run}/logs}
 fi
 mkdir -p "${run}" "${logs}" || exit 2
-# Docker reads no credential store, here or for the person: its config is an
+# No credential store is read, here or for the person: Docker's config is an
 # empty folder of the run's own.
 mkdir -p "${run}/docker" && chmod 700 "${run}/docker" || exit 2
 export DOCKER_CONFIG=${run}/docker
@@ -223,7 +223,7 @@ locked=""
 sign_in_left=""
 made_stand_ins=""
 # What take_facts sets from the seed.
-cluster="" record="" base="" ruleset="" slug="" made=""
+cluster="" record="" base="" ruleset="" slug="" made="" images=""
 
 say() { printf '[%s] %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 pass() { say "PASS $*"; }
@@ -390,15 +390,13 @@ EOF
   fi
 }
 
-# The fresh machine's PATH: the install folder $1, and in $2 docker and gh,
-# before the system's own folders. Sets fresh.
+# The fresh machine's PATH: the install folder $1, and in $2 gh, before the
+# system's own folders. Sets fresh.
 fresh_path() {
-  local name found
+  local found
   mkdir -p "$1" "$2" || return 1
-  for name in docker gh; do
-    found=$(command -v "${name}") || stop "${name} is needed, and it is not on the PATH"
-    ln -sf "${found}" "$2/${name}"
-  done
+  found=$(command -v gh) || stop "gh is needed, and it is not on the PATH"
+  ln -sf "${found}" "$2/gh"
   fresh="$1:$2:/usr/bin:/bin:/usr/sbin:/sbin"
 }
 
@@ -407,7 +405,7 @@ fresh_path() {
 person_env() {
   local name
   person=(env -i "HOME=${HOME}" "PATH=${fresh}" "TENIR_HOME=$1" "KUBECONFIG=$2" "DOCKER_CONFIG=${DOCKER_CONFIG}")
-  for name in USER LOGNAME SHELL TERM LANG LC_ALL TMPDIR DOCKER_HOST \
+  for name in USER LOGNAME SHELL TERM LANG LC_ALL TMPDIR \
     GH_TOKEN GH_HOST GH_CONFIG_DIR TENIR_IMAGE_REPOSITORY; do
     if [[ -n ${!name:-} ]]; then person+=("${name}=${!name}"); fi
   done
@@ -454,10 +452,12 @@ import json, os, sys
 made, now, to = (p.rstrip("/") for p in sys.argv[1:4])
 cluster = sys.argv[4]
 # The steps that make the GitHub side and the choices, up to the gate.
-kept = {"docker", "owner", "repository", "cluster", "team", "record", "ruleset-check",
+kept = {"owner", "repository", "cluster", "team", "record", "ruleset-check",
         "verify-app", "verify-install", "tenir-app", "tenir-install", "gate"}
 state = json.load(open(os.path.join(now, "onboard", cluster + ".json")))
 done = state.get("done", {})
+# The Docker that an onboarding chose, when Tenir still built the sample in it.
+done.pop("docker", None)
 undone = sorted(step for step in done if step not in kept)
 state["done"] = {step: when for step, when in done.items() if step in kept}
 # What the seed's onboarding chose or made of a cluster, a registry and a
@@ -468,7 +468,7 @@ for slot in ("kind", "runner", "keeper", "images"):
 if isinstance(state.get("agreed"), dict):
     state["agreed"].pop("cluster", None)
 if isinstance(state.get("chosen"), dict):
-    for choice in ("context", "kubeconfig", "registry", "registryPort"):
+    for choice in ("context", "kubeconfig", "registry", "registryPort", "docker"):
         state["chosen"].pop(choice, None)
 if isinstance(state.get("record"), dict):
     state["record"].pop("runnerLabel", None)
@@ -605,6 +605,7 @@ onboard() {
     how=(--yes --approve "build,placement")
   fi
   where_args
+  [[ -z ${images} ]] || where+=(--images-from "${images}")
   typed_onboard="tenir onboard ${how[*]} ${where[*]}"
   typed=$((typed + 1))
   say "the person types: ${typed_onboard}"
@@ -774,45 +775,13 @@ EOF
   done
 }
 
-# Tenir's images from the OCI layouts in TENIR_ONBOARD_IMAGES, pushed to the
-# registry with its credentials under their last name and tag, as
-# suite/cluster/load-images.sh does, each by the digest it must arrive
-# under. Tenir's own then names TENIR_IMAGE_REPOSITORY.
-push_images() {
-  local dir=${TENIR_ONBOARD_IMAGES%/} layout ref name want got target config
-  command -v crane >/dev/null || { fail "crane pushes TENIR_ONBOARD_IMAGES, and it is not on the PATH"; return 1; }
-  config=$(mktemp -d "${run}/push.XXXXXX") && chmod 700 "${config}" || return 1
-  if python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "${registry_auth}" 2>/dev/null; then
-    cp "${registry_auth}" "${config}/config.json"
-  else
-    fail "TENIR_ONBOARD_IMAGES: pushing them takes a Docker config as --registry-auth, not a token"
-    rm -rf "${config}"
-    return 1
-  fi
-  for layout in "${dir}"/*/; do
-    [[ -f "${layout}REFERENCE" ]] || continue
-    ref=$(cat "${layout}REFERENCE")
-    name=${ref%@*}
-    want=${ref#*@}
-    [[ ${want} != "${ref}" ]] || want=""
-    name=${name##*/}
-    target=${registry}/${name}
-    if ! got=$(DOCKER_CONFIG=${config} crane push "${layout}" "${target}" 2>"${run}/push.err" | tail -n 1); then
-      fail "pushing ${ref} to ${target}: $(tail -n 1 "${run}/push.err")"
-      rm -rf "${config}"
-      return 1
-    fi
-    got=$(DOCKER_CONFIG=${config} crane digest "${target}" 2>/dev/null)
-    if [[ -n ${want} && ${got} != "${want}" ]]; then
-      fail "${target} arrived as ${got:-nothing}, not ${want}"
-      rm -rf "${config}"
-      return 1
-    fi
-    say "pushed ${ref} to ${target}"
-    case "${name}" in tenir:*) export TENIR_IMAGE_REPOSITORY=${registry}/tenir ;; esac
-  done
-  rm -rf "${config}"
-  [[ -n ${TENIR_IMAGE_REPOSITORY:-} ]] || say "TENIR_ONBOARD_IMAGES holds no layout of Tenir's own image"
+# The OCI layouts in TENIR_ONBOARD_IMAGES, as tenir onboard reads them with
+# --images-from. Tenir's own image then comes from the registry it goes to,
+# which is where the record's gate pulls it. Sets images.
+take_images() {
+  local dir=${TENIR_ONBOARD_IMAGES%/}
+  [[ -d ${dir} ]] || stop "TENIR_ONBOARD_IMAGES names no folder: ${dir}"
+  images=$(cd "${dir}" && pwd)
 }
 
 # Keeps the sign-in that the run renewed, so that the next run starts from
@@ -858,10 +827,13 @@ trap 'cleanup' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-for tool in curl python3 gh docker; do
+for tool in curl python3 gh; do
   command -v "${tool}" >/dev/null || stop "${tool} is needed, and it is not on the PATH"
 done
-docker info >/dev/null 2>"${run}/docker.err" || stop "Docker does not answer: $(tail -n 1 "${run}/docker.err")"
+if [[ -n ${stand_ins}${stand_in_cluster} ]]; then
+  command -v docker >/dev/null || stop "docker makes the stand-ins, and it is not on the PATH"
+  docker info >/dev/null 2>"${run}/docker.err" || stop "Docker does not answer: $(tail -n 1 "${run}/docker.err")"
+fi
 gh api user >"${run}/user.json" 2>"${run}/gh.err" || stop "gh is not signed in: $(tail -n 1 "${run}/gh.err")"
 
 if [[ ${mode} == seed ]]; then
@@ -907,6 +879,7 @@ take_facts "${facts}"
   stop "the seed's state names a record, a cluster, a first commit or a ruleset that is not one"
 bot="${slug}[bot]"
 check_where
+[[ -z ${TENIR_ONBOARD_IMAGES:-} ]] || take_images
 [[ -n ${reset} ]] ||
   stop "a run moves main of ${record}, the seed's record, back to its first commit ${base:0:7}, with its ruleset lifted meanwhile: run suite/onboard.sh --reset ${record} to agree"
 [[ ${reset} == "${record}" ]] || stop "--reset ${reset}: the seed's record is ${record}, and a run resets that one alone"
@@ -947,7 +920,7 @@ copied=$(copy_seed "${made}" "${seed}" "${run}/home" "${cluster}") ||
 undone=$(sed -n 's/^undone //p' <<<"${copied}")
 others=""
 IFS=: read -r -a fresh_dirs <<<"${fresh}"
-for tool in kind kubectl crane jq go cargo; do
+for tool in docker kind kubectl crane jq go cargo; do
   for dir in "${fresh_dirs[@]}"; do
     if [[ -x "${dir}/${tool}" ]]; then
       others="${others} ${tool}"
@@ -962,7 +935,7 @@ say "the onboarding test of tenir ${version}, on ${record} and the cluster ${clu
   say "the ruleset tenir-gate of ${record} is ${enforcement:-unknown} now, as a run stopped while it was lifted leaves it: this run turns it on again"
 [[ -z ${stand_ins} ]] || stand_ins_up
 [[ -z ${stand_in_cluster} ]] || stand_in_cluster_up
-if ((status == 0)) && [[ -n ${TENIR_ONBOARD_IMAGES:-} ]]; then push_images; fi
+[[ -z ${images} ]] || export TENIR_IMAGE_REPOSITORY=${registry}/tenir
 person_env "${run}/home" "${kubeconfig}"
 ((status != 0)) || reset_record
 if ((status == 0)); then
@@ -982,7 +955,7 @@ fi
   echo "set by the test: TENIR_INSTALL_DIR=${run}/bin, TENIR_HOME=${run}/home, KUBECONFIG=${kubeconfig:-none}, an empty DOCKER_CONFIG"
   echo "the cluster, the registry and the bucket: ${stand_ins:+the stand-ins, }${stand_in_cluster:+a kind cluster that the test made, }${context:-none} in ${kubeconfig:-none}, ${registry:-none}, ${snapshot_bucket:-no bucket}${snapshot_endpoint:+ at ${snapshot_endpoint}}"
   echo "Tenir's image repository: ${TENIR_IMAGE_REPOSITORY:-as the release names it}"
-  echo "the fresh PATH holds, besides docker and gh:${others:- none of kind, kubectl, crane, jq, go and cargo}"
+  echo "the fresh PATH holds, besides gh:${others:- none of docker, kind, kubectl, crane, jq, go and cargo}"
   echo "Tenir's first pull request: ${first_pr:-none}"
   echo "kept: ${kept_after:-no}"
   if ((status != 0)) && [[ -n ${until} ]]; then

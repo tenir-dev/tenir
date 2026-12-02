@@ -25,6 +25,7 @@ note() {
     echo "TENIR_HOME=${TENIR_HOME:-}"
     echo "KUBECONFIG=${KUBECONFIG:-}"
     echo "PATH=${PATH:-}"
+    echo "docker: $(command -v docker || echo none)"
     echo "TENIR_IMAGE_REPOSITORY=${TENIR_IMAGE_REPOSITORY:-}"
     echo "TENIR_GITHUB_TOKEN=${TENIR_GITHUB_TOKEN:-}"
     echo "DOCKER_CONFIG=${DOCKER_CONFIG:-}"

@@ -1,8 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The programs onboarding runs, `docker` and `gh`, each with a time
-//! limit. A probe can run only the reads listed in [`Read`], so `discover`
+//! The programs onboarding runs, `gh` and the one that opens a page, each
+//! with a time limit. A probe can run only the reads listed in [`Read`], so `discover`
 //! cannot change the machine through a program, not even by a mistake added
 //! later. A step runs the changes listed in [`Change`], and nothing else.
 //! A key that a program needs is the file itself on its standard input, so
@@ -14,14 +14,6 @@ use std::time::Duration;
 /// A program's read, by what it reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Read {
-    /// `docker context ls`: the Docker contexts and which is current.
-    DockerContexts,
-    /// `docker info`: the daemon's version, memory, CPUs, kernel and
-    /// architecture, through a context or the current one.
-    DockerInfo { context: Option<String> },
-    /// `docker context inspect`: where a context, or the current one,
-    /// reaches the daemon, for a push with a configuration of Tenir's.
-    DockerHost { context: Option<String> },
     /// `gh --version`.
     GhVersion,
     /// `gh auth token`: the token `gh` signs in to github.com with. It is
@@ -48,25 +40,6 @@ pub enum Change {
         repository: String,
         name: String,
         from: PathBuf,
-    },
-    /// `docker build` of an image for a platform, such as `linux/amd64`, from
-    /// a folder that holds its build file.
-    BuildFolder {
-        context: Option<String>,
-        platform: String,
-        tag: String,
-        folder: PathBuf,
-    },
-    /// `docker push` of an image to its registry. With `config`, the
-    /// folder of a Docker configuration that holds the registry's push
-    /// credentials alone, as `DOCKER_CONFIG`, and the daemon reached at
-    /// `host`, as `DOCKER_HOST`, since the person's contexts live in their
-    /// own configuration.
-    Push {
-        context: Option<String>,
-        tag: String,
-        config: Option<PathBuf>,
-        host: Option<String>,
     },
 }
 
@@ -104,43 +77,12 @@ fn words(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| (*w).to_owned()).collect()
 }
 
-fn docker(context: &Option<String>, rest: Vec<String>) -> Invocation {
-    let mut args = Vec::new();
-    if let Some(name) = context {
-        args.extend(["--context".to_owned(), name.clone()]);
-    }
-    args.extend(rest);
-    Invocation {
-        program: PathBuf::from("docker"),
-        args,
-        env: Vec::new(),
-        stdin: None,
-    }
-}
-
 impl Read {
     fn invocation(&self) -> Invocation {
         match self {
-            Self::DockerContexts => {
-                docker(&None, words(&["context", "ls", "--format", "{{json .}}"]))
-            }
-            Self::DockerInfo { context } => {
-                docker(context, words(&["info", "--format", "{{json .}}"]))
-            }
-            Self::DockerHost { context } => {
-                let mut args = words(&["context", "inspect"]);
-                args.extend(context.clone());
-                args.extend(words(&["--format", "{{.Endpoints.docker.Host}}"]));
-                docker(&None, args)
-            }
             Self::GhVersion => gh(words(&["--version"])),
             Self::GhToken => gh(words(&["auth", "token", "--hostname", "github.com"])),
         }
-    }
-
-    /// The command line as the person would type it, without the format.
-    pub fn shown(&self) -> String {
-        shown(&self.invocation())
     }
 }
 
@@ -190,51 +132,10 @@ impl Change {
                 invocation.stdin = Some(Input::File(from.clone()));
                 invocation
             }
-            Self::BuildFolder {
-                context,
-                platform,
-                tag,
-                folder,
-            } => docker(
-                context,
-                // Without --pull, a builder without BuildKit takes the base
-                // image it has, of whatever platform, for the one asked for.
-                vec![
-                    "build".into(),
-                    "--pull".into(),
-                    "--platform".into(),
-                    platform.clone(),
-                    "--tag".into(),
-                    tag.clone(),
-                    folder.display().to_string(),
-                ],
-            ),
-            Self::Push {
-                context,
-                tag,
-                config,
-                host,
-            } => match config {
-                None => docker(context, words(&["push", tag.as_str()])),
-                Some(config) => {
-                    let mut invocation = docker(
-                        if host.is_some() { &None } else { context },
-                        words(&["push", tag.as_str()]),
-                    );
-                    invocation
-                        .env
-                        .push(("DOCKER_CONFIG".to_owned(), config.display().to_string()));
-                    if let Some(host) = host {
-                        invocation
-                            .env
-                            .push(("DOCKER_HOST".to_owned(), host.clone()));
-                    }
-                    invocation
-                }
-            },
         }
     }
 
+    /// The command line as the person would type it.
     pub fn shown(&self) -> String {
         shown(&self.invocation())
     }
@@ -250,9 +151,6 @@ fn shown(invocation: &Invocation) -> String {
     let program = invocation.program.display().to_string();
     line.push_str(program.rsplit('/').next().unwrap_or(&program));
     for arg in &invocation.args {
-        if arg == "--format" || arg.starts_with("{{") {
-            continue;
-        }
         line.push(' ');
         line.push_str(arg);
     }
@@ -288,16 +186,6 @@ impl Output {
         } else {
             lines.join(" / ")
         }
-    }
-
-    /// The first line of what it printed on its standard error.
-    pub fn first_error_line(&self) -> String {
-        self.stderr
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("it printed nothing")
-            .to_owned()
     }
 }
 
@@ -389,54 +277,17 @@ mod tests {
 
     #[test]
     fn every_read_is_a_read() {
-        let reads = [
-            Read::DockerContexts,
-            Read::DockerInfo { context: None },
-            Read::DockerInfo {
-                context: Some("rancher-desktop".into()),
-            },
-            Read::DockerHost {
-                context: Some("rancher-desktop".into()),
-            },
-            Read::GhVersion,
-            Read::GhToken,
-        ];
-        let lines: Vec<String> = reads.iter().map(Read::shown).collect();
+        let reads = [Read::GhVersion, Read::GhToken];
+        let lines: Vec<String> = reads.iter().map(|r| shown(&r.invocation())).collect();
         assert_eq!(
             lines,
-            [
-                "docker context ls",
-                "docker info",
-                "docker --context rancher-desktop info",
-                "docker context inspect rancher-desktop",
-                "gh --version",
-                "gh auth token --hostname github.com",
-            ]
+            ["gh --version", "gh auth token --hostname github.com",]
         );
     }
 
     #[test]
-    fn the_sample_s_and_the_secret_s_changes_are_those_made_by_hand() {
-        let context = Some("rancher-desktop".to_owned());
+    fn the_secret_s_changes_are_those_made_by_hand() {
         let changes = [
-            Change::BuildFolder {
-                context: context.clone(),
-                platform: "linux/amd64".into(),
-                tag: "localhost:5001/lab/echo:1.0".into(),
-                folder: PathBuf::from("/Users/a/.config/tenir/onboard/lab/echo"),
-            },
-            Change::Push {
-                context: None,
-                tag: "localhost:5001/lab/echo:1.0".into(),
-                config: None,
-                host: None,
-            },
-            Change::Push {
-                context: context.clone(),
-                tag: "registry.example.net/lab/echo:1.0".into(),
-                config: Some(PathBuf::from("/k/registry-push")),
-                host: Some("unix:///Users/a/.rd/docker.sock".into()),
-            },
             Change::EnvironmentSecret {
                 repository: "alice/tenir-record".into(),
                 environment: "tenir-verify".into(),
@@ -453,9 +304,6 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "docker --context rancher-desktop build --pull --platform linux/amd64 --tag localhost:5001/lab/echo:1.0 /Users/a/.config/tenir/onboard/lab/echo",
-                "docker push localhost:5001/lab/echo:1.0",
-                "DOCKER_CONFIG=/k/registry-push DOCKER_HOST=unix:///Users/a/.rd/docker.sock docker push registry.example.net/lab/echo:1.0",
                 "gh secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record --env tenir-verify",
                 "gh secret set TENIR_VERIFY_PRIVATE_KEY --repo alice/tenir-record",
             ]

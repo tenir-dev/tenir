@@ -97,7 +97,7 @@ pub fn hold(files: &Files) {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Prepared {
     /// A folder whose `config.json` holds the push credentials for the
-    /// registry alone, as `$DOCKER_CONFIG` takes it.
+    /// registry alone.
     pub push: Option<PathBuf>,
     /// The file the image copy reads every registry with: the person's own
     /// Docker configuration, which may name more registries than theirs,
@@ -123,6 +123,17 @@ impl Prepared {
         self.copy
             .clone()
             .map_or(CredentialSource::None, CredentialSource::File)
+    }
+
+    /// The source the registry is pushed to with, and no other: what was
+    /// written from the push file.
+    pub fn push_source(&self, registry: &str) -> CredentialSource {
+        self.push
+            .as_ref()
+            .map_or(CredentialSource::None, |dir| CredentialSource::Registry {
+                path: dir.join("config.json"),
+                host: host(registry).to_owned(),
+            })
     }
 
     /// The push credentials as a `kubernetes.io/dockerconfigjson` holds

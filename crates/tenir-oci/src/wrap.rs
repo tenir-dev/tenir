@@ -22,10 +22,11 @@ use crate::registry::{self, Access, CredentialSource};
 pub(crate) const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 pub(crate) const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub(crate) const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
-const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
-const DOCKER_CONFIG: &str = "application/vnd.docker.container.image.v1+json";
-const OCI_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
-const DOCKER_GZIP: &str = "application/vnd.docker.image.rootfs.diff.tar.gzip";
+pub(crate) const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
+pub(crate) const DOCKER_CONFIG: &str = "application/vnd.docker.container.image.v1+json";
+pub(crate) const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
+pub(crate) const OCI_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+pub(crate) const DOCKER_GZIP: &str = "application/vnd.docker.image.rootfs.diff.tar.gzip";
 pub(crate) const ACCEPTED: &[&str] = &[OCI_INDEX, OCI_MANIFEST, DOCKER_LIST, DOCKER_MANIFEST];
 
 /// What to wrap, and where the result goes.
@@ -179,7 +180,7 @@ impl Image {
 
     /// A Docker image rather than an OCI one, by its manifest's media type,
     /// else by its config's.
-    fn docker(&self) -> bool {
+    pub(crate) fn docker(&self) -> bool {
         match self.manifest.get("mediaType").and_then(Value::as_str) {
             Some(media_type) => media_type == DOCKER_MANIFEST,
             None => {
@@ -225,7 +226,7 @@ fn document(reference: &str, bytes: &[u8], what: &str) -> Result<Value, WrapErro
 
 /// A client for `name`'s registry with the caller's credentials for it, and
 /// `name` at the registry's endpoint.
-fn client(
+pub(crate) fn client(
     name: &Reference,
     credentials: &CredentialSource,
     endpoints: &[Endpoint],

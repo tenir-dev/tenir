@@ -5,8 +5,8 @@
 //! kubeconfig and a registry of theirs to a task that Tenir keeps on that
 //! cluster, behind the real gate. It creates no cluster and no registry.
 //!
-//! `tenir onboard discover` runs four probes together, the machine, GitHub,
-//! the cluster and the registry, which only read: it changes nothing on the
+//! `tenir onboard discover` runs three probes together, GitHub, the
+//! cluster and the registry, which only read: it changes nothing on the
 //! machine, the cluster or GitHub, and writes no state. From their findings
 //! and the state it prints the plan, the ordered steps to "kept".
 //! `tenir onboard` runs the plan's steps in order, from where the state says
@@ -25,7 +25,6 @@ mod guide;
 mod images;
 mod install;
 mod kept;
-mod machine;
 mod next;
 mod plan;
 mod pulls;
@@ -64,7 +63,7 @@ pub struct Onboard {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
-    /// Read the machine, GitHub, the cluster and the registry, and print
+    /// Read GitHub, the cluster and the registry, and print
     /// what is there and the plan to "kept". It changes nothing.
     Discover,
     /// Remove from the cluster what onboarding installed on it, as `tenir
@@ -109,10 +108,6 @@ pub struct Options {
     /// The first team, which the sample task is for. Default: `growth`.
     #[arg(long, global = true)]
     pub team: Option<String>,
-    /// The Docker context the sample agent is built with. Default: the
-    /// current one.
-    #[arg(long, global = true)]
-    pub docker_context: Option<String>,
     /// The registry path the cluster pulls from and onboarding pushes to,
     /// such as `ghcr.io/acme/agents`: one you run or rent, which both the
     /// cluster's nodes and GitHub's runners can reach, since the gate checks
@@ -210,6 +205,18 @@ pub struct Options {
     /// from their registries.
     #[arg(long, global = true, value_name = "DIR")]
     pub images_from: Option<PathBuf>,
+    /// Where the step `sample` reaches a registry when not at its own name,
+    /// `<registry>=<url>`, such as a mirror of the base image's:
+    /// `docker.io=https://mirror.example.com`.
+    #[arg(
+        long,
+        global = true,
+        hide = true,
+        env = "TENIR_SAMPLE_ENDPOINTS",
+        value_delimiter = ',',
+        value_name = "REGISTRY=URL"
+    )]
+    pub sample_endpoint: Vec<tenir_oci::Endpoint>,
     /// Agree beforehand to what onboarding asks before its first change on
     /// each side: installing Tenir on the cluster, and taking it off with
     /// `down`; creating the record repository on GitHub, and its gate. It
@@ -297,7 +304,6 @@ struct Resolved {
     owner: Option<String>,
     repository: String,
     team: String,
-    docker: Option<String>,
     /// The kubeconfig's context: given or kept; else discovery's default.
     context: Option<String>,
     kubeconfig: Option<PathBuf>,
@@ -492,7 +498,6 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .clone()
             .or(kept.team)
             .unwrap_or_else(|| plan::DEFAULT_TEAM.to_owned()),
-        docker: options.docker_context.clone().or(kept.docker),
         context: options.context.clone().or(kept.context),
         // Kept as a whole path, so that a run from another folder finds it.
         kubeconfig: options
@@ -553,13 +558,6 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
             options.team.as_ref(),
             state.chosen.team.clone(),
             StepId::Record,
-        ),
-        (
-            StepId::Docker,
-            "--docker-context",
-            options.docker_context.as_ref(),
-            state.chosen.docker.clone(),
-            StepId::Sample,
         ),
     ];
     for (step, flag, given, kept, after) in changes {
@@ -705,13 +703,12 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Observed {
-    machine: machine::Observed,
     github: github::Observed,
     cluster: cluster::Observed,
     registry: registry::Observed,
 }
 
-/// The four probes, run together.
+/// The three probes, run together.
 async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
     let kept = |app: Option<&state::App>| app.is_some_and(state::App::kept);
     let apps_kept = resolved.state.as_ref().map_or((false, false), |s| {
@@ -736,14 +733,12 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         named: resolved.registry.as_deref(),
         credentials: resolved.registry_auth.reader(),
     };
-    let ((m, machine), (g, github), (c, cluster), (r, registry)) = tokio::join!(
-        machine::probe(resolved.docker.as_deref()),
+    let ((g, github), (c, cluster), (r, registry)) = tokio::join!(
         github::probe(&github),
         cluster::probe(&cluster),
         registry::probe(&registry),
     );
     let mut findings = Vec::new();
-    findings.extend(m);
     findings.extend(g);
     if !resolved.others.is_empty() {
         findings.push(Finding::choose(
@@ -766,7 +761,6 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
     (
         findings,
         Observed {
-            machine,
             github,
             cluster,
             registry,
@@ -783,10 +777,6 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
         repository: resolved.repository.clone(),
         cluster: resolved.cluster.clone(),
         team: resolved.team.clone(),
-        docker: resolved
-            .docker
-            .clone()
-            .or_else(|| observed.machine.context.clone()),
         context: resolved
             .context
             .clone()
@@ -889,12 +879,7 @@ async fn discover(options: &Options) -> anyhow::Result<ExitCode> {
 
 fn text(report: &Report<'_>) -> String {
     let mut out = String::new();
-    for probe in [
-        Probe::Machine,
-        Probe::Github,
-        Probe::Cluster,
-        Probe::Registry,
-    ] {
+    for probe in [Probe::Github, Probe::Cluster, Probe::Registry] {
         let _ = writeln!(out, "{}", probe.title());
         for f in report.findings.iter().filter(|f| f.probe == probe) {
             let _ = writeln!(out, "  {:<8} {}", f.status.to_string(), f.what);
@@ -1056,6 +1041,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
         store: &resolved.store,
         api: options.api.clone(),
         web: options.github.clone(),
+        sample_endpoints: options.sample_endpoint.clone(),
         tell: &tell,
         say: &say,
     };

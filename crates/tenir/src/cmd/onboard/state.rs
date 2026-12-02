@@ -83,8 +83,6 @@ pub struct Choices {
     pub repository: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub docker: Option<String>,
     /// The context of the person's kubeconfig that onboarding installs Tenir
     /// through, once the step `preflight` read the cluster through it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
