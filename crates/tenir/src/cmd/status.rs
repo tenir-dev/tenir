@@ -96,6 +96,7 @@ fn last(status: &Value) -> String {
             field("why")
         ),
         "materialising" => format!("placing {}: {}", field("workload"), field("why")),
+        "proving" => format!("proving {}: {}", field("workload"), field("why")),
         "heldBack" => format!("holding {} back for a decision", field("component")),
         "refused" => format!(
             "refused {} on the default branch, which did not pass the gate; the cluster stays on {}: {}",

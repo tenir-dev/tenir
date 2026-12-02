@@ -49,6 +49,10 @@ Agent Substrate keeps sandbox snapshots in an S3-compatible bucket you name, on 
 
 ### Fixed
 
+- **Runs end on GKE.** On Google's machines, Agent Substrate labels an actor's lines in its worker's log under `logging.googleapis.com/labels`, and Tenir read `labels` alone: the agent ended, and Tenir saw none of its lines and waited until the time limit. It now reads both.
+- A proof no longer holds the keeper's tick. The scenarios run beside the ticks, each scenario within its runs' time limits and five minutes a run; each tick ends with the status `proving`, which says in `tenir status` which scenario runs, for how long, and when it stops.
+- A run whose task works for two minutes without one line in a log that can be read ends as `logLost`, with that reason, instead of waiting for its deadline. Reading the worker pool's log has a limit of 60 seconds.
+- When a workload's scenarios failed, `tenir status` and `tenir onboard` say why: what the first failed run, or the runs that could not be made, showed.
 - A registry sign-in that is there but cannot be used, a file that cannot be read or an entry without credentials Tenir can read, stops the command with one line that names the file and the registry. `tenir verify`, `wrap`, `check-wrap`, `copy-images` and the keeper went on without credentials, so a private registry answered `Denied`. The gate on GitHub failed every placement from a private registry for this reason: its container could not read the runner's sign-in. A `credsStore` alone is refused only for a registry the file has an entry for.
 - When a placement's image cannot be read, the message says whether a sign-in for that registry was found, and in which file. It shows no credential.
 - The keeper lists Tenir's releases in a private registry of yours with that registry's pull credentials, the Secret `tenir-registry-read`, unless `--releases-auth` gives others. It listed them as anyone, so the registry refused it and the keeper never saw a newer release.

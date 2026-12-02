@@ -148,6 +148,10 @@ impl Checker for NoChecks {
 /// pull request, to be applied synced and healthy.
 pub const APPLY_WITHIN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// How long one tick waits, by default, for the proof under way: a quick
+/// one ends in the tick that starts it.
+pub const PROOF_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub fn now() -> Timestamp {
     Timestamp::parse(&jiff::Timestamp::now().to_string()).expect("the clock is a valid time")
 }
@@ -199,6 +203,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub trials: Option<Arc<dyn trial::Trials>>,
     /// Runs placed workloads' scenarios, when set.
     pub scenarios: Option<Arc<dyn checks::scenario::Scenarios>>,
+    /// The proof under way, beside the ticks.
+    proofs: checks::scenario::Proofs,
+    /// How long one tick waits for the proof under way.
+    pub proof_wait: std::time::Duration,
     /// Judges placed workloads' last runs, when set.
     pub run_checks: Option<Arc<dyn checks::run::RunChecks>>,
     /// The causes open for each workload, from its last run.
@@ -285,6 +293,8 @@ impl<H, S> Keeper<H, S> {
             record: Mutex::new(None),
             trials: None,
             scenarios: None,
+            proofs: checks::scenario::Proofs::default(),
+            proof_wait: PROOF_WAIT,
             run_checks: None,
             open_causes: Mutex::new(BTreeMap::new()),
             runs: None,
@@ -329,6 +339,8 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             record: Mutex::new(None),
             trials: self.trials,
             scenarios: self.scenarios,
+            proofs: self.proofs,
+            proof_wait: self.proof_wait,
             run_checks: self.run_checks,
             open_causes: self.open_causes,
             runs: self.runs,
@@ -528,6 +540,11 @@ where
     C: Checker + Sync,
 {
     /// One look at the record and one step at most.
+    /// Stops the proof under way, when this keeper no longer leads.
+    pub async fn stop_proof(&self) {
+        self.proofs.stop().await;
+    }
+
     pub async fn tick(&self) -> Status {
         match self.decide().await {
             Ok(status) => status,
@@ -1879,6 +1896,11 @@ where
     }
 
     async fn decide(&self) -> Result<Status, Error> {
+        // What a proof runs against stays as it is while it runs: the keeper
+        // only says how it goes.
+        if let Some(going_on) = self.proofs.going_on(self.proof_wait).await {
+            return Ok(going_on);
+        }
         self.forget_open();
         let head = self.host.head().await?;
         // A commit on main that did not pass the gate never reaches the
@@ -2110,7 +2132,9 @@ where
                     }
                     if let Some(status) = checks::scenario::prove(
                         &self.host,
-                        scenarios.as_ref(),
+                        scenarios,
+                        &self.proofs,
+                        self.proof_wait,
                         &record,
                         &self.cluster,
                         &platform,
@@ -2219,7 +2243,9 @@ where
             if applied_all
                 && let Some(status) = checks::scenario::prove(
                     &self.host,
-                    scenarios.as_ref(),
+                    scenarios,
+                    &self.proofs,
+                    self.proof_wait,
                     record,
                     &self.cluster,
                     platform,

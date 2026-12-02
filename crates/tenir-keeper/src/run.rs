@@ -164,6 +164,10 @@ pub struct Run {
     pub settle: Duration,
     /// How many failed reads of the log in a row mean that it is lost.
     pub lost_after: u32,
+    /// How long a task that works may go without one line in a log that can
+    /// be read: past it, the log is lost. A worker writes an actor's first
+    /// line as it starts it, before the task works.
+    pub silent_after: Duration,
     /// The scenario this run is for, when it is one.
     pub scenario: Option<String>,
     /// The time of day, against which the worker's log lines are measured.
@@ -187,6 +191,7 @@ impl Run {
             poll: Duration::from_secs(2),
             settle: Duration::from_secs(30),
             lost_after: 10,
+            silent_after: Duration::from_secs(120),
             scenario: None,
             now: jiff::Timestamp::now,
         }
@@ -200,7 +205,7 @@ pub enum Outcome {
     Exited,
     /// The deadline came first.
     Deadline,
-    /// The worker pool's log could not be read.
+    /// The worker pool's log could not be read, or held no line of the task.
     LogLost,
     /// AX ended the task before the command's exit was read.
     Ended,
@@ -379,7 +384,7 @@ pub async fn drive_with(
     if let Some(actor) = actor {
         let settle = Instant::now();
         loop {
-            if let Ok(text) = logs.read(began.elapsed() + Duration::from_secs(60)).await {
+            if let Ok(text) = read_log(logs, began).await {
                 let used = usage(&text, &actor);
                 result.cpu_seconds = used.cpu_seconds;
                 result.peak_memory_bytes = used.peak_memory_bytes;
@@ -395,6 +400,17 @@ pub async fn drive_with(
         }
     }
     (result, checked)
+}
+
+/// How long one reading of the worker pool's log may take.
+const READ_LIMIT: Duration = Duration::from_secs(60);
+
+/// The worker pool's log since a minute before `began`.
+async fn read_log(logs: &impl WorkerLogs, began: Instant) -> Result<String, String> {
+    let since = began.elapsed() + Duration::from_secs(60);
+    tokio::time::timeout(READ_LIMIT, logs.read(since))
+        .await
+        .unwrap_or_else(|_| Err(format!("no answer within {}s", READ_LIMIT.as_secs())))
 }
 
 /// Resumes the task and follows it to its exit, its end or the deadline,
@@ -419,6 +435,7 @@ async fn follow(
     };
     let mut actor: Option<ActorRef> = None;
     let mut lost = 0;
+    let mut silent: Option<Instant> = None;
     // Every line read so far: a log that rotates between reads keeps the
     // runner's start record, and the agent's output, here.
     let mut kept: Vec<LogLine> = Vec::new();
@@ -454,7 +471,7 @@ async fn follow(
             Err(e) => result.note(format!("reading the task: {e}")),
         }
         if let Some(actor) = &actor {
-            match logs.read(began.elapsed() + Duration::from_secs(60)).await {
+            match read_log(logs, began).await {
                 Ok(text) => {
                     lost = 0;
                     for line in actor_lines(&text, actor) {
@@ -479,6 +496,16 @@ async fn follow(
                         result.ran_for_seconds = between(&own[found.started], &own[found.ended]);
                         result.log_tail = tail(&own[found.started..=found.ended]);
                         result.output = output(&own, &found);
+                        return Some(actor.clone());
+                    }
+                    if kept.is_empty()
+                        && silent.get_or_insert_with(Instant::now).elapsed() >= run.silent_after
+                    {
+                        result.outcome = Outcome::LogLost;
+                        result.note(format!(
+                            "the worker pool's log can be read, and {}s after the task began to work it holds no line of it, so its exit cannot be read",
+                            run.silent_after.as_secs()
+                        ));
                         return Some(actor.clone());
                     }
                 }
@@ -995,6 +1022,56 @@ mod tests {
             1,
             "the task is deleted when the log is lost"
         );
+    }
+
+    /// A log that can be read and holds nothing of the task ends the run
+    /// long before its deadline, and says so.
+    #[tokio::test(start_paused = true)]
+    async fn a_log_without_a_line_of_the_task() {
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let logs = FakeLogs::new(vec![Some(vec!["not a line of the task".into()])]);
+        let began = Instant::now();
+        let result = drive(&ax, &logs, &run(1800)).await;
+        assert_eq!(result.outcome, Outcome::LogLost, "{result:?}");
+        let why = result.detail.unwrap_or_default();
+        assert!(why.contains("it holds no line of it"), "{why}");
+        assert!(began.elapsed() < Duration::from_secs(300));
+        assert_eq!(ax.deleted.lock().unwrap().len(), 1, "the task is deleted");
+    }
+
+    /// A task that starts late in a log that works is not given up.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_waits_for_a_worker_is_not_silent() {
+        let mut states = vec![TaskState::Queued; 200];
+        states.push(TaskState::Working);
+        let ax = FakeAx::new(&[], states);
+        let logs = FakeLogs::new(vec![Some(vec![
+            started(),
+            line(
+                r#"time=x level=INFO msg="task command completed successfully" pid=9"#,
+                "2026-11-20T07:00:11Z",
+            ),
+        ])]);
+        let result = drive(&ax, &logs, &run(1800)).await;
+        assert_eq!(result.outcome, Outcome::Exited, "{result:?}");
+    }
+
+    /// Never answers.
+    struct StuckLogs;
+
+    impl WorkerLogs for StuckLogs {
+        async fn read(&self, _: Duration) -> Result<String, String> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_log_that_never_answers() {
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let result = drive(&ax, &StuckLogs, &run(1800)).await;
+        assert_eq!(result.outcome, Outcome::LogLost, "{result:?}");
+        let why = result.detail.unwrap_or_default();
+        assert!(why.contains("no answer within 60s"), "{why}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -15,6 +15,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tenir_ax::{AxApi, Workspace};
@@ -301,6 +302,177 @@ pub trait Scenarios: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = ScenarioOutcome> + Send + 'a>>;
 }
 
+/// What one run may take beside its workload's time limit: AX's calls, the
+/// scenario's command and the last usage record.
+const RUN_MARGIN: Duration = Duration::from_secs(5 * 60);
+
+/// How long a scenario's runs may take in all.
+pub fn limit(plan: &ScenarioPlan) -> Duration {
+    (plan.deadline + RUN_MARGIN) * plan.runs.max(1)
+}
+
+/// Runs a scenario within its limit: past it, the outcome says so.
+pub async fn run_within(scenarios: &dyn Scenarios, plan: &ScenarioPlan) -> ScenarioOutcome {
+    let started = at(jiff::Timestamp::now());
+    let limit = limit(plan);
+    match tokio::time::timeout(limit, scenarios.run(plan)).await {
+        Ok(outcome) => outcome,
+        Err(_) => not_run(
+            plan,
+            started,
+            format!(
+                "its runs did not end within {}s, so Tenir stopped them",
+                limit.as_secs()
+            ),
+        ),
+    }
+}
+
+/// The outcome of a scenario whose runs could not be made, and why.
+fn not_run(plan: &ScenarioPlan, started: Timestamp, why: String) -> ScenarioOutcome {
+    ScenarioOutcome {
+        scenario: plan.scenario.clone(),
+        runs: Vec::new(),
+        required: plan.required,
+        started,
+        finished: at(jiff::Timestamp::now()),
+        failed: Some(why),
+    }
+}
+
+/// The proof that runs beside the keeper's ticks: a tick starts it, the
+/// ticks after it say how it goes, and the one that finds it ended writes
+/// its evidence. While it runs, the keeper changes nothing else.
+#[derive(Default)]
+pub struct Proofs(tokio::sync::Mutex<Option<UnderWay>>);
+
+struct UnderWay {
+    /// What it proves: a proof of anything else is another one.
+    key: String,
+    workload: WorkloadRef,
+    plans: Vec<ScenarioPlan>,
+    opened: Timestamp,
+    began: tokio::time::Instant,
+    /// The scenario that runs now.
+    scenario: Arc<Mutex<String>>,
+    task: tokio::task::JoinHandle<Vec<ScenarioOutcome>>,
+    ended: Option<Vec<ScenarioOutcome>>,
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl UnderWay {
+    fn start(
+        key: String,
+        workload: WorkloadRef,
+        plans: Vec<ScenarioPlan>,
+        scenarios: Arc<dyn Scenarios>,
+    ) -> Self {
+        let scenario = Arc::new(Mutex::new(String::new()));
+        let task = tokio::spawn({
+            let (plans, scenario) = (plans.clone(), scenario.clone());
+            async move {
+                let mut outcomes = Vec::new();
+                for plan in &plans {
+                    if let Ok(mut now) = scenario.lock() {
+                        *now = plan.scenario.to_string();
+                    }
+                    outcomes.push(run_within(scenarios.as_ref(), plan).await);
+                }
+                outcomes
+            }
+        });
+        Self {
+            key,
+            workload,
+            plans,
+            opened: at(jiff::Timestamp::now()),
+            began: tokio::time::Instant::now(),
+            scenario,
+            task,
+            ended: None,
+        }
+    }
+
+    /// Waits for its end for at most `wait`; how it goes, when it has not
+    /// ended.
+    async fn wait(&mut self, wait: Duration) -> Option<Status> {
+        if self.ended.is_some() {
+            return None;
+        }
+        match tokio::time::timeout(wait, &mut self.task).await {
+            Ok(Ok(outcomes)) => self.ended = Some(outcomes),
+            Ok(Err(e)) => {
+                let why = format!("its runs stopped: {e}");
+                self.ended = Some(
+                    self.plans
+                        .iter()
+                        .map(|plan| not_run(plan, self.opened, why.clone()))
+                        .collect(),
+                );
+            }
+            Err(_) => {
+                let scenario = self.scenario.lock().map(|s| s.clone()).unwrap_or_default();
+                let most: Duration = self.plans.iter().map(limit).sum();
+                return Some(Status::Proving {
+                    workload: self.workload.to_string(),
+                    why: format!(
+                        "its scenario {scenario} runs; the proof has taken {}s, and stops after {}s",
+                        self.began.elapsed().as_secs(),
+                        most.as_secs()
+                    ),
+                });
+            }
+        }
+        None
+    }
+}
+
+impl Proofs {
+    /// How the proof under way goes, when there is one and it has not ended
+    /// within `wait`.
+    pub async fn going_on(&self, wait: Duration) -> Option<Status> {
+        self.0.lock().await.as_mut()?.wait(wait).await
+    }
+
+    /// Stops the proof under way and forgets it: another keeper leads now,
+    /// and makes it again.
+    pub async fn stop(&self) {
+        *self.0.lock().await = None;
+    }
+
+    /// The outcomes of the proof of `plans` and when it was started; how it
+    /// goes, when it has not ended within `wait`. It is kept until
+    /// [`Proofs::stop`], so that evidence which could not be written is
+    /// written without running it again.
+    async fn outcomes(
+        &self,
+        workload: &WorkloadRef,
+        stem: &str,
+        plans: Vec<ScenarioPlan>,
+        scenarios: &Arc<dyn Scenarios>,
+        wait: Duration,
+    ) -> Result<(Vec<ScenarioOutcome>, Timestamp), Status> {
+        let key = format!("{stem} {plans:?}");
+        let mut held = self.0.lock().await;
+        let mut proof = match held.take() {
+            Some(proof) if proof.key == key => proof,
+            _ => UnderWay::start(key, workload.clone(), plans, scenarios.clone()),
+        };
+        let status = proof.wait(wait).await;
+        let found = (proof.ended.clone().unwrap_or_default(), proof.opened);
+        *held = Some(proof);
+        match status {
+            Some(status) => Err(status),
+            None => Ok(found),
+        }
+    }
+}
+
 /// A scenario's command, run through the router once the agent exited.
 pub struct CommandCheck<'a> {
     pub router: &'a Router,
@@ -580,9 +752,13 @@ pub fn pending(record: &Snapshot, cluster: &Name, platform: &Platform) -> bool {
 
 /// Proves the first placed workload that has scenarios and no proof for its
 /// image, or moves its proof's change on; nothing when every one is proven.
+/// A proof that takes longer than `wait` goes on beside the ticks, in
+/// `proofs`.
 pub async fn prove<H: GitHost + Sync>(
     host: &H,
-    scenarios: &dyn Scenarios,
+    scenarios: &Arc<dyn Scenarios>,
+    proofs: &Proofs,
+    wait: Duration,
     record: &Snapshot,
     cluster: &Name,
     platform: &Platform,
@@ -630,12 +806,14 @@ pub async fn prove<H: GitHost + Sync>(
             // What a person closed stays closed.
             crate::branch::Branch::Closed(_) => continue,
         }
-        let opened = at(jiff::Timestamp::now());
         let plans = plans(record, cluster, placed).map_err(Error::Change)?;
-        let mut outcomes = Vec::new();
-        for plan in &plans {
-            outcomes.push(scenarios.run(plan).await);
-        }
+        let (outcomes, opened) = match proofs
+            .outcomes(&placed.workload, &stem(placed), plans, scenarios, wait)
+            .await
+        {
+            Ok(ended) => ended,
+            Err(going_on) => return Ok(Some(going_on)),
+        };
         let entry = evidence(placed, charter, &outcomes, opened);
         let id = execute::entry_id(record, cluster, &stem(placed));
         let path = RecordPath::ChangelogEntry {
@@ -667,6 +845,7 @@ pub async fn prove<H: GitHost + Sync>(
             },
         )
         .await?;
+        proofs.stop().await;
         return Ok(Some(Status::Opened {
             change: change.number,
             title,

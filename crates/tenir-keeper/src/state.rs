@@ -106,6 +106,11 @@ pub enum Status {
         workload: String,
         why: String,
     },
+    /// A placed workload's scenarios run, beside the ticks.
+    Proving {
+        workload: String,
+        why: String,
+    },
     Failed {
         error: String,
     },
@@ -526,6 +531,18 @@ pub fn card(
     lines
 }
 
+/// What the first failed check of a proof's failed scenarios showed.
+fn why_failed(entry: &tenir_record::ChangelogEntry) -> String {
+    use tenir_record::changelog::{CheckResult, StepResult};
+    entry
+        .steps
+        .iter()
+        .filter(|s| s.result != Some(StepResult::Passed))
+        .flat_map(|s| &s.checks)
+        .find(|c| c.result != CheckResult::Passed)
+        .map_or(String::new(), |c| format!(" ({})", c.evidence))
+}
+
 /// Every workload of `cluster`'s teams, with its state: from the record on
 /// the main branch, the open pull requests that bring a workload's file,
 /// and the latest checks, which are the proofs in the changelog.
@@ -609,7 +626,12 @@ pub fn workload_views(
                         ),
                         Some(entry) => (
                             WorkloadState::Unmet,
-                            format!("its scenarios failed at {}: {}", short(&p.image), steps(entry)),
+                            format!(
+                                "its scenarios failed at {}: {}{}",
+                                short(&p.image),
+                                steps(entry),
+                                why_failed(entry)
+                            ),
                         ),
                         None => (
                             WorkloadState::Unmet,

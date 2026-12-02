@@ -69,6 +69,11 @@ pub fn sentence(last: &Value) -> Sentence {
             field(last, "workload"),
             field(last, "why")
         ),
+        "proving" => format!(
+            "The scenarios of a workload run: {}, {}.",
+            field(last, "workload"),
+            field(last, "why")
+        ),
         "held" => "Ops hold Tenir. Runs continue, and changes wait.".to_owned(),
         "refused" => format!(
             "A commit on main did not pass the gate, so the cluster stays on {}, and changes wait: {}.",
@@ -168,6 +173,12 @@ mod tests {
                 json!({ "status": "materialising", "workload": "growth/x", "why": "its gateway waits" })
             ),
             "A workload is on its way onto the platform: growth/x, its gateway waits."
+        );
+        assert_eq!(
+            says(
+                json!({ "status": "proving", "workload": "growth/x", "why": "its scenario a runs" })
+            ),
+            "The scenarios of a workload run: growth/x, its scenario a runs."
         );
         assert_eq!(
             says(json!({ "status": "held", "cluster": "lab" })),
