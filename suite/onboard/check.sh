@@ -770,6 +770,22 @@ case_halfbucket() {
   check "it asks for all four of the bucket" says "${c}/out" "the bucket: --snapshot-endpoint, --snapshot-bucket, --snapshot-region and --snapshot-keys, all four or none"
 }
 
+case_provider() {
+  setup provider kept
+  WHERE="${WHERE} --image-credential-provider-config /etc/providers.yaml --image-credential-provider-bin-dir /opt/bin"
+  run
+  check "it ends with 0" status_is 0
+  check "tenir onboard is given both paths" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement ${WHERE}"
+}
+
+case_halfprovider() {
+  setup halfprovider kept
+  WHERE="${WHERE} --image-credential-provider-config /etc/providers.yaml"
+  run
+  check "it ends with 2" status_is 2
+  check "it asks for both paths" says "${c}/out" "the nodes' image credential provider: --image-credential-provider-config and --image-credential-provider-bin-dir, both or neither"
+}
+
 case_nobucket() {
   setup nobucket kept
   WHERE="${WHERE% --snapshot-endpoint *}"
@@ -811,7 +827,7 @@ if ((${#cases[@]} == 0)); then
   cases=(kept renewed moved pastgate leftopen lifted failed waits nokept nopull tampered secret slow keep downfails
     nomove norestore stopped liftlost noonboard liftrefused url urlwrongpin pinned wrongpin usage noreset wrongreset noseed
     notseed nogate version twoclusters signedout notadmin diverged nodocker locked seed seedthere until untilnot standins
-    standinskept standinsfail standinsandwhere nowhere noregistry halfbucket nobucket readauth nokubeconfig credstore)
+    standinskept standinsfail standinsandwhere nowhere noregistry halfbucket nobucket provider halfprovider readauth nokubeconfig credstore)
 fi
 echo "suite/onboard.sh with ${shell}: $("${shell}" --version | head -n 1)"
 for name in "${cases[@]}"; do

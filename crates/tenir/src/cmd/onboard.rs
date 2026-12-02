@@ -43,6 +43,7 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use serde::Serialize;
 use tenir_packs::mirror;
+use tenir_record::charter::ImageCredentialProvider;
 use tenir_record::name::Name;
 use tenir_record::values::{ImageRef, Login, RegistryPath};
 
@@ -168,6 +169,28 @@ pub struct Options {
     /// the one given before.
     #[arg(long, global = true, value_name = "FILE", requires = "snapshot_bucket")]
     pub snapshot_keys: Option<PathBuf>,
+    /// The config file of the image credential provider on the cluster's
+    /// nodes, as an absolute path there. Needed when the nodes must sign in
+    /// to your registry to pull from it: Agent Substrate pulls sandbox
+    /// images with it, or anonymously without it. The charter names it in
+    /// `imageCredentialProvider`. Default: the one chosen before.
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        requires = "image_credential_provider_bin_dir"
+    )]
+    pub image_credential_provider_config: Option<String>,
+    /// The folder of the image credential provider's plugins on the
+    /// cluster's nodes, as an absolute path there. Default: the one chosen
+    /// before.
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        requires = "image_credential_provider_config"
+    )]
+    pub image_credential_provider_bin_dir: Option<String>,
     /// The repository Tenir's own image is pulled from, under this
     /// release's tag: the step `gate` names it to the gate's workflow, and
     /// the step `images` copies Tenir's image from it. Another one serves a
@@ -283,6 +306,8 @@ struct Resolved {
     registry_auth: credentials::Files,
     /// The bucket for snapshots and its keys' file: given, or kept.
     snapshot: Option<Bucket>,
+    /// The nodes' image credential provider: given, or kept.
+    image_credential_provider: Option<ImageCredentialProvider>,
     /// Where Tenir's own image comes from: given, kept, or tenir-dev's.
     image_repository: String,
     /// The image layouts given for this run.
@@ -328,6 +353,14 @@ fn given_bucket(options: &Options) -> Option<Bucket> {
             .unwrap_or_else(|| DEFAULT_SNAPSHOT_REGION.to_owned()),
         keys: std::path::absolute(keys).unwrap_or_else(|_| keys.clone()),
     })
+}
+
+/// The nodes' image credential provider that the flags name.
+fn given_provider(options: &Options) -> anyhow::Result<Option<ImageCredentialProvider>> {
+    super::init::image_credential_provider(
+        options.image_credential_provider_config.as_deref(),
+        options.image_credential_provider_bin_dir.as_deref(),
+    )
 }
 
 /// The region of a bucket named without one, as the charter's default.
@@ -415,6 +448,7 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
         pull_secret: options.pull_secret || kept.registry_auth.pull_secret,
     };
     let snapshot = given_bucket(options).or(kept.snapshot);
+    let image_credential_provider = given_provider(options)?.or(kept.image_credential_provider);
     // A keys file that cannot be used is refused before any step, by its
     // path and line alone.
     if let Some(bucket) = &snapshot {
@@ -469,6 +503,7 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
         registry: options.registry.clone().or(kept.registry),
         registry_auth,
         snapshot,
+        image_credential_provider,
         image_repository: given_repository
             .map(str::to_owned)
             .or(kept.image_repository)
@@ -612,6 +647,20 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
         }
         state.undo(StepId::Install);
     }
+    // The charter names the nodes' image credential provider from the step
+    // record on. Until then preflight keeps another one.
+    if let Some(given) = given_provider(options)?
+        && state.chosen.image_credential_provider.as_ref() != Some(&given)
+    {
+        if state.is_done(StepId::Record) {
+            bail!(
+                "--image-credential-provider-config {}: the record's charter of {} is written already, so name the nodes' image credential provider in its imageCredentialProvider, in a pull request",
+                given.config,
+                state.cluster
+            );
+        }
+        state.undo(StepId::Preflight);
+    }
     // Other credentials' files, or a pull secret asked for, are given again
     // to the record's gate and to the cluster.
     let whole = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone());
@@ -745,6 +794,7 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
         registry: resolved.registry.clone(),
         registry_auth: resolved.registry_auth.clone(),
         snapshot: resolved.snapshot.clone(),
+        image_credential_provider: resolved.image_credential_provider.clone(),
         image_repository: resolved.image_repository.clone(),
         images_from: resolved.images_from.clone(),
         registry_endpoint: resolved.registry_endpoint.clone(),

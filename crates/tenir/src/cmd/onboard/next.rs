@@ -303,6 +303,7 @@ mod tests {
             registry: None,
             registry_auth: Default::default(),
             snapshot: None,
+            image_credential_provider: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
             images_from: None,
             registry_endpoint: None,

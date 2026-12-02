@@ -1047,6 +1047,65 @@ async fn a_bucket_that_refuses_the_keys_stops_preflight_and_a_bad_keys_file_stop
 }
 
 #[tokio::test]
+async fn the_nodes_image_credential_provider_is_kept_and_takes_both_paths_or_neither() {
+    const CONFIG: &str = "--image-credential-provider-config";
+    const BIN_DIR: &str = "--image-credential-provider-bin-dir";
+    let own = Own::new().await;
+    // One path without the other, or one that is not a path on the nodes,
+    // is refused before any step.
+    for (args, why) in [
+        (&[CONFIG, "/etc/providers.yaml"][..], BIN_DIR),
+        (&[BIN_DIR, "/opt/bin"][..], CONFIG),
+        (
+            &[CONFIG, "/etc/providers.yaml", BIN_DIR, "opt/bin"][..],
+            "--image-credential-provider-bin-dir: \"opt/bin\" is not a path on the nodes",
+        ),
+    ] {
+        let output = own.run(args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(both(&output).contains(why), "{args:?}: {}", both(&output));
+        assert!(!own.host.machine.path("tenir/onboard/tenir.json").exists());
+    }
+
+    let given = [CONFIG, "/etc/providers.yaml", BIN_DIR, "/opt/bin"];
+    let mut args = vec!["--context", CONTEXT, "--registry", own.registry.as_str()];
+    let ran = parsed(&own.run(&args));
+    assert_eq!(
+        ids(&ran["done"]).last().map(String::as_str),
+        Some("preflight"),
+        "{ran:#}"
+    );
+    assert!(
+        own.host.state()["chosen"]
+            .get("imageCredentialProvider")
+            .is_none()
+    );
+    // Given later, the step preflight is done again and keeps it, and a run
+    // without the flags does not lose it.
+    args.extend(given);
+    own.run(&args);
+    own.run(&[]);
+    assert_eq!(
+        own.host.state()["chosen"]["imageCredentialProvider"],
+        json!({ "config": "/etc/providers.yaml", "binDir": "/opt/bin" })
+    );
+    // Once the record's charter is written, another is refused.
+    let path = own.host.machine.path("tenir/onboard/tenir.json");
+    let mut state = own.host.state();
+    state["done"]["record"] = json!({ "at": "2026-11-28T00:00:00Z" });
+    std::fs::write(&path, state.to_string()).expect("state");
+    let output = own.run(&[CONFIG, "/etc/other.yaml", BIN_DIR, "/opt/bin"]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains(
+            "--image-credential-provider-config /etc/other.yaml: the record's charter of tenir is written already"
+        ),
+        "{}",
+        both(&output)
+    );
+}
+
+#[tokio::test]
 async fn another_context_is_refused_once_tenir_is_installed_through_one() {
     let own = Own::new().await;
     own.read();
@@ -1194,6 +1253,7 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
         "chosen": {
             "owner": "alice", "repository": "tenir-record", "team": "growth",
             "context": CONTEXT, "registry": format!("localhost:{port}/tenir"),
+            "imageCredentialProvider": { "config": "/etc/providers.yaml", "binDir": "/opt/bin" },
         },
         "done": { "owner": at, "repository": at, "cluster": at, "team": at, "preflight": at },
     });
@@ -1282,6 +1342,8 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
             "--from-preflight",
         ])
         .arg(&report)
+        .args(["--image-credential-provider-config", "/etc/providers.yaml"])
+        .args(["--image-credential-provider-bin-dir", "/opt/bin"])
         .output()
         .expect("tenir init");
     assert!(
@@ -1320,6 +1382,12 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
         charter.contains(&format!(
             "mustReuse: {{ registry: localhost:{port}/tenir }}"
         )),
+        "{charter}"
+    );
+    assert!(
+        charter.contains(
+            "\nimageCredentialProvider: { config: \"/etc/providers.yaml\", binDir: \"/opt/bin\" }\n"
+        ),
         "{charter}"
     );
     assert!(charter.contains("bot: tenir-alice[bot]"));

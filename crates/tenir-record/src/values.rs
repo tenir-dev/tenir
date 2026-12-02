@@ -611,6 +611,51 @@ string_schema!(
     "An object store's region, such as `us-east-1`."
 );
 
+/// A path on the cluster's nodes, such as `/etc/kubernetes/credentials.yaml`:
+/// absolute, of letters, digits, `.`, `_`, `-` and `/`, with no `.` or `..`
+/// part. A trailing slash is dropped.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodePath {
+    text: String,
+}
+
+impl NodePath {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let path = text.strip_suffix('/').unwrap_or(text);
+        let part = |p: &str| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        };
+        let ok = path
+            .strip_prefix('/')
+            .is_some_and(|rest| rest.split('/').all(part));
+        if ok {
+            Ok(Self {
+                text: path.to_owned(),
+            })
+        } else {
+            Err(format!(
+                "{text:?} is not a path on the nodes: give an absolute path of letters, digits, '.', '_', '-' and '/', with no '.' or '..' part"
+            ))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+text_value!(NodePath);
+string_deserialize!(NodePath);
+string_schema!(
+    NodePath,
+    "^(/[A-Za-z0-9._-]+)+/?$",
+    "An absolute path on the cluster's nodes."
+);
+
 /// A login on the Git host, such as `alice`, or an app's bot such as
 /// `tenir[bot]`. Logins compare without regard to case, as GitHub's do.
 #[derive(Debug, Clone)]
@@ -1238,6 +1283,29 @@ mod tests {
         }
         for bad in ["", "US-EAST-1", "eu west"] {
             assert!(StorageRegion::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn node_paths() {
+        for ok in ["/etc/kubernetes/cri_auth_config.yaml", "/opt/bin", "/a"] {
+            assert_eq!(NodePath::parse(ok).unwrap().as_str(), ok);
+        }
+        assert_eq!(NodePath::parse("/opt/bin/").unwrap().as_str(), "/opt/bin");
+        for bad in [
+            "",
+            "/",
+            "opt/bin",
+            "~/bin",
+            "//opt",
+            "/opt//bin",
+            "/opt/../etc",
+            "/opt/./bin",
+            "/opt/b in",
+            "/opt/bin\n",
+            "/opt/{{x}}",
+        ] {
+            assert!(NodePath::parse(bad).is_err(), "{bad:?}");
         }
     }
 }

@@ -372,3 +372,42 @@ fn init_names_the_snapshot_bucket_when_asked() {
         );
     }
 }
+
+#[test]
+fn init_names_the_nodes_image_credential_provider_when_asked() {
+    const CONFIG: &str = "--image-credential-provider-config";
+    const BIN_DIR: &str = "--image-credential-provider-bin-dir";
+    let charter = |args: &[&str]| {
+        let repo = tempfile::tempdir().unwrap();
+        let mut all = vec!["--cluster", "lab", "--ops", "avery"];
+        all.extend_from_slice(args);
+        let out = init(repo.path(), &all);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !out.status.success() {
+            assert!(!repo.path().join("charter").exists(), "{args:?}");
+            return Err(stderr);
+        }
+        let (snapshot, errors) = Snapshot::from_dir(repo.path()).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        Ok(snapshot.charters.into_values().next().unwrap())
+    };
+    let named = charter(&[CONFIG, "/etc/kubelet/providers.yaml", BIN_DIR, "/opt/bin/"])
+        .unwrap()
+        .image_credential_provider
+        .unwrap();
+    assert_eq!(named.config.as_str(), "/etc/kubelet/providers.yaml");
+    assert_eq!(named.bin_dir.as_str(), "/opt/bin");
+    assert!(charter(&[]).unwrap().image_credential_provider.is_none());
+
+    for (args, why) in [
+        (&[CONFIG, "/etc/providers.yaml"][..], BIN_DIR),
+        (&[BIN_DIR, "/opt/bin"][..], CONFIG),
+        (
+            &[CONFIG, "providers.yaml", BIN_DIR, "/opt/bin"][..],
+            "is not a path on the nodes",
+        ),
+    ] {
+        let stderr = charter(args).unwrap_err();
+        assert!(stderr.contains(why), "{args:?}: {stderr}");
+    }
+}

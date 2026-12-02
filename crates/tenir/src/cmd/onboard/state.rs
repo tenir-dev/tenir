@@ -105,6 +105,10 @@ pub struct Choices {
     /// step `preflight` found it answering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<crate::cmd::bucket::Bucket>,
+    /// The nodes' image credential provider, for the record's charter, once
+    /// the step `preflight` read the cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_credential_provider: Option<tenir_record::charter::ImageCredentialProvider>,
     /// The repository Tenir's own image came from, once the step `gate` or
     /// `images` used it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

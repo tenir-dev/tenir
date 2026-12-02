@@ -33,6 +33,13 @@
 #                                              the bucket of Agent
 #                                              Substrate's snapshots, all
 #                                              four or none
+#   [--image-credential-provider-config <path>
+#    --image-credential-provider-bin-dir <path>]
+#                                              the nodes' image credential
+#                                              provider, both paths or none,
+#                                              for a registry that asks the
+#                                              nodes to sign in; a run gives
+#                                              the paths its seed was given
 # or --stand-ins, with which the test makes them itself in Docker, by
 # suite/onboard/stand-ins.sh: the kind cluster tenir-any-test, the registry
 # tenir-any-registry that takes a push only with credentials, and the S3
@@ -112,10 +119,11 @@ root=$(cd "${suite}/.." && pwd)
 usage="usage: suite/onboard.sh --reset <owner>/<name> WHERE [--until <step>], or suite/onboard.sh seed WHERE,
 where WHERE is --stand-ins, or --kubeconfig <file> --context <name> --registry <path> --registry-auth <file>
 [--registry-read-auth <file>] [--registry-endpoint <url>] [--snapshot-endpoint <url> --snapshot-bucket <name> --snapshot-region <region>
---snapshot-keys <file>]"
+--snapshot-keys <file>] [--image-credential-provider-config <path> --image-credential-provider-bin-dir <path>]"
 mode="" reset="" until="" stand_ins=""
 kubeconfig="" context="" registry="" registry_auth="" registry_read_auth="" registry_endpoint=""
 snapshot_endpoint="" snapshot_bucket="" snapshot_region="" snapshot_keys=""
+image_credential_provider_config="" image_credential_provider_bin_dir=""
 bad() {
   echo "$1" >&2
   echo "${usage}" >&2
@@ -126,7 +134,8 @@ while (($# > 0)); do
   seed) [[ -z ${mode} ]] || bad "seed or --reset, once"; mode=seed; shift; continue ;;
   --stand-ins) stand_ins=1; shift; continue ;;
   --reset | --until | --kubeconfig | --context | --registry | --registry-auth | --registry-read-auth | --registry-endpoint | \
-    --snapshot-endpoint | --snapshot-bucket | --snapshot-region | --snapshot-keys)
+    --snapshot-endpoint | --snapshot-bucket | --snapshot-region | --snapshot-keys | \
+    --image-credential-provider-config | --image-credential-provider-bin-dir)
     (($# >= 2)) && [[ -n $2 ]] || bad "$1 takes a value"
     ;;
   *) bad "suite/onboard.sh does not take $1" ;;
@@ -144,6 +153,8 @@ while (($# > 0)); do
   --snapshot-bucket) snapshot_bucket=$2 ;;
   --snapshot-region) snapshot_region=$2 ;;
   --snapshot-keys) snapshot_keys=$2 ;;
+  --image-credential-provider-config) image_credential_provider_config=$2 ;;
+  --image-credential-provider-bin-dir) image_credential_provider_bin_dir=$2 ;;
   esac
   shift 2
 done
@@ -151,7 +162,7 @@ done
 [[ -n ${mode} ]] || mode=run
 [[ -z ${until} || ${mode} == run ]] || bad "--until is for a run"
 [[ -z ${until} || ${until} =~ ^[a-z-]+$ ]] || bad "--until names a step of tenir onboard, not ${until}"
-given="${kubeconfig}${context}${registry}${registry_auth}${registry_read_auth}${registry_endpoint}${snapshot_endpoint}${snapshot_bucket}${snapshot_region}${snapshot_keys}"
+given="${kubeconfig}${context}${registry}${registry_auth}${registry_read_auth}${registry_endpoint}${snapshot_endpoint}${snapshot_bucket}${snapshot_region}${snapshot_keys}${image_credential_provider_config}${image_credential_provider_bin_dir}"
 if [[ -n ${stand_ins} ]]; then
   [[ -z ${given} ]] || bad "--stand-ins makes the cluster, the registry and the bucket: name none of them with it"
 else
@@ -160,6 +171,9 @@ else
   snapshot="${snapshot_endpoint:+e}${snapshot_bucket:+b}${snapshot_region:+r}${snapshot_keys:+k}"
   [[ -z ${snapshot} || ${snapshot} == ebrk ]] ||
     bad "the bucket: --snapshot-endpoint, --snapshot-bucket, --snapshot-region and --snapshot-keys, all four or none"
+  provider="${image_credential_provider_config:+c}${image_credential_provider_bin_dir:+b}"
+  [[ -z ${provider} || ${provider} == cb ]] ||
+    bad "the nodes' image credential provider: --image-credential-provider-config and --image-credential-provider-bin-dir, both or neither"
 fi
 seed=${TENIR_ONBOARD_SEED:-}
 seed=${seed%/}
@@ -557,6 +571,8 @@ where_args() {
   [[ -z ${registry_endpoint} ]] || where+=(--registry-endpoint "${registry_endpoint}")
   [[ -z ${snapshot_endpoint} ]] || where+=(--snapshot-endpoint "${snapshot_endpoint}" --snapshot-bucket "${snapshot_bucket}" \
     --snapshot-region "${snapshot_region}" --snapshot-keys "${snapshot_keys}")
+  [[ -z ${image_credential_provider_config} ]] || where+=(--image-credential-provider-config "${image_credential_provider_config}" \
+    --image-credential-provider-bin-dir "${image_credential_provider_bin_dir}")
 }
 
 # tenir onboard as the person types it, until it ends or the limit is up.
