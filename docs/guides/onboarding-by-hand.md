@@ -9,7 +9,7 @@ This page does by hand, one step after another, what `tenir onboard` does in the
 | What | Version | Why |
 | --- | --- | --- |
 | A Kubernetes cluster | One you may install on, as a context of your kubeconfig, with about 6 CPUs and 8 GiB of memory free; any provider's, or kind, k3d or minikube on a laptop | Tenir and the platform it builds run there. |
-| A registry, and a file of credentials that push to it | A path, such as `ghcr.io/acme/agents`, that GitHub's runners can read, and that the cluster's nodes can read themselves: public images, GKE with Artifact Registry, or an image credential provider on each k3s node. The file is a Docker configuration whose `auths` hold the credentials, or one line `<user>:<token>`. | The cluster pulls every image it runs from it, and the gate checks the images in it. Agent Substrate's `atelet` pulls the sandboxes' images through the node's own credentials or anonymously, never through a pull secret. |
+| A registry, and a file of credentials that push to it | A path, such as `ghcr.io/acme/agents`, that the cluster's nodes can read themselves: public images, GKE with Artifact Registry, or an image credential provider on each k3s node. The file is a Docker configuration whose `auths` hold the credentials, or one line `<user>:<token>`. | The cluster pulls every image it runs from it, and the keeper checks the images in it. Agent Substrate's `atelet` pulls the sandboxes' images through the node's own credentials or anonymously, never through a pull secret. |
 | A read-only file for the same registry | The same forms. Optional on a paid plan; on a free one, give it. | The gate reads the registry with it. Without it the push file serves, and the record's writers can read that. |
 | An S3-compatible bucket, and a file of its keys | The file has two lines, `AWS_ACCESS_KEY_ID=...` and `AWS_SECRET_ACCESS_KEY=...` | Agent Substrate keeps its snapshots there |
 | A tool that builds a Dockerfile, such as Podman | Any recent release | Builds the sample agent. `tenir onboard` needs none: it makes the image itself. |
@@ -138,7 +138,7 @@ cd ..
 
 ## 5. Set up the gate
 
-> `tenir onboard`'s steps `verify-app`, `verify-install`, `tenir-app` and `tenir-install` are the four pages you click; its step `gate` does the guide's other steps. It starts no runner: its gate runs on GitHub's own runners, so the registry you name must be one they can read, and it adds the ruleset only where the owner's plan allows one.
+> `tenir onboard`'s steps `verify-app`, `verify-install`, `tenir-app` and `tenir-install` are the four pages you click; its step `gate` does the guide's other steps. It starts no runner: its gate runs on GitHub's own runners, which read no image but Tenir's own, and it adds the ruleset only where the owner's plan allows one.
 
 Every change to the record is a pull request, and the gate, the check `tenir/verify`, judges each one against the charter. Follow [Setting up the gate on GitHub](gate-setup.md) from its step 2; step 1 is done. When you finish, you have:
 
@@ -147,13 +147,13 @@ Every change to the record is a pull request, and the gate, the check `tenir/ver
 - Tenir's bot named in the charter, if your `tenir` app's slug is not `tenir`;
 - the ruleset `tenir-gate`, where the plan allows one, and a test pull request that showed the check comes from your `tenir-verify` app. Without a ruleset the keeper enforces the gate, and the test pull request still shows the check.
 
-The gate checks every image that a pull request places, in the charter's registry, from GitHub's own runners, so the registry must be one they can reach. Give the gate the registry's read-only credentials, as the record's secret `TENIR_REGISTRY_AUTH`: the environment's where the plan has environments, else the repository's. It is a Docker configuration that holds the registry's entry alone, which the workflow joins to its sign-in before `tenir verify` reads the images:
+The check on GitHub reads no workload's image: the keeper checks them from inside the cluster. GitHub's runners read one image, Tenir's own. If that image is private and the workflow's own token cannot read it, give the workflow read-only credentials for it, as the record's secret `TENIR_REGISTRY_AUTH`: the environment's where the plan has environments, else the repository's. If it is not, skip this command.
 
 ```bash
 gh secret set TENIR_REGISTRY_AUTH --repo acme/record --env tenir-verify < ~/registry-read.json
 ```
 
-On a free plan, whoever can change the record's workflow can read that secret, so make it a file that cannot push. A registry that anyone may read needs no secret. A registry that GitHub's runners cannot reach fails the workload's placement closed: its check says that the image "cannot be checked". Use a registry they can reach.
+On a free plan, whoever can change the record's workflow can read that secret, so never put credentials that can push in it.
 
 ## 6. Copy the images
 
@@ -293,7 +293,7 @@ tenir status
 
 For each pull request that waits for ops, read it and approve it on GitHub as `avery`. An approval starts no run of the gate, so on its next tick the keeper asks the gate to judge the pull request again, and on a later one merges it once the gate has passed.
 
-If the check on `Place growth/echo on lab` says that its image cannot be checked, the gate cannot reach the registry: see step 5.
+If `tenir status` says that the commit of `Place growth/echo on lab` was refused because its image cannot be checked, the keeper could not read the registry, and the message says why. Correct the Secret `tenir-registry-read`. The keeper tries again every five minutes.
 
 ## 12. Kept
 

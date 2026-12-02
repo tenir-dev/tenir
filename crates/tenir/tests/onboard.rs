@@ -304,15 +304,9 @@ async fn discover_only_reads_and_writes_nothing() {
         assert_eq!(finding(&report, id)["status"], "found", "{id}: {report:#}");
     }
     // The stand-in registry is on this machine, which GitHub's runners
-    // cannot reach.
+    // cannot reach and need not: the keeper reads the images.
     let named = finding(&report, "registry.named");
-    assert_eq!(named["status"], "unknown", "{report:#}");
-    assert!(
-        named["what"]
-            .as_str()
-            .is_some_and(|w| w.contains("GitHub's runners cannot reach")),
-        "{report:#}"
-    );
+    assert_eq!(named["status"], "found", "{report:#}");
     for id in ["github.record", "github.apps"] {
         assert_eq!(finding(&report, id)["status"], "missing");
         assert_eq!(finding(&report, id)["fixBy"], "onboard");
@@ -678,8 +672,7 @@ async fn the_context_named_is_taken_and_no_cluster_is_made() {
         "{report:#}"
     );
     assert_eq!(finding(&report, "cluster.preflight")["status"], "found");
-    // On this machine: beyond GitHub's runners, and no block.
-    assert_eq!(finding(&report, "registry.named")["status"], "unknown");
+    assert_eq!(finding(&report, "registry.named")["status"], "found");
     assert_eq!(report["observed"]["cluster"]["context"], CONTEXT);
     assert!(report["observed"].get("kind").is_none(), "{report:#}");
     for f in report["findings"].as_array().expect("findings") {
@@ -5697,7 +5690,7 @@ async fn the_gate_reads_the_registry_with_read_only_credentials_as_the_record_s_
         sealed,
         json!({ "auths": { registry_host(&gate): { "auth": basic("reader", REGISTRY_READ_TOKEN) } } })
     );
-    assert!(!printed.contains("can push to"), "{printed}");
+    assert!(!printed.contains("No --registry-read-auth"), "{printed}");
     for token in [REGISTRY_TOKEN, REGISTRY_READ_TOKEN] {
         assert!(!printed.contains(token), "{printed}");
         assert!(!gate.host.state().to_string().contains(token));
@@ -5705,7 +5698,7 @@ async fn the_gate_reads_the_registry_with_read_only_credentials_as_the_record_s_
 }
 
 #[tokio::test]
-async fn without_read_credentials_the_push_file_serves_and_onboarding_says_who_can_push() {
+async fn without_read_credentials_nothing_goes_to_github_and_onboarding_says_so() {
     let gate = Gate::with_files(
         GateWrong {
             no_rulesets: true,
@@ -5741,20 +5734,19 @@ async fn without_read_credentials_the_push_file_serves_and_onboarding_says_who_c
     assert_eq!(output.status.code(), Some(0), "{printed}");
     let log = gate.host.machine.log("gh");
     assert!(
-        log.iter()
-            .any(|l| l == "secret set TENIR_REGISTRY_AUTH --repo alice/tenir-record"),
-        "a repository secret, with no environment: {log:?}"
+        !log.iter().any(|l| l.contains("TENIR_REGISTRY_AUTH")),
+        "the push credentials never go to GitHub: {log:?}"
     );
-    let sealed = std::fs::read_to_string(gate.host.machine.path("gh-secret-TENIR_REGISTRY_AUTH"))
-        .expect("sealed by gh");
-    let sealed: Value = serde_json::from_str(&sealed).expect("JSON");
-    assert_eq!(
-        sealed,
-        json!({ "auths": { host.as_str(): { "auth": basic("robot", REGISTRY_TOKEN) } } })
+    assert!(
+        !gate
+            .host
+            .machine
+            .path("gh-secret-TENIR_REGISTRY_AUTH")
+            .exists()
     );
     assert!(
         printed.contains(&format!(
-            "No --registry-read-auth: the gate reads {host}/tenir with the push credentials of --registry-auth, so whoever can change the record's workflow can push to {host}/tenir"
+            "No --registry-read-auth: GitHub gets no sign-in for {host}/tenir, since push credentials never go there. The gate needs one only to pull Tenir's own image"
         )),
         "{printed}"
     );

@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 
 use oci_client::Reference;
 use oci_client::manifest::OciManifest;
-use oci_client::secrets::RegistryAuth;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::{self, Access, CredentialSource};
@@ -68,6 +67,9 @@ pub enum InspectError {
     Reference { reference: String, reason: String },
     #[error("{reference}: the registry did not give the image: {access:?}")]
     Unreadable { reference: String, access: Access },
+    /// The credentials for the registry are there and cannot be used.
+    #[error("{reference}: {reason}")]
+    SignIn { reference: String, reason: String },
     #[error("{reference} has no image for linux/{wanted}; it has {}", found.join(", "))]
     NoPlatform {
         reference: String,
@@ -131,8 +133,10 @@ pub async fn inspect(
         Some((client, at)) => (client, at.parse().map_err(not_a_reference)?),
         None => (registry::client_for(&host), named.clone()),
     };
-    let (_, auth) = registry::credentials(credentials, &host);
-    let auth = auth.unwrap_or(RegistryAuth::Anonymous);
+    let auth = registry::sign_in(credentials, &host).map_err(|reason| InspectError::SignIn {
+        reference: reference.to_owned(),
+        reason,
+    })?;
     let unreadable = |error: oci_client::errors::OciDistributionError| InspectError::Unreadable {
         reference: reference.to_owned(),
         access: registry::access(&error),

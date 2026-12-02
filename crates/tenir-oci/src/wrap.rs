@@ -120,6 +120,9 @@ pub enum WrapError {
     Reference { reference: String, reason: String },
     #[error("{reference}: the registry did not give the image: {access:?}")]
     Unreadable { reference: String, access: Access },
+    /// The credentials for the registry are there and cannot be used.
+    #[error("{reference}: {reason}")]
+    SignIn { reference: String, reason: String },
     #[error("{reference} has no image for linux/{wanted}; it has {}", found.join(", "))]
     NoPlatform {
         reference: String,
@@ -231,8 +234,12 @@ pub(crate) fn client(
     credentials: &CredentialSource,
     endpoints: &[Endpoint],
 ) -> Result<(Client, RegistryAuth, Reference), WrapError> {
-    let (_, auth) = registry::credentials(credentials, name.resolve_registry());
-    let auth = auth.unwrap_or(RegistryAuth::Anonymous);
+    let auth = registry::sign_in(credentials, name.resolve_registry()).map_err(|reason| {
+        WrapError::SignIn {
+            reference: name.to_string(),
+            reason,
+        }
+    })?;
     let Some((client, at)) = at_endpoint(name, endpoints) else {
         return Ok((
             registry::client_for(name.resolve_registry()),

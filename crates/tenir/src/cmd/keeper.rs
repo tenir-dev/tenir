@@ -138,7 +138,9 @@ pub struct Keeper {
 fn registry_read(args: &Keeper) -> tenir_oci::registry::CredentialSource {
     use tenir_oci::registry::CredentialSource;
     match (&args.registry_auth, &args.releases_auth) {
-        (Some(file), _) if file.exists() => CredentialSource::File(file.clone()),
+        (Some(file), _) if file.try_exists().unwrap_or(true) => {
+            CredentialSource::File(file.clone())
+        }
         (_, Some(file)) => CredentialSource::File(file.clone()),
         _ => CredentialSource::DockerConfig,
     }
@@ -162,9 +164,10 @@ fn releases(args: &Keeper, keeper_image: &str) -> tenir_keeper::self_update::Reg
         .map(|e| e.host.clone());
     tenir_keeper::self_update::RegistryReleases {
         repository,
-        source: match args.releases_auth.as_ref().or(args.registry_auth.as_ref()) {
-            Some(file) => CredentialSource::File(file.clone()),
-            None => CredentialSource::None,
+        source: match (&args.releases_auth, &args.registry_auth) {
+            (Some(file), _) => CredentialSource::File(file.clone()),
+            (None, Some(file)) => CredentialSource::FileWhenThere(file.clone()),
+            (None, None) => CredentialSource::None,
         },
         via,
     }
@@ -608,6 +611,184 @@ mod tests {
                 "{request:?}"
             );
         }
+    }
+
+    /// An image's manifest or config, and its digest.
+    fn document(value: &serde_json::Value) -> (String, String) {
+        use sha2::{Digest as _, Sha256};
+        let text = value.to_string();
+        let hex: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        (text, format!("sha256:{hex}"))
+    }
+
+    /// An image of `layers` for the registry to serve, and its digest.
+    async fn serve(server: &wiremock::MockServer, repository: &str, layers: &[&str]) -> String {
+        use wiremock::matchers::{header, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let digests: Vec<String> = layers
+            .iter()
+            .map(|l| document(&serde_json::json!(l)).1)
+            .collect();
+        let (config, config_digest) = document(&serde_json::json!({
+            "architecture": "arm64", "os": "linux",
+            "config": { "Entrypoint": ["/agent", "--goal", "write the release notes"] },
+            "rootfs": { "type": "layers", "diff_ids": digests },
+        }));
+        let descriptors: Vec<_> = digests
+            .iter()
+            .map(|d| serde_json::json!({ "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": d, "size": 1 }))
+            .collect();
+        let (manifest, digest) = document(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": { "mediaType": "application/vnd.oci.image.config.v1+json", "digest": config_digest, "size": config.len() },
+            "layers": descriptors,
+        }));
+        for (at, body) in [
+            (format!("/v2/{repository}/manifests/{digest}"), manifest),
+            (format!("/v2/{repository}/blobs/{config_digest}"), config),
+        ] {
+            Mock::given(path(at))
+                .and(header("authorization", "Bearer given-for-the-pair"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(body, "application/vnd.oci.image.manifest.v1+json"),
+                )
+                .mount(server)
+                .await;
+        }
+        digest
+    }
+
+    /// The record `built`, with `wrapped` placed as an agent made from
+    /// `original` when given.
+    fn record(placed: Option<(&str, &str)>) -> tenir_record::Snapshot {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/built");
+        let mut platform =
+            std::fs::read_to_string(root.join("platform/lab/platform.yaml")).unwrap();
+        if let Some((wrapped, original)) = placed {
+            platform.push_str(&format!(
+                "workloads:\n  - workload: growth/release-notes\n    image: {wrapped}\n    original: {original}\n    command: [/agent, --goal, write the release notes]\n    finishWithin: 10m\n    allocation: {{ cpu: \"1\", memory: 2Gi, atOnce: 1 }}\n    reach: {{}}\n"
+            ));
+        }
+        let charter = std::fs::read(root.join("charter/lab.yaml")).unwrap();
+        let files = std::collections::BTreeMap::from([
+            (
+                "platform/lab/platform.yaml".to_owned(),
+                platform.into_bytes(),
+            ),
+            ("charter/lab.yaml".to_owned(), charter),
+        ]);
+        tenir_record::Snapshot::from_files(files).0
+    }
+
+    /// What the keeper's judgement says of a placement of `wrapped`, with
+    /// the keeper's `args`, the registry reached at `server`.
+    async fn judged(
+        server: &wiremock::MockServer,
+        args: &[&str],
+        placed: (String, String),
+        runner: &str,
+    ) -> Vec<String> {
+        use clap::Parser as _;
+        let endpoint = format!("ghcr.io={}", server.uri());
+        let mut all = vec!["keeper", "--registry-endpoint", endpoint.as_str()];
+        all.extend(args);
+        let parsed = Parsed::try_parse_from(all).expect("the arguments");
+        let pack = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packs/ax/pack.yaml"),
+        )
+        .unwrap();
+        let pack: String = pack
+            .lines()
+            .map(|line| match line.split_once("runnerLayer: ") {
+                Some((before, image)) => {
+                    let (name, _) = image.split_once("@sha256:").unwrap();
+                    format!("{before}runnerLayer: {name}@{runner}\n")
+                }
+                None => format!("{line}\n"),
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let packs = tenir_packs::Index::builtin_with([("ax/pack.yaml".to_owned(), pack)])
+                .expect("packs");
+            super::super::verify::wraps_with(
+                &record(None),
+                &record(Some((&placed.0, &placed.1))),
+                &packs,
+                &registry_read(&parsed.keeper),
+                &parsed.keeper.registry_endpoint,
+            )
+            .into_iter()
+            .map(|e| format!("{}: {}", e.field, e.message))
+            .collect()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_placement_s_wrap_is_judged_with_the_registry_s_secret() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = registry().await;
+        let secret = config(&dir, "read.json", "ghcr.io", PAIR);
+        let repository = "acme/agents/release-notes-agent";
+        let original = serve(&server, "acme/release-notes-agent", &["app"]).await;
+        let original = format!("ghcr.io/acme/release-notes-agent@{original}");
+        let runner = serve(&server, "acme/agents/ax-runner-layer", &["runner"]).await;
+        let right = serve(&server, repository, &["app", "runner"]).await;
+        let wrong = serve(&server, repository, &["app", "other"]).await;
+        let without = serve(&server, repository, &["app"]).await;
+        let missing = format!("sha256:{}", "0".repeat(64));
+        let placed = |digest: &str| {
+            (
+                format!("ghcr.io/{repository}:wrap-1@{digest}"),
+                original.clone(),
+            )
+        };
+        let with_secret = ["--registry-auth", secret.as_str()];
+
+        let said = judged(&server, &with_secret, placed(&right), &runner).await;
+        assert!(said.is_empty(), "{said:#?}");
+        for (digest, why) in [
+            (&wrong, "layer 2 is sha256:"),
+            (
+                &without,
+                "it has 1 layer, where the original plus the runner layer has 2 layers",
+            ),
+            (&missing, "cannot be checked, so it does not pass"),
+        ] {
+            let said = judged(&server, &with_secret, placed(digest), &runner).await;
+            assert_eq!(said.len(), 1, "{said:#?}");
+            let image = placed(digest).0;
+            assert!(
+                said[0].starts_with(&format!("workloads[0].image: {image} ")),
+                "{said:#?}"
+            );
+            assert!(said[0].contains(why), "{said:#?}");
+        }
+
+        // Without the Secret, or with one for another registry, the same
+        // right wrap does not pass, and the reason says what was missing.
+        let elsewhere = config(&dir, "elsewhere.json", "quay.io", PAIR);
+        let said = judged(
+            &server,
+            &["--registry-auth", &elsewhere],
+            placed(&right),
+            &runner,
+        )
+        .await;
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(
+            said[0].contains(&format!("no sign-in for ghcr.io was found in {elsewhere}")),
+            "{said:#?}"
+        );
+        assert!(!said[0].contains(PAIR), "{said:#?}");
     }
 
     #[test]

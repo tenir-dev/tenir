@@ -212,3 +212,163 @@ async fn a_configuration_left_to_a_helper_is_refused_and_signs_nothing() {
     let requests = server.received_requests().await.expect("recorded");
     assert_eq!(signed_requests(&requests), 0);
 }
+
+/// Asks for an image at `host` in each way Tenir reads a registry, and gives
+/// what each said.
+async fn every_read(host: &str, credentials: &CredentialSource) -> Vec<String> {
+    let image = format!("{host}/acme/agent@sha256:{}", "a".repeat(64));
+    let to = format!("{host}/acme/copy");
+    let mut said = Vec::new();
+    said.push(
+        tenir_oci::inspect(&image, "arm64", credentials, &[])
+            .await
+            .expect_err("inspect")
+            .to_string(),
+    );
+    said.push(
+        tenir_oci::check::check(&tenir_oci::check::Check {
+            wrapped: &image,
+            original: &image,
+            runner: &image,
+            architecture: "arm64",
+            credentials,
+            endpoints: &[],
+        })
+        .await
+        .expect_err("check")
+        .to_string(),
+    );
+    said.push(
+        tenir_oci::copy::copy(&tenir_oci::copy::ImageCopy {
+            image: &image,
+            to: &to,
+            tag: None,
+            credentials,
+            endpoints: &[],
+            jobs: 1,
+        })
+        .await
+        .expect_err("copy")
+        .to_string(),
+    );
+    said.push(
+        tenir_oci::releases::versions(&to, credentials, None)
+            .await
+            .expect_err("versions"),
+    );
+    said
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_cannot_be_read_is_never_a_read_as_anyone() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let server = stand_in().await;
+    let host = host(&server);
+    let config = file(
+        &serde_json::json!({ "auths": { host.as_str(): { "auth": STANDARD.encode(format!("{USER}:{TOKEN}")) } } })
+            .to_string(),
+    );
+    std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o000)).expect("mode");
+    if std::fs::read(config.path()).is_ok() {
+        eprintln!("not run: this user reads a file of mode 000, as root does");
+        return;
+    }
+    for credentials in [
+        CredentialSource::File(config.path().to_owned()),
+        CredentialSource::FileWhenThere(config.path().to_owned()),
+        CredentialSource::Registry {
+            path: config.path().to_owned(),
+            host: host.clone(),
+        },
+    ] {
+        for said in every_read(&host, &credentials).await {
+            let wanted = format!(
+                "the sign-in for {host} cannot be used, so the registry was not asked: {} cannot be read: permission denied",
+                config.path().display()
+            );
+            assert!(said.ends_with(&wanted), "{said}");
+            assert_eq!(said.lines().count(), 1, "{said}");
+        }
+    }
+    let requests = server.received_requests().await.expect("recorded");
+    assert!(requests.is_empty(), "{requests:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_in_a_folder_that_cannot_be_entered_is_not_a_missing_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let server = stand_in().await;
+    let host = host(&server);
+    let dir = tempfile::tempdir().expect("folder");
+    let path = dir.path().join("config.json");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000)).expect("mode");
+    if std::fs::read_dir(dir.path()).is_ok() {
+        eprintln!("not run: this user enters a folder of mode 000, as root does");
+        return;
+    }
+    let said = every_read(&host, &CredentialSource::FileWhenThere(path)).await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+    for said in said {
+        assert!(said.contains("cannot be read: permission denied"), "{said}");
+    }
+    let requests = server.received_requests().await.expect("recorded");
+    assert!(requests.is_empty(), "{requests:?}");
+}
+
+#[tokio::test]
+async fn an_entry_tenir_cannot_use_is_never_a_read_as_anyone() {
+    let server = stand_in().await;
+    let host = host(&server);
+    for (entry, more) in [
+        (serde_json::json!({}), serde_json::json!({})),
+        (
+            serde_json::json!({ "auth": "bm90LWEtcGFpcg==" }),
+            serde_json::json!({}),
+        ),
+        (
+            serde_json::json!({}),
+            serde_json::json!({ "credsStore": "desktop" }),
+        ),
+    ] {
+        let mut text = serde_json::json!({ "auths": { host.as_str(): entry } });
+        for (key, value) in more.as_object().expect("object") {
+            text[key] = value.clone();
+        }
+        let config = file(&text.to_string());
+        for said in every_read(&host, &CredentialSource::File(config.path().to_owned())).await {
+            assert!(
+                said.contains(&format!("the sign-in for {host} cannot be used")),
+                "{said}"
+            );
+            assert!(!said.contains("bm90LWEtcGFpcg"), "{said}");
+        }
+    }
+    let requests = server.received_requests().await.expect("recorded");
+    assert!(requests.is_empty(), "{requests:?}");
+}
+
+/// A file that says nothing of a registry leaves it to be read as anyone:
+/// another registry's entry, Docker's own store with no sign-in there, and
+/// a file that may be missing and is.
+#[tokio::test]
+async fn a_registry_no_file_names_is_read_as_anyone() {
+    let server = stand_in().await;
+    let host = host(&server);
+    let other = file(r#"{"auths":{"other.example.net":{}},"credsStore":"desktop"}"#);
+    for credentials in [
+        CredentialSource::File(other.path().to_owned()),
+        CredentialSource::FileWhenThere("/nowhere/at/all/config.json".into()),
+    ] {
+        let before = server.received_requests().await.expect("recorded").len();
+        for said in every_read(&host, &credentials).await {
+            assert!(!said.contains("cannot be used"), "{said}");
+        }
+        let after = server.received_requests().await.expect("recorded");
+        assert!(after.len() >= before + 4, "{after:?}");
+        assert_eq!(signed_requests(&after), 0);
+    }
+}

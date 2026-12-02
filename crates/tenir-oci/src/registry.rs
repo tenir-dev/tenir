@@ -29,8 +29,10 @@ pub enum CredentialSource {
     /// `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`, as a file:
     /// its helpers are refused, never asked.
     DockerConfig,
-    /// A Docker configuration file at this path.
+    /// A Docker configuration file at this path, which must be there.
     File(PathBuf),
+    /// A Docker configuration file at this path, while it is there.
+    FileWhenThere(PathBuf),
     /// A file of credentials given for the registry at `host` alone: a
     /// Docker configuration, or a token file, one line `<user>:<token>`.
     /// Any other registry is read without credentials.
@@ -220,11 +222,13 @@ pub(crate) fn credentials(
             None => return (Credentials::None, None),
         },
         CredentialSource::File(path) => (path.clone(), true),
+        CredentialSource::FileWhenThere(path) => (path.clone(), false),
         CredentialSource::Registry { path, host: given } if given == host => (path.clone(), true),
         CredentialSource::Registry { .. } => return (Credentials::None, None),
     };
     // Docker's default file may well be missing; a file given must be there.
-    if !given && !path.exists() {
+    // A file that cannot be looked for is not a file that is missing.
+    if !given && matches!(path.try_exists(), Ok(false)) {
         return (Credentials::None, None);
     }
     let unusable = |reason: String| (Credentials::Unusable { reason }, None);
@@ -240,6 +244,11 @@ pub(crate) fn credentials(
             path.display()
         ));
     }
+    // A store that Docker keeps every sign-in in says nothing of this
+    // registry, unless the file was given for it.
+    if !matches!(source, CredentialSource::Registry { .. }) && !file.names(host) {
+        return (Credentials::None, None);
+    }
     match file.entry(&path, host) {
         Ok(Some(Entry::Basic { user, password })) => (
             Credentials::UsernameAndPassword,
@@ -252,6 +261,44 @@ pub(crate) fn credentials(
         Ok(None) => (Credentials::None, None),
         Err(e) => unusable(e.to_string()),
     }
+}
+
+/// What to ask the registry at `host` with: the credentials found for it,
+/// or none where the source holds none. Credentials that are there and
+/// cannot be used are an error, never a request without them.
+pub(crate) fn sign_in(source: &CredentialSource, host: &str) -> Result<RegistryAuth, String> {
+    match credentials(source, host) {
+        (Credentials::Unusable { reason }, _) => Err(format!(
+            "the sign-in for {host} cannot be used, so the registry was not asked: {reason}"
+        )),
+        (_, auth) => Ok(auth.unwrap_or(RegistryAuth::Anonymous)),
+    }
+}
+
+/// Whether a sign-in was found for the registry of `reference`, and where,
+/// for what a registry's refusal says. It shows no credential.
+pub fn sign_in_found(source: &CredentialSource, reference: &str) -> Option<String> {
+    let reference: Reference = reference.parse().ok()?;
+    let host = reference.resolve_registry();
+    let place = match source {
+        CredentialSource::None => None,
+        CredentialSource::DockerConfig => default_config(),
+        CredentialSource::File(path)
+        | CredentialSource::FileWhenThere(path)
+        | CredentialSource::Registry { path, .. } => Some(path.clone()),
+    };
+    let place = place.map_or_else(String::new, |path| format!(" in {}", path.display()));
+    Some(match credentials(source, host).0 {
+        Credentials::UsernameAndPassword | Credentials::IdentityToken => {
+            format!("a sign-in for {host} was found{place} and used")
+        }
+        Credentials::None => {
+            format!("no sign-in for {host} was found{place}, so it was asked without one")
+        }
+        Credentials::Unusable { reason } => {
+            format!("the sign-in for {host} cannot be used: {reason}")
+        }
+    })
 }
 
 async fn pull(client: &Client, reference: &Reference, auth: &RegistryAuth) -> Access {

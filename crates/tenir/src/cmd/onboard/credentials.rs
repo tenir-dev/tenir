@@ -12,8 +12,9 @@
 //! From them onboarding writes, beside the state and readable by the person
 //! alone, a Docker configuration for the registry alone of each kind: the
 //! push one for the sample's push and the keeper's Jobs, the read one for
-//! preflight, the gate on GitHub's runners and the keeper. Without a read
-//! file the push file serves for reading too.
+//! preflight and the keeper, and for the gate's workflow, which pulls
+//! Tenir's own image with it. Without a read file the push file serves for
+//! reading on the cluster, and never goes to GitHub.
 
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -205,11 +206,11 @@ fn write(dir: &Path, json: &str) -> anyhow::Result<()> {
     std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
 }
 
-/// The line onboarding says when the push file serves for reading: who
-/// can read the record's secret then holds the push credentials.
-pub fn push_serves_to_read(registry: &str) -> String {
+/// The line onboarding says when no read file is given: the push file's
+/// credentials never go to GitHub.
+pub fn no_sign_in_on_github(registry: &str) -> String {
     format!(
-        "No --registry-read-auth: the gate reads {registry} with the push credentials of --registry-auth, so whoever can change the record's workflow can push to {registry}; give read-only credentials with --registry-read-auth to keep that from them."
+        "No --registry-read-auth: GitHub gets no sign-in for {registry}, since push credentials never go there. The gate needs one only to pull Tenir's own image, when that image is in a private registry; then give read-only credentials with --registry-read-auth."
     )
 }
 

@@ -36,6 +36,7 @@ The keeper never holds the `tenir-verify` key, so a keeper that is wrong or take
 | `TENIR_VERIFY_CLIENT_ID` | Repository variable | `acme/record` | The gate's workflow, to sign in as the `tenir-verify` app |
 | `TENIR_IMAGE_REPOSITORY` | Repository variable, optional | `acme/record` | The gate's workflow, which pulls Tenir's image from it instead of `ghcr.io/tenir-dev/tenir`: see [Actions](#6-actions) |
 | `TENIR_VERIFY_PRIVATE_KEY` | Secret of the environment `tenir-verify` | `acme/record` | The gate's workflow, which runs only from the default branch |
+| `TENIR_REGISTRY_AUTH` | Secret of the environment `tenir-verify`, optional | `acme/record` | The gate's workflow, to pull Tenir's own image and nothing else: see [What GitHub reads](#what-github-reads) |
 | `tenir-github-app`: `app-id`, `installation-id`, `private-key.pem`, `verify-app-id` | Kubernetes Secret | Namespace `tenir-system` on the cluster | The keeper. `verify-app-id` is the `tenir-verify` app's ID: the keeper counts a `tenir/verify` check only when that app posted it. |
 | `tenir-record-repository`: `githubAppID`, `githubAppInstallationID`, `githubAppPrivateKey` | Kubernetes Secret | Namespace `argocd` on the cluster | Argo CD, to read the record |
 | The `tenir` app's Client ID | Environment variable `TENIR_GITHUB_CLIENT_ID` | The machine of each person who uses the CLI | `tenir login`. It is not secret. |
@@ -167,6 +168,12 @@ gh variable set TENIR_IMAGE_REPOSITORY --repo "$REPO" --body "ghcr.io/acme/tenir
 Whoever may set the repository's variables chooses the image that judges every pull request, as whoever administers the repository chooses its ruleset.
 
 If the image is in a private package, give the record repository read access to it: in the package's settings, choose **Add Repository** under **Manage Actions access**, pick the record repository and give it the role **Read**.
+
+### What GitHub reads
+
+The workflow reads the record, and pulls one image: Tenir's own. It runs `tenir verify --images-by-keeper`, which reads no registry. The keeper checks the workloads' images in the cluster, on every commit of the default branch, before Argo CD may apply it: see [Who checks the images](../security-model.md#who-checks-the-images).
+
+Set the secret `TENIR_REGISTRY_AUTH` only if Tenir's image is private and the workflow's own token cannot read it. It is a Docker configuration whose `auths` hold read-only credentials. Never put credentials that can push in it. The workflow uses it for `docker pull` alone, and never gives it to the container that judges the pull request.
 
 ## 7. The ruleset
 
