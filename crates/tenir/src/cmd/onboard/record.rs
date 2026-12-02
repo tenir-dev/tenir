@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use base64::Engine as _;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -28,6 +29,10 @@ use crate::cmd::preflight;
 /// The quickstart's share for the first team, and for a draft.
 const TEAM_SHARE: &str = "{ cpu: \"1\", memory: 1Gi, atOnce: 1 }";
 const DRAFT_SHARE: &str = "{ cpu: 500m, memory: 512Mi, atOnce: 1, expiresAfter: 72h }";
+
+/// Why a repository that holds anything else is refused.
+pub const NO_OTHER_FILES: &str =
+    "onboarding writes a new record, never into a repository that holds other files";
 
 /// What the step made, kept in the state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +65,9 @@ pub struct Inputs<'a> {
     pub image_credential_provider: Option<&'a ImageCredentialProvider>,
     /// The folder beside the state where the step keeps preflight's report.
     pub keep: &'a Path,
+    /// Keeps in the state, at once, the repository the step just made, so
+    /// that a run stopped before the first commit resumes.
+    pub made: &'a (dyn Fn(&Made) -> anyhow::Result<()> + Sync),
     pub say: &'a dyn Fn(&str),
 }
 
@@ -134,6 +142,55 @@ pub fn files(
     Ok(files)
 }
 
+/// What a new record says of itself on GitHub, and in GitHub's README.
+fn description(cluster: &str) -> String {
+    format!("The record of the cluster {cluster}, kept by Tenir")
+}
+
+/// Whether `branch` of `full` is as GitHub made the record for Tenir: one
+/// commit, which holds GitHub's README alone, with nothing in it but the
+/// repository's name and Tenir's description. Tenir's own files come in one
+/// commit, so before it there is nothing else of Tenir's.
+pub async fn holds_only_the_initial_commit(
+    github: &GitHub,
+    full: &str,
+    branch: &str,
+    cluster: &str,
+) -> anyhow::Result<bool> {
+    let get = |path: String| async move { github.expect(Method::GET, &path, None, &[200]).await };
+    let commits = get(format!("/repos/{full}/commits?sha={branch}&per_page=2")).await?;
+    let [commit] = commits.as_array().map(Vec::as_slice).unwrap_or_default() else {
+        return Ok(false);
+    };
+    let sha = commit["sha"].as_str().context("the commit has no sha")?;
+    let tree = get(format!("/repos/{full}/git/trees/{sha}")).await?;
+    let [entry] = tree["tree"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        return Ok(false);
+    };
+    if entry["path"] != "README.md" || entry["type"] != "blob" {
+        return Ok(false);
+    }
+    let readme = get(format!("/repos/{full}/contents/README.md?ref={sha}")).await?;
+    let content: String = readme["content"]
+        .as_str()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    let readme = base64::engine::general_purpose::STANDARD
+        .decode(content)
+        .with_context(|| format!("reading {full}'s README.md"))?;
+    let title = format!("# {}", full.rsplit('/').next().unwrap_or(full));
+    Ok(String::from_utf8_lossy(&readme)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .eq([title, description(cluster)]))
+}
+
 /// The repository, made or found, with its first commit. `slot` holds what
 /// is made from the moment the repository is there.
 pub async fn make(
@@ -152,6 +209,7 @@ pub async fn make(
     // The repository: there from a run before, or made now.
     let charter_path = format!("charter/{}.yaml", inputs.cluster);
     let answer = github.get(&format!("/repos/{full}")).await?;
+    let there = answer.status == 200;
     let repository = match answer.status {
         200 if slot.as_ref().is_some_and(|m| m.repository == full) => answer.body,
         // A record of this cluster that a state which was lost made.
@@ -182,7 +240,7 @@ pub async fn make(
                         "name": inputs.repository,
                         "private": true,
                         "auto_init": true,
-                        "description": format!("The record of the cluster {}, kept by Tenir", inputs.cluster),
+                        "description": description(inputs.cluster),
                     })),
                     &[201],
                 )
@@ -200,11 +258,15 @@ pub async fn make(
         .as_str()
         .unwrap_or("main")
         .to_owned();
-    *slot = Some(Made {
+    let made = Made {
         repository: full.clone(),
         default_branch: branch.clone(),
         commit: slot.as_ref().and_then(|m| m.commit.clone()),
-    });
+    };
+    *slot = Some(made.clone());
+    if !there {
+        (inputs.made)(&made)?;
+    }
 
     // The branch's head: the commit GitHub made the repository with.
     let mut head = None;
@@ -234,6 +296,16 @@ pub async fn make(
             "{full} holds the charter of {} already",
             inputs.cluster
         ));
+    }
+
+    // The first commit replaces what is there, so never a person's files.
+    // One pushed after `head` was read makes the commit below no
+    // fast-forward, which GitHub refuses.
+    if there && !holds_only_the_initial_commit(github, &full, &branch, inputs.cluster).await? {
+        anyhow::bail!(
+            "{full} is there and holds no charter of {}: choose another name with --repository: {NO_OTHER_FILES}",
+            inputs.cluster
+        );
     }
 
     // Preflight's report on the cluster, kept beside the state.

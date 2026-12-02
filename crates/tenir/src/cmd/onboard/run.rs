@@ -475,6 +475,12 @@ impl Release<'_> {
         let github = super::gh::GitHub::from_gh(&self.env.api).await?;
         let keep = self.env.store.keys(&chosen.cluster);
         let credentials = self.credentials(state, &registry)?.read_source();
+        let before = state.clone();
+        let made = |made: &super::record::Made| {
+            let mut state = before.clone();
+            state.record = Some(made.clone());
+            self.env.store.save(&state).map(drop)
+        };
         let inputs = super::record::Inputs {
             owner: &owner,
             repository: &chosen.repository,
@@ -487,6 +493,7 @@ impl Release<'_> {
             snapshot: snapshot.as_ref(),
             image_credential_provider: provider.as_ref(),
             keep: &keep,
+            made: &made,
             say: self.env.say,
         };
         match super::record::make(&github, &inputs, &mut state.record).await {
