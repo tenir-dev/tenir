@@ -117,12 +117,14 @@ pub struct Keeper {
     #[arg(long, env = "TENIR_RELEASES")]
     pub releases: Option<String>,
     /// A Docker configuration file whose credential lists that repository's
-    /// tags, when it is private.
+    /// tags, when it is private. Without it, the registry's pull
+    /// credentials, where they have an entry for that repository's registry.
     #[arg(long, env = "TENIR_RELEASES_AUTH")]
     pub releases_auth: Option<PathBuf>,
     /// A Docker configuration file with the pull credentials of the
     /// charter's registry, read as a file alone: the keeper reads the
-    /// placements' wraps and the declared images with it. The `tenir`
+    /// placements' wraps, the declared images and, when its own image comes
+    /// from that registry, the releases' tags with it. The `tenir`
     /// pack mounts it from the Secret tenir-registry-read, which `tenir
     /// onboard` writes from the person's read credentials. Without it, or
     /// while the Secret is missing, the releases' credential, or none.
@@ -139,6 +141,32 @@ fn registry_read(args: &Keeper) -> tenir_oci::registry::CredentialSource {
         (Some(file), _) if file.exists() => CredentialSource::File(file.clone()),
         (_, Some(file)) => CredentialSource::File(file.clone()),
         _ => CredentialSource::DockerConfig,
+    }
+}
+
+/// Where the keeper finds newer releases of Tenir, and what it lists them
+/// with: the releases' own credential when one is given, else the registry's
+/// pull credentials. Their file counts for the registries it has an entry
+/// for and no other, so a repository elsewhere is read as anyone. It is read
+/// on each listing, so a Secret that comes or changes later counts too.
+fn releases(args: &Keeper, keeper_image: &str) -> tenir_keeper::self_update::RegistryReleases {
+    use tenir_oci::registry::CredentialSource;
+    let repository = args
+        .releases
+        .clone()
+        .unwrap_or_else(|| tenir_keeper::self_update::repository_of(keeper_image));
+    let via = args
+        .registry_endpoint
+        .iter()
+        .find(|e| repository.starts_with(&format!("{}/", e.registry)))
+        .map(|e| e.host.clone());
+    tenir_keeper::self_update::RegistryReleases {
+        repository,
+        source: match args.releases_auth.as_ref().or(args.registry_auth.as_ref()) {
+            Some(file) => CredentialSource::File(file.clone()),
+            None => CredentialSource::None,
+        },
+        via,
     }
 }
 
@@ -311,24 +339,10 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         )));
         keeper.app.namespace = args.argocd_namespace.clone();
         keeper.apps.namespace = args.argocd_namespace.clone();
-        let releases = args.releases.clone().unwrap_or_else(|| {
-            tenir_keeper::self_update::repository_of(&keeper.inputs.keeper_image)
-        });
-        let via = args
-            .registry_endpoint
-            .iter()
-            .find(|e| releases.starts_with(&format!("{}/", e.registry)))
-            .map(|e| e.host.clone());
-        keeper.releases = Some(std::sync::Arc::new(
-            tenir_keeper::self_update::RegistryReleases {
-                repository: releases,
-                source: match &args.releases_auth {
-                    Some(file) => tenir_oci::registry::CredentialSource::File(file.clone()),
-                    None => tenir_oci::registry::CredentialSource::None,
-                },
-                via,
-            },
-        ));
+        keeper.releases = Some(std::sync::Arc::new(releases(
+            args,
+            &keeper.inputs.keeper_image,
+        )));
         let runs: std::sync::Arc<dyn tenir_keeper::runs::Runs> =
             std::sync::Arc::new(tenir_keeper::runs::ClusterRuns {
                 reader: reader.clone(),
@@ -456,6 +470,145 @@ fn github_config_for_reading(github: &GitHub) -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REGISTRY: &str = "registry.invalid:5001";
+    const IMAGE: &str = "registry.invalid:5001/acme/tenir:0.7.0@sha256:aa";
+    /// `reader:read-pass-word`, as a Docker configuration holds it.
+    const PAIR: &str = "cmVhZGVyOnJlYWQtcGFzcy13b3Jk";
+
+    /// A registry that serves the releases behind a sign-in, as Google
+    /// Artifact Registry does: a challenge, a token for the read pair, and
+    /// the tags for that token.
+    async fn registry() -> wiremock::MockServer {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .and(header("authorization", format!("Basic {PAIR}").as_str()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "token": "given-for-the-pair" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/token"))
+            .respond_with(ResponseTemplate::new(401))
+            .with_priority(8)
+            .mount(&server)
+            .await;
+        let signed = || Mock::given(header("authorization", "Bearer given-for-the-pair"));
+        signed()
+            .and(path("/v2/acme/tenir/tags/list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "name": "acme/tenir", "tags": ["0.7.1", "latest"] }),
+            ))
+            .mount(&server)
+            .await;
+        signed()
+            .and(path("/v2/acme/tenir/manifests/0.7.1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("docker-content-digest", "sha256:bb")
+                    .set_body_string("{}"),
+            )
+            .mount(&server)
+            .await;
+        let challenge = format!(
+            "Bearer realm=\"{}/token\",service=\"registry.invalid\"",
+            server.uri()
+        );
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(401).insert_header("www-authenticate", challenge.as_str()),
+            )
+            .with_priority(9)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[derive(clap::Parser)]
+    struct Parsed {
+        #[command(flatten)]
+        keeper: Keeper,
+    }
+
+    /// The releases that a keeper with `args` lists, the registry reached at
+    /// `server`.
+    async fn listed(
+        server: &wiremock::MockServer,
+        args: &[&str],
+    ) -> Result<Vec<tenir_keeper::self_update::Release>, String> {
+        use clap::Parser as _;
+        use tenir_keeper::self_update::Releases as _;
+        let endpoint = format!("{REGISTRY}={}", server.uri());
+        let mut all = vec!["keeper", "--registry-endpoint", endpoint.as_str()];
+        all.extend(args);
+        let parsed = Parsed::try_parse_from(all).expect("the arguments");
+        releases(&parsed.keeper, IMAGE).list().await
+    }
+
+    fn config(dir: &tempfile::TempDir, name: &str, host: &str, pair: &str) -> String {
+        let file = dir.path().join(name);
+        let body = serde_json::json!({ "auths": { host: { "auth": pair } } });
+        std::fs::write(&file, body.to_string()).unwrap();
+        file.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn releases_in_the_private_registry_are_read_with_its_pull_credentials() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = registry().await;
+        let read = config(&dir, "read.json", REGISTRY, PAIR);
+        let found = listed(&server, &["--registry-auth", &read])
+            .await
+            .expect("the releases are read");
+        assert_eq!(
+            found,
+            [tenir_keeper::self_update::Release {
+                version: "0.7.1".into(),
+                image: "registry.invalid:5001/acme/tenir:0.7.1@sha256:bb".into(),
+            }]
+        );
+        let asked = server.received_requests().await.unwrap();
+        let lists = asked
+            .iter()
+            .filter(|r| {
+                r.url.path().ends_with("/tags/list") && r.headers.contains_key("authorization")
+            })
+            .count();
+        assert_eq!(lists, 1, "the tags are listed once");
+
+        // The releases' own credential comes first.
+        let other = config(&dir, "other.json", REGISTRY, "b3RoZXI6b3RoZXI=");
+        let refused = listed(
+            &server,
+            &["--registry-auth", &other, "--releases-auth", &read],
+        )
+        .await;
+        assert!(refused.is_ok(), "{refused:?}");
+
+        // Without credentials, with another registry's, or while the Secret
+        // is missing, the repository is read as anyone.
+        let elsewhere = config(&dir, "elsewhere.json", "ghcr.io", PAIR);
+        for args in [
+            &[][..],
+            &["--registry-auth", &elsewhere],
+            &["--registry-auth", "/nowhere/.dockerconfigjson"],
+        ] {
+            let why = listed(&server, args).await.expect_err("it is private");
+            assert!(why.contains("tags"), "{why}");
+            assert!(!why.contains(PAIR) && !why.contains("read-pass"), "{why}");
+        }
+        for request in &server.received_requests().await.unwrap() {
+            assert!(
+                request.url.path() == "/token" || !format!("{:?}", request.headers).contains(PAIR),
+                "{request:?}"
+            );
+        }
+    }
 
     #[test]
     fn reads_owner_and_name_from_the_url() {

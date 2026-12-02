@@ -42,6 +42,7 @@ Agent Substrate keeps sandbox snapshots in an S3-compatible bucket you name, on 
 
 ### Fixed
 
+- The keeper lists Tenir's releases in a private registry of yours with that registry's pull credentials, the Secret `tenir-registry-read`, unless `--releases-auth` gives others. It listed them as anyone, so the registry refused it and the keeper never saw a newer release.
 - `tenir onboard`'s step `sample` builds the sample agent for the architecture of the cluster's nodes, which it reads from the cluster, with `docker build --pull --platform linux/<architecture>`. It was built for the machine's own, so a sample built on an arm64 Mac could not run on amd64 nodes. Nodes of several architectures, or that report none, are refused, with what to do, before anything is built.
 - The sample agents' build files no longer need BuildKit: they say `COPY agent`, which keeps the file's mode, in place of `COPY --chmod`, which a Docker without buildx refuses.
 - `tenir onboard` resumes when it stopped between creating the record repository and its first commit there. The state names the repository as soon as it is made, and a run again goes on when the repository holds only GitHub's initial commit; one that holds any other file is refused as before.
