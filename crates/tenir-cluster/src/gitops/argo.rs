@@ -9,7 +9,7 @@ use kube::core::GroupVersionKind;
 use kube::{Api, Client};
 use serde_json::{Value, json};
 
-use super::{AppRef, Applied, GitOpsEngine, ObjectRef, ObjectsApplied, Target};
+use super::{AppRef, Applied, GitOpsEngine, ObjectRef, ObjectsApplied, Target, is_commit};
 use crate::{Error, Reader, Writer};
 
 /// The field the keeper pins, which the application `tenir-system` leaves
@@ -75,8 +75,21 @@ pub fn target_of(application: &Value, apps: &[Value]) -> Target {
             .as_str()
             .unwrap_or_default()
             .to_owned(),
-        synced: application["status"]["sync"]["revision"]
-            .as_str()
+        // While Argo CD cannot read the application's path, as before the
+        // first build puts it on main, its status repeats the revision it
+        // follows, a branch, in place of the commit. The last one it
+        // applied, if any, is then in its history.
+        synced: std::iter::once(&application["status"]["sync"]["revision"])
+            .chain(
+                application["status"]["history"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .map(|applied| &applied["revision"]),
+            )
+            .filter_map(Value::as_str)
+            .find(|r| is_commit(r))
             .map(str::to_owned),
         keeps_a_pin: apps.iter().any(ignores),
     }
@@ -505,6 +518,28 @@ mod tests {
         assert_eq!(target.revision, REVISION);
         assert_eq!(target.synced.as_deref(), Some(REVISION));
         assert!(target.keeps_a_pin);
+        // Before the first build the record holds nothing at the
+        // application's path: Argo CD's status then names the branch.
+        let mut unbuilt = apps.clone();
+        unbuilt["status"] = json!({
+            "sync": { "revision": "main", "status": "Unknown" },
+            "conditions": [{ "type": "ComparisonError" }]
+        });
+        assert_eq!(
+            target_of(&unbuilt, std::slice::from_ref(&system)).synced,
+            None
+        );
+        // With one applied before, that is what the cluster runs.
+        unbuilt["status"]["history"] = json!([
+            { "id": 0, "revision": "0000000000000000000000000000000000000000" },
+            { "id": 1, "revision": REVISION }
+        ]);
+        assert_eq!(
+            target_of(&unbuilt, std::slice::from_ref(&system))
+                .synced
+                .as_deref(),
+            Some(REVISION)
+        );
         // Without respecting it at sync, Argo CD would put the record's back.
         let mut ignored_only = system.clone();
         ignored_only["spec"]["syncPolicy"]["syncOptions"] = json!(["ApplyOutOfSyncOnly=true"]);

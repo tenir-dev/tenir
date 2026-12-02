@@ -82,6 +82,15 @@ pub enum Status {
         applied: String,
         why: String,
     },
+    /// The Git host does not say yet who brought a commit onto main, so the
+    /// gate has no verdict on it: the keeper asks again on the next tick,
+    /// and the GitOps engine stays on the last commit that passed.
+    Unnamed {
+        /// The first commit since `applied` that nobody is named for.
+        revision: String,
+        /// The commit the cluster stays on.
+        applied: String,
+    },
     /// The cluster runs something Tenir may not take over; Tenir stops.
     Foreign {
         component: String,

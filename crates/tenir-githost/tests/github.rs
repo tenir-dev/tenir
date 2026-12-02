@@ -1592,3 +1592,137 @@ async fn a_request_past_the_rate_limit_waits_for_the_reset() {
         .count();
     assert_eq!(made, 2, "made once more after the wait");
 }
+
+/// A pull request of alice's, merged into main by bob, as GitHub lists it.
+fn merged_pull() -> serde_json::Value {
+    json!({
+        "number": 30, "state": "closed", "merged_at": "2026-12-02T13:23:43Z",
+        "merge_commit_sha": "cfdac0b", "user": { "login": "alice" },
+        "head": { "sha": "681e5db", "ref": "declare/growth/echo", "repo": { "id": 1 } },
+        "base": { "ref": "main", "repo": { "id": 1 } },
+    })
+}
+
+/// What GitHub answers of who brought `cfdac0b`: the pull requests it ties
+/// the commit to, those closed last, and main's pushes. Its activity has the
+/// merge's own entry, which names bob, who merged it.
+async fn brought(
+    server: &MockServer,
+    tied: serde_json::Value,
+    closed: serde_json::Value,
+    pushes: serde_json::Value,
+) {
+    let answers = [
+        (format!("{REPO}/commits/cfdac0b/pulls"), None, tied),
+        (
+            format!("{REPO}/pulls"),
+            Some([("state", "closed"), ("base", "main")]),
+            closed,
+        ),
+        (
+            format!("{REPO}/pulls/30/reviews"),
+            None,
+            json!([
+                { "user": { "login": "early" }, "state": "APPROVED", "commit_id": "0000000" },
+                { "user": { "login": "avery" }, "state": "APPROVED", "commit_id": "681e5db" },
+            ]),
+        ),
+        (
+            format!("{REPO}/activity"),
+            Some([("ref", "refs/heads/main"), ("activity_type", "push")]),
+            pushes,
+        ),
+        (
+            format!("{REPO}/activity"),
+            Some([
+                ("ref", "refs/heads/declare/growth/echo"),
+                ("direction", "desc"),
+            ]),
+            json!([
+                { "activity_type": "push", "after": "681e5db", "timestamp": "2026-12-02T13:23:07Z", "actor": { "login": "alice" } },
+                { "activity_type": "branch_creation", "after": "1111111", "timestamp": "2026-12-02T13:22:32Z", "actor": { "login": "alice" } },
+            ]),
+        ),
+    ];
+    for (route, query, body) in answers {
+        let mut mock = Mock::given(method("GET")).and(path(route));
+        for (key, value) in query.into_iter().flatten() {
+            mock = mock.and(query_param(key, value));
+        }
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+    // Main's activity of every kind, for whoever asks for it whole.
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/activity")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "activity_type": "pr_merge", "before": "65f771d", "after": "cfdac0b",
+              "timestamp": "2026-12-02T13:23:43Z", "actor": { "login": "bob" } },
+        ])))
+        .with_priority(9)
+        .mount(server)
+        .await;
+}
+
+async fn asked(
+    tied: serde_json::Value,
+    closed: serde_json::Value,
+    pushes: serde_json::Value,
+) -> Option<tenir_githost::Brought> {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    brought(&server, tied, closed, pushes).await;
+    host.brought(&Revision("cfdac0b".into())).await.unwrap()
+}
+
+/// GitHub ties a commit to its pull request only some time after the merge:
+/// until then the pull requests closed last hold it, with the same answer.
+#[tokio::test]
+async fn a_merge_is_found_before_github_ties_it_to_its_pull_request() {
+    let tied = asked(json!([merged_pull()]), json!([]), json!([])).await;
+    let found = tied.clone().expect("who brought it");
+    assert_eq!(found.actor, "alice", "its author, not who merged it");
+    assert_eq!(found.pushers, Some(vec!["alice".to_owned()]));
+    assert_eq!(found.approvals, ["avery"], "of the head alone");
+    assert_eq!(found.change, Some(30));
+    assert!(found.is_complete());
+
+    // Closed without a merge, or merged as another commit: not this one's.
+    let mut unmerged = merged_pull();
+    unmerged["merged_at"] = json!(null);
+    let mut other = merged_pull();
+    other["merge_commit_sha"] = json!("fffffff");
+    other["user"]["login"] = json!("mallory");
+    let late = asked(
+        json!([]),
+        json!([unmerged, other, merged_pull()]),
+        json!([]),
+    )
+    .await;
+    assert_eq!(late, tied);
+}
+
+/// A merge whose pull request GitHub does not show yet is nobody's: who
+/// merged it, which the activity says, is nobody the gate judges by.
+#[tokio::test]
+async fn a_merge_without_its_pull_request_yet_names_nobody() {
+    assert_eq!(asked(json!([]), json!([]), json!([])).await, None);
+}
+
+#[tokio::test]
+async fn a_push_to_main_is_its_pusher_s() {
+    let pushes = json!([
+        { "activity_type": "push", "before": "65f771d", "after": "cfdac0b",
+          "timestamp": "2026-12-02T13:23:43Z", "actor": { "login": "mallory" } },
+    ]);
+    let found = asked(json!([]), json!([]), pushes)
+        .await
+        .expect("who pushed it");
+    assert_eq!(found.actor, "mallory");
+    assert_eq!(found.change, None);
+    assert!(found.approvals.is_empty());
+    assert!(found.is_complete());
+}

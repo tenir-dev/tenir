@@ -6,6 +6,7 @@
 //! and approvals that the test gives. The gate judges each time a pull
 //! request is read, or, as GitHub's workflow does, only when it runs.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -86,6 +87,9 @@ pub struct LocalHost {
     lock: Mutex<()>,
     /// Whether the gate judges only when it runs, as GitHub's does.
     on_runs: bool,
+    /// What the host says of who brought a commit, in place of what it
+    /// knows.
+    said: Mutex<BTreeMap<String, Option<Brought>>>,
 }
 
 /// A pull request as the gate sees it now.
@@ -143,6 +147,7 @@ impl LocalHost {
             gate,
             lock: Mutex::new(()),
             on_runs: false,
+            said: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -161,6 +166,21 @@ impl LocalHost {
     pub fn gate_runs(&self, change: &ChangeRef) -> Result<Vec<Revision>, Error> {
         let _held = self.lock.lock().expect("the lock");
         Ok(self.load(change.number)?.gate_runs)
+    }
+
+    /// From now on, says `brought` of who brought `revision`, in place of
+    /// what it knows: `None` as GitHub does of a merge it has not tied to
+    /// its pull request yet, and a login for a push it names.
+    pub fn say_brought(&self, revision: &str, brought: Option<Brought>) {
+        self.said
+            .lock()
+            .expect("what is said")
+            .insert(revision.to_owned(), brought);
+    }
+
+    /// Says again what it knows of who brought `revision`.
+    pub fn say_what_it_knows(&self, revision: &str) {
+        self.said.lock().expect("what is said").remove(revision);
     }
 
     /// Where clients, such as the GitOps engine, clone the record from.
@@ -544,6 +564,9 @@ impl GitHost for LocalHost {
     /// The pull request merged as `revision`. A commit pushed straight to
     /// main has none, and this host cannot say who pushed it.
     async fn brought(&self, revision: &Revision) -> Result<Option<Brought>, Error> {
+        if let Some(said) = self.said.lock().expect("what is said").get(&revision.0) {
+            return Ok(said.clone());
+        }
         let _held = self.lock.lock().expect("the lock");
         for number in self.numbers()? {
             let pull = self.load(number)?;
