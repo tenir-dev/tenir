@@ -40,6 +40,10 @@ Agent Substrate keeps sandbox snapshots in an S3-compatible bucket you name, on 
 - The kind profile. `tenir install --kind-cluster`, `tenir keeper --kind-cluster` and `TENIR_KIND_CLUSTER`, the `kindCluster` parameter of the `agent-substrate` and `tenir` packs, the installer's kind settings, its `KIND_CLUSTER_NAME` and the kind context its entrypoint wrote, and the RustFS image the pack pinned. A kind cluster is a context like any other: it gets the same manifests as every cluster, with the bucket the charter names, and the installer image skips its GCS transfer account for an `s3://` location. The end-to-end suite brings its own S3 store, `tenir-any-s3`, as a person brings a bucket.
 - Agent Substrate's GCS-only parameters `snapshotLocation` and `snapshotTransferAccount`.
 
+### Fixed
+
+- `tenir onboard` resumes when it stopped between creating the record repository and its first commit there. The state names the repository as soon as it is made, and a run again goes on when the repository holds only GitHub's initial commit; one that holds any other file is refused as before.
+
 ## [0.7.0] - 2026-12-01
 
 A record from 0.6.2 reads as before, and a cluster with a platform goes on as it did. The first build of an empty cluster is now one pull request, and while it is under way `platform.yaml` holds `build`, which a release before this one cannot read: its gate fails such a pull request closed. So bring the gate's workflow to 0.7.0 before a keeper of 0.7.0 builds an empty cluster, and let a build under way end before going back to 0.6, as [upgrading](docs/guides/upgrading.md#a-first-build-is-one-pull-request) says. A change under way at the upgrade goes on step by step. A script that read `tenir`'s exit status 2 as a refused command line reads 64 now.

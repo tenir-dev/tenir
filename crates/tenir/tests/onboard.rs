@@ -1421,6 +1421,176 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
     );
 }
 
+/// The record repository as a run that stopped left it on GitHub: its files
+/// on `main`, in so many commits, and no charter.
+async fn record_begun(github: &MockServer, files: &[&str], commits: usize, readme: &str) {
+    use base64::Engine as _;
+    let repo = "/repos/alice/tenir-record";
+    let tree: Vec<Value> = files
+        .iter()
+        .map(|path| json!({ "path": path, "type": "blob" }))
+        .collect();
+    let commits: Vec<Value> = (0..commits)
+        .map(|i| json!({ "sha": format!("init{i}") }))
+        .collect();
+    let readme = base64::engine::general_purpose::STANDARD.encode(readme);
+    for (at, body) in [
+        (
+            repo.to_owned(),
+            json!({ "private": true, "default_branch": "main", "permissions": { "admin": true } }),
+        ),
+        (format!("{repo}/commits"), json!(commits)),
+        (format!("{repo}/git/trees/init0"), json!({ "tree": tree })),
+        (
+            format!("{repo}/contents/README.md"),
+            json!({ "content": readme }),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(github)
+            .await;
+    }
+}
+
+/// GitHub's README of the record it makes for Tenir.
+const INITIAL_README: &str = "# tenir-record\nThe record of the cluster tenir, kept by Tenir";
+
+/// The state before the step `record`, with the record a run before made.
+fn begin_the_record(host: &Host, port: u16, record: Option<Value>) {
+    let mut state = state_after_the_record();
+    state["chosen"]["registry"] = json!(format!("localhost:{port}/tenir"));
+    state["done"]
+        .as_object_mut()
+        .expect("done")
+        .remove("record");
+    state["record"] = record.unwrap_or_default();
+    std::fs::create_dir_all(host.machine.path("tenir/onboard")).expect("onboard");
+    std::fs::write(
+        host.machine.path("tenir/onboard/tenir.json"),
+        state.to_string(),
+    )
+    .expect("state");
+}
+
+#[tokio::test]
+async fn a_run_stopped_before_the_record_s_first_commit_resumes() {
+    let github = github_taking_the_record().await;
+    let cluster = cluster_stand_in().await;
+    let registry = registry().await;
+    let host = Host::new(&cluster);
+    begin_the_record(&host, registry.address().port(), None);
+    // The first run makes the repository, and fails at its first file. The
+    // state on the disk names the repository by then.
+    let file = host.machine.path("tenir/onboard/tenir.json");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let kept = seen.clone();
+    Mock::given(method("POST"))
+        .and(path("/repos/alice/tenir-record/git/blobs"))
+        .respond_with(move |_: &wiremock::Request| {
+            *kept.lock().expect("lock") = std::fs::read_to_string(&file).expect("the state");
+            ResponseTemplate::new(502)
+        })
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&github)
+        .await;
+    let api = github.uri();
+    let args = [
+        "onboard", "--json", "--yes", "--until", "record", "--api", &api,
+    ];
+    let output = host.tenir(&args);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    let made = json!({ "repository": "alice/tenir-record", "defaultBranch": "main" });
+    let seen: Value = serde_json::from_str(&seen.lock().expect("lock")).expect("JSON");
+    assert_eq!(seen["record"], made);
+    assert_eq!(host.state()["record"], made);
+
+    record_begun(&github, &["README.md"], 1, INITIAL_README).await;
+    let output = host.tenir(&args);
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    assert_eq!(ids(&parsed(&output)["done"]), ["record"]);
+    let requests = github.received_requests().await.expect("recorded");
+    assert_eq!(bodies(&requests, "POST", "/user/repos").len(), 1);
+    assert_eq!(
+        bodies(&requests, "POST", "/repos/alice/tenir-record/git/commits"),
+        [json!({ "message": "The charter of tenir", "tree": "tree1", "parents": ["init0"] })]
+    );
+    assert_eq!(host.state()["record"]["commit"], "c0ffee0c0ffee0c0ffee");
+}
+
+#[tokio::test]
+async fn a_repository_with_anything_but_tenir_s_beginning_is_refused_and_left() {
+    let made = |name: &str| {
+        Some(json!({ "repository": format!("alice/{name}"), "defaultBranch": "main" }))
+    };
+    let written =
+        json!({ "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee" });
+    let edited = format!("{INITIAL_README}\nMy own notes");
+    for (what, record, files, commits, readme) in [
+        ("no state", None, &["README.md"][..], 1, INITIAL_README),
+        (
+            "another repository",
+            made("other"),
+            &["README.md"],
+            1,
+            INITIAL_README,
+        ),
+        (
+            "written before",
+            Some(written),
+            &["README.md"],
+            1,
+            INITIAL_README,
+        ),
+        (
+            "a file more",
+            made("tenir-record"),
+            &["README.md", "notes.txt"],
+            1,
+            INITIAL_README,
+        ),
+        (
+            "a commit more",
+            made("tenir-record"),
+            &["README.md"],
+            2,
+            INITIAL_README,
+        ),
+        (
+            "another README",
+            made("tenir-record"),
+            &["README.md"],
+            1,
+            &edited,
+        ),
+    ] {
+        let github = github_taking_the_record().await;
+        let cluster = cluster_stand_in().await;
+        let registry = registry().await;
+        let host = Host::new(&cluster);
+        begin_the_record(&host, registry.address().port(), record);
+        record_begun(&github, files, commits, readme).await;
+        let output = host.tenir(&[
+            "onboard",
+            "--yes",
+            "--until",
+            "record",
+            "--api",
+            &github.uri(),
+        ]);
+        assert_eq!(output.status.code(), Some(2), "{what}: {}", both(&output));
+        for words in [
+            "alice/tenir-record is there and holds no charter of tenir.",
+            "choose another name with --repository: onboarding writes a new record, never into a repository that holds other files",
+        ] {
+            assert!(both(&output).contains(words), "{what}: {}", both(&output));
+        }
+        only_reads(&github, "GitHub").await;
+    }
+}
+
 /// A throwaway RSA key, as GitHub gives an app's: `openssl genrsa`, as the
 /// Git host's tests make theirs.
 fn test_key() -> String {

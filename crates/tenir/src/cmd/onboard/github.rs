@@ -41,6 +41,8 @@ pub struct Inputs<'a> {
     pub cluster: &'a str,
     /// Whether the state keeps the `tenir-verify` app's key, and Tenir's app's.
     pub apps_kept: (bool, bool),
+    /// The record repository the state says this onboarding made.
+    pub made: Option<&'a super::record::Made>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -329,7 +331,7 @@ pub async fn with_token(inputs: &Inputs<'_>, token: &str) -> (Vec<Finding>, Obse
     // The record repository, when it is there.
     let full = format!("{}/{}", owner.login, inputs.repository);
     let (record_finding, record, private_branch) =
-        record(&api, &full, inputs.cluster, &login).await;
+        record(&api, &full, inputs.cluster, &login, inputs.made).await;
 
     // Rulesets: read on the record when it is there, private; otherwise the owner's plan.
     let rulesets_finding = if let Some(branch) = &private_branch {
@@ -630,6 +632,7 @@ async fn record(
     full: &str,
     cluster: &str,
     login: &str,
+    made: Option<&super::record::Made>,
 ) -> (Finding, Record, Option<String>) {
     let id = "github.record";
     let mut record = Record {
@@ -731,14 +734,28 @@ async fn record(
         }
         Ok(a) if a.status == 404 => {
             record.charter = Some(false);
-            Finding::missing(
-                id,
-                Probe::Github,
-                format!("{full} is there and holds no charter of {cluster}."),
-                format!(
-                    "{other_name}: onboarding writes a new record, never into a repository that holds other files"
+            // This onboarding made it, and stopped before its first commit.
+            let begun = match made.filter(|m| m.repository == full && m.commit.is_none()) {
+                Some(_) => begun(api, full, branch.as_deref().unwrap_or("main"), cluster).await,
+                None => Ok(false),
+            };
+            match begun {
+                Ok(true) => Finding::made_by_a_step(
+                    id,
+                    Probe::Github,
+                    format!(
+                        "{full} is there, private, made by this onboarding and not written yet."
+                    ),
+                    "the step record writes its first commit",
                 ),
-            )
+                Ok(false) => Finding::missing(
+                    id,
+                    Probe::Github,
+                    format!("{full} is there and holds no charter of {cluster}."),
+                    format!("{other_name}: {}", super::record::NO_OTHER_FILES),
+                ),
+                Err(why) => Finding::unknown(id, Probe::Github, format!("{why:#}.")),
+            }
         }
         Ok(a) => Finding::unknown(
             id,
@@ -752,6 +769,12 @@ async fn record(
         Err(why) => Finding::unknown(id, Probe::Github, format!("{why}.")),
     };
     (finding, record, branch)
+}
+
+/// Whether the record holds only the commit GitHub made it with.
+async fn begun(api: &Api, full: &str, branch: &str, cluster: &str) -> anyhow::Result<bool> {
+    let github = super::gh::GitHub::new(&api.base, &api.token)?;
+    super::record::holds_only_the_initial_commit(&github, full, branch, cluster).await
 }
 
 fn apps_finding(owner: &Owner, apps: &[App]) -> Finding {
@@ -876,6 +899,7 @@ mod tests {
             repository: "tenir-record",
             cluster: "tenir",
             apps_kept: (false, false),
+            made: None,
         }
     }
 

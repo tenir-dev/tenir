@@ -723,6 +723,7 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         repository: &resolved.repository,
         cluster: &resolved.cluster,
         apps_kept,
+        made: resolved.state.as_ref().and_then(|s| s.record.as_ref()),
     };
     let cluster = cluster::Inputs {
         context: resolved.context.as_deref(),
