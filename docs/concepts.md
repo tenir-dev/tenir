@@ -210,7 +210,7 @@ This opens a pull request in your own name that adds a minimal `workload.yaml`. 
 
 ### Wrap
 
-Tenir's first answer to a declaration is to wrap its image. AX needs its runner inside every image it runs, so **wrapping** appends the runner to the owner's image as one extra layer, without a build, and pushes the result to the charter's registry under a new digest. It reads the image's configuration on the way: its entrypoint, command, user, architecture and labels. The gate later checks that a wrapped image is exactly the original plus that one layer.
+Tenir's first answer to a declaration is to wrap its image. AX needs its runner inside every image it runs, so **wrapping** appends the runner to the owner's image as one extra layer, without a build, and pushes the result to the charter's registry under a new digest. It reads the image's configuration on the way: its entrypoint, command, user, architecture and labels. The keeper later checks that a wrapped image is exactly the original plus that one layer, before Argo CD may apply it.
 
 ### Trial
 

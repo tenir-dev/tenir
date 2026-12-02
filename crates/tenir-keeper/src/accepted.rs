@@ -87,7 +87,7 @@ pub const ASK_AGAIN_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// How long what the keeper knows of a commit stands without being judged
 /// anew.
-const HELD_FOR: Duration = Duration::from_secs(5 * 60);
+pub const JUDGE_AGAIN_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// What the keeper makes of a commit on main.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +141,10 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
+/// How long a summary may be: an error about an image names three images
+/// by their digests before it says what is wrong.
+const SUMMARY: usize = 1000;
+
 /// The gate's report in one line: its first lines that say something.
 fn summary(why: &str) -> String {
     let mut line = why
@@ -150,8 +154,8 @@ fn summary(why: &str) -> String {
         .take(4)
         .collect::<Vec<_>>()
         .join("; ");
-    if line.len() > 400 {
-        let mut end = 400;
+    if line.len() > SUMMARY {
+        let mut end = SUMMARY;
         while !line.is_char_boundary(end) {
             end -= 1;
         }
@@ -406,7 +410,7 @@ where
 
     /// The verdict on `commit`, judged from `accepted`. A refusal stands
     /// only while the Git host says the same of who brought the commit, and
-    /// is judged anew after `HELD_FOR` even then, since the registry may
+    /// is judged anew after `judge_again_after` even then, since the registry may
     /// answer otherwise. A refusal that rests on what the host has not said
     /// yet is no verdict until the keeper has asked for `ask_again_for`.
     async fn verdict(
@@ -423,7 +427,7 @@ where
             .lock()
             .ok()
             .and_then(|m| m.held.get(&key).cloned())
-            .filter(|h| h.at.elapsed() < HELD_FOR);
+            .filter(|h| h.at.elapsed() < self.judge_again_after);
         if let Some(held) = &held
             && !asked_each_tick
         {

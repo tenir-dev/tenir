@@ -134,11 +134,10 @@ pub struct Inputs<'a> {
     pub verify: &'a App,
     /// The repository the gate's workflow pulls Tenir's image from.
     pub image_repository: &'a str,
-    /// The charter's registry, whose images the gate reads.
-    pub registry: &'a str,
-    /// The Docker configuration with the registry's pull credentials alone,
-    /// which goes to the record's secret `TENIR_REGISTRY_AUTH`; `None` when
-    /// the person gave none, for a registry anyone may read.
+    /// The Docker configuration with the registry's read-only credentials
+    /// alone, which goes to the record's secret `TENIR_REGISTRY_AUTH`, for
+    /// the workflow to pull Tenir's own image; `None` when the person gave
+    /// no read file.
     pub registry_read: Option<std::path::PathBuf>,
     pub say: &'a dyn Fn(&str),
 }
@@ -245,7 +244,7 @@ pub async fn make(
 }
 
 /// The record's secret `TENIR_REGISTRY_AUTH`, from the file of the
-/// registry's pull credentials: the environment's where the plan has
+/// registry's read-only credentials: the environment's where the plan has
 /// environments, else the repository's, sealed by `gh` from the file.
 async fn registry_secret(
     github: &GitHub,
@@ -255,10 +254,6 @@ async fn registry_secret(
     let repository = &inputs.record.repository;
     let name = super::credentials::RECORD_SECRET;
     let Some(from) = &inputs.registry_read else {
-        (inputs.say)(&format!(
-            "No registry credentials are given: the gate reads {} without signing in.",
-            inputs.registry
-        ));
         return Ok(());
     };
     let (change, at) = if environments {

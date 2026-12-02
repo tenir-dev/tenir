@@ -85,6 +85,10 @@ pub enum AuthFileError {
         host: String,
         helper: String,
     },
+    #[error(
+        "{path} has an entry for {host} with no user and password, and no identity token, that Tenir can read"
+    )]
+    Entry { path: String, host: String },
     #[error("{path} holds no credentials for {host}")]
     NoEntry { path: String, host: String },
 }
@@ -189,18 +193,46 @@ impl AuthFile {
         {
             return Err(helper(named.as_str().unwrap_or("?")));
         }
-        let entry = config
-            .get("auths")
-            .and_then(Value::as_object)
-            .and_then(|auths| auths.iter().find(|(k, _)| same_registry(k, host)))
-            .map(|(_, entry)| entry);
-        if let Some(found) = entry.and_then(inline) {
+        if let Some(found) = self.entries(host).find_map(inline) {
             return Ok(Some(found));
         }
         if let Some(store) = config.get("credsStore").and_then(Value::as_str) {
             return Err(helper(store));
         }
+        if self.entries(host).next().is_some() {
+            return Err(AuthFileError::Entry {
+                path: path.display().to_string(),
+                host: host.to_owned(),
+            });
+        }
         Ok(None)
+    }
+
+    /// The entries of `auths` for `host`.
+    fn entries<'a>(&'a self, host: &'a str) -> impl Iterator<Item = &'a Value> {
+        let auths = match self {
+            Self::Token { .. } => None,
+            Self::DockerConfig(config) => config.get("auths").and_then(Value::as_object),
+        };
+        auths
+            .into_iter()
+            .flatten()
+            .filter(move |(key, _)| same_registry(key, host))
+            .map(|(_, entry)| entry)
+    }
+
+    /// Whether the file says there is a sign-in for `host`. A `credsStore`
+    /// alone says none: a sign-in that Docker puts there leaves an entry in
+    /// `auths`, an empty one.
+    pub fn names(&self, host: &str) -> bool {
+        let Self::DockerConfig(config) = self else {
+            return true;
+        };
+        self.entries(host).next().is_some()
+            || config
+                .get("credHelpers")
+                .and_then(Value::as_object)
+                .is_some_and(|helpers| helpers.keys().any(|key| same_registry(key, host)))
     }
 
     /// A Docker configuration that holds the credentials for `host` alone,

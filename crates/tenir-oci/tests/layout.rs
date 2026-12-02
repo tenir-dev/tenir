@@ -257,7 +257,7 @@ async fn a_blob_that_is_not_its_digest_is_refused_before_it_is_committed() {
 }
 
 #[tokio::test]
-async fn a_configuration_left_to_a_helper_asks_no_helper_and_signs_nothing() {
+async fn a_configuration_left_to_a_helper_asks_no_helper_and_no_registry() {
     let server = stand_in().await;
     let dir = tempfile::tempdir().expect("temp dir");
     image_layout(dir.path());
@@ -276,12 +276,16 @@ async fn a_configuration_left_to_a_helper_asks_no_helper_and_signs_nothing() {
     )
     .await
     .expect_err("refused without credentials");
-    assert!(matches!(error, CopyError::Unwritable { .. }), "{error}");
+    assert!(matches!(error, CopyError::SignIn { .. }), "{error}");
     assert!(
-        requests(&server)
-            .await
-            .iter()
-            .all(|r| r.headers.get("authorization").is_none()),
-        "nothing is signed"
+        error
+            .to_string()
+            .contains("reads no helper and no keychain"),
+        "{error}"
+    );
+    let requests = requests(&server).await;
+    assert!(
+        requests.is_empty(),
+        "nothing is asked without it: {requests:?}"
     );
 }

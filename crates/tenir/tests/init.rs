@@ -147,6 +147,172 @@ fn the_gate_pulls_its_image_from_the_repository_the_record_names() {
     }
 }
 
+/// Stand-ins for the programs the gate's workflow calls. `docker` writes
+/// down each call, and refuses a mount other than the record.
+const GATE_STAND_INS: [(&str, &str); 3] = [
+    (
+        "docker",
+        r#"#!/bin/bash
+set -euo pipefail
+echo "$*" >> "${STAND_IN}/docker"
+case "$1" in
+  login)
+    cat > /dev/null
+    mkdir -p "${HOME}/.docker"
+    (umask 077; echo '{"auths":{"ghcr.io":{"auth":"b25l"}}}' > "${HOME}/.docker/config.json")
+    exit 0 ;;
+  pull)
+    cp "${HOME}/.docker/config.json" "${STAND_IN}/sign-in"
+    exit 0 ;;
+esac
+shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --rm) shift ;;
+    -e) shift 2 ;;
+    -v)
+      case "$2" in
+        */record:/record) ;;
+        *) echo "unknown mount $2" >&2; exit 125 ;;
+      esac
+      shift 2 ;;
+    *) break ;;
+  esac
+done
+case "$2" in
+  follows) echo 9.9.9 ;;
+  verify) echo "judged" ;;
+esac
+"#,
+    ),
+    (
+        "git",
+        r#"#!/bin/bash
+case "$*" in
+  *rev-parse*) echo 2222222222222222222222222222222222222222 ;;
+  "init -q record") mkdir record ;;
+esac
+"#,
+    ),
+    (
+        "gh",
+        r#"#!/bin/bash
+case "$*" in
+  *check-runs*) cp check.json "${STAND_IN}/check.json" ;;
+  *activity*) printf 'push\talice\nbranch_creation\talice\n' ;;
+  *reviews*) ;;
+  *pulls/1) echo '{"state":"open","user":{"login":"alice"},
+    "base":{"sha":"1111","ref":"main","repo":{"id":1,"default_branch":"main"}},
+    "head":{"sha":"2222222222222222222222222222222222222222","ref":"change","repo":{"id":1}}}' ;;
+  *) echo "unknown: gh $*" >&2; exit 1 ;;
+esac
+"#,
+    ),
+];
+
+/// The script of the workflow's step called `name`.
+fn step_script(workflow: &str, name: &str) -> String {
+    let mut lines = workflow
+        .lines()
+        .skip_while(|line| *line != format!("      - name: {name}"))
+        .skip_while(|line| *line != "        run: |");
+    assert!(lines.next().is_some(), "{name} has a script");
+    lines
+        .take_while(|line| line.is_empty() || line.starts_with("          "))
+        .map(|line| format!("{}\n", line.trim_start_matches("          ")))
+        .collect()
+}
+
+/// The registry sign-in pulls Tenir's own image, and never enters a
+/// container: the gate leaves the images it would read with it to the keeper.
+#[cfg(unix)]
+#[test]
+fn the_gate_s_sign_in_pulls_tenir_s_image_and_enters_no_container() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let repo = tempfile::tempdir().unwrap();
+    let out = init(repo.path(), &["--cluster", "lab", "--ops", "avery"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let workflow =
+        std::fs::read_to_string(repo.path().join(".github/workflows/tenir-verify.yml")).unwrap();
+
+    let runner = tempfile::tempdir().unwrap();
+    let at = |name: &str| runner.path().join(name);
+    for dir in ["bin", "home", "work", "stand-in"] {
+        std::fs::create_dir(at(dir)).unwrap();
+    }
+    for (name, script) in GATE_STAND_INS {
+        let file = at("bin").join(name);
+        std::fs::write(&file, script).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for step in [
+        "The Tenir image",
+        "Check each pull request and post tenir/verify",
+    ] {
+        let path = format!(
+            "{}:{}",
+            at("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new("bash")
+            .args(["-c", &step_script(&workflow, step)])
+            .current_dir(at("work"))
+            .env("PATH", path)
+            .env("HOME", at("home"))
+            .env("RUNNER_TEMP", runner.path())
+            .env("STAND_IN", at("stand-in"))
+            .env("GH_TOKEN", "stand-in")
+            .env("GITHUB_ACTOR", "alice")
+            .env("GITHUB_REPOSITORY", "acme/record")
+            .env("TENIR_IMAGE_REPOSITORY", "ghcr.io/acme/tenir")
+            .env("TENIR_RELEASE", "9.9.9")
+            .env("ONLY", "1")
+            .env("CHECKS_TOKEN", "stand-in")
+            .env(
+                "REGISTRY_AUTH",
+                r#"{"auths":{"registry.example.net":{"auth":"dHdv"}}}"#,
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{step}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let read = |name: &str| std::fs::read_to_string(at("stand-in").join(name)).unwrap();
+    let check: serde_json::Value = serde_json::from_str(&read("check.json")).unwrap();
+    assert_eq!(check["conclusion"], "success", "{check:#}");
+    let sign_in: serde_json::Value = serde_json::from_str(&read("sign-in")).unwrap();
+    assert_eq!(sign_in["auths"]["registry.example.net"]["auth"], "dHdv");
+    assert_eq!(sign_in["auths"]["ghcr.io"]["auth"], "b25l");
+    let mode = std::fs::metadata(at("home").join(".docker/config.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "the runner's user alone");
+
+    let docker = read("docker");
+    let verify: Vec<&str> = docker
+        .lines()
+        .filter(|call| call.contains(" verify "))
+        .collect();
+    assert_eq!(verify.len(), 1, "{docker}");
+    assert!(verify[0].contains(" --images-by-keeper "), "{docker}");
+    for call in docker.lines().filter(|call| call.starts_with("run ")) {
+        assert!(
+            !call.contains(".docker") && !call.contains("DOCKER_CONFIG"),
+            "{call}"
+        );
+    }
+}
+
 /// A report of `tenir preflight --json` on the observations recorded from AX's kind cluster.
 fn preflight_report(dir: &Path, edit: impl Fn(&mut serde_json::Value)) -> std::path::PathBuf {
     let observations =

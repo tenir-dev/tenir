@@ -242,6 +242,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// How long the keeper asks the Git host again who brought a commit,
     /// before it judges the commit as one nobody is named for.
     pub ask_again_for: std::time::Duration,
+    /// How long a commit's refusal stands before it is judged anew.
+    pub judge_again_after: std::time::Duration,
     /// What the keeper knows of main's commits that did not pass.
     refused: Mutex<accepted::Memory>,
 }
@@ -298,6 +300,7 @@ impl<H, S> Keeper<H, S> {
             open_read: Mutex::new(None),
             judge: None,
             ask_again_for: accepted::ASK_AGAIN_FOR,
+            judge_again_after: accepted::JUDGE_AGAIN_AFTER,
             refused: Mutex::new(accepted::Memory::default()),
         }
     }
@@ -341,6 +344,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             open_read: Mutex::new(None),
             judge: self.judge,
             ask_again_for: self.ask_again_for,
+            judge_again_after: self.judge_again_after,
             refused: self.refused,
         }
     }

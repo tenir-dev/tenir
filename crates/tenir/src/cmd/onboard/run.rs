@@ -540,14 +540,19 @@ impl Release<'_> {
             record: &record,
             verify: &verify,
             image_repository,
-            registry: &registry,
-            registry_read: prepared.read.as_ref().map(|dir| dir.join("config.json")),
+            // Never the push file's credentials, which serve to read with
+            // on the cluster alone.
+            registry_read: prepared
+                .read
+                .as_ref()
+                .filter(|_| !prepared.read_is_push)
+                .map(|dir| dir.join("config.json")),
             say: self.env.say,
         };
-        // Who holds the record's secret then holds push rights: told even
-        // in JSON.
+        // The gate may then not pull a private copy of Tenir's image: told
+        // even in JSON.
         if prepared.read_is_push {
-            (self.env.tell)(&super::credentials::push_serves_to_read(&registry));
+            (self.env.tell)(&super::credentials::no_sign_in_on_github(&registry));
         }
         match super::gate::make(&github, &inputs, &mut state.gate).await {
             Ok(note) => Ok(Outcome::Done(Some(note))),

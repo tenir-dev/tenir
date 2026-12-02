@@ -98,6 +98,7 @@ pub fn verdict(
         actor: request.actor.to_owned(),
         pushed_by,
         pushers_unknown: request.pushers.is_none(),
+        note: None,
         approvals: request.approvals.to_vec(),
         errors,
         verdicts,

@@ -52,9 +52,7 @@
 # Or --stand-ins, with which the test makes them itself in Docker, by
 # suite/onboard/stand-ins.sh: the kind cluster tenir-any-test, the registry
 # tenir-any-registry that takes a push only with credentials, and the S3
-# store tenir-any-s3, all taken down after the run. GitHub's runners cannot
-# reach a registry on this machine, so with stand-ins the record's gate
-# cannot judge a placement: a run on them stops with --until.
+# store tenir-any-s3, all taken down after the run.
 #
 #   --until <step>   ends once tenir onboard has done the step, and gives no
 #                    approval: the run passes when the step is done

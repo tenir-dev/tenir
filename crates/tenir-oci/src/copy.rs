@@ -137,6 +137,9 @@ pub enum CopyError {
     NotPinned { reference: String },
     #[error("{reference}: the registry did not give it: {access:?}")]
     Unreadable { reference: String, access: Access },
+    /// The credentials for the registry are there and cannot be used.
+    #[error("{reference}: {reason}")]
+    SignIn { reference: String, reason: String },
     #[error("{reference}: the registry refused the copy: {access:?}")]
     Unwritable { reference: String, access: Access },
     #[error("{reference}: the registry gave a manifest whose digest is {found}, not {wanted}")]
@@ -176,8 +179,12 @@ fn open(
     credentials: &CredentialSource,
     endpoints: &[Endpoint],
 ) -> Result<(Client, RegistryAuth, Reference), CopyError> {
-    let (_, auth) = registry::credentials(credentials, name.resolve_registry());
-    let auth = auth.unwrap_or(RegistryAuth::Anonymous);
+    let auth = registry::sign_in(credentials, name.resolve_registry()).map_err(|reason| {
+        CopyError::SignIn {
+            reference: name.to_string(),
+            reason,
+        }
+    })?;
     match wrap::at_endpoint(name, endpoints) {
         Some((client, at)) => Ok((client, auth, parse(&at)?)),
         None => Ok((

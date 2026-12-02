@@ -70,6 +70,9 @@ pub struct Report {
     #[serde(rename = "pushersUnknown", skip_serializing_if = "std::ops::Not::not")]
     pub pushers_unknown: bool,
     pub approvals: Vec<String>,
+    /// What the report leaves to another check, in one line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub errors: Vec<RevisionError>,
     pub verdicts: Vec<Verdict>,
 }
@@ -115,6 +118,9 @@ impl Report {
             "author: {}{pushed}; approvals: {approvals}",
             self.actor
         );
+        if let Some(note) = &self.note {
+            let _ = writeln!(out, "{note}");
+        }
         if !self.errors.is_empty() {
             let _ = writeln!(out, "\nerrors:");
             for e in &self.errors {

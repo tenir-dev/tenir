@@ -5,9 +5,8 @@
 //! versions, such as `0.4.0`, each pinned by the digest it points at.
 
 use oci_client::Reference;
-use oci_client::secrets::RegistryAuth;
 
-use crate::registry::{CredentialSource, client_for, client_with, credentials};
+use crate::registry::{CredentialSource, client_for, client_with, sign_in};
 
 /// A version tag of a repository, and the image it names, pinned by digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,8 +40,7 @@ pub async fn versions(
         Some(via) => (client_with(via, true), via.to_owned()),
         None => (client_for(&host), host.clone()),
     };
-    let (_, auth) = credentials(source, &host);
-    let auth = auth.unwrap_or(RegistryAuth::Anonymous);
+    let auth = sign_in(source, &host).map_err(|e| format!("{repository}: {e}"))?;
     let path = repository
         .strip_prefix(&format!("{host}/"))
         .unwrap_or(repository);

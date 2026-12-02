@@ -22,7 +22,7 @@ use tenir_githost::{Brought, ChangeRef, Files, Gate, GitHost, NewChange};
 use tenir_keeper::accepted::{Judge, cause};
 use tenir_keeper::{GitDir, Keeper, NoChecks, Status};
 use tenir_packs::Index;
-use tenir_record::{Name, Snapshot};
+use tenir_record::{Name, RecordError, Snapshot};
 
 fn tree(root: &Path) -> Files {
     fn walk(root: &Path, dir: &Path, out: &mut Files) {
@@ -676,4 +676,122 @@ async fn a_cluster_without_argo_cd_is_built_and_never_taken_for_a_built_one() {
         matches!(&status, Status::Failed { error } if error.contains("tenir-system")),
         "{status:?}"
     );
+}
+
+/// The keeper with `said` as what the check of a new placement's image
+/// says, over the record `built`, whose platform places nothing yet.
+fn with_images(said: &Arc<Mutex<Option<String>>>) -> Setup {
+    let mut setup = over("built", Argo::pinned_to);
+    setup.keeper.ask_again_for = Duration::ZERO;
+    let said = Arc::clone(said);
+    let lab = Name::new("lab").unwrap();
+    setup.keeper.judge = Some(Judge::new(Arc::new(move |base, head| {
+        let placed = |s: &Snapshot| s.platforms.get(&lab).map_or(0, |p| p.workloads.len());
+        let Some(message) = said.lock().unwrap().clone() else {
+            return Vec::new();
+        };
+        if placed(base) == placed(head) {
+            return Vec::new();
+        }
+        vec![RecordError {
+            path: "platform/lab/platform.yaml".into(),
+            field: "workloads[0].image".into(),
+            message,
+        }]
+    })));
+    setup
+}
+
+/// Tenir's own placement, approved by ops, merged with its check passed: on
+/// GitHub the check reads no image.
+async fn place(setup: &Setup) -> String {
+    let change = setup
+        .keeper
+        .host
+        .open_change_as(
+            NewChange {
+                branch: "tenir/place/growth".into(),
+                title: "Place growth's workloads".into(),
+                body: String::new(),
+                files: case("places-a-new-team"),
+            },
+            "tenir[bot]",
+        )
+        .unwrap();
+    setup.keeper.host.approve(&change, "avery").unwrap();
+    setup.keeper.host.merge(&change).await.unwrap();
+    head(&setup.bare)
+}
+
+const WRAPPED: &str = "ghcr.io/acme/agents/release-notes-agent:wrap-9f2c9f2c9f2c9f2c-8a9764c86e3131b2@sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+#[tokio::test]
+async fn tenir_s_own_placement_whose_wrap_is_wrong_is_refused_and_not_applied() {
+    let wrong = format!(
+        "{WRAPPED} is not ghcr.io/acme/release-notes-agent@sha256:{} plus exactly the runner layer sha256:{}: layer 2 is sha256:{}, where it should be sha256:{}",
+        "9f2c".repeat(16),
+        "a".repeat(64),
+        "b".repeat(64),
+        "a".repeat(64),
+    );
+    let setup = with_images(&Arc::new(Mutex::new(Some(wrong))));
+    let placed = place(&setup).await;
+
+    let status = setup.keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Opened { title, .. } if title.contains(&placed[..12])),
+        "{status:?}"
+    );
+    assert!(matches!(setup.keeper.tick().await, Status::Merged { .. }));
+    let (record, _) = Snapshot::from_git(&setup.bare, "main").unwrap();
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.cause == cause(&placed))
+        .expect("a decision");
+    assert!(decision.question.contains(WRAPPED), "{}", decision.question);
+    assert!(
+        decision.question.contains("layer 2 is sha256:"),
+        "{}",
+        decision.question
+    );
+    let status = setup.keeper.tick().await;
+    assert_eq!(
+        refused(&status),
+        Some((placed.as_str(), setup.first.as_str())),
+        "{status:?}"
+    );
+    assert!(setup.argo.pins().is_empty(), "{:?}", setup.argo.pins());
+    assert_eq!(setup.argo.applies("tenir-apps"), setup.first);
+}
+
+/// A registry the cluster cannot read is no reason to apply the commit. The
+/// status, which `tenir status` shows, says why, and the keeper asks again:
+/// it forgets what it knew, as after its wait, and applies the commit once
+/// the registry answers.
+#[tokio::test]
+async fn a_registry_that_cannot_be_read_holds_the_commit_until_it_can() {
+    let unread = format!(
+        "{WRAPPED} cannot be checked, so it does not pass: the registry did not give the image"
+    );
+    let said = Arc::new(Mutex::new(Some(unread)));
+    let mut setup = with_images(&said);
+    let placed = place(&setup).await;
+    assert!(matches!(setup.keeper.tick().await, Status::Opened { .. }));
+    assert!(matches!(setup.keeper.tick().await, Status::Merged { .. }));
+    let status = setup.keeper.tick().await;
+    let Status::Refused { revision, why, .. } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(revision, &placed);
+    assert!(
+        why.contains(WRAPPED) && why.contains("the registry did not give the image"),
+        "{why}"
+    );
+    assert!(setup.argo.pins().is_empty(), "{:?}", setup.argo.pins());
+
+    *said.lock().unwrap() = None;
+    setup.keeper.judge_again_after = Duration::ZERO;
+    setup.keeper.tick().await;
+    assert_eq!(setup.argo.applies("tenir-apps"), head(&setup.bare));
 }

@@ -109,9 +109,9 @@ pub struct Options {
     #[arg(long, global = true)]
     pub team: Option<String>,
     /// The registry path the cluster pulls from and onboarding pushes to,
-    /// such as `ghcr.io/acme/agents`: one you run or rent, which both the
-    /// cluster's nodes and GitHub's runners can reach, since the gate checks
-    /// the images in it. Default: the one chosen before.
+    /// such as `ghcr.io/acme/agents`: one you run or rent, which the
+    /// cluster's nodes and pods can reach. GitHub's runners need to reach it
+    /// only when Tenir's own image comes from it. Default: the one chosen before.
     #[arg(long, global = true)]
     pub registry: Option<String>,
     /// A file of credentials that push to the registry: a Docker
@@ -122,8 +122,9 @@ pub struct Options {
     #[arg(long, global = true, value_name = "FILE")]
     pub registry_auth: Option<PathBuf>,
     /// A file of read-only credentials for the registry, in the same forms:
-    /// the gate on GitHub's runners and the keeper read the registry with
-    /// it, and preflight checks it. Without it the push file serves.
+    /// the keeper reads the registry with it, preflight checks it, and the
+    /// gate's workflow pulls Tenir's own image with it. Without it the push
+    /// file serves on the cluster, and GitHub gets no sign-in.
     #[arg(long, global = true, value_name = "FILE")]
     pub registry_read_auth: Option<PathBuf>,
     /// Write a pull secret from the read credentials, for kubelet's pulls

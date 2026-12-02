@@ -148,14 +148,14 @@ sequenceDiagram
 
 1. The person reads the card, edits the file if they like, and runs `tenir accept`. In their name, it commits the card's files that the pull request's head lacks, approves the pull request, and merges it once the gate has passed on its head. A file they changed after the card stays theirs. Everyone who pushed to the pull request is then on the team, so the gate counts them as its author. The gate checks that they are on the team and that the workload fits the charter; what goes beyond the team's share or reach waits for ops.
 2. The keeper places the workload once nothing else is planned: a change of its own that wraps the image again (the same digest as the trial's) and adds the workload to `platform.yaml` with everything that renders from it.
-3. The gate checks that what is placed is what was accepted, that the wrapped image is the original plus exactly the runner layer, and that every generated file is what its sources render to. A new team's first placement waits for ops, unless the charter says `team: alone`.
+3. The gate checks that what is placed is what was accepted, and that every generated file is what its sources render to. Once the placement is on `main`, the keeper checks that the wrapped image is the original plus exactly the runner layer, before Argo CD may apply it. A new team's first placement waits for ops, unless the charter says `team: alone`.
 4. After the merge, Argo CD applies the team's namespace, quota and accounts under `system/`, and the workload's task template and CronJob under `apps/`. The keeper creates the workload's gateway in AX from `ax/`, and its workspace when the workload names repositories.
 5. Once both applications are synced and healthy, the keeper proves the workload: it runs each scenario the stated number of times, each in a fresh sandbox. It records the result in a changelog entry of its own, `prove-<team>-<name>-<digest>`, which it merges alone. If the scenarios pass at the required rate, the workload is kept.
 
 ```mermaid
 sequenceDiagram
   accTitle: Acceptance, until the workload is kept
-  accDescr: A team member runs tenir accept, which commits Tenir's draft from its card onto the declaration's pull request, approves it and merges it once tenir/verify has passed. The keeper wraps the image again with a wrap Job, opens the placement pull request, and merges it once the gate has passed; the gate checks the placement against the accepted file, the wrapped image against its original, and every generated file. Argo CD applies system/ and apps/. The keeper creates the workload's gateway, and any workspace, in AX, waits until both of Argo CD's applications are synced and healthy, runs each scenario through AX, and opens and merges the proof's changelog entry. The workload is kept when its scenarios pass at the required rate.
+  accDescr: A team member runs tenir accept, which commits Tenir's draft from its card onto the declaration's pull request, approves it and merges it once tenir/verify has passed. The keeper wraps the image again with a wrap Job, opens the placement pull request, and merges it once the gate has passed; the gate checks the placement against the accepted file, and every generated file. The keeper then checks the wrapped image against its original and pins Argo CD to the commit, and Argo CD applies system/ and apps/. The keeper creates the workload's gateway, and any workspace, in AX, waits until both of Argo CD's applications are synced and healthy, runs each scenario through AX, and opens and merges the proof's changelog entry. The workload is kept when its scenarios pass at the required rate.
   autonumber
   actor M as a team member
   participant C as tenir CLI
@@ -219,7 +219,7 @@ The gate is a workflow that `tenir init` writes into the record repository, `.gi
 3. With Tenir's image at the workflow's own release, it fetches the pull request's base and head, and the commit each change under way began from, which `tenir starts` names.
 4. `tenir follows` names the release to judge with: the newest of the workflow's own and those that `platform.yaml` names at the base and the head. The workflow pulls that release's image.
 5. It reads the approvals of the head commit, and runs `tenir verify` with the base, the head, the author and the approvals.
-6. `tenir verify` reads both revisions from Git, renders what the change touches, reads a placed workload's wrapped image in the registry, and judges every change against the base's charter.
+6. `tenir verify` reads both revisions from Git, renders what the change touches, and judges every change against the base's charter. It reads no registry: the report says that the keeper judges the images.
 7. The workflow posts `tenir/verify` on the head commit, as the `tenir-verify` app: passed when every change is allowed, and otherwise failed, with a report that names the approvals still needed or the reason for a refusal.
 8. The keeper counts `tenir/verify` only from the app whose ID its Secret names, and merges only pull requests whose author is the charter's bot. `tenir accept` reads the check the same way.
 
@@ -228,7 +228,7 @@ The [security model](../security-model.md#what-the-gate-enforces) lists the rule
 ```mermaid
 sequenceDiagram
   accTitle: The gate judging a pull request
-  accDescr: GitHub runs the gate's workflow on a pull request. The workflow gets a token as the tenir-verify app, pulls Tenir's image at its own release, fetches the base, the head and the commits that changes under way began from, picks the release to judge with, and pulls that release's image from the registry. It reads the approvals of the head commit and runs tenir verify, which reads both revisions, renders what changed, reads a placed workload's wrapped image in the registry, and judges every change against the base's charter. The workflow posts tenir/verify on the head commit as the tenir-verify app. The keeper reads that check, only from that app, before it merges one of its own pull requests.
+  accDescr: GitHub runs the gate's workflow on a pull request. The workflow gets a token as the tenir-verify app, pulls Tenir's image at its own release, fetches the base, the head and the commits that changes under way began from, picks the release to judge with, and pulls that release's image from the registry. It reads the approvals of the head commit and runs tenir verify, which reads both revisions, renders what changed, and judges every change against the base's charter. The workflow posts tenir/verify on the head commit as the tenir-verify app. The keeper reads that check, only from that app, before it merges one of its own pull requests.
   autonumber
   participant GH as GitHub
   participant WF as gate workflow
@@ -242,7 +242,6 @@ sequenceDiagram
   WF->>REG: pull the image of the release tenir follows names
   WF->>GH: read the approvals of the head commit
   WF->>V: verify, with the base, the head, the author and the approvals
-  V->>REG: read a placed workload's wrapped image, its original and the runner layer
   V->>WF: every change judged against the base's charter
   WF->>GH: post tenir/verify on the head commit
   K->>GH: read tenir/verify from the tenir-verify app, then merge its own pull request
