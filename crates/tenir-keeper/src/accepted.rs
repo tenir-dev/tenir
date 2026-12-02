@@ -12,12 +12,13 @@
 //! again: a later commit that passes, judged from what the cluster runs,
 //! moves the cluster on, as a revert of main does.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
-use tenir_cluster::gitops::GitOpsEngine;
+use tenir_cluster::gitops::{GitOpsEngine, is_commit};
 use tenir_githost::{Brought, Files, Gate, GitHost, NewChange, Revision};
 use tenir_packs::Index;
 use tenir_packs::gate::{self, Asked};
@@ -75,6 +76,59 @@ impl Judge {
         } else {
             Err(report.to_text())
         }
+    }
+}
+
+/// How long the keeper asks the Git host again, by default, who brought a
+/// commit onto main, from when it first asked: a commit's own times are its
+/// author's to write. GitHub ties a merge to its pull request within
+/// seconds, as a rule.
+pub const ASK_AGAIN_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// How long what the keeper knows of a commit stands without being judged
+/// anew.
+const HELD_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// What the keeper makes of a commit on main.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Verdict {
+    Passed,
+    /// The Git host does not say yet who brought it.
+    Unnamed,
+    /// Refused, and why.
+    Refused(String),
+}
+
+/// A commit that did not pass, as the keeper last judged it.
+#[derive(Debug, Clone)]
+struct Held {
+    verdict: Verdict,
+    /// Who the Git host said brought it.
+    brought: Option<Brought>,
+    at: Instant,
+}
+
+/// What the keeper knows of main's commits that are not accepted: a cache,
+/// made again by asking and judging anew.
+#[derive(Debug, Default)]
+pub(crate) struct Memory {
+    /// By the commit they were judged from and the commit.
+    held: BTreeMap<(String, String), Held>,
+    /// When the keeper first asked who brought a commit and the Git host
+    /// did not say all of it.
+    asked_since: BTreeMap<String, Instant>,
+    /// What the log says already.
+    said: BTreeSet<String>,
+}
+
+impl Memory {
+    /// Forgets all but `commits`, those judged now, and what was judged
+    /// from anything but `accepted`.
+    fn keep(&mut self, accepted: &str, commits: &[String]) {
+        self.held
+            .retain(|(from, commit), _| from == accepted && commits.contains(commit));
+        self.asked_since
+            .retain(|commit, _| commits.contains(commit));
     }
 }
 
@@ -149,12 +203,6 @@ pub fn decision(cluster: &Name, commit: &str, applied: &str, why: &str, at: Time
     }
 }
 
-/// Whether `revision` names a commit in full, as a pin does, rather than a
-/// branch.
-fn is_commit(revision: &str) -> bool {
-    matches!(revision.len(), 40 | 64) && revision.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 fn git(repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git")
         .arg("-C")
@@ -219,74 +267,100 @@ where
     /// engine's applications to the last that passed, and refuses the first
     /// that did not: `Some` with what the tick did then, and `None` when
     /// main passes and the tick goes on.
+    ///
+    /// The verdict on a commit rests on who the Git host says brought it. A
+    /// host may say that only some time after the merge, so until
+    /// `ask_again_for` has passed the keeper neither refuses nor applies a
+    /// commit that nobody is named for: it asks again on each tick.
     pub(crate) async fn keep_main(
         &self,
         judge: &Judge,
         head: &Revision,
     ) -> Result<Option<Status>, Error> {
         let engine = |e: tenir_cluster::Error| Error::Engine(e.to_string());
-        let target = self.gitops.target(&self.app).await.map_err(engine)?;
-        if !target.keeps_a_pin {
-            if !self.said_unpinned.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "tenir keeper: Argo CD's applications do not keep a pin yet, so {}/{} applies main as it is; \
-                     the keeper judges main's commits once the record's applications carry the pin",
-                    self.app.namespace, self.app.name
-                );
+        let target = match self.gitops.target(&self.app).await {
+            Ok(target) => target,
+            // No application yet: nothing applies the record, and the first
+            // build that brings the application may open. Once a platform is
+            // on the record, an application that is gone is an error.
+            Err(tenir_cluster::Error::Missing(what)) => {
+                let (record, _) = self.source.record(head).await?;
+                if record
+                    .platforms
+                    .get(&self.cluster)
+                    .is_some_and(|p| !p.components.is_empty())
+                {
+                    return Err(engine(tenir_cluster::Error::Missing(what)));
+                }
+                self.say_once(format!(
+                    "{what} is not on the cluster, so nothing applies the record yet; \
+                     the keeper judges main's commits once it is"
+                ));
+                return Ok(None);
             }
+            Err(e) => return Err(engine(e)),
+        };
+        if !target.keeps_a_pin {
+            self.say_once(format!(
+                "Argo CD's applications do not keep a pin yet, so {}/{} applies main as it is; \
+                 the keeper judges main's commits once the record's applications carry the pin",
+                self.app.namespace, self.app.name
+            ));
             return Ok(None);
         }
         // Until the first pin, the cluster runs what Argo CD synced last.
-        let from = if is_commit(&target.revision) {
-            Some(target.revision.clone())
-        } else {
-            target.synced.clone()
+        // Before it has synced anything, as on a cluster whose platform is
+        // not built yet, the keeper judges from main as it finds it.
+        let from = [Some(&target.revision), target.synced.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|r| is_commit(r));
+        let mut accepted = match from {
+            Some(from) => from.clone(),
+            None => {
+                // From a record that does not read, no commit could pass:
+                // the tick says what is wrong with it.
+                let (_, errors) = self.source.record(head).await?;
+                if !errors.is_empty() {
+                    return Ok(None);
+                }
+                self.say_once(format!(
+                    "Argo CD has applied no commit of the record yet, so the keeper judges main's commits from {}",
+                    head.0
+                ));
+                head.0.clone()
+            }
         };
-        let Some(mut accepted) = from else {
-            return Ok(None);
-        };
-        let mut refused: Option<(String, String)> = None;
+        // The first commit since `accepted` that is not accepted, and why:
+        // refused, or `None` while nobody is named for it.
+        let mut stopped: Option<(String, Option<String>)> = None;
+        let mut commits = Vec::new();
         if accepted != head.0 {
             let repo = self.source.repository().await?;
-            for commit in commits_since(&repo, &accepted, &head.0) {
-                let key = (accepted.clone(), commit.clone());
-                let cached = self.refused.lock().ok().and_then(|r| r.get(&key).cloned());
-                let why = match cached {
-                    Some(why) => Some(why),
-                    None => {
-                        let brought = self.host.brought(&Revision(commit.clone())).await?;
-                        // The gate blocks on Git and, for the wraps, on the
-                        // registry, in a thread of its own.
-                        let judged = std::thread::scope(|scope| {
-                            scope
-                                .spawn(|| {
-                                    judge.judge(
-                                        &repo,
-                                        &accepted,
-                                        &commit,
-                                        brought.as_ref(),
-                                        &self.packs,
-                                    )
-                                })
-                                .join()
-                        })
-                        .unwrap_or_else(|_| Err("the gate stopped before its verdict".into()));
-                        judged.err()
+            commits = commits_since(&repo, &accepted, &head.0);
+            for commit in &commits {
+                // The first that stops main, and main's head, are asked
+                // about on every tick; what is between them now and then.
+                let asked_each_tick = stopped.is_none() || commit == &head.0;
+                match self
+                    .verdict(judge, &repo, &accepted, commit, asked_each_tick)
+                    .await?
+                {
+                    Verdict::Passed => {
+                        accepted = commit.clone();
+                        stopped = None;
                     }
-                };
-                match why {
-                    None => {
-                        accepted = commit;
-                        refused = None;
+                    Verdict::Unnamed => {
+                        stopped.get_or_insert((commit.clone(), None));
                     }
-                    Some(why) => {
-                        if let Ok(mut cache) = self.refused.lock() {
-                            cache.insert(key, why.clone());
-                        }
-                        refused.get_or_insert((commit, why));
+                    Verdict::Refused(why) => {
+                        stopped.get_or_insert((commit.clone(), Some(why)));
                     }
                 }
             }
+        }
+        if let Ok(mut memory) = self.refused.lock() {
+            memory.keep(&accepted, &commits);
         }
         for app in [&self.app, &self.apps] {
             let at = if app == &self.app {
@@ -302,10 +376,119 @@ where
                 );
             }
         }
-        match refused {
+        match stopped {
             None => Ok(None),
-            Some((commit, why)) => self.refuse(head, &accepted, &commit, &why).await.map(Some),
+            Some((commit, None)) => {
+                self.say_once(format!(
+                    "the Git host does not say yet who brought commit {commit} onto main, so the keeper asks again \
+                     on each tick, for {}s at most, and the cluster stays on {accepted} meanwhile",
+                    self.ask_again_for.as_secs()
+                ));
+                Ok(Some(Status::Unnamed {
+                    revision: commit,
+                    applied: accepted,
+                }))
+            }
+            Some((commit, Some(why))) => {
+                self.refuse(head, &accepted, &commit, &why).await.map(Some)
+            }
         }
+    }
+
+    /// Says `line` in the log, unless the keeper said it already.
+    fn say_once(&self, line: String) {
+        if let Ok(mut memory) = self.refused.lock()
+            && memory.said.insert(line.clone())
+        {
+            eprintln!("tenir keeper: {line}");
+        }
+    }
+
+    /// The verdict on `commit`, judged from `accepted`. A refusal stands
+    /// only while the Git host says the same of who brought the commit, and
+    /// is judged anew after `HELD_FOR` even then, since the registry may
+    /// answer otherwise. A refusal that rests on what the host has not said
+    /// yet is no verdict until the keeper has asked for `ask_again_for`.
+    async fn verdict(
+        &self,
+        judge: &Judge,
+        repo: &Path,
+        accepted: &str,
+        commit: &str,
+        asked_each_tick: bool,
+    ) -> Result<Verdict, Error> {
+        let key = (accepted.to_owned(), commit.to_owned());
+        let held = self
+            .refused
+            .lock()
+            .ok()
+            .and_then(|m| m.held.get(&key).cloned())
+            .filter(|h| h.at.elapsed() < HELD_FOR);
+        if let Some(held) = &held
+            && !asked_each_tick
+        {
+            return Ok(held.verdict.clone());
+        }
+        let brought = self.host.brought(&Revision(commit.to_owned())).await?;
+        if let Some(held) = held
+            && held.brought == brought
+            && brought.as_ref().is_some_and(Brought::is_complete)
+        {
+            return Ok(held.verdict);
+        }
+        let (named, complete) = brought
+            .as_ref()
+            .map_or((false, false), |b| (b.names_someone(), b.is_complete()));
+        let waits = !complete && {
+            let mut memory = match self.refused.lock() {
+                Ok(memory) => memory,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let since = memory
+                .asked_since
+                .entry(commit.to_owned())
+                .or_insert_with(Instant::now);
+            since.elapsed() < self.ask_again_for
+        };
+        // Nobody is named: a verdict now could be another once somebody is.
+        let verdict = if waits && !named {
+            Verdict::Unnamed
+        } else {
+            // The gate blocks on Git and, for the wraps, on the registry, in
+            // a thread of its own.
+            let judged = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        judge.judge(
+                            repo,
+                            accepted,
+                            commit,
+                            brought.as_ref().filter(|b| b.names_someone()),
+                            &self.packs,
+                        )
+                    })
+                    .join()
+            })
+            .unwrap_or_else(|_| Err("the gate stopped before its verdict".into()));
+            match judged {
+                Ok(()) => return Ok(Verdict::Passed),
+                Err(_) if waits => Verdict::Unnamed,
+                Err(why) if named => Verdict::Refused(why),
+                Err(why) => Verdict::Refused(format!(
+                    "the Git host named nobody who brought it, asked for {}s; {why}",
+                    self.ask_again_for.as_secs()
+                )),
+            }
+        };
+        if let Ok(mut memory) = self.refused.lock() {
+            let held = Held {
+                verdict: verdict.clone(),
+                brought,
+                at: Instant::now(),
+            };
+            memory.held.insert(key, held);
+        }
+        Ok(verdict)
     }
 
     /// While main holds `commit`, which did not pass the gate: Tenir's own
@@ -318,10 +501,10 @@ where
         commit: &str,
         why: &str,
     ) -> Result<Status, Error> {
-        eprintln!(
-            "tenir keeper: commit {commit} on main did not pass the gate, so the cluster stays on {applied}: {}",
+        self.say_once(format!(
+            "commit {commit} on main did not pass the gate, so the cluster stays on {applied}: {}",
             summary(why)
-        );
+        ));
         let status = Status::Refused {
             revision: commit.to_owned(),
             applied: applied.to_owned(),

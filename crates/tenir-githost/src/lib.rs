@@ -102,6 +102,19 @@ pub struct Brought {
     pub change: Option<u64>,
 }
 
+impl Brought {
+    /// Whether the host named a person or an app that brought the commit.
+    pub fn names_someone(&self) -> bool {
+        !self.actor.is_empty()
+    }
+
+    /// Whether the host said all the gate judges by. A fork's pull request
+    /// never does, since its pushes are not in the host's activity.
+    pub fn is_complete(&self) -> bool {
+        self.names_someone() && self.pushers.is_some() && self.at.is_some()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// `args` is the git subcommand alone, never its arguments.
@@ -185,8 +198,9 @@ pub trait GitHost {
     ) -> impl Future<Output = Result<(), Error>> + Send;
     /// Who brought `revision`, a commit of the main branch: the pull
     /// request merged as it, or who pushed it; `None` when the host cannot
-    /// say. A host that cannot tell says `None` for every commit, so each is
-    /// judged as one nobody may vouch for.
+    /// say, or cannot say yet: the keeper asks again for a while. A host
+    /// that cannot tell says `None` for every commit, so each is judged, in
+    /// the end, as one nobody may vouch for.
     fn brought(
         &self,
         revision: &Revision,

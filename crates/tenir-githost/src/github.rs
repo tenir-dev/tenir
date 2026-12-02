@@ -506,17 +506,25 @@ impl GitHost for GitHub {
     /// The pull request merged into main as `revision`, with who opened
     /// it, who pushed to it and who approved its head, as the gate's
     /// workflow reads them; otherwise who pushed `revision` onto main, from
-    /// the repository's activity.
+    /// the repository's activity. GitHub may tie a commit to its pull
+    /// request only some time after the merge, so the pull requests closed
+    /// last are read too. Who merged a pull request, which the activity
+    /// says at once, is nobody the gate judges by, so a merge whose pull
+    /// request is not found yet is `None`.
     async fn brought(&self, revision: &Revision) -> Result<Option<Brought>, Error> {
         let base = self.base();
         let pulls = self
             .get(format!("{base}/commits/{}/pulls", revision.0))
             .await?;
-        let merged = pulls.as_array().into_iter().flatten().find(|p| {
-            p["merge_commit_sha"].as_str() == Some(revision.0.as_str())
-                && p["merged_at"].is_string()
-                && p["base"]["ref"].as_str() == Some(MAIN)
-        });
+        let mut merged = merged_as(&pulls, revision);
+        if merged.is_none() {
+            let closed = self
+                .get(format!(
+                    "{base}/pulls?state=closed&base={MAIN}&sort=updated&direction=desc&per_page=100"
+                ))
+                .await?;
+            merged = merged_as(&closed, revision);
+        }
         let Some(pull) = merged else {
             let route = format!(
                 "{base}/activity?ref={}&activity_type=push&direction=desc&per_page=100",
@@ -1494,6 +1502,20 @@ fn report(run: &Value) -> String {
             .unwrap_or("tenir verify failed")
             .to_owned(),
     }
+}
+
+/// The pull request that was merged into main as `revision`, among `pulls`.
+fn merged_as(pulls: &Value, revision: &Revision) -> Option<Value> {
+    pulls
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| {
+            p["merge_commit_sha"].as_str() == Some(revision.0.as_str())
+                && p["merged_at"].is_string()
+                && p["base"]["ref"].as_str() == Some(MAIN)
+        })
+        .cloned()
 }
 
 /// The logins that pushed to a branch, from its activity, newest first: the
