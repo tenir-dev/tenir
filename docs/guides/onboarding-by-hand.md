@@ -249,11 +249,11 @@ tenir whoami
 
 > `tenir onboard`'s step `sample` declares and accepts the same task, steps 9 and 10, in your name.
 
-Tenir's repository holds a sample agent with no model: it reads its goal, writes a result and exits. Its image carries labels that propose one scenario and how many of its runs must pass. Build it and push it to your registry, signed in with the same credentials:
+Tenir's repository holds a sample agent with no model: it reads its goal, writes a result and exits. Its image carries labels that propose one scenario and how many of its runs must pass. Build it for your nodes' architecture, `linux/amd64` here, and push it to your registry, signed in with the same credentials:
 
 ```bash
 docker login registry.example.com   # or a docker login that reads ~/registry-push.json
-docker build -t registry.example.com/acme/echo:1.0 tenir/fixtures/agents/echo
+docker build --pull --platform linux/amd64 -t registry.example.com/acme/echo:1.0 tenir/fixtures/agents/echo
 docker push registry.example.com/acme/echo:1.0
 ```
 

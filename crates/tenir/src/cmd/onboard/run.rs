@@ -728,12 +728,18 @@ impl Release<'_> {
             .store
             .keys(&chosen.cluster)
             .join(super::sample::NAME);
+        let Some(context) = state.chosen.context.clone() else {
+            anyhow::bail!("preflight has not read the cluster {} yet", chosen.cluster);
+        };
+        let kubeconfig = state.chosen.kubeconfig.clone();
         let push_config = self.credentials(state, &registry)?.push;
         let inputs = super::sample::Inputs {
             api: &self.env.api,
             record: &record.repository,
             team: &chosen.team,
             registry: &registry,
+            context: &context,
+            kubeconfig: kubeconfig.as_deref(),
             docker_context: chosen.docker.as_deref(),
             push_config: push_config.as_deref(),
             folder: &folder,

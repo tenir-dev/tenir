@@ -4,7 +4,8 @@
 # and exits. See the agent script.
 FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 
-COPY --chmod=0755 agent /usr/local/bin/agent
+# The file is executable here, and COPY keeps its mode.
+COPY agent /usr/local/bin/agent
 
 # The example Tenir drafts as the workload's scenario, and how many of its
 # runs must pass.

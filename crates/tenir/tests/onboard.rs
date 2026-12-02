@@ -3772,6 +3772,34 @@ impl Sample {
         }
     }
 
+    /// The cluster's nodes, of these architectures, in place of its own.
+    async fn nodes(&self, architectures: &[&str]) {
+        let items: Vec<Value> = architectures
+            .iter()
+            .enumerate()
+            .map(|(n, architecture)| {
+                let mut node = json!({
+                    "metadata": { "name": format!("node-{n}") },
+                    "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
+                });
+                let mut responses: Value =
+                    serde_json::from_str(RECORDED_CLUSTER).expect("recorded responses");
+                node["status"]["nodeInfo"] =
+                    responses["/api/v1/nodes"]["items"][0]["status"]["nodeInfo"].take();
+                node["status"]["nodeInfo"]["architecture"] = json!(architecture);
+                node
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/api/v1/nodes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({ "kind": "NodeList", "apiVersion": "v1", "metadata": {}, "items": items }),
+            ))
+            .with_priority(1)
+            .mount(&self._cluster)
+            .await;
+    }
+
     fn run(&self, flags: &[&str]) -> Output {
         let mut args = vec!["onboard", "--cluster", "lab", "--api", &self.api];
         args.extend_from_slice(flags);
@@ -3864,7 +3892,8 @@ async fn the_sample_task_is_kept_with_the_two_approvals_alone_and_the_charter_s_
     );
     assert!(sample.host.made("echo-agent-runnable"));
     assert!(
-        made("echo-build").starts_with("build --tag localhost:5002/lab/echo:1.0 "),
+        made("echo-build")
+            .starts_with("build --pull --platform linux/arm64 --tag localhost:5002/lab/echo:1.0 "),
         "{}",
         made("echo-build")
     );
@@ -3922,6 +3951,39 @@ async fn the_sample_task_is_kept_with_the_two_approvals_alone_and_the_charter_s_
         kept.contains("left waiting for ops, not onboarding's to approve: #1"),
         "{kept}"
     );
+}
+
+#[tokio::test]
+async fn the_sample_is_built_for_the_nodes_architecture_not_the_machine_s() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    sample.nodes(&["amd64", "amd64"]).await;
+    let text = both(&sample.run(&["--yes"]));
+    let build = std::fs::read_to_string(sample.host.machine.path("made").join("echo-build"))
+        .unwrap_or_default();
+    assert!(
+        build.starts_with("build --pull --platform linux/amd64 --tag localhost:5002/lab/echo:1.0 "),
+        "{build}{text}"
+    );
+}
+
+#[tokio::test]
+async fn no_sample_is_built_when_the_nodes_name_no_single_architecture() {
+    for (nodes, said) in [
+        (&["arm64", "amd64"][..], "2 architectures, amd64 and arm64"),
+        (&[][..], "report no architecture"),
+        (&[""][..], "report no architecture"),
+    ] {
+        let sample = Sample::new(KeepWrong::default()).await;
+        sample.nodes(nodes).await;
+        let output = sample.run(&["--yes"]);
+        let text = both(&output);
+        assert_ne!(output.status.code(), Some(0), "{text}");
+        assert!(text.contains(said), "{text}");
+        for made in ["echo-build", "pushed"] {
+            assert!(!sample.host.made(made), "{made}: {text}");
+        }
+        assert!(sample.state()["done"]["sample"].is_null());
+    }
 }
 
 #[tokio::test]
