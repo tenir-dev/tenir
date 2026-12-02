@@ -21,7 +21,6 @@ pub const DEFAULT_TEAM: &str = "growth";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StepId {
-    Docker,
     Owner,
     Repository,
     Cluster,
@@ -44,8 +43,7 @@ pub enum StepId {
 }
 
 impl StepId {
-    pub const ALL: [StepId; 20] = [
-        Self::Docker,
+    pub const ALL: [StepId; 19] = [
         Self::Owner,
         Self::Repository,
         Self::Cluster,
@@ -69,7 +67,6 @@ impl StepId {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Docker => "docker",
             Self::Owner => "owner",
             Self::Repository => "repository",
             Self::Cluster => "cluster",
@@ -94,9 +91,7 @@ impl StepId {
 
     pub fn by(self) -> By {
         match self {
-            Self::Docker | Self::Owner | Self::Repository | Self::Cluster | Self::Team => {
-                By::Choose
-            }
+            Self::Owner | Self::Repository | Self::Cluster | Self::Team => By::Choose,
             Self::VerifyApp | Self::VerifyInstall | Self::TenirApp | Self::TenirInstall => {
                 By::Click
             }
@@ -126,7 +121,7 @@ impl StepId {
     /// The findings that must not be missing for the step to run.
     pub fn needs(self) -> &'static [&'static str] {
         match self {
-            Self::Docker | Self::Cluster | Self::Team => &[],
+            Self::Cluster | Self::Team => &[],
             Self::Owner => &["github.cli", "github.owner"],
             Self::Repository => &["github.record"],
             Self::Preflight => &["cluster.context", "registry.named"],
@@ -144,8 +139,7 @@ impl StepId {
             }
             Self::Images => &["registry.named"],
             Self::Install => &["cluster.context", "cluster.preflight"],
-            Self::Sample => &["machine.docker"],
-            Self::Context | Self::Build | Self::Placement | Self::Kept => &[],
+            Self::Context | Self::Sample | Self::Build | Self::Placement | Self::Kept => &[],
         }
     }
 }
@@ -187,8 +181,6 @@ pub struct Chosen {
     pub repository: String,
     pub cluster: String,
     pub team: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub docker: Option<String>,
     /// The context of the person's kubeconfig, or `None` while there is
     /// none to read.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,10 +303,6 @@ pub fn all(findings: &[Finding], chosen: &Chosen, state: Option<&State>) -> Vec<
     let included: Vec<StepId> = StepId::ALL
         .into_iter()
         .filter(|id| match id {
-            // A second Docker is a choice only when there is one.
-            StepId::Docker => {
-                done(*id) || status(findings, "machine.docker") == Some(Status::Choose)
-            }
             // The plan is read on the record when it could not be before.
             StepId::RulesetCheck => {
                 done(*id) || status(findings, "github.rulesets") == Some(Status::Unknown)
@@ -369,10 +357,6 @@ pub fn build(findings: &[Finding], chosen: &Chosen, state: Option<&State>) -> Pl
 fn command(id: StepId, chosen: &Chosen) -> String {
     let flag = |flag: &str, value: &str| format!("tenir onboard {flag} {value}");
     match id {
-        StepId::Docker => flag(
-            "--docker-context",
-            chosen.docker.as_deref().unwrap_or("<context>"),
-        ),
         StepId::Owner => flag("--owner", chosen.owner.as_deref().unwrap_or("<owner>")),
         StepId::Repository => flag("--repository", &chosen.repository),
         StepId::Cluster => flag(
@@ -391,14 +375,6 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
     let team = &chosen.team;
     let apps = app_names(chosen.owner.as_deref().unwrap_or("owner"));
     let (what, why, asks) = match id {
-        StepId::Docker => (
-            format!(
-                "The Docker to use: {}.",
-                chosen.docker.as_deref().unwrap_or("the current context")
-            ),
-            "The sample agent is built in it.".to_owned(),
-            None,
-        ),
         StepId::Owner => (
             format!(
                 "The record's owner: {}.",
@@ -526,7 +502,6 @@ pub(crate) mod tests {
             repository: DEFAULT_REPOSITORY.into(),
             cluster: DEFAULT_CLUSTER.into(),
             team: DEFAULT_TEAM.into(),
-            docker: None,
             context: Some("lab".into()),
             kubeconfig: None,
             registry: Some("registry.example.com/acme".into()),
@@ -539,11 +514,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The findings on a machine with Docker, a signed-in `gh`, a context
+    /// The findings on a machine with a signed-in `gh`, a context
     /// that answers and a registry named.
-    pub(crate) fn only_docker_and_gh() -> Vec<Finding> {
+    pub(crate) fn only_gh() -> Vec<Finding> {
         let mut findings: Vec<Finding> = [
-            "machine.docker",
             "github.cli",
             "github.scopes",
             "github.owner",
@@ -553,7 +527,7 @@ pub(crate) mod tests {
             "registry.named",
         ]
         .into_iter()
-        .map(|id| Finding::found(id, Probe::Machine, "found"))
+        .map(|id| Finding::found(id, Probe::Github, "found"))
         .collect();
         for id in ["github.record", "github.apps"] {
             findings.push(Finding::made_by_a_step(
@@ -568,7 +542,7 @@ pub(crate) mod tests {
 
     #[test]
     fn every_step_with_four_clicks() {
-        let plan = build(&only_docker_and_gh(), &chosen(), None);
+        let plan = build(&only_gh(), &chosen(), None);
         let ids: Vec<&str> = plan.steps.iter().map(|s| s.id.name()).collect();
         assert_eq!(
             ids,
@@ -619,7 +593,7 @@ pub(crate) mod tests {
         let mut state = State::new("tenir");
         state.mark_done(StepId::Owner, None);
         state.mark_done(StepId::Repository, None);
-        let plan = build(&only_docker_and_gh(), &chosen(), Some(&state));
+        let plan = build(&only_gh(), &chosen(), Some(&state));
         assert_eq!(plan.done, [StepId::Owner, StepId::Repository]);
         assert_eq!(plan.next().map(|s| s.id), Some(StepId::Cluster));
         assert!(
@@ -637,7 +611,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_blocking_finding_holds_the_steps_that_need_it() {
-        let mut findings = only_docker_and_gh();
+        let mut findings = only_gh();
         let scopes = findings
             .iter_mut()
             .find(|f| f.id == "github.scopes")
@@ -660,19 +634,15 @@ pub(crate) mod tests {
 
     #[test]
     fn conditional_steps_appear_when_the_findings_ask_for_them() {
-        let mut findings = only_docker_and_gh();
+        let mut findings = only_gh();
         for f in &mut findings {
-            if f.id == "machine.docker" {
-                f.status = Status::Choose;
-            }
             if f.id == "github.rulesets" {
                 f.status = Status::Unknown;
             }
         }
         let plan = build(&findings, &chosen(), None);
-        assert_eq!(plan.steps[0].id, StepId::Docker);
         assert!(plan.steps.iter().any(|s| s.id == StepId::RulesetCheck));
-        assert_eq!(plan.total, 20);
+        assert_eq!(plan.total, 19);
     }
 
     #[test]

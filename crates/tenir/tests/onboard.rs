@@ -1,17 +1,21 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `tenir onboard` against stand-ins: of `docker` and `gh` on the PATH, of
-//! GitHub's API, of a cluster that answers a read-only account, and of a
+//! `tenir onboard` against stand-ins: of `gh` on the PATH, and of no
+//! other program but the one that opens a page, of GitHub's API, of a cluster that answers a read-only account, and of a
 //! registry. `discover` sends no request that writes, runs no program but
 //! the reads, and leaves nothing on the machine; the plan lists every step,
 //! and a run records the choices and goes on from where it stopped.
+
+#[path = "../../tenir-oci/tests/support/mod.rs"]
+mod support;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::{Value, json};
+use support::Served;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -21,29 +25,12 @@ const TOKEN: &str = "gho_StandInTokenNeverToBePrinted000000000";
 const RECORDED_CLUSTER: &str =
     include_str!("../../tenir-cluster/tests/fixtures/ax-e2e/responses.json");
 
-const ENOUGH: &str = r#"{"ServerVersion":"29.9.2","MemTotal":25159090176,"NCPU":10,"KernelVersion":"6.18.60-0-virt","Architecture":"aarch64","OperatingSystem":"Alpine Linux v3.24"}"#;
-const ONE_CONTEXT: &str = r#"{"Current":true,"Description":"Rancher Desktop moby context","DockerEndpoint":"unix:///nowhere/docker.sock","Error":"","Name":"rancher-desktop"}"#;
-
-/// What the stand-in `docker` answers: (stdout, stderr, exit status).
-struct Docker {
-    contexts: String,
-    info: (String, String, i32),
-    ps: (String, String, i32),
-}
-
-impl Docker {
-    fn answering(ps: &str) -> Self {
-        Self {
-            contexts: ONE_CONTEXT.to_owned(),
-            info: (ENOUGH.to_owned(), String::new(), 0),
-            ps: (ps.to_owned(), String::new(), 0),
-        }
-    }
-}
-
 /// A machine: a PATH holding stand-ins alone, a HOME, and Tenir's folder.
 struct Machine {
     dir: TempDir,
+    /// Where the step `sample` reaches registries, as
+    /// `TENIR_SAMPLE_ENDPOINTS` says.
+    endpoints: std::sync::Mutex<String>,
 }
 
 fn quoted(text: &str) -> String {
@@ -56,7 +43,10 @@ impl Machine {
         for sub in ["bin", "home", "tenir"] {
             std::fs::create_dir_all(dir.path().join(sub)).expect("folder");
         }
-        Self { dir }
+        Self {
+            dir,
+            endpoints: std::sync::Mutex::default(),
+        }
     }
 
     fn path(&self, sub: &str) -> PathBuf {
@@ -73,25 +63,6 @@ impl Machine {
         )
         .expect("script");
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
-
-    fn docker(&self, docker: &Docker) {
-        let answer = |(out, err, code): &(String, String, i32)| {
-            format!(
-                "printf '%s\\n' {} ; printf '%s\\n' {} >&2 ; exit {code}",
-                quoted(out),
-                quoted(err)
-            )
-        };
-        self.script(
-            "docker",
-            &format!(
-                "for word in \"$@\"; do\n  case \"$word\" in\n    ls) printf '%s\\n' {} ; exit 0 ;;\n    info) {} ;;\n    ps) {} ;;\n  esac\ndone\nexit 2\n",
-                quoted(&docker.contexts),
-                answer(&docker.info),
-                answer(&docker.ps)
-            ),
-        );
     }
 
     fn gh(&self, signed_in: bool) {
@@ -138,6 +109,10 @@ impl Machine {
             .env("PATH", self.path("bin"))
             .env("HOME", self.path("home"))
             .env("TENIR_HOME", self.path("tenir"));
+        let endpoints = self.endpoints.lock().expect("the endpoints").clone();
+        if !endpoints.is_empty() {
+            command.env("TENIR_SAMPLE_ENDPOINTS", endpoints);
+        }
         if let Some(kubeconfig) = kubeconfig {
             command.env("KUBECONFIG", kubeconfig);
         }
@@ -299,7 +274,6 @@ async fn discover_only_reads_and_writes_nothing() {
     let registry = registry().await;
     let machine = Machine::new();
     let named = format!("localhost:{}/acme", registry.address().port());
-    machine.docker(&Docker::answering(""));
     machine.gh(true);
     let kubeconfig = machine.kubeconfig(&cluster);
     // A GKE cluster's context is a context like any other.
@@ -320,7 +294,6 @@ async fn discover_only_reads_and_writes_nothing() {
     let report = parsed(&output);
     assert_eq!(output.status.code(), Some(0), "{report:#}");
     for id in [
-        "machine.docker",
         "github.cli",
         "github.scopes",
         "github.owner",
@@ -362,19 +335,13 @@ async fn discover_only_reads_and_writes_nothing() {
     only_reads(&cluster, "the cluster").await;
     only_reads(&registry, "the registry").await;
     // The programs ran their reads alone.
-    for line in machine.log("docker") {
-        assert!(
-            ["context ls --format {{json .}}", "info --format {{json .}}"].contains(&line.as_str()),
-            "docker {line}"
-        );
-    }
     for line in machine.log("gh") {
         assert!(
             ["--version", "auth token --hostname github.com"].contains(&line.as_str()),
             "gh {line}"
         );
     }
-    assert!(machine.log("docker").len() >= 2 && machine.log("gh").len() == 2);
+    assert!(machine.log("gh").len() == 2);
     // And nothing was written on the machine: no state, no folder.
     assert_eq!(machine.written(), Vec::<PathBuf>::new());
     assert_eq!(report["state"]["exists"], false);
@@ -396,49 +363,8 @@ async fn discover_only_reads_and_writes_nothing() {
 }
 
 #[tokio::test]
-async fn docker_stopped_is_named_with_its_fix() {
-    let github = github().await;
-    let machine = Machine::new();
-    let refused = "Cannot connect to the Docker daemon at unix:///nowhere/docker.sock. Is the docker daemon running?";
-    machine.docker(&Docker {
-        contexts: ONE_CONTEXT.to_owned(),
-        info: (
-            r#"{"ServerVersion":"","ServerErrors":null}"#.to_owned(),
-            refused.to_owned(),
-            1,
-        ),
-        ps: (String::new(), refused.to_owned(), 1),
-    });
-    machine.gh(true);
-    let output = machine.tenir(&["onboard", "discover", "--api", &github.uri()], None);
-    let text = stdout(&output);
-    assert_eq!(output.status.code(), Some(2), "{text}");
-    assert!(
-        text.contains(&format!(
-            "  missing  Docker does not answer through the context rancher-desktop: {refused}\n           fix: start Rancher Desktop, then run tenir onboard discover again\n"
-        )),
-        "{text}"
-    );
-    assert!(
-        text.contains("Fix first:\n  machine.docker: start Rancher Desktop"),
-        "{text}"
-    );
-    assert!(text.contains("Waits on machine.docker"), "{text}");
-
-    let output = machine.tenir(
-        &["onboard", "discover", "--json", "--api", &github.uri()],
-        None,
-    );
-    let report = parsed(&output);
-    let docker = finding(&report, "machine.docker");
-    assert_eq!(docker["status"], "missing");
-    assert_eq!(docker["fixBy"], "person");
-}
-
-#[tokio::test]
 async fn gh_signed_out_is_named_with_its_fix() {
     let machine = Machine::new();
-    machine.docker(&Docker::answering(""));
     machine.gh(false);
     let output = machine.tenir(
         &[
@@ -467,10 +393,9 @@ async fn gh_signed_out_is_named_with_its_fix() {
 }
 
 #[tokio::test]
-async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_where_it_stopped() {
+async fn with_only_gh_every_step_is_planned_and_a_run_goes_on_from_where_it_stopped() {
     let github = github().await;
     let machine = Machine::new();
-    machine.docker(&Docker::answering(""));
     machine.gh(true);
     let api = github.uri();
 
@@ -589,11 +514,10 @@ async fn with_only_docker_and_gh_every_step_is_planned_and_a_run_goes_on_from_wh
     only_reads(&github, "GitHub").await;
 }
 
-/// The person's machine, with a cluster of their own: `docker` that builds
-/// and pushes the sample agent and keeps what it did in `made/`, `gh`, and a
+/// The person's machine, with a cluster of their own: `gh`, and a
 /// kubeconfig whose context `k3s-lab` reaches the cluster's stand-in, while
-/// its current context, `minikube`, reaches nothing. No `kind` is on the
-/// PATH: onboarding runs none.
+/// its current context, `minikube`, reaches nothing. No `docker` and no
+/// `kind` is on the PATH: onboarding runs neither.
 struct Host {
     machine: Machine,
     kubeconfig: PathBuf,
@@ -605,37 +529,6 @@ const CONTEXT: &str = "k3s-lab";
 impl Host {
     fn new(cluster: &MockServer) -> Self {
         let machine = Machine::new();
-        let made = machine.path("made");
-        std::fs::create_dir_all(&made).expect("made");
-        let made = made.display().to_string();
-        let docker = r#"D=@MADE@
-if [ "$1" = "--context" ]; then shift 2; fi
-case "$1" in
-  context)
-    if [ "$2" = inspect ]; then printf 'unix:///stand-in/docker.sock\n'; exit 0; fi
-    printf '%s\n' @CONTEXTS@; exit 0 ;;
-  info) printf '%s\n' @INFO@; exit 0 ;;
-  build)
-    last=; for word in "$@"; do last=$word; done
-    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$last/Dockerfile" > "$D/echo-Dockerfile"
-    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$last/agent" > "$D/echo-agent"
-    if [ -x "$last/agent" ]; then : > "$D/echo-agent-runnable"; fi
-    printf '%s\n' "$*" > "$D/echo-build"
-    exit 0 ;;
-  push)
-    printf '%s\n' "$2" >> "$D/pushed"
-    printf '%s %s\n' "${DOCKER_CONFIG:--}" "${DOCKER_HOST:--}" >> "$D/pushed-with"
-    if [ -n "${DOCKER_CONFIG:-}" ]; then
-      while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$DOCKER_CONFIG/config.json" > "$D/push-config"
-    fi
-    exit 0 ;;
-esac
-exit 2
-"#
-        .replace("@MADE@", &quoted(&made))
-        .replace("@CONTEXTS@", &quoted(ONE_CONTEXT))
-        .replace("@INFO@", &quoted(ENOUGH));
-        machine.script("docker", &docker);
         machine.gh(true);
         let kubeconfig = machine.path("kubeconfig");
         let config = json!({
@@ -660,10 +553,6 @@ exit 2
 
     fn tenir(&self, args: &[&str]) -> Output {
         self.machine.tenir(args, Some(&self.kubeconfig))
-    }
-
-    fn made(&self, name: &str) -> bool {
-        self.machine.path("made").join(name).exists()
     }
 
     fn state(&self) -> Value {
@@ -773,14 +662,7 @@ async fn the_context_named_is_taken_and_no_cluster_is_made() {
     assert!(state["agreed"].get("cluster").is_none(), "{state:#}");
     // The cluster was only read, through the context named, not the current one.
     only_reads(&own.cluster, "the cluster").await;
-    // No cluster, registry or runner was made: docker read alone, no kind.
-    for line in own.host.machine.log("docker") {
-        assert!(
-            line.ends_with("context ls --format {{json .}}")
-                || line.ends_with("info --format {{json .}}"),
-            "docker {line}"
-        );
-    }
+    // No cluster, registry or runner was made: no docker, no kind.
     assert!(own.host.machine.log("kind").is_empty());
     assert!(!own.host.machine.path("tenir/tools").exists());
     only_reads(&own.github, "GitHub").await;
@@ -1782,7 +1664,6 @@ struct Clicks {
 impl Clicks {
     async fn start(github: &MockServer) -> Self {
         let machine = Machine::new();
-        machine.docker(&Docker::answering(""));
         machine.gh(true);
         std::fs::create_dir_all(machine.path("tenir/onboard")).expect("onboard");
         std::fs::write(
@@ -1996,7 +1877,6 @@ async fn four_clicks_make_and_install_both_apps_with_nothing_copied() {
     };
     let github = github_for_the_apps(&planted).await;
     let machine = Machine::new();
-    machine.docker(&Docker::answering(""));
     machine.gh(true);
     std::fs::create_dir_all(machine.path("tenir/onboard")).expect("onboard");
     std::fs::write(
@@ -2571,13 +2451,6 @@ async fn the_gate_is_what_the_gate_guide_makes_by_hand_on_github_s_runners() {
         assert!(!text.contains("BEGIN"), "a key in {what}: {text}");
     }
     // No runner, no container, no image: the workflow runs on GitHub's runners.
-    for line in gate.host.machine.log("docker") {
-        assert!(
-            line.ends_with("context ls --format {{json .}}")
-                || line.ends_with("info --format {{json .}}"),
-            "docker {line}"
-        );
-    }
 
     // The gate guide's steps 2, 3, 6 and 7.
     let requests = gate.requests().await;
@@ -3693,7 +3566,61 @@ struct Sample {
     _github: MockServer,
     _cluster: MockServer,
     _registry: MockServer,
+    /// Docker Hub, with the sample's base image.
+    hub: Served,
+    /// The person's registry, `localhost:5002`, with the base's layers.
+    pushed: Served,
     api: String,
+}
+
+/// A file of the sample's base image, as Docker Hub serves it.
+macro_rules! alpine {
+    ($file:literal) => {
+        &include_bytes!(concat!("fixtures/alpine/", $file))[..]
+    };
+}
+
+/// Docker Hub's answer for the sample's base image, whose layers it lacks.
+async fn docker_hub() -> Served {
+    let hub = Served::open().await;
+    {
+        let mut holds = hub.holds();
+        let index = holds.put_manifest(
+            "library/alpine",
+            "application/vnd.oci.image.index.v1+json",
+            alpine!("index.json"),
+        );
+        assert!(
+            include_str!("../../../fixtures/agents/echo/Dockerfile").contains(&index),
+            "the sample's base image is not the one in fixtures/alpine"
+        );
+        for manifest in [
+            alpine!("amd64-manifest.json"),
+            alpine!("arm64-manifest.json"),
+        ] {
+            let media_type = "application/vnd.oci.image.manifest.v1+json";
+            holds.put_manifest("library/alpine", media_type, manifest);
+        }
+        for config in [alpine!("amd64-config.json"), alpine!("arm64-config.json")] {
+            holds.put_blob(config);
+        }
+    }
+    hub
+}
+
+/// Puts the base's layers into the person's registry, as a push of it did.
+fn holding_the_base(registry: Served) -> Served {
+    for manifest in [
+        alpine!("amd64-manifest.json"),
+        alpine!("arm64-manifest.json"),
+    ] {
+        let manifest: Value = serde_json::from_slice(manifest).expect("JSON");
+        for layer in manifest["layers"].as_array().expect("layers") {
+            let digest = layer["digest"].as_str().expect("digest").to_owned();
+            registry.holds().blobs.insert(digest, Vec::new());
+        }
+    }
+    registry
 }
 
 impl Sample {
@@ -3762,14 +3689,38 @@ impl Sample {
         std::fs::write(host.machine.path("tenir/login.json"), sign_in.to_string())
             .expect("sign-in");
         let api = github.uri();
-        Self {
+        let sample = Self {
             host,
             world,
             _github: github,
             _cluster: cluster,
             _registry: registry,
+            hub: docker_hub().await,
+            pushed: holding_the_base(Served::open().await),
             api,
-        }
+        };
+        sample.reach();
+        sample
+    }
+
+    /// Has the step `sample` reach Docker Hub and the person's registry at
+    /// their stand-ins.
+    fn reach(&self) {
+        *self.host.machine.endpoints.lock().expect("the endpoints") = format!(
+            "docker.io=http://{},localhost:5002=http://{}",
+            self.hub.host(),
+            self.pushed.host()
+        );
+    }
+
+    /// The image pushed as `lab/echo:1.0`: its manifest, its digest and its
+    /// config.
+    fn image(&self) -> (Value, String, Value) {
+        let holds = self.pushed.holds();
+        let (manifest, digest) = holds.manifest("lab/echo", "1.0");
+        let config = &holds.blobs[manifest["config"]["digest"].as_str().expect("digest")];
+        let config = serde_json::from_slice(config).expect("JSON");
+        (manifest, digest, config)
     }
 
     /// The cluster's nodes, of these architectures, in place of its own.
@@ -3870,6 +3821,7 @@ fn both(output: &Output) -> String {
 #[tokio::test]
 async fn the_sample_task_is_kept_with_the_two_approvals_alone_and_the_charter_s_change_named() {
     let sample = Sample::new(KeepWrong::default()).await;
+    sample.host.machine.script("docker", "exit 1\n");
     let output = sample.run(&["--yes", "--approve", "build,placement"]);
     let text = both(&output);
     assert_eq!(output.status.code(), Some(0), "{text}");
@@ -3877,27 +3829,61 @@ async fn the_sample_task_is_kept_with_the_two_approvals_alone_and_the_charter_s_
     for token in [TOKEN, SIGN_IN, "ghr_"] {
         assert!(!text.contains(token), "a token was printed: {text}");
     }
-    // The sample agent: the repository's echo, built from its own folder
+    // The sample agent: the repository's echo, made as its build file says
     // and pushed to the cluster's registry, as the quickstart's step 9.
-    let made = |name: &str| {
-        std::fs::read_to_string(sample.host.machine.path("made").join(name)).unwrap_or_default()
-    };
-    assert_eq!(
-        made("echo-Dockerfile"),
-        include_str!("../../../fixtures/agents/echo/Dockerfile")
+    assert!(
+        sample.host.machine.log("docker").is_empty(),
+        "Tenir runs no docker, even where there is one"
     );
+    let (manifest, digest, config) = sample.image();
+    assert!(
+        text.contains(&format!("pushed localhost:5002/lab/echo:1.0@{digest}")),
+        "{text}"
+    );
+    let agent = {
+        let holds = sample.pushed.holds();
+        assert_eq!(holds.manifest("lab/echo", &digest).1, digest);
+        let layers = manifest["layers"].as_array().expect("layers");
+        assert_eq!(layers.len(), 2, "the base's one and the agent's");
+        holds.blobs[layers[1]["digest"].as_str().expect("digest")].clone()
+    };
+    let archive = sample.host.machine.path("layer.tar.gz");
+    std::fs::write(&archive, agent).expect("layer");
+    let tar = |args: &[&str]| {
+        let output = Command::new("tar").args(args).arg(&archive).output();
+        String::from_utf8(output.expect("tar").stdout).expect("UTF-8")
+    };
+    let listed = tar(&["-tvzf"]);
+    assert!(
+        listed
+            .lines()
+            .any(|l| l.starts_with("-rwxr-xr-x") && l.ends_with(" usr/local/bin/agent")),
+        "{listed}"
+    );
+    let file = Command::new("tar")
+        .arg("-xzOf")
+        .arg(&archive)
+        .arg("usr/local/bin/agent")
+        .output()
+        .expect("tar");
     assert_eq!(
-        made("echo-agent"),
+        String::from_utf8(file.stdout).expect("UTF-8"),
         include_str!("../../../fixtures/agents/echo/agent")
     );
-    assert!(sample.host.made("echo-agent-runnable"));
-    assert!(
-        made("echo-build")
-            .starts_with("build --pull --platform linux/arm64 --tag localhost:5002/lab/echo:1.0 "),
-        "{}",
-        made("echo-build")
+    // As the build file says, over alpine's own config.
+    assert_eq!(config["architecture"], "arm64");
+    assert_eq!(
+        config["config"],
+        json!({
+            "Env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+            "WorkingDir": "/",
+            "Entrypoint": ["/usr/local/bin/agent"],
+            "Labels": {
+                "dev.tenir.scenario.says-its-goal": r#"{ goal: "Write the release notes", check: { output: "^The goal was: Write the release notes$" } }"#,
+                "dev.tenir.pass": "2 of 2",
+            },
+        })
     );
-    assert_eq!(made("pushed"), "localhost:5002/lab/echo:1.0\n");
     let world = sample.world.lock().expect("the world").pulls.clone();
     // Declared in the person's name with the pushed image, the card's draft
     // committed, and merged: tenir declare and tenir accept, in one run.
@@ -3954,24 +3940,27 @@ async fn the_sample_task_is_kept_with_the_two_approvals_alone_and_the_charter_s_
 }
 
 #[tokio::test]
-async fn the_sample_is_built_for_the_nodes_architecture_not_the_machine_s() {
+async fn the_sample_is_made_for_the_nodes_architecture_not_the_machine_s() {
     let sample = Sample::new(KeepWrong::default()).await;
     sample.nodes(&["amd64", "amd64"]).await;
     let text = both(&sample.run(&["--yes"]));
-    let build = std::fs::read_to_string(sample.host.machine.path("made").join("echo-build"))
-        .unwrap_or_default();
     assert!(
-        build.starts_with("build --pull --platform linux/amd64 --tag localhost:5002/lab/echo:1.0 "),
-        "{build}{text}"
+        text.contains("for linux/amd64, the cluster's nodes"),
+        "{text}"
     );
+    assert_eq!(sample.image().2["architecture"], "amd64");
 }
 
 #[tokio::test]
-async fn no_sample_is_built_when_the_nodes_name_no_single_architecture() {
+async fn no_sample_is_made_when_the_nodes_name_no_single_architecture_the_base_has() {
     for (nodes, said) in [
         (&["arm64", "amd64"][..], "2 architectures, amd64 and arm64"),
         (&[][..], "report no architecture"),
         (&[""][..], "report no architecture"),
+        (
+            &["loong64"][..],
+            "has no image for linux/loong64, the architecture of the cluster's nodes; it has linux/amd64, linux/arm, linux/arm64, linux/386, linux/ppc64le, linux/riscv64, linux/s390x: onboard a cluster whose nodes are of one of those",
+        ),
     ] {
         let sample = Sample::new(KeepWrong::default()).await;
         sample.nodes(nodes).await;
@@ -3979,11 +3968,26 @@ async fn no_sample_is_built_when_the_nodes_name_no_single_architecture() {
         let text = both(&output);
         assert_ne!(output.status.code(), Some(0), "{text}");
         assert!(text.contains(said), "{text}");
-        for made in ["echo-build", "pushed"] {
-            assert!(!sample.host.made(made), "{made}: {text}");
-        }
+        assert_eq!(sample.pushed.writes().await, Vec::<String>::new(), "{text}");
         assert!(sample.state()["done"]["sample"].is_null());
     }
+}
+
+#[tokio::test]
+async fn a_base_image_that_is_not_its_digest_is_refused_before_a_push() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    for (_, bytes) in sample.hub.holds().manifests.values_mut() {
+        bytes.push(b' ');
+    }
+    let output = sample.run(&["--yes"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("making the sample agent's image") && text.contains("alpine:3.22@sha256:"),
+        "{text}"
+    );
+    assert_eq!(sample.pushed.writes().await, Vec::<String>::new());
+    assert!(sample.state()["done"]["sample"].is_null());
 }
 
 #[tokio::test]
@@ -5419,13 +5423,6 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
     );
     // No program made or removed anything on the machine, and GitHub's
     // record and apps were left as they are.
-    for line in sample.host.machine.log("docker") {
-        assert!(
-            line.ends_with("context ls --format {{json .}}")
-                || line.ends_with("info --format {{json .}}"),
-            "docker {line}"
-        );
-    }
     assert!(sample.host.machine.log("kind").is_empty());
     assert!(
         !sample
@@ -5914,12 +5911,34 @@ async fn the_step_install_writes_the_registry_s_secrets_from_the_files_and_a_pul
 
 #[tokio::test]
 async fn the_sample_is_pushed_with_tenir_s_file_alone_and_no_credential_is_printed() {
-    let sample = Sample::new(KeepWrong::default()).await;
+    let mut sample = Sample::new(KeepWrong::default()).await;
+    sample.pushed = holding_the_base(Served::asking("robot", REGISTRY_TOKEN).await);
+    sample.reach();
+    // Without a file nothing is pushed, and what to give is said.
+    let output = sample.run(&["--yes", "--approve", "build,placement"]);
+    let printed = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert!(
+        printed.contains("give credentials that push to the registry with --registry-auth"),
+        "{printed}"
+    );
+    assert!(sample.pushed.holds().manifests.is_empty());
+    // With a token that the registry does not take, neither.
     let token_file = sample.host.machine.path("registry-push");
-    std::fs::write(&token_file, format!("robot:{REGISTRY_TOKEN}\n")).expect("token file");
     sample.change_state(|state| {
         state["chosen"]["registryAuth"] = json!({ "push": token_file });
     });
+    std::fs::write(&token_file, "robot:another-token-never-to-be-printed\n").expect("token file");
+    let output = sample.run(&["--yes", "--approve", "build,placement"]);
+    let printed = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert!(
+        printed.contains("the credentials of --registry-auth must be able to push"),
+        "{printed}"
+    );
+    assert!(!printed.contains("another-token"), "{printed}");
+    assert!(sample.pushed.holds().manifests.is_empty());
+    std::fs::write(&token_file, format!("robot:{REGISTRY_TOKEN}\n")).expect("token file");
     // A title that carries the token: shown hidden, by value.
     sample
         .world
@@ -5932,20 +5951,11 @@ async fn the_sample_is_pushed_with_tenir_s_file_alone_and_no_credential_is_print
     let output = sample.run(&["--yes", "--approve", "build,placement"]);
     let printed = both(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
-    let made = |name: &str| {
-        std::fs::read_to_string(sample.host.machine.path("made").join(name)).expect(name)
-    };
-    let keys = sample.host.machine.path("tenir/onboard/lab/registry-push");
-    assert_eq!(
-        made("pushed-with"),
-        format!("{} unix:///stand-in/docker.sock\n", keys.display()),
-        "Tenir's own Docker configuration, and the daemon the context names"
-    );
-    let config: Value = serde_json::from_str(&made("push-config")).expect("JSON");
-    assert_eq!(
-        config,
-        json!({ "auths": { "localhost:5002": { "auth": basic("robot", REGISTRY_TOKEN) } } })
-    );
+    sample.image();
+    // Docker Hub got no credentials of the registry's.
+    for request in sample.hub.requests().await {
+        assert!(request.headers.get("authorization").is_none());
+    }
     assert!(!printed.contains(REGISTRY_TOKEN), "{printed}");
     assert!(
         printed.contains("[REDACTED_SECRET:registry-credential]"),

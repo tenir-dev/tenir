@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The step `sample`: Tenir's sample agent echo, from the repository's own
-//! fixture, built and pushed to the cluster's registry, then declared as the
+//! fixture, made and pushed to the cluster's registry, then declared as the
 //! first team's workload and accepted, in the person's name, as the
-//! quickstart's steps 9 and 10 do by hand. The draft that `tenir accept`
+//! quickstart's steps 9 and 10 do by hand. Tenir makes the image itself, as
+//! the fixture's build file says, so no builder is needed. The draft that `tenir accept`
 //! commits is in Tenir's card, so accepting waits for the card first.
 
 use std::collections::BTreeSet;
@@ -14,13 +15,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, anyhow};
 use reqwest::Method;
 use tenir_githost::github::{Acceptance, Accepted, Wait};
+use tenir_oci::append::{self, Append, AppendError, File};
+use tenir_oci::{Access, CredentialSource, Endpoint, WrapError};
 use tenir_record::Name;
 use tenir_record::values::{Login, WorkloadRef};
 
-use super::exec::{self, Change};
 use super::gh::GitHub;
 
-/// Tenir's sample agent, as the repository holds it.
+/// Tenir's sample agent, as the repository holds it: the build file, which
+/// the image is made by, and the file it copies.
 pub const DOCKERFILE: &str = include_str!("../../../../../fixtures/agents/echo/Dockerfile");
 pub const AGENT: &str = include_str!("../../../../../fixtures/agents/echo/agent");
 
@@ -30,9 +33,11 @@ pub const NAME: &str = "echo";
 /// The image's tag, as the quickstart gives it.
 const TAG: &str = "1.0";
 
-/// How long the image's build and its push may each take: the build pulls
-/// its base image.
-const BUILD_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// The mode the agent's file has in the repository, which `COPY` keeps.
+const MODE: u32 = 0o755;
+
+/// How long the image may take: its base image is read, and both are pushed.
+const IMAGE_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 /// How long Tenir has to post its card: the keeper ticks every 30 seconds,
 /// and on a cluster without a platform it reads the image alone.
@@ -55,30 +60,13 @@ pub struct Inputs<'a> {
     /// The cluster's context, and the kubeconfig that holds it.
     pub context: &'a str,
     pub kubeconfig: Option<&'a Path>,
-    pub docker_context: Option<&'a str>,
-    /// The folder of the Docker configuration that holds the registry's
-    /// push credentials alone, from `--registry-auth`.
-    pub push_config: Option<&'a Path>,
-    /// The image's build folder.
-    pub folder: &'a Path,
+    /// The registry's push credentials, from `--registry-auth`.
+    pub credentials: &'a CredentialSource,
+    /// Where a registry is reached when not at its own name.
+    pub endpoints: &'a [Endpoint],
     /// The app tenir-verify, whose check alone is the gate's.
     pub verify_app: u64,
     pub say: &'a (dyn Fn(&str) + Sync),
-}
-
-/// Where the Docker context, or the current one, reaches the daemon.
-async fn docker_host(context: Option<String>) -> anyhow::Result<String> {
-    let read = exec::Read::DockerHost { context };
-    let output = exec::run(&read, Duration::from_secs(30)).await?;
-    let host = output.stdout.trim().to_owned();
-    if !output.success || host.is_empty() {
-        anyhow::bail!(
-            "{} named no daemon to push with: {}",
-            read.shown(),
-            output.error_lines()
-        );
-    }
-    Ok(host)
 }
 
 /// The image the sample is pushed as.
@@ -86,14 +74,13 @@ pub fn image(registry: &str) -> String {
     format!("{}/{NAME}:{TAG}", registry.trim_end_matches('/'))
 }
 
-/// The platform the sample is built for: the one architecture of the
-/// cluster's nodes, never the machine's own by default.
-fn platform(context: &str, architectures: &BTreeSet<String>) -> anyhow::Result<String> {
+/// The architecture the sample is made for: the one of the cluster's nodes.
+fn architecture<'a>(context: &str, architectures: &'a BTreeSet<String>) -> anyhow::Result<&'a str> {
     let found: Vec<&str> = architectures.iter().map(String::as_str).collect();
     match found[..] {
-        [one] => Ok(format!("linux/{one}")),
+        [one] => Ok(one),
         [] => anyhow::bail!(
-            "the cluster's nodes, read through {context}, report no architecture, so the sample agent cannot be built for them: check with kubectl --context {context} get nodes that a node is there, then run tenir onboard again"
+            "the cluster's nodes, read through {context}, report no architecture, so the sample agent cannot be made for them: check with kubectl --context {context} get nodes that a node is there, then run tenir onboard again"
         ),
         _ => anyhow::bail!(
             "the cluster's nodes, read through {context}, are of {} architectures, {}, and Tenir runs agents on one per cluster: leave nodes of one architecture on the cluster, then run tenir onboard again, or onboard another cluster",
@@ -103,7 +90,144 @@ fn platform(context: &str, architectures: &BTreeSet<String>) -> anyhow::Result<S
     }
 }
 
-/// Builds, pushes, declares and accepts echo, each part once: a run again
+/// What a build file says, of the few instructions the sample's has.
+#[derive(Debug, PartialEq, Eq)]
+struct Recipe {
+    /// `FROM`: the base image, pinned by digest.
+    base: String,
+    /// `COPY`: the one file, and its path in the image.
+    file: (String, String),
+    labels: Vec<(String, String)>,
+    entrypoint: Vec<String>,
+}
+
+impl Recipe {
+    /// Reads a build file of `FROM`, one `COPY`, `LABEL`s and `ENTRYPOINT`,
+    /// each on its own line. Anything else is refused: the image would not
+    /// be what the file says.
+    fn parse(text: &str) -> anyhow::Result<Self> {
+        let mut base = None;
+        let mut file = None;
+        let mut labels = Vec::new();
+        let mut entrypoint = None;
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let read = || -> Option<()> {
+                let (instruction, rest) = line.split_once(' ')?;
+                let words: Vec<&str> = rest.split(' ').collect();
+                match (instruction, &words[..]) {
+                    ("FROM", [image]) if base.is_none() && image.contains("@sha256:") => {
+                        base = Some((*image).to_owned());
+                    }
+                    ("COPY", [from, to])
+                        if base.is_some()
+                            && file.is_none()
+                            && entrypoint.is_none()
+                            && !from.starts_with("--")
+                            && to.starts_with('/')
+                            && !to.ends_with('/') =>
+                    {
+                        file = Some(((*from).to_owned(), (*to).to_owned()));
+                    }
+                    ("LABEL", _) if file.is_some() && entrypoint.is_none() => {
+                        labels.push(label(rest)?);
+                    }
+                    ("ENTRYPOINT", _) if file.is_some() && entrypoint.is_none() => {
+                        entrypoint = Some(serde_json::from_str(rest).ok()?);
+                    }
+                    _ => return None,
+                }
+                Some(())
+            }();
+            if read.is_none() {
+                anyhow::bail!("the sample's build file has a line Tenir cannot make: {line}");
+            }
+        }
+        Ok(Self {
+            base: base.context("the sample's build file has no FROM with a digest")?,
+            file: file.context("the sample's build file has no COPY")?,
+            labels,
+            entrypoint: entrypoint.context("the sample's build file has no ENTRYPOINT")?,
+        })
+    }
+}
+
+/// One `key='value'` or `key="value"`, with nothing in it that a builder
+/// would change: no escape, and no variable.
+fn label(text: &str) -> Option<(String, String)> {
+    let (key, value) = text.split_once('=')?;
+    let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let value = value.strip_prefix(quote)?.strip_suffix(quote)?;
+    let plain = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && !value.contains([quote, '\\'])
+        && (quote == '\'' || !value.contains('$'));
+    plain.then(|| (key.to_owned(), value.to_owned()))
+}
+
+/// Makes the sample's image as its build file says and pushes it.
+async fn push(inputs: &Inputs<'_>, image: &str, architecture: &str) -> anyhow::Result<()> {
+    let recipe = Recipe::parse(DOCKERFILE)?;
+    let (from, path) = &recipe.file;
+    if from != "agent" {
+        anyhow::bail!("the sample's build file copies {from}, and the sample has the file agent");
+    }
+    let wanted = Append {
+        base: &recipe.base,
+        to: image,
+        architecture,
+        file: File {
+            from,
+            path,
+            mode: MODE,
+            contents: AGENT.as_bytes(),
+        },
+        labels: &recipe.labels,
+        entrypoint: &recipe.entrypoint,
+        credentials: inputs.credentials,
+        endpoints: inputs.endpoints,
+    };
+    match tokio::time::timeout(IMAGE_LIMIT, append::append(&wanted)).await {
+        Err(_) => anyhow::bail!(
+            "{image} was not made and pushed within {} minutes: run tenir onboard again",
+            IMAGE_LIMIT.as_secs() / 60
+        ),
+        Ok(Ok(made)) => {
+            (inputs.say)(&format!("pushed {}, on {}", made.image, made.base));
+            Ok(())
+        }
+        Ok(Err(AppendError::Base(WrapError::NoPlatform {
+            wanted, mut found, ..
+        }))) => {
+            // An index lists an architecture once for each of its variants.
+            found.dedup();
+            anyhow::bail!(
+                "the sample agent's base image, {}, has no image for linux/{wanted}, the architecture of the cluster's nodes; it has {}: onboard a cluster whose nodes are of one of those",
+                recipe.base,
+                found.join(", ")
+            )
+        }
+        Ok(Err(
+            error @ AppendError::Unwritable {
+                access: Access::Denied { .. },
+                ..
+            },
+        )) => {
+            let error = anyhow::Error::new(error);
+            Err(match inputs.credentials {
+                CredentialSource::None => error.context("the sample agent was not pushed: give credentials that push to the registry with --registry-auth, then run tenir onboard again"),
+                _ => error.context("the sample agent was not pushed: the credentials of --registry-auth must be able to push to the registry"),
+            })
+        }
+        Ok(Err(error)) => Err(anyhow::Error::new(error).context("making the sample agent's image")),
+    }
+}
+
+/// Makes, pushes, declares and accepts echo, each part once: a run again
 /// goes on from the declaration it finds open, and the task is accepted once
 /// the record's main holds its file.
 pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
@@ -154,40 +278,12 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
             leftover(&github, inputs.record, &branch, &found).await?;
             let architectures =
                 super::cluster::architectures(inputs.kubeconfig, inputs.context).await?;
-            let platform = platform(inputs.context, &architectures)?;
+            let architecture = architecture(inputs.context, &architectures)?;
             let image = image(inputs.registry);
-            folder(inputs.folder)?;
             say(&format!(
-                "building the sample agent echo as {image} for {platform}, the cluster's nodes, and pushing it"
+                "making the sample agent echo as {image} for linux/{architecture}, the cluster's nodes, and pushing it"
             ));
-            let context = inputs.docker_context.map(str::to_owned);
-            exec::must(
-                &Change::BuildFolder {
-                    context: context.clone(),
-                    platform,
-                    tag: image.clone(),
-                    folder: inputs.folder.to_owned(),
-                },
-                BUILD_LIMIT,
-            )
-            .await?;
-            // The push reads the registry's credentials from Tenir's file
-            // alone, never from the person's Docker configuration and its
-            // helpers: the daemon is reached where the context points.
-            let daemon = match inputs.push_config {
-                Some(_) => Some(docker_host(context.clone()).await?),
-                None => None,
-            };
-            exec::must(
-                &Change::Push {
-                    context,
-                    tag: image.clone(),
-                    config: inputs.push_config.map(Path::to_owned),
-                    host: daemon,
-                },
-                BUILD_LIMIT,
-            )
-            .await?;
+            push(inputs, &image, architecture).await?;
             let change = tenir_api::actions::declare(&record, &login, &image, &team, &name)?;
             let opened = host
                 .open(&change)
@@ -288,20 +384,6 @@ async fn leftover(
     Ok(())
 }
 
-/// The image's build folder: the fixture's build file and agent.
-fn folder(dir: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let dockerfile = dir.join("Dockerfile");
-    std::fs::write(&dockerfile, DOCKERFILE)
-        .with_context(|| format!("writing {}", dockerfile.display()))?;
-    let agent = dir.join("agent");
-    std::fs::write(&agent, AGENT).with_context(|| format!("writing {}", agent.display()))?;
-    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("making {} runnable", agent.display()))?;
-    Ok(())
-}
-
 /// Waits for Tenir's card on the declaration, the latest comment of the
 /// charter's bot that holds a draft, as `tenir accept` reads it.
 async fn card(
@@ -398,36 +480,94 @@ mod tests {
     }
 
     #[test]
-    fn the_sample_is_built_for_the_one_architecture_of_the_nodes() {
-        let of =
-            |names: &[&str]| platform("gke-lab", &names.iter().map(|n| (*n).to_owned()).collect());
-        assert_eq!(of(&["amd64"]).expect("amd64"), "linux/amd64");
-        assert_eq!(of(&["arm64"]).expect("arm64"), "linux/arm64");
+    fn the_sample_is_made_for_the_one_architecture_of_the_nodes() {
+        let of = |names: &[&str]| {
+            let names = names.iter().map(|n| (*n).to_owned()).collect();
+            architecture("gke-lab", &names).map(str::to_owned)
+        };
+        assert_eq!(of(&["amd64"]).expect("amd64"), "amd64");
+        assert_eq!(of(&["arm64"]).expect("arm64"), "arm64");
         let none = of(&[]).expect_err("no architecture").to_string();
         assert!(none.contains("report no architecture"), "{none}");
         let two = of(&["arm64", "amd64"]).expect_err("two").to_string();
         assert!(two.contains("2 architectures, amd64 and arm64"), "{two}");
     }
 
+    /// What the build file says, word for word.
     #[test]
-    fn the_build_folder_holds_the_build_file_and_a_runnable_agent() {
+    fn the_sample_s_build_file_is_read_whole() {
+        let recipe = Recipe::parse(DOCKERFILE).expect("the build file");
+        let pair = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+        assert_eq!(
+            recipe,
+            Recipe {
+                base: "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f".to_owned(),
+                file: pair("agent", "/usr/local/bin/agent"),
+                labels: vec![
+                    pair(
+                        "dev.tenir.scenario.says-its-goal",
+                        r#"{ goal: "Write the release notes", check: { output: "^The goal was: Write the release notes$" } }"#,
+                    ),
+                    pair("dev.tenir.pass", "2 of 2"),
+                ],
+                entrypoint: vec!["/usr/local/bin/agent".to_owned()],
+            }
+        );
+        // The mode the image's file gets is the one COPY keeps.
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let at = dir.path().join("echo");
-        folder(&at).expect("folder");
-        folder(&at).expect("a second time, over the first");
-        assert_eq!(
-            std::fs::read_to_string(at.join("Dockerfile")).expect("Dockerfile"),
-            DOCKERFILE
-        );
-        assert_eq!(
-            std::fs::read_to_string(at.join("agent")).expect("agent"),
-            AGENT
-        );
-        let mode = std::fs::metadata(at.join("agent"))
-            .expect("agent")
+        let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/agents/echo/agent");
+        let mode = std::fs::metadata(agent)
+            .expect("the agent")
             .permissions()
             .mode();
-        assert_eq!(mode & 0o777, 0o755);
+        assert_eq!(mode & 0o111, MODE & 0o111, "{mode:o}");
+    }
+
+    #[test]
+    fn a_build_file_that_says_more_than_tenir_makes_is_refused() {
+        let with = |line: &str| {
+            let file = DOCKERFILE.replace("\nENTRYPOINT", &format!("\n{line}\nENTRYPOINT"));
+            assert!(file.contains(line) || line.is_empty(), "{file}");
+            Recipe::parse(&file)
+        };
+        with("").expect("the build file as it is");
+        for line in [
+            "RUN apk add curl",
+            "ENV A=b",
+            "USER 1000",
+            "WORKDIR /work",
+            "CMD [\"/bin/sh\"]",
+            "COPY other /other",
+            "COPY --chmod=0755 agent /agent",
+            "FROM alpine:3.22",
+            "LABEL a=b",
+            "LABEL a=\"$b\"",
+            "LABEL a=\"b\" c=\"d\"",
+            "LABEL a=\"b\\",
+            "ADD agent /agent",
+        ] {
+            let error = with(line).expect_err(line).to_string();
+            assert!(
+                error.contains("a line Tenir cannot make"),
+                "{line}: {error}"
+            );
+        }
+        for (gone, why) in [
+            ("ENTRYPOINT", "no ENTRYPOINT"),
+            ("COPY agent", "cannot make"),
+            ("FROM", "cannot make"),
+        ] {
+            let file: Vec<&str> = DOCKERFILE
+                .lines()
+                .filter(|l| !l.starts_with(gone))
+                .collect();
+            let error = Recipe::parse(&file.join("\n")).expect_err(gone).to_string();
+            assert!(error.contains(why), "{gone}: {error}");
+        }
+        let untied = DOCKERFILE.replace(
+            &DOCKERFILE[DOCKERFILE.find("@sha256").expect("@")..][..72],
+            "",
+        );
+        assert!(Recipe::parse(&untied).is_err(), "{untied}");
     }
 }

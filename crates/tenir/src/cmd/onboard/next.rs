@@ -297,7 +297,6 @@ mod tests {
             repository: plan::DEFAULT_REPOSITORY.into(),
             cluster: plan::DEFAULT_CLUSTER.into(),
             team: plan::DEFAULT_TEAM.into(),
-            docker: None,
             context: None,
             kubeconfig: None,
             registry: None,
@@ -363,24 +362,24 @@ mod tests {
 
     #[test]
     fn a_missing_finding_of_the_person_s_waits_with_its_fix() {
-        let mut sample = step(StepId::Sample);
-        sample.waits_on = vec!["machine.docker"];
+        let mut images = step(StepId::Images);
+        images.waits_on = vec!["registry.named"];
         let finding = Finding::missing(
-            "machine.docker",
-            Probe::Machine,
-            "Docker does not answer.",
-            "start Docker",
+            "registry.named",
+            Probe::Registry,
+            "No registry is named.",
+            "name one with --registry",
         );
         assert_eq!(finding.status, Status::Missing);
-        let wait = judge(&sample, &[finding], Some(&agreed()))
+        let wait = judge(&images, &[finding], Some(&agreed()))
             .waits
             .expect("waits");
         assert_eq!(
             wait.fixes,
             [Fix {
-                id: "machine.docker".into(),
-                what: "Docker does not answer.".into(),
-                fix: "start Docker".into()
+                id: "registry.named".into(),
+                what: "No registry is named.".into(),
+                fix: "name one with --registry".into()
             }]
         );
         assert_eq!(wait.then, "tenir onboard");

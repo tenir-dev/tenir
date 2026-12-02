@@ -250,12 +250,12 @@ not_down() { silent "${c}/tenir.log" "argv: onboard down"; }
 keys_in_seed() {
   [[ "$(grep -c "^key: ${c}/seed/onboard/onboard-test/" "${c}/tenir.log")" == 4 ]] && silent "${c}/tenir.log" "key missing"
 }
-github_side="done: cluster docker gate owner record repository ruleset-check team tenir-app tenir-install verify-app verify-install"
+github_side="done: cluster gate owner record repository ruleset-check team tenir-app tenir-install verify-app verify-install"
 # The tools of the list that the system's own folders hold, as the summary
 # names them.
 others() {
   local tool dir found=""
-  for tool in kind kubectl crane jq go cargo; do
+  for tool in docker kind kubectl crane jq go cargo; do
     for dir in /usr/bin /bin /usr/sbin /sbin; do
       if [[ -x "${dir}/${tool}" ]]; then
         found="${found} ${tool}"
@@ -263,7 +263,7 @@ others() {
       fi
     done
   done
-  echo "the fresh PATH holds, besides docker and gh:${found:- none of kind, kubectl, crane, jq, go and cargo}"
+  echo "the fresh PATH holds, besides gh:${found:- none of docker, kind, kubectl, crane, jq, go and cargo}"
 }
 
 case_kept() {
@@ -337,7 +337,7 @@ state["agreed"]["cluster"] = "2026-11-02T00:00:00Z"'
   check "it says which steps it does again" says "${c}/out" "the seed's steps after the gate are done again: build context images install kept kind-cluster placement runner sample"
   check "its state starts after the gate" says_line "${c}/tenir.log" "${github_side}"
   check "its state has no cluster, runner, keeper or images of the seed's" says_line "${c}/tenir.log" "slots: agreed apps chosen cluster done gate record version"
-  check "its choices name no context or registry of the seed's" says_line "${c}/tenir.log" "chosen: docker owner repository team"
+  check "its choices name no context or registry of the seed's" says_line "${c}/tenir.log" "chosen: owner repository team"
   check "its record names no runner" says_line "${c}/tenir.log" "record: commit defaultBranch repository"
   check "its state has the GitHub side agreed, not the cluster" says_line "${c}/tenir.log" "agreed: github"
   check "the seed is as it was" seed_unchanged
@@ -682,8 +682,42 @@ case_nodocker() {
   setup nodocker kept
   : >"${c}/docker-down"
   run
+  check "a cluster, a registry and a bucket given need no Docker: it ends with 0" status_is 0
+  check "it runs no docker" [ ! -e "${c}/docker.log" ]
+  check "it runs no kind" [ ! -e "${c}/kind.log" ]
+  check "the person's PATH has no docker of this machine's" silent "${c}/tenir.log" "docker: ${c}"
+}
+
+case_nodockerstandins() {
+  setup nodockerstandins kept
+  local rest=${WHERE#*--context lab }
+  : >"${c}/docker-down"
+  for WHERE in --stand-ins "--stand-in-cluster ${rest}"; do
+    run
+    check "${WHERE%% *} ends with 2" status_is 2
+    check "it says Docker does not answer" says "${c}/out" "NOT STARTED: Docker does not answer: Cannot connect to the Docker daemon"
+    check "it changes nothing on the record" no_writes
+  done
+}
+
+case_images() {
+  setup images kept
+  mkdir -p "${c}/layouts/tenir-${version}"
+  printf 'robot:a-token\n' >"${c}/where/token"
+  WHERE="${WHERE/registry-auth.json/token}"
+  run TENIR_ONBOARD_IMAGES="${c}/layouts/" TENIR_IMAGE_REPOSITORY=
+  check "it ends with 0" status_is 0
+  check "tenir onboard is given the layouts" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement ${WHERE} --images-from ${c}/layouts"
+  check "Tenir's own image comes from the registry" says_line "${c}/tenir.log" "TENIR_IMAGE_REPOSITORY=registry.test/agents/tenir"
+  check "it pushes nothing itself" [ ! -e "${c}/docker.log" ]
+}
+
+case_noimages() {
+  setup noimages kept
+  run TENIR_ONBOARD_IMAGES="${c}/nowhere"
   check "it ends with 2" status_is 2
-  check "it says Docker does not answer" says "${c}/out" "NOT STARTED: Docker does not answer: Cannot connect to the Docker daemon"
+  check "it says there is no folder" says "${c}/out" "NOT STARTED: TENIR_ONBOARD_IMAGES names no folder: ${c}/nowhere"
+  check "it changes nothing on the record" no_writes
 }
 
 case_locked() {
@@ -1025,7 +1059,7 @@ cases=("$@")
 if ((${#cases[@]} == 0)); then
   cases=(kept renewed moved pastgate leftopen lifted failed waits nokept nopull tampered secret slow keep downfails
     nomove norestore stopped liftlost noonboard liftrefused url urlwrongpin pinned wrongpin usage noreset wrongreset noseed
-    notseed nogate version twoclusters signedout notadmin diverged nodocker locked seed seedthere until untilnot standins
+    notseed nogate version twoclusters signedout notadmin diverged nodocker nodockerstandins images noimages locked seed seedthere until untilnot standins
     standinskept standinsfail standinsandwhere nowhere noregistry halfbucket nobucket provider halfprovider readauth nokubeconfig credstore
     incluster inclusterread inclusterandcontext nodes nodestoken nodesplain nodesnone nodeshalf)
 fi

@@ -163,6 +163,20 @@ pub fn layouts_hint(flag: &str) -> String {
     )
 }
 
+/// `wanted` in the layouts. When it is what the copy makes, Tenir's own image
+/// in the repository it goes to, as a gate that pulls it from there has it
+/// named, the layouts hold it under tenir-dev's name.
+fn in_layouts<'a>(
+    layouts: &'a Layouts,
+    wanted: &str,
+    to: &str,
+) -> Option<&'a tenir_oci::layout::Image> {
+    layouts.find(wanted).or_else(|| {
+        let tag = wanted.strip_prefix(to)?.strip_prefix(':')?;
+        layouts.find(&format!("{}:{tag}", mirror::TENIR_REPOSITORY))
+    })
+}
+
 /// The image to copy from a layout: `wanted`, pinned to the digest the
 /// layout holds it under.
 fn pinned_to(wanted: &str, digest: &str) -> String {
@@ -202,7 +216,7 @@ pub async fn copy_release(
         let tag = tag_of(&wanted, tenir.as_deref());
         let done = async {
             let to = target_repository(&wanted.to)?;
-            let found = layouts.and_then(|l| l.find(&wanted.from));
+            let found = layouts.and_then(|l| in_layouts(l, &wanted.from, &to));
             let image = match found {
                 Some(found) => pinned_to(&wanted.from, &found.digest),
                 None => copy::pin(&wanted.from, credentials, endpoints).await?,
@@ -352,7 +366,7 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::{host, pinned_to, release, tag_of};
+    use super::{host, in_layouts, open_layouts, pinned_to, release, tag_of};
     use tenir_packs::mirror;
     use tenir_record::values::RegistryPath;
 
@@ -397,6 +411,42 @@ mod tests {
             ),
             "ghcr.io/tenir-dev/tenir-packs/ax-server:1@sha256:2"
         );
+    }
+
+    #[test]
+    fn tenir_s_own_image_is_in_the_layouts_for_the_repository_it_goes_to() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let digest = format!("sha256:{}", "a".repeat(64));
+        std::fs::write(
+            dir.path().join("index.json"),
+            format!(r#"{{"schemaVersion":2,"manifests":[{{"digest":"{digest}"}}]}}"#),
+        )
+        .expect("index");
+        std::fs::write(
+            dir.path().join("REFERENCE"),
+            format!("ghcr.io/tenir-dev/tenir:0.7.0@{digest}\n"),
+        )
+        .expect("reference");
+        let layouts = open_layouts(dir.path()).expect("the layouts");
+        let to = "registry.test:5000/acme/tenir";
+        let found = |wanted: &str| in_layouts(&layouts, wanted, to).map(|i| i.digest.clone());
+        assert_eq!(
+            found("ghcr.io/tenir-dev/tenir:0.7.0").as_deref(),
+            Some(&*digest)
+        );
+        assert_eq!(
+            found("registry.test:5000/acme/tenir:0.7.0").as_deref(),
+            Some(&*digest)
+        );
+        // Another release, and another repository, which may hold another
+        // image under the tag.
+        for other in [
+            "registry.test:5000/acme/tenir:0.7.1",
+            "registry.test:5000/acme/tenirs:0.7.0",
+            "ghcr.io/acme/tenir:0.7.0",
+        ] {
+            assert_eq!(found(other), None, "{other}");
+        }
     }
 
     #[test]

@@ -42,8 +42,8 @@ enum Command {
     Hold(cmd::pin::Hold),
     /// Run the keeper, inside the cluster.
     Keeper(cmd::keeper::Keeper),
-    /// Take this machine, with Docker and a signed-in gh, to a task that
-    /// Tenir keeps on a kind cluster; `discover` first, which only reads.
+    /// Take your own cluster and registry, with a signed-in gh, to a task
+    /// that Tenir keeps; `discover` first, which only reads.
     Onboard(cmd::onboard::Onboard),
     /// Keep a component at a version, in your name; ops only.
     Pin(cmd::pin::Pin),
