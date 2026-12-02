@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Runs suite/onboard.sh against stand-ins of tenir, gh, Docker, the
 # stand-ins' script and the suite's secret filter, which standins/ holds, in
-# one case after another.
+# one case after another; and suite/onboard/stand-ins.sh cluster against
+# stand-ins of Docker and kind.
 # Each case has a folder of its own: the stand-ins on its PATH, a seed, the
 # record as the stand-in gh holds it, a release of the stand-in tenir, which
 # the test's install line installs from 127.0.0.1, and the files of a
@@ -82,7 +83,7 @@ setup() {
   c=${work}/$1
   local made=${3:-${work}/$1/seed} keys s file
   mkdir -p "${c}/bin" "${c}/gh/pulls" "${c}/release" "${c}/home"
-  for s in gh docker tenir-suite stand-ins; do bake "${here}/standins/${s}.sh" "${c}/bin/${s}"; done
+  for s in gh docker kind tenir-suite stand-ins; do bake "${here}/standins/${s}.sh" "${c}/bin/${s}"; done
   bake "${here}/standins/tenir.sh" "${c}/tenir" "behaviour=$2"
   tar -C "${c}" -czf "${c}/release/tenir-${version}-$(platform).tar.gz" tenir
   (cd "${c}/release" && sums "tenir-${version}-$(platform).tar.gz" >SHA256SUMS)
@@ -171,6 +172,43 @@ run() {
     echo $? >"${c}/status"
   fi
 }
+
+# Runs suite/onboard/stand-ins.sh cluster in the case's folder with the
+# arguments $@, into where/made.
+make_cluster() {
+  env -i HOME="${c}/home" PATH="${c}/bin:${system}" TMPDIR="${TMPDIR:-/tmp}" "${shell}" \
+    "${here}/stand-ins.sh" cluster "${c}/where/made" "$@" >"${c}/out" 2>&1
+  echo $? >"${c}/status"
+}
+
+# What the plugin prints for a kubelet's request, run as a kubelet runs it
+# from the folder $1, with the arguments that the config $2 gives it and no
+# PATH, is the response that gives the registry $3 the username $4 and the
+# password $5. The shell is this machine's dash under the plugin's name, since
+# macOS kills a copy of its own.
+answers() {
+  local script dash=/bin/dash
+  [[ -x ${dash} ]] || dash=/bin/sh
+  script=$(sed -n "s/^  - '\(.*\)'\$/\1/p" "$2")
+  printf '{"kind":"CredentialProviderRequest","apiVersion":"credentialprovider.kubelet.k8s.io/v1","image":"%s/agents/echo:1"}' "$3" |
+    (
+      # shellcheck disable=SC2123 # the plugin has no PATH to use
+      PATH=/nowhere
+      exec -a "$1/tenir-any-registry-sign-in" "${dash}" -c "${script}"
+    ) >"${c}/response.json" || return 1
+  python3 -I - "${c}/response.json" "$3" "$4" "$5" <<'EOF'
+import json, sys
+path, host, user, password = sys.argv[1:5]
+sys.exit(json.load(open(path)) != {
+    "kind": "CredentialProviderResponse", "apiVersion": "credentialprovider.kubelet.k8s.io/v1",
+    "cacheKeyType": "Registry", "auth": {host: {"username": user, "password": password}}})
+EOF
+}
+
+# Every file of the folder $1 is its owner's alone.
+all_private() { [[ -n "$(find "$1" -type f)" && -z "$(find "$1" \( -perm -0040 -o -perm -0020 -o -perm -0010 -o -perm -0004 -o -perm -0002 -o -perm -0001 \) -print)" ]]; }
+# None of the case's output, logs and kind's config holds $1.
+nowhere_said() { ! grep -qF -- "$1" "${c}/out" "${c}"/*.log "${c}"/kind.yaml "${c}/where/made/stand-ins.env" 2>/dev/null; }
 
 check() {
   local what=$1
@@ -776,6 +814,167 @@ case_provider() {
   run
   check "it ends with 0" status_is 0
   check "tenir onboard is given both paths" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement ${WHERE}"
+  check "it makes no cluster" [ ! -e "${c}/stand-ins.log" ]
+  check "it touches no node" silent "${c}/docker.log" "argv: exec"
+}
+
+case_incluster() {
+  setup incluster kept
+  local rest=${WHERE#*--context lab } made
+  WHERE="--stand-in-cluster ${rest}"
+  run
+  made=$(sed -n 's/^argv: cluster \([^ ]*\) .*/\1/p' "${c}/stand-ins.log")
+  check "it ends with 0" status_is 0
+  check "the nodes sign in with the push credentials, at GKE's paths" says_line "${c}/stand-ins.log" \
+    "argv: cluster ${made} --registry registry.test/agents --registry-auth ${c}/where/registry-auth.json --image-credential-provider-config /etc/srv/kubernetes/cri_auth_config.yaml --image-credential-provider-bin-dir /home/kubernetes/bin"
+  check "tenir onboard is given the cluster and the paths" says_line "${c}/tenir.log" \
+    "argv: onboard --yes --approve build,placement --kubeconfig ${made}/kubeconfig --context kind-tenir-any-test ${rest} --image-credential-provider-config /etc/srv/kubernetes/cri_auth_config.yaml --image-credential-provider-bin-dir /home/kubernetes/bin"
+  check "it takes the cluster down" says_line "${c}/stand-ins.log" "argv: down ${made}"
+}
+
+case_inclusterread() {
+  setup inclusterread kept
+  echo '{"auths": {"registry.test": {"auth": "cmVhZDpvbmx5"}}}' >"${c}/where/read-auth.json"
+  WHERE="--stand-in-cluster ${WHERE#*--context lab } --registry-read-auth ${c}/where/read-auth.json"
+  WHERE="${WHERE} --image-credential-provider-config /etc/providers.yaml --image-credential-provider-bin-dir /opt/bin"
+  run
+  check "it ends with 0" status_is 0
+  check "the nodes sign in with the read credentials, at the paths given" says "${c}/stand-ins.log" \
+    "--registry-auth ${c}/where/read-auth.json --image-credential-provider-config /etc/providers.yaml --image-credential-provider-bin-dir /opt/bin"
+  check "tenir onboard is given the paths" says "${c}/tenir.log" "--image-credential-provider-config /etc/providers.yaml --image-credential-provider-bin-dir /opt/bin"
+}
+
+case_inclusterandcontext() {
+  setup inclusterandcontext kept
+  WHERE="--stand-in-cluster ${WHERE}"
+  run
+  check "it ends with 2" status_is 2
+  check "it says the test makes the cluster" says "${c}/out" "--stand-in-cluster makes the cluster: name no --kubeconfig and no --context with it"
+  check "it makes no cluster" [ ! -e "${c}/stand-ins.log" ]
+}
+
+case_nodes() {
+  setup nodes kept
+  local made=${c}/where/made/stand-ins/node-credentials
+  # A password as a key file is: long, with quotes, a colon and a backslash.
+  local user=_json_key password='{"key": "not:a\\nkey"}'
+  printf '{"auths": {"other.test": {"auth": "eDp5"}, "https://registry.test": {"auth": "%s"}}}\n' \
+    "$(printf '%s:%s' "${user}" "${password}" | base64 | tr -d '\n')" >"${c}/where/registry-auth.json"
+  make_cluster --registry registry.test/agents --registry-auth "${c}/where/registry-auth.json"
+  check "it ends with 0" status_is 0
+  check "kind is given the mounts and the kubelet's two flags" diff - "${c}/kind.yaml" <<EOF
+# The cluster that Agent Substrate v1.0.0's hack/create-kind-cluster.sh
+# makes, with its defaults: one node, IPv4, and no /dev/kvm.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  extraMounts:
+  - hostPath: "${made}/config.yaml"
+    containerPath: "/etc/srv/kubernetes/cri_auth_config.yaml"
+    readOnly: true
+  - hostPath: "${made}/bin"
+    containerPath: "/home/kubernetes/bin"
+    readOnly: true
+featureGates:
+  ClusterTrustBundle: true
+  ClusterTrustBundleProjection: true
+  PodCertificateRequest: true
+runtimeConfig:
+  "certificates.k8s.io/v1beta1": "true"
+networking:
+  ipFamily: ipv4
+kubeadmConfigPatches:
+- |
+  kind: KubeletConfiguration
+  serializeImagePulls: false
+  maxParallelImagePulls: 4
+- |
+  kind: InitConfiguration
+  nodeRegistration:
+    kubeletExtraArgs:
+    - name: image-credential-provider-config
+      value: "/etc/srv/kubernetes/cri_auth_config.yaml"
+    - name: image-credential-provider-bin-dir
+      value: "/home/kubernetes/bin"
+- |
+  kind: JoinConfiguration
+  nodeRegistration:
+    kubeletExtraArgs:
+    - name: image-credential-provider-config
+      value: "/etc/srv/kubernetes/cri_auth_config.yaml"
+    - name: image-credential-provider-bin-dir
+      value: "/home/kubernetes/bin"
+EOF
+  check "the provider's config matches the registry's host" diff - "${made}/config.yaml" <<'EOF'
+apiVersion: kubelet.config.k8s.io/v1
+kind: CredentialProviderConfig
+providers:
+- name: tenir-any-registry-sign-in
+  apiVersion: credentialprovider.kubelet.k8s.io/v1
+  matchImages:
+  - "registry.test"
+  defaultCacheDuration: 1h
+  args:
+  - "-c"
+  - '. "${0%/*}/tenir-any-registry-sign-in.sh"'
+EOF
+  check "the plugin is the node image's dash" says "${made}/bin/tenir-any-registry-sign-in" "/usr/bin/dash of tenir-any-shell"
+  check "the plugin may run" [ -x "${made}/bin/tenir-any-registry-sign-in" ]
+  check "the plugin answers the kubelet with the credentials" answers "${made}/bin" "${made}/config.yaml" registry.test "${user}" "${password}"
+  # As atelet has it, mounted at a path of its own.
+  mv "${made}/bin" "${c}/elsewhere"
+  check "the plugin answers from another folder" answers "${c}/elsewhere" "${made}/config.yaml" registry.test "${user}" "${password}"
+  mv "${c}/elsewhere" "${made}/bin"
+  check "the folder is private" [ "$(mode "${made}")$(mode "${made}/bin")$(mode "${c}/where/made")" = 700700700 ]
+  check "each file is private" all_private "${made}"
+  check "the response is of mode 600" [ "$(mode "${made}/bin/response.json")" = 600 ]
+  check "nothing printed holds the password" nowhere_said "not:a"
+  check "nothing printed holds it encoded" nowhere_said "$(printf '%s:%s' "${user}" "${password}" | base64 | cut -c1-20)"
+  check "the cluster's kubeconfig and context are written" says_line "${c}/where/made/stand-ins.env" "context=kind-tenir-any-test"
+  env -i HOME="${c}/home" PATH="${c}/bin:${system}" "${shell}" "${here}/stand-ins.sh" down "${c}/where/made" >>"${c}/out" 2>&1
+  check "taking the cluster down removes the credentials" [ ! -e "${made}" ]
+}
+
+case_nodestoken() {
+  setup nodestoken kept
+  local made=${c}/where/made/stand-ins/node-credentials
+  echo 'reader:a-stand-in:token' >"${c}/where/token"
+  make_cluster --registry localhost:5021/agents --registry-auth "${c}/where/token" \
+    --image-credential-provider-config /etc/providers.yaml --image-credential-provider-bin-dir /opt/bin
+  check "it ends with 0" status_is 0
+  check "the plugin answers with the token" answers "${made}/bin" "${made}/config.yaml" localhost:5021 reader a-stand-in:token
+  check "the config goes to the path given" says "${c}/kind.yaml" 'containerPath: "/etc/providers.yaml"'
+  check "the plugin goes to the folder given" says "${c}/kind.yaml" 'containerPath: "/opt/bin"'
+  check "nothing is at GKE's paths" silent "${c}/kind.yaml" /kubernetes
+  check "nothing printed holds the token" nowhere_said a-stand-in
+}
+
+case_nodesplain() {
+  setup nodesplain kept
+  make_cluster
+  check "it ends with 0" status_is 0
+  check "kind is given no mount" silent "${c}/kind.yaml" extraMounts
+  check "the kubelet is given no provider" silent "${c}/kind.yaml" credential
+  check "no credentials are written" [ ! -e "${c}/where/made/stand-ins/node-credentials" ]
+}
+
+case_nodesnone() {
+  setup nodesnone kept
+  echo '{"auths": {"other.test": {"auth": "c2VjcmV0OndvcmRz"}}}' >"${c}/where/registry-auth.json"
+  make_cluster --registry registry.test/agents --registry-auth "${c}/where/registry-auth.json"
+  check "it ends with 1" status_is 1
+  check "it says the registry has no entry" says "${c}/out" "${c}/where/registry-auth.json: has no entry for registry.test under auths"
+  check "it makes no cluster" silent "${c}/kind.log" "create cluster"
+  check "nothing printed holds the credentials" nowhere_said c2VjcmV0OndvcmRz
+}
+
+case_nodeshalf() {
+  setup nodeshalf kept
+  make_cluster --registry registry.test/agents --registry-auth "${c}/where/registry-auth.json" --image-credential-provider-config /etc/providers.yaml
+  check "it ends with 1" status_is 1
+  check "it asks for both paths" says "${c}/out" "both paths or neither"
+  check "it makes no cluster" silent "${c}/kind.log" "create cluster"
 }
 
 case_halfprovider() {
@@ -827,7 +1026,8 @@ if ((${#cases[@]} == 0)); then
   cases=(kept renewed moved pastgate leftopen lifted failed waits nokept nopull tampered secret slow keep downfails
     nomove norestore stopped liftlost noonboard liftrefused url urlwrongpin pinned wrongpin usage noreset wrongreset noseed
     notseed nogate version twoclusters signedout notadmin diverged nodocker locked seed seedthere until untilnot standins
-    standinskept standinsfail standinsandwhere nowhere noregistry halfbucket nobucket provider halfprovider readauth nokubeconfig credstore)
+    standinskept standinsfail standinsandwhere nowhere noregistry halfbucket nobucket provider halfprovider readauth nokubeconfig credstore
+    incluster inclusterread inclusterandcontext nodes nodestoken nodesplain nodesnone nodeshalf)
 fi
 echo "suite/onboard.sh with ${shell}: $("${shell}" --version | head -n 1)"
 for name in "${cases[@]}"; do

@@ -40,7 +40,16 @@
 #                                              for a registry that asks the
 #                                              nodes to sign in; a run gives
 #                                              the paths its seed was given
-# or --stand-ins, with which the test makes them itself in Docker, by
+# --stand-in-cluster in place of --kubeconfig and --context has the test make
+# the kind cluster tenir-any-test in Docker, by suite/onboard/stand-ins.sh,
+# and take it down after the run. Its nodes sign in to the registry with
+# --registry-read-auth, or without it --registry-auth, through a kubelet
+# credential provider at the two paths, GKE's when they are not given
+# (/etc/srv/kubernetes/cri_auth_config.yaml and /home/kubernetes/bin), which
+# tenir onboard is then given too. No node of a cluster named by --context is
+# touched.
+#
+# Or --stand-ins, with which the test makes them itself in Docker, by
 # suite/onboard/stand-ins.sh: the kind cluster tenir-any-test, the registry
 # tenir-any-registry that takes a push only with credentials, and the S3
 # store tenir-any-s3, all taken down after the run. GitHub's runners cannot
@@ -81,8 +90,9 @@
 # is signed in as it is here.
 #
 # It needs Docker, gh signed in as an administrator of the record, curl,
-# python3, and cargo unless TENIR_SUITE_BIN is set; with --stand-ins also
-# kind from v0.33.0 on (KIND names one), kubectl and openssl, and with
+# python3, and cargo unless TENIR_SUITE_BIN is set; with --stand-ins
+# or --stand-in-cluster also kind from v0.33.0 on (KIND names one), with
+# --stand-ins kubectl and openssl, and with
 # TENIR_ONBOARD_IMAGES crane. In the environment:
 #   TENIR_ONBOARD_SEED         the seed: Tenir's folder, as above
 # and optionally:
@@ -117,10 +127,10 @@ set -uo pipefail
 suite=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "${suite}/.." && pwd)
 usage="usage: suite/onboard.sh --reset <owner>/<name> WHERE [--until <step>], or suite/onboard.sh seed WHERE,
-where WHERE is --stand-ins, or --kubeconfig <file> --context <name> --registry <path> --registry-auth <file>
+where WHERE is --stand-ins, or (--kubeconfig <file> --context <name> | --stand-in-cluster) --registry <path> --registry-auth <file>
 [--registry-read-auth <file>] [--registry-endpoint <url>] [--snapshot-endpoint <url> --snapshot-bucket <name> --snapshot-region <region>
 --snapshot-keys <file>] [--image-credential-provider-config <path> --image-credential-provider-bin-dir <path>]"
-mode="" reset="" until="" stand_ins=""
+mode="" reset="" until="" stand_ins="" stand_in_cluster=""
 kubeconfig="" context="" registry="" registry_auth="" registry_read_auth="" registry_endpoint=""
 snapshot_endpoint="" snapshot_bucket="" snapshot_region="" snapshot_keys=""
 image_credential_provider_config="" image_credential_provider_bin_dir=""
@@ -133,6 +143,7 @@ while (($# > 0)); do
   case "$1" in
   seed) [[ -z ${mode} ]] || bad "seed or --reset, once"; mode=seed; shift; continue ;;
   --stand-ins) stand_ins=1; shift; continue ;;
+  --stand-in-cluster) stand_in_cluster=1; shift; continue ;;
   --reset | --until | --kubeconfig | --context | --registry | --registry-auth | --registry-read-auth | --registry-endpoint | \
     --snapshot-endpoint | --snapshot-bucket | --snapshot-region | --snapshot-keys | \
     --image-credential-provider-config | --image-credential-provider-bin-dir)
@@ -164,9 +175,11 @@ done
 [[ -z ${until} || ${until} =~ ^[a-z-]+$ ]] || bad "--until names a step of tenir onboard, not ${until}"
 given="${kubeconfig}${context}${registry}${registry_auth}${registry_read_auth}${registry_endpoint}${snapshot_endpoint}${snapshot_bucket}${snapshot_region}${snapshot_keys}${image_credential_provider_config}${image_credential_provider_bin_dir}"
 if [[ -n ${stand_ins} ]]; then
-  [[ -z ${given} ]] || bad "--stand-ins makes the cluster, the registry and the bucket: name none of them with it"
+  [[ -z ${given}${stand_in_cluster} ]] || bad "--stand-ins makes the cluster, the registry and the bucket: name none of them with it"
 else
-  [[ -n ${kubeconfig} && -n ${context} ]] || bad "the cluster: --kubeconfig <file> and --context <name>, or --stand-ins"
+  [[ -z ${stand_in_cluster} || -z ${kubeconfig}${context} ]] ||
+    bad "--stand-in-cluster makes the cluster: name no --kubeconfig and no --context with it"
+  [[ -n ${stand_in_cluster} ]] || [[ -n ${kubeconfig} && -n ${context} ]] || bad "the cluster: --kubeconfig <file> and --context <name>, or --stand-ins"
   [[ -n ${registry} && -n ${registry_auth} ]] || bad "the registry: --registry <path> and --registry-auth <file>, or --stand-ins"
   snapshot="${snapshot_endpoint:+e}${snapshot_bucket:+b}${snapshot_region:+r}${snapshot_keys:+k}"
   [[ -z ${snapshot} || ${snapshot} == ebrk ]] ||
@@ -174,6 +187,10 @@ else
   provider="${image_credential_provider_config:+c}${image_credential_provider_bin_dir:+b}"
   [[ -z ${provider} || ${provider} == cb ]] ||
     bad "the nodes' image credential provider: --image-credential-provider-config and --image-credential-provider-bin-dir, both or neither"
+  if [[ -n ${stand_in_cluster} && -z ${provider} ]]; then
+    image_credential_provider_config=/etc/srv/kubernetes/cri_auth_config.yaml
+    image_credential_provider_bin_dir=/home/kubernetes/bin
+  fi
 fi
 seed=${TENIR_ONBOARD_SEED:-}
 seed=${seed%/}
@@ -698,6 +715,22 @@ stand_ins_up() {
   pass "the stand-ins are up: ${context} in ${kubeconfig}, the registry ${registry}, the bucket ${snapshot_bucket} at ${snapshot_endpoint}"
 }
 
+# The kind cluster alone, made by the same script into the run's folder
+# where/, with nodes that sign in to the registry.
+stand_in_cluster_up() {
+  say "the test makes the kind cluster tenir-any-test, whose nodes sign in to ${registry%%/*}"
+  made_stand_ins=1
+  if ! "${stand_ins_script}" cluster "${run}/where" --registry "${registry}" --registry-auth "${registry_read_auth:-${registry_auth}}" \
+    --image-credential-provider-config "${image_credential_provider_config}" \
+    --image-credential-provider-bin-dir "${image_credential_provider_bin_dir}" >"${logs}/stand-ins.log" 2>&1; then
+    fail "making the cluster: $(tail -n 1 "${logs}/stand-ins.log")"
+    return 1
+  fi
+  kubeconfig=$(sed -n 's/^kubeconfig=//p' "${run}/where/stand-ins.env")
+  context=$(sed -n 's/^context=//p' "${run}/where/stand-ins.env")
+  pass "the cluster is up: ${context} in ${kubeconfig}"
+}
+
 # shellcheck disable=SC2329 # cleanup runs it
 stand_ins_down() {
   [[ -n ${made_stand_ins} ]] || return 0
@@ -841,6 +874,7 @@ if [[ ${mode} == seed ]]; then
   release
   if ! { mkdir -p "${seed}" && chmod 700 "${seed}"; }; then stop "making ${seed}"; fi
   [[ -z ${stand_ins} ]] || stand_ins_up || exit 1
+  [[ -z ${stand_in_cluster} ]] || stand_in_cluster_up || exit 1
   fresh_path "${run}/bin" "${run}/tools"
   person_env "${seed}" "${kubeconfig}"
   line "${run}/bin" || exit 1
@@ -922,11 +956,12 @@ for tool in kind kubectl crane jq go cargo; do
   done
 done
 
-say "the onboarding test of tenir ${version}, on ${record} and the cluster ${cluster}${stand_ins:+ on stand-ins}${until:+, until the step ${until}}, in ${run}"
+say "the onboarding test of tenir ${version}, on ${record} and the cluster ${cluster}${stand_ins:+ on stand-ins}${stand_in_cluster:+ on a kind cluster that the test makes}${until:+, until the step ${until}}, in ${run}"
 [[ -z ${undone} ]] || say "the seed's steps after the gate are done again: ${undone}"
 [[ ${enforcement} == active ]] ||
   say "the ruleset tenir-gate of ${record} is ${enforcement:-unknown} now, as a run stopped while it was lifted leaves it: this run turns it on again"
 [[ -z ${stand_ins} ]] || stand_ins_up
+[[ -z ${stand_in_cluster} ]] || stand_in_cluster_up
 if ((status == 0)) && [[ -n ${TENIR_ONBOARD_IMAGES:-} ]]; then push_images; fi
 person_env "${run}/home" "${kubeconfig}"
 ((status != 0)) || reset_record
@@ -945,7 +980,7 @@ fi
   [[ -z ${typed_line:-} ]] || echo "  ${typed_line}"
   [[ -z ${typed_onboard:-} ]] || echo "  ${typed_onboard}"
   echo "set by the test: TENIR_INSTALL_DIR=${run}/bin, TENIR_HOME=${run}/home, KUBECONFIG=${kubeconfig:-none}, an empty DOCKER_CONFIG"
-  echo "the cluster, the registry and the bucket: ${stand_ins:+the stand-ins, }${context:-none} in ${kubeconfig:-none}, ${registry:-none}, ${snapshot_bucket:-no bucket}${snapshot_endpoint:+ at ${snapshot_endpoint}}"
+  echo "the cluster, the registry and the bucket: ${stand_ins:+the stand-ins, }${stand_in_cluster:+a kind cluster that the test made, }${context:-none} in ${kubeconfig:-none}, ${registry:-none}, ${snapshot_bucket:-no bucket}${snapshot_endpoint:+ at ${snapshot_endpoint}}"
   echo "Tenir's image repository: ${TENIR_IMAGE_REPOSITORY:-as the release names it}"
   echo "the fresh PATH holds, besides docker and gh:${others:- none of kind, kubectl, crane, jq, go and cargo}"
   echo "Tenir's first pull request: ${first_pr:-none}"

@@ -2,8 +2,8 @@
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
 # A stand-in of suite/onboard/stand-ins.sh, which makes no container: `up`
-# writes the files and stand-ins.env as the real one does, and both log
-# their call.
+# writes the files and stand-ins.env as the real one does, `cluster` the
+# cluster's alone, and each logs its call.
 set -uo pipefail
 standin=${standin:?the folder of the case}
 echo "argv: $*" >>"${standin}/stand-ins.log"
@@ -28,6 +28,11 @@ snapshot_bucket=tenir-any-snapshots
 snapshot_region=us-east-1
 snapshot_keys=$2/snapshot-keys
 END
+  ;;
+cluster)
+  mkdir -p "$2"
+  echo "a stand-in kubeconfig" >"$2/kubeconfig"
+  printf 'kubeconfig=%s\ncontext=kind-tenir-any-test\n' "$2/kubeconfig" >"$2/stand-ins.env"
   ;;
 down) ;;
 *) exit 2 ;;
