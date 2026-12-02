@@ -103,6 +103,11 @@ fn last(status: &Value) -> String {
             short(&field("applied")),
             field("why")
         ),
+        "unnamed" => format!(
+            "asking who brought {} onto the default branch; the cluster stays on {}",
+            short(&field("revision")),
+            short(&field("applied"))
+        ),
         "held" => "held by ops".to_owned(),
         "standby" => format!("standing by while {} keeps the cluster", field("holder")),
         "declined" => format!("declined: {}", field("title")),

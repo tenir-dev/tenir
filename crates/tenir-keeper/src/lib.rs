@@ -239,11 +239,11 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// when set: the engine's applications are pinned to the last commit
     /// that passed, and a commit that did not is refused with a decision.
     pub judge: Option<accepted::Judge>,
-    /// What main's commits were refused for, by the commit they were judged
-    /// from and the commit: a cache, made again by judging anew.
-    refused: Mutex<BTreeMap<(String, String), String>>,
-    /// Whether the keeper said that the engine cannot keep a pin.
-    said_unpinned: std::sync::atomic::AtomicBool,
+    /// How long the keeper asks the Git host again who brought a commit,
+    /// before it judges the commit as one nobody is named for.
+    pub ask_again_for: std::time::Duration,
+    /// What the keeper knows of main's commits that did not pass.
+    refused: Mutex<accepted::Memory>,
 }
 
 impl<H, S> Keeper<H, S> {
@@ -297,8 +297,8 @@ impl<H, S> Keeper<H, S> {
             build_checks: Mutex::new(BTreeMap::new()),
             open_read: Mutex::new(None),
             judge: None,
-            refused: Mutex::new(BTreeMap::new()),
-            said_unpinned: std::sync::atomic::AtomicBool::new(false),
+            ask_again_for: accepted::ASK_AGAIN_FOR,
+            refused: Mutex::new(accepted::Memory::default()),
         }
     }
 }
@@ -340,8 +340,8 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             build_checks: self.build_checks,
             open_read: Mutex::new(None),
             judge: self.judge,
+            ask_again_for: self.ask_again_for,
             refused: self.refused,
-            said_unpinned: self.said_unpinned,
         }
     }
 

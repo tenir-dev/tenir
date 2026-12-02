@@ -12,12 +12,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tempfile::TempDir;
 use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, Target};
 use tenir_githost::local::LocalHost;
 use tenir_githost::repo::{Identity, Workdir};
-use tenir_githost::{ChangeRef, Files, Gate, GitHost, NewChange};
+use tenir_githost::{Brought, ChangeRef, Files, Gate, GitHost, NewChange};
 use tenir_keeper::accepted::{Judge, cause};
 use tenir_keeper::{GitDir, Keeper, NoChecks, Status};
 use tenir_packs::Index;
@@ -66,6 +67,8 @@ fn identity(name: &str) -> Identity {
 struct Argo {
     at: Arc<Mutex<BTreeMap<String, String>>>,
     pins: Arc<Mutex<Vec<(String, String)>>>,
+    /// Whether the cluster has the applications at all.
+    missing: bool,
 }
 
 impl Argo {
@@ -104,6 +107,12 @@ impl GitOpsEngine for Argo {
     }
 
     async fn target(&self, app: &AppRef) -> Result<Target, tenir_cluster::Error> {
+        if self.missing {
+            return Err(tenir_cluster::Error::Missing(format!(
+                "application {}/{}",
+                app.namespace, app.name
+            )));
+        }
         let revision = self.applies(&app.name);
         Ok(Target {
             synced: Some(revision.clone()),
@@ -134,10 +143,23 @@ struct Setup {
 }
 
 /// The record `lab` on a host whose check passes everything, and Argo CD
-/// pinned to its first commit.
+/// pinned to its first commit. The host says at once all it will say of who
+/// brought a commit, so the keeper asks once.
 fn setup() -> Setup {
+    let mut setup = over("lab", Argo::pinned_to);
+    setup.keeper.ask_again_for = Duration::ZERO;
+    setup
+}
+
+/// The same with the keeper's own wait, for a host that answers late.
+fn patient() -> Setup {
+    over("lab", Argo::pinned_to)
+}
+
+/// The record `name` and the Argo CD that `argo` makes of its first commit.
+fn over(name: &str, argo: impl Fn(&str) -> Argo) -> Setup {
     let dir = TempDir::new().unwrap();
-    let files = tree(&fixtures().join("records/trees/lab"));
+    let files = tree(&fixtures().join("records/trees").join(name));
     let host = LocalHost::create(
         dir.path(),
         &files,
@@ -148,7 +170,7 @@ fn setup() -> Setup {
     .unwrap();
     let bare = host.repository().to_owned();
     let first = head(&bare);
-    let argo = Argo::pinned_to(&first);
+    let argo = argo(&first);
     let keeper = Keeper::new(
         Name::new("lab").unwrap(),
         host,
@@ -374,4 +396,284 @@ async fn the_cluster_stays_on_the_last_commit_that_passed() {
     assert!(refused(&status).is_none(), "{status:?}");
     assert_eq!(setup.argo.applies("tenir-system"), reverted);
     assert_eq!(setup.argo.applies("tenir-apps"), reverted);
+}
+
+fn unnamed(status: &Status) -> Option<(&str, &str)> {
+    match status {
+        Status::Unnamed { revision, applied } => Some((revision, applied)),
+        _ => None,
+    }
+}
+
+/// Who pushed a commit straight to main, as GitHub's activity says it.
+fn pushed_by(login: &str) -> Option<Brought> {
+    Some(Brought {
+        actor: login.into(),
+        pushers: Some(vec![login.into()]),
+        approvals: Vec::new(),
+        at: Some(tenir_keeper::now()),
+        change: None,
+    })
+}
+
+/// How many pull requests are open.
+async fn open(setup: &Setup) -> usize {
+    setup.keeper.host.all_open_changes().await.unwrap().len()
+}
+
+/// As GitHub did: alice's own declaration is merged, and the host ties the
+/// commit to its pull request only after the keeper first asked.
+#[tokio::test]
+async fn a_host_that_answers_late_is_asked_again_and_nothing_is_refused() {
+    let setup = patient();
+    let declared = merge(
+        &setup,
+        "declare/summarizer",
+        case("owner-declares"),
+        "alice",
+    )
+    .await;
+    for nothing in [
+        None,
+        // An answer without a person is none.
+        Some(Brought {
+            actor: String::new(),
+            pushers: None,
+            approvals: Vec::new(),
+            at: None,
+            change: None,
+        }),
+    ] {
+        setup.keeper.host.say_brought(&declared, nothing);
+        for _ in 0..2 {
+            let status = setup.keeper.tick().await;
+            assert_eq!(
+                unnamed(&status),
+                Some((declared.as_str(), setup.first.as_str())),
+                "{status:?}"
+            );
+            assert_eq!(open(&setup).await, 0, "no decision");
+            assert!(setup.argo.pins().is_empty(), "{:?}", setup.argo.pins());
+        }
+    }
+    // A push it has not named whole: the person, and not who pushed.
+    let part = Brought {
+        pushers: None,
+        ..pushed_by("alice").unwrap()
+    };
+    setup.keeper.host.say_brought(&declared, Some(part));
+    let status = setup.keeper.tick().await;
+    assert!(unnamed(&status).is_some(), "{status:?}");
+
+    setup.keeper.host.say_what_it_knows(&declared);
+    let status = setup.keeper.tick().await;
+    assert!(
+        refused(&status).is_none() && unnamed(&status).is_none(),
+        "{status:?}"
+    );
+    assert_eq!(setup.argo.applies("tenir-system"), declared);
+    assert_eq!(setup.argo.applies("tenir-apps"), declared);
+    let (record, _) = Snapshot::from_git(&setup.bare, "main").unwrap();
+    assert!(
+        record
+            .decisions
+            .iter()
+            .all(|(_, d)| d.cause != cause(&declared))
+    );
+}
+
+/// A commit that would pass as nobody's waits too: named, it could be
+/// Tenir's own, which a held charter forbids.
+#[tokio::test]
+async fn a_commit_that_needs_nobody_waits_for_a_name_too() {
+    let mut setup = patient();
+    let notes = BTreeMap::from([("docs/notes.md".to_owned(), Some(b"More notes.\n".to_vec()))]);
+    let pushed = push(&setup.bare, &notes, "Notes");
+    let nobody = Brought {
+        actor: String::new(),
+        ..pushed_by("").unwrap()
+    };
+    for said in [None, Some(nobody)] {
+        setup.keeper.host.say_brought(&pushed, said);
+        let status = setup.keeper.tick().await;
+        assert!(unnamed(&status).is_some(), "{status:?}");
+        assert!(setup.argo.pins().is_empty(), "{:?}", setup.argo.pins());
+    }
+    setup.keeper.ask_again_for = Duration::ZERO;
+    setup.keeper.tick().await;
+    assert_eq!(setup.argo.applies("tenir-system"), pushed);
+}
+
+/// A host that never answers: after the wait nobody vouches for the commit,
+/// and one decision opens. Were the host to answer after all, with Tenir's
+/// decision merged on top, each commit is judged by its own pull request and
+/// nothing said before holds the cluster back.
+#[tokio::test]
+async fn a_host_that_never_answers_refuses_after_the_wait_and_an_answer_still_counts() {
+    let mut setup = patient();
+    let declared = merge(
+        &setup,
+        "declare/summarizer",
+        case("owner-declares"),
+        "alice",
+    )
+    .await;
+    setup.keeper.host.say_brought(&declared, None);
+    assert!(unnamed(&setup.keeper.tick().await).is_some());
+
+    setup.keeper.ask_again_for = Duration::ZERO;
+    let status = setup.keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Opened { title, .. }
+            if title.contains(&declared[..12]) && title.contains("named nobody")),
+        "{status:?}"
+    );
+    assert!(matches!(setup.keeper.tick().await, Status::Merged { .. }));
+    let decided = head(&setup.bare);
+    for _ in 0..2 {
+        let status = setup.keeper.tick().await;
+        assert_eq!(
+            refused(&status),
+            Some((declared.as_str(), setup.first.as_str())),
+            "{status:?}"
+        );
+    }
+    assert!(setup.argo.pins().is_empty(), "{:?}", setup.argo.pins());
+
+    setup.keeper.host.say_what_it_knows(&declared);
+    let status = setup.keeper.tick().await;
+    assert_eq!(setup.argo.applies("tenir-system"), decided, "{status:?}");
+    assert_eq!(setup.argo.applies("tenir-apps"), decided);
+    assert!(
+        matches!(&status, Status::Opened { title, .. } if title.contains("ithdraw")),
+        "the decision is withdrawn: {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_named_push_is_judged_at_once_by_its_pusher() {
+    // alice pushes her own team's declaration.
+    let setup = patient();
+    let pushed = push(&setup.bare, &case("owner-declares"), "Declare");
+    setup.keeper.host.say_brought(&pushed, pushed_by("alice"));
+    setup.keeper.tick().await;
+    assert_eq!(setup.argo.applies("tenir-system"), pushed);
+
+    // mallory, who is in no crew, pushes the same.
+    let setup = patient();
+    let pushed = push(&setup.bare, &case("owner-declares"), "Declare");
+    setup.keeper.host.say_brought(&pushed, pushed_by("mallory"));
+    let status = setup.keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Opened { title, .. } if title.contains(&pushed[..12])),
+        "{status:?}"
+    );
+    assert!(setup.argo.pins().is_empty(), "{:?}", setup.argo.pins());
+}
+
+/// Another person's pull request is refused at once, and what was said of it
+/// stands only while the host says the same.
+#[tokio::test]
+async fn a_refusal_stands_only_while_the_host_says_the_same() {
+    let setup = patient();
+    let declared = merge(
+        &setup,
+        "declare/summarizer",
+        case("owner-declares"),
+        "mallory",
+    )
+    .await;
+    assert!(matches!(setup.keeper.tick().await, Status::Opened { .. }));
+    assert!(matches!(setup.keeper.tick().await, Status::Merged { .. }));
+    let decided = head(&setup.bare);
+    let status = setup.keeper.tick().await;
+    assert_eq!(
+        refused(&status),
+        Some((declared.as_str(), setup.first.as_str())),
+        "{status:?}"
+    );
+
+    let found = setup
+        .keeper
+        .host
+        .find_change("declare/summarizer")
+        .await
+        .unwrap()
+        .unwrap();
+    setup.keeper.host.approve(&found.change, "bob").unwrap();
+    setup.keeper.tick().await;
+    assert_eq!(setup.argo.applies("tenir-system"), decided);
+}
+
+/// Argo CD before the first build: it follows main, and its status repeats
+/// `main` in place of a commit, since the record holds nothing at its path.
+#[tokio::test]
+async fn before_the_first_build_main_is_judged_from_where_it_was_found() {
+    let setup = over("empty", |_| Argo::pinned_to("main"));
+    let status = setup.keeper.tick().await;
+    assert!(
+        refused(&status).is_none() && unnamed(&status).is_none(),
+        "{status:?}"
+    );
+    assert_eq!(setup.argo.applies("tenir-system"), setup.first);
+    assert_eq!(setup.argo.applies("tenir-apps"), setup.first);
+
+    // A person's own declaration is merged, as the last step before the
+    // first build, and the keeper goes on to open the build.
+    let path = "workloads/growth/summarizer/workload.yaml";
+    let mut files = case("owner-declares");
+    let fits = String::from_utf8(files[path].clone().unwrap())
+        .unwrap()
+        .replace("atOnce: 2", "atOnce: 1");
+    files.insert(path.into(), Some(fits.into_bytes()));
+    let declared = merge(&setup, "declare/summarizer", files, "alice").await;
+    let mut seen = vec![status, setup.keeper.tick().await, setup.keeper.tick().await];
+    assert!(
+        seen.iter().any(
+            |s| matches!(s, Status::Opened { title, .. } if title.starts_with("Build the platform"))
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(setup.argo.applies("tenir-system"), declared);
+
+    // And a commit that does not pass is refused there too.
+    let bad = push(
+        &setup.bare,
+        &BTreeMap::from([(
+            "platform/lab/system/extra.yaml".to_owned(),
+            Some(b"kind: ConfigMap\napiVersion: v1\nmetadata: { name: extra }\n".to_vec()),
+        )]),
+        "Add an object by hand",
+    );
+    setup.keeper.host.say_brought(&bad, pushed_by("alice"));
+    for _ in 0..3 {
+        seen.push(setup.keeper.tick().await);
+    }
+    assert!(
+        seen.iter().any(|s| matches!(s, Status::Refused { .. })),
+        "{seen:?}"
+    );
+    assert_eq!(setup.argo.applies("tenir-system"), declared);
+}
+
+/// A cluster without Argo CD's applications: before a platform is on the
+/// record the keeper goes on, and after, it says what is missing.
+#[tokio::test]
+async fn a_cluster_without_argo_cd_is_built_and_never_taken_for_a_built_one() {
+    let missing = |_: &str| Argo {
+        missing: true,
+        ..Argo::default()
+    };
+    let setup = over("empty", missing);
+    let status = setup.keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Opened { title, .. } if title.starts_with("Build the platform")),
+        "{status:?}"
+    );
+    let setup = over("lab", missing);
+    let status = setup.keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Failed { error } if error.contains("tenir-system")),
+        "{status:?}"
+    );
 }

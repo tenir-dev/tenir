@@ -20,11 +20,18 @@ use crate::Error;
 pub struct Target {
     /// The revision it follows: a branch, or the commit it is pinned to.
     pub revision: String,
-    /// The commit it last synced.
+    /// The commit it last synced; `None` before it has synced one, as on a
+    /// cluster whose platform is not built yet.
     pub synced: Option<String>,
     /// Whether it keeps a pin: the engine leaves its revision as the keeper
     /// set it, rather than putting back the one the record renders.
     pub keeps_a_pin: bool,
+}
+
+/// Whether `revision` names a commit in full, as a pin does, rather than a
+/// branch.
+pub fn is_commit(revision: &str) -> bool {
+    matches!(revision.len(), 40 | 64) && revision.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// One of the engine's applications.

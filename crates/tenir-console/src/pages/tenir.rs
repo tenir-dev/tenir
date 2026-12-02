@@ -75,6 +75,11 @@ pub fn sentence(last: &Value) -> Sentence {
             field(last, "applied").chars().take(12).collect::<String>(),
             field(last, "why").trim_end_matches('.')
         ),
+        "unnamed" => format!(
+            "The Git host does not say yet who brought commit {} onto main, so Tenir asks again, and the cluster stays on {}.",
+            field(last, "revision").chars().take(12).collect::<String>(),
+            field(last, "applied").chars().take(12).collect::<String>()
+        ),
         "heldBack" => format!(
             "A decision about {}'s checks is open.",
             field(last, "component")
