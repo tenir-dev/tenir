@@ -29,6 +29,7 @@ fn inputs(gitops_present: bool) -> Inputs {
         today: None,
         also: Vec::new(),
         registry_endpoints: Vec::new(),
+        registry_read: false,
     }
 }
 
@@ -463,6 +464,7 @@ fn tenir_itself_keeps_the_keeper_s_registry_endpoints() {
     let packs = Index::builtin().unwrap();
     let mut keeping = inputs(true);
     keeping.also = vec!["tenir".into()];
+    keeping.registry_read = true;
     keeping.registry_endpoints = vec![
         "localhost:5001=http://kind-registry:5000".into(),
         "registry.lab=https://registry.lab.internal".into(),
@@ -479,6 +481,10 @@ fn tenir_itself_keeps_the_keeper_s_registry_endpoints() {
         .find(|c| c.component.name.as_str() == "tenir")
         .expect("Tenir in the plan");
     let parameters = &tenir.component.parameters;
+    assert_eq!(
+        parameters["registryRead"],
+        Parameter::Text("required".into())
+    );
     assert_eq!(
         parameters["registryEndpoints"],
         Parameter::Text(

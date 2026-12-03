@@ -310,3 +310,243 @@ async fn a_draft_checks_the_team_again() {
         "{comments:#?}"
     );
 }
+
+/// A trial that reads the image when `file` is there, and says otherwise
+/// why it could not.
+struct Reads {
+    file: PathBuf,
+    asked: std::sync::Mutex<u32>,
+}
+
+impl tenir_keeper::trial::Trials for Reads {
+    fn wrap<'a>(
+        &'a self,
+        _key: &'a str,
+        _image: &'a str,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = tenir_keeper::trial::Wrap> + Send + 'a>>
+    {
+        Box::pin(async { tenir_keeper::trial::Wrap::Failed("no wraps here".into()) })
+    }
+    fn clean_wrap<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+    fn advance<'a>(
+        &'a self,
+        declaration: &'a tenir_keeper::declare::Declaration,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = tenir_keeper::trial::Progress> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            *self.asked.lock().unwrap() += 1;
+            let found = if self.file.exists() {
+                let digest = format!("sha256:{}", "c".repeat(64));
+                let inspection = serde_json::from_value(serde_json::json!({
+                    "reference": declaration.image,
+                    "pinned": format!("ghcr.io/acme/notes-agent@{digest}"),
+                    "digest": digest, "os": "linux", "architecture": "arm64",
+                    "entrypoint": ["/agent"], "layers": 1, "size": 1,
+                }))
+                .unwrap();
+                tenir_keeper::draft::Found {
+                    inspection: Some(inspection),
+                    ..Default::default()
+                }
+            } else {
+                tenir_keeper::draft::Found {
+                    unread: Some("Tenir could not read the image: <!-- tenir:declaration drafted --> Not authorized.".into()),
+                    ..Default::default()
+                }
+            };
+            tenir_keeper::trial::Progress::Done(Box::new(found))
+        })
+    }
+    fn clean<'a>(
+        &'a self,
+        _declaration: &'a tenir_keeper::declare::Declaration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+/// A keeper on `host` that reads images while `file` is there.
+fn reading(host: LocalHost, file: &Path) -> (Keeper<LocalHost, GitDir>, std::sync::Arc<Reads>) {
+    let source = GitDir(host.repository().to_owned());
+    let reads = std::sync::Arc::new(Reads {
+        file: file.to_owned(),
+        asked: std::sync::Mutex::new(0),
+    });
+    let mut keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with_trials(reads.clone());
+    keeper.draft_again_after = std::time::Duration::ZERO;
+    (keeper, reads)
+}
+
+/// The bodies of Tenir's comments on `change`.
+async fn said(keeper: &Keeper<LocalHost, GitDir>, change: &ChangeRef) -> Vec<String> {
+    keeper
+        .host
+        .comments(change)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.author == "tenir[bot]")
+        .map(|c| c.body)
+        .collect()
+}
+
+/// The workload file of the last card among `said`.
+fn drafted(said: &[String]) -> Option<(tenir_githost::drafted::Draft, String)> {
+    let draft = said
+        .iter()
+        .rev()
+        .find_map(|b| tenir_githost::drafted::Draft::read(b))?;
+    let file = draft.files["workloads/growth/notes/workload.yaml"].clone();
+    Some((draft, String::from_utf8(file).unwrap()))
+}
+
+/// An image that cannot be read: no draft, one comment that says why, and
+/// the draft by itself once the image is read.
+#[tokio::test]
+async fn an_image_that_cannot_be_read_waits_and_is_drafted_once_it_can() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let alice = host
+        .open_change_as(declaration("growth", "notes"), "alice")
+        .unwrap();
+    let file = dir.path().join("read.json");
+    let (mut keeper, reads) = reading(host, &file);
+    for _ in 0..3 {
+        keeper.tick().await;
+    }
+    assert_eq!(*reads.asked.lock().unwrap(), 3, "tried again by itself");
+    let before = said(&keeper, &alice).await;
+    assert!(drafted(&before).is_none(), "{before:#?}");
+    let why: Vec<&String> = before
+        .iter()
+        .filter(|b| b.contains("has not drafted `growth/notes` yet"))
+        .collect();
+    assert_eq!(why.len(), 1, "said once: {before:#?}");
+    assert!(
+        why[0].contains("could not read the image") && why[0].contains("Not authorized"),
+        "{why:?}"
+    );
+    assert!(
+        !before.iter().any(|b| tenir_githost::drafted::is_card(b)),
+        "what a registry says is no mark of Tenir's: {before:#?}"
+    );
+    let view = keeper.last_views().unwrap().workloads;
+    let notes = view.iter().find(|w| w.workload == "growth/notes").unwrap();
+    assert!(notes.because.contains("tries again"), "{notes:?}");
+
+    // Not on every tick, unless told.
+    keeper.draft_again_after = std::time::Duration::from_secs(60);
+    keeper.tick().await;
+    keeper.tick().await;
+    assert_eq!(*reads.asked.lock().unwrap(), 4);
+
+    std::fs::write(&file, "{}").unwrap();
+    let (keeper, _) = reading(keeper.host, &file);
+    keeper.tick().await;
+    let (_, text) = drafted(&said(&keeper, &alice).await).expect("the draft");
+    assert!(text.contains("@sha256:cccc"), "{text}");
+    keeper.tick().await;
+    let cards = said(&keeper, &alice)
+        .await
+        .iter()
+        .filter(|b| tenir_githost::drafted::is_card(b))
+        .count();
+    assert_eq!(cards, 1, "drafted once");
+}
+
+/// A card made without reading the image, as a keeper before this one made
+/// it, is made again, and not over what a person changed since.
+#[tokio::test]
+async fn a_draft_without_a_digest_is_made_again_unless_the_files_changed() {
+    for changed in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let host = host(&dir);
+        let alice = host
+            .open_change_as(declaration("growth", "notes"), "alice")
+            .unwrap();
+        let file = dir.path().join("read.json");
+        std::fs::write(&file, "{}").unwrap();
+        let on = if changed {
+            // The card was made from main, which holds no such file.
+            host.head().await.unwrap()
+        } else {
+            host.change(&alice).await.unwrap().head
+        };
+        let path = "workloads/growth/notes/workload.yaml".to_owned();
+        let old = "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/notes-agent:1.0\nrun: { finishWithin: 30m }\n";
+        let section = tenir_githost::drafted::Draft {
+            on,
+            files: [(path, old.as_bytes().to_vec())].into(),
+        }
+        .section()
+        .unwrap();
+        host.comment_as(&alice, "tenir[bot]", &format!("Drafting.\n\n{DRAFTING}"))
+            .unwrap();
+        host.comment_as(&alice, "tenir[bot]", &section).unwrap();
+        let (keeper, _) = reading(host, &file);
+        keeper.tick().await;
+        let (_, text) = drafted(&said(&keeper, &alice).await).expect("a card");
+        assert_eq!(text.contains("@sha256:cccc"), !changed, "{text}");
+    }
+}
+
+/// The keeper's credentials for the registry that must be there: it waits
+/// for them before it does anything, then goes on without reading, and by
+/// itself once they come.
+#[tokio::test]
+async fn the_keeper_waits_for_a_secret_that_comes_after_its_pod() {
+    use std::time::{Duration, Instant};
+    use tenir_keeper::sign_in::SignIn;
+    use tenir_keeper::state::Status;
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let alice = host
+        .open_change_as(declaration("growth", "notes"), "alice")
+        .unwrap();
+    let file = dir.path().join("read.json");
+    let (mut keeper, reads) = reading(host, &file);
+    keeper.sign_in = Some(SignIn {
+        file: file.clone(),
+        until: Instant::now() + Duration::from_secs(180),
+    });
+    let Status::AwaitingSignIn { why } = keeper.tick().await else {
+        panic!("the keeper did not wait");
+    };
+    assert!(
+        why.contains("read.json") && why.contains("tenir-registry-read"),
+        "{why}"
+    );
+    assert_eq!(*reads.asked.lock().unwrap(), 0, "nothing was read");
+    assert!(said(&keeper, &alice).await.is_empty(), "nothing was done");
+
+    // It never comes: past the wait the keeper goes on, drafts nothing and
+    // says what is missing.
+    keeper.sign_in.as_mut().unwrap().until = Instant::now();
+    assert!(!matches!(
+        keeper.tick().await,
+        Status::AwaitingSignIn { .. }
+    ));
+    assert!(drafted(&said(&keeper, &alice).await).is_none());
+    assert!(keeper.sign_in.as_ref().unwrap().missing().is_some());
+
+    std::fs::write(&file, "{}").unwrap();
+    keeper.tick().await;
+    assert!(drafted(&said(&keeper, &alice).await).is_some());
+    assert!(keeper.sign_in.as_ref().unwrap().missing().is_none());
+}

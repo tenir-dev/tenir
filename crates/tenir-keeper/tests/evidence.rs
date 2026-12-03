@@ -77,6 +77,7 @@ fn no_planted_secret_reaches_a_bundle() {
         wrapped: None,
         result: Some(result(all.clone())),
         notes: Vec::new(),
+        unread: None,
     };
     none_left("draft", &evidence::draft(&workload, &found, Some(&all)));
 

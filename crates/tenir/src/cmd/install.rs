@@ -49,13 +49,18 @@ pub struct Install {
     /// as localhost:5001=http://kind-registry:5000. Repeat for more.
     #[arg(long)]
     pub registry_endpoint: Vec<tenir_oci::wrap::Endpoint>,
+    /// The keeper reads the registry with the Secret tenir-registry-read, in
+    /// its namespace, and never without it: it waits for the Secret, and asks
+    /// the registry nothing as anyone. Make the Secret before the keeper.
+    #[arg(long)]
+    pub registry_read: bool,
     /// Print what to delete, in order, to remove Tenir, and what stays.
     #[arg(long, conflicts_with = "apply")]
     pub uninstall: bool,
     /// Apply the manifests to the cluster instead of printing them, with your
     /// own kubeconfig's credentials: server-side, as the field manager tenir,
-    /// namespaces and resource definitions first, the rest once the
-    /// definitions are established. A Secret that is there already is left as
+    /// namespaces and resource definitions first, then, once the definitions
+    /// are established, the Secrets, and the rest after them. A Secret that is there already is left as
     /// it is. Running it again changes nothing.
     #[arg(long, requires = "context")]
     pub apply: bool,
@@ -235,6 +240,9 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
             .collect();
         tenir.insert("registryEndpoints".to_owned(), text(&endpoints.join(",")));
     }
+    if args.registry_read {
+        tenir.insert("registryRead".to_owned(), text("required"));
+    }
     let mut components = vec![component(
         "tenir",
         &packs,
@@ -303,10 +311,21 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
         "# Tenir {}'s bootstrap manifests for cluster {cluster}. Apply them once.\n",
         env!("CARGO_PKG_VERSION")
     );
-    for object in &objects {
-        out.push_str("---\n");
-        out.push_str(&serde_saphyr::to_string(object).context("writing YAML")?);
-    }
+    // The Secrets come right after the namespaces and the resource
+    // definitions, so that no pod starts before the Secrets it mounts.
+    let early = objects
+        .iter()
+        .take_while(|o| priority(o["kind"].as_str().unwrap_or_default()) < 2)
+        .count();
+    let (first, rest) = objects.split_at(early);
+    let print = |objects: &[Value], out: &mut String| -> anyhow::Result<()> {
+        for object in objects {
+            out.push_str("---\n");
+            out.push_str(&serde_saphyr::to_string(object).context("writing YAML")?);
+        }
+        Ok(())
+    };
+    print(first, &mut out)?;
     out.push_str("---\n");
     out.push_str(&SECRETS.replace("__NAMESPACE__", &namespace(&packs, "tenir")));
     out.push_str("---\n");
@@ -315,6 +334,7 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
             .replace("__ARGOCD_NAMESPACE__", &namespace(&packs, "argo-cd"))
             .replace("__REPOSITORY__", repository),
     );
+    print(rest, &mut out)?;
     Ok(out)
 }
 
@@ -340,7 +360,7 @@ fn component(
 }
 
 /// The order of a first apply: namespaces, then resource definitions, then
-/// what uses them, and Argo CD's own resources last.
+/// the Secrets, which are no manifests of a pack's, then what uses them, and Argo CD's own resources last.
 fn priority(kind: &str) -> u8 {
     match kind {
         "Namespace" => 0,

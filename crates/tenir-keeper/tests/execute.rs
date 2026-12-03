@@ -100,6 +100,7 @@ fn inputs() -> Inputs {
         today: None,
         also: Vec::new(),
         registry_endpoints: Vec::new(),
+        registry_read: false,
     }
 }
 

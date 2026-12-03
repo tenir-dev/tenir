@@ -82,6 +82,11 @@ pub enum Status {
         applied: String,
         why: String,
     },
+    /// The registry's read credentials are not there yet, and the keeper
+    /// waits for them before it does anything.
+    AwaitingSignIn {
+        why: String,
+    },
     /// The Git host does not say yet who brought a commit onto main, so the
     /// gate has no verdict on it: the keeper asks again on the next tick,
     /// and the GitOps engine stays on the last commit that passed.
@@ -177,6 +182,10 @@ pub struct Report {
     /// The record as the last tick read it.
     #[serde(skip)]
     pub record: Option<Arc<tenir_record::Snapshot>>,
+    /// What is missing for the keeper to read the registry, while its
+    /// credentials are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry_unread: Option<String>,
     /// Until when the keeper's requests to GitHub wait for its reset, as
     /// RFC 3339, while GitHub says the rate limit of Tenir's app is reached.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -266,6 +275,7 @@ impl Shared {
             slack: None,
             console: None,
             record: None,
+            registry_unread: None,
             github_waits_until: None,
             github: None,
         })))
@@ -274,6 +284,11 @@ impl Shared {
     /// Reads the keeper's wait for GitHub's reset from its client.
     pub async fn watch_github(&self, rate_limit: tenir_githost::github::RateLimit) {
         self.0.write().await.github = Some(rate_limit);
+    }
+
+    /// Keeps what is missing for the keeper to read the registry.
+    pub async fn record_sign_in(&self, missing: Option<String>) {
+        self.0.write().await.registry_unread = missing;
     }
 
     /// Keeps what the last tick saw of the workloads and the platform.
@@ -439,6 +454,8 @@ pub struct OpenWorkload {
     pub change: u64,
     /// Whether Tenir has posted the draft's card on it.
     pub drafted: bool,
+    /// Why Tenir's draft waits, when it could not read the image.
+    pub waits: Option<String>,
     /// The rows of that card, as Tenir posted them.
     pub card: Vec<CardLine>,
 }
@@ -694,7 +711,12 @@ pub fn workload_views(
             WorkloadView {
                 workload: o.workload.to_string(),
                 state: WorkloadState::Proposed,
-                because: if o.drafted {
+                because: if let Some(why) = &o.waits {
+                    format!(
+                        "Tenir has not drafted it yet in #{}, and tries again: {why}",
+                        o.change
+                    )
+                } else if o.drafted {
                     format!("Tenir drafted it in #{}; nobody has accepted it", o.change)
                 } else {
                     format!("Tenir is drafting it in #{}", o.change)

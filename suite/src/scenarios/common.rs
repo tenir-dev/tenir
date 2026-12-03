@@ -93,6 +93,7 @@ pub fn inputs() -> anyhow::Result<Inputs> {
         today: Some(jiff::Timestamp::now().strftime("%Y-%m-%d").to_string()),
         also: Vec::new(),
         registry_endpoints: Vec::new(),
+        registry_read: false,
     })
 }
 

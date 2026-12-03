@@ -36,6 +36,7 @@ fn built(packs: &Index) -> Snapshot {
         today: None,
         also: Vec::new(),
         registry_endpoints: Vec::new(),
+        registry_read: false,
     };
     let planned = plan(&record, &lab(), packs, &inputs);
     let platform = record.platforms.get_mut(&lab()).unwrap();

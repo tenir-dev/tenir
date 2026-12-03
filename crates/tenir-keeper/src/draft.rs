@@ -48,6 +48,29 @@ pub struct Found {
     pub result: Option<RunResult>,
     /// What the owner should know: why there was no trial, or what failed.
     pub notes: Vec<String>,
+    /// Why Tenir could not read the image, when it could not: nothing is
+    /// drafted from this, and Tenir tries again.
+    pub unread: Option<String>,
+}
+
+/// On Tenir's comment on a declaration whose image it could not read. It
+/// names the head, so each head is told once.
+pub fn unread_mark(head: &tenir_githost::Revision) -> String {
+    format!("<!-- tenir:declaration unread {} -->", head.0)
+}
+
+/// The draft on Tenir's card when its workload file holds no digest, as a
+/// card does that was made without reading the image.
+pub fn without_digest(card: &str) -> Option<tenir_githost::drafted::Draft> {
+    let draft = tenir_githost::drafted::Draft::read(card)?;
+    let unpinned = draft.files.iter().any(|(path, bytes)| {
+        path.ends_with("/workload.yaml")
+            && std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| from_yaml::<Workload>(text).ok())
+                .is_some_and(|workload| workload.image.digest().is_none())
+    });
+    unpinned.then_some(draft)
 }
 
 /// The image labels that propose a scenario: `dev.tenir.scenario.<name>`,

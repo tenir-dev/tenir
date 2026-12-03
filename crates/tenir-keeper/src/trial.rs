@@ -280,6 +280,7 @@ impl ClusterTrials {
     /// without a trial.
     async fn inspected(&self, declaration: &Declaration, note: String) -> Progress {
         let mut notes = vec![note];
+        let mut unread = None;
         let inspection = match self.architecture().await {
             Ok(architecture) => {
                 match tenir_oci::inspect(
@@ -292,7 +293,9 @@ impl ClusterTrials {
                 {
                     Ok(inspection) => Some(inspection),
                     Err(e) => {
-                        notes.push(format!("Tenir could not read the image: {e}."));
+                        let why = format!("Tenir could not read the image: {e}.");
+                        notes.push(why.clone());
+                        unread = Some(why);
                         None
                     }
                 }
@@ -305,6 +308,7 @@ impl ClusterTrials {
         Progress::Done(Box::new(Found {
             inspection,
             notes,
+            unread,
             ..Found::default()
         }))
     }
@@ -383,9 +387,13 @@ impl ClusterTrials {
                 match wrap_result(&self.log(wrap).await) {
                     Ok(wrapped) => wrapped,
                     Err(tail) => {
-                        return done(vec![format!(
-                            "Tenir could not wrap the image:\n\n```text\n{tail}\n```"
-                        )]);
+                        let why =
+                            format!("Tenir could not wrap the image:\n\n```text\n{tail}\n```");
+                        return Progress::Done(Box::new(Found {
+                            notes: vec![why.clone()],
+                            unread: Some(why),
+                            ..Found::default()
+                        }));
                     }
                 }
             }
@@ -413,6 +421,7 @@ impl ClusterTrials {
                     wrapped: Some(wrapped.wrapped),
                     notes: vec![format!("Tenir could not start the trial: {e}.")],
                     result: None,
+                    unread: None,
                 })),
             };
         };
@@ -437,6 +446,7 @@ impl ClusterTrials {
             wrapped: Some(wrapped.wrapped),
             result,
             notes,
+            unread: None,
         }))
     }
 

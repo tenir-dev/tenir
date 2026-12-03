@@ -132,12 +132,14 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
             workload: w("new"),
             change: 7,
             drafted: false,
+            waits: None,
             card: Vec::new(),
         },
         OpenWorkload {
             workload: w("drafted"),
             change: 8,
             drafted: true,
+            waits: None,
             card: vec![tenir_keeper::state::CardLine {
                 label: "Runs on".into(),
                 value: "AX task · Agent Substrate · gVisor".into(),
@@ -148,6 +150,7 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
             workload: w("kept"),
             change: 9,
             drafted: true,
+            waits: None,
             card: Vec::new(),
         },
     ];

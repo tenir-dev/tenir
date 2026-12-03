@@ -221,6 +221,8 @@ kubectl --context lab-context -n tenir-system create secret generic tenir-regist
   --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=$HOME/registry-read.json
 ```
 
+With `--registry-read` on `tenir install`, the keeper waits up to three minutes from its start for `tenir-registry-read`, and reads nothing from the registry without it. Give it when the registry is private.
+
 Both files must hold the registry's entry alone. `tenir onboard` writes them from `--registry-auth` and `--registry-read-auth`, and adds `--pull-secret` for kubelet's pulls of Tenir's own images, which this page does not do.
 
 `tenir install --apply` leaves a Secret that is on the cluster already as it is, so running it again does not put the placeholders back. Start the keeper again so that it reads its credentials, and wait for it:

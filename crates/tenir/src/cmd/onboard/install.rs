@@ -75,12 +75,14 @@ pub struct Registry {
 }
 
 /// Tenir's bootstrap manifests for the cluster, as `tenir install` prints
-/// them, with where the keeper reaches the registry when one is given.
+/// them, with where the keeper reaches the registry when one is given, and
+/// whether it reads the registry with credentials of the person's alone.
 fn manifests(
     cluster: &str,
     repository: String,
     image: &str,
     endpoint: Option<&tenir_oci::wrap::Endpoint>,
+    registry_read: bool,
 ) -> anyhow::Result<String> {
     bootstrap::manifests(&Install {
         cluster: cluster.to_owned(),
@@ -88,6 +90,7 @@ fn manifests(
         gitops: Gitops::None,
         image: Some(image.to_owned()),
         registry_endpoint: endpoint.into_iter().cloned().collect(),
+        registry_read,
         uninstall: false,
         apply: false,
         context: None,
@@ -107,6 +110,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
         ),
         inputs.image,
         inputs.registry_endpoint,
+        inputs.registry.read.is_some(),
     )?;
     let objects = apply::objects(&manifests)?;
     let keeper = KeeperService {
@@ -120,10 +124,10 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
         "applying Tenir's bootstrap manifests to {server}, through the context {}",
         inputs.context
     ));
-    let applied = apply::apply_objects(&client, objects, apply::WAIT).await?;
     // The registry's credentials replace what a run before wrote: the
-    // person may have given other files since.
-    put_secrets(&client, &secrets).await?;
+    // person may have given other files since. They are there before the
+    // keeper is.
+    let applied = apply::apply_objects(&client, objects, &secrets, apply::WAIT).await?;
     // The bucket's keys replace what a run before wrote, as the registry's do.
     if let Some(keys) = inputs.snapshot_keys {
         let namespace = crate::cmd::install::namespace(&crate::cmd::packs()?, "agent-substrate");
@@ -277,25 +281,6 @@ fn with_registry(mut objects: Vec<Value>, registry: &Registry) -> (Vec<Value>, V
     (objects, secrets)
 }
 
-/// Each Secret applied as Tenir's, in place of what the cluster had.
-async fn put_secrets(client: &kube::Client, secrets: &[Value]) -> anyhow::Result<()> {
-    use k8s_openapi::api::core::v1::Secret;
-    use kube::api::{Patch, PatchParams};
-    for secret in secrets {
-        let name = secret["metadata"]["name"].as_str().unwrap_or_default();
-        let namespace = secret["metadata"]["namespace"].as_str().unwrap_or_default();
-        let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
-        api.patch(
-            name,
-            &PatchParams::apply(apply::FIELD_MANAGER).force(),
-            &Patch::Apply(secret),
-        )
-        .await
-        .with_context(|| format!("writing the Secret {namespace}/{name}"))?;
-    }
-    Ok(())
-}
-
 /// What `tenir install --uninstall` lists, deleted through the context, in
 /// its order: Argo CD's applications and projects of the record, then the
 /// keeper's namespace and its cluster-wide reader. What the record built
@@ -438,15 +423,18 @@ mod tests {
             .expect("an endpoint");
         let repository = "https://github.com/acme/record.git".to_owned();
         let image = "localhost:5021/tenir/tenir@sha256:0000000000000000000000000000000000000000000000000000000000000000";
-        let told = manifests("onb", repository.clone(), image, Some(&endpoint)).expect("manifests");
+        let told =
+            manifests("onb", repository.clone(), image, Some(&endpoint), true).expect("manifests");
         assert!(
             told.contains(
                 "TENIR_REGISTRY_ENDPOINTS: localhost:5021=http://tenir-any-registry:5000"
             ),
             "{told}"
         );
-        let untold = manifests("onb", repository, image, None).expect("manifests");
+        let untold = manifests("onb", repository, image, None, false).expect("manifests");
         assert!(!untold.contains("TENIR_REGISTRY_ENDPOINTS"), "{untold}");
+        assert!(told.contains("TENIR_REGISTRY_READ: required"), "{told}");
+        assert!(!untold.contains("TENIR_REGISTRY_READ"), "{untold}");
     }
 
     #[test]

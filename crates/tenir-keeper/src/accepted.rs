@@ -400,7 +400,7 @@ where
     }
 
     /// Says `line` in the log, unless the keeper said it already.
-    fn say_once(&self, line: String) {
+    pub(crate) fn say_once(&self, line: String) {
         if let Ok(mut memory) = self.refused.lock()
             && memory.said.insert(line.clone())
         {

@@ -48,6 +48,14 @@ parameters:
     from: keeper.registryEndpoints
     default: ""
     change: { class: reach, undo: revert }
+  # `required` when the keeper reads the registry with the Secret
+  # tenir-registry-read and never without it: the keeper waits for the Secret,
+  # and reads nothing from the registry as anyone. Empty where the install
+  # names no such Secret; it is used then too, while it is there.
+  - name: registryRead
+    from: keeper.registryRead
+    default: ""
+    change: { class: reach, undo: revert }
   # The Secret that holds the model key of the agent that answers in Slack,
   # with `key` and optionally `model`, `url` and `provider`.
   - name: agentModelSecret

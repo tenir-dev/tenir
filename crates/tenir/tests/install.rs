@@ -69,15 +69,27 @@ fn on_a_cluster_without_a_gitops_engine() {
     assert_eq!(count("CustomResourceDefinition"), 3);
     assert_eq!(count("AppProject"), 2);
     assert_eq!(count("Application"), 2);
-    let last_two: Vec<&str> = objects[objects.len() - 4..objects.len() - 2]
+    let last_two: Vec<&str> = objects[objects.len() - 2..]
         .iter()
         .map(|o| o["kind"].as_str().unwrap())
         .collect();
     assert_eq!(
         last_two,
         ["Application", "Application"],
-        "applications come last, before the placeholders"
+        "applications come last"
     );
+    // Every Secret comes before the first object that could start a pod.
+    let last_secret = objects.iter().rposition(|o| o["kind"] == "Secret").unwrap();
+    let first_pod = objects
+        .iter()
+        .position(|o| {
+            matches!(
+                o["kind"].as_str(),
+                Some("Deployment" | "StatefulSet" | "Job")
+            )
+        })
+        .unwrap();
+    assert!(last_secret < first_pod, "{last_secret} {first_pod}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Apply this twice"));
     // Argo CD looks at the record as often from its first start as the
     // record's own render says.

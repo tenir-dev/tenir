@@ -37,6 +37,7 @@ pub mod repair;
 pub mod run;
 pub mod runs;
 pub mod self_update;
+pub mod sign_in;
 pub mod state;
 pub mod trial;
 pub mod upgrade;
@@ -248,7 +249,30 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub judge_again_after: std::time::Duration,
     /// What the keeper knows of main's commits that did not pass.
     refused: Mutex<accepted::Memory>,
+    /// The registry's pull credentials, where the install requires them.
+    pub sign_in: Option<sign_in::SignIn>,
+    /// How long the keeper waits, at first, before it tries again to read
+    /// an image that it could not read for a draft.
+    pub draft_again_after: std::time::Duration,
+    /// The drafts that wait for their image to be read, by the pull
+    /// request's number.
+    unread: Mutex<BTreeMap<u64, Unread>>,
 }
+
+/// A draft that waits for its image to be read.
+#[derive(Debug, Clone)]
+struct Unread {
+    /// The head that the image was read for.
+    head: Revision,
+    why: String,
+    tries: u32,
+    at: std::time::Instant,
+}
+
+/// How long the keeper waits, by default, before it tries again to read a
+/// declared image: twice as long each time, and at most ten minutes.
+pub const DRAFT_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+const DRAFT_AGAIN_AT_MOST: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl<H, S> Keeper<H, S> {
     pub fn new(cluster: Name, host: H, source: S, packs: Index) -> Self {
@@ -278,6 +302,7 @@ impl<H, S> Keeper<H, S> {
                 today: None,
                 also: Vec::new(),
                 registry_endpoints: Vec::new(),
+                registry_read: false,
             },
             ax: None,
             ax_synced: Mutex::new(None),
@@ -305,6 +330,9 @@ impl<H, S> Keeper<H, S> {
             ask_again_for: accepted::ASK_AGAIN_FOR,
             judge_again_after: accepted::JUDGE_AGAIN_AFTER,
             refused: Mutex::new(accepted::Memory::default()),
+            sign_in: None,
+            draft_again_after: DRAFT_AGAIN_AFTER,
+            unread: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -347,6 +375,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             build_checks: self.build_checks,
             open_read: Mutex::new(None),
             judge: self.judge,
+            sign_in: self.sign_in,
+            draft_again_after: self.draft_again_after,
+            unread: Mutex::new(BTreeMap::new()),
             ask_again_for: self.ask_again_for,
             judge_again_after: self.judge_again_after,
             refused: self.refused,
@@ -538,6 +569,17 @@ where
     }
 
     pub async fn tick(&self) -> Status {
+        if let Some(sign_in) = &self.sign_in
+            && let Some(why) = sign_in.missing()
+        {
+            if sign_in.waits() {
+                self.say_once(format!("waiting: {why}"));
+                return Status::AwaitingSignIn { why };
+            }
+            self.say_once(format!(
+                "{why}; the keeper goes on and reads nothing from the registry until it is"
+            ));
+        }
         match self.decide().await {
             Ok(status) => status,
             Err(e) => Status::Failed {
@@ -564,12 +606,22 @@ where
             // Only Tenir's own marks count: one that anyone else writes
             // starts nothing.
             let comments = self.host.comments(&status.change).await?;
-            let waiting = declare::marked(&comments, charter, declare::DRAFTING)
-                && !declare::marked(&comments, charter, draft::DRAFTED)
-                && !declare::marked(&comments, charter, declare::REFUSED);
-            if !waiting {
+            if !declare::marked(&comments, charter, declare::DRAFTING)
+                || declare::marked(&comments, charter, declare::REFUSED)
+            {
                 continue;
             }
+            // A card whose draft has no digest was made without reading the
+            // image: it is made again.
+            let card = comments
+                .iter()
+                .rev()
+                .find(|c| charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED));
+            let again = match card.map(|c| draft::without_digest(&c.body)) {
+                None => None,
+                Some(Some(unpinned)) => Some(unpinned),
+                Some(None) => continue,
+            };
             let Some(workload) = status
                 .paths
                 .iter()
@@ -590,6 +642,23 @@ where
                 continue;
             };
             if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared {
+                continue;
+            }
+            // Nothing is drafted over what a person changed since the card.
+            if let Some(before) = &again
+                && !self.unchanged_since(before, &head, &workload).await?
+            {
+                continue;
+            }
+            // An image that could not be read is tried again, not on every
+            // tick.
+            let number = status.change.number;
+            let waits = self.unread.lock().ok().is_some_and(|unread| {
+                unread
+                    .get(&number)
+                    .is_some_and(|u| u.head == status.head && std::time::Instant::now() < u.at)
+            });
+            if waits {
                 continue;
             }
             let declaration = declare::Declaration {
@@ -632,6 +701,25 @@ where
                 .map(|i| draft::labelled(&i.labels))
                 .unwrap_or_default();
             let mut completed = draft::complete(&dir.workload, &found, &sized);
+            // A draft without its image read would name no digest, which the
+            // gate refuses: Tenir says what is missing, keeps the
+            // declaration open and tries again.
+            let unread = found.unread.clone().or_else(|| {
+                completed
+                    .image
+                    .digest()
+                    .is_none()
+                    .then(|| found.notes.join(" "))
+            });
+            if let Some(why) = unread {
+                self.hold_draft(&status, &workload, &comments, charter, why)
+                    .await?;
+                trials.clean(&declaration).await;
+                continue;
+            }
+            if let Ok(mut unread) = self.unread.lock() {
+                unread.remove(&number);
+            }
             draft::reach_from(&mut completed, &labelled.hosts, charter);
             let mut drafted = tenir_githost::drafted::Draft {
                 on: status.head.clone(),
@@ -678,6 +766,80 @@ where
             });
             self.host.comment(&status.change, &body).await?;
             trials.clean(&declaration).await;
+        }
+        Ok(())
+    }
+
+    /// Whether the workload's files at the head are those that Tenir drafted
+    /// from, or the draft's own, committed as they were: nobody changed them
+    /// since the card.
+    async fn unchanged_since(
+        &self,
+        draft: &tenir_githost::drafted::Draft,
+        head: &Snapshot,
+        workload: &tenir_record::values::WorkloadRef,
+    ) -> Result<bool, Error> {
+        let Ok((on, _)) = self.source.record(&draft.on).await else {
+            return Ok(false);
+        };
+        let folder = format!("workloads/{}/{}/", workload.team, workload.name);
+        let paths: BTreeSet<&String> = head
+            .files
+            .keys()
+            .chain(on.files.keys())
+            .filter(|p| p.starts_with(&folder))
+            .collect();
+        Ok(paths.into_iter().all(|path| {
+            let now = head.files.get(path);
+            now == on.files.get(path) || (now.is_some() && now == draft.files.get(path))
+        }))
+    }
+
+    /// Keeps a declaration open whose image could not be read: says why on
+    /// its pull request, once for each head, and when to try again.
+    async fn hold_draft(
+        &self,
+        status: &ChangeStatus,
+        workload: &tenir_record::values::WorkloadRef,
+        comments: &[tenir_githost::Comment],
+        charter: &tenir_record::charter::Charter,
+        why: String,
+    ) -> Result<(), Error> {
+        self.say_once(format!(
+            "#{}, {workload}: no draft yet: {why}",
+            status.change.number
+        ));
+        if let Ok(mut unread) = self.unread.lock() {
+            let tries = unread
+                .get(&status.change.number)
+                .filter(|u| u.head == status.head)
+                .map_or(0, |u| u.tries);
+            let wait = self
+                .draft_again_after
+                .saturating_mul(1 << tries.min(10))
+                .min(DRAFT_AGAIN_AT_MOST);
+            unread.insert(
+                status.change.number,
+                Unread {
+                    head: status.head.clone(),
+                    why: why.clone(),
+                    tries: tries + 1,
+                    at: std::time::Instant::now() + wait,
+                },
+            );
+        }
+        let mark = draft::unread_mark(&status.head);
+        // Nothing that a registry or a log says reads as one of Tenir's marks.
+        let why = why.replace("<!--", "<! --");
+        if !declare::marked(comments, charter, &mark) {
+            self.host
+                .comment(
+                    &status.change,
+                    &format!(
+                        "Tenir has not drafted `{workload}` yet. {why}\n\nThe declaration stays open, and Tenir tries again by itself. Nothing is drafted until it has read the image.\n\n{mark}"
+                    ),
+                )
+                .await?;
         }
         Ok(())
     }
@@ -1776,6 +1938,12 @@ where
             open.push(state::OpenWorkload {
                 workload,
                 change: status.change.number,
+                waits: self.unread.lock().ok().and_then(|unread| {
+                    unread
+                        .get(&status.change.number)
+                        .filter(|u| u.head == status.head)
+                        .map(|u| u.why.lines().next().unwrap_or_default().to_owned())
+                }),
                 drafted: card.is_some(),
                 card: card.unwrap_or_default(),
             });

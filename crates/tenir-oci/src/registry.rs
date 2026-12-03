@@ -33,12 +33,33 @@ pub enum CredentialSource {
     File(PathBuf),
     /// A Docker configuration file at this path, while it is there.
     FileWhenThere(PathBuf),
+    /// A Docker configuration file at this path, while it is there, and
+    /// another source while it is not. Looked for on each read, so a file
+    /// that comes later counts from then on.
+    FileElse {
+        path: PathBuf,
+        otherwise: Box<CredentialSource>,
+    },
     /// A file of credentials given for the registry at `host` alone: a
     /// Docker configuration, or a token file, one line `<user>:<token>`.
     /// Any other registry is read without credentials.
     Registry { path: PathBuf, host: String },
     /// No credentials: probe as anyone.
     None,
+}
+
+impl CredentialSource {
+    /// The source to read now: a file that gives way to another while it is
+    /// missing is one of the two. A file that cannot be looked for is not a
+    /// file that is missing.
+    fn now(&self) -> &Self {
+        match self {
+            Self::FileElse { path, otherwise } if matches!(path.try_exists(), Ok(false)) => {
+                otherwise.now()
+            }
+            found => found,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -215,13 +236,16 @@ pub(crate) fn credentials(
     source: &CredentialSource,
     host: &str,
 ) -> (Credentials, Option<RegistryAuth>) {
+    let source = source.now();
     let (path, given) = match source {
         CredentialSource::None => return (Credentials::None, None),
         CredentialSource::DockerConfig => match default_config() {
             Some(path) => (path, false),
             None => return (Credentials::None, None),
         },
-        CredentialSource::File(path) => (path.clone(), true),
+        CredentialSource::File(path) | CredentialSource::FileElse { path, .. } => {
+            (path.clone(), true)
+        }
         CredentialSource::FileWhenThere(path) => (path.clone(), false),
         CredentialSource::Registry { path, host: given } if given == host => (path.clone(), true),
         CredentialSource::Registry { .. } => return (Credentials::None, None),
@@ -280,11 +304,13 @@ pub(crate) fn sign_in(source: &CredentialSource, host: &str) -> Result<RegistryA
 pub fn sign_in_found(source: &CredentialSource, reference: &str) -> Option<String> {
     let reference: Reference = reference.parse().ok()?;
     let host = reference.resolve_registry();
+    let source = source.now();
     let place = match source {
         CredentialSource::None => None,
         CredentialSource::DockerConfig => default_config(),
         CredentialSource::File(path)
         | CredentialSource::FileWhenThere(path)
+        | CredentialSource::FileElse { path, .. }
         | CredentialSource::Registry { path, .. } => Some(path.clone()),
     };
     let place = place.map_or_else(String::new, |path| format!(" in {}", path.display()));
