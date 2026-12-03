@@ -295,7 +295,14 @@ The gate runs on GitHub's own runners, `ubuntu-latest`, so no runner of the pers
 
 ### Availability
 
-- **One waiting change stops the rest.** While one of Tenir's changes waits for its gate or an approval, the keeper places, proves and repairs nothing else. It still drafts declarations, checks runs and tells crews. A slow approval delays every repair.
+- **One waiting change stops the rest.** While one of Tenir's changes waits for its gate or an approval, the keeper places, proves and repairs nothing else. It still drafts declarations, checks runs and tells crews. A slow approval delays every repair. A change that no longer means anything does not wait: the keeper withdraws it, with a comment that says why. It does so only for its own app's pull requests, and only in these cases:
+  - a decision about a refused commit that `main` no longer holds. While `main` holds the commit, the decision stays, whatever is pushed to its branch;
+  - a placement, proof, switch, pause, repair or decision of a workload that the record no longer holds;
+  - a change made on a commit that `main` no longer holds. Merging it would bring that history back, so it is withdrawn even when its gate passed;
+  - a change reopened while the record still holds its decline, and the record of a decline whose change was reopened.
+
+  When GitHub does not answer, or the keeper cannot tell, the pull request stays. So does a decision that a person answered.
+- **Moving `main` back undoes a "no".** A person who closes one of Tenir's pull requests declines it for the history it was made in. Whoever can force-push `main` back past the commit it was made on frees its branch, and Tenir may open the change again. The new pull request needs the same approvals.
 - **A hold stops Tenir, not the work.** Scheduled runs go on while the charter is held, and Argo CD puts back a CronJob that someone suspends by hand. A workload's scheduled runs stop when its team retires it, or when a decision about it is answered with `pause`, once Tenir's change for it has merged. A run that someone asks for, through `tenir run`, Slack, the console or the keeper's endpoint, does not start while the charter is held or the workload is paused, as the keeper's last tick read the record. A run started some other way does: a Job that someone with rights in the runs namespace makes from the CronJob is not Tenir's to refuse.
 
 ### Not yet proven

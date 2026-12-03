@@ -170,7 +170,12 @@ fn rendered(
 
 /// Whether the record holds a declined change with this stem.
 pub fn declined(record: &Snapshot, cluster: &Name, stem: &str) -> bool {
-    record.changelog.iter().any(|((c, id), entry)| {
+    declined_as(record, cluster, stem).is_some()
+}
+
+/// The changelog entry of a declined change with this stem.
+pub fn declined_as<'r>(record: &'r Snapshot, cluster: &Name, stem: &str) -> Option<&'r Id> {
+    let found = record.changelog.iter().find(|((c, id), entry)| {
         c == cluster
             && entry.outcome == Some(tenir_record::changelog::Outcome::Declined)
             && (id.as_str() == stem
@@ -179,7 +184,8 @@ pub fn declined(record: &Snapshot, cluster: &Name, stem: &str) -> bool {
                     .strip_prefix(stem)
                     .and_then(|rest| rest.strip_prefix('-'))
                     .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit())))
-    })
+    });
+    found.map(|((_, id), _)| id)
 }
 
 /// Whether a failed step of `planned` may take the cluster's whole tree back

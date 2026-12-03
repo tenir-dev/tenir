@@ -64,9 +64,16 @@ pub enum Status {
         step: String,
         why: String,
     },
-    /// The change's pull request was closed without a merge, so it is not opened again.
+    /// The change's pull request was closed without a merge, so it is not
+    /// opened again until a person reopens it.
     Declined {
         title: String,
+        /// The pull request, when Tenir knows it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        change: Option<u64>,
+        /// What a person does to let Tenir go on.
+        #[serde(rename = "wayBack")]
+        way_back: String,
     },
     /// A decision about the component's checks is open.
     HeldBack {
@@ -121,6 +128,18 @@ pub enum Status {
     },
 }
 
+impl Status {
+    /// A change whose pull request, `change`, a person closed without a
+    /// merge.
+    pub fn declined(title: String, change: u64) -> Self {
+        Self::Declined {
+            title,
+            change: Some(change),
+            way_back: crate::branch::way_back(change),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
@@ -166,6 +185,10 @@ pub struct Report {
     /// The open pull requests.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<ChangeLine>,
+    /// The changes of Tenir's that a person closed without a merge, and that
+    /// the last tick would go on with: each says how to let it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<crate::branch::ClosedLine>,
     /// The latest changelog entries, the latest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changelog: Vec<ChangelogLine>,
@@ -270,6 +293,7 @@ impl Shared {
             decisions: Vec::new(),
             blocked: Vec::new(),
             changes: Vec::new(),
+            closed: Vec::new(),
             changelog: Vec::new(),
             matters: Vec::new(),
             slack: None,
@@ -310,6 +334,11 @@ impl Shared {
         report.moves.extend(views.moves);
         let excess = report.moves.len().saturating_sub(MOVES_KEPT);
         report.moves.drain(..excess);
+    }
+
+    /// Keeps the closed changes the last tick came across.
+    pub async fn record_closed(&self, closed: Vec<crate::branch::ClosedLine>) {
+        self.0.write().await.closed = closed;
     }
 
     /// Keeps the declarations a tick picked up, when it picked up any.

@@ -753,6 +753,7 @@ mod tests {
             author: "tenir[bot]".into(),
             state: State::Open,
             head: Revision("0".repeat(40)),
+            base: Revision::default(),
             gate,
             approvals: Vec::new(),
             paths: Vec::new(),

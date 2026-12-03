@@ -334,7 +334,7 @@ Each change and each step has a class, from the [authority](#authority) table, a
 | `restore` | Undoing it needs a backup, such as a database dump. | The charter, through the change's class. Such changes are upgrades, which the charter `tenir init` writes sends to ops. |
 | `none` | It cannot be undone. | Nobody: it always goes to ops. |
 
-While a change is under way, `platform.yaml` says which step it is at and the full commit it began from. A step that fails its checks is undone by its undo kind; [architecture](architecture/06-runtime-view.md#how-a-failed-step-is-undone) says how. A pull request of Tenir's that a person closes without merging is a **declined** change: Tenir does not open it again.
+While a change is under way, `platform.yaml` says which step it is at and the full commit it began from. A step that fails its checks is undone by its undo kind; [architecture](architecture/06-runtime-view.md#how-a-failed-step-is-undone) says how. A pull request of Tenir's that a person closes without merging is a **declined** change: Tenir does not open it again. To take that back, reopen the pull request; `tenir status` names it. The close counts for the history it was made in: if `main` is moved back past the commit the pull request was made on, Tenir may open the change again.
 
 ## Decisions
 

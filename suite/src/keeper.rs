@@ -261,7 +261,7 @@ where
         Status::Applying { .. } | Status::Checking { .. } | Status::Materialising { .. } => true,
         Status::Failed { .. } => true,
         Status::HeldBack { component } => bail!("{component} is held back by a decision"),
-        Status::Declined { title } => bail!("\"{title}\" was declined"),
+        Status::Declined { title, .. } => bail!("\"{title}\" was declined"),
         other => bail!("unexpected: {other:?}"),
     };
     Ok((status, pause))

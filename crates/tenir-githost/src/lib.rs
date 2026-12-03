@@ -74,6 +74,11 @@ pub struct ChangeStatus {
     pub author: String,
     pub state: State,
     pub head: Revision,
+    /// The main branch's head as the change was opened or last pushed to;
+    /// empty when the host does not say. What main was then, main may no
+    /// longer hold.
+    #[serde(default)]
+    pub base: Revision,
     pub gate: Gate,
     /// The logins that approved the change's head.
     pub approvals: Vec<String>,
@@ -159,6 +164,14 @@ pub trait GitHost {
     /// Whether main has a commit that `head` lacks: main moved past the
     /// pull request whose branch is at `head`.
     fn behind(&self, head: &Revision) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Whether main holds the commit that `change` was made on: the merge
+    /// base of its head and of main as it was then. `Some(false)` after main
+    /// was moved back past that commit, or replaced; `None` when the host
+    /// cannot say, as for a commit it no longer knows.
+    fn made_on_main(
+        &self,
+        change: &ChangeStatus,
+    ) -> impl Future<Output = Result<Option<bool>, Error>> + Send;
     fn change(
         &self,
         change: &ChangeRef,

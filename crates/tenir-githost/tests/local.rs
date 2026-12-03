@@ -383,3 +383,88 @@ async fn a_request_to_run_the_gate_is_kept_with_its_head() {
         vec![approved.head.clone(), approved.head]
     );
 }
+
+/// Whether main holds the commit a change was made on: after main moves on
+/// it still does, after main is moved back to that very commit too, and
+/// after main is moved back past it no more.
+#[tokio::test]
+async fn it_says_whether_main_holds_the_commit_a_change_was_made_on() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let first = host.head().await.unwrap();
+    merged(&host, "tenir/one").await;
+    let base = host.head().await.unwrap();
+    let opened = host
+        .open_change(change("tenir/x", "platform/lab/x.yaml"))
+        .await
+        .unwrap();
+    let status = host.change(&opened).await.unwrap();
+    assert_eq!(status.base, base);
+    assert_eq!(host.made_on_main(&status).await.unwrap(), Some(true));
+
+    merged(&host, "tenir/two").await;
+    assert_eq!(host.made_on_main(&status).await.unwrap(), Some(true));
+    host.move_main(&base).unwrap();
+    assert_eq!(host.made_on_main(&status).await.unwrap(), Some(true));
+    host.move_main(&first).unwrap();
+    assert_eq!(host.made_on_main(&status).await.unwrap(), Some(false));
+
+    // A host that does not say what main was then cannot say this either.
+    let mut unsaid = status;
+    unsaid.base = tenir_githost::Revision::default();
+    assert_eq!(host.made_on_main(&unsaid).await.unwrap(), None);
+}
+
+/// A change made before main moved on, and pushed to after: what counts is
+/// the commit it was made on, not main's head at the push.
+#[tokio::test]
+async fn a_change_pushed_to_after_main_moved_on_was_made_where_it_began() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let made_on = host.head().await.unwrap();
+    let opened = host
+        .open_change(change("tenir/x", "platform/lab/x.yaml"))
+        .await
+        .unwrap();
+    merged(&host, "tenir/one").await;
+    let more: Files =
+        BTreeMap::from([("platform/lab/y.yaml".to_owned(), Some(b"more\n".to_vec()))]);
+    host.push_to_change(&opened, more).await.unwrap();
+    let status = host.change(&opened).await.unwrap();
+    assert_ne!(status.base, made_on);
+    host.move_main(&made_on).unwrap();
+    assert_eq!(host.made_on_main(&status).await.unwrap(), Some(true));
+}
+
+/// A closed change reopens while its branch is there as it was.
+#[tokio::test]
+async fn a_closed_change_reopens_while_its_branch_is_there() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let opened = host
+        .open_change(change("tenir/x", "platform/lab/x.yaml"))
+        .await
+        .unwrap();
+    assert!(host.reopen(&opened).is_err(), "it is open");
+    host.close(&opened).unwrap();
+    host.reopen(&opened).unwrap();
+    assert_eq!(host.change(&opened).await.unwrap().state, State::Open);
+
+    host.close(&opened).unwrap();
+    host.delete_branch("tenir/x").await.unwrap();
+    assert!(host.reopen(&opened).is_err(), "its branch is gone");
+    assert_eq!(host.change(&opened).await.unwrap().state, State::Closed);
+}
+
+/// Opens a change on `branch`, approves it and merges it.
+async fn merged(host: &LocalHost, branch: &str) {
+    let opened = host
+        .open_change(change(
+            branch,
+            &format!("docs/{}.md", branch.replace('/', "-")),
+        ))
+        .await
+        .unwrap();
+    host.approve(&opened, "avery").unwrap();
+    host.merge(&opened).await.unwrap();
+}

@@ -27,6 +27,7 @@ pub mod engine_jobs;
 pub mod evidence;
 pub mod execute;
 pub mod expiry;
+mod leftover;
 pub mod look;
 pub mod r#loop;
 pub mod materialise;
@@ -257,6 +258,15 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// The drafts that wait for their image to be read, by the pull
     /// request's number.
     unread: Mutex<BTreeMap<u64, Unread>>,
+    /// The changes a person closed that this tick came across.
+    pub closed: branch::Closed,
+    /// Whether main holds the commit that an open change of Tenir's was made
+    /// on, by the pull request, with the change's head and main's then: the
+    /// host is asked again when one of the two moves.
+    on_main: Mutex<BTreeMap<u64, leftover::Made>>,
+    /// The pull requests of the declines that the record holds, by their
+    /// branch.
+    declines: Mutex<BTreeMap<String, Option<u64>>>,
 }
 
 /// A draft that waits for its image to be read.
@@ -333,6 +343,9 @@ impl<H, S> Keeper<H, S> {
             sign_in: None,
             draft_again_after: DRAFT_AGAIN_AFTER,
             unread: Mutex::new(BTreeMap::new()),
+            closed: branch::Closed::default(),
+            on_main: Mutex::new(BTreeMap::new()),
+            declines: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -378,6 +391,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             sign_in: self.sign_in,
             draft_again_after: self.draft_again_after,
             unread: Mutex::new(BTreeMap::new()),
+            closed: self.closed,
+            on_main: self.on_main,
+            declines: self.declines,
             ask_again_for: self.ask_again_for,
             judge_again_after: self.judge_again_after,
             refused: self.refused,
@@ -997,7 +1013,7 @@ where
             );
             let id = execute::entry_id(record, &self.cluster, &stem);
             let branch = format!("{prefix}{id}");
-            if !branch::branch(&self.host, &branch).await?.is_free() {
+            if !self.closed.branch(&self.host, &branch).await?.is_free() {
                 continue;
             }
             // A repair that rewrites the platform waits for the platform.
@@ -1116,7 +1132,7 @@ where
                     format!("{}resume/{}/{}", self.branch_prefix, w.team, w.name),
                 )
             };
-            match branch::branch(&self.host, &branch).await? {
+            match self.closed.branch(&self.host, &branch).await? {
                 Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
                 Branch::Open(found) => {
                     if found.gate == Gate::Passed && self.own(record, &found) {
@@ -1202,7 +1218,7 @@ where
         let branch = format!("{}repair/decide-{stem}", self.branch_prefix);
         // One under way waits, and one a person closed stays closed.
         if matches!(
-            branch::branch(&self.host, &branch).await?,
+            self.closed.branch(&self.host, &branch).await?,
             Branch::Open(_) | Branch::Closed(_)
         ) {
             return Ok(None);
@@ -1251,7 +1267,7 @@ where
         let branch = format!("{}repair/withdraw-{id}", self.branch_prefix);
         // One under way waits, and one a person closed stays closed.
         if matches!(
-            branch::branch(&self.host, &branch).await?,
+            self.closed.branch(&self.host, &branch).await?,
             Branch::Open(_) | Branch::Closed(_)
         ) {
             return Ok(None);
@@ -1513,7 +1529,7 @@ where
                 w.name,
                 checks::scenario::short(&candidate.image)
             );
-            match branch::branch(&self.host, &branch).await? {
+            match self.closed.branch(&self.host, &branch).await? {
                 // A switch merged before, while the record still holds the
                 // new version beside the running one, since main was reset
                 // or the switch reverted, is opened again.
@@ -1601,7 +1617,7 @@ where
                 ),
             };
             let branch = format!("{prefix}{stem}");
-            if !branch::branch(&self.host, &branch).await?.is_free() {
+            if !self.closed.branch(&self.host, &branch).await?.is_free() {
                 continue;
             }
             let at = now();
@@ -1717,7 +1733,7 @@ where
                 .map(|a| a.option.to_string())
                 .unwrap_or_default();
             let branch = format!("{branches}{id}-{option}");
-            if !branch::branch(&self.host, &branch).await?.is_free() {
+            if !self.closed.branch(&self.host, &branch).await?.is_free() {
                 continue;
             }
             let Some(platform) = record.platforms.get(&self.cluster) else {
@@ -1812,7 +1828,7 @@ where
             let branch = format!("{branches}{stem}");
             // One under way waits, and one a person closed stays closed.
             if matches!(
-                branch::branch(&self.host, &branch).await?,
+                self.closed.branch(&self.host, &branch).await?,
                 Branch::Open(_) | Branch::Closed(_)
             ) {
                 continue;
@@ -2062,6 +2078,7 @@ where
             return Ok(going_on);
         }
         self.forget_open();
+        self.closed.forget();
         let head = self.host.head().await?;
         // A commit on main that did not pass the gate never reaches the
         // cluster: the keeper judges it first, and Tenir moves nothing on
@@ -2089,6 +2106,7 @@ where
                 cluster: self.cluster.to_string(),
             });
         }
+        self.withdraw_leftovers(&record, true, &head).await?;
         if self.judge.is_some()
             && let Some(status) = self.withdraw_refused(&record, &head).await?
         {
@@ -2186,6 +2204,12 @@ where
         if let Some(build) = platform.build.clone() {
             return self.continue_build(&record, &head, &platform, &build).await;
         }
+        // No build is under way, so what one's steps showed is of a build
+        // that ended, or that main was moved back past: a build done again
+        // from the start has its steps checked again.
+        if let Ok(mut held) = self.build_checks.lock() {
+            held.clear();
+        }
         // While a decision holds a change back, no pull request of Tenir's
         // is open on the platform: the keeper still checks runs, proves and
         // tells, and changes no platform file.
@@ -2212,6 +2236,7 @@ where
         {
             return Ok(status);
         }
+        self.say_recorded_declines(&record).await;
         let (next, held_by) = self.next_planned(&record);
         match next {
             None => {
@@ -2245,6 +2270,7 @@ where
                             &platform,
                             &self.packs,
                             &self.branch_prefix,
+                            &self.closed,
                         )
                         .await?
                     }
@@ -2298,6 +2324,7 @@ where
                         &self.cluster,
                         &platform,
                         &self.branch_prefix,
+                        &self.closed,
                     )
                     .await?
                     {
@@ -2408,6 +2435,7 @@ where
                     &self.cluster,
                     platform,
                     &self.branch_prefix,
+                    &self.closed,
                 )
                 .await?
             {
@@ -2460,6 +2488,72 @@ where
             return Ok(None);
         }
         self.start(record, platform, &planned).await.map(Some)
+    }
+
+    /// What the status says of a change with this stem whose decline the
+    /// record holds: `first` is its first step, for a change of a component,
+    /// and none for a first build. The host is asked once for its pull
+    /// request.
+    async fn recorded_decline(
+        &self,
+        record: &Snapshot,
+        stem: &str,
+        first: Option<&str>,
+        title: &str,
+    ) -> branch::ClosedLine {
+        let id = execute::declined_as(record, &self.cluster, stem)
+            .map_or_else(|| stem.to_owned(), ToString::to_string);
+        let name = match first {
+            Some(first) => format!("{}{id}-{first}", self.branch_prefix),
+            None => format!("{}{id}", self.branch_prefix),
+        };
+        let known = self
+            .declines
+            .lock()
+            .ok()
+            .and_then(|known| known.get(&name).copied());
+        let number = match known {
+            Some(number) => number,
+            None => match self.host.find_change(&name).await {
+                Ok(found) => {
+                    let number = found.map(|f| f.change.number);
+                    if let Ok(mut known) = self.declines.lock() {
+                        known.insert(name, number);
+                    }
+                    number
+                }
+                Err(_) => None,
+            },
+        };
+        let line = branch::ClosedLine {
+            number,
+            title: title.to_owned(),
+            way_back: branch::way_back_from_record(
+                &format!("changelog/{}/{id}.yaml", self.cluster),
+                number,
+            ),
+        };
+        self.closed.say(line.clone());
+        line
+    }
+
+    /// Says in the status which changes of the plan the record holds as
+    /// declined.
+    async fn say_recorded_declines(&self, record: &Snapshot) {
+        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+        for planned in &plan.components {
+            let stem = execute::stem(planned);
+            if let Some(first) = planned.steps.first()
+                && execute::declined(record, &self.cluster, &stem)
+            {
+                let title = format!(
+                    "{} {}: the {} step",
+                    planned.component.name, planned.component.version, first.id
+                );
+                self.recorded_decline(record, &stem, Some(&first.id), &title)
+                    .await;
+            }
+        }
     }
 
     /// Sets the change of Tenir's that main moved past, which this tick
@@ -2546,7 +2640,7 @@ where
     ) -> Result<Status, Error> {
         // A step, an end or an undo under way waits for its gate, and one a
         // person closed without a merge stays closed.
-        match branch::branch(&self.host, &change.branch).await? {
+        match self.closed.branch(&self.host, &change.branch).await? {
             Branch::Open(found) => {
                 if found.gate == Gate::Passed && self.own(record, &found) {
                     let revision = self.host.merge(&found.change).await?;
@@ -2566,7 +2660,7 @@ where
                 }
                 return Ok(self.waiting(found).await);
             }
-            Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
+            Branch::Closed(found) => return Ok(Status::declined(found.title, found.change.number)),
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
         }
         // The record leads to another change than the one main moved past.
@@ -2604,9 +2698,9 @@ where
         };
         let id = execute::entry_id(record, &self.cluster, &execute::stem(planned));
         let branch = self.step_branch(&id, &first.id);
-        if let Branch::Closed(found) = branch::branch(&self.host, &branch).await? {
+        if let Branch::Closed(found) = self.closed.branch(&self.host, &branch).await? {
             return self
-                .record_declined(record, platform, planned, first, id, found.title)
+                .record_declined(record, platform, planned, first, id, found)
                 .await;
         }
         if planned.phase == Phase::Install
@@ -2721,7 +2815,7 @@ where
     ) -> Result<Option<Status>, Error> {
         let end = format!("{}{}-done", self.branch_prefix, done.0);
         if !matches!(
-            branch::branch(&self.host, &end).await?,
+            self.closed.branch(&self.host, &end).await?,
             Branch::Free | Branch::Orphan
         ) {
             return Ok(None);
@@ -2752,7 +2846,7 @@ where
         {
             return Ok(None);
         }
-        match branch::branch(&self.host, &branch).await? {
+        match self.closed.branch(&self.host, &branch).await? {
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
             Branch::Open(found) if self.rebuilds(&found) => {}
             Branch::Open(_) | Branch::Closed(_) => return Ok(None),
@@ -2788,8 +2882,8 @@ where
         let stem = format!("adopt-{name}-{}", version.to_lowercase().replace('.', "-"));
         let id = execute::entry_id(record, &self.cluster, &stem);
         let branch = format!("{}{id}", self.branch_prefix);
-        if let Branch::Closed(found) = branch::branch(&self.host, &branch).await? {
-            return Ok(Status::Declined { title: found.title });
+        if let Branch::Closed(found) = self.closed.branch(&self.host, &branch).await? {
+            return Ok(Status::declined(found.title, found.change.number));
         }
         let mut component = planned.component.clone();
         component.reason = adopt::FOUND_AT_ADOPTION.into();
@@ -2840,10 +2934,11 @@ where
         planned: &Planned,
         first: &PlannedStep,
         id: Id,
-        title: String,
+        closed: ChangeStatus,
     ) -> Result<Status, Error> {
+        let (title, number) = (closed.title, closed.change.number);
         let branch = format!("{}{id}-declined", self.branch_prefix);
-        match branch::branch(&self.host, &branch).await? {
+        match self.closed.branch(&self.host, &branch).await? {
             Branch::Free | Branch::Orphan => {}
             Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
                 let revision = self.host.merge(&found.change).await?;
@@ -2855,7 +2950,7 @@ where
             // Built again below, on main's head.
             Branch::Open(found) if self.rebuilds(&found) => {}
             Branch::Open(found) => return Ok(self.waiting(found).await),
-            Branch::Merged(_) | Branch::Closed(_) => return Ok(Status::Declined { title }),
+            Branch::Merged(_) | Branch::Closed(_) => return Ok(Status::declined(title, number)),
         }
         let at = now();
         let mut entry = changelog::opened(planned, &record.charters[&self.cluster], first, at);
@@ -2887,7 +2982,7 @@ where
             },
         )
         .await?;
-        Ok(Status::Declined { title })
+        Ok(Status::declined(title, number))
     }
 
     /// The branch of a change's step: the changelog entry's name with the
@@ -2945,7 +3040,7 @@ where
             "{}{}-undo-{}",
             self.branch_prefix, change.entry, change.step
         );
-        match branch::branch(&self.host, &undo).await? {
+        match self.closed.branch(&self.host, &undo).await? {
             Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
                 let revision = self.host.merge(&found.change).await?;
                 return Ok(Status::Merged {
@@ -2957,7 +3052,7 @@ where
             // are looked at again.
             Branch::Open(found) if self.rebuilds(&found) => {}
             Branch::Open(found) => return Ok(self.waiting(found).await),
-            Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
+            Branch::Closed(found) => return Ok(Status::declined(found.title, found.change.number)),
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
         }
         let applied = self

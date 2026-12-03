@@ -66,7 +66,9 @@ fn short(image: &ImageRef) -> String {
 
 /// The next placement change, or nothing to place. A workload whose image
 /// cannot be wrapped does not hold back the others: its failure is the
-/// answer only when nothing else moves.
+/// answer only when nothing else moves. A placement that a person closed is
+/// kept in `closed`.
+#[allow(clippy::too_many_arguments)]
 pub async fn materialise<H: GitHost + Sync>(
     host: &H,
     trials: &dyn Trials,
@@ -75,6 +77,7 @@ pub async fn materialise<H: GitHost + Sync>(
     platform: &Platform,
     packs: &tenir_packs::Index,
     branch_prefix: &str,
+    closed: &crate::branch::Closed,
 ) -> Result<Option<Status>, Error> {
     let accepted: Vec<(&WorkloadRef, &Workload)> = record
         .workloads
@@ -102,7 +105,7 @@ pub async fn materialise<H: GitHost + Sync>(
             workload.name,
             short(&file.image)
         );
-        match crate::branch::branch(host, &branch).await? {
+        match closed.branch(host, &branch).await? {
             // Declined for this image; a new image is a new change.
             Branch::Closed(_) => continue,
             // Under way: it waits for its gate.
@@ -196,7 +199,7 @@ pub async fn materialise<H: GitHost + Sync>(
         first.workload.team, first.workload.name
     );
     if matches!(
-        crate::branch::branch(host, &branch).await?,
+        closed.branch(host, &branch).await?,
         Branch::Open(_) | Branch::Closed(_)
     ) {
         return Ok(failed);

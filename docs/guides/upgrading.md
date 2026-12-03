@@ -215,6 +215,8 @@ tenir release --cluster lab
 
 Closing the first pull request of a move without merging it declines the move. Tenir records that in the changelog and does not open the same move again.
 
+To take it back, remove the decline's file, `changelog/<cluster>/<entry>.yaml`, from `main` in a pull request, then reopen the move's pull request. `tenir status` names both under "Closed without a merge".
+
 ## A first build is one pull request
 
 On a cluster that holds nothing but what `tenir install` applied, the keeper builds the platform in one pull request, which one approval from ops covers, and checks it step by step after it merges. While the build is under way, `platform/<cluster>/platform.yaml` has `build`: the build's changelog entry, and the commit it began from. Every other change is one step per pull request, as before.

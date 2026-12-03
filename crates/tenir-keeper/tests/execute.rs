@@ -356,6 +356,172 @@ async fn a_declined_change_is_not_opened_again() {
     );
 }
 
+/// A gate that passes what touches the changelog alone, and everything once
+/// `all` is set.
+fn changelog_first(all: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Box<GateFn> {
+    Box::new(move |input| {
+        if all.load(std::sync::atomic::Ordering::SeqCst)
+            || input.paths.iter().all(|p| p.starts_with("changelog/"))
+        {
+            Gate::Passed
+        } else {
+            Gate::Pending
+        }
+    })
+}
+
+/// Removes `path` from main in a person's pull request.
+async fn remove_from_main(host: &LocalHost, path: &str) {
+    let change = host
+        .open_change_as(
+            tenir_githost::NewChange {
+                branch: "avery/take-back".into(),
+                title: "Take the decline back".into(),
+                body: String::new(),
+                files: BTreeMap::from([(path.to_owned(), None)]),
+            },
+            "avery",
+        )
+        .unwrap();
+    host.merge(&change).await.unwrap();
+}
+
+/// A declined first step is in the record. The status names the pull
+/// request and the file; once a person removes the file and reopens the
+/// pull request, Tenir goes on with it.
+#[tokio::test]
+async fn a_recorded_decline_is_taken_back_by_its_file_and_reopening() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new().unwrap();
+    let all = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let host = LocalHost::create(
+        dir.path(),
+        &tree(),
+        "tenir[bot]",
+        identity(),
+        changelog_first(all.clone()),
+    )
+    .unwrap();
+    let keeper = keeper(host, None);
+    let Status::Opened { change, .. } = keeper.tick().await else {
+        panic!("the first step opens");
+    };
+    let first = open_change(&keeper.host, change).await.change;
+    keeper.host.close(&first).unwrap();
+    assert!(matches!(keeper.tick().await, Status::Declined { .. }));
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    // The planner moves past it, and the status says how to take it back.
+    keeper.tick().await;
+    let closed = keeper.closed.lines();
+    let entry = "changelog/lab/install-tenir-workers-v1-0-0.yaml";
+    assert!(
+        closed.iter().any(|l| l.number == Some(change)
+            && l.way_back.contains(entry)
+            && l.way_back.contains(&format!("then reopen #{change}"))),
+        "{closed:#?}"
+    );
+    // Install ax waits on its gate; out of the way for this test.
+    for open in keeper.host.all_open_changes().await.unwrap() {
+        keeper.host.close(&open.change).unwrap();
+    }
+
+    remove_from_main(&keeper.host, entry).await;
+    keeper.host.reopen(&first).unwrap();
+    all.store(true, Ordering::SeqCst);
+    let next = keeper.tick().await;
+    assert!(
+        matches!(next, Status::Merged { change: merged, .. } if merged == change),
+        "{next:?}"
+    );
+}
+
+/// Reopened while the record still holds its decline, it cannot merge: the
+/// keeper withdraws it, says which file to remove, and opens it again by
+/// itself once the file is gone.
+#[tokio::test]
+async fn a_change_reopened_under_its_recorded_decline_says_what_to_remove() {
+    let dir = TempDir::new().unwrap();
+    let all = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let host = LocalHost::create(
+        dir.path(),
+        &tree(),
+        "tenir[bot]",
+        identity(),
+        changelog_first(all),
+    )
+    .unwrap();
+    let keeper = keeper(host, None);
+    let Status::Opened { change, title } = keeper.tick().await else {
+        panic!("the first step opens");
+    };
+    let first = open_change(&keeper.host, change).await.change;
+    keeper.host.close(&first).unwrap();
+    assert!(matches!(keeper.tick().await, Status::Declined { .. }));
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    keeper.host.reopen(&first).unwrap();
+    let next = keeper.tick().await;
+    assert!(
+        !matches!(next, Status::Failed { .. } | Status::Waiting { .. }),
+        "{next:?}"
+    );
+    let entry = "changelog/lab/install-tenir-workers-v1-0-0.yaml";
+    let comments = keeper.host.comments(&first).await.unwrap();
+    assert!(
+        comments.iter().any(|c| c.body.contains(entry)),
+        "{comments:#?}"
+    );
+    assert!(open_changes_have_no(&keeper.host, change).await);
+    for open in keeper.host.all_open_changes().await.unwrap() {
+        keeper.host.close(&open.change).unwrap();
+    }
+    remove_from_main(&keeper.host, entry).await;
+    let again = keeper.tick().await;
+    assert!(
+        matches!(&again, Status::Opened { change: opened, title: t } if *opened != change && *t == title),
+        "{again:?}"
+    );
+}
+
+async fn open_changes_have_no(host: &LocalHost, number: u64) -> bool {
+    host.all_open_changes()
+        .await
+        .unwrap()
+        .iter()
+        .all(|c| c.change.number != number)
+}
+
+/// Reopened before the record took its decline, it goes on, and the pull
+/// request that would record the decline is withdrawn.
+#[tokio::test]
+async fn a_change_reopened_before_its_decline_is_recorded_goes_on() {
+    let dir = TempDir::new().unwrap();
+    let host = LocalHost::create(
+        dir.path(),
+        &tree(),
+        "tenir[bot]",
+        identity(),
+        Box::new(|_| Gate::Pending),
+    )
+    .unwrap();
+    let keeper = keeper(host, None);
+    let Status::Opened { change, .. } = keeper.tick().await else {
+        panic!("the first step opens");
+    };
+    let first = open_change(&keeper.host, change).await.change;
+    keeper.host.close(&first).unwrap();
+    assert!(matches!(keeper.tick().await, Status::Declined { .. }));
+    assert_eq!(keeper.host.all_open_changes().await.unwrap().len(), 1);
+    keeper.host.reopen(&first).unwrap();
+    let next = keeper.tick().await;
+    assert!(
+        matches!(next, Status::Waiting { change: waiting, .. } if waiting == change),
+        "{next:?}"
+    );
+    let open = keeper.host.all_open_changes().await.unwrap();
+    assert_eq!(open.len(), 1, "{open:#?}");
+    assert_eq!(open[0].change.number, change);
+}
+
 #[tokio::test]
 async fn a_restart_between_two_steps_carries_on() {
     let dir = TempDir::new().unwrap();
@@ -922,7 +1088,7 @@ async fn a_later_step_a_person_closed_stays_closed() {
     for _ in 0..3 {
         let status = keeper.tick().await;
         assert!(
-            matches!(&status, Status::Declined { title } if title == "Install ax 28c414720e32: done"),
+            matches!(&status, Status::Declined { title, change, way_back } if title == "Install ax 28c414720e32: done" && *change == Some(done.change.number) && way_back.contains(&format!("#{} was closed without a merge", done.change.number)) && way_back.contains("reopen it")),
             "{status:?}"
         );
     }
@@ -933,6 +1099,20 @@ async fn a_later_step_a_person_closed_stays_closed() {
         .unwrap()
         .unwrap();
     assert_eq!(again.change.number, done.change.number, "not opened again");
+
+    // Reopened, it goes on.
+    keeper.host.reopen(&done.change).unwrap();
+    let waiting = keeper.tick().await;
+    assert!(
+        matches!(waiting, Status::Waiting { change, .. } if change == done.change.number),
+        "{waiting:?}"
+    );
+    passes.store(true, Ordering::SeqCst);
+    let merged = keeper.tick().await;
+    assert!(
+        matches!(merged, Status::Merged { change, .. } if change == done.change.number),
+        "{merged:?}"
+    );
 }
 
 /// Writes ops' answer into the decision about `cause` on main.

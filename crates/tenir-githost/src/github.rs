@@ -223,6 +223,43 @@ impl GitHub {
         }
     }
 
+    /// GitHub's comparison of `head` with `base`, or `None` when GitHub does
+    /// not know one of the two.
+    async fn compared(&self, base: &str, head: &str) -> Result<Option<Compared>, Error> {
+        let route = format!("{}/compare/{base}...{head}", self.base());
+        let answer: Result<Value, _> = self.client().await?.get(route, None::<&()>).await;
+        match answer {
+            Ok(compared) => Ok(Some(Compared {
+                unrelated: false,
+                ahead_by: compared["ahead_by"].as_u64(),
+                merge_base: compared["merge_base_commit"]["sha"]
+                    .as_str()
+                    .map(str::to_owned),
+            })),
+            Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => {
+                Ok(source
+                    .message
+                    .starts_with("No common ancestor")
+                    .then_some(Compared {
+                        unrelated: true,
+                        ahead_by: None,
+                        merge_base: None,
+                    }))
+            }
+            Err(e) => Err(host(e)),
+        }
+    }
+
+    /// Whether main holds `commit`.
+    async fn main_holds(&self, commit: &str) -> Result<Option<bool>, Error> {
+        Ok(self.compared(MAIN, commit).await?.and_then(|compared| {
+            if compared.unrelated {
+                return Some(false);
+            }
+            compared.ahead_by.map(|by| by == 0)
+        }))
+    }
+
     async fn status(&self, number: u64) -> Result<ChangeStatus, Error> {
         let base = self.base();
         let pull = self.get(format!("{base}/pulls/{number}")).await?;
@@ -274,6 +311,7 @@ impl GitHub {
                 .to_owned(),
             state,
             head: Revision(head),
+            base: Revision(pull["base"]["sha"].as_str().unwrap_or_default().to_owned()),
             gate,
             approvals,
             paths,
@@ -282,6 +320,16 @@ impl GitHub {
                 .and_then(|at| Timestamp::parse(at).ok()),
         })
     }
+}
+
+/// What GitHub's comparison of two commits says.
+struct Compared {
+    /// Whether the two have no commit in common.
+    unrelated: bool,
+    /// How many commits the head has that the base lacks.
+    ahead_by: Option<u64>,
+    /// The latest commit that both hold.
+    merge_base: Option<String>,
 }
 
 impl GitHost for GitHub {
@@ -364,6 +412,27 @@ impl GitHost for GitHub {
             .as_u64()
             .map(|by| by > 0)
             .ok_or_else(|| Error::Host("GitHub's comparison gave no behind_by".into()))
+    }
+
+    /// GitHub keeps main's head as the pull request was last pushed to. Main
+    /// holds it in an unbroken history, so one request answers most often;
+    /// when it does not, the commit the pull request was made on may still
+    /// be main's, since main may have moved on between the two.
+    async fn made_on_main(&self, change: &ChangeStatus) -> Result<Option<bool>, Error> {
+        if change.base.0.is_empty() {
+            return Ok(None);
+        }
+        if self.main_holds(&change.base.0).await? == Some(true) {
+            return Ok(Some(true));
+        }
+        let Some(made_on) = self
+            .compared(&change.base.0, &change.head.0)
+            .await?
+            .and_then(|compared| compared.merge_base)
+        else {
+            return Ok(None);
+        };
+        self.main_holds(&made_on).await
     }
 
     async fn change(&self, change: &ChangeRef) -> Result<ChangeStatus, Error> {

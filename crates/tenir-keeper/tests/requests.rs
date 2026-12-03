@@ -90,6 +90,10 @@ impl GitHost for Counted {
         self.add("behind", 1);
         self.host.behind(head).await
     }
+    async fn made_on_main(&self, change: &ChangeStatus) -> Result<Option<bool>, Error> {
+        self.add("made_on_main", 1);
+        self.host.made_on_main(change).await
+    }
     async fn change(&self, change: &ChangeRef) -> Result<ChangeStatus, Error> {
         self.add("change", 4);
         self.host.change(change).await
@@ -264,6 +268,14 @@ async fn waiting(dir: &TempDir) -> (Keeper<Counted, GitDir, AppliesNothing, Pass
     .with_trials(std::sync::Arc::new(Running));
     let opened = keeper.tick().await;
     assert!(matches!(opened, Status::Opened { .. }), "{opened:?}");
+    // The first tick that sees the change asks where it was made, once: the
+    // answer stands until main or the change moves.
+    let asked = async || keeper.host.by_call().get("made_on_main").copied();
+    assert_eq!(asked().await, None);
+    for _ in 0..3 {
+        keeper.tick().await;
+        assert_eq!(asked().await, Some(1));
+    }
     (keeper, root)
 }
 
