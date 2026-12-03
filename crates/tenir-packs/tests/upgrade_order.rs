@@ -1,0 +1,557 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! During an upgrade of Agent Substrate, nothing that moves the API server or
+//! the database is rendered or changed before the backup step's Job has
+//! completed. The install's Job deploys the whole platform, so it moves last.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use tenir_packs::Index;
+use tenir_packs::render::{ArgoCd, check, check_change, check_change_reverting, render};
+use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
+
+type Files = BTreeMap<String, Vec<u8>>;
+
+const AT: &str = "v1.0.0";
+const PLATFORM: &str = "platform/lab/platform.yaml";
+const DIR: &str = "platform/lab/system/agent-substrate/";
+const INSTALL: &str = "platform/lab/system/agent-substrate/install.yaml";
+const POLICY: &str = "platform/lab/system/agent-substrate/access-policy.yaml";
+/// The last step, which alone moves the install's Job.
+const LAST: &str = "installer";
+
+/// The record of a platform at v1.0.0, built.
+fn built() -> Files {
+    fn walk(root: &Path, dir: &Path, out: &mut Files) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path.strip_prefix(root).unwrap();
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                out.insert(relative, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/built");
+    let mut files = Files::new();
+    walk(&root, &root, &mut files);
+    files
+}
+
+/// This release's packs, with Agent Substrate's pinned at `to`: another
+/// version, and so another installer image.
+fn release(to: &str) -> Index {
+    let pack = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packs/agent-substrate/pack.yaml"),
+    )
+    .unwrap()
+    .replace("  release: v1.0.0", &format!("  release: {to}"))
+    .replace(
+        "substrate-installer:v1.0.0@sha256:c2077e5d",
+        &format!("substrate-installer:{to}@sha256:11111111"),
+    );
+    Index::builtin_with([("agent-substrate/pack.yaml".to_owned(), pack)]).unwrap()
+}
+
+/// `files` with `edit` made to the platform file's Agent Substrate entry.
+fn entry(mut files: Files, edit: impl Fn(&str) -> String) -> Files {
+    let text = String::from_utf8(files[PLATFORM].clone()).unwrap();
+    let start = text.find("  - name: agent-substrate\n").unwrap();
+    let end = text[start + 4..]
+        .find("\n  - name: ")
+        .map_or(text.len(), |n| start + 4 + n + 1);
+    let edited = format!(
+        "{}{}{}",
+        &text[..start],
+        edit(&text[start..end]),
+        &text[end..]
+    );
+    files.insert(PLATFORM.into(), edited.into_bytes());
+    files
+}
+
+/// `files` with Agent Substrate at `step` of its upgrade to `to`.
+fn at_step(files: &Files, to: &str, step: &str) -> Files {
+    entry(files.clone(), |e| {
+        e.replace(
+            "    version: v1.0.0\n",
+            &format!("    version: v1.0.0\n    change: {{ phase: upgrade, target: {to}, step: {step}, entry: 20261201t090000-upgrade-agent-substrate, from: 0123456789abcdef0123456789abcdef01234567 }}\n"),
+        )
+    })
+}
+
+/// `files` with Agent Substrate's upgrade to `to` done.
+fn done(files: &Files, to: &str) -> Files {
+    entry(files.clone(), |e| {
+        e.replace("    version: v1.0.0\n", &format!("    version: {to}\n"))
+    })
+}
+
+fn snapshot(files: Files) -> Snapshot {
+    let (snapshot, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    snapshot
+}
+
+/// `files` with the tree they render to, as a change of Tenir's merges it.
+fn merged(files: Files, packs: &Index) -> Files {
+    let record = snapshot(files.clone());
+    let tree = render(&record, &Name::new("lab").unwrap(), packs, &ArgoCd)
+        .unwrap_or_else(|e| panic!("{e:#?}"));
+    let mut next: Files = files
+        .into_iter()
+        .filter(|(p, _)| !p.starts_with("platform/lab/") || p == PLATFORM)
+        .collect();
+    next.extend(tree.files.into_iter().map(|(p, b)| (p.to_string(), b)));
+    next
+}
+
+/// The platform's record, then the record after each step of its upgrade to
+/// `to`, each rendered on the one before it.
+fn upgrade(to: &str) -> (Files, Vec<(String, Files)>) {
+    let packs = release(to);
+    let began = built();
+    let steps = packs.get("agent-substrate").unwrap().upgrade_steps(AT);
+    let mut last = began.clone();
+    let mut out = Vec::new();
+    for step in steps {
+        let mut head = last.clone();
+        head.insert(PLATFORM.into(), began[PLATFORM].clone());
+        last = merged(at_step(&head, to, step.id.as_str()), &packs);
+        out.push((step.id.to_string(), last.clone()));
+    }
+    (began, out)
+}
+
+/// Every object of Agent Substrate's files, by kind and name.
+fn objects(files: &Files) -> BTreeMap<String, Value> {
+    files
+        .iter()
+        .filter(|(path, _)| path.starts_with(DIR))
+        .flat_map(|(_, bytes)| {
+            serde_saphyr::from_multiple::<Value>(&String::from_utf8_lossy(bytes)).unwrap()
+        })
+        .filter(|o| !o.is_null())
+        .map(|o| {
+            let text = |v: &Value| v.as_str().unwrap().to_owned();
+            let id = format!("{}/{}", text(&o["kind"]), text(&o["metadata"]["name"]));
+            (id, o)
+        })
+        .collect()
+}
+
+/// The objects that differ between two records: those Argo CD applies, runs
+/// when they are Jobs, or prunes.
+fn changed(before: &Files, after: &Files) -> BTreeSet<String> {
+    let (before, after) = (objects(before), objects(after));
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|id| before.get(*id) != after.get(*id))
+        .cloned()
+        .collect()
+}
+
+/// What a Job runs: its container's command and arguments.
+fn runs(files: &Files, job: &str) -> String {
+    let job = objects(files)[job].clone();
+    let container = &job["spec"]["template"]["spec"]["containers"][0];
+    ["command", "args"]
+        .iter()
+        .flat_map(|key| container[*key].as_array().into_iter().flatten())
+        .map(|a| a.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The moves that the tests make: within a minor release, with no backup,
+/// and to a new one.
+const MOVES: &[&str] = &["v1.0.1", "v1.1.0"];
+
+/// Every object that a step changes, from the first to the backup's. The
+/// certificates and the node agent are the first parts of upstream's runbook,
+/// and neither touches the API server or the database; the settings are read
+/// by the upgrade's own Jobs alone; the backup only reads the database.
+fn may_change(step: &str) -> &'static [&'static str] {
+    match step {
+        "certificates" => &[
+            "ConfigMap/agent-substrate-upgrade-settings",
+            "Job/agent-substrate-upgrade-certificates",
+        ],
+        "node-agent" => &["Job/agent-substrate-upgrade-node-agent"],
+        "backup" => &[
+            "Job/agent-substrate-upgrade-backup",
+            "PersistentVolumeClaim/agent-substrate-backup",
+            "Role/agent-substrate-backup",
+            "RoleBinding/agent-substrate-backup",
+            "ServiceAccount/agent-substrate-backup",
+        ],
+        _ => &[],
+    }
+}
+
+/// The rule. The keeper opens a step only once the one before has passed its
+/// checks, and the backup step's check is that its Job has completed. So what
+/// no step up to the backup changes, nothing changes before that.
+#[test]
+fn nothing_moves_the_api_server_or_the_database_before_the_backup_has_completed() {
+    for to in MOVES {
+        let (began, steps) = upgrade(to);
+        let mut before = began;
+        let mut wrong = Vec::new();
+        for (step, after) in &steps {
+            if step == "api-server" {
+                break;
+            }
+            for id in changed(&before, after) {
+                if may_change(step).contains(&id.as_str()) {
+                    continue;
+                }
+                let runs = if id.starts_with("Job/") && objects(after).contains_key(&id) {
+                    format!(", which runs `{}`", runs(after, &id))
+                } else {
+                    String::new()
+                };
+                wrong.push(format!("{step} changes {id}{runs}"));
+            }
+            before = after.clone();
+        }
+        assert!(
+            wrong.is_empty(),
+            "the move to {to}, before the API server's step: {wrong:#?}"
+        );
+        let names: Vec<&str> = steps.iter().map(|(s, _)| s.as_str()).collect();
+        let backup = names.iter().position(|s| *s == "backup");
+        let api = names.iter().position(|s| *s == "api-server").unwrap();
+        match *to {
+            "v1.1.0" => assert!(backup.unwrap() < api, "{names:?}"),
+            _ => assert_eq!(backup, None, "{names:?}"),
+        }
+        assert_eq!(names.last(), Some(&LAST));
+    }
+}
+
+/// The two Jobs are the whole platform's: one deploys every part, and the
+/// other writes to the API server. Between the steps that move a part each,
+/// they stay.
+#[test]
+fn the_install_s_jobs_move_at_the_last_step_alone() {
+    for to in MOVES {
+        let (began, steps) = upgrade(to);
+        let (last, earlier) = steps.split_last().unwrap();
+        for (step, files) in earlier {
+            for path in [INSTALL, POLICY] {
+                assert_eq!(files[path], began[path], "{step}: {path}");
+            }
+        }
+        let before = &earlier.last().unwrap().1;
+        assert_eq!(
+            changed(before, &last.1),
+            BTreeSet::from([
+                "ConfigMap/agent-substrate-settings".to_owned(),
+                "Job/agent-substrate-access-policy".to_owned(),
+                "Job/agent-substrate-install".to_owned(),
+            ]),
+            "the move to {to}"
+        );
+        assert!(runs(&last.1, "Job/agent-substrate-install").contains("deploy ate-system"));
+    }
+}
+
+/// The upgrade's Jobs read the settings of the release they move to, from the
+/// first step on, and none reads the install's.
+#[test]
+fn the_upgrade_s_jobs_read_the_new_release_s_settings() {
+    let (_, steps) = upgrade("v1.1.0");
+    for (step, files) in &steps {
+        let objects = objects(files);
+        let settings =
+            objects["ConfigMap/agent-substrate-upgrade-settings"]["data"]["substrate-install.yaml"]
+                .as_str()
+                .unwrap();
+        assert!(settings.contains("\n  tag: v1.1.0\n"), "{step}: {settings}");
+        for (id, job) in &objects {
+            if !id.starts_with("Job/agent-substrate-upgrade-")
+                || id == "Job/agent-substrate-upgrade-backup"
+            {
+                continue;
+            }
+            assert_eq!(
+                job["spec"]["template"]["spec"]["volumes"][0]["configMap"]["name"],
+                "agent-substrate-upgrade-settings",
+                "{step}: {id}"
+            );
+        }
+    }
+}
+
+/// Two templates hold the settings, so that the upgrade's can move first. The
+/// one is the other's, but for the name.
+#[test]
+fn the_upgrade_s_settings_are_the_install_s() {
+    let packs = Index::builtin().unwrap();
+    let text = |name: &str| packs.file("agent-substrate", name).unwrap().to_owned();
+    let install = text("templates/install.yaml");
+    let (settings, _) = install.split_once("---\napiVersion: batch/v1\n").unwrap();
+    assert_eq!(
+        text("templates/upgrade-settings.yaml"),
+        settings.replace(
+            "  name: agent-substrate-settings\n",
+            "  name: agent-substrate-upgrade-settings\n"
+        )
+    );
+}
+
+/// A platform with no upgrade under way keeps its bytes: a changed Job would
+/// run again.
+#[test]
+fn a_platform_with_no_upgrade_under_way_renders_as_it_did() {
+    let built = built();
+    let rendered = merged(built.clone(), &Index::builtin().unwrap());
+    for (path, bytes) in built.iter().filter(|(p, _)| p.starts_with(DIR)) {
+        assert_eq!(rendered.get(path), Some(bytes), "{path}");
+    }
+    let ours = |files: &Files| -> BTreeSet<String> {
+        let mut paths: Vec<_> = files.keys().filter(|p| p.starts_with(DIR)).collect();
+        paths.sort();
+        paths.into_iter().cloned().collect()
+    };
+    assert_eq!(ours(&rendered), ours(&built));
+    // A new install at another version has the same files, and its own Job.
+    let next = merged(done(&built, "v1.1.0"), &release("v1.1.0"));
+    assert_eq!(ours(&next), ours(&built));
+    let settings =
+        objects(&next)["ConfigMap/agent-substrate-settings"]["data"]["substrate-install.yaml"]
+            .to_string();
+    assert!(settings.contains("tag: v1.1.0"), "{settings}");
+}
+
+/// The record at the end of an upgrade is the one that a new install at that
+/// version renders, so it alone rebuilds the platform there; the end runs no
+/// Job.
+#[test]
+fn the_record_at_the_end_installs_at_the_new_version() {
+    for to in MOVES {
+        let packs = release(to);
+        let (_, steps) = upgrade(to);
+        let last = &steps.last().unwrap().1;
+        let mut head = last.clone();
+        head.insert(PLATFORM.into(), built()[PLATFORM].clone());
+        let end = merged(done(&head, to), &packs);
+        let new = merged(done(&built(), to), &packs);
+        assert_eq!(end, new, "the move to {to}");
+        for path in [INSTALL, POLICY] {
+            assert_eq!(end[path], last[path], "the end changes nothing of {path}");
+        }
+        let gone = changed(last, &end);
+        assert!(
+            gone.iter().all(|id| !objects(&end).contains_key(id)),
+            "the end only takes away what the upgrade brought: {gone:#?}"
+        );
+        assert!(!end.keys().any(|p| p.contains("/agent-substrate/upgrade-")));
+        let notes = String::from_utf8(end["platform/lab/REBUILD.md"].clone()).unwrap();
+        for line in [
+            format!("-f {INSTALL}\n"),
+            "--for=condition=Complete --timeout=30m job/agent-substrate-install\n".to_owned(),
+        ] {
+            assert!(notes.contains(&line), "{line}: {notes}");
+        }
+    }
+}
+
+/// An upgrade undone before its last step, after the backup too, finds the
+/// install's Job and settings as they were: nothing of them is put back, so
+/// the Job does not run.
+#[test]
+fn an_undo_before_the_last_step_leaves_the_install_s_jobs_alone() {
+    for to in MOVES {
+        let (began, steps) = upgrade(to);
+        let (_, earlier) = steps.split_last().unwrap();
+        for (step, files) in earlier {
+            let back = changed(files, &began);
+            assert!(
+                back.iter().all(|id| {
+                    id.starts_with("Job/agent-substrate-upgrade-")
+                        || id == "ConfigMap/agent-substrate-upgrade-settings"
+                        || id.ends_with("/agent-substrate-backup")
+                }),
+                "undoing {step} takes away what the upgrade brought, and no more: {back:#?}"
+            );
+            // The gate takes the whole tree as it was where the move began.
+            let from = snapshot(began.clone());
+            let mismatches = check_change_reverting(
+                &snapshot(files.clone()),
+                &from,
+                &release(to),
+                &ArgoCd,
+                &|_| Some(from.clone()),
+            );
+            assert!(mismatches.is_empty(), "{step}: {mismatches:#?}");
+        }
+    }
+}
+
+/// A step may not write a file of a later one: the gate holds every step
+/// before the last to the install's files as the base has them.
+#[test]
+fn the_gate_refuses_the_install_s_job_at_an_earlier_step() {
+    let to = "v1.1.0";
+    let packs = release(to);
+    let (began, steps) = upgrade(to);
+    let (last, earlier) = steps.split_last().unwrap();
+    let mut before = began;
+    for (step, files) in earlier {
+        let base = snapshot(before.clone());
+        let fine = check_change(&base, &snapshot(files.clone()), &packs, &ArgoCd);
+        assert!(fine.is_empty(), "{step}: {fine:#?}");
+        for path in [INSTALL, POLICY] {
+            let mut early = files.clone();
+            early.insert(path.into(), last.1[path].clone());
+            let refused = check_change(&base, &snapshot(early), &packs, &ArgoCd);
+            assert!(
+                refused.iter().any(|m| m.path == path),
+                "{step} with {path}: {refused:#?}"
+            );
+        }
+        before = files.clone();
+    }
+    let whole = check_change(
+        &snapshot(before),
+        &snapshot(last.1.clone()),
+        &packs,
+        &ArgoCd,
+    );
+    assert!(whole.is_empty(), "{whole:#?}");
+    let all = check(&snapshot(last.1.clone()), &packs, &ArgoCd);
+    assert!(all.is_empty(), "{all:#?}");
+}
+
+/// The entry's parameters with the snapshots' bucket named.
+fn with_bucket(files: Files) -> Files {
+    entry(files, |e| {
+        e.replace(
+            "    parameters:\n",
+            "    parameters:\n      snapshotEndpoint: https://s3.example.com\n      snapshotBucket: acme-snapshots\n      snapshotRegion: eu-west-1\n",
+        )
+    })
+}
+
+/// A parameter that is not a version change runs the install again at once,
+/// as before. During an upgrade it reaches the install's Job at the last step.
+#[test]
+fn a_changed_parameter_runs_the_install_again() {
+    let packs = Index::builtin().unwrap();
+    let built = built();
+    let now = merged(with_bucket(built.clone()), &packs);
+    assert_eq!(
+        changed(&built, &now),
+        BTreeSet::from([
+            "ConfigMap/agent-substrate-settings".to_owned(),
+            "Job/agent-substrate-install".to_owned(),
+        ])
+    );
+    let pack = packs.get("agent-substrate").unwrap();
+    for (name, undo) in [
+        ("snapshotBucket", UndoKind::Restore),
+        ("imageCredentialProviderConfig", UndoKind::Revert),
+    ] {
+        let parameter = pack.parameters.iter().find(|p| p.name == name).unwrap();
+        let change = parameter.change.unwrap();
+        assert_eq!(
+            (change.class, change.undo),
+            (ChangeClass::PlatformUpgrade, undo)
+        );
+    }
+
+    let packs = release("v1.1.0");
+    let (began, steps) = upgrade("v1.1.0");
+    let under_way = &steps[1].1;
+    let meanwhile = merged(with_bucket(under_way.clone()), &packs);
+    assert_eq!(meanwhile[INSTALL], began[INSTALL]);
+    assert_eq!(
+        changed(under_way, &meanwhile),
+        BTreeSet::from(["ConfigMap/agent-substrate-upgrade-settings".to_owned()])
+    );
+    let mut head = meanwhile;
+    head.insert(PLATFORM.into(), built[PLATFORM].clone());
+    let last = merged(with_bucket(at_step(&head, "v1.1.0", LAST)), &packs);
+    let settings =
+        objects(&last)["ConfigMap/agent-substrate-settings"]["data"]["snapshot-store.yaml"].clone();
+    assert!(
+        settings.to_string().contains("s3.example.com"),
+        "{settings}"
+    );
+}
+
+/// An upgrade drops `tryAgain`: the Job as it was installed keeps its tries
+/// until the last step, which runs it once, on what has moved already.
+#[test]
+fn the_install_s_tries_stay_until_the_last_step() {
+    let tries = |e: &str| {
+        e.replace(
+            "    parameters:\n",
+            "    parameters:\n      tryAgain: true\n",
+        )
+    };
+    let began = merged(entry(built(), tries), &Index::builtin().unwrap());
+    let job = |files: &Files| objects(files)["Job/agent-substrate-install"]["spec"].clone();
+    assert_eq!(job(&began)["backoffLimit"], 2);
+    let packs = release("v1.1.0");
+    let mut last = began.clone();
+    for step in packs.get("agent-substrate").unwrap().upgrade_steps(AT) {
+        let mut head = last.clone();
+        // The planner's entry, without the value.
+        head.insert(PLATFORM.into(), built()[PLATFORM].clone());
+        last = merged(at_step(&head, "v1.1.0", step.id.as_str()), &packs);
+        if step.id.as_str() == LAST {
+            assert_eq!(job(&last)["backoffLimit"], 0);
+        } else {
+            assert_eq!(last[INSTALL], began[INSTALL], "{}", step.id);
+        }
+    }
+}
+
+/// An install's file that no upgrade step names moves at the first step.
+/// Each such file is one that may: an account, a namespace or an access that
+/// the upgrade does not move, or, in a pack of one step, what that step
+/// brings anyway. A new one is added here only after the same question.
+#[test]
+fn only_these_files_move_at_an_upgrade_s_first_step_unnamed() {
+    let packs = Index::builtin().unwrap();
+    let unnamed: Vec<(String, Vec<String>)> = packs
+        .packs()
+        .map(|pack| {
+            let files = pack
+                .steps
+                .install
+                .iter()
+                .flat_map(|s| s.renders.iter())
+                .filter(|f| !pack.steps.upgrade.iter().any(|s| s.renders.contains(f)))
+                .cloned()
+                .collect();
+            (pack.name.to_string(), files)
+        })
+        .collect();
+    let unnamed: Vec<(&str, Vec<&str>)> = unnamed
+        .iter()
+        .map(|(pack, files)| (pack.as_str(), files.iter().map(String::as_str).collect()))
+        .collect();
+    assert_eq!(
+        unnamed,
+        [
+            (
+                "agent-substrate",
+                vec!["installer-access.yaml", "keeper-access.yaml"]
+            ),
+            ("argo-cd", vec!["projects.yaml", "applications.yaml"]),
+            ("ax", vec!["namespace.yaml", "postgres.yaml"]),
+            ("tenir", vec![]),
+            ("worker-pool", vec!["namespace.yaml", "trial-access.yaml"]),
+        ]
+    );
+}

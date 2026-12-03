@@ -298,6 +298,8 @@ steps:
 | `minorOnly` | No | When `true`, only a move to a new minor release takes the step. A move between commits always counts as one. |
 | `byCurrent` | No | When `true`, the release the component is at renders the step, not the release it moves to. |
 
+During an upgrade, a file that an install step renders moves at the first upgrade step whose `renders` names it, and one that no upgrade step names moves at the first step. So an upgrade step must name every install file that may not move at once, such as a Job that deploys the whole component.
+
 A step that only grants access may have no checks, such as Agent Substrate's `installer-access`. Every other install and upgrade step in the shipped packs names the checks that prove it.
 
 ### Classes and undo kinds
@@ -419,11 +421,17 @@ Agent Substrate's steps run upstream's installer as a Job. A Job that is safe to
 | `install`, on a new install | yes | The installer applies the same manifests again, by server-side apply. It makes a key or a certificate authority only when its Secret is missing. Its database script is one transaction that keeps the roles and the schema it finds. |
 | `upgrade-controller`, `upgrade-rest` | yes | Upstream's upgrade guide says that running them again is safe. |
 | `upgrade-network`, `upgrade-sandbox-config` | yes | They apply the same manifests again, and wait for the same rollouts. |
-| `install`, in an upgrade; `upgrade-api-server` | no | The new API server's first start changes the database. |
+| `install`, in an upgrade | no | It runs at the last step, `installer`, once the step `rest` has moved everything, with its tries. |
+| `upgrade-api-server` | no | The new API server's first start changes the database. |
 | `upgrade-backup` | no | It must hold the database as it was before that change. |
-| `upgrade-certificates` | no | It shares its sync with the install's Job, so the tries of both might not fit in the step's 30 minutes. |
+| `upgrade-certificates` | no | One failure stops the upgrade at its first step, where nothing else has moved yet, and ops decide. |
 | `upgrade-node-agent` | no | It waits an hour for the rollout by itself. A second try would not start in time. |
 | `uninstall` | no | It deletes. |
+
+The `install` Job deploys every part of Agent Substrate, the API server included, whose first start migrates the database. In an upgrade it therefore stays as it was committed, with its settings, until the last step, `installer`. Until then the upgrade's Jobs read the new release's settings from `agent-substrate-upgrade-settings`, whose template `upgrade-settings.yaml` holds the same document as `install.yaml`'s; a test keeps the two alike. The access policy's Job, which asks the API server, moves at that step too. Two things follow:
+
+- A parameter changed in `platform.yaml` while an upgrade is under way reaches the install's Job at the last step. With no upgrade under way it runs the Job again at once, with the parameter's own class and undo.
+- A local patch of `agent-substrate-settings` is not applied to the upgrade's copy. It is applied to the install's settings at the last step.
 
 The Jobs that are tried again keep the end of a failed try's log in the pod's status (`terminationMessagePolicy: FallbackToLogsOnError`). The keeper reads pods in every namespace already, so it shows the last three lines, without secrets, where it says that the step failed. It has no right to read the log itself.
 
@@ -785,7 +793,7 @@ The suite runs the keeper against a real kind cluster, through pull requests on 
 | `build-from-empty` | Builds the platform from an empty cluster in the first build, one pull request for every install step of Argo CD, Agent Substrate, the worker pool and AX, and its end, with every step's evidence in one changelog entry, and ends in a passing canary task. |
 | `build-fails-midway` | The first build with the suite's fault pack among its components, whose check never passes: no later step is checked, and the build is undone whole, Argo CD kept, with one decision for ops. |
 | `upgrade` | Builds the platform with the AX pack of the previous Tenir release, kept under `suite/packs/previous/ax`, then upgrades AX to this release's commit through every step. |
-| `substrate-upgrade` | Runs every Agent Substrate upgrade step on a record that says the cluster is at an older release. Upstream has no release after `v1.0.0` yet, so no version really changes. |
+| `substrate-upgrade` | Runs every Agent Substrate upgrade step on a record that says the cluster is at an older release. Upstream had no release after `v1.0.0` when it was written, so no version really changes. The install's Job does change, since an upgrade drops its tries, and the scenario sees that it ran again only after the backup. |
 | `fault-step` | Installs the suite's fault pack, whose check never passes, and shows the step reverted and one decision for ops. |
 | `remove-tenir` | Removes Tenir and shows the next scheduled run succeed without it. |
 

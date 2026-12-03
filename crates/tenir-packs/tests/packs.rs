@@ -142,8 +142,8 @@ fn a_new_install_s_job_is_tried_again_and_an_older_one_s_stays() {
 }
 
 /// The upgrade's Jobs that are safe to run again are tried again inside a
-/// limit. The others are not: the certificates share their sync with the
-/// install's Job, the node agent's wait is an hour of its own, the API
+/// limit. The others are not: the certificates are the first to move, where a
+/// stop is cheapest, the node agent's wait is an hour of its own, the API
 /// server's first start changes the database, the backup is of the database
 /// before that, and the uninstall deletes.
 #[test]

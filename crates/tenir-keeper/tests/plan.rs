@@ -251,6 +251,7 @@ fn an_older_substrate_moves_in_upstream_s_order() {
             ("network".to_owned(), restore),
             ("sandbox-config".to_owned(), restore),
             ("rest".to_owned(), restore),
+            ("installer".to_owned(), restore),
         ]);
         steps
     };

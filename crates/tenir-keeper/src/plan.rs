@@ -230,7 +230,8 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         let (phase, steps): (Phase, Vec<&tenir_packs::model::Step>) = match existing {
             None => {
                 // A new install's Job may be tried again. An upgrade drops
-                // this: the new API server's first start changes the database.
+                // this: the Job then runs at its last step alone, on what has
+                // moved already.
                 if pack.parameters.iter().any(|p| p.name == TRY_AGAIN) {
                     parameters.insert(TRY_AGAIN.to_owned(), Parameter::Flag(true));
                 }
