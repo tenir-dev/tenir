@@ -516,42 +516,60 @@ fn the_install_s_tries_stay_until_the_last_step() {
     }
 }
 
-/// An install's file that no upgrade step names moves at the first step.
-/// Each such file is one that may: an account, a namespace or an access that
-/// the upgrade does not move, or, in a pack of one step, what that step
-/// brings anyway. A new one is added here only after the same question.
+/// The files that no upgrade step names, and why each may move at the first
+/// step, before anything has ended or been checked.
+const AT_THE_FIRST_STEP: &[(&str, &str, &str)] = &[
+    (
+        "agent-substrate",
+        "installer-access.yaml",
+        "the account that every step's Job runs as, so it comes first",
+    ),
+    (
+        "agent-substrate",
+        "keeper-access.yaml",
+        "what the keeper may read, which moves no part of Agent Substrate",
+    ),
+    (
+        "argo-cd",
+        "projects.yaml",
+        "the pack has one step, which moves everything",
+    ),
+    (
+        "argo-cd",
+        "applications.yaml",
+        "the pack has one step, which moves everything",
+    ),
+    ("ax", "namespace.yaml", "a namespace, which runs nothing"),
+    (
+        "worker-pool",
+        "namespace.yaml",
+        "a namespace, which runs nothing, and the pack has one step",
+    ),
+    (
+        "worker-pool",
+        "trial-access.yaml",
+        "what the keeper may do there, and the pack has one step",
+    ),
+];
+
+/// Every file of every pack is named by an upgrade step, or is on the list: a
+/// file that no step names moves at the first one, so a new one is added there
+/// only after that question.
 #[test]
-fn only_these_files_move_at_an_upgrade_s_first_step_unnamed() {
+fn every_file_moves_at_a_step_that_names_it_or_is_on_the_list() {
     let packs = Index::builtin().unwrap();
-    let unnamed: Vec<(String, Vec<String>)> = packs
+    let unnamed: BTreeSet<(&str, &str)> = packs
         .packs()
-        .map(|pack| {
-            let files = pack
-                .steps
-                .install
-                .iter()
-                .flat_map(|s| s.renders.iter())
+        .flat_map(|pack| {
+            let installed = pack.steps.install.iter().flat_map(|s| s.renders.iter());
+            installed
                 .filter(|f| !pack.steps.upgrade.iter().any(|s| s.renders.contains(f)))
-                .cloned()
-                .collect();
-            (pack.name.to_string(), files)
+                .map(|f| (pack.name.as_str(), f.as_str()))
         })
         .collect();
-    let unnamed: Vec<(&str, Vec<&str>)> = unnamed
+    let listed: BTreeSet<(&str, &str)> = AT_THE_FIRST_STEP
         .iter()
-        .map(|(pack, files)| (pack.as_str(), files.iter().map(String::as_str).collect()))
+        .map(|(pack, file, _)| (*pack, *file))
         .collect();
-    assert_eq!(
-        unnamed,
-        [
-            (
-                "agent-substrate",
-                vec!["installer-access.yaml", "keeper-access.yaml"]
-            ),
-            ("argo-cd", vec!["projects.yaml", "applications.yaml"]),
-            ("ax", vec!["namespace.yaml", "postgres.yaml"]),
-            ("tenir", vec![]),
-            ("worker-pool", vec!["namespace.yaml", "trial-access.yaml"]),
-        ]
-    );
+    assert_eq!(unnamed, listed);
 }

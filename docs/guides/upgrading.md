@@ -116,12 +116,15 @@ Everything AX stores for Tenir can be made again from the record, so every step 
 | Step | What happens |
 | --- | --- |
 | `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. |
+| `database` | AX's PostgreSQL and the Job that makes its password move, now that no run is running. Checks: the Job has completed, and the database is ready. |
 | `server` | AX's server, its roles and its network policy move to the new commit. Checks: the server is ready, `/healthz` answers, and a canary task runs. |
 | `wrap` | The keeper wraps every placed workload's original image again, with the new commit's runner layer. |
 | `objects` | AX's objects are applied again. |
 | `prove` | The keeper runs every workload's scenarios against its newly wrapped image. A scenario whose runs fall short of its pass rule fails the step. |
 | `switch` | The workloads move to their new images, and the schedules resume. |
 | `clean` | What the old commit left is removed. |
+
+The AX pack takes no backup of its database. What it holds can be made again from the record, and a revert puts the old image back on the same volume. That suits a newer image of the same major version of PostgreSQL. A new major version does not read the data of the one before, so a release must not move AX's database to one until the pack has a step for it.
 
 AX's server and its runner have to come from the same commit, so an AX upgrade cannot be tried beside the running one on the same cluster. The workloads' proof comes after the server has moved, and a failed proof rolls the whole upgrade back.
 
@@ -264,7 +267,7 @@ From this release the new workflow reads no workload's image, and the keeper che
 
 ## How Tenir tests upgrades
 
-- **AX.** An end-to-end scenario builds the platform with the previous release's AX commit and keeps two sample workloads on it. The keeper then runs with this release's packs and moves AX through all seven steps, and both workloads must end kept and running on the new commit, with every step and its evidence in the changelog entry.
+- **AX.** An end-to-end scenario builds the platform with the previous release's AX commit and keeps two sample workloads on it. The keeper then runs with this release's packs and moves AX through all eight steps, and both workloads must end kept and running on the new commit, with every step and its evidence in the changelog entry.
 - **Agent Substrate.** Upstream has no release after `v1.0.0` yet. The scenario writes `v0.9.0` into the record and lets the keeper move it to `v1.0.0`: every step's Job runs, the pool rolls and the database is backed up, but no version really changes.
 - **Several components in one release.** The keeper's tests drive Tenir's own move, then Agent Substrate with its workers, against a local Git host with the gate, with the keeper's judging of `main`, and AX after them. No such release exists yet, so no cluster has run one.
 - **Tenir itself.** Covered by the keeper's tests against a local Git host, not yet end to end on a cluster.

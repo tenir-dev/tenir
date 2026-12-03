@@ -497,6 +497,7 @@ async fn an_ax_upgrade_pauses_wraps_proves_switches_and_finishes() {
         steps,
         [
             "the pause step",
+            "the database step",
             "the server step",
             "the wrap step",
             "the objects step",
