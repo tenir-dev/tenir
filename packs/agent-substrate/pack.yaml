@@ -135,8 +135,8 @@ steps:
       checks: [access-policy]
   # Upstream's upgrade runbook, docs/guides/upgrade.md: the certificates,
   # the node agent, the worker pools, then the control plane one part at a
-  # time and the rest. The schedules pause before the pools roll. A move to
-  # a new minor release backs the database up before the API server, and a
+  # time and the rest. The schedules pause before the pools roll. Every move,
+  # a patch's too, backs the database up before the API server, and a
   # restore undoes it. The install's Job deploys every part at once, the API
   # server and so the database's migration too, which upstream's runbook
   # allows only at its last step: the Job and its settings move last, and the
@@ -165,7 +165,6 @@ steps:
       class: platform-upgrade
       undo: restore
       action: backup-database
-      minorOnly: true
       renders: [upgrade-backup.yaml]
       checks: [backup-done]
     - id: api-server

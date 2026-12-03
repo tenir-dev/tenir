@@ -167,7 +167,7 @@ fn the_pools_roll_at_agent_substrate_s_worker_pools_step() {
 }
 
 #[test]
-fn a_minor_move_backs_the_database_up_at_its_backup_step() {
+fn an_upgrade_backs_the_database_up_at_its_backup_step() {
     const BACKUP: &str = "platform/lab/system/agent-substrate/upgrade-backup.yaml";
     let backup = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "backup");
     let files = tree(&backup);
@@ -199,14 +199,44 @@ fn a_minor_move_backs_the_database_up_at_its_backup_step() {
 
     let before = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "worker-pools");
     assert!(!tree(&before).contains_key(BACKUP));
+}
 
-    // Within one minor release there is no backup step to reach.
+/// Upstream asks for a backup before every upgrade, a patch's too. No pack
+/// leaves a step out of a move within one minor release.
+#[test]
+fn a_move_within_one_minor_release_takes_every_step() {
     let packs = Index::builtin().unwrap();
     let pack = packs.get("agent-substrate").unwrap();
-    assert!(
-        !pack
-            .upgrade_steps("v1.0.0-rc.3")
+    let ids = |from| -> Vec<String> {
+        pack.upgrade_steps(from)
+            .iter()
+            .map(|s| s.id.to_string())
+            .collect()
+    };
+    assert_eq!(ids("v1.0.0-rc.3"), ids("v0.9.0"));
+    assert!(ids("v1.0.0-rc.3").contains(&"backup".to_owned()));
+}
+
+/// A step that a pack marks `minorOnly` is left out of a move within one
+/// minor release, and of no other.
+#[test]
+fn a_step_for_a_new_minor_release_alone_is_left_out_of_a_patch() {
+    let pack = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packs/agent-substrate/pack.yaml"),
+    )
+    .unwrap()
+    .replace(
+        "    - id: backup\n",
+        "    - id: backup\n      minorOnly: true\n",
+    );
+    let packs = Index::builtin_with([("agent-substrate/pack.yaml".to_owned(), pack)]).unwrap();
+    let pack = packs.get("agent-substrate").unwrap();
+    let backs_up = |from| {
+        pack.upgrade_steps(from)
             .iter()
             .any(|s| s.id.as_str() == "backup")
-    );
+    };
+    assert!(!backs_up("v1.0.0-rc.3"));
+    assert!(backs_up("v0.9.0"));
 }

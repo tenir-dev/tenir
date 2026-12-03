@@ -169,8 +169,7 @@ fn runs(files: &Files, job: &str) -> String {
         .join(" ")
 }
 
-/// The moves that the tests make: within a minor release, with no backup,
-/// and to a new one.
+/// The moves that the tests make: within a minor release, and to a new one.
 const MOVES: &[&str] = &["v1.0.1", "v1.1.0"];
 
 /// Every object that a step changes, from the first to the backup's. The
@@ -226,12 +225,13 @@ fn nothing_moves_the_api_server_or_the_database_before_the_backup_has_completed(
             "the move to {to}, before the API server's step: {wrong:#?}"
         );
         let names: Vec<&str> = steps.iter().map(|(s, _)| s.as_str()).collect();
-        let backup = names.iter().position(|s| *s == "backup");
-        let api = names.iter().position(|s| *s == "api-server").unwrap();
-        match *to {
-            "v1.1.0" => assert!(backup.unwrap() < api, "{names:?}"),
-            _ => assert_eq!(backup, None, "{names:?}"),
-        }
+        let at = |step| {
+            names
+                .iter()
+                .position(|s| *s == step)
+                .unwrap_or_else(|| panic!("the move to {to} has no {step} step: {names:?}"))
+        };
+        assert!(at("backup") < at("api-server"), "{names:?}");
         assert_eq!(names.last(), Some(&LAST));
     }
 }

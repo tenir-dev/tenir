@@ -62,7 +62,7 @@ Tenir's keeper tests run both cases against a local Git host. Tenir moving itsel
 
 On each tick with nothing of Tenir's open, the keeper compares the version of each component in `platform.yaml` with the version its pack pins. A component at another version, with no change under way, gets an upgrade: the pack's upgrade steps, in the pack's order. Argo CD comes first; otherwise a component that needs others comes after them. Only one component changes at a time, and while one change waits for an approval, the keeper opens no other change.
 
-A move within one minor release, such as `v1.0.0` to `v1.0.1`, leaves out the steps a pack marks `minorOnly`. Any other move takes them all. A component pinned by commit, as AX is, always takes every step.
+Every move takes every step, a move within one minor release, such as `v1.0.0` to `v1.0.1`, too. A pack can mark a step `minorOnly`, which such a move then leaves out; no pack of this release does.
 
 ### Steps
 
@@ -133,7 +133,7 @@ The install's own Job, `agent-substrate-install`, deploys every part at once. Up
 | `node-agent` | The node agent, `atelet`, moves. |
 | `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. The schedules resume when the move is done. |
 | `worker-pools` | The worker pool rolls onto the new release's worker image. |
-| `backup` | Only on a move to a new minor release: `pg_dump` of Agent Substrate's database, copied onto the volume `agent-substrate-backup` in `ate-system`. Tenir takes the backup, and does not restore from it by itself. The volume stays after the move, and Argo CD neither prunes it nor counts it out of sync; ops delete it. |
+| `backup` | On every move, a patch's too, as upstream's runbook asks: `pg_dump` of Agent Substrate's database, copied onto the volume `agent-substrate-backup` in `ate-system`. Tenir takes the backup, and does not restore from it by itself. The volume stays after the move, and Argo CD neither prunes it nor counts it out of sync; ops delete it. Each move adds one dump, `atepg-before-<version>.dump`, to that volume of 1 GiB and to the database's own volume; ops delete the old ones. |
 | `api-server` | The API server moves. |
 | `controller` | The controller moves. |
 | `network` | The router and the egress gateway move. |
