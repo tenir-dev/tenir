@@ -15,6 +15,7 @@ use tenir_packs::Index;
 use tenir_packs::model::WorkloadKind;
 use tenir_packs::render::{ArgoCd, render};
 use tenir_record::changelog::{CheckRecord, CheckResult};
+use tenir_record::platform::Parameter;
 use tenir_record::{Name, Snapshot};
 
 fn lab() -> Name {
@@ -58,6 +59,8 @@ struct Fake {
     extra: Vec<(String, LiveObject)>,
     unreachable: bool,
     canary_fails: bool,
+    /// What every Job is found at.
+    job: JobState,
     asked: Mutex<Vec<String>>,
 }
 
@@ -112,6 +115,7 @@ impl Fake {
             extra: Vec::new(),
             unreachable: false,
             canary_fails: false,
+            job: JobState::Complete,
             asked: Mutex::new(Vec::new()),
         }
     }
@@ -162,7 +166,7 @@ impl Probe for Fake {
         })
     }
     async fn job(&self, _: &str, _: &str) -> Result<Option<JobState>, String> {
-        Ok(Some(JobState::Complete))
+        Ok(Some(self.job.clone()))
     }
     async fn canary(&self) -> Result<Result<String, String>, String> {
         Ok(if self.canary_fails {
@@ -414,5 +418,124 @@ async fn the_survey_adopts_substrate_at_the_pinned_release_and_refuses_the_rest(
                 "Agent Substrate v1.0.1 runs in ate-system, and this release's pack pins v1.0.0"
                     .into()
         }
+    );
+}
+
+/// What the install step's check of its Job, and the words about its tries,
+/// say of a Job found at `state`.
+async fn installed(state: JobState) -> (CheckRecord, Vec<CheckRecord>) {
+    let packs = Index::builtin().unwrap();
+    let record = built(&packs);
+    let mut fake = Fake::healthy(&packs);
+    fake.job = state;
+    let checks = checks(fake);
+    let component = record.platforms[&lab()]
+        .component("agent-substrate")
+        .unwrap();
+    let pack = packs.get("agent-substrate").unwrap();
+    let step = pack
+        .steps
+        .install
+        .iter()
+        .find(|s| s.id.as_str() == "install")
+        .unwrap();
+    let mut found = checks.check(&lab(), component, pack, step).await;
+    (
+        found.remove(0),
+        checks.tried(&lab(), component, pack, step).await,
+    )
+}
+
+const LIMIT: Duration = Duration::from_secs(25 * 60);
+
+#[tokio::test]
+async fn a_job_that_failed_once_and_may_try_again_is_no_failed_check() {
+    let (check, tried) = installed(JobState::Running {
+        failed: 1,
+        tries: 3,
+        limit: LIMIT,
+        late: false,
+        last: Some("Error: rollout timed out".into()),
+    })
+    .await;
+    assert_eq!(check.result, CheckResult::Unknown, "{check:?}");
+    assert_eq!(
+        check.evidence,
+        "Job tenir-install/agent-substrate-install has not completed, and has 25m from its start: 1 of its 3 tries failed. The last failed try said: `Error: rollout timed out`"
+    );
+    assert_eq!(tried.len(), 1, "{tried:?}");
+}
+
+#[tokio::test]
+async fn a_job_that_used_all_its_tries_is_a_failed_check_that_says_how_many() {
+    let (check, tried) = installed(JobState::Failed {
+        why: "Job has reached the specified backoff limit".into(),
+        tries: 3,
+        last: Some("Error: rollout timed out".into()),
+    })
+    .await;
+    assert_eq!(check.result, CheckResult::Failed, "{check:?}");
+    let want = "Job tenir-install/agent-substrate-install failed after 3 tries: Job has reached the specified backoff limit. The last failed try said: `Error: rollout timed out`";
+    assert_eq!(check.evidence, want);
+    assert_eq!(tried.len(), 1, "{tried:?}");
+    assert_eq!(tried[0].name, "installed");
+    assert_eq!(tried[0].evidence, want);
+}
+
+#[tokio::test]
+async fn a_job_that_hangs_past_its_limit_is_a_failed_check() {
+    let (check, tried) = installed(JobState::Running {
+        failed: 0,
+        tries: 3,
+        limit: LIMIT,
+        late: true,
+        last: None,
+    })
+    .await;
+    assert_eq!(check.result, CheckResult::Failed, "{check:?}");
+    assert_eq!(
+        check.evidence,
+        "Job tenir-install/agent-substrate-install has not completed within 25m of its start"
+    );
+    assert!(tried.is_empty(), "no try of it failed: {tried:?}");
+}
+
+#[tokio::test]
+async fn a_job_that_completed_passes_and_says_nothing_of_its_tries() {
+    let (check, tried) = installed(JobState::Complete).await;
+    assert_eq!(check.result, CheckResult::Passed, "{check:?}");
+    assert!(tried.is_empty(), "{tried:?}");
+}
+
+/// The keeper still waits for a step's objects when Kubernetes ends the
+/// last try of its Job.
+#[test]
+fn a_new_install_s_job_ends_within_the_time_its_step_has() {
+    let packs = Index::builtin().unwrap();
+    let mut record = built(&packs);
+    let platform = record.platforms.get_mut(&lab()).unwrap();
+    platform
+        .components
+        .iter_mut()
+        .find(|c| c.name.as_str() == "agent-substrate")
+        .unwrap()
+        .parameters
+        .insert("tryAgain".into(), Parameter::Flag(true));
+    let tree = render(&record, &lab(), &packs, &ArgoCd).unwrap();
+    let file = tree
+        .files
+        .iter()
+        .find(|(path, _)| path.to_string().ends_with("agent-substrate/install.yaml"))
+        .map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap())
+        .unwrap();
+    let limit: u64 = file
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("activeDeadlineSeconds: "))
+        .expect("the install's Job has a limit")
+        .parse()
+        .unwrap();
+    assert!(
+        Duration::from_secs(limit) + Duration::from_secs(5 * 60) <= tenir_keeper::APPLY_WITHIN,
+        "{limit}s leave the keeper no time to see the end"
     );
 }

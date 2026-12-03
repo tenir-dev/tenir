@@ -189,6 +189,10 @@ impl GitOpsEngine for AppliesNothing {
 #[derive(Default)]
 struct Checks {
     failing: Option<&'static str>,
+    /// A step whose Job's try failed, and that may be tried again.
+    trying: Option<&'static str>,
+    /// What each step's Jobs say of their tries.
+    tried: Option<&'static str>,
     checked: Mutex<BTreeMap<String, usize>>,
 }
 
@@ -216,6 +220,8 @@ impl Checker for Checks {
             name: format!("{}-ready", step.id),
             result: if failing {
                 CheckResult::Failed
+            } else if self.trying == Some(id.as_str()) {
+                CheckResult::Unknown
             } else {
                 CheckResult::Passed
             },
@@ -226,6 +232,18 @@ impl Checker for Checks {
                 "ready".into()
             },
         }]
+    }
+
+    async fn tried(&self, _: &Name, _: &Component, _: &Pack, step: &Step) -> Vec<CheckRecord> {
+        self.tried
+            .map(|words| CheckRecord {
+                name: format!("{}-job", step.id),
+                result: CheckResult::Failed,
+                at: now(),
+                evidence: words.into(),
+            })
+            .into_iter()
+            .collect()
     }
 }
 
@@ -732,6 +750,69 @@ async fn a_sync_that_argo_cd_ends_failed_fails_its_step_at_once() {
     );
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(heard.lock().unwrap().len(), 1);
+}
+
+/// What ops read of a step that failed for good, in the entry and in the
+/// decision, says how often its Job was tried and what the last try said.
+#[tokio::test]
+async fn a_step_that_argo_cd_ends_failed_says_how_often_its_job_was_tried() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &empty(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let (_, ops) = webhook().await;
+    let checks = Checks {
+        tried: Some("the Job failed after 3 tries: `Error: rollout timed out`"),
+        ..Checks::default()
+    };
+    let keeper = keeper(host, FailsAtAccessPolicy, checks, &ops);
+    let seen = ticks(&keeper, 40).await;
+    assert!(
+        matches!(seen.last(), Some(Status::HeldBack { .. })),
+        "{seen:#?}"
+    );
+    let record = main_record(&keeper.host).await;
+    undone_as_designed(&record, "agent-substrate-access-policy");
+    let (_, entry) = build_entry(&record);
+    assert_eq!(entry.steps[4].checks[1].name, "access-policy-job");
+    let decision = record.decisions.values().find(|d| d.is_open()).unwrap();
+    let mut said = vec![decision.question.clone()];
+    for file in std::fs::read_dir(dir.path().join("pulls")).unwrap() {
+        let pull = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        let pull: serde_json::Value = serde_json::from_str(&pull).unwrap();
+        if pull["title"]
+            .as_str()
+            .unwrap()
+            .contains("failed its checks")
+        {
+            said.push(pull["body"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(said.len(), 2, "the decision and the undo's pull request");
+    for text in said {
+        assert!(text.contains("failed after 3 tries"), "{text}");
+    }
+}
+
+/// A step whose Job may be tried again is not failed: the build waits.
+#[tokio::test]
+async fn a_step_whose_job_may_be_tried_again_undoes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &empty(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let (heard, ops) = webhook().await;
+    let checks = Checks {
+        trying: Some("agent-substrate/install"),
+        tried: Some("1 of its 3 tries failed"),
+        ..Checks::default()
+    };
+    let keeper = keeper(host, Applies, checks, &ops);
+    let seen = ticks(&keeper, 6).await;
+    assert!(
+        matches!(seen.last(), Some(Status::Checking { step, .. }) if step == "install"),
+        "{seen:#?}"
+    );
+    assert_eq!(opened(&seen).len(), 1, "{seen:#?}");
+    assert!(heard.lock().unwrap().is_empty());
 }
 
 /// Until Argo CD applies a step's objects, the step waits; past its time,

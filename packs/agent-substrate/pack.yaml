@@ -105,6 +105,14 @@ parameters:
   - name: rolloutTimeout
     default: 5m
     change: { class: platform-patch, undo: revert }
+  # Whether the install's Job is tried again when it fails. The planner sets
+  # it on a new install alone: a platform installed without it keeps its Job
+  # as it is, since a changed Job runs again. An upgrade drops it, because
+  # the new API server's first start changes the database.
+  - name: tryAgain
+    from: planner.newInstall
+    default: ""
+    change: { class: platform-upgrade, undo: revert }
 moves:
   patch: { class: platform-patch, undo: revert }
   other: { class: platform-upgrade, undo: restore }

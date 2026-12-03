@@ -403,12 +403,29 @@ checks:
 | `crds: [...]` | These custom resource definitions exist. |
 | `trustBundles: { signer }` | A signer publishes a trust bundle. |
 | `http: { namespace, service, port, path }` | A service answers 200 on a path. |
-| `jobComplete: { namespace, name }` | A Job has completed. |
+| `jobComplete: { namespace, name }` | A Job has completed. It is unknown, and the keeper waits, while the Job's tries have time left: its `activeDeadlineSeconds` and two minutes for Kubernetes to end it, or 30 minutes from its start when it has no limit. It fails once Kubernetes says that the Job failed, or when that time is up, and says how many tries failed and what the last one said. |
 | `canaryTask` | A canary task runs a command in a sandbox, through AX. |
 
 A check's text fields are filled in as templates are, so `namespace: "{{ params.namespace }}"` follows the parameter.
 
 Besides proving steps, the keeper runs every installed component's checks as part of its platform checks, except `jobComplete`, which proves a one-time step. A check whose answer could not be read is unknown, not failed.
+
+### The installer's Jobs
+
+Agent Substrate's steps run upstream's installer as a Job. A Job that is safe to run again after a failure partway is tried again: three times in all, with Kubernetes' own pause between tries, inside 25 minutes (`backoffLimit: 2`, `activeDeadlineSeconds: 1500`). The next try starts only once the last has ended (`podReplacementPolicy: Failed`). The keeper gives a step's objects 30 minutes, so it waits for the last try.
+
+| Job | Tried again | Why |
+| --- | --- | --- |
+| `install`, on a new install | yes | The installer applies the same manifests again, by server-side apply. It makes a key or a certificate authority only when its Secret is missing. Its database script is one transaction that keeps the roles and the schema it finds. |
+| `upgrade-controller`, `upgrade-rest` | yes | Upstream's upgrade guide says that running them again is safe. |
+| `upgrade-network`, `upgrade-sandbox-config` | yes | They apply the same manifests again, and wait for the same rollouts. |
+| `install`, in an upgrade; `upgrade-api-server` | no | The new API server's first start changes the database. |
+| `upgrade-backup` | no | It must hold the database as it was before that change. |
+| `upgrade-certificates` | no | It shares its sync with the install's Job, so the tries of both might not fit in the step's 30 minutes. |
+| `upgrade-node-agent` | no | It waits an hour for the rollout by itself. A second try would not start in time. |
+| `uninstall` | no | It deletes. |
+
+The Jobs that are tried again keep the end of a failed try's log in the pod's status (`terminationMessagePolicy: FallbackToLogsOnError`). The keeper reads pods in every namespace already, so it shows the last three lines, without secrets, where it says that the step failed. It has no right to read the log itself.
 
 ## `exitRecord`
 
@@ -619,6 +636,7 @@ Every parameter of the shipped packs, with what fills it:
 | | `routerIdentities` | `platform.routerIdentities` | | `reach`, `revert` | AX's server and the keeper, as SPIFFE IDs |
 | | `globalOwners` | `platform.globalOwners` | | `reach`, `revert` | AX's server account |
 | | `rolloutTimeout` | | `5m` | `platform-patch`, `revert` | |
+| | `tryAgain` | `planner.newInstall` | empty | `platform-upgrade`, `revert` | `true` on a new install, so that [its Job is tried again](#the-installers-jobs). A component installed without it keeps its Job, and an upgrade drops the value |
 | `worker-pool` | `namespace` | | `tenir-workers` | `platform-upgrade`, `restore` | |
 | | `size` | `workloads.atOnce` | | `allocation`, `revert` | one worker for each run that may exist at once, trials included, plus one |
 | | `workerCpu`, `workerMemory` | `workloads.largestLimit` | | `allocation`, `revert` | the largest run's allocation, plus room for the sandbox |

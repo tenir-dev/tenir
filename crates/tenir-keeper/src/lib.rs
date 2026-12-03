@@ -3135,6 +3135,12 @@ where
                     .check(&self.cluster, component, pack, step)
                     .await,
             );
+        } else {
+            checks.extend(
+                self.checker
+                    .tried(&self.cluster, component, pack, step)
+                    .await,
+            );
         }
         let failed = checks.iter().any(|c| c.result == CheckResult::Failed);
         if !failed && let Some(unknown) = checks.iter().find(|c| c.result != CheckResult::Passed) {

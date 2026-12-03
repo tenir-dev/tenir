@@ -690,12 +690,13 @@ where
                         named.join("; ")
                     )
                 };
-                let checks = vec![CheckRecord {
+                let mut checks = vec![CheckRecord {
                     name: "applied".into(),
                     result: CheckResult::Failed,
                     at: now(),
                     evidence,
                 }];
+                checks.extend(self.tries(&steps[failing]).await);
                 return self
                     .undo_build(
                         record, platform, build, entry, &steps, failing, checks, head,
@@ -736,7 +737,7 @@ where
                         ),
                     });
                 }
-                let checks = vec![CheckRecord {
+                let mut checks = vec![CheckRecord {
                     name: "applied".into(),
                     result: CheckResult::Failed,
                     at: checked,
@@ -747,6 +748,7 @@ where
                         self.apply_within.as_secs() / 60
                     ),
                 }];
+                checks.extend(self.tries(step).await);
                 return self
                     .undo_build(record, platform, build, entry, &steps, index, checks, head)
                     .await;
@@ -793,6 +795,13 @@ where
             since = since.max(at);
         }
         self.end_build(record, platform, build, entry).await
+    }
+
+    /// How many tries the step's failed Jobs had.
+    async fn tries(&self, step: &BuildStep<'_>) -> Vec<CheckRecord> {
+        self.checker
+            .tried(&self.cluster, &step.component, step.pack, step.step)
+            .await
     }
 
     /// The build's steps in its entry's order, each with the objects that

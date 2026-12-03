@@ -1479,6 +1479,68 @@ async fn a_step_whose_objects_stay_unhealthy_fails_when_its_time_is_up() {
     );
 }
 
+/// Passes every check, and says that the step's Job was tried.
+struct Tried;
+
+impl Checker for Tried {
+    async fn check(
+        &self,
+        cluster: &Name,
+        component: &Component,
+        pack: &Pack,
+        step: &Step,
+    ) -> Vec<CheckRecord> {
+        Checks(None).check(cluster, component, pack, step).await
+    }
+
+    async fn tried(&self, _: &Name, _: &Component, _: &Pack, _: &Step) -> Vec<CheckRecord> {
+        vec![CheckRecord {
+            name: "installed".into(),
+            result: CheckResult::Failed,
+            at: now(),
+            evidence: "the Job failed after 3 tries".into(),
+        }]
+    }
+}
+
+/// A step that was not applied in its time says how often its Job was tried.
+#[tokio::test]
+async fn a_step_not_applied_in_its_time_says_how_often_its_job_was_tried() {
+    let dir = TempDir::new().unwrap();
+    let host = LocalHost::create(
+        dir.path(),
+        &tree(),
+        "tenir[bot]",
+        identity(),
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let mut keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with(NeverHealthy, Tried, inputs());
+    assert!(matches!(keeper.tick().await, Status::Opened { .. }));
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    keeper.apply_within = std::time::Duration::ZERO;
+    assert!(matches!(keeper.tick().await, Status::Opened { .. }));
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    let record = main_record(&keeper.host).await;
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.cause.starts_with("check/tenir-workers/"))
+        .expect("a decision for ops");
+    assert!(
+        decision.question.contains("the Job failed after 3 tries"),
+        "{}",
+        decision.question
+    );
+}
+
 /// A step that waits for ops' approval has all of its time to be applied
 /// once it merges: approved an hour after Tenir opened it, it waits for its
 /// objects rather than failing at the first look. Its time is up only from
