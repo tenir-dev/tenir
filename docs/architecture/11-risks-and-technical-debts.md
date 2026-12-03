@@ -31,7 +31,7 @@ This page lists what Tenir does not protect against and what it has not proven y
 | What | On the roadmap |
 | --- | --- |
 | [Tenir has run on one node at a time](../security-model.md#not-yet-proven): an arm64 node of kind and an amd64 node of GKE; not on more than one node, or on a production cluster. | [A first production-like cluster](../../ROADMAP.md#next) |
-| [The keeper inside the cluster](../security-model.md#not-yet-proven), as `tenir install` deploys it, has built a platform and kept a task on kind and, with help beforehand, on GKE. No other Kubernetes has been tried. The end-to-end scenarios run the keeper in the suite's own process. | |
+| [The keeper inside the cluster](../security-model.md#not-yet-proven), as `tenir install` deploys it, has built a platform and kept a task on kind and on GKE. No other Kubernetes has been tried. The end-to-end scenarios run the keeper in the suite's own process. | |
 | [Snapshots on Google Cloud Storage](../security-model.md#not-yet-proven): it refuses the signature of Agent Substrate's upload. | |
 | [The engine has run against a stand-in model](../security-model.md#not-yet-proven), not against real models. | [Evaluation of the engine's drafts against real models](../../ROADMAP.md#later) |
 | [A run over its memory limit, on some hosts](../security-model.md#not-yet-proven), reads as a plain failure when the kernel kills the sandbox itself, as on kind in Rancher Desktop. | |

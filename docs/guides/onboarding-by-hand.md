@@ -323,7 +323,7 @@ To take Tenir off the cluster, see [Uninstalling](uninstalling.md). The cluster,
 
 What this page leaves out:
 
-- **Every kind of cluster.** This page was run on one kind node, on one architecture, with a local registry and Agent Substrate's own snapshot store. Its steps now name your registry and bucket, but they have not been run by hand on another cluster. `tenir onboard` has run on one node of GKE with a private registry; snapshots in an S3-compatible bucket and more than one node are not shown.
+- **Every kind of cluster.** This page was run on one kind node, on one architecture, with a local registry and Agent Substrate's own snapshot store. Its steps now name your registry and bucket, but they have not been run by hand on another cluster. `tenir onboard` has run on one node of GKE, with a private registry and an S3-compatible store in the cluster; more than one node is not shown.
 - **A model.** The keeper that this page installs is not started with `--engine-model-secret`, so it runs no engine: it drafts from what it measures and from the image's labels, and explains nothing in words of its own.
 - **Notifications.** The charter's `notify` sends decisions to webhooks; this page sets none.
 - **Reach and credentials.** The sample agent reaches nothing. A workload that calls a model or an API needs the charter's `reach` and `credentials`, and ops to approve them.
