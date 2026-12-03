@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::inspect::{InspectError, Inspection};
+use crate::push::{OpenError, Pusher};
 use crate::registry::{self, Access, CredentialSource};
 
 pub(crate) const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -248,6 +249,21 @@ pub(crate) fn client(
         ));
     };
     Ok((client, auth, parse(&at)?))
+}
+
+/// As [`client`], for uploads, whose requests may take as long as they need.
+pub(crate) fn upload_client(
+    name: &Reference,
+    credentials: &CredentialSource,
+    endpoints: &[Endpoint],
+) -> Result<(Client, RegistryAuth, Reference), WrapError> {
+    let (_, auth, at) = client(name, credentials, endpoints)?;
+    let host = at.resolve_registry();
+    let plain_http = endpoints
+        .iter()
+        .find(|e| e.registry == name.registry())
+        .map_or_else(|| registry::on_this_machine(host), |e| e.plain_http);
+    Ok((registry::upload_client(host, plain_http), auth, at))
 }
 
 /// Where `name` is read when `endpoints` names its registry: a client for
@@ -595,11 +611,9 @@ pub async fn wrap(wrap: &Wrap<'_>) -> Result<Wrapped, WrapError> {
         .unwrap_or_default();
     let repository = format!("{}/{name}", wrap.to.trim_end_matches('/'));
     let tag = tag(&original.digest, &layer.digest);
-    let (target_client, target_auth, target) = client(
-        &parse(&format!("{repository}:{tag}"))?,
-        wrap.credentials,
-        wrap.endpoints,
-    )?;
+    let target_name = parse(&format!("{repository}:{tag}"))?;
+    let (target_client, target_auth, target) =
+        client(&target_name, wrap.credentials, wrap.endpoints)?;
     let unwritable = |error: oci_client::errors::OciDistributionError| WrapError::Unwritable {
         reference: format!("{repository}:{tag}"),
         access: registry::access(&error),
@@ -608,6 +622,12 @@ pub async fn wrap(wrap: &Wrap<'_>) -> Result<Wrapped, WrapError> {
         .auth(&target, &target_auth, RegistryOperation::Push)
         .await
         .map_err(unwritable)?;
+    let pusher = Pusher::open(&target_name, wrap.credentials, wrap.endpoints)
+        .await
+        .map_err(|error| match error {
+            OpenError::Reference(error) => error,
+            OpenError::Refused(error) => unwritable(error),
+        })?;
 
     let mut copied = 0;
     let sources = original
@@ -631,10 +651,7 @@ pub async fn wrap(wrap: &Wrap<'_>) -> Result<Wrapped, WrapError> {
                 reference: source.given.clone(),
                 access: registry::access(&error),
             })?;
-        target_client
-            .push_blob(&target, blob, digest)
-            .await
-            .map_err(unwritable)?;
+        pusher.bytes(digest, blob).await.map_err(unwritable)?;
         copied += 1;
     }
     if !target_client
@@ -642,8 +659,8 @@ pub async fn wrap(wrap: &Wrap<'_>) -> Result<Wrapped, WrapError> {
         .await
         .map_err(unwritable)?
     {
-        target_client
-            .push_blob(&target, documents.config.clone(), &documents.config_digest)
+        pusher
+            .bytes(&documents.config_digest, documents.config.clone())
             .await
             .map_err(unwritable)?;
     }

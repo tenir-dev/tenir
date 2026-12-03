@@ -13,6 +13,7 @@ pub mod check;
 pub mod copy;
 pub mod inspect;
 pub mod layout;
+pub mod push;
 pub mod registry;
 pub mod releases;
 pub mod wrap;

@@ -66,18 +66,8 @@ async fn stand_in() -> MockServer {
         .with_priority(1)
         .mount(&server)
         .await;
-    // A chunked upload sends its pieces first, then ends with a PUT.
-    Mock::given(path_regex("/blobs/uploads/u1"))
-        .and(method("PATCH"))
-        .and(header("authorization", auth.as_str()))
-        .respond_with(
-            ResponseTemplate::new(202)
-                .insert_header("Location", "/v2/acme/tenir-probe/blobs/uploads/u1")
-                .insert_header("Range", "0-0"),
-        )
-        .with_priority(1)
-        .mount(&server)
-        .await;
+    // An upload is one PUT after its POST: there is no PATCH here, so a blob
+    // sent in pieces fails.
     Mock::given(path_regex("/blobs/uploads/u1"))
         .and(method("PUT"))
         .and(header("authorization", auth.as_str()))
