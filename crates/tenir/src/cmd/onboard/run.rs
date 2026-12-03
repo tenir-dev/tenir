@@ -763,7 +763,7 @@ impl Release<'_> {
         let sign_in = crate::cmd::login::identity().await?;
         Ok(super::approve::Ctx {
             record: super::pulls::Record {
-                github: super::gh::GitHub::new(&self.env.api, &sign_in.token)?,
+                github: super::gh::GitHub::signed_in(&self.env.api, &sign_in).await?,
                 repository: record.repository,
                 login: sign_in.login,
                 verify_app: verify.id,

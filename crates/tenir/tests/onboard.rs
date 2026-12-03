@@ -4535,7 +4535,7 @@ async fn an_expired_sign_in_is_renewed_with_the_app_s_client_secret_read_from_it
     let whoami = machine.tenir(&["whoami"], None);
     assert_eq!(
         String::from_utf8_lossy(&whoami.stderr),
-        "tenir: the sign-in could not be renewed: The client_id and/or client_secret passed are incorrect.; run tenir login\n"
+        "tenir: the sign-in ended and could not be renewed (GitHub said: The client_id and/or client_secret passed are incorrect.); run tenir login, or the onboard step tenir-install\n"
     );
     let forms: Vec<String> = github
         .received_requests()
@@ -4548,6 +4548,198 @@ async fn an_expired_sign_in_is_renewed_with_the_app_s_client_secret_read_from_it
     assert!(
         forms[0].contains("client_secret=") && !forms[1].contains("client_secret="),
         "{forms:?}"
+    );
+}
+
+/// A sign-in that has ended, kept in a machine's `login.json`.
+fn ended_sign_in(machine: &Machine, github: &MockServer, refresh: bool) {
+    let mut sign_in = json!({
+        "login": "alice", "clientId": "Iv23liTenir", "github": github.uri(), "token": SIGN_IN,
+        "expiresAt": 1,
+    });
+    if refresh {
+        sign_in["refreshToken"] = json!("ghr_RefreshNeverToBePrinted000000000000000");
+    }
+    std::fs::write(machine.path("tenir/login.json"), sign_in.to_string()).expect("sign-in");
+}
+
+async fn renewing_stand_in() -> MockServer {
+    let github = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "ghu_RenewedNeverToBePrinted0000000000000", "expires_in": 28_800,
+            "refresh_token": "ghr_RenewedRefreshNeverToBePrinted0000000000",
+        })))
+        .mount(&github)
+        .await;
+    github
+}
+
+#[tokio::test]
+async fn an_ended_sign_in_is_renewed_once_and_two_commands_after_each_other_do_not_renew_twice() {
+    let github = renewing_stand_in().await;
+    let machine = Machine::new();
+    ended_sign_in(&machine, &github, true);
+    for _ in 0..2 {
+        let whoami = machine.tenir(&["whoami"], None);
+        assert_eq!(
+            String::from_utf8_lossy(&whoami.stdout),
+            "Signed in as alice.\n",
+            "{}",
+            both(&whoami)
+        );
+    }
+    let renewals = github.received_requests().await.expect("recorded").len();
+    assert_eq!(renewals, 1, "a refresh token works once");
+    // The new one is kept whole, readable by the person alone, and no
+    // half-written file is left beside it.
+    let kept: Value = serde_json::from_str(
+        &std::fs::read_to_string(machine.path("tenir/login.json")).expect("the sign-in"),
+    )
+    .expect("JSON");
+    assert_eq!(
+        kept["refreshToken"],
+        "ghr_RenewedRefreshNeverToBePrinted0000000000"
+    );
+    assert_eq!(mode(&machine.path("tenir/login.json")), 0o600);
+    let beside: Vec<_> = std::fs::read_dir(machine.path("tenir"))
+        .expect("the folder")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".login.json"))
+        .collect();
+    assert!(beside.is_empty(), "{beside:?}");
+}
+
+#[tokio::test]
+async fn a_refused_renewal_says_the_sign_in_ended_and_what_to_run_and_never_a_token() {
+    let github = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("Bad credentials"))
+        .mount(&github)
+        .await;
+    let machine = Machine::new();
+    ended_sign_in(&machine, &github, true);
+    let whoami = machine.tenir(&["whoami"], None);
+    assert!(!whoami.status.success());
+    let text = String::from_utf8_lossy(&whoami.stderr).into_owned();
+    assert_eq!(
+        text,
+        "tenir: the sign-in ended and could not be renewed (GitHub said: answer 401); run tenir login, or the onboard step tenir-install\n"
+    );
+    assert!(!text.contains("ghu_") && !text.contains("ghr_"), "{text}");
+}
+
+fn now_plus(seconds: i64) -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
+    i64::try_from(now).expect("a time") + seconds
+}
+
+fn sign_in_ending_at(machine: &Machine, github: &MockServer, token: &str, at: i64) {
+    let sign_in = json!({
+        "login": "alice", "clientId": "Iv23liTenir", "github": github.uri(), "token": token,
+        "refreshToken": "ghr_RefreshNeverToBePrinted000000000000000", "expiresAt": at,
+    });
+    std::fs::write(machine.path("tenir/login.json"), sign_in.to_string()).expect("sign-in");
+}
+
+async fn refusing_stand_in() -> MockServer {
+    let github = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("Bad credentials"))
+        .mount(&github)
+        .await;
+    github
+}
+
+#[tokio::test]
+async fn a_renewal_that_is_refused_before_the_token_ends_goes_on_with_the_token() {
+    let github = refusing_stand_in().await;
+    let machine = Machine::new();
+    sign_in_ending_at(&machine, &github, SIGN_IN, now_plus(600));
+    let whoami = machine.tenir(&["whoami"], None);
+    assert_eq!(
+        String::from_utf8_lossy(&whoami.stdout),
+        "Signed in as alice.\n",
+        "{}",
+        both(&whoami)
+    );
+    let kept: Value = serde_json::from_str(
+        &std::fs::read_to_string(machine.path("tenir/login.json")).expect("the sign-in"),
+    )
+    .expect("JSON");
+    assert_eq!(kept["token"], SIGN_IN);
+}
+
+/// Answers the renewal as another tenir that renewed first: its new sign-in
+/// is in the file, and GitHub refuses this one's old refresh token.
+struct RenewedElsewhere {
+    file: std::path::PathBuf,
+    sign_in: String,
+}
+
+impl wiremock::Respond for RenewedElsewhere {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        std::fs::write(&self.file, &self.sign_in).expect("the other tenir's sign-in");
+        ResponseTemplate::new(401).set_body_string("Bad credentials")
+    }
+}
+
+#[tokio::test]
+async fn a_refused_renewal_after_another_tenir_renewed_uses_the_sign_in_in_the_file() {
+    let github = MockServer::start().await;
+    let machine = Machine::new();
+    let other = json!({
+        "login": "alice", "clientId": "Iv23liTenir", "github": github.uri(),
+        "token": "ghu_RenewedElsewhereNeverToBePrinted000000",
+        "refreshToken": "ghr_RenewedElsewhereNeverToBePrinted00000", "expiresAt": now_plus(28_000),
+    });
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(RenewedElsewhere {
+            file: machine.path("tenir/login.json"),
+            sign_in: other.to_string(),
+        })
+        .mount(&github)
+        .await;
+    sign_in_ending_at(&machine, &github, SIGN_IN, 1);
+    let whoami = machine.tenir(&["whoami"], None);
+    assert_eq!(
+        String::from_utf8_lossy(&whoami.stdout),
+        "Signed in as alice.\n",
+        "{}",
+        both(&whoami)
+    );
+    let kept: Value = serde_json::from_str(
+        &std::fs::read_to_string(machine.path("tenir/login.json")).expect("the sign-in"),
+    )
+    .expect("JSON");
+    assert_eq!(kept["token"], "ghu_RenewedElsewhereNeverToBePrinted000000");
+}
+
+#[tokio::test]
+async fn a_sign_in_without_a_refresh_token_is_used_as_it_is() {
+    let github = renewing_stand_in().await;
+    let machine = Machine::new();
+    ended_sign_in(&machine, &github, false);
+    let whoami = machine.tenir(&["whoami"], None);
+    assert_eq!(
+        String::from_utf8_lossy(&whoami.stdout),
+        "Signed in as alice.\n",
+        "{}",
+        both(&whoami)
+    );
+    assert!(
+        github
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty()
     );
 }
 
