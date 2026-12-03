@@ -65,7 +65,9 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
         &[],
         JOBS,
         layouts.as_ref(),
-        |outcome| (inputs.say)(&said(&outcome)),
+        |outcome| {
+            (inputs.say)(&said(&outcome));
+        },
     )
     .await?;
     ended(&report)

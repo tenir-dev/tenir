@@ -8,6 +8,8 @@
 //! configuration that leaves the registry to a credential helper signs
 //! nothing, since no helper is asked.
 
+mod support;
+
 use std::io::Write as _;
 use std::path::Path;
 
@@ -15,6 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use support::{ANYTHING, Served};
 use tenir_oci::copy::{Copied, CopyError, ImageCopy, copy_from_layout};
 use tenir_oci::layout::{Layouts, REF_NAME};
 use tenir_oci::registry::CredentialSource;
@@ -50,11 +53,6 @@ async fn stand_in() -> MockServer {
         ),
         signed(Mock::given(method("POST")).and(path_regex("/blobs/uploads/$"))).respond_with(
             ResponseTemplate::new(202).insert_header("Location", "/v2/acme/app/blobs/uploads/u1"),
-        ),
-        signed(Mock::given(method("PATCH")).and(path_regex("/blobs/uploads/u1"))).respond_with(
-            ResponseTemplate::new(202)
-                .insert_header("Location", "/v2/acme/app/blobs/uploads/u1")
-                .insert_header("Range", "0-0"),
         ),
         signed(Mock::given(method("PUT")).and(path_regex("/blobs/uploads/u1"))).respond_with(
             ResponseTemplate::new(201).insert_header("Location", "/v2/acme/app/blobs/sha256:0"),
@@ -159,14 +157,13 @@ async fn requests(server: &MockServer) -> Vec<Request> {
 }
 
 /// Each blob the registry committed, by the digest its upload ended with,
-/// and the bytes its pieces carried.
+/// and the bytes its one request carried.
 fn committed(requests: &[Request]) -> Vec<(String, Vec<u8>)> {
     let mut done = Vec::new();
     let mut body = Vec::new();
     for request in requests {
         match request.method.as_str() {
             "POST" => body.clear(),
-            "PATCH" => body.extend_from_slice(&request.body),
             "PUT" if request.url.path().contains("/blobs/uploads/") => {
                 body.extend_from_slice(&request.body);
                 let digest = request
@@ -222,6 +219,25 @@ async fn a_layout_is_pushed_by_digest_with_the_token_file_alone() {
             .all(|r| r.headers.get("authorization").is_some()),
         "every write is signed with the token"
     );
+}
+
+#[tokio::test]
+async fn a_layout_goes_to_a_registry_that_takes_one_request_a_blob() {
+    let served = Served::asking_and_taking(USER, TOKEN, ANYTHING).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (manifest, layer, bytes) = image_layout(dir.path());
+    let token = file(&format!("{USER}:{TOKEN}\n"));
+    let credentials = CredentialSource::Registry {
+        path: token.path().to_path_buf(),
+        host: host(&served.server),
+    };
+    let done = copied(&served.server, dir.path(), &credentials)
+        .await
+        .expect("copied");
+    assert_eq!(done.digest, manifest);
+    assert_eq!(served.holds().blobs[&layer], bytes);
+    let writes = served.writes().await;
+    assert!(writes.iter().all(|w| !w.starts_with("PATCH")), "{writes:?}");
 }
 
 #[tokio::test]

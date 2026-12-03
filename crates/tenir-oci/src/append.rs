@@ -17,6 +17,7 @@ use oci_client::errors::{DigestError, OciDistributionError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::push::{OpenError, Pusher};
 use crate::registry::{self, Access, CredentialSource};
 use crate::wrap::{self, Endpoint, Image, WrapError};
 
@@ -132,6 +133,12 @@ pub async fn append(append: &Append<'_>) -> Result<Appended, AppendError> {
         .auth(&target, &auth, RegistryOperation::Push)
         .await
         .map_err(unwritable)?;
+    let pusher = Pusher::open(&target_name, append.credentials, append.endpoints)
+        .await
+        .map_err(|error| match error {
+            OpenError::Reference(error) => AppendError::Base(error),
+            OpenError::Refused(error) => unwritable(error),
+        })?;
 
     // Every blob the registry lacks is read, and checked, before the first
     // is pushed.
@@ -179,10 +186,7 @@ pub async fn append(append: &Append<'_>) -> Result<Appended, AppendError> {
     }
     let pushed = blobs.len();
     for (digest, blob) in blobs {
-        client
-            .push_blob(&target, blob, &digest)
-            .await
-            .map_err(unwritable)?;
+        pusher.bytes(&digest, blob).await.map_err(unwritable)?;
     }
     let digest = wrap::sha256(&documents.manifest);
     let content_type = http::HeaderValue::from_str(documents.media_type)

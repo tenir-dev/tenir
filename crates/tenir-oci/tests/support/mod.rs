@@ -56,11 +56,29 @@ impl Holds {
     }
 }
 
+/// What the registry takes of an upload.
+#[derive(Clone, Copy)]
+pub struct Takes {
+    /// The largest body of one request; a larger one is answered 413.
+    pub most: usize,
+    /// Changes a byte of every upload's end, as it arrives.
+    pub spoils: bool,
+}
+
+/// What the registry takes of an upload, as Google Artifact Registry does: a
+/// blob in one `PUT` after a `POST`, and nothing in pieces. It opens an
+/// upload at another path and answers 405 to a `PATCH`, wherever it is sent.
+pub const ANYTHING: Takes = Takes {
+    most: usize::MAX,
+    spoils: false,
+};
+
 #[derive(Clone)]
 pub struct Registry {
     pub holds: Arc<Mutex<Holds>>,
     /// The `Authorization` every request must carry, when there is one.
     asks: Option<String>,
+    takes: Takes,
 }
 
 /// A registry and the server it answers on.
@@ -72,19 +90,29 @@ pub struct Served {
 impl Served {
     /// A registry that answers anyone.
     pub async fn open() -> Self {
-        Self::start(None).await
+        Self::start(None, ANYTHING).await
+    }
+
+    /// A registry that answers anyone and takes uploads as `takes` says.
+    pub async fn taking(takes: Takes) -> Self {
+        Self::start(None, takes).await
     }
 
     /// A registry that answers only these credentials.
     pub async fn asking(user: &str, token: &str) -> Self {
-        let signed = STANDARD.encode(format!("{user}:{token}"));
-        Self::start(Some(format!("Basic {signed}"))).await
+        Self::asking_and_taking(user, token, ANYTHING).await
     }
 
-    async fn start(asks: Option<String>) -> Self {
+    pub async fn asking_and_taking(user: &str, token: &str, takes: Takes) -> Self {
+        let signed = STANDARD.encode(format!("{user}:{token}"));
+        Self::start(Some(format!("Basic {signed}")), takes).await
+    }
+
+    async fn start(asks: Option<String>, takes: Takes) -> Self {
         let registry = Registry {
             holds: Arc::default(),
             asks,
+            takes,
         };
         let server = MockServer::start().await;
         Mock::given(any())
@@ -141,6 +169,13 @@ impl Respond for Registry {
             .find(|(name, _)| name == "digest")
             .map(|(_, value)| value.into_owned());
         let mut holds = self.holds.lock().expect("the registry");
+        let write = !matches!(request.method.as_str(), "GET" | "HEAD");
+        if write && request.body.len() > self.takes.most {
+            return error(413, "TOO_LARGE");
+        }
+        if let Some(rest) = path.strip_prefix("/artifacts-uploads/") {
+            return artifact_upload(&mut holds, rest, digest, request, self.takes.spoils);
+        }
         let Some(path) = path.strip_prefix("/v2/") else {
             return error(404, "NOT_FOUND");
         };
@@ -154,7 +189,6 @@ impl Respond for Registry {
         let Some((repository, rest)) = path.split_once("/blobs/") else {
             return error(404, "NOT_FOUND");
         };
-        let upload = |id: &str| format!("/v2/{repository}/blobs/uploads/{id}");
         match (verb, rest.strip_prefix("uploads/")) {
             ("GET" | "HEAD", None) => match holds.blobs.get(rest) {
                 Some(bytes) => ResponseTemplate::new(200)
@@ -165,34 +199,41 @@ impl Respond for Registry {
             ("POST", Some("")) => {
                 let id = format!("u{}", holds.uploads.len());
                 holds.uploads.insert(id.clone(), Vec::new());
-                ResponseTemplate::new(202).insert_header("Location", upload(&id).as_str())
+                let at = format!("/artifacts-uploads/{id}/{repository}");
+                ResponseTemplate::new(202).insert_header("Location", at.as_str())
             }
-            ("PATCH", Some(id)) => {
-                let Some(part) = holds.uploads.get_mut(id) else {
-                    return error(404, "BLOB_UPLOAD_UNKNOWN");
-                };
-                part.extend(&request.body);
-                let range = format!("0-{}", part.len().saturating_sub(1));
-                ResponseTemplate::new(202)
-                    .insert_header("Location", upload(id).as_str())
-                    .insert_header("Range", range.as_str())
-            }
-            ("PUT", Some(id)) => {
-                let Some(mut part) = holds.uploads.get(id).cloned() else {
-                    return error(404, "BLOB_UPLOAD_UNKNOWN");
-                };
-                part.extend(&request.body);
-                let Some(digest) = digest.filter(|d| *d == sha256(&part)) else {
-                    return error(400, "DIGEST_INVALID");
-                };
-                holds.blobs.insert(digest.clone(), part);
-                ResponseTemplate::new(201).insert_header(
-                    "Location",
-                    format!("/v2/{repository}/blobs/{digest}").as_str(),
-                )
-            }
-            _ => error(405, "UNSUPPORTED"),
+            (_, Some(_)) => ResponseTemplate::new(405).set_body_string("method not allowed"),
+            _ => error(404, "NOT_FOUND"),
         }
+    }
+}
+
+/// An upload as Google Artifact Registry opens it: `<id>/<repository>`.
+fn artifact_upload(
+    holds: &mut Holds,
+    rest: &str,
+    digest: Option<String>,
+    request: &Request,
+    spoils: bool,
+) -> ResponseTemplate {
+    let (id, repository) = rest.split_once('/').expect("an upload");
+    if !holds.uploads.contains_key(id) {
+        return error(404, "BLOB_UPLOAD_UNKNOWN");
+    }
+    let mut body = request.body.clone();
+    if spoils && let Some(last) = body.last_mut() {
+        *last ^= 0xff;
+    }
+    match request.method.as_str() {
+        "PUT" if digest == Some(sha256(&body)) => {
+            let digest = holds.put_blob(&body);
+            ResponseTemplate::new(201).insert_header(
+                "Location",
+                format!("/v2/{repository}/blobs/{digest}").as_str(),
+            )
+        }
+        "PUT" => error(400, "DIGEST_INVALID"),
+        _ => error(405, "UNSUPPORTED"),
     }
 }
 

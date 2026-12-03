@@ -14,8 +14,8 @@
 //! digest, even when the image was there already: a repository that holds
 //! images by digest alone has no tags, and a registry answers that it does
 //! not know such a repository when its tags are listed. Blobs
-//! stream from one registry to the other a few at once, in chunks: memory
-//! holds a few chunks, not the image. A read that the source registry
+//! stream from one registry to the other a few at once, each in one request
+//! as [`crate::push`] says: memory holds a few pieces, not the image. A read that the source registry
 //! throttles, as public registries do to anonymous clients, is made again
 //! after a wait.
 //!
@@ -27,7 +27,6 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{Stream, StreamExt, TryStreamExt};
@@ -36,15 +35,14 @@ use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference, RegistryOperation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 
 use crate::layout;
+use crate::push::{self, OpenError, PushError, Pusher};
 use crate::registry::{self, Access, CredentialSource};
 use crate::wrap::{self, Endpoint};
 
-/// How much of a blob one request of its upload carries. oci-client sends
-/// at most this much in one request.
+/// How much of a blob is read from a file or a registry at a time.
 pub const CHUNK: usize = 4 * 1024 * 1024;
 
 /// Blobs copied at once, unless the caller says otherwise.
@@ -475,11 +473,17 @@ async fn copy_from(copy: &ImageCopy<'_>, layout: Option<&Path>) -> Result<Copied
         }
     }
     copied.blobs = blobs.len();
+    let pusher = Pusher::open(&target_name, copy.credentials, copy.endpoints)
+        .await
+        .map_err(|error| match error {
+            OpenError::Reference(error) => malformed(&target_text, error.to_string()),
+            OpenError::Refused(error) => unwritable(error),
+        })?;
     let (count, bytes) = futures::stream::iter(blobs.iter().map(|(blob, size)| {
         copy_blob(
             Ends {
                 source: &source,
-                target: (&target_client, &target),
+                target: (&target_client, &target, &pusher),
                 image,
                 target_text: &target_text,
             },
@@ -576,15 +580,47 @@ async fn tag_names(
 #[derive(Clone, Copy)]
 struct Ends<'a> {
     source: &'a Source,
-    target: (&'a Client, &'a Reference),
+    target: (&'a Client, &'a Reference, &'a Pusher),
     image: &'a str,
     target_text: &'a str,
+}
+
+impl Ends<'_> {
+    /// Why the blob `digest` was not pushed.
+    fn not_pushed(&self, error: PushError<CopyError>, digest: &str) -> CopyError {
+        match error {
+            PushError::Open(error) => error,
+            PushError::Read(error) => match self.source {
+                Source::Registry { .. } => CopyError::Unreadable {
+                    reference: self.image.to_owned(),
+                    access: registry::access(&OciDistributionError::IoError(error)),
+                },
+                Source::Layout(dir) => malformed(
+                    self.image,
+                    format!("reading blob {digest} in {}: {error}", dir.display()),
+                ),
+            },
+            PushError::Digest { found } => CopyError::Digest {
+                reference: self.image.to_owned(),
+                wanted: digest.to_owned(),
+                found,
+            },
+            PushError::Size { size } => malformed(
+                self.image,
+                format!("blob {digest} is not {size} bytes, as its manifest says"),
+            ),
+            PushError::Refused(error) => CopyError::Unwritable {
+                reference: self.target_text.to_owned(),
+                access: registry::access(&error),
+            },
+        }
+    }
 }
 
 /// Streams one blob across, unless it is there already. Gives its size when
 /// it was copied.
 async fn copy_blob(ends: Ends<'_>, digest: &str, size: u64) -> Result<Option<u64>, CopyError> {
-    let (target_client, target) = ends.target;
+    let (target_client, target, _) = ends.target;
     let unwritable = |error: OciDistributionError| CopyError::Unwritable {
         reference: ends.target_text.to_owned(),
         access: registry::access(&error),
@@ -600,16 +636,20 @@ async fn copy_blob(ends: Ends<'_>, digest: &str, size: u64) -> Result<Option<u64
         Source::Registry { client, at, .. } => (client, at),
         Source::Layout(dir) => return copy_file(ends, dir, digest, size).await,
     };
-    let stream = patiently(|| source_client.pull_blob_stream(source, digest))
+    let open = || async {
+        patiently(|| source_client.pull_blob_stream(source, digest))
+            .await
+            .map(|stream| stream.stream)
+            .map_err(|error| CopyError::Unreadable {
+                reference: ends.image.to_owned(),
+                access: registry::access(&error),
+            })
+    };
+    ends.target
+        .2
+        .blob(digest, Some(size), open)
         .await
-        .map_err(|error| CopyError::Unreadable {
-            reference: ends.image.to_owned(),
-            access: registry::access(&error),
-        })?;
-    target_client
-        .push_blob_stream(target, chunks(stream.stream, CHUNK), digest, Some(size))
-        .await
-        .map_err(unwritable)?;
+        .map_err(|error| ends.not_pushed(error, digest))?;
     Ok(Some(size))
 }
 
@@ -622,7 +662,6 @@ async fn copy_file(
     digest: &str,
     size: u64,
 ) -> Result<Option<u64>, CopyError> {
-    let (target_client, target) = ends.target;
     let image = ends.image;
     let path = layout::blob_path(dir, digest)
         .ok_or_else(|| malformed(image, format!("{digest} is not a SHA-256 digest")))?;
@@ -632,8 +671,7 @@ async fn copy_file(
             format!("the layout {} has no blob {digest}: {e}", dir.display()),
         )
     };
-    let file = tokio::fs::File::open(&path).await.map_err(missing)?;
-    let length = file.metadata().await.map_err(missing)?.len();
+    let length = tokio::fs::metadata(&path).await.map_err(missing)?.len();
     if length != size {
         return Err(malformed(
             image,
@@ -642,75 +680,35 @@ async fn copy_file(
             ),
         ));
     }
-    let found = Arc::new(Mutex::new(None));
-    let stream = file_stream(file, digest.to_owned(), Arc::clone(&found));
-    match target_client
-        .push_blob_stream(target, chunks(stream, CHUNK), digest, Some(size))
+    let open = || async {
+        let file = tokio::fs::File::open(&path).await.map_err(missing)?;
+        Ok(file_stream(file))
+    };
+    ends.target
+        .2
+        .blob(digest, Some(size), open)
         .await
-    {
-        Ok(_) => Ok(Some(size)),
-        Err(error) => match found.lock().ok().and_then(|mut f| f.take()) {
-            Some(found) => Err(CopyError::Digest {
-                reference: image.to_owned(),
-                wanted: digest.to_owned(),
-                found,
-            }),
-            None => Err(CopyError::Unwritable {
-                reference: ends.target_text.to_owned(),
-                access: registry::access(&error),
-            }),
-        },
-    }
+        .map_err(|error| ends.not_pushed(error, digest))?;
+    Ok(Some(size))
 }
 
-/// `file` read in pieces, hashed as it goes. At its end, when its bytes are
-/// not `digest`, the digest they are goes in `found` and the stream ends
-/// with an error instead.
-fn file_stream(
-    file: tokio::fs::File,
-    digest: String,
-    found: Arc<Mutex<Option<String>>>,
-) -> impl Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + Unpin + 'static {
-    Box::pin(futures::stream::unfold(
-        Some((file, Sha256::new())),
-        move |state| {
-            let digest = digest.clone();
-            let found = Arc::clone(&found);
-            async move {
-                let (mut file, mut hasher) = state?;
-                let mut buffer = bytes::BytesMut::with_capacity(CHUNK);
-                match file.read_buf(&mut buffer).await {
-                    Ok(0) => {
-                        let hex: String = hasher
-                            .finalize()
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect();
-                        let actual = format!("sha256:{hex}");
-                        if actual == digest {
-                            return None;
-                        }
-                        let error = std::io::Error::other(format!(
-                            "the blob's bytes are {actual}, not {digest}"
-                        ));
-                        if let Ok(mut slot) = found.lock() {
-                            *slot = Some(actual);
-                        }
-                        Some((Err(error), None))
-                    }
-                    Ok(_) => {
-                        hasher.update(&buffer);
-                        Some((Ok(buffer.freeze()), Some((file, hasher))))
-                    }
-                    Err(error) => Some((Err(error), None)),
-                }
-            }
-        },
-    ))
+/// `file` read in pieces.
+fn file_stream(file: tokio::fs::File) -> push::Bytes {
+    futures::stream::unfold(Some(file), |file| async move {
+        let mut file = file?;
+        let mut buffer = bytes::BytesMut::with_capacity(CHUNK);
+        match file.read_buf(&mut buffer).await {
+            Ok(0) => None,
+            Ok(_) => Some((Ok(buffer.freeze()), Some(file))),
+            Err(error) => Some((Err(error), None)),
+        }
+    })
+    .boxed()
 }
 
 /// `stream` cut and joined into pieces of `size` bytes, the last one
-/// shorter: one upload request each, holding no more than one piece.
+/// shorter, holding no more than one piece. The last piece comes only once
+/// the stream has ended well, so an error at its end keeps it back.
 pub fn chunks<S>(
     stream: S,
     size: usize,
@@ -724,7 +722,7 @@ where
         move |state| async move {
             let (mut stream, mut buffer) = state?;
             loop {
-                if buffer.len() >= size {
+                if buffer.len() > size {
                     let piece = buffer.split_to(size).freeze();
                     return Some((Ok(piece), Some((stream, buffer))));
                 }

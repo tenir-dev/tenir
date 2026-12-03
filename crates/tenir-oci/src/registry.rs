@@ -178,17 +178,34 @@ fn parse(reference: &str) -> Result<Reference, ProbeError> {
 
 /// A fresh client, so that a token one call earned is not reused by the next.
 pub(crate) fn client_for(host: &str) -> Client {
-    client_with(
-        host,
-        host.starts_with("localhost") || host.starts_with("127.0.0.1"),
-    )
+    client_with(host, on_this_machine(host))
+}
+
+/// Whether the registry is on this machine, where it speaks plain HTTP.
+pub(crate) fn on_this_machine(host: &str) -> bool {
+    host.starts_with("localhost") || host.starts_with("127.0.0.1")
 }
 
 /// A fresh client that speaks plain HTTP to `host` when `plain_http`.
 pub(crate) fn client_with(host: &str, plain_http: bool) -> Client {
+    // A registry that never answers ends in an error.
+    client_within(host, plain_http, Some(std::time::Duration::from_secs(60)))
+}
+
+/// A client whose requests may take as long as they need: the time limit on
+/// an answer also counts the sending of a request's body, which may be a
+/// whole blob.
+pub(crate) fn upload_client(host: &str, plain_http: bool) -> Client {
+    client_within(host, plain_http, None)
+}
+
+fn client_within(
+    host: &str,
+    plain_http: bool,
+    read_timeout: Option<std::time::Duration>,
+) -> Client {
     // oci-client is built without a crypto provider of its own: it uses the process default, ring.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    // A registry that never answers ends in an error.
     Client::new(ClientConfig {
         protocol: if plain_http {
             ClientProtocol::HttpsExcept(vec![host.to_owned()])
@@ -196,7 +213,9 @@ pub(crate) fn client_with(host: &str, plain_http: bool) -> Client {
             ClientProtocol::Https
         },
         connect_timeout: Some(std::time::Duration::from_secs(10)),
-        read_timeout: Some(std::time::Duration::from_secs(60)),
+        read_timeout,
+        // A blob goes in one request: some registries take no pieces.
+        use_monolithic_push: true,
         ..ClientConfig::default()
     })
 }

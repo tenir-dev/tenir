@@ -10,7 +10,7 @@ use std::io::Write as _;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
-use support::{Holds, Served, sha256};
+use support::{ANYTHING, Holds, Served, sha256};
 use tenir_oci::append::File;
 use tenir_oci::{Access, Append, AppendError, Appended, CredentialSource, WrapError, append};
 
@@ -361,6 +361,18 @@ async fn the_base_is_read_as_anyone_and_the_push_is_signed() {
     }
     assert!(registries.to.holds().blobs.is_empty());
     assert!(registries.to.holds().manifests.is_empty());
+}
+
+#[tokio::test]
+async fn the_image_goes_to_a_registry_that_takes_one_request_a_blob() {
+    let registries = Registries {
+        to: Served::asking_and_taking(USER, TOKEN, ANYTHING).await,
+        ..Registries::new(&Base::default()).await
+    };
+    let made = registries.pushed().await.expect("made");
+    assert_eq!(made.pushed, 4);
+    let (_, digest) = registries.to.holds().manifest("lab/echo", "1.0");
+    assert_eq!(digest, made.digest);
 }
 
 #[tokio::test]
