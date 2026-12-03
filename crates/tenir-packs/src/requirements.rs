@@ -11,6 +11,7 @@ use std::fmt;
 
 use serde::Serialize;
 use tenir_record::name::Name;
+use tenir_record::values::Quantity;
 
 use crate::model::{Architecture, Check, KernelVersion, MinorVersion, Pack};
 
@@ -63,6 +64,8 @@ pub struct Node {
 #[derive(Debug, Clone)]
 pub struct StorageClass {
     pub name: String,
+    /// The provisioner that makes this class's volumes, such as `ebs.csi.aws.com`.
+    pub provisioner: String,
     pub default: bool,
 }
 
@@ -155,7 +158,7 @@ pub fn evaluate(pack: &Pack, observed: &Observations) -> Vec<Finding> {
     pack.requires
         .iter()
         .map(|requirement| {
-            let (status, reason) = judge(&requirement.check, observed);
+            let (status, reason) = judge(&requirement.check, requirement.claims.as_ref(), observed);
             Finding {
                 pack: pack.name.clone(),
                 id: requirement.id.clone(),
@@ -167,7 +170,7 @@ pub fn evaluate(pack: &Pack, observed: &Observations) -> Vec<Finding> {
         .collect()
 }
 
-fn judge(check: &Check, observed: &Observations) -> (Status, String) {
+fn judge(check: &Check, claims: Option<&Quantity>, observed: &Observations) -> (Status, String) {
     match check {
         Check::Kubernetes { min, max } => kubernetes(*min, *max, observed),
         Check::ApiResources { group, resources } => api_resources(group, resources, observed),
@@ -188,7 +191,7 @@ fn judge(check: &Check, observed: &Observations) -> (Status, String) {
              learn that a run was killed for memory"
                 .to_owned(),
         ),
-        Check::DefaultStorageClass => default_storage_class(observed),
+        Check::DefaultStorageClass => default_storage_class(claims, observed),
         Check::Room { cpu, memory } => room(cpu.millis(), memory.millis() / 1000, observed),
         Check::Registry => registry(observed),
         Check::SnapshotStorage => snapshot_storage(observed),
@@ -347,26 +350,43 @@ fn new_enough(found: &KernelVersion, min: &KernelVersion, backports: &[KernelVer
         })
 }
 
-fn default_storage_class(observed: &Observations) -> (Status, String) {
+fn default_storage_class(claims: Option<&Quantity>, observed: &Observations) -> (Status, String) {
     let Some(classes) = &observed.storage_classes else {
         return (Status::Unknown, format!("the storage classes {UNREAD}"));
     };
-    let defaults: Vec<&str> = classes
-        .iter()
-        .filter(|c| c.default)
-        .map(|c| c.name.as_str())
-        .collect();
+    let defaults: Vec<&StorageClass> = classes.iter().filter(|c| c.default).collect();
     if defaults.is_empty() {
-        (
+        return (
             Status::NotMet,
             "no StorageClass is marked as the default".to_owned(),
-        )
-    } else {
-        (
-            Status::Met,
-            format!("{} is the default StorageClass", defaults.join(" and ")),
-        )
+        );
     }
+    let names = defaults
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let Some(size) = claims else {
+        return (Status::Met, format!("{names} is the default StorageClass"));
+    };
+    // Only a default class is read: whether the cloud's disk quota allows the
+    // volume is not, so the words say what to check.
+    let from = defaults
+        .iter()
+        .map(|c| format!("{} (provisioner {})", c.name, c.provisioner))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    (
+        Status::Met,
+        format!(
+            "{names} is the default StorageClass. A volume of {} will be claimed from {from}: \
+             on a cloud, its disk quota must allow {}, or the volume is never made and the \
+             install fails. If it does not, make a StorageClass of a cheaper kind the default, \
+             or ask for a higher quota",
+            size.as_str(),
+            size.as_str()
+        ),
+    )
 }
 
 fn room(cpu_millis: u128, memory_bytes: u128, observed: &Observations) -> (Status, String) {
@@ -510,7 +530,7 @@ mod tests {
     }
 
     fn status(check: Check, observed: &Observations) -> (Status, String) {
-        judge(&check, observed)
+        judge(&check, None, observed)
     }
 
     fn server(minor: u32) -> Option<ServerVersion> {
@@ -704,6 +724,7 @@ mod tests {
                     .iter()
                     .map(|(name, default)| StorageClass {
                         name: (*name).to_owned(),
+                        provisioner: "example.csi/disk".to_owned(),
                         default: *default,
                     })
                     .collect(),
@@ -728,6 +749,42 @@ mod tests {
             status(Check::DefaultStorageClass, &Observations::default()).0,
             Status::Unknown
         );
+    }
+
+    #[test]
+    fn a_default_storage_class_says_what_is_claimed_from_which_class_and_about_the_quota() {
+        let observed = Observations {
+            storage_classes: Some(vec![
+                StorageClass {
+                    name: "premium-rwo".into(),
+                    provisioner: "pd.csi.storage.gke.io".into(),
+                    default: true,
+                },
+                StorageClass {
+                    name: "budget-ssd".into(),
+                    provisioner: "pd.csi.storage.gke.io".into(),
+                    default: false,
+                },
+            ]),
+            ..Observations::default()
+        };
+        let size = Quantity::parse("500Gi").expect("a quantity");
+        let (status, why) = judge(&Check::DefaultStorageClass, Some(&size), &observed);
+        // Met, as with no size: nothing here asks the cloud about its quota.
+        assert_eq!(status, Status::Met);
+        for words in [
+            "premium-rwo is the default StorageClass",
+            "A volume of 500Gi will be claimed from premium-rwo (provisioner pd.csi.storage.gke.io)",
+            "disk quota must allow 500Gi",
+            "a StorageClass of a cheaper kind the default",
+            "a higher quota",
+        ] {
+            assert!(why.contains(words), "{words:?} is not in {why:?}");
+        }
+        assert!(!why.contains("budget-ssd"), "{why}");
+        // Without a size, the words are the short ones.
+        let (_, short) = judge(&Check::DefaultStorageClass, None, &observed);
+        assert_eq!(short, "premium-rwo is the default StorageClass");
     }
 
     #[test]

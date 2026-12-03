@@ -14,6 +14,7 @@ This page does by hand, one step after another, what `tenir onboard` does in the
 | An S3-compatible bucket, and a file of its keys | The file has two lines, `AWS_ACCESS_KEY_ID=...` and `AWS_SECRET_ACCESS_KEY=...` | Agent Substrate keeps its snapshots there |
 | A tool that builds a Dockerfile, such as Podman | Any recent release | Builds the sample agent. `tenir onboard` needs none: it makes the image itself. |
 | A Linux kernel on the cluster's nodes | 6.7 or newer, or 6.6.23 or newer in the 6.6 series | Agent Substrate's image cache needs overlayfs's `lowerdir+` option. `uname -r` on a node shows it; on a laptop, `docker run --rm alpine uname -r` does. |
+| A default StorageClass | One that can make a 500 GiB volume for Agent Substrate's PostgreSQL and a 10 GiB one for AX's, both ReadWriteOnce | A cloud's disk quota must allow them, or the volume is never made and the install fails: make a StorageClass of a cheaper kind the default, or ask for a higher quota. `tenir preflight` names the class and its provisioner. |
 | Memory pressure counters (PSI) in that kernel | On | Without them, Tenir does not learn that a run was killed for memory. `cat /proc/pressure/memory` on a node shows them, or says there is no such file. Rancher Desktop's VM has them off; a kernel that has them built in turns them on with `psi=1` on its command line. |
 | A machine | amd64 or arm64 | The packs' images exist for these two |
 | git, kubectl | kubectl for Kubernetes 1.36 or 1.37 | Agent Substrate v1.0.0 supports these two releases |

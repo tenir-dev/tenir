@@ -44,22 +44,32 @@ pub fn path() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".config/tenir/login.json"))
 }
 
-/// Keeps the sign-in where only its owner can read it.
+/// Keeps the sign-in where only its owner can read it. It is written whole
+/// beside the file and moved over it, so that a failure in between leaves
+/// the sign-in that was there: a refresh token works once, and the new one
+/// must not be lost.
 pub fn save(sign_in: &SignIn) -> anyhow::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = path()?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let part = dir.join(format!(".login.json.{}", std::process::id()));
+    let _ = std::fs::remove_file(&part);
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&part)?;
+        file.write_all(serde_json::to_string_pretty(sign_in)?.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&part, &path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&part);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
     }
-    let _ = std::fs::remove_file(&path);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.write_all(serde_json::to_string_pretty(sign_in)?.as_bytes())?;
     Ok(())
 }
 
@@ -285,13 +295,14 @@ pub async fn device_flow(
 /// has expired or is about to: with the app's client secret, read from its
 /// file, when the context names the app that made the sign-in.
 pub async fn renewed(sign_in: SignIn) -> anyhow::Result<SignIn> {
-    let due = sign_in
-        .expires_at
-        .is_some_and(|at| at <= jiff::Timestamp::now().as_second() + 60);
-    let secret = if due { secret_for(&sign_in)? } else { None };
+    let secret = if tenir_api::signin::is_due(&sign_in) {
+        secret_for(&sign_in)?
+    } else {
+        None
+    };
     tenir_api::signin::renewed_with(sign_in, secret.as_deref())
         .await
-        .map_err(|e| anyhow::anyhow!("{e}; run tenir login"))
+        .map_err(|e| anyhow::anyhow!("{e}; run tenir login, or the onboard step tenir-install"))
 }
 
 /// The client secret of the app that made `sign_in`, from the file that the
@@ -313,15 +324,35 @@ fn secret_for(sign_in: &SignIn) -> anyhow::Result<Option<String>> {
     Ok(Some(secret.trim().to_owned()))
 }
 
-/// The person's sign-in for a command, renewed and kept when it needed it;
-/// without one, how to get one.
+/// Renewals one at a time: a refresh token works once, and the second
+/// reader must find the first one's new sign-in in the file.
+static RENEWING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The person's sign-in for a command, renewed and kept before it is used
+/// when it needed it; without one, how to get one. Every command and every
+/// step that needs the token comes here, and nowhere else reads it to use it.
 pub async fn identity() -> anyhow::Result<SignIn> {
+    let _one_at_a_time = RENEWING.lock().await;
     let Some(sign_in) = load()? else {
         bail!("you are not signed in: run tenir login");
     };
-    let fresh = renewed(sign_in.clone()).await?;
+    let fresh = match renewed(sign_in.clone()).await {
+        Ok(fresh) => fresh,
+        Err(refused) => {
+            // Another tenir may have renewed it since: a refresh token works
+            // once, so its new sign-in is in the file.
+            match load()? {
+                Some(kept) if kept != sign_in && !tenir_api::signin::has_ended(&kept) => {
+                    return Ok(kept);
+                }
+                // The renewal came early, and the token still works.
+                _ if !tenir_api::signin::has_ended(&sign_in) => return Ok(sign_in),
+                _ => return Err(refused),
+            }
+        }
+    };
     if fresh != sign_in {
-        save(&fresh)?;
+        save(&fresh).context("the sign-in was renewed, but could not be kept; run tenir login")?;
     }
     Ok(fresh)
 }

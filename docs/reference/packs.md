@@ -170,7 +170,7 @@ The `tenir` pack has no `images`. The keeper's image is its `image` parameter, o
 
 ## `requires`
 
-What the cluster must offer. Each requirement has an `id`, a `source` and a `check`.
+What the cluster must offer. Each requirement has an `id`, a `source` and a `check`. A `defaultStorageClass` check also takes `claims`, the size of the volume the pack claims from that class, such as `500Gi`: `tenir preflight` tells it, since a cloud's disk quota must allow it.
 
 ```yaml
 # packs/agent-substrate/pack.yaml

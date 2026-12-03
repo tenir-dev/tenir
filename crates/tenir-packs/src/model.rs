@@ -361,6 +361,10 @@ pub struct Requirement {
     /// Where upstream's documentation states the requirement.
     pub source: String,
     pub check: Check,
+    /// For `defaultStorageClass`: the size of the volume the pack claims from
+    /// that class, such as `500Gi`. A cloud's disk quota must allow it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<Quantity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -720,12 +724,17 @@ mod tests {
     fn reads_a_pack() {
         let pack: Pack = from_yaml(
             "kind: Pack\nname: ax\npin: { commit: 68877621f9e2, needs: { agent-substrate: v1.0.x } }\n\
-             requires:\n  - { id: default-storage-class, source: \"AX docs\", check: defaultStorageClass }\n  \
+             requires:\n  - { id: default-storage-class, source: \"AX docs\", check: defaultStorageClass, claims: 10Gi }\n  \
              - { id: kernel, source: \"imagecache README\", check: { kernel: { min: \"6.7\", backports: [\"6.6.23\"] } } }\n",
         )
         .expect("a valid pack");
         assert_eq!(pack.pin.version(), "68877621f9e2");
         assert!(matches!(pack.requires[0].check, Check::DefaultStorageClass));
+        assert_eq!(
+            pack.requires[0].claims.as_ref().map(Quantity::as_str),
+            Some("10Gi")
+        );
+        assert!(pack.requires[1].claims.is_none());
         assert!(
             matches!(&pack.requires[1].check, Check::Kernel { min, .. } if min.numbers == (6, 7, 0))
         );

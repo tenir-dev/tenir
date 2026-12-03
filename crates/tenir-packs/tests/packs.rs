@@ -1558,3 +1558,22 @@ fn without_agent_substrate_tenir_comes_first() {
     );
     assert_eq!(retry(&undone), Some(serde_json::json!({ "limit": 0 })));
 }
+
+/// The sizes that preflight tells come from the packs' data, not from code.
+#[test]
+fn the_packs_name_the_volumes_they_claim_from_the_default_storage_class() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let claimed = |pack: &str| -> Option<String> {
+        packs
+            .packs()
+            .find(|p| p.name.as_str() == pack)?
+            .requires
+            .iter()
+            .find(|r| r.id.as_str() == "default-storage-class")?
+            .claims
+            .as_ref()
+            .map(|size| size.as_str().to_owned())
+    };
+    assert_eq!(claimed("agent-substrate").as_deref(), Some("500Gi"));
+    assert_eq!(claimed("ax").as_deref(), Some("10Gi"));
+}

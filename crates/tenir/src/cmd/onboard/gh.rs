@@ -25,7 +25,10 @@ const WAITS: &[Duration] = &[
 pub struct GitHub {
     http: reqwest::Client,
     base: String,
-    token: String,
+    token: std::sync::Mutex<String>,
+    /// Whether the token is the person's sign-in, read again before each
+    /// call so that a wait of hours never uses one that has ended.
+    signed_in: bool,
     waits: &'static [Duration],
 }
 
@@ -75,9 +78,31 @@ impl GitHub {
                 .timeout(Duration::from_secs(60))
                 .build()?,
             base: api.trim_end_matches('/').to_owned(),
-            token: token.to_owned(),
+            token: std::sync::Mutex::new(token.to_owned()),
+            signed_in: false,
             waits: WAITS,
         })
+    }
+
+    /// With the person's sign-in, renewed whenever it is due.
+    pub async fn signed_in(api: &str, sign_in: &crate::cmd::login::SignIn) -> anyhow::Result<Self> {
+        let mut github = Self::new(api, &sign_in.token)?;
+        github.signed_in = true;
+        Ok(github)
+    }
+
+    /// The token for the next call: the sign-in's, renewed and kept first
+    /// when it is due.
+    async fn token(&self) -> anyhow::Result<String> {
+        if self.signed_in {
+            let fresh = crate::cmd::login::identity().await?;
+            super::shown::hold("token", &fresh.token);
+            if let Some(refresh) = &fresh.refresh_token {
+                super::shown::hold("refresh-token", refresh);
+            }
+            *self.token.lock().unwrap_or_else(|e| e.into_inner()) = fresh.token;
+        }
+        Ok(self.token.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     /// Sends a request, and again when nothing answered it: the network goes
@@ -92,7 +117,8 @@ impl GitHub {
     ) -> anyhow::Result<Answer> {
         let mut waits = self.waits.iter();
         loop {
-            let error = match self.once(&method, path, body).await {
+            let token = self.token().await?;
+            let error = match self.once(&method, path, body, &token).await {
                 Ok(answer) => return Ok(answer),
                 Err(error) => error,
             };
@@ -112,11 +138,12 @@ impl GitHub {
         method: &Method,
         path: &str,
         body: Option<&Value>,
+        token: &str,
     ) -> Result<Answer, reqwest::Error> {
         let mut request = self
             .http
             .request(method.clone(), format!("{}{path}", self.base))
-            .bearer_auth(&self.token)
+            .bearer_auth(token)
             .header("accept", "application/vnd.github+json")
             .header("x-github-api-version", "2022-11-28")
             .header("user-agent", "tenir");

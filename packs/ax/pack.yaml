@@ -16,6 +16,7 @@ requires:
   - id: default-storage-class
     source: "AX 28c414720e32, docs/installation.md, Prerequisites: a default StorageClass for PostgreSQL's 10 GiB ReadWriteOnce volume"
     check: defaultStorageClass
+    claims: 10Gi
   - id: registry
     source: "AX 28c414720e32, docs/installation.md, Prerequisites: a registry the cluster can pull from. Tenir, docs/reference/upstream.md, Private images on kind"
     check: registry

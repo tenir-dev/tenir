@@ -163,6 +163,24 @@ pub async fn finish(started: &Started) -> anyhow::Result<SignIn> {
     })
 }
 
+/// How long before its end a sign-in is renewed: a command that waits on
+/// GitHub for a while holds one token for the whole wait.
+const RENEW_BEFORE: i64 = 30 * 60;
+
+/// Whether the sign-in has a refresh token and is at its end or about to
+/// be. Without a refresh token or an end, it never is.
+pub fn is_due(sign_in: &SignIn) -> bool {
+    sign_in.refresh_token.is_some()
+        && sign_in
+            .expires_at
+            .is_some_and(|at| at <= now() + RENEW_BEFORE)
+}
+
+/// Whether the token has ended: it is past its end, not just near it.
+pub fn has_ended(sign_in: &SignIn) -> bool {
+    sign_in.expires_at.is_some_and(|at| at <= now())
+}
+
 /// The sign-in with a fresh token, renewed with its refresh token when it
 /// has expired or is about to.
 pub async fn renewed(sign_in: SignIn) -> anyhow::Result<SignIn> {
@@ -173,8 +191,7 @@ pub async fn renewed(sign_in: SignIn) -> anyhow::Result<SignIn> {
 /// a sign-in that the app's own page made, through its install, only with
 /// the secret, as it exchanged its first code.
 pub async fn renewed_with(sign_in: SignIn, secret: Option<&str>) -> anyhow::Result<SignIn> {
-    let soon = sign_in.expires_at.is_some_and(|at| at <= now() + 60);
-    let Some(refresh) = sign_in.refresh_token.clone().filter(|_| soon) else {
+    let Some(refresh) = sign_in.refresh_token.clone().filter(|_| is_due(&sign_in)) else {
         return Ok(sign_in);
     };
     let client = reqwest::Client::new();
@@ -186,20 +203,32 @@ pub async fn renewed_with(sign_in: SignIn, secret: Option<&str>) -> anyhow::Resu
     if let Some(secret) = secret {
         form.push(("client_secret", secret));
     }
-    let answer = post(
-        &client,
-        &format!("{}/login/oauth/access_token", sign_in.github),
-        &form,
-    )
-    .await?;
+    let url = format!("{}/login/oauth/access_token", sign_in.github);
+    let response = client
+        .post(&url)
+        .header("accept", "application/json")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(encoded(&form))
+        .send()
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "the sign-in is due for renewal, but GitHub could not be reached: {}",
+                e.without_url()
+            )
+        })?;
+    let status = response.status();
+    // An answer that is not JSON, such as a 401 page, is a refusal too.
+    let answer: Value = response.json().await.unwrap_or(Value::Null);
     // Only GitHub's error is told: an answer can hold a token.
     let (token, refresh_token, expires_at) = token_from(&answer).with_context(|| {
         format!(
-            "the sign-in could not be renewed: {}",
+            "the sign-in ended and could not be renewed (GitHub said: {})",
             answer["error_description"]
                 .as_str()
                 .or(answer["error"].as_str())
-                .unwrap_or("GitHub gave no token")
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("answer {}", status.as_u16()))
         )
     })?;
     Ok(SignIn {
@@ -342,7 +371,7 @@ mod tests {
             .to_string();
         assert_eq!(
             failed,
-            "the sign-in could not be renewed: The client_id and/or client_secret passed are incorrect."
+            "the sign-in ended and could not be renewed (GitHub said: The client_id and/or client_secret passed are incorrect.)"
         );
         assert!(!failed.contains("ghr_"), "{failed}");
     }
