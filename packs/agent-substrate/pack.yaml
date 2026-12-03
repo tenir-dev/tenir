@@ -108,8 +108,8 @@ parameters:
     change: { class: platform-patch, undo: revert }
   # Whether the install's Job is tried again when it fails. The planner sets
   # it on a new install alone: a platform installed without it keeps its Job
-  # as it is, since a changed Job runs again. An upgrade drops it, because
-  # the new API server's first start changes the database.
+  # as it is, since a changed Job runs again. An upgrade drops it: the Job
+  # then runs at the last step alone, on what has moved already.
   - name: tryAgain
     from: planner.newInstall
     default: ""
@@ -137,12 +137,15 @@ steps:
   # the node agent, the worker pools, then the control plane one part at a
   # time and the rest. The schedules pause before the pools roll. A move to
   # a new minor release backs the database up before the API server, and a
-  # restore undoes it.
+  # restore undoes it. The install's Job deploys every part at once, the API
+  # server and so the database's migration too, which upstream's runbook
+  # allows only at its last step: the Job and its settings move last, and the
+  # upgrade's Jobs read a copy of the settings, upgrade-settings.yaml.
   upgrade:
     - id: certificates
       class: platform-upgrade
       undo: restore
-      renders: [install.yaml, upgrade-certificates.yaml]
+      renders: [upgrade-settings.yaml, upgrade-certificates.yaml]
       checks: [certificates-moved, trust-bundles]
     - id: node-agent
       class: platform-upgrade
@@ -190,6 +193,13 @@ steps:
       undo: restore
       renders: [upgrade-rest.yaml]
       checks: [rest-moved, idp-server, credential-provider, database, crds]
+    # Everything has moved, so the Jobs change nothing: the record alone
+    # builds the platform at the new release again.
+    - id: installer
+      class: platform-upgrade
+      undo: restore
+      renders: [install.yaml, access-policy.yaml]
+      checks: [installed, access-policy]
   remove:
     - id: uninstall
       class: platform-remove

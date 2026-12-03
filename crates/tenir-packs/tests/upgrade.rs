@@ -106,7 +106,11 @@ fn agent_substrate_s_upgrade_jobs_join_at_their_steps() {
         .keys()
         .filter_map(|p| p.strip_prefix("platform/lab/system/agent-substrate/upgrade-"))
         .collect();
-    assert_eq!(jobs, ["certificates.yaml", "node-agent.yaml"], "{jobs:?}");
+    assert_eq!(
+        jobs,
+        ["certificates.yaml", "node-agent.yaml", "settings.yaml"],
+        "{jobs:?}"
+    );
 
     let done = Snapshot::from_files(built()).0;
     assert!(

@@ -109,6 +109,8 @@ sequenceDiagram
 
 A component's end and the next component's first step are one pull request, so no pull request between two components only says that one is done. The keeper keeps an end apart only before an upgrade whose every step undoes by a revert, such as AX's: a failed step takes the cluster's tree back to the commit the upgrade began from, which must have the change before it done.
 
+During an upgrade, a file that a later step names stays as it was committed until that step. Agent Substrate's install Job, which deploys every part at once, is named by the last step alone, so that the database's backup comes before anything that moves the API server ([Upgrading](../guides/upgrading.md#agent-substrate)).
+
 ### A declaration, until the card
 
 1. A team member runs `tenir declare`, which opens a pull request in their name with a minimal workload file.

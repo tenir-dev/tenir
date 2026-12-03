@@ -6,7 +6,8 @@
 //! cluster is at v0.9.0, as it would before a release that moves it, and the
 //! keeper moves it to the v1.0.0 it carries. Every step's Job runs, the
 //! pools roll and the database is backed up first, but no version really
-//! changes.
+//! changes. A new install's Job has tries, which an upgrade drops, so the
+//! Job does change, and the scenario sees that it ran after the backup.
 
 use std::time::Duration;
 
@@ -29,6 +30,18 @@ const STEPS: &[&str] = &[
     "network",
     "sandbox-config",
     "rest",
+    "installer",
+];
+
+/// When the install's Job was made: a changed Job is made again.
+const INSTALL_JOB: &[&str] = &[
+    "-n",
+    "tenir-install",
+    "get",
+    "job",
+    "agent-substrate-install",
+    "-o",
+    "jsonpath={.metadata.creationTimestamp}",
 ];
 
 pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
@@ -55,6 +68,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         "Agent Substrate is at an older release",
     )?;
     println!("  the record says Agent Substrate is at {OLDER}");
+    let installed = cluster.kubectl(INSTALL_JOB)?;
 
     let opened =
         crate::keeper::drive(&setup.keeper, cluster, "avery", Duration::from_secs(5400)).await?;
@@ -103,8 +117,23 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
             "{check} is in the evidence: {checks:?}"
         );
     }
-    cluster.kubectl(&["-n", "ate-system", "get", "pvc", "agent-substrate-backup"])?;
+    // Times as Kubernetes writes them compare as text.
+    let backup = cluster.kubectl(&[
+        "-n",
+        "ate-system",
+        "get",
+        "pvc",
+        "agent-substrate-backup",
+        "-o",
+        "jsonpath={.metadata.creationTimestamp}",
+    ])?;
     println!("  the database's backup stays in ate-system/agent-substrate-backup");
+    let again = cluster.kubectl(INSTALL_JOB)?;
+    ensure!(
+        again != installed && again.trim() > backup.trim(),
+        "the install's Job ran again, after the backup step of {backup}: made at {installed}, then at {again}"
+    );
+    println!("  the install's Job ran again only after the backup: {again}");
 
     let run = setup.run_once("echo").await?;
     ensure!(

@@ -31,4 +31,4 @@ spec:
       volumes:
         - name: settings
           configMap:
-            name: agent-substrate-settings
+            name: agent-substrate-upgrade-settings

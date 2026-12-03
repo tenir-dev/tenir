@@ -125,9 +125,11 @@ AX's server and its runner have to come from the same commit, so an AX upgrade c
 
 The steps follow upstream's upgrade runbook. The steps that move a part of Agent Substrate run its installer as a Job in `tenir-install`, such as `agent-substrate-upgrade-node-agent`, under the installer's cluster-admin account. Every step but `pause` is undone by `restore`, so a failed step stops the upgrade there and goes to ops.
 
+The install's own Job, `agent-substrate-install`, deploys every part at once. Upstream's runbook says not to do that before its last step, so the Job and its settings stay as they were committed until the step `installer`. The upgrade's Jobs read the new release's settings from a ConfigMap of their own, `agent-substrate-upgrade-settings`, which is there only during the upgrade. So nothing changes the database before the `backup` step has passed, and an upgrade undone before its last step leaves the install's Job and settings as they were.
+
 | Step | What happens |
 | --- | --- |
-| `certificates` | The certificates move. Checks: the Job completed, and the trust bundles are there. |
+| `certificates` | The certificates move, and the upgrade's settings join the record. Checks: the Job completed, and the trust bundles are there. |
 | `node-agent` | The node agent, `atelet`, moves. |
 | `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. The schedules resume when the move is done. |
 | `worker-pools` | The worker pool rolls onto the new release's worker image. |
@@ -137,6 +139,7 @@ The steps follow upstream's upgrade runbook. The steps that move a part of Agent
 | `network` | The router and the egress gateway move. |
 | `sandbox-config` | The sandbox configuration moves. |
 | `rest` | Everything else moves: the identity server, the credential provider, the snapshot store, the database and the resource definitions. |
+| `installer` | The install's Job, its settings and the access policy move to the new release in the record, so that the record alone builds the platform at that release. Both Jobs run again: the install's finds every part already moved, and the other writes the same access policy. Checks: both Jobs completed. |
 
 ### Worker pool, Argo CD and Tenir
 

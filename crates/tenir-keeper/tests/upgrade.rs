@@ -551,15 +551,33 @@ async fn a_failed_proof_reverts_the_whole_ax_upgrade_and_asks_ops_once() {
 
 #[tokio::test]
 async fn an_agent_substrate_upgrade_follows_upstream_s_order_and_finishes() {
+    // The install's Job and its settings as the older release rendered them.
+    const INSTALL: &str = "platform/lab/system/agent-substrate/install.yaml";
+    let mut files = aged("agent-substrate", "v1.0.0", "v0.9.0");
+    let newer = files[INSTALL].clone().unwrap();
+    let older = String::from_utf8(newer.clone())
+        .unwrap()
+        .replace("v1.0.0", "v0.9.0")
+        .into_bytes();
+    assert_ne!(older, newer);
+    files.insert(INSTALL.into(), Some(older.clone()));
     let dir = TempDir::new().unwrap();
-    let keeper = keeper_on(
-        &dir,
-        &"e".repeat(64),
-        aged("agent-substrate", "v1.0.0", "v0.9.0"),
-    );
+    let keeper = keeper_on(&dir, &"e".repeat(64), files);
     let lab = Name::new("lab").unwrap();
     let mut opened = Vec::new();
     for _ in 0..80 {
+        let record = head(&keeper).await;
+        let substrate = record.platforms[&lab].component("agent-substrate").unwrap();
+        let moved = match &substrate.change {
+            Some(change) => change.step.as_str() == "installer",
+            None => substrate.version == "v1.0.0",
+        };
+        assert_eq!(
+            record.files[INSTALL],
+            if moved { newer.clone() } else { older.clone() },
+            "the install's Job moves at the last step alone: {:?}",
+            substrate.change
+        );
         match keeper.tick().await {
             Status::Opened { title, .. } => opened.push(title),
             Status::Idle { .. } => break,
@@ -596,6 +614,7 @@ async fn an_agent_substrate_upgrade_follows_upstream_s_order_and_finishes() {
             "the network step",
             "the sandbox-config step",
             "the rest step",
+            "the installer step",
             "done"
         ],
         "{opened:#?}"
