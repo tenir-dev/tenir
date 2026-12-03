@@ -16,6 +16,44 @@ metadata:
     pod-security.kubernetes.io/enforce-version: latest
   name: tenir-system
 ---
+# Placeholders for the keeper's credentials. Replace every REPLACE-ME value
+# on the cluster, never in the record repository. The GitHub App's ID and
+# installation ID are not secret; its private key is. The tenir-verify app's
+# ID is not secret either: the keeper counts a tenir/verify check only when
+# that app posted it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tenir-github-app
+  namespace: tenir-system
+  labels:
+    app.kubernetes.io/managed-by: tenir
+type: Opaque
+stringData:
+  app-id: REPLACE-ME-the-GitHub-App-ID
+  installation-id: REPLACE-ME-the-GitHub-App-installation-ID
+  private-key.pem: REPLACE-ME-the-GitHub-App-private-key-PEM
+  verify-app-id: REPLACE-ME-the-tenir-verify-App-ID
+---
+# Placeholder for Argo CD's read access to the record repository, as a
+# GitHub App. Replace every REPLACE-ME value on the cluster, never in the
+# record repository.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tenir-record-repository
+  namespace: argocd
+  labels:
+    app.kubernetes.io/managed-by: tenir
+    argocd.argoproj.io/secret-type: repository
+type: Opaque
+stringData:
+  type: git
+  url: https://github.com/acme/record.git
+  githubAppID: REPLACE-ME-the-GitHub-App-ID
+  githubAppInstallationID: REPLACE-ME-the-GitHub-App-installation-ID
+  githubAppPrivateKey: REPLACE-ME-the-GitHub-App-private-key-PEM
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -593,41 +631,3 @@ spec:
       selfHeal: true
     syncOptions:
     - ApplyOutOfSyncOnly=true
----
-# Placeholders for the keeper's credentials. Replace every REPLACE-ME value
-# on the cluster, never in the record repository. The GitHub App's ID and
-# installation ID are not secret; its private key is. The tenir-verify app's
-# ID is not secret either: the keeper counts a tenir/verify check only when
-# that app posted it.
-apiVersion: v1
-kind: Secret
-metadata:
-  name: tenir-github-app
-  namespace: tenir-system
-  labels:
-    app.kubernetes.io/managed-by: tenir
-type: Opaque
-stringData:
-  app-id: REPLACE-ME-the-GitHub-App-ID
-  installation-id: REPLACE-ME-the-GitHub-App-installation-ID
-  private-key.pem: REPLACE-ME-the-GitHub-App-private-key-PEM
-  verify-app-id: REPLACE-ME-the-tenir-verify-App-ID
----
-# Placeholder for Argo CD's read access to the record repository, as a
-# GitHub App. Replace every REPLACE-ME value on the cluster, never in the
-# record repository.
-apiVersion: v1
-kind: Secret
-metadata:
-  name: tenir-record-repository
-  namespace: argocd
-  labels:
-    app.kubernetes.io/managed-by: tenir
-    argocd.argoproj.io/secret-type: repository
-type: Opaque
-stringData:
-  type: git
-  url: https://github.com/acme/record.git
-  githubAppID: REPLACE-ME-the-GitHub-App-ID
-  githubAppInstallationID: REPLACE-ME-the-GitHub-App-installation-ID
-  githubAppPrivateKey: REPLACE-ME-the-GitHub-App-private-key-PEM

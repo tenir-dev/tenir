@@ -127,22 +127,53 @@ pub struct Keeper {
     /// from that registry, the releases' tags with it. The `tenir`
     /// pack mounts it from the Secret tenir-registry-read, which `tenir
     /// onboard` writes from the person's read credentials. Without it, or
-    /// while the Secret is missing, the releases' credential, or none.
+    /// while the Secret is missing where `--registry-read` does not require
+    /// it, the releases' credential, or none. It is looked for on each read,
+    /// so a Secret that comes or changes later counts too.
     #[arg(long, env = "TENIR_REGISTRY_AUTH")]
     pub registry_auth: Option<PathBuf>,
+    /// `required` when the install names the Secret of `--registry-auth`: the
+    /// keeper then waits three minutes for its file, and reads nothing from a
+    /// registry while it is missing.
+    #[arg(long, env = "TENIR_REGISTRY_READ", value_enum)]
+    pub registry_read: Option<RegistryRead>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RegistryRead {
+    Required,
+}
+
+/// How long the keeper waits from its start for the file of the registry's
+/// pull credentials: a pod that started before its Secret gets the file
+/// within a minute or two.
+const REGISTRY_READ_WAIT: Duration = Duration::from_secs(180);
+
+/// The file the keeper must read the registry with, when the install names
+/// its Secret.
+fn required(args: &Keeper) -> Option<&PathBuf> {
+    args.registry_read.and(args.registry_auth.as_ref())
 }
 
 /// What the keeper reads the charter's registry with: the registry's pull
-/// credentials, while their file is there, else the releases' credential,
-/// else Docker's own file, as a file alone.
+/// credentials, and nothing else where the install requires them. Where it
+/// does not, while their file is there, else the releases' credential, else
+/// Docker's own file, as a file alone.
 fn registry_read(args: &Keeper) -> tenir_oci::registry::CredentialSource {
     use tenir_oci::registry::CredentialSource;
-    match (&args.registry_auth, &args.releases_auth) {
-        (Some(file), _) if file.try_exists().unwrap_or(true) => {
-            CredentialSource::File(file.clone())
-        }
-        (_, Some(file)) => CredentialSource::File(file.clone()),
-        _ => CredentialSource::DockerConfig,
+    if let Some(file) = required(args) {
+        return CredentialSource::File(file.clone());
+    }
+    let otherwise = match &args.releases_auth {
+        Some(file) => CredentialSource::File(file.clone()),
+        None => CredentialSource::DockerConfig,
+    };
+    match &args.registry_auth {
+        Some(file) => CredentialSource::FileElse {
+            path: file.clone(),
+            otherwise: Box::new(otherwise),
+        },
+        None => otherwise,
     }
 }
 
@@ -166,6 +197,7 @@ fn releases(args: &Keeper, keeper_image: &str) -> tenir_keeper::self_update::Reg
         repository,
         source: match (&args.releases_auth, &args.registry_auth) {
             (Some(file), _) => CredentialSource::File(file.clone()),
+            (None, Some(file)) if required(args).is_some() => CredentialSource::File(file.clone()),
             (None, Some(file)) => CredentialSource::FileWhenThere(file.clone()),
             (None, None) => CredentialSource::None,
         },
@@ -287,6 +319,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            registry_read: args.registry_read.is_some(),
         };
         let checks = PlatformChecks::new(KubeProbe {
             reader: reader.clone(),
@@ -340,6 +373,10 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                 super::verify::wraps_with(base, head, &gate_packs, &credentials, &endpoints)
             },
         )));
+        keeper.sign_in = required(args).map(|file| tenir_keeper::sign_in::SignIn {
+            file: file.clone(),
+            until: std::time::Instant::now() + REGISTRY_READ_WAIT,
+        });
         keeper.app.namespace = args.argocd_namespace.clone();
         keeper.apps.namespace = args.argocd_namespace.clone();
         keeper.releases = Some(std::sync::Arc::new(releases(
@@ -610,6 +647,59 @@ mod tests {
                 request.url.path() == "/token" || !format!("{:?}", request.headers).contains(PAIR),
                 "{request:?}"
             );
+        }
+    }
+
+    /// A Secret that comes after the pod: while its file is missing, a keeper
+    /// that must read with it asks the registry nothing, neither for the
+    /// releases nor for an image, and reads once the file is there. A keeper
+    /// of an install that names no such Secret reads as anyone, until then.
+    #[tokio::test]
+    async fn a_required_file_that_is_missing_is_never_an_anonymous_read() {
+        use clap::Parser as _;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("late.json").display().to_string();
+        for required in [true, false] {
+            let server = registry().await;
+            let digest = serve(&server, "acme/agent", &["app"]).await;
+            let image = format!("{REGISTRY}/acme/agent@{digest}");
+            let endpoint = format!("{REGISTRY}={}", server.uri());
+            let mut args = vec![
+                "keeper",
+                "--registry-endpoint",
+                &endpoint,
+                "--registry-auth",
+                &path,
+            ];
+            if required {
+                args.extend(["--registry-read", "required"]);
+            }
+            let keeper = Parsed::try_parse_from(args).expect("the arguments").keeper;
+            assert_eq!(super::required(&keeper).is_some(), required);
+            // The source is taken once, as the keeper takes it at its start.
+            let source = registry_read(&keeper);
+            let read = async || {
+                tenir_oci::inspect(&image, "arm64", &source, &keeper.registry_endpoint).await
+            };
+            let list = async || {
+                use tenir_keeper::self_update::Releases as _;
+                releases(&keeper, IMAGE).list().await
+            };
+            let why = read().await.expect_err("no credentials").to_string();
+            let listed = list().await.expect_err("no credentials");
+            let asked = server.received_requests().await.unwrap().len();
+            if required {
+                assert!(why.contains("cannot be read: entity not found"), "{why}");
+                assert!(listed.contains("cannot be read"), "{listed}");
+                assert_eq!(asked, 0, "the registry was asked as anyone");
+            } else {
+                assert!(asked > 0);
+            }
+            config(&dir, "late.json", REGISTRY, PAIR);
+            read().await.expect("the file is there");
+            list().await.expect("the file is there");
+            std::fs::remove_file(&path).unwrap();
         }
     }
 

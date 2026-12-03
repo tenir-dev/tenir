@@ -104,6 +104,7 @@ fn last(status: &Value) -> String {
             short(&field("applied")),
             field("why")
         ),
+        "awaitingSignIn" => format!("waiting: {}", field("why")),
         "unnamed" => format!(
             "asking who brought {} onto the default branch; the cluster stays on {}",
             short(&field("revision")),
@@ -175,6 +176,12 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
         report["ticks"].as_u64().unwrap_or_default(),
         report["at"].as_str().unwrap_or("-"),
     );
+    if let Some(missing) = report["registryUnread"].as_str() {
+        let _ = writeln!(
+            out,
+            "Tenir reads nothing from the registry: {missing}. It goes on by itself once the file is there."
+        );
+    }
     if let Some(until) = report["githubWaitsUntil"].as_str() {
         let _ = writeln!(
             out,

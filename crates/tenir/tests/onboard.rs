@@ -5863,6 +5863,36 @@ async fn the_step_install_writes_the_registry_s_secrets_from_the_files_and_a_pul
     let pushes = json!({ "auths": { host.as_str(): { "auth": basic("robot", REGISTRY_TOKEN) } } });
     let reads =
         json!({ "auths": { host.as_str(): { "auth": basic("reader", REGISTRY_READ_TOKEN) } } });
+    // The keeper's Deployment is applied only once each Secret that its pod
+    // mounts is there.
+    let applied: Vec<String> = gate
+        ._cluster
+        .received_requests()
+        .await
+        .expect("recorded")
+        .iter()
+        .filter(|r| r.method.as_str() == "PATCH")
+        .map(|r| r.url.path().to_owned())
+        .collect();
+    let at = |path: &str| {
+        applied
+            .iter()
+            .position(|p| p == path)
+            .unwrap_or_else(|| panic!("{path} was not applied: {applied:#?}"))
+    };
+    let deployment = at("/apis/apps/v1/namespaces/tenir-system/deployments/tenir-keeper");
+    for name in [
+        "tenir-registry-read",
+        "tenir-registry-push",
+        "tenir-github-app",
+    ] {
+        assert!(
+            at(&format!("/api/v1/namespaces/tenir-system/secrets/{name}")) < deployment,
+            "{name} comes after the keeper: {applied:#?}"
+        );
+    }
+    let settings = holds.at("/api/v1/namespaces/tenir-system/configmaps/tenir-keeper");
+    assert_eq!(settings["data"]["TENIR_REGISTRY_READ"], "required");
     assert_eq!(config("tenir-registry-push", "tenir-system"), pushes);
     assert_eq!(config("tenir-registry-read", "tenir-system"), reads);
     // The pull secret, in each of Tenir's namespaces, on every service

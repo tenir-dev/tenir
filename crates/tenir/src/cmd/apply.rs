@@ -5,8 +5,9 @@
 //! kubeconfig and context, as `kubectl apply --server-side
 //! --force-conflicts` does: server-side, as the field manager `tenir`,
 //! forced. Namespaces and resource definitions go first; then, once every
-//! definition in the manifests is `Established`, the rest, in the order
-//! printed. An object that is as the manifests say is left unchanged, so a
+//! definition in the manifests is `Established`, the Secrets, and last the
+//! rest, in the order printed: no pod starts before the Secrets it mounts,
+//! which the kubelet would show an already running pod only later. An object that is as the manifests say is left unchanged, so a
 //! second apply changes nothing.
 //!
 //! A Secret that is on the cluster already is left as it is. The manifests
@@ -21,6 +22,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use kube::api::{Api, DynamicObject, Patch, PatchParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
@@ -95,6 +97,10 @@ fn first(object: &Value) -> bool {
     )
 }
 
+fn secret(object: &Value) -> bool {
+    object["kind"] == "Secret" && object["apiVersion"] == "v1"
+}
+
 /// The manifests' objects, in the order printed.
 pub fn objects(manifests: &str) -> anyhow::Result<Vec<Value>> {
     let documents: Vec<Value> =
@@ -105,16 +111,18 @@ pub fn objects(manifests: &str) -> anyhow::Result<Vec<Value>> {
 /// Applies `manifests` to the cluster of `client`, waiting up to `wait` for
 /// their resource definitions.
 pub async fn apply(client: &Client, manifests: &str, wait: Duration) -> anyhow::Result<Applied> {
-    apply_objects(client, objects(manifests)?, wait).await
+    apply_objects(client, objects(manifests)?, &[], wait).await
 }
 
 /// Applies `objects` as [`apply`] applies the manifests': for a caller that
 /// changes them first, such as one that puts the keeper's real Secrets in
 /// place of the placeholders, so that the keeper starts on them. Each
-/// Secret is applied only while the cluster has none of its name.
+/// Secret is applied only while the cluster has none of its name. Those of
+/// `replacing` are applied with them, in place of what the cluster had.
 pub async fn apply_objects(
     client: &Client,
     objects: Vec<Value>,
+    replacing: &[Value],
     wait: Duration,
 ) -> anyhow::Result<Applied> {
     let definitions: Vec<String> = objects
@@ -133,8 +141,28 @@ pub async fn apply_objects(
     let started = Instant::now();
     established(client, &definitions, wait).await?;
     applied.waited_ms = started.elapsed().as_millis();
+    let (secrets, rest): (Vec<&Value>, Vec<&Value>) = rest.into_iter().partition(|o| secret(o));
+    pass(client, &secrets, &mut kinds, &mut applied).await?;
+    replace(client, replacing).await?;
     pass(client, &rest, &mut kinds, &mut applied).await?;
     Ok(applied)
+}
+
+/// Each Secret applied as Tenir's, in place of what the cluster had.
+async fn replace(client: &Client, secrets: &[Value]) -> anyhow::Result<()> {
+    for secret in secrets {
+        let name = secret["metadata"]["name"].as_str().unwrap_or_default();
+        let namespace = secret["metadata"]["namespace"].as_str().unwrap_or_default();
+        let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+        api.patch(
+            name,
+            &PatchParams::apply(FIELD_MANAGER).force(),
+            &Patch::Apply(secret),
+        )
+        .await
+        .with_context(|| format!("writing the Secret {namespace}/{name}"))?;
+    }
+    Ok(())
 }
 
 /// Deletes one object by its kind's resource, in the background, without
@@ -240,7 +268,7 @@ async fn one(
         .context("it has no name")?;
     let api = kinds.api(client, object).await?;
     let before = api.get_opt(name).await.context("reading it")?;
-    if object["kind"] == "Secret" && object["apiVersion"] == "v1" && before.is_some() {
+    if secret(object) && before.is_some() {
         applied.kept.push(label(object));
         return Ok(());
     }
@@ -524,9 +552,9 @@ stringData:
             vec![
                 NAMESPACE,
                 &format!("PATCH {DEFINITION}"),
+                SECRET,
                 ACCOUNT,
                 PROJECT,
-                SECRET
             ]
         );
         assert_eq!(
@@ -559,8 +587,8 @@ stringData:
         let read = format!("GET {DEFINITION}");
         assert_eq!(
             seen[definition + 1..definition + 5],
-            [read.as_str(), read.as_str(), read.as_str(), ACCOUNT],
-            "two reads that are not Established yet, the one that is, then the rest"
+            [read.as_str(), read.as_str(), read.as_str(), SECRET],
+            "two reads that are not Established yet, the one that is, then the Secrets"
         );
     }
 
@@ -641,7 +669,7 @@ stringData:
             .find(|o| o["kind"] == "Secret")
             .expect("a placeholder");
         placeholder["stringData"] = json!({ "app-id": "123456" });
-        apply_objects(&client, objects, Duration::from_secs(10))
+        apply_objects(&client, objects, &[], Duration::from_secs(10))
             .await
             .expect("the first apply, with the real Secret");
         let written: Vec<Value> = server

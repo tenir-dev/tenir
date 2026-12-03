@@ -281,6 +281,7 @@ With `--uninstall`, it prints the commands that remove Tenir instead, in order, 
 | `--gitops <GITOPS>` | The GitOps engine already on the cluster: `argo-cd` when Argo CD is already there, `none` when there is none and the manifests should install Argo CD. Default: `none`. |
 | `--image <IMAGE>` | The keeper's image. By default, this release's. The keeper's Jobs run the same image. |
 | `--registry-endpoint <REGISTRY_ENDPOINT>` | Where the keeper and its Jobs reach a registry elsewhere than at its name, as `<registry>=http://<host>` or `<registry>=https://<host>`, such as `localhost:5001=http://kind-registry:5000`. Repeat for more. |
+| `--registry-read` | The keeper reads the registry with the Secret `tenir-registry-read`, in its namespace, and never without it: it waits for the Secret, and asks the registry nothing as anyone. Make the Secret before the keeper. |
 | `--uninstall` | Print what to delete, in order, to remove Tenir, and what stays. |
 | `--apply` | Apply the manifests to the cluster instead of printing them, with your own kubeconfig's credentials. Needs `--context`. |
 | `--context <CONTEXT>` | The kubeconfig context of the cluster to apply to, such as `kind-lab`. With `--apply` only. |
@@ -353,11 +354,12 @@ Besides its flags, it reads these from its environment, which the manifests of `
 | `--releases <RELEASES>` | Where the keeper looks for newer releases of Tenir, as a registry repository. Without it, the one its own image comes from. Env: `TENIR_RELEASES`. |
 | `--releases-auth <RELEASES_AUTH>` | A Docker configuration file whose credential lists that repository's tags, when it is private. Without it, the registry's pull credentials, where they have an entry for that repository's registry. Env: `TENIR_RELEASES_AUTH`. |
 | `--registry-auth <REGISTRY_AUTH>` | A Docker configuration file with the pull credentials of the charter's registry, read as a file alone: the keeper reads the placements' wraps, when it judges a commit on `main`, the declared images and, when its own image comes from that registry, the releases' tags with it. The `tenir` pack mounts it from the Secret `tenir-registry-read`, which `tenir onboard` writes. Without it, or while the Secret is missing, the releases' credential, or none. Env: `TENIR_REGISTRY_AUTH`. |
+| `--registry-read <REGISTRY_READ>` | `required` when the install names the Secret of `--registry-auth`, as `tenir onboard` and `tenir install --registry-read` do: the keeper then waits three minutes from its start for the file, and reads nothing from a registry while it is missing. Env: `TENIR_REGISTRY_READ`. |
 | `--slack-token-file <SLACK_TOKEN_FILE>` | The token of Tenir's Slack process, from a mounted Secret. Without it, nothing asked for in Slack is prepared. Env: `TENIR_SLACK_TOKEN_FILE`. Default: `/var/run/secrets/tenir/slack-keeper/token`. |
 | `--console-token-file <CONSOLE_TOKEN_FILE>` | The token of Tenir's console, from a mounted Secret. Without it, the console reads no matter, no log and no record, and nothing asked for in it is prepared. Env: `TENIR_CONSOLE_TOKEN_FILE`. Default: `/var/run/secrets/tenir/console-keeper/token`. |
 | `--agent-token-file <AGENT_TOKEN_FILE>` | The token of the agent that answers in Slack, from a mounted Secret. Without it, the agent's questions on the engine's port are refused. Env: `TENIR_AGENT_TOKEN_FILE`. Default: `/var/run/secrets/tenir/agent/token`. |
 
-The Deployment that `tenir install` prints and the record renders sets `TENIR_REGISTRY_ENDPOINTS` when `install` was given `--registry-endpoint`, and none of the other flags, so the keeper runs with the defaults above. See [Upgrading](../guides/upgrading.md) for what `--releases` does.
+The Deployment that `tenir install` prints and the record renders sets `TENIR_REGISTRY_ENDPOINTS` when `install` was given `--registry-endpoint`, `TENIR_REGISTRY_READ` when it was given `--registry-read`, `TENIR_REGISTRY_AUTH` always, and none of the other flags, so the keeper runs with the defaults above. See [Upgrading](../guides/upgrading.md) for what `--releases` does.
 
 ```yaml
 containers:

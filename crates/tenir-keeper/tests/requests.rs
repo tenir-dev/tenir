@@ -229,6 +229,7 @@ fn inputs() -> Inputs {
         today: None,
         also: vec!["tenir".into()],
         registry_endpoints: Vec::new(),
+        registry_read: false,
     }
 }
 

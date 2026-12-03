@@ -351,6 +351,33 @@ async fn an_entry_tenir_cannot_use_is_never_a_read_as_anyone() {
     assert!(requests.is_empty(), "{requests:?}");
 }
 
+/// A file that another source stands in for while it is missing: it counts
+/// from the read after it comes.
+#[tokio::test]
+async fn a_file_that_comes_later_counts_from_then_on() {
+    let server = stand_in().await;
+    let host = host(&server);
+    let dir = tempfile::tempdir().expect("folder");
+    let path = dir.path().join("config.json");
+    let source = CredentialSource::FileElse {
+        path: path.clone(),
+        otherwise: Box::new(CredentialSource::None),
+    };
+    every_read(&host, &source).await;
+    let before = server.received_requests().await.expect("recorded");
+    assert!(!before.is_empty());
+    assert_eq!(signed_requests(&before), 0, "as anyone while it is missing");
+    std::fs::write(
+        &path,
+        serde_json::json!({ "auths": { host.as_str(): { "auth": STANDARD.encode(format!("{USER}:{TOKEN}")) } } })
+            .to_string(),
+    )
+    .expect("the file comes");
+    every_read(&host, &source).await;
+    let after = server.received_requests().await.expect("recorded");
+    assert!(signed_requests(&after) > 0, "{after:?}");
+}
+
 /// A file that says nothing of a registry leaves it to be read as anyone:
 /// another registry's entry, Docker's own store with no sign-in there, and
 /// a file that may be missing and is.

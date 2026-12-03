@@ -323,6 +323,7 @@ fn keeper_on(dir: &TempDir, passing: &str, files: Files) -> Upgrading {
         today: None,
         also: Vec::new(),
         registry_endpoints: Vec::new(),
+        registry_read: false,
     };
     keeper
         .with(Applies, Passes, inputs)
@@ -640,6 +641,7 @@ fn planned(files: Files, component: &str) -> tenir_keeper::plan::Planned {
         today: None,
         also: Vec::new(),
         registry_endpoints: Vec::new(),
+        registry_read: false,
     };
     tenir_keeper::plan::plan(
         &record,

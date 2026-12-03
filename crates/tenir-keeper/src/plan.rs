@@ -45,6 +45,9 @@ pub struct Inputs {
     /// Where the keeper and its Jobs reach a registry other than by its own
     /// name, as `<registry>=http://<host>` or `<registry>=https://<host>`.
     pub registry_endpoints: Vec<String>,
+    /// Whether the keeper reads the registry with the Secret
+    /// tenir-registry-read and never without it.
+    pub registry_read: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -190,6 +193,9 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
                     "registryEndpoints".into(),
                     text(&inputs.registry_endpoints.join(",")),
                 );
+            }
+            if inputs.registry_read {
+                tenir.insert("registryRead".into(), text("required"));
             }
             tenir
         } else {

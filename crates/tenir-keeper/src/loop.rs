@@ -134,6 +134,9 @@ pub async fn run<H, S, G, C, L, F>(
             keeper.stop_proof().await;
         }
         shared.record(status).await;
+        shared
+            .record_sign_in(keeper.sign_in.as_ref().and_then(|s| s.missing()))
+            .await;
         if let Some(synced) = keeper.last_ax_sync() {
             shared.record_ax(synced).await;
         }
@@ -600,6 +603,7 @@ async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {
         Status::HeldBack { .. } => "held_back",
         Status::Refused { .. } => "refused",
         Status::Unnamed { .. } => "unnamed",
+        Status::AwaitingSignIn { .. } => "awaiting_sign_in",
         Status::Foreign { .. } => "foreign",
         Status::Failed { .. } => "failed",
     };
