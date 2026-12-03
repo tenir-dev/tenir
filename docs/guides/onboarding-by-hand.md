@@ -2,7 +2,7 @@
 
 This page does by hand, one step after another, what `tenir onboard` does in the [quickstart](../quickstart.md): it takes you from a Kubernetes cluster and a registry of your own to an agent that Tenir runs and keeps, a task in a gVisor sandbox, with its scenario proven. It is for someone who wants to see what each step does, or to do one of them by hand. Each step names the step of `tenir onboard` that does it, by the name that `--until` takes: `tenir onboard --until record` stops once the record is made. The [concepts](../concepts.md) page has the words in one place.
 
-> **Before you start.** This page has been run from start to finish once, with release 0.6.0, the keeper inside the cluster and the gate on a self-hosted runner, on a kind cluster with a local registry; `suite/gate/build.sh` runs it. Tenir's own suite runs every stage of it on a kind cluster too, with the keeper in the suite's own process. The page now starts from a cluster, a registry and a bucket of yours, as `tenir onboard` does, and no run of it on another cluster exists. [What this page does not show](#what-this-page-does-not-show) lists the gaps.
+> **Before you start.** This page has been run from start to finish once, with release 0.6.0, the keeper inside the cluster and the gate on a self-hosted runner, on a kind cluster with a local registry; `suite/gate/build.sh` runs it. Tenir's own suite runs every stage of it on a kind cluster too, with the keeper in the suite's own process. The page now starts from a cluster, a registry and a bucket of yours, as `tenir onboard` does. `tenir onboard` has run on GKE; these steps by hand have not been run there. [What this page does not show](#what-this-page-does-not-show) lists the gaps.
 
 ## What you need
 
@@ -321,7 +321,7 @@ To take Tenir off the cluster, see [Uninstalling](uninstalling.md). The cluster,
 
 What this page leaves out:
 
-- **Every kind of cluster.** This page was run on one kind node, on one architecture, with a local registry and Agent Substrate's own snapshot store. Its steps now name your registry and bucket, but no run of them on another cluster exists: a cluster with private registries, S3 snapshot storage or more than one node is not shown.
+- **Every kind of cluster.** This page was run on one kind node, on one architecture, with a local registry and Agent Substrate's own snapshot store. Its steps now name your registry and bucket, but they have not been run by hand on another cluster. `tenir onboard` has run on one node of GKE with a private registry; snapshots in an S3-compatible bucket and more than one node are not shown.
 - **A model.** The keeper that this page installs is not started with `--engine-model-secret`, so it runs no engine: it drafts from what it measures and from the image's labels, and explains nothing in words of its own.
 - **Notifications.** The charter's `notify` sends decisions to webhooks; this page sets none.
 - **Reach and credentials.** The sample agent reaches nothing. A workload that calls a model or an API needs the charter's `reach` and `credentials`, and ops to approve them.
