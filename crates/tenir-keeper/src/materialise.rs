@@ -64,6 +64,22 @@ fn short(image: &ImageRef) -> String {
     hex[..hex.len().min(12)].to_owned()
 }
 
+/// Why no image is wrapped while AX is at a version this release does not pin:
+/// AX's server and its runner come from one commit.
+fn ax_waits(platform: &Platform, packs: &tenir_packs::Index) -> Option<String> {
+    let pinned = packs.get("ax")?.pin.version();
+    let ax = platform
+        .components
+        .iter()
+        .find(|c| c.pack.as_str() == "ax")?;
+    (ax.version != pinned).then(|| {
+        format!(
+            "AX is at {}, and this release wraps images for {pinned}: it is placed once AX has moved",
+            ax.version
+        )
+    })
+}
+
 /// The next placement change, or nothing to place. A workload whose image
 /// cannot be wrapped does not hold back the others: its failure is the
 /// answer only when nothing else moves. A placement that a person closed is
@@ -111,6 +127,14 @@ pub async fn materialise<H: GitHost + Sync>(
             // Under way: it waits for its gate.
             Branch::Open(_) => continue,
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+        }
+        // An image wrapped for this release's AX does not run on another's.
+        if let Some(why) = ax_waits(platform, packs) {
+            failed.get_or_insert(Status::Materialising {
+                workload: workload.to_string(),
+                why,
+            });
+            continue;
         }
         let key = format!("{}.{}", workload.team, workload.name);
         let wrapped = match trials

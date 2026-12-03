@@ -111,6 +111,8 @@ A component's end and the next component's first step are one pull request, so n
 
 During an upgrade, a file that a later step names stays as it was committed until that step. Agent Substrate's install Job, which deploys every part at once, is named by the last step alone, so that the database's backup comes before anything that moves the API server ([Upgrading](../guides/upgrading.md#agent-substrate)).
 
+A release that moves several components moves them one at a time, Tenir's own first. The rest keep the files the record holds until their turn, at the version the record already runs, and nothing else may be at a version the release does not pin. Agent Substrate's workers move inside its upgrade, between its node agent and its API server ([Upgrading](../guides/upgrading.md#planning)).
+
 ### A declaration, until the card
 
 1. A team member runs `tenir declare`, which opens a pull request in their name with a minimal workload file.

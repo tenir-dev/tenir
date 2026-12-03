@@ -8,6 +8,7 @@ pub mod argo;
 mod patch;
 mod rebuild;
 mod system;
+mod waiting;
 mod workload;
 mod yaml;
 
@@ -166,8 +167,9 @@ pub fn render(
     render_with(record, record, cluster, packs, marks)
 }
 
-/// As `render`, with the files an upgrade has not reached yet kept as
-/// `committed` has them: the record a change is judged against.
+/// As `render`, with the files an upgrade has not reached yet, and those of
+/// the components that wait for their own, kept as `committed` has them: the
+/// record a change is judged against.
 pub fn render_with(
     record: &Snapshot,
     committed: &Snapshot,
@@ -204,8 +206,9 @@ pub fn render_with(
         console: charter.and_then(|c| c.console.clone()),
     };
     let kept = |path: &RecordPath| committed.files.get(&path.to_string()).cloned();
+    let waiting = waiting::waiting(record, committed, cluster, packs)?;
     let system = system::render(
-        cluster, platform, &patches, registry, &charted, packs, marks, &kept,
+        cluster, platform, &patches, registry, &charted, packs, marks, &kept, &waiting,
     );
     let workloads = workload::render(cluster, platform, charter, packs, marks);
     let mut tree = match (system, workloads) {
@@ -222,13 +225,20 @@ pub fn render_with(
                 .collect());
         }
     };
-    let notes = rebuild::rebuild(cluster, platform, charter, packs, &tree.files)?;
-    tree.files.insert(
-        RecordPath::Rebuild {
-            cluster: cluster.clone(),
-        },
-        notes.into_bytes(),
-    );
+    let notes_path = RecordPath::Rebuild {
+        cluster: cluster.clone(),
+    };
+    let before = kept(&notes_path).unwrap_or_default();
+    let before = String::from_utf8_lossy(&before);
+    let notes = rebuild::rebuild(
+        cluster,
+        platform,
+        charter,
+        packs,
+        &tree.files,
+        &|component| waiting.contains_key(component).then_some(&*before),
+    )?;
+    tree.files.insert(notes_path, notes.into_bytes());
     Ok(tree)
 }
 
@@ -339,8 +349,8 @@ pub fn check_change_reverting(
 }
 
 /// The first component of `platform` at a version this release's packs do
-/// not pin, as `<name> <version>`. Its tree is another release's, which this
-/// release cannot render, and so cannot judge either.
+/// not pin, as `<name> <version>`. Its files are another release's, which
+/// this release keeps and cannot render.
 pub fn another_release(platform: &tenir_record::Platform, packs: &Index) -> Option<String> {
     platform.components.iter().find_map(|component| {
         let pack = packs.get(component.pack.as_str())?;

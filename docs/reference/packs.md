@@ -109,6 +109,8 @@ What Tenir does with `needs`:
 - A pack cannot need itself.
 - A pack's objects apply after those of the packs it needs: the renderer gives each level of `needs` its own range of sync waves, and the planner installs needed packs first. A pack that must only come later, without needing the other, names it in [`after`](#after) instead.
 
+- In an upgrade, a component waits until what it needs is at this release's version.
+
 The version range itself, such as `v1.0.x`, is read by people. Tenir does not check it, because the packs of one release are tested together.
 
 The `tenir` pack's `release` must equal the Tenir release it ships in. A test fails when the two differ.
@@ -125,6 +127,8 @@ rollsWith: agent-substrate
 ```
 
 With `rollsWith: <pack>`, the renderer writes the annotation `tenir.dev/rolled-for: <pack> <version>` on the pod template of every object in this pack's files. While an upgrade of that pack has not reached its step whose action is `roll-pools`, the version is the one it moves from. From that step on, it is the version it moves to, so the annotation changes and the pods roll at that step.
+
+When the release moves both packs, as it does with Agent Substrate and its workers, the component of this pack moves at that same step: the keeper sets its version in `platform.yaml` there, with the parameters the planner gives it, and its files render at the new release. So it has no upgrade of its own then. Before that step it keeps the files the record holds.
 
 ## `after`
 
@@ -326,7 +330,7 @@ An action is code in the keeper. A pack can name one and cannot add one. Only up
 | `prove-workloads` | Runs every workload's scenarios on its newly wrapped image. | The keeper. |
 | `switch-templates` | Moves every workload to its wrapped image, and resumes the schedules. | The step's commit. |
 | `remove-old` | Removes what the old version left. | The step's commit. |
-| `roll-pools` | Moves every worker pool to the release's worker image. | The step's commit, through the [`rollsWith`](#rollswith) annotation. |
+| `roll-pools` | Moves every worker pool to the release's worker image. | The step's commit, through [`rollsWith`](#rollswith). |
 | `backup-database` | Backs the database up before its schema can change. | The step's own files: in the Agent Substrate pack, a Job that dumps PostgreSQL onto a volume that outlives the upgrade. |
 
 Where the work is the step's commit, the keeper does nothing of its own: the action counts as done once the GitOps engine has applied that commit, and AX's objects follow the record because the keeper syncs AX to the record's `ax/` tree after every merge.
@@ -368,7 +372,9 @@ The release that plans an upgrade leaves out the steps marked `byCurrent`, becau
 
 ### What a component renders at each moment
 
-A release renders only the versions it pins. Which steps' files exist depends on where the component's change stands in `platform.yaml`:
+A release renders only the versions it pins. A component at another version, with no change under way, keeps the files the record holds, and no template is rendered for it. That holds only for what the record a change is judged against already runs: the same pack, version and parameters there, in files that name that version. Anything else at another version is a render error. A local patch of such a component can neither join nor leave until the component has moved.
+
+Which steps' files exist depends on where the component's change stands in `platform.yaml`:
 
 | The component is | Its files are |
 | --- | --- |
@@ -489,7 +495,7 @@ A template sees these values:
 | `cluster` | The cluster's name in the record, such as `lab`. |
 | `component.name` | The component's name in `platform.yaml`, such as `tenir-workers` for the worker pool. |
 | `component.pack` | The pack's name. |
-| `component.version` | The version the pack pins, such as `v1.0.0`. A release renders no other. |
+| `component.version` | The version the pack pins, such as `v1.0.0`. A release renders no other, and keeps the files of a component that is still at another. |
 | `images.<name>` | Each of the pack's images, as the cluster pulls it: the pinned reference, or its copy in the charter's registry. |
 | `params.<name>` | Each parameter's value. |
 | `installed` | The packs of the platform's components whose install is done, by pack name. A component that an upgrade or a removal moves stays in it until it leaves the platform. Only the `tenir` pack uses it, so that the keeper mounts the certificate that Agent Substrate issues once `"agent-substrate" in installed`. A pack's checks see it empty. |
@@ -767,6 +773,7 @@ The tests in `crates/tenir-packs/tests/` render the shipped packs against fixtur
 | `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind and with S3 snapshots, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
 | `classes.rs` | Every parameter of every shipped pack has a `change`, and removing one stops the packs from loading. |
 | `render.rs` | The renderer's rules: an install renders its steps so far, a removal keeps the install's files and adds its own, an upgrade renders at the target, the same input gives the same bytes, every error names its file, and a patch names one object. |
+| `upgrade_together.rs` | In a release that moves several components, one whose turn has not come keeps its files, every step renders and passes the gate, an undo brings back what was there, and no version comes in that neither the release pins nor the record runs. |
 | `upgrade.rs` | During an upgrade, a file stays as committed until its step and moves there; the gate holds a file the upgrade has not reached; the pools roll at Agent Substrate's `worker-pools` step; a minor move backs the database up at the `backup` step. |
 | `revert.rs` | A revert to where the change began is judged by being that commit's tree, and a revert that differs by one file, or names no commit, is not one. |
 

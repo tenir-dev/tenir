@@ -23,12 +23,15 @@ use crate::model::{Check, Pack, PlatformCheckKind, WorkloadKind};
 /// Tenir's own pack: a rebuild without Tenir leaves the keeper out.
 const TENIR: &str = "tenir";
 
-pub(super) fn rebuild(
+/// `before` gives the notes the record has already, for a component that waits
+/// for its turn: what they say of it stays.
+pub(super) fn rebuild<'b>(
     cluster: &Name,
     platform: &Platform,
     charter: Option<&Charter>,
     packs: &Index,
     files: &BTreeMap<RecordPath, Vec<u8>>,
+    before: &dyn Fn(&Name) -> Option<&'b str>,
 ) -> Result<String, Vec<RenderError>> {
     let on: BTreeSet<&str> = platform
         .components
@@ -84,11 +87,12 @@ pub(super) fn rebuild(
             }
             _ => component.version.as_str(),
         };
-        let _ = write!(
-            out,
-            "\n### {} {version} ({} pack)\n\n```sh\n",
-            component.name, pack.name
-        );
+        let heading = format!("\n### {} {version} ({} pack)\n", component.name, pack.name);
+        if let Some(kept) = before(&component.name).and_then(|notes| section(notes, &heading)) {
+            out.push_str(kept);
+            continue;
+        }
+        let _ = write!(out, "{heading}\n```sh\n");
         let filled = match checks(cluster, component, pack, None) {
             Ok(filled) => filled,
             Err(mut e) => {
@@ -135,15 +139,21 @@ pub(super) fn rebuild(
         // AX's objects go through AX's own CLI. It runs on the cluster, from
         // the image the AX pack pins, so that kubectl is all ops need.
         let ax = packs.get("ax");
-        let ax_namespace = components
+        let ax_component = components
             .iter()
-            .find(|(_, _, _, pack)| pack.name.as_str() == "ax")
+            .find(|(_, _, _, pack)| pack.name.as_str() == "ax");
+        let ax_namespace = ax_component
             .and_then(|(_, _, component, pack)| parameter(component, pack, "namespace"))
             .unwrap_or_else(|| "ax-system".into());
         let registry = charter.and_then(|charter| charter.must_reuse.registry.as_ref());
-        let ax_cli = ax
-            .and_then(|pack| pack.images.get("cli"))
-            .map(|image| crate::mirror::pulled(image, registry));
+        // While AX waits for its turn, the CLI stays the one of the AX there.
+        let ax_cli = ax_component
+            .and_then(|(_, _, component, _)| cli(before(&component.name)?))
+            .map(str::to_owned)
+            .or_else(|| {
+                let image = ax?.images.get("cli")?;
+                Some(crate::mirror::pulled(image, registry))
+            });
         let _ = write!(
             out,
             "\n## Workloads\n\nThe runs namespaces and their access, then each workload's template and CronJob. AX's objects go through AX's own CLI, `ax apply`, run on the cluster in `{ax_namespace}` from the image the AX pack pins, with the label that AX's network policy lets through.\n\n```sh\n"
@@ -235,6 +245,25 @@ pub(super) fn rebuild(
         None => {}
     }
     Ok(out)
+}
+
+/// The part of the notes under `heading`, with it, up to the next heading.
+fn section<'n>(notes: &'n str, heading: &str) -> Option<&'n str> {
+    let start = notes.find(heading)?;
+    let body = start + heading.len();
+    let end = ["\n### ", "\n## "]
+        .iter()
+        .filter_map(|next| notes[body..].find(next))
+        .min()
+        .map_or(notes.len(), |n| body + n);
+    Some(&notes[start..end])
+}
+
+/// The image of AX's CLI that the notes apply AX's objects with.
+fn cli(notes: &str) -> Option<&str> {
+    let (_, rest) = notes.split_once(" run ax-apply-")?;
+    let (_, rest) = rest.split_once(" --image=")?;
+    Some(rest.split_once(" -- apply ")?.0)
 }
 
 /// The command that waits for a check, for the checks `kubectl` can wait for.

@@ -17,7 +17,7 @@ use serde::Serialize;
 use tenir_packs::mirror::{self, Copy};
 use tenir_packs::sizing::worker_pool;
 use tenir_packs::{Index, Pack};
-use tenir_record::charter::WorkloadType;
+use tenir_record::charter::{Charter, Pin, WorkloadType};
 use tenir_record::platform::{Component, Parameter, Phase};
 use tenir_record::workload::{Completeness, WorkloadAllocation};
 use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
@@ -221,12 +221,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         let name = Name::new(component_name(pack_name)).expect("a valid name");
         let existing = platform.and_then(|p| p.component(name.as_str()));
         let version = pack.pin.version().to_owned();
-        let pin = charter.pins.iter().find(|p| {
-            p.component.as_str() == pack_name
-                && inputs.today.as_deref().is_none_or(|today| {
-                    p.until.as_ref().is_none_or(|until| until.as_str() >= today)
-                })
-        });
+        let pin = pin_of(charter, pack_name, inputs);
         let (phase, steps): (Phase, Vec<&tenir_packs::model::Step>) = match existing {
             None => {
                 // A new install's Job may be tried again. An upgrade drops
@@ -330,6 +325,67 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         summary,
         blocked,
     }
+}
+
+/// The charter's pin of a pack's component that holds today.
+fn pin_of<'c>(charter: &'c Charter, pack: &str, inputs: &Inputs) -> Option<&'c Pin> {
+    charter.pins.iter().find(|p| {
+        p.component.as_str() == pack
+            && inputs
+                .today
+                .as_deref()
+                .is_none_or(|today| p.until.as_ref().is_none_or(|until| until.as_str() >= today))
+    })
+}
+
+/// The components that move with `pack` at its step that rolls pools, each as
+/// this release plans it. Agent Substrate's workers may not be newer than its
+/// node agent, nor its API server newer than a worker, so they move between
+/// the two, in Agent Substrate's own upgrade. An error when the charter pins
+/// one of them where it is.
+pub fn rolling_with(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    inputs: &Inputs,
+    pack: &str,
+) -> Result<Vec<Component>, String> {
+    let (Some(charter), Some(platform)) =
+        (record.charters.get(cluster), record.platforms.get(cluster))
+    else {
+        return Ok(Vec::new());
+    };
+    let planned = plan(record, cluster, packs, inputs).components;
+    let mut rolling = Vec::new();
+    for found in platform.components.iter().filter(|c| c.change.is_none()) {
+        let Some(its) = packs.get(found.pack.as_str()) else {
+            continue;
+        };
+        let version = its.pin.version();
+        if its.rolls_with.as_deref() != Some(pack) || found.version == version {
+            continue;
+        }
+        if let Some(pin) = pin_of(charter, its.name.as_str(), inputs)
+            && pin.version != version
+        {
+            return Err(format!(
+                "{} moves with {pack}, and the charter pins it at {}",
+                found.name, pin.version
+            ));
+        }
+        let planned = planned
+            .iter()
+            .find(|p| p.component.name == found.name && p.phase == Phase::Upgrade);
+        rolling.push(match planned {
+            Some(planned) => planned.component.clone(),
+            // No workload needs it any more: it moves as it is.
+            None => Component {
+                version: version.to_owned(),
+                ..found.clone()
+            },
+        });
+    }
+    Ok(rolling)
 }
 
 /// When the last workload that needs them is gone: the components that
