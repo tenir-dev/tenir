@@ -10,7 +10,7 @@ This page does by hand, one step after another, what `tenir onboard` does in the
 | --- | --- | --- |
 | A Kubernetes cluster | One you may install on, as a context of your kubeconfig, with about 6 CPUs and 8 GiB of memory free; any provider's, or kind, k3d or minikube on a laptop | Tenir and the platform it builds run there. |
 | A registry, and a file of credentials that push to it | A path, such as `ghcr.io/acme/agents`, that the cluster's nodes can read themselves: public images, GKE with Artifact Registry, or an image credential provider on each k3s node. The file is a Docker configuration whose `auths` hold the credentials, or one line `<user>:<token>`. | The cluster pulls every image it runs from it, and the keeper checks the images in it. Agent Substrate's `atelet` pulls the sandboxes' images through the node's own credentials or anonymously, never through a pull secret. |
-| A read-only file for the same registry | The same forms. Optional on a paid plan; on a free one, give it. | The gate reads the registry with it. Without it the push file serves, and the record's writers can read that. |
+| A read-only file for the same registry | The same forms. Optional on a paid plan; on a free one, give it. | The keeper reads the registry with it, and the gate's workflow pulls Tenir's own image with it, and nothing else. Without it the push file serves, and the record's writers can read that. |
 | An S3-compatible bucket, and a file of its keys | The file has two lines, `AWS_ACCESS_KEY_ID=...` and `AWS_SECRET_ACCESS_KEY=...` | Agent Substrate keeps its snapshots there |
 | A tool that builds a Dockerfile, such as Podman | Any recent release | Builds the sample agent. `tenir onboard` needs none: it makes the image itself. |
 | A Linux kernel on the cluster's nodes | 6.7 or newer, or 6.6.23 or newer in the 6.6 series | Agent Substrate's image cache needs overlayfs's `lowerdir+` option. `uname -r` on a node shows it; on a laptop, `docker run --rm alpine uname -r` does. |
@@ -323,7 +323,7 @@ To take Tenir off the cluster, see [Uninstalling](uninstalling.md). The cluster,
 
 What this page leaves out:
 
-- **Every kind of cluster.** This page was run on one kind node, on one architecture, with a local registry and Agent Substrate's own snapshot store. Its steps now name your registry and bucket, but they have not been run by hand on another cluster. `tenir onboard` has run on one node of GKE with a private registry; snapshots in an S3-compatible bucket and more than one node are not shown.
+- **Every kind of cluster.** This page was run on one kind node, on one architecture, with a local registry and Agent Substrate's own snapshot store. Its steps now name your registry and bucket, but they have not been run by hand on another cluster. `tenir onboard` has run on one node of GKE, with a private registry and an S3-compatible store in the cluster; more than one node is not shown.
 - **A model.** The keeper that this page installs is not started with `--engine-model-secret`, so it runs no engine: it drafts from what it measures and from the image's labels, and explains nothing in words of its own.
 - **Notifications.** The charter's `notify` sends decisions to webhooks; this page sets none.
 - **Reach and credentials.** The sample agent reaches nothing. A workload that calls a model or an API needs the charter's `reach` and `credentials`, and ops to approve them.
