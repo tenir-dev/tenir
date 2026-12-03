@@ -91,8 +91,12 @@ pub fn sentence(last: &Value) -> Sentence {
             field(last, "component")
         ),
         "declined" => format!(
-            "A change was closed without a merge: {}. Tenir will not open it again.",
-            field(last, "title")
+            "A change was closed without a merge: {}. {}",
+            field(last, "title"),
+            match field(last, "wayBack") {
+                "" => "Tenir will not open it again.",
+                back => back,
+            }
         ),
         "foreign" => format!(
             "The cluster runs something Tenir may not take over: {}, {}. Tenir has stopped.",
@@ -192,6 +196,12 @@ mod tests {
         assert_eq!(
             says(json!({ "status": "declined", "title": "Upgrade ax" })),
             "A change was closed without a merge: Upgrade ax. Tenir will not open it again."
+        );
+        assert_eq!(
+            says(
+                json!({ "status": "declined", "title": "Upgrade ax", "change": 7, "wayBack": "To let Tenir go on, reopen it." })
+            ),
+            "A change was closed without a merge: Upgrade ax. To let Tenir go on, reopen it."
         );
         assert_eq!(
             says(

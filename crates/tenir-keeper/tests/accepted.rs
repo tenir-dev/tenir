@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, Target};
-use tenir_githost::local::LocalHost;
+use tenir_githost::local::{GateFn, LocalHost};
 use tenir_githost::repo::{Identity, Workdir};
-use tenir_githost::{Brought, ChangeRef, Files, Gate, GitHost, NewChange};
+use tenir_githost::{Brought, ChangeRef, Files, Gate, GitHost, NewChange, Revision};
 use tenir_keeper::accepted::{Judge, cause};
 use tenir_keeper::{GitDir, Keeper, NoChecks, Status};
 use tenir_packs::Index;
@@ -158,6 +158,11 @@ fn patient() -> Setup {
 
 /// The record `name` and the Argo CD that `argo` makes of its first commit.
 fn over(name: &str, argo: impl Fn(&str) -> Argo) -> Setup {
+    with_gate(name, argo, Box::new(|_| Gate::Passed))
+}
+
+/// The same, with the check that `gate` is.
+fn with_gate(name: &str, argo: impl Fn(&str) -> Argo, gate: Box<GateFn>) -> Setup {
     let dir = TempDir::new().unwrap();
     let files = tree(&fixtures().join("records/trees").join(name));
     let host = LocalHost::create(
@@ -165,7 +170,7 @@ fn over(name: &str, argo: impl Fn(&str) -> Argo) -> Setup {
         &files,
         "tenir[bot]",
         identity("tenir[bot]"),
-        Box::new(|_| Gate::Passed),
+        gate,
     )
     .unwrap();
     let bare = host.repository().to_owned();
@@ -794,4 +799,213 @@ async fn a_registry_that_cannot_be_read_holds_the_commit_until_it_can() {
     setup.keeper.judge_again_after = Duration::ZERO;
     setup.keeper.tick().await;
     assert_eq!(setup.argo.applies("tenir-apps"), head(&setup.bare));
+}
+
+/// The same record, where each pull request of Tenir's waits for a person.
+fn waiting() -> Setup {
+    let mut setup = with_gate("lab", Argo::pinned_to, Box::new(|_| Gate::Pending));
+    setup.keeper.ask_again_for = Duration::ZERO;
+    setup
+}
+
+/// A commit the gate refuses, pushed to main, and the pull request of the
+/// decision about it, which waits for a person.
+async fn refused_and_asked(setup: &Setup) -> (String, ChangeRef) {
+    refused_as(setup, "Edit the installer's access").await
+}
+
+/// The same, with the commit's message.
+async fn refused_as(setup: &Setup, message: &str) -> (String, ChangeRef) {
+    let bad = push(&setup.bare, &case("hand-edited-generated"), message);
+    let status = setup.keeper.tick().await;
+    let Status::Opened { change, title } = &status else {
+        panic!("no decision opened: {status:?}");
+    };
+    assert!(title.contains(&bad[..12]), "{title}");
+    let open = setup.keeper.host.all_open_changes().await.unwrap();
+    let open = open
+        .into_iter()
+        .find(|c| c.change.number == *change)
+        .unwrap();
+    (bad, open.change)
+}
+
+async fn is_open(setup: &Setup, change: &ChangeRef) -> bool {
+    setup.keeper.host.change(change).await.unwrap().state == tenir_githost::State::Open
+}
+
+/// Whether Tenir said on `change` that it closes it.
+async fn withdrawn(setup: &Setup, change: &ChangeRef) -> bool {
+    setup
+        .keeper
+        .host
+        .comments(change)
+        .await
+        .unwrap()
+        .iter()
+        .any(|c| c.body.starts_with(tenir_keeper::branch::CLOSED_BY_TENIR))
+}
+
+/// Main is moved back past a refused commit while the decision about it is
+/// open: nothing is left to decide, so Tenir withdraws it and goes on. The
+/// same commit on main again is asked about again.
+#[tokio::test]
+async fn a_decision_about_a_commit_main_no_longer_holds_is_withdrawn() {
+    let setup = waiting();
+    let (bad, asked) = refused_and_asked(&setup).await;
+    let status = setup.keeper.tick().await;
+    assert!(refused(&status).is_some(), "{status:?}");
+    assert!(is_open(&setup, &asked).await, "main holds the commit");
+
+    let host = &setup.keeper.host;
+    host.move_main(&Revision(setup.first.clone())).unwrap();
+    let status = setup.keeper.tick().await;
+    assert!(!is_open(&setup, &asked).await);
+    assert!(withdrawn(&setup, &asked).await);
+    assert!(
+        refused(&status).is_none()
+            && !matches!(&status, Status::Waiting { change, .. } if *change == asked.number),
+        "{status:?}"
+    );
+
+    host.move_main(&Revision(bad.clone())).unwrap();
+    let status = setup.keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Opened { change, title } if *change != asked.number && title.contains(&bad[..12])),
+        "{status:?}"
+    );
+}
+
+/// Another commit is refused after main was moved back past the first: the
+/// first decision is withdrawn and the second opens.
+#[tokio::test]
+async fn the_decision_about_a_lost_commit_gives_way_to_the_next() {
+    let setup = waiting();
+    let (_, asked) = refused_and_asked(&setup).await;
+    setup
+        .keeper
+        .host
+        .move_main(&Revision(setup.first.clone()))
+        .unwrap();
+    let (_, next) = refused_as(&setup, "Edit it once more").await;
+    assert!(!is_open(&setup, &asked).await);
+    assert!(is_open(&setup, &next).await);
+}
+
+/// A refused commit that main holds keeps its decision: while main is
+/// refused, whatever was pushed to the decision's branch, and after a later
+/// commit put main right.
+#[tokio::test]
+async fn a_decision_about_a_commit_main_holds_stays() {
+    let setup = waiting();
+    let (_, asked) = refused_and_asked(&setup).await;
+    // A person rewrites the decision as if it were about another commit.
+    let status = setup.keeper.host.change(&asked).await.unwrap();
+    let path = status.paths[0].clone();
+    let (at_head, _) = Snapshot::from_git(&setup.bare, &status.head.0).unwrap();
+    let text = String::from_utf8(at_head.files[&path].clone()).unwrap();
+    let rewritten = text
+        .lines()
+        .map(|l| match l.starts_with("cause:") {
+            true => format!("cause: refused/{}", "0".repeat(40)),
+            false => l.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(rewritten.trim(), text.trim());
+    setup
+        .keeper
+        .host
+        .push_to_change_as(
+            &asked,
+            BTreeMap::from([(path, Some(rewritten.into_bytes()))]),
+            "mallory",
+        )
+        .unwrap();
+    let status = setup.keeper.tick().await;
+    assert!(refused(&status).is_some(), "{status:?}");
+    assert!(is_open(&setup, &asked).await);
+
+    let record = fixtures().join("records/trees/lab");
+    let back: Files = tree(&record)
+        .into_iter()
+        .filter(|(path, _)| case("hand-edited-generated").contains_key(path))
+        .collect();
+    assert!(!back.is_empty());
+    push(&setup.bare, &back, "Put it back");
+    let status = setup.keeper.tick().await;
+    assert!(refused(&status).is_none(), "main passes again: {status:?}");
+    assert!(is_open(&setup, &asked).await, "main still holds the commit");
+    assert!(!withdrawn(&setup, &asked).await);
+}
+
+/// While main holds a commit whose files do not read, a workload that the
+/// record does not show may well be there: nothing about it is withdrawn.
+#[tokio::test]
+async fn nothing_is_withdrawn_by_a_record_that_does_not_read() {
+    let setup = waiting();
+    let placement = setup
+        .keeper
+        .host
+        .open_change_as(
+            NewChange {
+                branch: format!("tenir/place/growth/release-notes-{}", "d".repeat(12)),
+                title: "Place growth/release-notes on lab".into(),
+                body: String::new(),
+                files: BTreeMap::from([("docs/a.md".to_owned(), Some(b"a\n".to_vec()))]),
+            },
+            "tenir[bot]",
+        )
+        .unwrap();
+    let path = "workloads/growth/release-notes/workload.yaml".to_owned();
+    assert!(tree(&fixtures().join("records/trees/lab")).contains_key(&path));
+    let broken = BTreeMap::from([(path, Some(b"kind: [\n".to_vec()))]);
+    push(&setup.bare, &broken, "Break the workload");
+    let status = setup.keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Opened { title, .. } if title.contains("did not pass the gate")),
+        "{status:?}"
+    );
+    assert!(is_open(&setup, &placement).await);
+    assert!(!withdrawn(&setup, &placement).await);
+}
+
+/// The way back from a closed decision is to reopen it: the status names
+/// it, and Tenir merges it once its check passes.
+#[tokio::test]
+async fn a_closed_decision_goes_on_once_it_is_reopened() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let passes = Arc::new(AtomicBool::new(false));
+    let gate: Box<GateFn> = {
+        let passes = passes.clone();
+        Box::new(move |_| {
+            if passes.load(Ordering::SeqCst) {
+                Gate::Passed
+            } else {
+                Gate::Pending
+            }
+        })
+    };
+    let mut setup = with_gate("lab", Argo::pinned_to, gate);
+    setup.keeper.ask_again_for = Duration::ZERO;
+    let (bad, asked) = refused_and_asked(&setup).await;
+    setup.keeper.host.close(&asked).unwrap();
+    let status = setup.keeper.tick().await;
+    assert!(refused(&status).is_some(), "not asked again: {status:?}");
+    let closed = setup.keeper.closed.lines();
+    assert!(
+        closed
+            .iter()
+            .any(|l| l.number == Some(asked.number) && l.way_back.contains("reopen it")),
+        "{closed:#?}"
+    );
+
+    setup.keeper.host.reopen(&asked).unwrap();
+    passes.store(true, Ordering::SeqCst);
+    let status = setup.keeper.tick().await;
+    assert!(
+        matches!(status, Status::Merged { change, .. } if change == asked.number),
+        "{status:?}"
+    );
+    assert!(decision_about(&setup.bare, &bad).is_some());
 }

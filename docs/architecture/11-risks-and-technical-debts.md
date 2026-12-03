@@ -23,7 +23,7 @@ This page lists what Tenir does not protect against and what it has not proven y
 | [Token spend is not capped, and images are not judged](../security-model.md#reach-secrets-and-the-network) | Nothing meters a run's tokens, and Tenir does not scan images or judge what an agent does inside its reach. | |
 | [A draft can be steered by its image](../security-model.md#drafts-and-the-model) | Within the team's own limits, what the person accepts is what runs. | |
 | [Ops act alone](../security-model.md#people-and-github) | Any one person in ops can change the charter and approve any change; whoever holds a person's GitHub sign-in acts as them; a secret committed to the record stays in its history. | |
-| [One waiting change stops the rest](../security-model.md#availability) | While one of Tenir's changes waits for its gate or an approval, nothing else is placed, proven or repaired. | [Work goes on while a change waits](../../ROADMAP.md#now-ready-for-a-real-cluster) |
+| [One waiting change stops the rest](../security-model.md#availability) | While one of Tenir's changes waits for its gate or an approval, nothing else is placed, proven or repaired. One that the record no longer leads to is withdrawn. | [Work goes on while a change waits](../../ROADMAP.md#now-ready-for-a-real-cluster) |
 | [A hold stops Tenir, not the work](../security-model.md#availability) | Scheduled runs go on while the charter is held. | |
 
 ## Not proven yet

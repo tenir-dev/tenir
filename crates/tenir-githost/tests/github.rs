@@ -1726,3 +1726,94 @@ async fn a_push_to_main_is_its_pusher_s() {
     assert!(found.approvals.is_empty());
     assert!(found.is_complete());
 }
+
+/// A pull request at `head`, opened when main was at `base`.
+fn made(base: &str) -> tenir_githost::ChangeStatus {
+    tenir_githost::ChangeStatus {
+        change: three(),
+        title: "Install AX".into(),
+        author: "tenir[bot]".into(),
+        state: State::Closed,
+        head: Revision("head".into()),
+        base: Revision(base.into()),
+        gate: Gate::Pending,
+        approvals: Vec::new(),
+        paths: Vec::new(),
+        merged_at: None,
+    }
+}
+
+/// GitHub's answer to one comparison.
+async fn compares(server: &MockServer, what: &str, status: u16, body: serde_json::Value) {
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/compare/{what}")))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+/// GitHub compares main with what it keeps of a pull request: main's head
+/// at its last push, and else the commit it was made on.
+#[tokio::test]
+async fn says_whether_main_holds_the_commit_a_change_was_made_on() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let Some(host) = github(&server, &dir).await else {
+        return;
+    };
+    // Main holds its base: one request.
+    compares(&server, "main...held", 200, json!({ "ahead_by": 0 })).await;
+    assert_eq!(host.made_on_main(&made("held")).await.unwrap(), Some(true));
+
+    // Main was moved back past its base, and still holds the commit it was
+    // made on.
+    compares(&server, "main...later", 200, json!({ "ahead_by": 2 })).await;
+    let made_on = |sha: &str| json!({ "ahead_by": 1, "merge_base_commit": { "sha": sha } });
+    compares(&server, "later...head", 200, made_on("held")).await;
+    assert_eq!(host.made_on_main(&made("later")).await.unwrap(), Some(true));
+
+    // Main holds neither.
+    compares(&server, "main...past", 200, json!({ "ahead_by": 3 })).await;
+    compares(&server, "past...head", 200, made_on("past")).await;
+    assert_eq!(host.made_on_main(&made("past")).await.unwrap(), Some(false));
+
+    // Main was replaced: the two have nothing in common.
+    let nothing = json!({ "message": "No common ancestor between main and other." });
+    compares(&server, "main...other", 404, nothing).await;
+    compares(&server, "other...head", 200, made_on("other")).await;
+    assert_eq!(
+        host.made_on_main(&made("other")).await.unwrap(),
+        Some(false)
+    );
+
+    // GitHub does not know the commit, names no base, or answers without
+    // the count: nothing is said.
+    assert_eq!(host.made_on_main(&made("")).await.unwrap(), None);
+    compares(
+        &server,
+        "main...lost",
+        404,
+        json!({ "message": "Not Found" }),
+    )
+    .await;
+    compares(
+        &server,
+        "lost...head",
+        404,
+        json!({ "message": "Not Found" }),
+    )
+    .await;
+    assert_eq!(host.made_on_main(&made("lost")).await.unwrap(), None);
+    compares(&server, "main...odd", 200, json!({})).await;
+    compares(&server, "odd...head", 200, made_on("odd")).await;
+    assert_eq!(host.made_on_main(&made("odd")).await.unwrap(), None);
+
+    // A refusal is an error, not an answer.
+    compares(
+        &server,
+        "main...refused",
+        403,
+        json!({ "message": "Resource not accessible" }),
+    )
+    .await;
+    assert!(host.made_on_main(&made("refused")).await.is_err());
+}

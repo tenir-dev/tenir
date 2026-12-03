@@ -92,6 +92,10 @@ impl GitHost for Locked {
         let _held = self.lock.lock().await;
         self.host.behind(head).await
     }
+    async fn made_on_main(&self, change: &ChangeStatus) -> Result<Option<bool>, Error> {
+        let _held = self.lock.lock().await;
+        self.host.made_on_main(change).await
+    }
     async fn change(&self, change: &ChangeRef) -> Result<ChangeStatus, Error> {
         let _held = self.lock.lock().await;
         self.host.change(change).await

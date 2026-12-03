@@ -175,6 +175,7 @@ fn a_cause_is_asked_once_and_both_forms_are_one_list() {
         state: State::Open,
         gate: Gate::Pending,
         head: tenir_githost::Revision("abc".into()),
+        base: tenir_githost::Revision::default(),
         paths: vec!["platform/lab/platform.yaml".into()],
         author: "tenir[bot]".into(),
         approvals: Vec::new(),

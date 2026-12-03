@@ -140,6 +140,7 @@ pub async fn run<H, S, G, C, L, F>(
         if let Some(synced) = keeper.last_ax_sync() {
             shared.record_ax(synced).await;
         }
+        shared.record_closed(keeper.closed.lines()).await;
         shared.record_declarations(&keeper.picked_up()).await;
         if let Some(views) = keeper.last_views() {
             shared.record_views(views).await;

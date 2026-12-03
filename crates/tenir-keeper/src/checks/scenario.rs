@@ -768,7 +768,8 @@ pub fn pending(record: &Snapshot, cluster: &Name, platform: &Platform) -> bool {
 /// Proves the first placed workload that has scenarios and no proof for its
 /// image, or moves its proof's change on; nothing when every one is proven.
 /// A proof that takes longer than the tick's wait goes on beside the ticks,
-/// in `proofs`.
+/// in `proofs`. A proof that a person closed is kept in `closed`.
+#[allow(clippy::too_many_arguments)]
 pub async fn prove<H: GitHost + Sync>(
     host: &H,
     scenarios: &Arc<dyn Scenarios>,
@@ -777,6 +778,7 @@ pub async fn prove<H: GitHost + Sync>(
     cluster: &Name,
     platform: &Platform,
     branch_prefix: &str,
+    closed: &crate::branch::Closed,
 ) -> Result<Option<Status>, Error> {
     let Some(charter) = record.charters.get(cluster) else {
         return Ok(None);
@@ -795,7 +797,7 @@ pub async fn prove<H: GitHost + Sync>(
             placed.workload.name,
             short(&placed.image)
         );
-        match crate::branch::branch(host, &branch).await? {
+        match closed.branch(host, &branch).await? {
             // A proof merged before that the record no longer holds, since
             // main was reset or the proof reverted, is made again: the
             // record, read above, is what says whether it is proven.

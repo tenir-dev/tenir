@@ -124,3 +124,66 @@ async fn an_opening_takes_what_a_stop_left_and_nothing_under_way_or_closed() {
         Branch::Open(host.change(&under_way).await.unwrap())
     );
 }
+
+/// Merges a change of `branch`, so that main moves on.
+async fn moved_on(host: &LocalHost, branch: &str) {
+    let opened = host.open_change(change(branch)).await.unwrap();
+    host.merge(&opened).await.unwrap();
+}
+
+/// What a person closed stays closed while main holds the commit it was
+/// made on, and frees its branch once main was moved back past it.
+#[tokio::test]
+async fn a_person_s_close_counts_for_the_history_it_was_made_in() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let first = host.head().await.unwrap();
+    moved_on(&host, "tenir/one").await;
+    let base = host.head().await.unwrap();
+    let closed = host.open_change(change("tenir/closed")).await.unwrap();
+    host.close(&closed).unwrap();
+    let stands = async || {
+        matches!(
+            branch(&host, "tenir/closed").await.unwrap(),
+            Branch::Closed(found) if found.change == closed
+        )
+    };
+    assert!(stands().await, "in the history it was made in");
+    moved_on(&host, "tenir/two").await;
+    assert!(stands().await, "main moved on");
+    host.move_main(&base).unwrap();
+    assert!(stands().await, "main was moved back to its very base");
+
+    host.move_main(&first).unwrap();
+    assert_eq!(branch(&host, "tenir/closed").await.unwrap(), Branch::Orphan);
+    let again = open(&host, change("tenir/closed")).await.unwrap();
+    assert_ne!(again.number, closed.number);
+    // That one, closed in this history, counts in it.
+    host.close(&again).unwrap();
+    assert!(matches!(
+        branch(&host, "tenir/closed").await.unwrap(),
+        Branch::Closed(found) if found.change == again
+    ));
+}
+
+/// A host that cannot say where a closed change was made says nothing
+/// against the person's close.
+#[tokio::test]
+async fn a_close_of_an_unknown_history_stands() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let first = host.head().await.unwrap();
+    moved_on(&host, "tenir/one").await;
+    let closed = host.open_change(change("tenir/closed")).await.unwrap();
+    host.close(&closed).unwrap();
+    host.move_main(&first).unwrap();
+    let file = dir.path().join(format!("pulls/{}.json", closed.number));
+    let mut pull: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    pull.as_object_mut().unwrap().remove("base").unwrap();
+    std::fs::write(&file, pull.to_string()).unwrap();
+    assert!(matches!(
+        branch(&host, "tenir/closed").await.unwrap(),
+        Branch::Closed(_)
+    ));
+}

@@ -1041,3 +1041,121 @@ async fn a_declined_build_is_not_opened_again_whole_or_step_by_step() {
             .all(|s| s.result == Some(StepResult::Declined))
     );
 }
+
+/// A first build fails its last step, and a person closes the pull request
+/// that undoes it. That stops the keeper, and the status says which pull
+/// request and how to go on. In the same history it goes on once it is
+/// reopened. Once main is moved back to before the build, the close counts
+/// no more: the build is done again from the start, its steps checked
+/// again, and undone again.
+#[tokio::test]
+async fn a_closed_undo_stops_the_build_in_its_own_history_alone() {
+    let dir = TempDir::new().unwrap();
+    // The undo, which brings a decision, waits for a person.
+    let undo_waits: Box<GateFn> = Box::new(|input| {
+        if input.paths.iter().any(|p| p.starts_with("decisions/")) {
+            Gate::Pending
+        } else {
+            Gate::Passed
+        }
+    });
+    let host =
+        LocalHost::create(dir.path(), &empty(), "tenir[bot]", identity(), undo_waits).unwrap();
+    let start = host.head().await.unwrap();
+    let (_, ops) = webhook().await;
+    let checks = Checks::failing("ax/server");
+    let keeper = keeper(host, Applies, &checks, &ops);
+    let undo = async || {
+        for _ in 0..20 {
+            if let Status::Waiting { change, title, .. } = keeper.tick().await {
+                assert!(title.ends_with("step failed its checks"), "{title}");
+                let open = keeper.host.all_open_changes().await.unwrap();
+                return open
+                    .into_iter()
+                    .find(|c| c.change.number == change)
+                    .unwrap()
+                    .change;
+            }
+        }
+        panic!("the undo never waits");
+    };
+    let first = undo().await;
+    let checked = || checks.checked.lock().unwrap()["tenir/keeper"];
+    let once = checked();
+    let stopped = async || {
+        let status = keeper.tick().await;
+        assert!(
+            matches!(&status, Status::Declined { change, way_back, .. } if *change == Some(first.number) && way_back.contains("reopen it")),
+            "{status:?}"
+        );
+    };
+    keeper.host.close(&first).unwrap();
+    stopped().await;
+    keeper.host.reopen(&first).unwrap();
+    let waiting = keeper.tick().await;
+    assert!(
+        matches!(waiting, Status::Waiting { change, .. } if change == first.number),
+        "{waiting:?}"
+    );
+    keeper.host.close(&first).unwrap();
+    stopped().await;
+    stopped().await;
+
+    keeper.host.move_main(&start).unwrap();
+    let again = undo().await;
+    assert_ne!(again.number, first.number);
+    assert_eq!(again.branch, first.branch);
+    assert_eq!(checked(), once * 2, "the steps are checked again");
+}
+
+/// The same for a build that ends well: its closed end goes on once it is
+/// reopened.
+#[tokio::test]
+async fn a_closed_end_of_a_build_goes_on_once_it_is_reopened() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = TempDir::new().unwrap();
+    let passes = Arc::new(AtomicBool::new(true));
+    let toggled: Box<GateFn> = {
+        let passes = passes.clone();
+        Box::new(move |_| {
+            if passes.load(Ordering::SeqCst) {
+                Gate::Passed
+            } else {
+                Gate::Pending
+            }
+        })
+    };
+    let host = LocalHost::create(dir.path(), &empty(), "tenir[bot]", identity(), toggled).unwrap();
+    let (_, ops) = webhook().await;
+    let keeper = keeper(host, Applies, Checks::default(), &ops);
+    let mut done = None;
+    for _ in 0..20 {
+        if let Status::Opened { change, title } = keeper.tick().await
+            && title.ends_with(": done")
+        {
+            done = Some(change);
+            break;
+        }
+    }
+    let number = done.expect("the build ends");
+    passes.store(false, Ordering::SeqCst);
+    let open = keeper.host.all_open_changes().await.unwrap();
+    let done = &open
+        .iter()
+        .find(|c| c.change.number == number)
+        .unwrap()
+        .change;
+    keeper.host.close(done).unwrap();
+    let declined = keeper.tick().await;
+    assert!(
+        matches!(declined, Status::Declined { change, .. } if change == Some(number)),
+        "{declined:?}"
+    );
+    keeper.host.reopen(done).unwrap();
+    passes.store(true, Ordering::SeqCst);
+    let merged = keeper.tick().await;
+    assert!(
+        matches!(merged, Status::Merged { change, .. } if change == number),
+        "{merged:?}"
+    );
+}

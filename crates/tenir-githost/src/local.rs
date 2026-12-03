@@ -64,6 +64,13 @@ struct Pull {
     /// only when it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verdict: Option<(Revision, Gate)>,
+    /// Its branch's head as it was last opened or pushed to: a closed pull
+    /// request keeps it when its branch is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<Revision>,
+    /// Main's head as the branch was last opened or pushed to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<Revision>,
     /// The heads at which the gate was asked to run again, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     gate_runs: Vec<Revision>,
@@ -206,6 +213,53 @@ impl LocalHost {
         self.save(&pull)
     }
 
+    /// Opens a closed pull request again, as a person does on GitHub: while
+    /// its branch is there as it was, and no other pull request is open
+    /// from it.
+    pub fn reopen(&self, change: &ChangeRef) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        let refuse = |why: &str| {
+            Err(Error::Host(format!(
+                "pull request #{} cannot be reopened: {why}",
+                change.number
+            )))
+        };
+        if pull.state != State::Closed {
+            return refuse("it is not closed");
+        }
+        if self.revision(&pull.branch).ok() != pull.head {
+            return refuse("its branch is gone, or is not as it was");
+        }
+        for number in self.numbers()? {
+            let other = self.load(number)?;
+            if other.branch == pull.branch && other.state == State::Open {
+                return refuse("another is open from its branch");
+            }
+        }
+        pull.state = State::Open;
+        self.run(&mut pull)?;
+        self.save(&pull)
+    }
+
+    /// Moves main to `revision`, as a person's force push does.
+    pub fn move_main(&self, revision: &Revision) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        run(
+            &self.bare,
+            &["update-ref", &format!("refs/heads/{MAIN}"), &revision.0],
+        )
+        .map(drop)
+    }
+
+    /// Keeps what the host knows of a push to a pull request's branch: its
+    /// head, and main's then.
+    fn pushed(&self, pull: &mut Pull) -> Result<(), Error> {
+        pull.head = Some(self.revision(&pull.branch)?);
+        pull.base = Some(self.revision(MAIN)?);
+        Ok(())
+    }
+
     /// Opens a pull request as `author`, as a person does on GitHub.
     pub fn open_change_as(&self, change: NewChange, author: &str) -> Result<ChangeRef, Error> {
         let _held = self.lock.lock().expect("the lock");
@@ -227,8 +281,11 @@ impl LocalHost {
             merged_at: None,
             merged_as: None,
             verdict: None,
+            head: None,
+            base: None,
             gate_runs: Vec::new(),
         };
+        self.pushed(&mut pull)?;
         self.run(&mut pull)?;
         self.save(&pull)?;
         Ok(ChangeRef {
@@ -260,6 +317,7 @@ impl LocalHost {
         }
         self.work.push(&pull.branch)?;
         pull.pushed_by(login);
+        self.pushed(&mut pull)?;
         self.run(&mut pull)?;
         self.save(&pull)
     }
@@ -307,7 +365,10 @@ impl LocalHost {
 
     fn seen(&self, pull: &Pull) -> Result<Seen, Error> {
         let base = self.revision(MAIN)?;
-        let head = self.revision(&pull.branch)?;
+        let head = match (self.revision(&pull.branch), &pull.head) {
+            (Err(_), Some(head)) if pull.state != State::Open => head.clone(),
+            (head, _) => head?,
+        };
         let diff = run(
             &self.bare,
             &["diff", "--name-only", &format!("{}...{}", base.0, head.0)],
@@ -374,6 +435,7 @@ impl LocalHost {
             author: seen.author,
             state: pull.state,
             head: seen.head,
+            base: pull.base.clone().unwrap_or_default(),
             gate,
             approvals: pull.approvals.clone(),
             paths: seen.paths,
@@ -419,6 +481,7 @@ impl GitHost for LocalHost {
         pull.body = change.body;
         pull.approvals.clear();
         pull.pushed_by(&self.actor);
+        self.pushed(&mut pull)?;
         self.run(&mut pull)?;
         self.save(&pull)
     }
@@ -430,6 +493,19 @@ impl GitHost for LocalHost {
             &["rev-list", "--count", &format!("{}..{MAIN}", head.0)],
         )?;
         Ok(missing.trim() != "0")
+    }
+
+    async fn made_on_main(&self, change: &ChangeStatus) -> Result<Option<bool>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        if change.base.0.is_empty() {
+            return Ok(None);
+        }
+        let made_on = run(&self.bare, &["merge-base", &change.base.0, &change.head.0])?;
+        let beyond = run(
+            &self.bare,
+            &["rev-list", "--count", made_on.trim(), &format!("^{MAIN}")],
+        )?;
+        Ok(Some(beyond.trim() == "0"))
     }
 
     async fn change(&self, change: &ChangeRef) -> Result<ChangeStatus, Error> {

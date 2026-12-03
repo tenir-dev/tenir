@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tenir_cluster::gitops::{GitOpsEngine, ObjectRef};
-use tenir_githost::{Gate, GitHost, Revision};
+use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
 use tenir_packs::Pack;
 use tenir_packs::model::Step;
 use tenir_packs::render::{ArgoCd, render, step_objects};
@@ -157,8 +157,12 @@ where
         // Ops declined the platform: it is not offered again, whole or step
         // by step, until another release's build.
         if execute::declined(record, &self.cluster, &stem) {
+            let title = format!("Build the platform on {}", self.cluster);
+            let line = self.recorded_decline(record, &stem, None, &title).await;
             return Ok(Some(Status::Declined {
-                title: format!("Build the platform on {}", self.cluster),
+                title,
+                change: line.number,
+                way_back: line.way_back,
             }));
         }
         // A failed build's decision holds the next one back, whole.
@@ -237,9 +241,9 @@ where
         let release = self_update::this_release(&self.packs);
         let id = execute::entry_id(record, &self.cluster, &stem(&self.cluster, &release));
         let branch = format!("{}{id}", self.branch_prefix);
-        if let Branch::Closed(found) = branch::branch(&self.host, &branch).await? {
+        if let Branch::Closed(found) = self.closed.branch(&self.host, &branch).await? {
             return self
-                .record_declined_build(record, platform, built, id, found.title)
+                .record_declined_build(record, platform, built, id, found)
                 .await;
         }
         // What the cluster runs already of a component the record does not
@@ -515,10 +519,11 @@ where
         platform: &Platform,
         built: &[Planned],
         id: Id,
-        title: String,
+        closed: ChangeStatus,
     ) -> Result<Status, Error> {
+        let (title, number) = (closed.title, closed.change.number);
         let branch = format!("{}{id}-declined", self.branch_prefix);
-        match branch::branch(&self.host, &branch).await? {
+        match self.closed.branch(&self.host, &branch).await? {
             Branch::Free | Branch::Orphan => {}
             Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
                 let revision = self.host.merge(&found.change).await?;
@@ -529,7 +534,7 @@ where
             }
             Branch::Open(found) if self.rebuilds(&found) => {}
             Branch::Open(found) => return Ok(self.waiting(found).await),
-            Branch::Merged(_) | Branch::Closed(_) => return Ok(Status::Declined { title }),
+            Branch::Merged(_) | Branch::Closed(_) => return Ok(Status::declined(title, number)),
         }
         let at = now();
         let mut entry = self.build_entry(record, built, at);
@@ -564,7 +569,7 @@ where
             files,
         };
         self.open_built(record, t, change).await?;
-        Ok(Status::Declined { title })
+        Ok(Status::declined(title, number))
     }
 
     /// Carries a build under way: its end or undo once their gate passes,
@@ -579,7 +584,7 @@ where
         let id = &build.entry;
         let prefix = &self.branch_prefix;
         for branch in [format!("{prefix}{id}-done"), format!("{prefix}{id}-undo")] {
-            match branch::branch(&self.host, &branch).await? {
+            match self.closed.branch(&self.host, &branch).await? {
                 Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
                     let revision = self.host.merge(&found.change).await?;
                     return Ok(Status::Merged {
@@ -590,7 +595,9 @@ where
                 // Built again below, on main's head.
                 Branch::Open(found) if self.rebuilds(&found) => {}
                 Branch::Open(found) => return Ok(self.waiting(found).await),
-                Branch::Closed(found) => return Ok(Status::Declined { title: found.title }),
+                Branch::Closed(found) => {
+                    return Ok(Status::declined(found.title, found.change.number));
+                }
                 Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
             }
         }

@@ -112,7 +112,10 @@ fn last(status: &Value) -> String {
         ),
         "held" => "held by ops".to_owned(),
         "standby" => format!("standing by while {} keeps the cluster", field("holder")),
-        "declined" => format!("declined: {}", field("title")),
+        "declined" => match status["change"].as_u64() {
+            Some(number) => format!("declined: #{number}, {}", field("title")),
+            None => format!("declined: {}", field("title")),
+        },
         "foreign" => format!(
             "stopped: {} is not Tenir's ({})",
             field("component"),
@@ -243,6 +246,23 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
                     let _ = writeln!(out, "    Until it is answered: {fallback}");
                 }
             }
+        }
+        out.push('\n');
+    }
+    let closed: Vec<tenir_keeper::branch::ClosedLine> =
+        serde_json::from_value(report["closed"].clone()).unwrap_or_default();
+    if !closed.is_empty() {
+        out.push_str("Closed without a merge\n");
+        for line in &closed {
+            match line.number {
+                Some(number) => {
+                    let _ = writeln!(out, "  #{number} {}", line.title);
+                }
+                None => {
+                    let _ = writeln!(out, "  {}", line.title);
+                }
+            }
+            let _ = writeln!(out, "    {}", line.way_back);
         }
         out.push('\n');
     }
@@ -428,6 +448,37 @@ mod tests {
             workload(&alone)
                 .unwrap()
                 .contains("  It has not run yet.\n")
+        );
+    }
+
+    /// A change a person closed is named, with the way back, on the first
+    /// line when it stops the keeper and in a list of its own.
+    #[test]
+    fn a_closed_pull_request_is_named_with_the_way_back() {
+        let status = tenir_keeper::Status::declined("Build the platform on lab: done".into(), 7);
+        let mut report = report(None);
+        report["last"] = serde_json::to_value(status).unwrap();
+        assert_eq!(report["last"]["change"], 7);
+        report["closed"] = json!([
+            { "number": 7, "title": "Build the platform on lab: done", "wayBack": tenir_keeper::branch::way_back(7) },
+            { "title": "ax v1: the server step", "wayBack": tenir_keeper::branch::way_back_from_record("changelog/lab/install-ax-v1.yaml", None) },
+        ]);
+        let out = platform(&report).unwrap();
+        let back = "#7 was closed without a merge. To let Tenir go on, reopen it. If GitHub cannot, because its branch was deleted, use \"Restore branch\" on the pull request first.";
+        assert!(
+            out.contains("declined: #7, Build the platform on lab: done; 3 ticks"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "Closed without a merge\n  #7 Build the platform on lab: done\n    {back}\n  ax v1: the server step\n    The record holds that decline, in changelog/lab/install-ax-v1.yaml. To let Tenir go on, remove that file from main in a pull request, then reopen the change's pull request."
+            )),
+            "{out}"
+        );
+        assert!(
+            !platform(&super::tests::report(None))
+                .unwrap()
+                .contains("Closed without")
         );
     }
 

@@ -514,7 +514,9 @@ where
             applied: applied.to_owned(),
             why: summary(why),
         };
-        let (record, _) = self.source.record(head).await?;
+        let (record, errors) = self.source.record(head).await?;
+        self.withdraw_leftovers(&record, errors.is_empty(), head)
+            .await?;
         let decide = format!("{}repair/decide-refused-", self.branch_prefix);
         let revert = format!("{}repair/refused-", self.branch_prefix);
         for open in self.open_now().await? {
@@ -541,7 +543,7 @@ where
                 .as_ref()
                 .is_some_and(|a| a.option.as_str() == "revert");
             let branch = format!("{revert}{}-revert", short(commit));
-            if reverts && branch::branch(&self.host, &branch).await?.is_free() {
+            if reverts && self.closed.branch(&self.host, &branch).await?.is_free() {
                 let repo = self.source.repository().await?;
                 let files = files_back(&repo, applied, &head.0)?;
                 let title = format!(

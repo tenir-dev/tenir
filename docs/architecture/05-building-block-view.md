@@ -79,7 +79,7 @@ The links between Tenir's own parts. Every link that leaves Tenir, to GitHub, th
 | --- | --- | --- |
 | 8080 | `/healthz` | 200 while ticks end, 503 with the reason when they stop |
 | 8080 | `/metrics` | Prometheus text format: the ticks so far, and the keeper's state |
-| 8080 | `/status` | The last tick, the platform's components and the workloads' states, through the secret filter |
+| 8080 | `/status` | The last tick, the platform's components, the workloads' states, and the pull requests of Tenir's that a person closed, each with the way back, through the secret filter |
 | 8080 | `/workloads`, `/workloads/<team>/<name>` | Workloads with their cards, states and decisions; one workload with its recent runs |
 | 8080 | `/platform`, `/decisions`, `/changelog`, `/changes` | The components and what the charter's pins hold back, open decisions, recent changelog entries, and every open pull request on the record with its gate |
 | 8080 | `/runs/<team>/<name>` | `GET` lists the recent runs; `POST` starts one, unless a run of the workload is already going. The Slack process or the console may say who asked, and the run's Job notes it as `tenir.dev/asked-by`. |
