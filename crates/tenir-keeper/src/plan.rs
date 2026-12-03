@@ -22,6 +22,9 @@ use tenir_record::platform::{Component, Parameter, Phase};
 use tenir_record::workload::{Completeness, WorkloadAllocation};
 use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
 
+/// The pack parameter that has a failed install Job tried again.
+const TRY_AGAIN: &str = "tryAgain";
+
 /// What the planner knows about the cluster and Tenir beyond the record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inputs {
@@ -225,7 +228,14 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
                 })
         });
         let (phase, steps): (Phase, Vec<&tenir_packs::model::Step>) = match existing {
-            None => (Phase::Install, pack.steps.install.iter().collect()),
+            None => {
+                // A new install's Job may be tried again. An upgrade drops
+                // this: the new API server's first start changes the database.
+                if pack.parameters.iter().any(|p| p.name == TRY_AGAIN) {
+                    parameters.insert(TRY_AGAIN.to_owned(), Parameter::Flag(true));
+                }
+                (Phase::Install, pack.steps.install.iter().collect())
+            }
             Some(found) if found.version == version && found.change.is_none() => continue,
             Some(found) if found.change.is_some() => continue,
             // The release that plans an upgrade is the one it moves to, so the

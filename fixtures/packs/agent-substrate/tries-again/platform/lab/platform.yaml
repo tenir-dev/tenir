@@ -1,0 +1,19 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.0
+    parameters:
+      snapshotEndpoint: https://fsn1.your-objectstorage.com
+      snapshotBucket: acme-ate-snapshots
+      snapshotRegion: fsn1
+      imageCredentialProviderConfig: /etc/kubelet/credential-providers.yaml
+      imageCredentialProviderBinDir: /usr/libexec/kubelet-plugins
+      routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
+      globalOwners: system:serviceaccount:ax-system:ax-server
+      tryAgain: true
+    reason: growth/release-notes runs as a task in a gVisor sandbox.
+    workloads: [growth/release-notes]

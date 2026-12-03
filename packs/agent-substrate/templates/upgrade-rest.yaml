@@ -8,7 +8,12 @@ metadata:
   name: agent-substrate-upgrade-rest
   namespace: tenir-install
 spec:
-  backoffLimit: 0
+  # Safe to run again: it applies the same manifests and waits for the same
+  # rollouts. Tried three times in all, inside 25 minutes, which the keeper
+  # waits for; the next try starts once the last has ended.
+  backoffLimit: 2
+  activeDeadlineSeconds: 1500
+  podReplacementPolicy: Failed
   template:
     metadata:
       annotations:
@@ -20,6 +25,7 @@ spec:
         - name: ate-setup
           image: {{ images.installer }}
           args: [--no-dev-env, deploy, ate-system, --config, /settings/substrate-install.yaml, --setup-csi=none]
+          terminationMessagePolicy: FallbackToLogsOnError
           volumeMounts:
             - { name: settings, mountPath: /settings, readOnly: true }
       volumes:

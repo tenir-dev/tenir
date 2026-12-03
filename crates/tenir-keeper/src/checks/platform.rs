@@ -41,8 +41,25 @@ pub struct Workload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobState {
     Complete,
-    Failed(String),
-    Running,
+    /// It ended failed and is not tried again.
+    Failed {
+        why: String,
+        /// How many tries failed.
+        tries: u32,
+        /// The end of the last failed try's log, when its pod's status holds it.
+        last: Option<String>,
+    },
+    /// It has not ended: a try runs, or the next one is yet to start.
+    Running {
+        /// How many tries have failed so far, of `tries` in all.
+        failed: u32,
+        tries: u32,
+        /// What its tries have, all together, from its start.
+        limit: Duration,
+        /// Whether that time is up.
+        late: bool,
+        last: Option<String>,
+    },
 }
 
 /// An object found in one of Tenir's namespaces.
@@ -131,6 +148,56 @@ fn record(
         result,
         at: now(),
         evidence: evidence.into(),
+    }
+}
+
+/// What a Job's state proves. A Job that has not ended is unknown while its
+/// tries have time left, so that the keeper waits for it, and failed after.
+fn job_record(name: String, namespace: &str, job: &str, state: &JobState) -> CheckRecord {
+    let job = format!("Job {namespace}/{job}");
+    let said = |last: &Option<String>| {
+        last.as_deref()
+            .map(|text| format!(". The last failed try said: `{text}`"))
+            .unwrap_or_default()
+    };
+    match state {
+        JobState::Complete => record(name, CheckResult::Passed, format!("{job} completed")),
+        JobState::Failed { why, tries, last } => record(
+            name,
+            CheckResult::Failed,
+            format!(
+                "{job} failed after {tries} {}: {why}{}",
+                if *tries == 1 { "try" } else { "tries" },
+                said(last)
+            ),
+        ),
+        JobState::Running {
+            failed,
+            tries,
+            limit,
+            late,
+            last,
+        } => {
+            let minutes = limit.as_secs() / 60;
+            let so_far = if *failed == 0 {
+                String::new()
+            } else {
+                format!(": {failed} of its {tries} tries failed{}", said(last))
+            };
+            if *late {
+                record(
+                    name,
+                    CheckResult::Failed,
+                    format!("{job} has not completed within {minutes}m of its start{so_far}"),
+                )
+            } else {
+                record(
+                    name,
+                    CheckResult::Unknown,
+                    format!("{job} has not completed, and has {minutes}m from its start{so_far}"),
+                )
+            }
+        }
     }
 }
 
@@ -241,17 +308,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 name: job,
             } => (
                 match self.probe.job(namespace, job).await {
-                    Ok(Some(JobState::Complete)) => {
-                        record(name, Passed, format!("Job {namespace}/{job} completed"))
-                    }
-                    Ok(Some(JobState::Failed(why))) => {
-                        record(name, Failed, format!("Job {namespace}/{job} failed: {why}"))
-                    }
-                    Ok(Some(JobState::Running)) => record(
-                        name,
-                        Failed,
-                        format!("Job {namespace}/{job} has not completed"),
-                    ),
+                    Ok(Some(state)) => job_record(name, namespace, job, &state),
                     Ok(None) => record(
                         name,
                         Failed,
@@ -600,6 +657,30 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
                     CheckResult::Failed,
                     format!("{id} is not one of the {} pack's checks", pack.name),
                 )),
+            }
+        }
+        out
+    }
+
+    async fn tried(
+        &self,
+        cluster: &Name,
+        component: &Component,
+        pack: &Pack,
+        step: &Step,
+    ) -> Vec<CheckRecord> {
+        let checks = render::checks(cluster, component, pack).unwrap_or_default();
+        let mut out = Vec::new();
+        for check in checks.iter().filter(|c| step.checks.contains(&c.id)) {
+            if let PlatformCheckKind::JobComplete { namespace, name } = &check.check
+                && let Ok(Some(state)) = self.probe.job(namespace, name).await
+                && match &state {
+                    JobState::Complete => false,
+                    JobState::Failed { .. } => true,
+                    JobState::Running { failed, .. } => *failed > 0,
+                }
+            {
+                out.push(job_record(check.id.to_string(), namespace, name, &state));
             }
         }
         out

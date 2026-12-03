@@ -23,6 +23,7 @@ use serde::de::DeserializeOwned;
 use tenir_ax::{Ax, AxApi, Task, TaskState};
 use tenir_cluster::Reader;
 use tenir_packs::model::WorkloadKind;
+use tenir_record::values::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::platform::{JobState, LiveObject, PoolState, Probe, Workload};
@@ -91,7 +92,101 @@ fn unique() -> String {
     format!("{:x}{:x}", nanos % 0xffff_ffff, std::process::id())
 }
 
+/// The time a Job without a limit of its own has, from its start.
+const JOB_WITHIN: Duration = crate::APPLY_WITHIN;
+
+/// What Kubernetes takes to end a Job whose own limit is up: its pods' end.
+const JOB_ENDS_WITHIN: Duration = Duration::from_secs(120);
+
+/// A Job's state as its status says it. It has ended failed only once
+/// Kubernetes says so, after its last try or at its limit, and never because
+/// a try failed.
+fn job_state(job: &Job, last: Option<String>, now: Timestamp) -> JobState {
+    let status = job.status.clone().unwrap_or_default();
+    if status.succeeded.unwrap_or(0) > 0 {
+        return JobState::Complete;
+    }
+    let failed = u32::try_from(status.failed.unwrap_or(0)).unwrap_or(0);
+    if let Some(c) = status
+        .conditions
+        .iter()
+        .flatten()
+        .find(|c| c.type_ == "Failed" && c.status == "True")
+    {
+        return JobState::Failed {
+            why: c
+                .message
+                .clone()
+                .or_else(|| c.reason.clone())
+                .unwrap_or_else(|| "no reason given".into()),
+            tries: failed,
+            last,
+        };
+    }
+    let spec = job.spec.as_ref();
+    let own = spec
+        .and_then(|s| s.active_deadline_seconds)
+        .and_then(|s| u64::try_from(s).ok())
+        .map(Duration::from_secs);
+    let limit = own.unwrap_or(JOB_WITHIN);
+    let wait = own.map_or(limit, |own| own + JOB_ENDS_WITHIN);
+    let started = status
+        .start_time
+        .as_ref()
+        .or(job.metadata.creation_timestamp.as_ref())
+        .and_then(|t| Timestamp::parse(&t.0.to_string()).ok());
+    JobState::Running {
+        failed,
+        tries: u32::try_from(spec.and_then(|s| s.backoff_limit).unwrap_or(6)).unwrap_or(0) + 1,
+        limit,
+        late: started.is_none_or(|at| crate::past(at, wait, now)),
+        last,
+    }
+}
+
+/// The last lines of a failed container's log, as its pod's status holds
+/// them, on one line: without secrets, and without what Markdown would read
+/// as anything but text.
+fn last_lines(message: &str) -> Option<String> {
+    let filtered = tenir_secrets::filter(message).text;
+    let lines: Vec<String> = filtered
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let text: String = lines[lines.len().saturating_sub(3)..]
+        .join(" / ")
+        .chars()
+        .map(|c| if c == '`' { '\'' } else { c })
+        .filter(|c| !c.is_control())
+        .collect();
+    let long = text.chars().count().saturating_sub(500);
+    let text: String = text.chars().skip(long).collect();
+    (!text.is_empty()).then_some(text)
+}
+
 impl KubeProbe {
+    /// The end of the log of the Job's last failed try, as its pod's status
+    /// holds it: the keeper reads pods, and no log of another namespace.
+    async fn last_words(&self, namespace: &str, job: &str) -> Option<String> {
+        let pods = self
+            .reader
+            .list_in::<Pod>(
+                namespace,
+                &ListParams::default().labels(&format!("batch.kubernetes.io/job-name={job}")),
+            )
+            .await
+            .ok()?;
+        pods.items
+            .iter()
+            .filter_map(|p| p.status.as_ref())
+            .flat_map(|s| s.container_statuses.iter().flatten())
+            .filter_map(|c| c.state.as_ref()?.terminated.as_ref())
+            .filter(|t| t.exit_code != 0)
+            .max_by_key(|t| t.finished_at.as_ref().map(|at| at.0))
+            .and_then(|t| last_lines(t.message.as_deref()?))
+    }
+
     async fn listed<K>(
         &self,
         namespace: &str,
@@ -256,24 +351,12 @@ impl Probe for KubeProbe {
         else {
             return Ok(None);
         };
-        let status = job.status.unwrap_or_default();
-        if status.succeeded.unwrap_or(0) > 0 {
-            return Ok(Some(JobState::Complete));
-        }
-        let failed = status
-            .conditions
-            .iter()
-            .flatten()
-            .find(|c| c.type_ == "Failed" && c.status == "True");
-        Ok(Some(match failed {
-            Some(c) => JobState::Failed(
-                c.message
-                    .clone()
-                    .or_else(|| c.reason.clone())
-                    .unwrap_or_else(|| "no reason given".into()),
-            ),
-            None => JobState::Running,
-        }))
+        let last = if job.status.as_ref().and_then(|s| s.failed).unwrap_or(0) > 0 {
+            self.last_words(namespace, name).await
+        } else {
+            None
+        };
+        Ok(Some(job_state(&job, last, crate::now())))
     }
 
     async fn canary(&self) -> Result<Result<String, String>, String> {
@@ -425,5 +508,91 @@ impl Probe for KubeProbe {
                 }
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const START: &str = "2026-12-03T10:00:00Z";
+
+    fn job(failed: u32, limit: Option<u32>, conditions: serde_json::Value) -> Job {
+        let mut spec = json!({ "backoffLimit": 2, "template": { "spec": { "containers": [] } } });
+        if let Some(limit) = limit {
+            spec["activeDeadlineSeconds"] = json!(limit);
+        }
+        serde_json::from_value(json!({
+            "metadata": { "name": "agent-substrate-install", "creationTimestamp": START },
+            "spec": spec,
+            "status": { "startTime": START, "failed": failed, "conditions": conditions },
+        }))
+        .unwrap()
+    }
+
+    fn at(minutes: i64) -> Timestamp {
+        let start = Timestamp::parse(START).unwrap().as_jiff();
+        Timestamp::from_jiff(start + jiff::SignedDuration::from_mins(minutes))
+    }
+
+    #[test]
+    fn a_job_that_failed_once_and_may_try_again_still_runs() {
+        assert_eq!(
+            job_state(&job(1, Some(1500), json!([])), None, at(6)),
+            JobState::Running {
+                failed: 1,
+                tries: 3,
+                limit: Duration::from_secs(1500),
+                late: false,
+                last: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_job_that_used_all_its_tries_failed() {
+        let ended = json!([{ "type": "Failed", "status": "True", "reason": "BackoffLimitExceeded",
+            "message": "Job has reached the specified backoff limit" }]);
+        assert_eq!(
+            job_state(&job(3, Some(1500), ended), Some("no".into()), at(17)),
+            JobState::Failed {
+                why: "Job has reached the specified backoff limit".into(),
+                tries: 3,
+                last: Some("no".into()),
+            }
+        );
+    }
+
+    /// At its own limit Kubernetes ends a Job, which takes a moment; a Job
+    /// without one has the time a step's objects have.
+    #[test]
+    fn a_job_that_hangs_past_its_limit_is_late() {
+        let late = |limit, minutes| match job_state(&job(0, limit, json!([])), None, at(minutes)) {
+            JobState::Running { late, .. } => late,
+            other => panic!("{other:?}"),
+        };
+        assert!(!late(Some(1500), 26));
+        assert!(late(Some(1500), 27));
+        assert!(!late(None, 29));
+        assert!(late(None, 30));
+    }
+
+    #[test]
+    fn a_try_s_last_words_are_its_last_lines_as_plain_text() {
+        assert_eq!(
+            last_lines("one\ntwo\n\n  three `x`\r\n\u{1b}Error:  rollout timed out\n").as_deref(),
+            Some("two / three 'x' / Error: rollout timed out")
+        );
+        assert_eq!(last_lines(" \n"), None);
+        assert_eq!(last_lines(&"x".repeat(2000)).unwrap().len(), 500);
+    }
+
+    #[test]
+    fn a_try_s_last_words_hold_no_secret() {
+        let key = format!("AKIA{}", "IOSFODNN7EXAMPLQ");
+        let said = last_lines(&format!("aws_access_key_id = {key}")).unwrap();
+        assert!(!said.contains(&key), "{said}");
     }
 }
