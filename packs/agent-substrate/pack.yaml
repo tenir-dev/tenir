@@ -9,7 +9,7 @@ pin:
 # worker pool's WorkerPool, is in the same sync as the Job that defines it.
 defines: [ate.dev/WorkerPool, ate.dev/SandboxConfig, ate.dev/CSIDriverConfig]
 images:
-  installer: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.0@sha256:c2077e5d0f58d86e3ead1a0b83ba179f8bbf99ab7fd29e38b9b9585edc7019ae
+  installer: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:97441aef02246247ad29244b0ad9fd554e08ec1691826437b1e8ea07f07c6949
   # What the installer runs, as Agent Substrate v1.0.0's manifests pin it.
   # The keeper's platform check compares the running workloads with these.
   apiServer: ghcr.io/agent-substrate/substrate/ateapi:v1.0.1@sha256:5d9f6da2e1446766a48908764891cc3c66cc6ff657279415c0d3839d5e9476ee
