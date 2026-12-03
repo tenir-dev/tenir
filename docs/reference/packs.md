@@ -395,11 +395,12 @@ checks:
 | `trustBundles: { signer }` | A signer publishes a trust bundle. |
 | `http: { namespace, service, port, path }` | A service answers 200 on a path. |
 | `jobComplete: { namespace, name }` | A Job has completed. It is unknown, and the keeper waits, while the Job's tries have time left: its `activeDeadlineSeconds` and two minutes for Kubernetes to end it, or 30 minutes from its start when it has no limit. It fails once Kubernetes says that the Job failed, or when that time is up, and says how many tries failed and what the last one said. |
+| `poolsRolled: { to }` | Every worker pool that [`rollsWith`](#rollswith) marks for the pack in `to`, such as `agent-substrate v1.0.1`, runs its new workers. Its template and its Deployment's name `to`, the Deployment has the pool's image and size, and Kubernetes has seen that template. All its workers are updated, ready and available, and no old one is left or still ending. It is unknown, and the keeper waits, for 2 hours from the last change of the pool or its Deployment. It fails after that, or once Kubernetes says that the roll passed its progress deadline. |
 | `canaryTask` | A canary task runs a command in a sandbox, through AX. |
 
 A check's text fields are filled in as templates are, so `namespace: "{{ params.namespace }}"` follows the parameter.
 
-Besides proving steps, the keeper runs every installed component's checks as part of its platform checks, except `jobComplete`, which proves a one-time step. A check whose answer could not be read is unknown, not failed.
+Besides proving steps, the keeper runs every installed component's checks as part of its platform checks, except `jobComplete` and `poolsRolled`, which prove a one-time step. A check whose answer could not be read is unknown, not failed.
 
 ### The installer's Jobs
 

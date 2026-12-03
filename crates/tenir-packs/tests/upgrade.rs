@@ -166,6 +166,36 @@ fn the_pools_roll_at_agent_substrate_s_worker_pools_step() {
     assert_eq!(rolled_for(&done), "agent-substrate v1.0.0");
 }
 
+/// The step's check asks for the mark that the renderer puts on the pool, and
+/// the mark is a template's: the pool's workers roll for it.
+#[test]
+fn the_worker_pools_step_checks_for_the_mark_on_the_pool() {
+    use tenir_packs::model::PlatformCheckKind;
+    let packs = Index::builtin().unwrap();
+    let pack = packs.get("agent-substrate").unwrap();
+    let rolling = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "worker-pools");
+    let lab = Name::new("lab").unwrap();
+    let component = rolling.platforms[&lab]
+        .component("agent-substrate")
+        .unwrap();
+    let step = pack
+        .steps
+        .upgrade
+        .iter()
+        .find(|s| s.id.as_str() == "worker-pools")
+        .unwrap();
+    let checks = tenir_packs::render::checks(&lab, component, pack).unwrap();
+    let found: Vec<&str> = checks
+        .iter()
+        .filter(|c| step.checks.contains(&c.id))
+        .map(|c| match &c.check {
+            PlatformCheckKind::PoolsRolled { to } => to.as_str(),
+            other => panic!("a pool that is ready may not have rolled: {other:?}"),
+        })
+        .collect();
+    assert_eq!(found, [rolled_for(&rolling)]);
+}
+
 #[test]
 fn an_upgrade_backs_the_database_up_at_its_backup_step() {
     const BACKUP: &str = "platform/lab/system/agent-substrate/upgrade-backup.yaml";

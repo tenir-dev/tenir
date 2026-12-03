@@ -271,6 +271,12 @@ pub enum PlatformCheckKind {
     },
     /// A Job has completed.
     JobComplete { namespace: String, name: String },
+    /// Every worker pool that Tenir rolls runs its new workers, and no old one.
+    PoolsRolled {
+        /// What each pool's template says it rolled for, as `rollsWith`
+        /// writes it: the pack and its release.
+        to: String,
+    },
     /// A canary task runs a command in a sandbox.
     CanaryTask,
 }

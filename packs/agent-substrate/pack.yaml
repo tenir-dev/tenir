@@ -211,7 +211,7 @@ checks:
       jobComplete: { namespace: tenir-install, name: agent-substrate-upgrade-certificates }
   - id: workers-rolled
     check:
-      ready: { kind: Deployment, namespace: tenir-workers, name: tenir-workers }
+      poolsRolled: { to: "agent-substrate {{ component.version }}" }
   - id: backup-done
     check:
       jobComplete: { namespace: ate-system, name: agent-substrate-upgrade-backup }

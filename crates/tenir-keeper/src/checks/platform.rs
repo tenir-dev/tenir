@@ -81,6 +81,22 @@ pub struct PoolState {
     pub unresolved: Vec<String>,
 }
 
+/// How far the workers behind a pool have moved to the pool's template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollState {
+    /// Every worker runs the template, and no old one is left.
+    Done { workers: i64 },
+    /// Kubernetes says that the roll failed.
+    Failed { why: String },
+    Rolling {
+        why: String,
+        /// What a roll has, from its start.
+        limit: Duration,
+        /// Whether that time is up.
+        late: bool,
+    },
+}
+
 /// What the checks look at. Each answer is an error when the cluster could
 /// not be asked, which makes the check unknown rather than failed.
 pub trait Probe {
@@ -119,6 +135,12 @@ pub trait Probe {
     ) -> impl Future<Output = Result<Vec<LiveObject>, String>> + Send;
     fn pools(&self, namespace: &str)
     -> impl Future<Output = Result<Vec<PoolState>, String>> + Send;
+    /// Each worker pool that Tenir rolls with a pack, as `namespace/name`,
+    /// and its roll. `to` is the pack and the release the pools roll to.
+    fn rolls(
+        &self,
+        to: &str,
+    ) -> impl Future<Output = Result<Vec<(String, RollState)>, String>> + Send;
 }
 
 pub struct PlatformChecks<P> {
@@ -199,6 +221,52 @@ fn job_record(name: String, namespace: &str, job: &str, state: &JobState) -> Che
             }
         }
     }
+}
+
+/// What the worker pools' rolls prove. A roll that has not ended is unknown
+/// while it has time left, so that the keeper waits for it, and failed after.
+fn rolls_record(name: String, to: &str, rolls: &[(String, RollState)]) -> CheckRecord {
+    let mut result = CheckResult::Passed;
+    let mut said = Vec::new();
+    for (pool, state) in rolls {
+        let (found, text) = match state {
+            RollState::Done { workers } => (
+                CheckResult::Passed,
+                format!(
+                    "{workers} of {workers} workers run the template for {to}, and no old one is left"
+                ),
+            ),
+            RollState::Failed { why } => (CheckResult::Failed, why.clone()),
+            RollState::Rolling { why, limit, late } => {
+                let minutes = limit.as_secs() / 60;
+                if *late {
+                    (
+                        CheckResult::Failed,
+                        format!("{why}, and the {minutes}m from the roll's start are up"),
+                    )
+                } else {
+                    (
+                        CheckResult::Unknown,
+                        format!("{why}, and the roll has {minutes}m from its start"),
+                    )
+                }
+            }
+        };
+        result = match (result, found) {
+            (CheckResult::Failed, _) | (_, CheckResult::Failed) => CheckResult::Failed,
+            (CheckResult::Passed, CheckResult::Passed) => CheckResult::Passed,
+            _ => CheckResult::Unknown,
+        };
+        said.push(format!("WorkerPool {pool}: {text}"));
+    }
+    if said.is_empty() {
+        return record(
+            name,
+            CheckResult::Failed,
+            format!("no worker pool's template names what it rolled for, so none rolled to {to}"),
+        );
+    }
+    record(name, result, said.join("; "))
 }
 
 fn digest(image: &str) -> Option<&str> {
@@ -318,6 +386,13 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 },
                 Vec::new(),
             ),
+            PlatformCheckKind::PoolsRolled { to } => (
+                match self.probe.rolls(to).await {
+                    Ok(rolls) => rolls_record(name, to, &rolls),
+                    Err(e) => record(name, Unknown, e),
+                },
+                Vec::new(),
+            ),
             PlatformCheckKind::CanaryTask => (
                 match self.probe.canary().await {
                     Ok(Ok(evidence)) => record(name, Passed, evidence),
@@ -330,8 +405,9 @@ impl<P: Probe + Sync> PlatformChecks<P> {
     }
 
     /// The platform row, for the cluster's platform as the record has it.
-    /// A component under change is proved by its steps instead, and a Job
-    /// proves only the step that ran it, so neither is looked at here.
+    /// A component under change is proved by its steps instead, and a Job or
+    /// a roll of the worker pools proves only the step that ran it, so none
+    /// of them is looked at here.
     pub async fn platform(
         &self,
         record_: &Snapshot,
@@ -374,7 +450,8 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             let mut foreign = Vec::new();
             for check in &checks {
                 match check.check {
-                    PlatformCheckKind::JobComplete { .. } => continue,
+                    PlatformCheckKind::JobComplete { .. }
+                    | PlatformCheckKind::PoolsRolled { .. } => continue,
                     PlatformCheckKind::CanaryTask => {
                         canary.get_or_insert_with(|| check.clone());
                         continue;

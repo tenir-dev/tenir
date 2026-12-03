@@ -13,7 +13,7 @@ use anyhow::bail;
 use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::local::LocalHost;
 use tenir_githost::{ChangeRef, Gate};
-use tenir_keeper::checks::platform::{JobState, LiveObject, PoolState, Probe, Workload};
+use tenir_keeper::checks::platform::{JobState, LiveObject, PoolState, Probe, RollState, Workload};
 use tenir_keeper::checks::probe::{Canary, KubeProbe};
 use tenir_keeper::execute::Checker;
 use tenir_keeper::{GitDir, Keeper, Status};
@@ -101,6 +101,9 @@ impl Probe for SuiteProbe<'_> {
     }
     async fn pools(&self, namespace: &str) -> Result<Vec<PoolState>, String> {
         self.kube.pools(namespace).await
+    }
+    async fn rolls(&self, to: &str) -> Result<Vec<(String, RollState)>, String> {
+        self.kube.rolls(to).await
     }
 }
 

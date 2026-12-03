@@ -132,7 +132,7 @@ The install's own Job, `agent-substrate-install`, deploys every part at once. Up
 | `certificates` | The certificates move, and the upgrade's settings join the record. Checks: the Job completed, and the trust bundles are there. |
 | `node-agent` | The node agent, `atelet`, moves. |
 | `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. The schedules resume when the move is done. |
-| `worker-pools` | The worker pool rolls onto the new release's worker image. |
+| `worker-pools` | The worker pools roll onto the new release's template, one worker or a tenth of them at a time. The step passes once every worker is new and available, and no old one is left or still ending. Until then the keeper waits. It fails when Kubernetes says that the roll made no progress in time, which is 80 minutes for a pool, or 2 hours after the roll's start. |
 | `backup` | On every move, a patch's too, as upstream's runbook asks: `pg_dump` of Agent Substrate's database, copied onto the volume `agent-substrate-backup` in `ate-system`. Tenir takes the backup, and does not restore from it by itself. The volume stays after the move, and Argo CD neither prunes it nor counts it out of sync; ops delete it. Each move adds one dump, `atepg-before-<version>.dump`, to that volume of 1 GiB and to the database's own volume; ops delete the old ones. |
 | `api-server` | The API server moves. |
 | `controller` | The controller moves. |
