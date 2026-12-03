@@ -39,6 +39,18 @@ pub trait Checker {
         step: &Step,
     ) -> impl Future<Output = Vec<CheckRecord>> + Send;
 
+    /// One look at the step's Jobs that have failed, or a try of which has:
+    /// how many tries they had, and what the last one said.
+    fn tried(
+        &self,
+        _cluster: &Name,
+        _component: &Component,
+        _pack: &Pack,
+        _step: &Step,
+    ) -> impl Future<Output = Vec<CheckRecord>> + Send {
+        async { Vec::new() }
+    }
+
     fn survey(
         &self,
         _cluster: &Name,

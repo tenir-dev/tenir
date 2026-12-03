@@ -619,3 +619,52 @@ fn an_upgrade_keeps_what_ops_set_and_nothing_fills() {
     );
     assert!(!parameters.contains_key("snapshotBucket"));
 }
+
+/// A new install's Job may be tried again. A platform installed without it
+/// is not planned anything, so its Job stays as it is, and an upgrade, in
+/// which the new API server's first start changes the database, drops it.
+#[test]
+fn only_a_new_install_is_tried_again() {
+    let packs = Index::builtin().unwrap();
+    let planned = |built| {
+        plan(
+            &with_platform(record(), built),
+            &lab(),
+            &packs,
+            &inputs(true),
+        )
+    };
+    let mut built: Vec<_> = planned(Vec::new())
+        .components
+        .iter()
+        .map(|c| c.component.clone())
+        .collect();
+    for component in &built {
+        let want = (component.name.as_str() == "agent-substrate").then_some(Parameter::Flag(true));
+        assert_eq!(
+            component.parameters.get("tryAgain"),
+            want.as_ref(),
+            "{}",
+            component.name
+        );
+    }
+    let mut older = built.clone();
+    for component in &mut older {
+        component.parameters.remove("tryAgain");
+    }
+    let again = planned(older);
+    assert!(again.is_empty(), "{:#?}", again.components);
+    let substrate = built
+        .iter_mut()
+        .find(|c| c.name.as_str() == "agent-substrate")
+        .unwrap();
+    substrate.version = "v0.9.3".into();
+    let upgrade = planned(built);
+    assert_eq!(upgrade.components[0].phase, Phase::Upgrade);
+    assert!(
+        !upgrade.components[0]
+            .component
+            .parameters
+            .contains_key("tryAgain")
+    );
+}

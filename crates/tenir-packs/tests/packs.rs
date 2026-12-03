@@ -109,6 +109,81 @@ fn agent_substrate_with_s3_snapshots() {
     insta::assert_snapshot!(tree.to_text());
 }
 
+/// A new install's Job is tried again. A platform that was installed without
+/// the parameter keeps its Job byte for byte, since a changed Job runs again.
+#[test]
+fn a_new_install_s_job_is_tried_again_and_an_older_one_s_stays() {
+    let path = "platform/lab/system/agent-substrate/install.yaml";
+    let job = |case: &str| objects(&rendered(case), path)[1].clone();
+    let new = job("agent-substrate/tries-again");
+    assert_eq!(new["spec"]["backoffLimit"], 2);
+    assert_eq!(new["spec"]["activeDeadlineSeconds"], 1500);
+    assert_eq!(new["spec"]["podReplacementPolicy"], "Failed");
+    let pod = &new["spec"]["template"]["spec"];
+    assert_eq!(pod["restartPolicy"], "Never");
+    assert_eq!(
+        pod["containers"][0]["terminationMessagePolicy"],
+        "FallbackToLogsOnError"
+    );
+    let older = job("agent-substrate/s3");
+    let mut as_before = new;
+    let spec = as_before["spec"].as_object_mut().unwrap();
+    spec.remove("activeDeadlineSeconds");
+    spec.remove("podReplacementPolicy");
+    spec["backoffLimit"] = 0.into();
+    spec["template"]["spec"]["containers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("terminationMessagePolicy");
+    assert_eq!(
+        older, as_before,
+        "nothing else differs, the settings' digest too"
+    );
+}
+
+/// The upgrade's Jobs that are safe to run again are tried again inside a
+/// limit. The others are not: the certificates share their sync with the
+/// install's Job, the node agent's wait is an hour of its own, the API
+/// server's first start changes the database, the backup is of the database
+/// before that, and the uninstall deletes.
+#[test]
+fn only_the_jobs_that_are_safe_to_run_again_are_tried_again() {
+    let packs = Index::builtin().unwrap();
+    let template = |name: &str| {
+        packs
+            .file("agent-substrate", &format!("templates/{name}.yaml"))
+            .unwrap()
+    };
+    for name in [
+        "upgrade-controller",
+        "upgrade-network",
+        "upgrade-sandbox-config",
+        "upgrade-rest",
+    ] {
+        let text = template(name);
+        for line in [
+            "  backoffLimit: 2\n",
+            "  activeDeadlineSeconds: 1500\n",
+            "  podReplacementPolicy: Failed\n",
+            "      restartPolicy: Never\n",
+            "          terminationMessagePolicy: FallbackToLogsOnError\n",
+        ] {
+            assert!(text.contains(line), "{name}: {line}");
+        }
+    }
+    for name in [
+        "upgrade-certificates",
+        "upgrade-node-agent",
+        "upgrade-backup",
+        "upgrade-api-server",
+        "uninstall",
+    ] {
+        let text = template(name);
+        assert!(text.contains("  backoffLimit: 0\n"), "{name}");
+        assert!(!text.contains("activeDeadlineSeconds"), "{name}");
+    }
+}
+
 #[test]
 fn without_a_bucket_nothing_names_a_store() {
     let tree = rendered("agent-substrate/without-a-bucket");

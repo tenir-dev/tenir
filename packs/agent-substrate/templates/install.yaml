@@ -64,7 +64,16 @@ metadata:
   name: agent-substrate-install
   namespace: tenir-install
 spec:
+{%- if params.tryAgain %}
+  # Tried three times in all, inside 25 minutes, which the keeper waits for.
+  # Each try applies the same manifests again and keeps the keys and
+  # passwords an earlier one made; the next starts once the last has ended.
+  backoffLimit: 2
+  activeDeadlineSeconds: 1500
+  podReplacementPolicy: Failed
+{%- else %}
   backoffLimit: 0
+{%- endif %}
   template:
     metadata:
       annotations:
@@ -76,6 +85,11 @@ spec:
         - name: ate-setup
           image: {{ images.installer }}
           args: [--no-dev-env, deploy, ate-system, --config, /settings/substrate-install.yaml]
+{%- if params.tryAgain %}
+          # The end of a failed try's log goes into the pod's status, which
+          # the keeper reads with the rights it has.
+          terminationMessagePolicy: FallbackToLogsOnError
+{%- endif %}
           volumeMounts:
             - { name: settings, mountPath: /settings, readOnly: true }
       volumes:
