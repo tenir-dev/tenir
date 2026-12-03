@@ -367,6 +367,7 @@ fn observations(observed: &Observed) -> Observations {
                 .iter()
                 .map(|c| StorageClass {
                     name: c.name.clone(),
+                    provisioner: c.provisioner.clone(),
                     default: c.default,
                 })
                 .collect()

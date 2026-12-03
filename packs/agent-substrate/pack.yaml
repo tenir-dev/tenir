@@ -48,8 +48,9 @@ requires:
     check:
       kernel: { min: "6.7", backports: ["6.6.23"] }
   - id: default-storage-class
-    source: "Agent Substrate v1.0.0, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a ReadWriteOnce volume without a storage class"
+    source: "Agent Substrate v1.0.0, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a 500Gi ReadWriteOnce volume without a storage class"
     check: defaultStorageClass
+    claims: 500Gi
   - id: room
     source: "Tenir, docs/reference/upstream.md, Resources on one kind node"
     check:

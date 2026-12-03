@@ -11,7 +11,7 @@ These commands rebuild the platform that this repository describes on an empty c
 - The feature gate `ClusterTrustBundleProjection` is on. (trust-bundle-projection: Agent Substrate v1.0.0, hack/create-kind-cluster.sh: the feature gates it turns on)
 - Every node is amd64 or arm64, all the same. (node-architecture: Agent Substrate v1.0.0: release images for linux/amd64 and linux/arm64. Tenir runs on one node architecture for now)
 - Every node runs Linux 6.7.0 or later, or 6.6.23. (kernel: Agent Substrate v1.0.0, internal/imagecache/README.md: minimum supported kernel Linux 6.7, or 6.6.23, for overlayfs's lowerdir+ option)
-- A storage class is marked as the default. (default-storage-class: Agent Substrate v1.0.0, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a ReadWriteOnce volume without a storage class)
+- A storage class is marked as the default, and a volume of 500Gi can be made from it: on a cloud, its disk quota must allow it. (default-storage-class: Agent Substrate v1.0.0, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a 500Gi ReadWriteOnce volume without a storage class)
 - The nodes have 1810m of CPU and 2626Mi of memory to spare. (room: Tenir, docs/reference/upstream.md, Resources on one kind node)
 - The installer has somewhere to keep snapshots. (snapshot-storage: Agent Substrate v1.0.0, docs/guides/operator-install.md, Settings: storage.*. Tenir, docs/reference/upstream.md, Snapshot storage)
 - The workers can pull from the charter's registry. (registry: AX 28c414720e32, docs/installation.md, Prerequisites: a registry the cluster can pull from. Tenir, docs/reference/upstream.md, Private images on kind)

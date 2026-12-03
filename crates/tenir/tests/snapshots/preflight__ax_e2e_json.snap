@@ -42,8 +42,8 @@ expression: report
     {
       "id": "default-storage-class",
       "pack": "agent-substrate",
-      "reason": "standard is the default StorageClass",
-      "source": "Agent Substrate v1.0.0, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a ReadWriteOnce volume without a storage class",
+      "reason": "standard is the default StorageClass. A volume of 500Gi will be claimed from standard (provisioner rancher.io/local-path): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, make a StorageClass of a cheaper kind the default, or ask for a higher quota",
+      "source": "Agent Substrate v1.0.0, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a 500Gi ReadWriteOnce volume without a storage class",
       "status": "met"
     },
     {
@@ -63,7 +63,7 @@ expression: report
     {
       "id": "default-storage-class",
       "pack": "ax",
-      "reason": "standard is the default StorageClass",
+      "reason": "standard is the default StorageClass. A volume of 10Gi will be claimed from standard (provisioner rancher.io/local-path): on a cloud, its disk quota must allow 10Gi, or the volume is never made and the install fails. If it does not, make a StorageClass of a cheaper kind the default, or ask for a higher quota",
       "source": "AX [pinned commit], docs/installation.md, Prerequisites: a default StorageClass for PostgreSQL's 10 GiB ReadWriteOnce volume",
       "status": "met"
     },

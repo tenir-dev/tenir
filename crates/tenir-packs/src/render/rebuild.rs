@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 
 use tenir_record::charter::Charter;
 use tenir_record::platform::{Component, Parameter, Phase, Platform};
+use tenir_record::values::Quantity;
 use tenir_record::{Name, RecordPath};
 
 use super::RenderError;
@@ -62,7 +63,7 @@ pub(super) fn rebuild(
                 let _ = writeln!(
                     needed,
                     "- {} ({}: {})",
-                    describe(&requirement.check),
+                    describe(&requirement.check, requirement.claims.as_ref()),
                     requirement.id,
                     requirement.source
                 );
@@ -272,7 +273,7 @@ fn wait(check: &PlatformCheckKind) -> Option<String> {
 }
 
 /// A requirement in a sentence.
-fn describe(check: &Check) -> String {
+fn describe(check: &Check, claims: Option<&Quantity>) -> String {
     match check {
         Check::Kubernetes { min, max } => format!("Kubernetes {min} to {max}."),
         Check::ApiResources { group, resources } => format!(
@@ -317,7 +318,13 @@ fn describe(check: &Check) -> String {
             "Every node's kernel counts memory pressure (PSI): `/proc/pressure/memory` exists."
                 .into()
         }
-        Check::DefaultStorageClass => "A storage class is marked as the default.".into(),
+        Check::DefaultStorageClass => match claims {
+            Some(size) => format!(
+                "A storage class is marked as the default, and a volume of {} can be made from it: on a cloud, its disk quota must allow it.",
+                size.as_str()
+            ),
+            None => "A storage class is marked as the default.".into(),
+        },
         Check::Room { cpu, memory } => format!(
             "The nodes have {} of CPU and {} of memory to spare.",
             cpu.as_str(),
