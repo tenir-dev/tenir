@@ -463,7 +463,7 @@ async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
                 );
             }
             anyhow::bail!(
-                "the gate's workflow run {url} ended {} without posting tenir/verify on pull request {number}: its log says why. The pull request stays open, and a run again of tenir onboard tries the gate again",
+                "the gate's workflow run {url} ended {} without posting tenir/verify on pull request {number}: its log says why. The pull request stays open; run tenir onboard again to try the gate again",
                 run["conclusion"].as_str().unwrap_or("without a conclusion")
             );
         }
