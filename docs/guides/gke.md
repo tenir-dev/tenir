@@ -272,7 +272,7 @@ tofu apply -var project=<project> -var region=<region> -var zone=<zone>
 
 ### A default StorageClass the disk quota allows
 
-Agent Substrate's database claims a 500 GiB volume from the cluster's default StorageClass, and AX's claims 10 GiB. If the region's disk quota does not allow 500 GiB of that kind of disk, the volume is never made and the install fails.
+Agent Substrate's database claims a 500 GiB volume from the cluster's default StorageClass, a size Tenir cannot change yet ([#186](https://github.com/tenir-dev/tenir/issues/186)), and AX's claims 10 GiB. If the region's disk quota does not allow 500 GiB of that kind of disk, the volume is never made and the install fails.
 
 In the test, the region's SSD quota was 250 GB, so the test made a StorageClass of `pd-standard` disks the default, and took the default mark off GKE's own `standard-rwo`. `pd-standard` disks are slower and are not counted against the SSD quota. To use SSD disks instead, ask Google for a higher quota.
 
@@ -304,14 +304,14 @@ met      agent-substrate/default-storage-class: tenir-default is the default Sto
 
 Agent Substrate saves sandbox snapshots in an S3-compatible bucket. Tenir needs its endpoint, its name, its region and a file of its keys.
 
-**Google Cloud Storage does not work today.** Its S3 interface refuses Agent Substrate's uploads with `403 SignatureDoesNotMatch`. The cause is Agent Substrate's object-store plugin: its signature covers the `Accept-Encoding` header, and Google does not accept that. It is not something Tenir can change.
+**Google Cloud Storage does not work today.** Its S3 interface refuses Agent Substrate's uploads with `403 SignatureDoesNotMatch`. The cause is Agent Substrate's object-store plugin: its signature covers the `Accept-Encoding` header, and Google does not accept that. It is not something Tenir can change ([#184](https://github.com/tenir-dev/tenir/issues/184)).
 
 So use one of these:
 
 - **A bucket of another provider** that speaks S3, such as AWS S3, Cloudflare R2 or Hetzner Object Storage. None has been tested with Tenir yet.
 - **A store you run in the cluster**, such as RustFS or MinIO. This is what the test did: RustFS 1.0.7 in its own namespace, over plain HTTP, at `http://<service>.<namespace>.svc.cluster.local:9000`. Agent Substrate wrote its snapshots there and deleted them when the tasks ended. The test's store had no volume, so it kept nothing across a restart. That is fine for a test, and not for keeping snapshots.
 
-`tenir preflight` checks the bucket from your machine, not from the cluster. It sends one signed `HEAD` request and tries no upload. A store that only the cluster can reach fails this check. The test got past it with a port-forward to the store and a proxy on the machine. A bucket that both your machine and the cluster can reach avoids this.
+`tenir preflight` checks the bucket from your machine, not from the cluster. It sends one signed `HEAD` request and tries no upload. A store that only the cluster can reach fails this check ([#185](https://github.com/tenir-dev/tenir/issues/185)). The test got past it with a port-forward to the store and a proxy on the machine. A bucket that both your machine and the cluster can reach avoids this.
 
 ## 3. Write the files Tenir reads
 
@@ -424,7 +424,7 @@ tenir copy-images --to <region>-docker.pkg.dev/<project>/<repository> \
   --registry-config registry-push.json --from-layouts tenir-images
 ```
 
-Nothing else checks that the images are there. `tenir copy-images` copies Tenir's own image first, and the keeper finds the new release by that image's tag. So the keeper may open its first pull request while the copy goes on. **Approve nothing until the copy has ended.** In the test it ended like this, after 131 seconds:
+Nothing else checks that the images are there ([#182](https://github.com/tenir-dev/tenir/issues/182)). `tenir copy-images` copies Tenir's own image first, and the keeper finds the new release by that image's tag. So the keeper may open its first pull request while the copy goes on. **Approve nothing until the copy has ended.** In the test it ended like this, after 131 seconds:
 
 ```text
 21 images: 11 copied, 10 there already, 0 failed.
@@ -463,13 +463,13 @@ Workloads
 
 0.7.900 was a test build of Tenir, never released. While the runs are paused, from the `pause` step to the end, `tenir run` is refused with `409 Conflict`. This is by design. In the test, a run asked for 40 seconds after the end ran.
 
-If a step fails, answering `retry` does not run its failed Job again. Delete the Job first, as [known limits](upgrading.md#known-limits) says.
+If a step fails, answering `retry` does not run its failed Job again ([#181](https://github.com/tenir-dev/tenir/issues/181)). Delete the Job first, as [known limits](upgrading.md#known-limits) says.
 
 ## 6. What is not proven on GKE
 
 - More than one node.
 - An upgrade that changes the database, as a minor release would. The tested upgrade was a patch release, so the schema stayed the same.
-- An undo or a restore. No step failed in the tested upgrade.
+- An undo or a restore. No step failed in the tested upgrade ([#193](https://github.com/tenir-dev/tenir/issues/193)).
 - A bucket of a real provider, over TLS. The tested store ran in the cluster over plain HTTP.
 - Google Cloud Storage for snapshots. It refuses them today, as step 2 says.
 - A Kubernetes other than GKE, on Google or anywhere else, apart from kind.

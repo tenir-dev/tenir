@@ -27,7 +27,7 @@ The keeper knows only the pins of the release it runs, and moves a component onl
 
 ## Before an upgrade: copy the images
 
-The cluster pulls every image from your registry, by digest. The keeper copies no image, and nothing checks that the new release's images are in the registry before the upgrade starts. So copy them first, with the new release's `tenir`:
+The cluster pulls every image from your registry, by digest. The keeper copies no image, and nothing checks that the new release's images are in the registry before the upgrade starts ([#182](https://github.com/tenir-dev/tenir/issues/182)). So copy them first, with the new release's `tenir`:
 
 ```bash
 tenir copy-images --to <registry> --registry-config <push file>
@@ -124,7 +124,7 @@ Until ops answer, Tenir makes no further change to that component, and installs 
 tenir decide upgrade-ax-28c414720e32-prove-check leave
 ```
 
-`retry` does not run a Job that failed again: delete the Job first, as [known limits](#known-limits) says.
+For a step that runs a Job, `retry` does not run the failed Job again unless ops delete it first ([#181](https://github.com/tenir-dev/tenir/issues/181)). [Known limits](#known-limits) shows how.
 
 When the change was undone, `leave` keeps the component where it is: Tenir does not plan the move to that version again, and a later release that pins another version plans a new move. Tenir's own move is the exception: once the decision is answered, either way, the keeper tries the move again. To stop it, [pin `tenir`](#pin-a-component).
 
@@ -145,7 +145,7 @@ Everything AX stores for Tenir can be made again from the record, so every step 
 | `switch` | The workloads move to their new images, and the schedules resume. |
 | `clean` | What the old commit left is removed. |
 
-The AX pack takes no backup of its database. What it holds can be made again from the record, and a revert puts the old image back on the same volume. That suits a newer image of the same major version of PostgreSQL. A new major version does not read the data of the one before, so a release must not move AX's database to one until the pack has a step for it.
+The AX pack takes no backup of its database ([#183](https://github.com/tenir-dev/tenir/issues/183)). What it holds can be made again from the record, and a revert puts the old image back on the same volume. That suits a newer image of the same major version of PostgreSQL. A new major version does not read the data of the one before, so a release must not move AX's database to one until the pack has a step for it.
 
 AX's server and its runner have to come from the same commit, so an AX upgrade cannot be tried beside the running one on the same cluster. The workloads' proof comes after the server has moved, and a failed proof rolls the whole upgrade back.
 
@@ -339,15 +339,15 @@ The whole upgrade took 40 minutes, from the start of the copy to the last merge.
 
 ## Known limits
 
-- **`retry` does not run a failed Job again.** When a step fails, answering `retry` does not run its failed Job again. Delete the Job first, then answer. The upgrade's Jobs are in `tenir-install`, except the backup's, which is in `ate-system`:
+- **`retry` does not run a failed Job again.** When a step fails, answering `retry` does not run its failed Job again ([#181](https://github.com/tenir-dev/tenir/issues/181)). Delete the Job first, then answer. The upgrade's Jobs are in `tenir-install`, except the backup's, which is in `ate-system`:
 
   ```bash
   kubectl -n tenir-install delete job agent-substrate-upgrade-<step>
   tenir decide upgrade-agent-substrate-v1-0-1-<step>-check retry
   ```
 
-- **Nothing checks that the images are there.** Run `tenir copy-images` before the upgrade, and approve nothing until it ends. See [before an upgrade](#before-an-upgrade-copy-the-images).
-- **AX's upgrade takes no backup of AX's database.** See [AX](#ax).
+- **Nothing checks that the images are there** ([#182](https://github.com/tenir-dev/tenir/issues/182)). Run `tenir copy-images` before the upgrade, and approve nothing until it ends. See [before an upgrade](#before-an-upgrade-copy-the-images).
+- **AX's upgrade takes no backup of AX's database** ([#183](https://github.com/tenir-dev/tenir/issues/183)). See [AX](#ax).
 - **Runs pause.** From the `pause` step until the move is done, a run that someone asks for is refused with `409 Conflict`. This is by design.
 
 ## How Tenir tests upgrades
