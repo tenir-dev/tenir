@@ -547,6 +547,8 @@ impl Release<'_> {
                 .as_ref()
                 .filter(|_| !prepared.read_is_push)
                 .map(|dir| dir.join("config.json")),
+            registry: &registry,
+            registry_credentials: prepared.push_source(&registry),
             say: self.env.say,
         };
         // The gate may then not pull a private copy of Tenir's image: told
@@ -557,6 +559,11 @@ impl Release<'_> {
         match super::gate::make(&github, &inputs, &mut state.gate).await {
             Ok(note) => Ok(Outcome::Done(Some(note))),
             Err(e) => {
+                // The registry lost Tenir's image since the step `images`:
+                // a run again copies it before the gate is tried again.
+                if e.downcast_ref::<super::gate::ImageMissing>().is_some() {
+                    state.undo(StepId::Images);
+                }
                 self.env.store.save(state)?;
                 Err(e)
             }
@@ -941,6 +948,53 @@ mod tests {
             let state = store.load("tenir").expect("load").expect("state");
             assert!(all.iter().all(|id| state.is_done(*id)));
             assert!(plan_for(&state).steps.is_empty());
+        }
+    }
+
+    /// A release before this one tried the gate before the images. A state
+    /// it saved after the gate goes on with the images, and one it saved
+    /// when the gate stopped copies the images before the gate is tried
+    /// again.
+    #[tokio::test]
+    async fn a_state_saved_in_the_order_before_goes_on() {
+        let before_images: Vec<StepId> = StepId::ALL
+            .into_iter()
+            .take_while(|id| *id != StepId::Images)
+            .collect();
+        for gate_done in [true, false] {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let store = Store::at(dir.path());
+            let mut state = State::new("tenir");
+            for id in &before_images {
+                state.mark_done(*id, None);
+            }
+            if gate_done {
+                state.mark_done(StepId::Gate, None);
+            }
+            store.save(&state).expect("save");
+            let mut state = store.load("tenir").expect("load").expect("state");
+            let plan = plan_for(&state);
+            let mut going_on = Recording {
+                ran: Vec::new(),
+                die_at: None,
+            };
+            let end = run(&plan, &store, &mut state, &mut going_on, &mut |_| {})
+                .await
+                .expect("run");
+            assert_eq!(end, End::Kept);
+            let mut after = vec![StepId::Images];
+            if !gate_done {
+                after.push(StepId::Gate);
+            }
+            after.extend([
+                StepId::Install,
+                StepId::Context,
+                StepId::Sample,
+                StepId::Build,
+                StepId::Placement,
+                StepId::Kept,
+            ]);
+            assert_eq!(going_on.ran, after, "the gate done: {gate_done}");
         }
     }
 

@@ -41,6 +41,28 @@ pub const KEY_SECRET: &str = "TENIR_VERIFY_PRIVATE_KEY";
 /// The record's variable that names the repository of Tenir's image to the
 /// gate's workflow.
 const IMAGE_VARIABLE: &str = "TENIR_IMAGE_REPOSITORY";
+/// The step of the gate's workflow that pulls Tenir's image.
+const IMAGE_STEP: &str = "The Tenir image";
+
+/// The gate's workflow could not pull Tenir's image, which the person's
+/// registry does not hold: the step `images` copies it again.
+#[derive(Debug)]
+pub struct ImageMissing {
+    pub image: String,
+    pub run: String,
+}
+
+impl std::fmt::Display for ImageMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Tenir's image {} is not in your registry yet, so the gate's workflow run {} could not pull it and posted no tenir/verify. Run tenir onboard again: it copies the image first, then tries the gate again",
+            self.image, self.run
+        )
+    }
+}
+
+impl std::error::Error for ImageMissing {}
 
 /// What the step made, kept in the state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +161,10 @@ pub struct Inputs<'a> {
     /// the workflow to pull Tenir's own image; `None` when the person gave
     /// no read file.
     pub registry_read: Option<std::path::PathBuf>,
+    /// The person's registry, and what it is read with, asked whether it
+    /// holds Tenir's image when the gate's workflow could not pull it.
+    pub registry: &'a str,
+    pub registry_credentials: tenir_oci::registry::CredentialSource,
     pub say: &'a dyn Fn(&str),
 }
 
@@ -389,12 +415,30 @@ async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
             &[200],
         )
         .await?;
-    let (number, sha, opened) = match open.as_array().and_then(|pulls| pulls.first()) {
-        Some(pull) => (
+    let left = open.as_array().and_then(|pulls| pulls.first()).map(|pull| {
+        (
             pull["number"].as_u64().unwrap_or_default(),
             pull["head"]["sha"].as_str().unwrap_or_default().to_owned(),
             pull["created_at"].as_str().unwrap_or_default().to_owned(),
-        ),
+        )
+    });
+    let (number, sha, opened) = match left {
+        // A run before left it open once its gate run ended without the
+        // check, such as before Tenir's image was in the registry: a new
+        // pull request runs the gate again.
+        Some((number, sha, opened))
+            if completed_check(github, repository, &sha).await?.is_none()
+                && ended_without_check(github, repository, &opened)
+                    .await?
+                    .is_some() =>
+        {
+            (inputs.say)(&format!(
+                "The gate's run on pull request {number} ended without its check: closing it, and trying the gate again with a new one."
+            ));
+            close(github, repository, number).await?;
+            open_pull(github, inputs).await?
+        }
+        Some(left) => left,
         None => open_pull(github, inputs).await?,
     };
     (inputs.say)(&format!(
@@ -402,47 +446,24 @@ async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
     ));
     let deadline = tokio::time::Instant::now() + CHECK_LIMIT;
     let found = loop {
-        let runs = github
-            .expect(
-                Method::GET,
-                &format!("/repos/{repository}/commits/{sha}/check-runs?check_name=tenir/verify"),
-                None,
-                &[200],
-            )
-            .await?;
-        let done = runs["check_runs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|r| r["status"].as_str() == Some("completed"))
-            .cloned();
-        if let Some(run) = done {
+        if let Some(run) = completed_check(github, repository, &sha).await? {
             break run;
         }
         // A run of the gate's workflow that ended without posting the check
         // says why in its log, so the wait ends there.
-        let workflows = github
-            .expect(
-                Method::GET,
-                &format!("/repos/{repository}/actions/runs?event=pull_request_target&per_page=20"),
-                None,
-                &[200],
-            )
-            .await?;
-        let ended = workflows["workflow_runs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|r| {
-                r["path"].as_str() == Some(WORKFLOW)
-                    && r["created_at"].as_str().unwrap_or_default() >= opened.as_str()
-                    && r["status"].as_str() == Some("completed")
-                    && r["conclusion"].as_str() != Some("success")
-            });
-        if let Some(run) = ended {
+        if let Some(run) = ended_without_check(github, repository, &opened).await? {
+            let url = run["html_url"].as_str().unwrap_or_default().to_owned();
+            if image_not_pulled(github, repository, &run).await {
+                let image = format!("{}:{}", inputs.image_repository, env!("CARGO_PKG_VERSION"));
+                if image_missing(inputs, &image).await {
+                    return Err(ImageMissing { image, run: url }.into());
+                }
+                anyhow::bail!(
+                    "the gate's workflow run {url} could not pull Tenir's image {image}, so it posted no tenir/verify on pull request {number}: its log says why. When the image is in a private registry, the gate pulls it with the read-only credentials of --registry-read-auth"
+                );
+            }
             anyhow::bail!(
-                "the gate's workflow run {} ended {} without posting tenir/verify on pull request {number}: its log says why. The pull request stays open, and tenir onboard checks it again",
-                run["html_url"].as_str().unwrap_or_default(),
+                "the gate's workflow run {url} ended {} without posting tenir/verify on pull request {number}: its log says why. The pull request stays open, and a run again of tenir onboard tries the gate again",
                 run["conclusion"].as_str().unwrap_or("without a conclusion")
             );
         }
@@ -454,14 +475,7 @@ async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     };
-    github
-        .expect(
-            Method::PATCH,
-            &format!("/repos/{repository}/pulls/{number}"),
-            Some(&json!({ "state": "closed" })),
-            &[200],
-        )
-        .await?;
+    close(github, repository, number).await?;
     github
         .expect(
             Method::DELETE,
@@ -487,6 +501,117 @@ async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
         );
     }
     Ok(number)
+}
+
+/// The check `tenir/verify` on the commit `sha`, once completed.
+async fn completed_check(
+    github: &GitHub,
+    repository: &str,
+    sha: &str,
+) -> anyhow::Result<Option<Value>> {
+    let runs = github
+        .expect(
+            Method::GET,
+            &format!("/repos/{repository}/commits/{sha}/check-runs?check_name=tenir/verify"),
+            None,
+            &[200],
+        )
+        .await?;
+    Ok(runs["check_runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["status"].as_str() == Some("completed"))
+        .cloned())
+}
+
+/// A run of the gate's workflow on a pull request, since `opened`, that
+/// ended without success: it posted no check.
+async fn ended_without_check(
+    github: &GitHub,
+    repository: &str,
+    opened: &str,
+) -> anyhow::Result<Option<Value>> {
+    let workflows = github
+        .expect(
+            Method::GET,
+            &format!("/repos/{repository}/actions/runs?event=pull_request_target&per_page=20"),
+            None,
+            &[200],
+        )
+        .await?;
+    Ok(workflows["workflow_runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| {
+            r["path"].as_str() == Some(WORKFLOW)
+                && r["created_at"].as_str().unwrap_or_default() >= opened
+                && r["status"].as_str() == Some("completed")
+                && r["conclusion"].as_str() != Some("success")
+        })
+        .cloned())
+}
+
+/// Whether the run's step that pulls Tenir's image failed, as the run's
+/// jobs say; not when GitHub does not say.
+async fn image_not_pulled(github: &GitHub, repository: &str, run: &Value) -> bool {
+    let Some(id) = run["id"].as_u64() else {
+        return false;
+    };
+    let Ok(jobs) = github
+        .get(&format!("/repos/{repository}/actions/runs/{id}/jobs"))
+        .await
+    else {
+        return false;
+    };
+    jobs.status == 200
+        && jobs.body["jobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|job| job["steps"].as_array().into_iter().flatten())
+            .any(|step| {
+                step["name"].as_str() == Some(IMAGE_STEP)
+                    && step["conclusion"].as_str() == Some("failure")
+            })
+}
+
+/// Whether the person's registry says it lacks `image`, read with the
+/// credentials the images are copied with; not for an image elsewhere.
+async fn image_missing(inputs: &Inputs<'_>, image: &str) -> bool {
+    let registry = inputs.registry.trim_end_matches('/');
+    if !image.starts_with(&format!("{registry}/")) {
+        return false;
+    }
+    let probe = tenir_oci::registry::Probe {
+        repository: registry.to_owned(),
+        image: Some(image.to_owned()),
+        push: false,
+        credentials: inputs.registry_credentials.clone(),
+    };
+    match tenir_oci::registry::probe(&probe).await {
+        Ok(report) => {
+            matches!(
+                report.pull.as_ref().unwrap_or(&report.anonymous_pull),
+                tenir_oci::registry::Access::Missing
+            )
+        }
+        Err(_) => false,
+    }
+}
+
+/// The test pull request, closed.
+async fn close(github: &GitHub, repository: &str, number: u64) -> anyhow::Result<()> {
+    github
+        .expect(
+            Method::PATCH,
+            &format!("/repos/{repository}/pulls/{number}"),
+            Some(&json!({ "state": "closed" })),
+            &[200],
+        )
+        .await?;
+    Ok(())
 }
 
 /// The branch from the default branch's head, a line added to the README,
