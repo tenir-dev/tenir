@@ -31,6 +31,6 @@ authority:
   allocation: ask
   team: ask
 pins:
-  - { component: agent-substrate, version: v1.0.0, reason: hold during the audit }
+  - { component: agent-substrate, version: v1.0.1, reason: hold during the audit }
 notify:
   ops: tenir-notify-ops

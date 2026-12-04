@@ -590,7 +590,7 @@ async fn a_workload_is_proven_while_a_decision_holds_the_platform_back() {
     let platform = platform.replacen(
         reason,
         &format!(
-            "{reason}    change: {{ phase: remove, step: pool, entry: remove-tenir-workers-v1-0-0, from: {} }}\n",
+            "{reason}    change: {{ phase: remove, step: pool, entry: remove-tenir-workers-v1-0-1, from: {} }}\n",
             "a".repeat(40)
         ),
         1,
@@ -599,7 +599,7 @@ async fn a_workload_is_proven_while_a_decision_holds_the_platform_back() {
     files.insert(
         "decisions/20261121t080000-remove-tenir-workers-pool.yaml".into(),
         Some(
-            "kind: Decision\nversion: v1alpha1\ncluster: lab\nowner: ops\ncause: check/tenir-workers/v1.0.0/pool\nquestion: The pool step of tenir-workers v1.0.0 failed its checks.\noptions:\n  - { id: retry, summary: Try the step again., cost: None. }\n  - { id: leave, summary: Keep it for now., cost: It goes on taking the cluster's resources. }\nfallback: tenir-workers stays as it is.\nopenedAt: 2026-11-21T08:00:00Z\n"
+            "kind: Decision\nversion: v1alpha1\ncluster: lab\nowner: ops\ncause: check/tenir-workers/v1.0.1/pool\nquestion: The pool step of tenir-workers v1.0.1 failed its checks.\noptions:\n  - { id: retry, summary: Try the step again., cost: None. }\n  - { id: leave, summary: Keep it for now., cost: It goes on taking the cluster's resources. }\nfallback: tenir-workers stays as it is.\nopenedAt: 2026-11-21T08:00:00Z\n"
                 .as_bytes()
                 .to_vec(),
         ),

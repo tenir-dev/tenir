@@ -24,7 +24,7 @@ Changes on their way
 Build the sandbox platform platform-install · for growth/release-notes · after its step namespaces, which passed
 Components
 | Name | Version | Why
-| agent-substrate | v1.0.0 | Tasks run in gVisor sandboxes on Agent Substrate.
+| agent-substrate | v1.0.1 | Tasks run in gVisor sandboxes on Agent Substrate.
 | ax | 28c414720e32 | Tasks are AX tasks.
 pinned at 28c414720e32 until 2026-12-31
 changing: upgrade to c6299c34b8fc, at its step server

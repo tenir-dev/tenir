@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tenir starts on a cluster where upstream's installer has
-//! already installed Agent Substrate v1.0.0, which no record knows. The
+//! already installed Agent Substrate v1.0.1, which no record knows. The
 //! record holds the cluster empty, so the first build takes it over like
 //! the other components, with what the survey found as the first evidence
 //! of its first step, builds AX next to it, and ends in a passing canary.
@@ -12,10 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, ensure};
 use k8s_openapi::api::apps::v1::Deployment;
 use tenir_keeper::checks::platform::Probe;
-use tenir_keeper::plan::plan;
-use tenir_packs::render::{ArgoCd, render};
 use tenir_record::changelog::Outcome;
-use tenir_record::platform::Platform;
 
 use super::common::{self, lab};
 use crate::cluster::Cluster;
@@ -24,32 +21,7 @@ use crate::keeper::drive;
 /// Agent Substrate as upstream's installer leaves it: the pack's installer
 /// Job, applied by hand, outside any record.
 async fn install_substrate_by_hand(cluster: &Cluster) -> anyhow::Result<()> {
-    let files = common::build_files()?;
-    let sources = files
-        .iter()
-        .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
-        .collect();
-    let (mut record, _) = tenir_record::Snapshot::from_files(sources);
-    let packs = common::packs()?;
-    let planned = plan(&record, &lab(), &packs, &common::inputs()?);
-    let substrate = planned
-        .components
-        .iter()
-        .find(|p| p.component.name.as_str() == "agent-substrate")
-        .context("Agent Substrate in the plan")?;
-    record.platforms.insert(
-        lab(),
-        Platform {
-            kind: tenir_record::platform::PlatformKind::Platform,
-            version: tenir_record::Version::V1alpha1,
-            cluster: lab(),
-            release: env!("CARGO_PKG_VERSION").into(),
-            build: None,
-            components: vec![substrate.component.clone()],
-            workloads: Vec::new(),
-        },
-    );
-    let tree = render(&record, &lab(), &packs, &ArgoCd).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let tree = common::substrate_alone()?;
     let dir = tempfile::TempDir::new()?;
     for name in ["installer-access.yaml", "install.yaml"] {
         let key = format!("platform/lab/system/agent-substrate/{name}");

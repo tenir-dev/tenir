@@ -6,7 +6,7 @@ lab: Tenir [version], idle at 3f9c2e1; 412 ticks, the last at 2026-11-21T07:00:3
 
 Components
   NAME             VERSION               WHY
-  agent-substrate  v1.0.0                growth/release-notes needs a sandbox platform
+  agent-substrate  v1.0.1                growth/release-notes needs a sandbox platform
   ax               sha256:c6299c34b8fc…  growth/release-notes runs as AX tasks (pinned at sha256:c6299c34b8fc until 2026-12-31)
   worker-pool      0.3.0                 growth/release-notes needs workers (changing: upgrade to 0.4.0, at its step resize (upgrade-worker-pool-0-4-0))
 

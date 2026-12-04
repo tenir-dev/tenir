@@ -897,7 +897,7 @@ case_nodes() {
   make_cluster --registry registry.test/agents --registry-auth "${c}/where/registry-auth.json"
   check "it ends with 0" status_is 0
   check "kind is given the mounts and the kubelet's two flags" diff - "${c}/kind.yaml" <<EOF
-# The cluster that Agent Substrate v1.0.0's hack/create-kind-cluster.sh
+# The cluster that Agent Substrate v1.0.1's hack/create-kind-cluster.sh
 # makes, with its defaults: one node, IPv4, and no /dev/kvm.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4

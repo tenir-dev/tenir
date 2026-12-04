@@ -1,0 +1,278 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# The pack of Agent Substrate as it pinned v1.0.0, for the upgrade scenario and
+# the tests: the platform is built with it and then moved to the current one.
+# Its templates are the current pack's, so only the pins differ, and what the
+# texts cite.
+kind: Pack
+name: agent-substrate
+pin:
+  release: v1.0.0
+# The installer's Job defines these kinds (manifests/ate-install/generated/ in
+# Agent Substrate v1.0.0). On an empty cluster an object of one, such as the
+# worker pool's WorkerPool, is in the same sync as the Job that defines it.
+defines: [ate.dev/WorkerPool, ate.dev/SandboxConfig, ate.dev/CSIDriverConfig]
+images:
+  installer: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.0@sha256:c2077e5d0f58d86e3ead1a0b83ba179f8bbf99ab7fd29e38b9b9585edc7019ae
+  # What the installer runs, as Agent Substrate v1.0.0's manifests pin it.
+  # The keeper's platform check compares the running workloads with these.
+  apiServer: ghcr.io/agent-substrate/substrate/ateapi:v1.0.0@sha256:2f1ee444b126b6e3620045b61d2a87507fb0f889da0249656c474ab59dc2beaf
+  controller: ghcr.io/agent-substrate/substrate/atecontroller:v1.0.0@sha256:44b3a127048e1da8c15dff35f65defe73f4e54ebb985bc020aa9bb0e6eb029b2
+  idpServer: ghcr.io/agent-substrate/substrate/ate-idp-server:v1.0.0@sha256:9553c0e60a8ad8bbb1c54c59e59cf0d33a338bf4f883b6f806610dc407f49f7c
+  atenet: ghcr.io/agent-substrate/substrate/atenet:v1.0.0@sha256:04f7d93dc3fb3deda688137077226c12ce2da41cd4753adff708e3737dc59e20
+  envoyDataplane: ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.0@sha256:fc8e4c3ee9060a01153e4d4af571f3db294e60d536422e8a8c2996fa4a72bf8b
+  credentialProvider: ghcr.io/agent-substrate/substrate/kubernetes-secrets:v1.0.0@sha256:21d494e2461d920bb03a66a0cdf574835c7d2e019b7941acef675ecff5702344
+  atelet: ghcr.io/agent-substrate/substrate/atelet:v1.0.0@sha256:79abc69f982392adbcbc3332cd8191cf74ac3cd1f4a43c44e9c8a3ce16488b6e
+  objectStorePlugin: ghcr.io/agent-substrate/substrate/objectstore-plugin:v1.0.0@sha256:485cf92b31fed761c53f478d17ed69bf552a2cd8e8cf3b24b98a3e06789ee274
+  database: postgres:18-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15
+  # What the backup step runs: pg_dump inside the database's pod, and the copy
+  # of the dump onto its own volume.
+  kubectl: registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf
+requires:
+  - id: kubernetes-version
+    source: "Agent Substrate v1.0.0, README.md, Supported Kubernetes Releases: the latest stable release and the previous minor"
+    check:
+      kubernetes: { min: "1.36", max: "1.37" }
+  - id: certificate-apis
+    source: "Agent Substrate v1.0.0, hack/create-kind-cluster.sh: the pod certificate controller depends on ClusterTrustBundle and PodCertificateRequest, not on by default as of Kubernetes 1.36"
+    check:
+      apiResources:
+        group: certificates.k8s.io
+        resources: [clustertrustbundles, podcertificaterequests]
+  - id: trust-bundle-projection
+    source: "Agent Substrate v1.0.0, hack/create-kind-cluster.sh: the feature gates it turns on"
+    check:
+      featureGates: [ClusterTrustBundleProjection]
+  - id: node-architecture
+    source: "Agent Substrate v1.0.0: release images for linux/amd64 and linux/arm64. Tenir runs on one node architecture for now"
+    check:
+      nodeArchitecture: [amd64, arm64]
+  - id: kernel
+    source: "Agent Substrate v1.0.0, internal/imagecache/README.md: minimum supported kernel Linux 6.7, or 6.6.23, for overlayfs's lowerdir+ option"
+    check:
+      kernel: { min: "6.7", backports: ["6.6.23"] }
+  - id: default-storage-class
+    source: "Agent Substrate v1.0.0, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a 500Gi ReadWriteOnce volume without a storage class"
+    check: defaultStorageClass
+    claims: 500Gi
+  - id: room
+    source: "Tenir, docs/reference/upstream.md, Resources on one kind node"
+    check:
+      room: { cpu: 1810m, memory: 2626Mi }
+  - id: snapshot-storage
+    source: "Agent Substrate v1.0.0, docs/guides/operator-install.md, Settings: storage.*. Tenir, docs/reference/upstream.md, Snapshot storage"
+    check: snapshotStorage
+# The installer's account, agent-substrate-installer in tenir-install, is
+# cluster-admin, because the installer creates CRDs, cluster roles and their
+# bindings, namespaces and trust bundles (`docs/reference/upstream.md`). Only
+# this pack's Jobs run as it, and only the GitOps engine writes to
+# tenir-install. It is also the install's only bootstrap owner, so that it
+# writes the access policies; AX's server is a global owner through the
+# global policy, where it can be revoked, as upstream's guide advises.
+parameters:
+  - name: namespace
+    default: ate-system
+    change: { class: platform-upgrade, undo: restore }
+  # The S3-compatible bucket where both object-store sidecars keep snapshots,
+  # from the charter's snapshotStorage; its keys are the Secret
+  # ate-snapshot-store-keys that `tenir install --snapshot-keys` writes.
+  - name: snapshotEndpoint
+    from: charter.snapshotStorage
+    default: ""
+    change: { class: platform-upgrade, undo: restore }
+  - name: snapshotBucket
+    from: charter.snapshotStorage
+    default: ""
+    change: { class: platform-upgrade, undo: restore }
+  - name: snapshotRegion
+    from: charter.snapshotStorage
+    default: ""
+    change: { class: platform-upgrade, undo: restore }
+  # Host paths of the kubelet's image credential provider config and plugins
+  # on the nodes, for atelet's own image pulls from a private registry. Both
+  # or neither; without them atelet pulls anonymously. On GKE they are
+  # /etc/srv/kubernetes/cri_auth_config.yaml and /home/kubernetes/bin.
+  - name: imageCredentialProviderConfig
+    default: ""
+    change: { class: platform-upgrade, undo: revert }
+  - name: imageCredentialProviderBinDir
+    default: ""
+    change: { class: platform-upgrade, undo: revert }
+  # AX's server and the keeper, comma-separated SPIFFE IDs.
+  - name: routerIdentities
+    from: platform.routerIdentities
+    change: { class: reach, undo: revert }
+  # Comma-separated principals, such as AX's server account.
+  - name: globalOwners
+    from: platform.globalOwners
+    change: { class: reach, undo: revert }
+  # How long the installer waits for each rollout.
+  - name: rolloutTimeout
+    default: 5m
+    change: { class: platform-patch, undo: revert }
+  # Whether the install's Job is tried again when it fails. The planner sets
+  # it on a new install alone: a platform installed without it keeps its Job
+  # as it is, since a changed Job runs again. An upgrade drops it: the Job
+  # then runs at the last step alone, on what has moved already.
+  - name: tryAgain
+    from: planner.newInstall
+    default: ""
+    change: { class: platform-upgrade, undo: revert }
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: restore }
+steps:
+  install:
+    - id: installer-access
+      class: platform-install
+      undo: revert
+      renders: [installer-access.yaml]
+    - id: install
+      class: platform-install
+      undo: revert
+      renders: [install.yaml]
+      checks: [installed, api-server, controller, idp-server, router, egress, credential-provider, database, atelet, crds, trust-bundles]
+    - id: access-policy
+      class: reach
+      undo: revert
+      renders: [access-policy.yaml, keeper-access.yaml]
+      checks: [access-policy]
+  # Upstream's upgrade runbook, docs/guides/upgrade.md: the certificates,
+  # the node agent, the worker pools, then the control plane one part at a
+  # time and the rest. The schedules pause before the pools roll. Every move,
+  # a patch's too, backs the database up before the API server, and a
+  # restore undoes it. The install's Job deploys every part at once, the API
+  # server and so the database's migration too, which upstream's runbook
+  # allows only at its last step: the Job and its settings move last, and the
+  # upgrade's Jobs read a copy of the settings, upgrade-settings.yaml.
+  upgrade:
+    - id: certificates
+      class: platform-upgrade
+      undo: restore
+      renders: [upgrade-settings.yaml, upgrade-certificates.yaml]
+      checks: [certificates-moved, trust-bundles]
+    - id: node-agent
+      class: platform-upgrade
+      undo: restore
+      renders: [upgrade-node-agent.yaml]
+      checks: [node-agent-moved, atelet]
+    - id: pause
+      class: platform-upgrade
+      undo: revert
+      action: pause-runs
+    - id: worker-pools
+      class: platform-upgrade
+      undo: restore
+      action: roll-pools
+      checks: [workers-rolled]
+    - id: backup
+      class: platform-upgrade
+      undo: restore
+      action: backup-database
+      renders: [upgrade-backup.yaml]
+      checks: [backup-done]
+    - id: api-server
+      class: platform-upgrade
+      undo: restore
+      renders: [upgrade-api-server.yaml]
+      checks: [api-server-moved, api-server]
+    - id: controller
+      class: platform-upgrade
+      undo: restore
+      renders: [upgrade-controller.yaml]
+      checks: [controller-moved, controller]
+    - id: network
+      class: platform-upgrade
+      undo: restore
+      renders: [upgrade-network.yaml]
+      checks: [network-moved, router, egress]
+    - id: sandbox-config
+      class: platform-upgrade
+      undo: restore
+      renders: [upgrade-sandbox-config.yaml]
+      checks: [sandbox-config-moved]
+    - id: rest
+      class: platform-upgrade
+      undo: restore
+      renders: [upgrade-rest.yaml]
+      checks: [rest-moved, idp-server, credential-provider, database, crds]
+    # Everything has moved, so the Jobs change nothing: the record alone
+    # builds the platform at the new release again.
+    - id: installer
+      class: platform-upgrade
+      undo: restore
+      renders: [install.yaml, access-policy.yaml]
+      checks: [installed, access-policy]
+  remove:
+    - id: uninstall
+      class: platform-remove
+      undo: none
+      renders: [uninstall.yaml]
+      checks: [uninstalled]
+checks:
+  - id: certificates-moved
+    check:
+      jobComplete: { namespace: tenir-install, name: agent-substrate-upgrade-certificates }
+  - id: workers-rolled
+    check:
+      poolsRolled: { to: "agent-substrate {{ component.version }}" }
+  - id: backup-done
+    check:
+      jobComplete: { namespace: ate-system, name: agent-substrate-upgrade-backup }
+  - id: node-agent-moved
+    check:
+      jobComplete: { namespace: tenir-install, name: agent-substrate-upgrade-node-agent }
+  - id: api-server-moved
+    check:
+      jobComplete: { namespace: tenir-install, name: agent-substrate-upgrade-api-server }
+  - id: controller-moved
+    check:
+      jobComplete: { namespace: tenir-install, name: agent-substrate-upgrade-controller }
+  - id: network-moved
+    check:
+      jobComplete: { namespace: tenir-install, name: agent-substrate-upgrade-network }
+  - id: sandbox-config-moved
+    check:
+      jobComplete: { namespace: tenir-install, name: agent-substrate-upgrade-sandbox-config }
+  - id: rest-moved
+    check:
+      jobComplete: { namespace: tenir-install, name: agent-substrate-upgrade-rest }
+  - id: installed
+    check:
+      jobComplete: { namespace: tenir-install, name: agent-substrate-install }
+  - id: api-server
+    check:
+      ready: { kind: Deployment, namespace: ate-system, name: ate-api-server }
+  - id: controller
+    check:
+      ready: { kind: Deployment, namespace: ate-system, name: ate-controller }
+  - id: idp-server
+    check:
+      ready: { kind: Deployment, namespace: ate-system, name: ate-idp-server }
+  - id: router
+    check:
+      ready: { kind: Deployment, namespace: ate-system, name: atenet-router }
+  - id: egress
+    check:
+      ready: { kind: Deployment, namespace: ate-system, name: atenet-egress }
+  - id: credential-provider
+    check:
+      ready: { kind: Deployment, namespace: ate-system, name: k8s-credential-provider }
+  - id: database
+    check:
+      ready: { kind: StatefulSet, namespace: ate-system, name: postgres }
+  - id: atelet
+    check:
+      ready: { kind: DaemonSet, namespace: ate-system, name: atelet }
+  - id: crds
+    check:
+      crds: [workerpools.ate.dev, sandboxconfigs.ate.dev, csidriverconfigs.ate.dev]
+  - id: trust-bundles
+    check:
+      trustBundles: { signer: podidentity.podcert.ate.dev/identity }
+  - id: access-policy
+    check:
+      jobComplete: { namespace: tenir-install, name: agent-substrate-access-policy }
+  - id: uninstalled
+    check:
+      jobComplete: { namespace: tenir-install, name: agent-substrate-uninstall }

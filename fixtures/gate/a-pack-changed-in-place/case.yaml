@@ -11,7 +11,7 @@ passes: false
 errors: ["is not one of the agent-substrate pack's parameters"]
 expect:
   - { change: component lab/tenir-workers removed, outcome: needs, from: [ops], class: platform-swap, why: authority.platform-swap is ask }
-  - { change: component lab/tenir-workers installed at v1.0.0, outcome: needs, from: [ops], class: platform-swap, why: authority.platform-swap is ask }
+  - { change: component lab/tenir-workers installed at v1.0.1, outcome: needs, from: [ops], class: platform-swap, why: authority.platform-swap is ask }
   - { change: component lab/tenir-workers at step installer-access of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
   - { change: component lab/tenir-workers at step install of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
   - { change: component lab/tenir-workers at step access-policy of its install, outcome: needs, from: [ops], class: reach, why: authority.reach is ask }

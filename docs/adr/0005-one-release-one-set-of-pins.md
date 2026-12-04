@@ -33,7 +33,7 @@ A charter can hold a component back with a pin (`tenir pin`). A pin stops the mo
 - **Some undo is a restore.** Agent Substrate's upgrade steps need a backup to undo. Tenir takes a database backup before the API server moves, but it does not carry out a restore itself: a failed step goes to ops.
 - **Newer components wait for a release.** Operators cannot take a newer AX commit or Agent Substrate release on their own; they move Tenir.
 - **Tenir moving itself takes two releases.** The release that runs renders the first step, which changes only the keeper's image; the new release continues from the changelog entry and renders the rest of its own pack. This is built and tested against fakes. It has not yet run on a cluster.
-- **Upstream has not moved yet.** The suite's `upgrade` scenario moves AX from the commit the previous Tenir release pinned. Agent Substrate has no release after `v1.0.0`, so the `substrate-upgrade` scenario runs every upgrade step on a record that claims an older version, and no version really changes.
+- **The end-to-end suite keeps older pins.** Its `upgrade` scenario moves AX from the commit an earlier Tenir release pinned, and its `substrate-upgrade` scenario moves Agent Substrate and its workers from `v1.0.0` to `v1.0.1`. Both build the old platform from pins kept under `suite/packs/previous`.
 
 [Upgrading](../guides/upgrading.md) describes an upgrade as operators see it, and the [pack format](../reference/packs.md) describes the steps.
 

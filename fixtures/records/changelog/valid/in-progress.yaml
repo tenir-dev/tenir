@@ -19,7 +19,7 @@ steps:
     checks:
       - { name: synced-and-healthy, result: passed, at: 2026-11-20T07:02:09Z, evidence: "Argo CD: tenir-system synced at 3f9c2e1d, healthy" }
   - id: agent-substrate
-    summary: Agent Substrate v1.0.0 through its installer
+    summary: Agent Substrate v1.0.1 through its installer
     change: acme/record#13
     startedAt: 2026-11-20T07:02:11Z
 approvals:

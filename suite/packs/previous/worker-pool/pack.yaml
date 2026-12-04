@@ -1,0 +1,64 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# The pack of the worker pool as it pinned v1.0.0, for the upgrade scenario and
+# the tests: the platform is built with it and then moved to the current one.
+# Its templates are the current pack's, so only the pins differ, and what the
+# texts cite.
+kind: Pack
+name: worker-pool
+pin:
+  release: v1.0.0
+  needs:
+    agent-substrate: v1.0.x
+# Agent Substrate's upgrade rolls the workers at its worker-pools step, after
+# the node agent has moved: the pool's template names the release.
+rollsWith: agent-substrate
+images:
+  worker: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.0@sha256:f8987236c6256f58c4b2625e543b43f4ae4bdded6ee6821c03d966effb7c0f17
+requires:
+  - id: memory-pressure
+    source: "Agent Substrate v1.0.0, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records"
+    check: memoryPressure
+# The planner sizes the pool from the accepted workloads (tenir_packs::sizing):
+# one worker per run that may exist at once, plus one, each fitting the
+# largest run. Reading a run's log needs get on pods/log in the whole worker
+# namespace, so when teams must not read each other's runs, each team gets a
+# pool, a component of this pack, in a namespace of its own.
+parameters:
+  - name: namespace
+    default: tenir-workers
+    change: { class: platform-upgrade, undo: restore }
+  - name: size
+    from: workloads.atOnce
+    change: { class: allocation, undo: revert }
+  - name: workerCpu
+    from: workloads.largestLimit
+    change: { class: allocation, undo: revert }
+  - name: workerMemory
+    from: workloads.largestLimit
+    change: { class: allocation, undo: revert }
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: restore }
+steps:
+  install:
+    - id: pool
+      class: platform-install
+      undo: revert
+      renders: [namespace.yaml, workerpool.yaml, trial-access.yaml]
+      checks: [workers]
+  upgrade:
+    - id: pool
+      class: platform-upgrade
+      undo: restore
+      renders: [workerpool.yaml]
+      checks: [workers]
+  remove:
+    - id: pool
+      class: platform-remove
+      undo: none
+# A check's text fields are rendered like the templates.
+checks:
+  - id: workers
+    check:
+      ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: "{{ component.name }}" }

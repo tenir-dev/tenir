@@ -262,7 +262,7 @@ pub fn views() -> Views {
         components: vec![
             ComponentView {
                 name: "agent-substrate".into(),
-                version: "v1.0.0".into(),
+                version: "v1.0.1".into(),
                 reason: "Tasks run in gVisor sandboxes on Agent Substrate.".into(),
                 workloads: vec!["growth/release-notes".into()],
                 pin: None,

@@ -15,7 +15,9 @@ use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
 
 type Files = BTreeMap<String, Vec<u8>>;
 
+/// The release that the platform is at, and the one this release pins.
 const AT: &str = "v1.0.0";
+const NEXT: &str = "v1.0.1";
 const PLATFORM: &str = "platform/lab/platform.yaml";
 const DIR: &str = "platform/lab/system/agent-substrate/";
 const INSTALL: &str = "platform/lab/system/agent-substrate/install.yaml";
@@ -23,7 +25,7 @@ const POLICY: &str = "platform/lab/system/agent-substrate/access-policy.yaml";
 /// The last step, which alone moves the install's Job.
 const LAST: &str = "installer";
 
-/// The record of a platform at v1.0.0, built.
+/// The record of a platform that this release built.
 fn built() -> Files {
     fn walk(root: &Path, dir: &Path, out: &mut Files) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -43,25 +45,75 @@ fn built() -> Files {
     files
 }
 
-/// This release's packs, with Agent Substrate's pinned at `to`: another
-/// version, and so another installer image.
-fn release(to: &str) -> Index {
-    let pack = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packs/agent-substrate/pack.yaml"),
-    )
-    .unwrap()
-    .replace("  release: v1.0.0", &format!("  release: {to}"))
-    .replace(
-        "substrate-installer:v1.0.0@sha256:c2077e5d",
-        &format!("substrate-installer:{to}@sha256:11111111"),
-    );
-    Index::builtin_with([("agent-substrate/pack.yaml".to_owned(), pack)]).unwrap()
+/// A pack as this release has it.
+fn pack(name: &str) -> String {
+    read(&format!("packs/{name}/pack.yaml"))
 }
 
-/// `files` with `edit` made to the platform file's Agent Substrate entry.
-fn entry(mut files: Files, edit: impl Fn(&str) -> String) -> Files {
+fn read(path: &str) -> String {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::read_to_string(root.join(path)).unwrap()
+}
+
+/// The packs at `AT`: Agent Substrate's and its workers', with the images of
+/// that release.
+fn previous() -> Index {
+    let pack = |name: &str| {
+        (
+            format!("{name}/pack.yaml"),
+            read(&format!("suite/packs/previous/{name}/pack.yaml")),
+        )
+    };
+    Index::builtin_with([pack("agent-substrate"), pack("worker-pool")]).unwrap()
+}
+
+/// The packs of a release that pins Agent Substrate and its workers at `to`:
+/// this release's, which pins them at `NEXT`, or a later one's, with images
+/// of its own.
+fn release(to: &str) -> Index {
+    if to == NEXT {
+        return Index::builtin().unwrap();
+    }
+    let moved = |name: &str, image: &str| {
+        let text = pack(name);
+        let (before, after) = text.split_once(&format!("{image}:{NEXT}@sha256:")).unwrap();
+        let text = format!("{before}{image}:{to}@sha256:11111111{}", &after[8..]);
+        (
+            format!("{name}/pack.yaml"),
+            text.replace(&format!("  release: {NEXT}"), &format!("  release: {to}")),
+        )
+    };
+    Index::builtin_with([
+        moved("agent-substrate", "substrate-installer"),
+        moved("worker-pool", "ateworker-gvisor"),
+    ])
+    .unwrap()
+}
+
+/// The record of a platform at `AT`, as the release before this one built it.
+fn began() -> Files {
+    let files = [("agent-substrate", NEXT), ("tenir-workers", NEXT)]
+        .into_iter()
+        .fold(built(), |files, (component, from)| {
+            version(files, component, from, AT)
+        });
+    merged(files, &previous())
+}
+
+/// `files` with `component` at `to`.
+fn version(files: Files, component: &str, from: &str, to: &str) -> Files {
+    entry(files, component, |e| {
+        e.replace(
+            &format!("    version: {from}\n"),
+            &format!("    version: {to}\n"),
+        )
+    })
+}
+
+/// `files` with `edit` made to one component's entry in the platform file.
+fn entry(mut files: Files, component: &str, edit: impl Fn(&str) -> String) -> Files {
     let text = String::from_utf8(files[PLATFORM].clone()).unwrap();
-    let start = text.find("  - name: agent-substrate\n").unwrap();
+    let start = text.find(&format!("  - name: {component}\n")).unwrap();
     let end = text[start + 4..]
         .find("\n  - name: ")
         .map_or(text.len(), |n| start + 4 + n + 1);
@@ -75,21 +127,28 @@ fn entry(mut files: Files, edit: impl Fn(&str) -> String) -> Files {
     files
 }
 
-/// `files` with Agent Substrate at `step` of its upgrade to `to`.
+/// The steps before the one that moves the workers.
+const BEFORE_THE_WORKERS: &[&str] = &["certificates", "node-agent", "pause"];
+
+/// `files` with Agent Substrate at `step` of its upgrade to `to`, and its
+/// workers at `to` from the step that moves them.
 fn at_step(files: &Files, to: &str, step: &str) -> Files {
-    entry(files.clone(), |e| {
+    let files = entry(files.clone(), "agent-substrate", |e| {
         e.replace(
-            "    version: v1.0.0\n",
-            &format!("    version: v1.0.0\n    change: {{ phase: upgrade, target: {to}, step: {step}, entry: 20261201t090000-upgrade-agent-substrate, from: 0123456789abcdef0123456789abcdef01234567 }}\n"),
+            &format!("    version: {AT}\n"),
+            &format!("    version: {AT}\n    change: {{ phase: upgrade, target: {to}, step: {step}, entry: 20261201t090000-upgrade-agent-substrate, from: 0123456789abcdef0123456789abcdef01234567 }}\n"),
         )
-    })
+    });
+    if BEFORE_THE_WORKERS.contains(&step) {
+        return files;
+    }
+    version(files, "tenir-workers", AT, to)
 }
 
 /// `files` with Agent Substrate's upgrade to `to` done.
 fn done(files: &Files, to: &str) -> Files {
-    entry(files.clone(), |e| {
-        e.replace("    version: v1.0.0\n", &format!("    version: {to}\n"))
-    })
+    let files = version(files.clone(), "agent-substrate", AT, to);
+    version(files, "tenir-workers", AT, to)
 }
 
 fn snapshot(files: Files) -> Snapshot {
@@ -115,7 +174,7 @@ fn merged(files: Files, packs: &Index) -> Files {
 /// `to`, each rendered on the one before it.
 fn upgrade(to: &str) -> (Files, Vec<(String, Files)>) {
     let packs = release(to);
-    let began = built();
+    let began = began();
     let steps = packs.get("agent-substrate").unwrap().upgrade_steps(AT);
     let mut last = began.clone();
     let mut out = Vec::new();
@@ -170,7 +229,7 @@ fn runs(files: &Files, job: &str) -> String {
 }
 
 /// The moves that the tests make: within a minor release, and to a new one.
-const MOVES: &[&str] = &["v1.0.1", "v1.1.0"];
+const MOVES: &[&str] = &[NEXT, "v1.1.0"];
 
 /// Every object that a step changes, from the first to the backup's. The
 /// certificates and the node agent are the first parts of upstream's runbook,
@@ -323,7 +382,7 @@ fn a_platform_with_no_upgrade_under_way_renders_as_it_did() {
     };
     assert_eq!(ours(&rendered), ours(&built));
     // A new install at another version has the same files, and its own Job.
-    let next = merged(done(&built, "v1.1.0"), &release("v1.1.0"));
+    let next = merged(done(&began(), "v1.1.0"), &release("v1.1.0"));
     assert_eq!(ours(&next), ours(&built));
     let settings =
         objects(&next)["ConfigMap/agent-substrate-settings"]["data"]["substrate-install.yaml"]
@@ -338,12 +397,12 @@ fn a_platform_with_no_upgrade_under_way_renders_as_it_did() {
 fn the_record_at_the_end_installs_at_the_new_version() {
     for to in MOVES {
         let packs = release(to);
-        let (_, steps) = upgrade(to);
+        let (began, steps) = upgrade(to);
         let last = &steps.last().unwrap().1;
         let mut head = last.clone();
-        head.insert(PLATFORM.into(), built()[PLATFORM].clone());
+        head.insert(PLATFORM.into(), began[PLATFORM].clone());
         let end = merged(done(&head, to), &packs);
-        let new = merged(done(&built(), to), &packs);
+        let new = merged(done(&began, to), &packs);
         assert_eq!(end, new, "the move to {to}");
         for path in [INSTALL, POLICY] {
             assert_eq!(end[path], last[path], "the end changes nothing of {path}");
@@ -433,7 +492,7 @@ fn the_gate_refuses_the_install_s_job_at_an_earlier_step() {
 
 /// The entry's parameters with the snapshots' bucket named.
 fn with_bucket(files: Files) -> Files {
-    entry(files, |e| {
+    entry(files, "agent-substrate", |e| {
         e.replace(
             "    parameters:\n",
             "    parameters:\n      snapshotEndpoint: https://s3.example.com\n      snapshotBucket: acme-snapshots\n      snapshotRegion: eu-west-1\n",
@@ -478,7 +537,7 @@ fn a_changed_parameter_runs_the_install_again() {
         BTreeSet::from(["ConfigMap/agent-substrate-upgrade-settings".to_owned()])
     );
     let mut head = meanwhile;
-    head.insert(PLATFORM.into(), built[PLATFORM].clone());
+    head.insert(PLATFORM.into(), began[PLATFORM].clone());
     let last = merged(with_bucket(at_step(&head, "v1.1.0", LAST)), &packs);
     let settings =
         objects(&last)["ConfigMap/agent-substrate-settings"]["data"]["snapshot-store.yaml"].clone();
@@ -498,16 +557,20 @@ fn the_install_s_tries_stay_until_the_last_step() {
             "    parameters:\n      tryAgain: true\n",
         )
     };
-    let began = merged(entry(built(), tries), &Index::builtin().unwrap());
+    let planned = began();
+    let began = merged(
+        entry(planned.clone(), "agent-substrate", tries),
+        &previous(),
+    );
     let job = |files: &Files| objects(files)["Job/agent-substrate-install"]["spec"].clone();
     assert_eq!(job(&began)["backoffLimit"], 2);
-    let packs = release("v1.1.0");
+    let packs = release(NEXT);
     let mut last = began.clone();
     for step in packs.get("agent-substrate").unwrap().upgrade_steps(AT) {
         let mut head = last.clone();
         // The planner's entry, without the value.
-        head.insert(PLATFORM.into(), built()[PLATFORM].clone());
-        last = merged(at_step(&head, "v1.1.0", step.id.as_str()), &packs);
+        head.insert(PLATFORM.into(), planned[PLATFORM].clone());
+        last = merged(at_step(&head, NEXT, step.id.as_str()), &packs);
         if step.id.as_str() == LAST {
             assert_eq!(job(&last)["backoffLimit"], 0);
         } else {

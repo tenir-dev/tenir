@@ -16,7 +16,7 @@
 //! openedAt: 2026-11-20T07:00:03Z
 //! steps:
 //!   - id: agent-substrate
-//!     summary: Install Agent Substrate v1.0.0 with its installer
+//!     summary: Install Agent Substrate v1.0.1 with its installer
 //!     change: acme/record#12
 //!     revision: 3f9c2e1
 //!     startedAt: 2026-11-20T07:00:03Z

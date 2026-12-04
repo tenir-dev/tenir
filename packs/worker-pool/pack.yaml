@@ -3,17 +3,17 @@
 kind: Pack
 name: worker-pool
 pin:
-  release: v1.0.0
+  release: v1.0.1
   needs:
     agent-substrate: v1.0.x
 # Agent Substrate's upgrade rolls the workers at its worker-pools step, after
 # the node agent has moved: the pool's template names the release.
 rollsWith: agent-substrate
 images:
-  worker: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.0@sha256:f8987236c6256f58c4b2625e543b43f4ae4bdded6ee6821c03d966effb7c0f17
+  worker: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.1@sha256:fd0c6a46d6c69d485856171e632906e774594bea9d00011a4d7038be3e084a2a
 requires:
   - id: memory-pressure
-    source: "Agent Substrate v1.0.0, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records"
+    source: "Agent Substrate v1.0.1, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records"
     check: memoryPressure
 # The planner sizes the pool from the accepted workloads (tenir_packs::sizing):
 # one worker per run that may exist at once, plus one, each fitting the

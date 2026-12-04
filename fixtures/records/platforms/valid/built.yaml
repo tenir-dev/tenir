@@ -10,7 +10,7 @@ components:
     reason: The cluster had no GitOps engine.
   - name: agent-substrate
     pack: agent-substrate
-    version: v1.0.0
+    version: v1.0.1
     parameters:
       storageClass: standard
       snapshotBucket: ate-snapshots
@@ -19,7 +19,7 @@ components:
     workloads: [growth/release-notes]
   - name: worker-pool
     pack: worker-pool
-    version: v1.0.0
+    version: v1.0.1
     parameters: { replicas: 4 }
     reason: Up to three growth runs at once, plus one for trials and checks.
     workloads: [growth/release-notes]

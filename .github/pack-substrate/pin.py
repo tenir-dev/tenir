@@ -5,7 +5,7 @@
 
 The image must come from the release the pack pins. Only the installer's line
 changes: the images this workflow does not build, which the installer runs,
-stay as they are. Environment: TAG (the release tag, such as v1.0.0) and
+stay as they are. Environment: TAG (the release tag, such as v1.0.1) and
 DIGEST (sha256:...), IMAGE (default:
 ghcr.io/tenir-dev/tenir-packs/substrate-installer), PACK (default: the
 repository's packs/agent-substrate/pack.yaml).

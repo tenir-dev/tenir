@@ -54,7 +54,7 @@ fn judge(base: BTreeMap<String, Vec<u8>>, head: BTreeMap<String, Vec<u8>>) -> Re
 
 fn marker(step: &str) -> String {
     format!(
-        "    change: {{ phase: upgrade, target: v1.0.1, step: {step}, entry: 20261121t060000-upgrade }}\n"
+        "    change: {{ phase: upgrade, target: v1.0.2, step: {step}, entry: 20261121t060000-upgrade }}\n"
     )
 }
 
@@ -132,7 +132,7 @@ fn a_component_that_names_another_pack_in_place_is_judged_as_a_swap_not_a_note()
     );
     for change in [
         "component lab/tenir-workers removed",
-        "component lab/tenir-workers installed at v1.0.0",
+        "component lab/tenir-workers installed at v1.0.1",
     ] {
         let verdict = judged(change);
         assert_eq!(

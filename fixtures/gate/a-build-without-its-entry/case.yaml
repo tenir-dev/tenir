@@ -7,7 +7,7 @@ passes: false
 expect:
   - { change: platform lab added, outcome: allowed, why: "Tenir's own notes in platform.yaml" }
   - { change: "platform lab opens its first build, build-lab-0-6-2", outcome: refused, why: "a first build comes with its changelog entry, build-lab-0-6-2" }
-  - { change: component lab/agent-substrate installed at v1.0.0, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
+  - { change: component lab/agent-substrate installed at v1.0.1, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/agent-substrate at step installer-access of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/agent-substrate at step install of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/agent-substrate at step access-policy of its install, outcome: allowed, class: reach, why: "ops: approved by avery" }
@@ -19,7 +19,7 @@ expect:
   - { change: component lab/ax at step server of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/tenir installed at v0.7.0, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/tenir at step keeper of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
-  - { change: component lab/tenir-workers installed at v1.0.0, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
+  - { change: component lab/tenir-workers installed at v1.0.1, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/tenir-workers at step pool of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: generated platform/lab/REBUILD.md added, outcome: allowed }
   - { change: generated platform/lab/system/agent-substrate/access-policy.yaml added, outcome: allowed }

@@ -691,7 +691,7 @@ async fn a_failure_at_a_middle_step_undoes_the_build_whole() {
     assert!(
         decision
             .cause
-            .starts_with("check/agent-substrate/v1.0.0/access-policy"),
+            .starts_with("check/agent-substrate/v1.0.1/access-policy"),
         "{}",
         decision.cause
     );

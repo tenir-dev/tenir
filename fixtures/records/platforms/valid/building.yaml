@@ -14,7 +14,7 @@ components:
     reason: The cluster has no GitOps engine.
   - name: agent-substrate
     pack: agent-substrate
-    version: v1.0.0
+    version: v1.0.1
     reason: Tasks run in gVisor sandboxes on Agent Substrate.
     workloads: [growth/release-notes]
   - name: tenir
@@ -23,7 +23,7 @@ components:
     reason: Ops set the keeper up to carry it.
   - name: worker-pool
     pack: worker-pool
-    version: v1.0.0
+    version: v1.0.1
     parameters: { replicas: 2 }
     reason: One growth run at once, plus one for trials and checks.
     workloads: [growth/release-notes]

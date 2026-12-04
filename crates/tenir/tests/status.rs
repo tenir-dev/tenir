@@ -74,7 +74,7 @@ fn views() -> Views {
         components: vec![
             ComponentView {
                 name: "agent-substrate".into(),
-                version: "v1.0.0".into(),
+                version: "v1.0.1".into(),
                 reason: "growth/release-notes needs a sandbox platform".into(),
                 workloads: vec!["growth/release-notes".into()],
                 pin: None,

@@ -20,9 +20,12 @@ type Files = BTreeMap<String, Vec<u8>>;
 const PLATFORM: &str = "platform/lab/platform.yaml";
 const NOTES: &str = "platform/lab/REBUILD.md";
 const POOL: &str = "platform/lab/system/tenir-workers/workerpool.yaml";
-/// What the record is at, and what the next release pins.
+/// What the record is at, as the previous release built it, and what the next
+/// release pins. Agent Substrate and its workers make the real move of this
+/// release; AX's and Tenir's next versions are made up.
 const AT: &str = "v1.0.0";
-const NEXT: &str = "v1.1.0";
+const NEXT: &str = "v1.0.1";
+const NEXT_WORKER: &str = "ateworker-gvisor:v1.0.1@sha256:fd0c6a46";
 const AT_AX: &str = "28c414720e32";
 const NEXT_AX: &str = "abcdef012345";
 const START: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -31,7 +34,7 @@ fn lab() -> Name {
     Name::new("lab").unwrap()
 }
 
-/// The record of a platform that this release built.
+/// The record of a platform that the previous release built.
 fn built() -> Files {
     fn walk(root: &Path, dir: &Path, out: &mut Files) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -48,39 +51,37 @@ fn built() -> Files {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/built");
     let mut files = Files::new();
     walk(&root, &root, &mut files);
-    merged(&files, &files, &Index::builtin().unwrap())
+    for component in ["agent-substrate", "tenir-workers"] {
+        files = version(&files, component, NEXT, AT);
+    }
+    merged(&files, &files, &previous_release())
 }
 
 fn pack(name: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packs")
-        .join(name)
-        .join("pack.yaml");
-    std::fs::read_to_string(path).unwrap()
+    read(&format!("packs/{name}/pack.yaml"))
 }
 
-/// The next release's packs: Agent Substrate, its workers, AX and Tenir all
-/// pinned at another version than this release's.
+fn read(path: &str) -> String {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::read_to_string(root.join(path)).unwrap()
+}
+
+/// The packs at `AT`: Agent Substrate's and its workers', with the images of
+/// that release.
+fn previous_release() -> Index {
+    let pack = |name: &str| {
+        (
+            format!("{name}/pack.yaml"),
+            read(&format!("suite/packs/previous/{name}/pack.yaml")),
+        )
+    };
+    Index::builtin_with([pack("agent-substrate"), pack("worker-pool")]).unwrap()
+}
+
+/// The next release's packs: Agent Substrate's and its workers' as they are
+/// pinned now, and AX's and Tenir's pinned at another version.
 fn next_release() -> Index {
     let packs = [
-        (
-            "agent-substrate",
-            pack("agent-substrate")
-                .replace("  release: v1.0.0", &format!("  release: {NEXT}"))
-                .replace(
-                    "substrate-installer:v1.0.0@sha256:c2077e5d",
-                    &format!("substrate-installer:{NEXT}@sha256:11111111"),
-                ),
-        ),
-        (
-            "worker-pool",
-            pack("worker-pool")
-                .replace("  release: v1.0.0", &format!("  release: {NEXT}"))
-                .replace(
-                    "ateworker-gvisor:v1.0.0@sha256:f8987236",
-                    &format!("ateworker-gvisor:{NEXT}@sha256:22222222"),
-                ),
-        ),
         ("ax", pack("ax").replace(AT_AX, NEXT_AX)),
         ("tenir", pack("tenir").replace(&this_tenir(), "v99.0.0")),
     ];
@@ -246,7 +247,7 @@ fn every_step_renders_what_is_its_own_and_the_gate_takes_it() {
             );
         }
         assert_eq!(
-            text(after, POOL).contains("sha256:22222222"),
+            text(after, POOL).contains(NEXT_WORKER),
             pool_moved,
             "{name}"
         );
@@ -299,21 +300,13 @@ fn the_rebuild_notes_are_those_of_what_is_in_the_record() {
 #[test]
 fn a_waiting_component_needs_nothing_of_the_next_release_s_pack() {
     let began = built();
-    let packs = Index::builtin_with([
-        (
-            "agent-substrate/pack.yaml".to_owned(),
-            pack("agent-substrate").replace("  release: v1.0.0", &format!("  release: {NEXT}")),
+    let packs = Index::builtin_with([(
+        "worker-pool/pack.yaml".to_owned(),
+        pack("worker-pool").replace(
+            "  - name: workerCpu\n",
+            "  - name: added\n    change: { class: allocation, undo: revert }\n  - name: workerCpu\n",
         ),
-        (
-            "worker-pool/pack.yaml".to_owned(),
-            pack("worker-pool")
-                .replace("  release: v1.0.0", &format!("  release: {NEXT}"))
-                .replace(
-                    "  - name: workerCpu\n",
-                    "  - name: added\n    change: { class: allocation, undo: revert }\n  - name: workerCpu\n",
-                ),
-        ),
-    ])
+    )])
     .unwrap();
     let head = at_step(&began, "agent-substrate", AT, NEXT, "certificates");
     let head = merged(&began, &head, &packs);
@@ -359,7 +352,7 @@ fn an_undo_brings_back_what_was_there() {
 /// move, when nothing else is at its versions yet.
 #[test]
 fn tenir_moves_itself_to_a_release_that_moves_everything_else() {
-    let this = Index::builtin().unwrap();
+    let this = previous_release();
     let mut with_tenir = built();
     let mut platform = text(&with_tenir, PLATFORM);
     platform.push_str(&format!(
@@ -530,7 +523,7 @@ fn nothing_of_a_waiting_component_changes() {
         "{found:#?}"
     );
     // One that the record has stays, and goes on with the component.
-    let had = merged(&patched, &patched, &Index::builtin().unwrap());
+    let had = merged(&patched, &patched, &previous_release());
     let head = merged(
         &had,
         &at_step(&had, "agent-substrate", AT, NEXT, "pause"),
@@ -545,7 +538,7 @@ fn nothing_of_a_waiting_component_changes() {
     let moved = version(&had, "tenir-workers", AT, NEXT);
     let moved = merged(&had, &moved, &packs);
     assert!(text(&moved, POOL).contains("replicas: 9"));
-    assert!(text(&moved, POOL).contains("sha256:22222222"));
+    assert!(text(&moved, POOL).contains(NEXT_WORKER));
 }
 
 /// Files on main that claim another version or pack, as a hand edit past the

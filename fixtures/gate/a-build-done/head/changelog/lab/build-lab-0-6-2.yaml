@@ -37,7 +37,7 @@ steps:
     at: '2026-11-21T09:12:00Z'
     evidence: 'Argo CD applied the step''s objects at 3f9c2e1: synced and healthy'
 - id: agent-substrate-installer-access
-  summary: The installer-access step of agent-substrate v1.0.0, a platform-install change
+  summary: The installer-access step of agent-substrate v1.0.1, a platform-install change
   startedAt: '2026-11-21T09:00:00Z'
   change: acme/record#12
   revision: 3f9c2e1d4b5a69788796a5b4c3d2e1f0a9b8c7d6
@@ -49,7 +49,7 @@ steps:
     at: '2026-11-21T09:12:00Z'
     evidence: 'Argo CD applied the step''s objects at 3f9c2e1: synced and healthy'
 - id: agent-substrate-install
-  summary: The install step of agent-substrate v1.0.0, a platform-install change
+  summary: The install step of agent-substrate v1.0.1, a platform-install change
   startedAt: '2026-11-21T09:00:00Z'
   change: acme/record#12
   revision: 3f9c2e1d4b5a69788796a5b4c3d2e1f0a9b8c7d6
@@ -61,7 +61,7 @@ steps:
     at: '2026-11-21T09:12:00Z'
     evidence: 'Argo CD applied the step''s objects at 3f9c2e1: synced and healthy'
 - id: agent-substrate-access-policy
-  summary: The access-policy step of agent-substrate v1.0.0, a reach change
+  summary: The access-policy step of agent-substrate v1.0.1, a reach change
   startedAt: '2026-11-21T09:00:00Z'
   change: acme/record#12
   revision: 3f9c2e1d4b5a69788796a5b4c3d2e1f0a9b8c7d6
@@ -85,7 +85,7 @@ steps:
     at: '2026-11-21T09:12:00Z'
     evidence: 'Argo CD applied the step''s objects at 3f9c2e1: synced and healthy'
 - id: tenir-workers-pool
-  summary: The pool step of tenir-workers v1.0.0, a platform-install change
+  summary: The pool step of tenir-workers v1.0.1, a platform-install change
   startedAt: '2026-11-21T09:00:00Z'
   change: acme/record#12
   revision: 3f9c2e1d4b5a69788796a5b4c3d2e1f0a9b8c7d6

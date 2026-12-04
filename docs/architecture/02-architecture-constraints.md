@@ -16,7 +16,7 @@ This page lists what Tenir has to work within: what it builds on, what a cluster
 
 | Constraint | Source |
 | --- | --- |
-| Kubernetes 1.36 or 1.37, the releases Agent Substrate `v1.0.0` supports | The Agent Substrate pack's requirements; [`tenir preflight`](../reference/cli.md#tenir-preflight) checks them |
+| Kubernetes 1.36 or 1.37, the releases Agent Substrate `v1.0.1` supports | The Agent Substrate pack's requirements; [`tenir preflight`](../reference/cli.md#tenir-preflight) checks them |
 | Nodes on amd64 or arm64, the architectures the packs' images exist for | [Onboarding by hand](../guides/onboarding-by-hand.md#what-you-need) |
 | A Linux kernel 6.7 or newer, or 6.6.23 or newer in the 6.6 series, for Agent Substrate's image cache | The Agent Substrate pack's requirements |
 | The features `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest`, with `certificates.k8s.io/v1beta1` | [Onboarding by hand](../guides/onboarding-by-hand.md#2-have-a-cluster-a-registry-and-a-bucket) |

@@ -17,7 +17,7 @@ This page does by hand, one step after another, what `tenir onboard` does in the
 | A default StorageClass | One that can make a 500 GiB volume for Agent Substrate's PostgreSQL and a 10 GiB one for AX's, both ReadWriteOnce | A cloud's disk quota must allow them, or the volume is never made and the install fails: make a StorageClass of a cheaper kind the default, or ask for a higher quota. `tenir preflight` names the class and its provisioner. |
 | Memory pressure counters (PSI) in that kernel | On | Without them, Tenir does not learn that a run was killed for memory. `cat /proc/pressure/memory` on a node shows them, or says there is no such file. Rancher Desktop's VM has them off; a kernel that has them built in turns them on with `psi=1` on its command line. |
 | A machine | amd64 or arm64 | The packs' images exist for these two |
-| git, kubectl | kubectl for Kubernetes 1.36 or 1.37 | Agent Substrate v1.0.0 supports these two releases |
+| git, kubectl | kubectl for Kubernetes 1.36 or 1.37 | Agent Substrate v1.0.1 supports these two releases |
 | Rust | 1.100.0; `rustup` installs it from `rust-toolchain.toml` | Builds `tenir` from source in step 1, unless you install a release |
 | [`gh`](https://cli.github.com/), `jq` | | Creating the record repository and setting up the gate |
 | A GitHub organisation or account | Any plan. A ruleset and a protected environment on a private repository need a paid plan; without them the keeper enforces the gate. | The record repository and the two GitHub apps |
@@ -78,7 +78,7 @@ Keep both files readable by you alone: `chmod 600 ~/registry-*.json ~/snapshot-k
 
 The cluster's nodes pull the images of sandboxes themselves: Agent Substrate's `atelet` uses the node's own credentials, or none, and never a pull secret. So the nodes must be able to read the registry: it holds public images, or the cluster is GKE with Artifact Registry, or each k3s node runs an image credential provider plugin. When the registry asks the nodes to sign in, give `tenir init` the provider's two paths on the nodes in step 4: `--image-credential-provider-config` is its config file and `--image-credential-provider-bin-dir` its plugins' folder. On GKE, for example, they are `/etc/srv/kubernetes/cri_auth_config.yaml` and `/home/kubernetes/bin`.
 
-If you have no cluster and you are on a laptop, kind is one way to have one. Agent Substrate's script for the release that Tenir pins, `hack/create-kind-cluster.sh` in [agent-substrate/substrate](https://github.com/agent-substrate/substrate) at `v1.0.0`, turns on the features it needs, which a plain `kind create cluster` leaves off. It also needs Go 1.27, and still leaves you the registry and the bucket.
+If you have no cluster and you are on a laptop, kind is one way to have one. Agent Substrate's script for the release that Tenir pins, `hack/create-kind-cluster.sh` in [agent-substrate/substrate](https://github.com/agent-substrate/substrate) at `v1.0.1`, turns on the features it needs, which a plain `kind create cluster` leaves off. It also needs Go 1.27, and still leaves you the registry and the bucket.
 
 ## 3. Check the cluster
 
