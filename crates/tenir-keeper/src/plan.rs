@@ -25,6 +25,12 @@ use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
 /// The pack parameter that has a failed install Job tried again.
 const TRY_AGAIN: &str = "tryAgain";
 
+/// Agent Substrate's parameters of its database's volume, which its
+/// installer makes once, on a new install: an upgrade keeps them as the
+/// platform was installed, whatever the charter says now, since Kubernetes
+/// refuses a change to a StatefulSet's volume claim.
+const MADE_ONCE: [&str; 2] = ["databaseVolumeSize", "databaseStorageClass"];
+
 /// What the planner knows about the cluster and Tenir beyond the record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inputs {
@@ -157,6 +163,14 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             text(provider.bin_dir.as_str()),
         );
     }
+    if let Some(volume) = &charter.database_volume {
+        if let Some(size) = &volume.size {
+            substrate.insert("databaseVolumeSize".into(), text(size.as_str()));
+        }
+        if let Some(class) = &volume.storage_class {
+            substrate.insert("databaseStorageClass".into(), text(class.as_str()));
+        }
+    }
     wanted.push((
         "agent-substrate",
         "Tasks run in gVisor sandboxes on Agent Substrate.",
@@ -245,6 +259,15 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
                             .entry(parameter.name.clone())
                             .or_insert_with(|| value.clone());
                     }
+                }
+                for name in MADE_ONCE {
+                    if !pack.parameters.iter().any(|p| p.name == name) {
+                        continue;
+                    }
+                    match found.parameters.get(name) {
+                        Some(value) => parameters.insert(name.to_owned(), value.clone()),
+                        None => parameters.remove(name),
+                    };
                 }
                 (
                     Phase::Upgrade,

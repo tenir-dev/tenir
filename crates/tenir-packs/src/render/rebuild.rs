@@ -12,13 +12,12 @@ use std::fmt::Write as _;
 
 use tenir_record::charter::Charter;
 use tenir_record::platform::{Component, Parameter, Phase, Platform};
-use tenir_record::values::Quantity;
 use tenir_record::{Name, RecordPath};
 
 use super::RenderError;
 use super::system::{checks, level};
 use crate::Index;
-use crate::model::{Check, Pack, PlatformCheckKind, WorkloadKind};
+use crate::model::{Check, Claim, Pack, PlatformCheckKind, WorkloadKind};
 
 /// Tenir's own pack: a rebuild without Tenir leaves the keeper out.
 const TENIR: &str = "tenir";
@@ -60,13 +59,17 @@ pub(super) fn rebuild<'b>(
 
     let mut needs = BTreeSet::new();
     let mut needed = String::new();
-    for (_, _, _, pack) in &components {
+    for (_, _, component, pack) in &components {
         for requirement in &pack.requires {
             if needs.insert(requirement.id.clone()) {
+                let claim = requirement
+                    .claims
+                    .as_ref()
+                    .map(|claims| claims.claim(pack, |name| parameter(component, pack, name)));
                 let _ = writeln!(
                     needed,
                     "- {} ({}: {})",
-                    describe(&requirement.check, requirement.claims.as_ref()),
+                    describe(&requirement.check, claim.as_ref()),
                     requirement.id,
                     requirement.source
                 );
@@ -304,7 +307,7 @@ fn wait(check: &PlatformCheckKind) -> Option<String> {
 }
 
 /// A requirement in a sentence.
-fn describe(check: &Check, claims: Option<&Quantity>) -> String {
+fn describe(check: &Check, claim: Option<&Claim>) -> String {
     match check {
         Check::Kubernetes { min, max } => format!("Kubernetes {min} to {max}."),
         Check::ApiResources { group, resources } => format!(
@@ -349,10 +352,15 @@ fn describe(check: &Check, claims: Option<&Quantity>) -> String {
             "Every node's kernel counts memory pressure (PSI): `/proc/pressure/memory` exists."
                 .into()
         }
-        Check::DefaultStorageClass => match claims {
-            Some(size) => format!(
-                "A storage class is marked as the default, and a volume of {} can be made from it: on a cloud, its disk quota must allow it.",
-                size.as_str()
+        Check::DefaultStorageClass => match claim {
+            Some(Claim {
+                size,
+                storage_class: Some(class),
+            }) => format!(
+                "The storage class `{class}` exists, and a volume of {size} can be made from it: on a cloud, its disk quota must allow it."
+            ),
+            Some(Claim { size, .. }) => format!(
+                "A storage class is marked as the default, and a volume of {size} can be made from it: on a cloud, its disk quota must allow it."
             ),
             None => "A storage class is marked as the default.".into(),
         },

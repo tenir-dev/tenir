@@ -367,10 +367,68 @@ pub struct Requirement {
     /// Where upstream's documentation states the requirement.
     pub source: String,
     pub check: Check,
-    /// For `defaultStorageClass`: the size of the volume the pack claims from
-    /// that class, such as `500Gi`. A cloud's disk quota must allow it.
+    /// For `defaultStorageClass`: the volume the pack claims from that
+    /// class. A cloud's disk quota must allow it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claims: Option<Quantity>,
+    pub claims: Option<Claims>,
+}
+
+/// The volume a `defaultStorageClass` requirement claims: a size, such as
+/// `10Gi`, or the parameters that set its size and its StorageClass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Claims {
+    Size(Quantity),
+    Parameters(ClaimParameters),
+}
+
+/// The parameters that set a claimed volume.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ClaimParameters {
+    /// The parameter that holds the volume's size. Its default is a size.
+    pub size_parameter: String,
+    /// The parameter that names the volume's StorageClass, empty for the
+    /// cluster's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class_parameter: Option<String>,
+}
+
+/// A claimed volume, with its parameters' values filled in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub size: String,
+    /// The StorageClass it is claimed from, or `None` for the default.
+    pub storage_class: Option<String>,
+}
+
+impl Claims {
+    /// The volume claimed, with `value` for each parameter that has one and
+    /// the pack's default for the rest. An empty StorageClass is the default.
+    pub fn claim(&self, pack: &Pack, value: impl Fn(&str) -> Option<String>) -> Claim {
+        let of = |name: &str| {
+            value(name).or_else(|| {
+                pack.parameters
+                    .iter()
+                    .find(|p| p.name == name)
+                    .and_then(|p| p.default.clone())
+            })
+        };
+        match self {
+            Claims::Size(size) => Claim {
+                size: size.as_str().to_owned(),
+                storage_class: None,
+            },
+            Claims::Parameters(parameters) => Claim {
+                size: of(&parameters.size_parameter).unwrap_or_default(),
+                storage_class: parameters
+                    .storage_class_parameter
+                    .as_deref()
+                    .and_then(of)
+                    .filter(|class| !class.is_empty()),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -579,6 +637,9 @@ impl Validate for Pack {
                 );
             }
             check_errors(&requirement.check, &format!("{at}.check"), &mut errors);
+            if let Some(Claims::Parameters(claims)) = &requirement.claims {
+                claim_errors(self, claims, &format!("{at}.claims"), &mut errors);
+            }
         }
         for (name, image) in &self.images {
             if image.digest().is_none() {
@@ -661,6 +722,33 @@ impl Validate for Pack {
     }
 }
 
+/// A claim's parameters are the pack's, and the size's default is a size.
+fn claim_errors(pack: &Pack, claims: &ClaimParameters, at: &str, errors: &mut Errors) {
+    let parameter = |name: &str| pack.parameters.iter().find(|p| p.name == name);
+    match parameter(&claims.size_parameter) {
+        None => errors.push(
+            format!("{at}.sizeParameter"),
+            format!("{} is not one of the pack's parameters", claims.size_parameter),
+        ),
+        Some(found) => {
+            if let Err(e) = Quantity::parse(found.default.as_deref().unwrap_or_default()) {
+                errors.push(
+                    format!("{at}.sizeParameter"),
+                    format!("the default of {}: {e}", claims.size_parameter),
+                );
+            }
+        }
+    }
+    if let Some(class) = &claims.storage_class_parameter
+        && parameter(class).is_none()
+    {
+        errors.push(
+            format!("{at}.storageClassParameter"),
+            format!("{class} is not one of the pack's parameters"),
+        );
+    }
+}
+
 fn check_errors(check: &Check, at: &str, errors: &mut Errors) {
     match check {
         Check::Kubernetes { min, max } if min > max => {
@@ -736,9 +824,8 @@ mod tests {
         .expect("a valid pack");
         assert_eq!(pack.pin.version(), "68877621f9e2");
         assert!(matches!(pack.requires[0].check, Check::DefaultStorageClass));
-        assert_eq!(
-            pack.requires[0].claims.as_ref().map(Quantity::as_str),
-            Some("10Gi")
+        assert!(
+            matches!(&pack.requires[0].claims, Some(Claims::Size(size)) if size.as_str() == "10Gi")
         );
         assert!(pack.requires[1].claims.is_none());
         assert!(
@@ -795,6 +882,54 @@ mod tests {
                 "requires[1].id: registry is listed twice",
                 "requires[1].source: is empty: name where upstream states it",
             ]
+        );
+    }
+
+    #[test]
+    fn a_claim_follows_its_parameters() {
+        let text = "kind: Pack\nname: agent-substrate\npin: { release: v1 }\nrequires:\n  \
+             - { id: volume, source: s, check: defaultStorageClass, claims: { sizeParameter: size, storageClassParameter: class } }\n\
+             parameters:\n  - { name: size, default: 500Gi, change: { class: platform-upgrade, undo: revert } }\n  \
+             - { name: class, default: \"\", change: { class: platform-upgrade, undo: revert } }\n";
+        let pack: Pack = from_yaml(text).expect("a valid pack");
+        let claims = pack.requires[0].claims.as_ref().unwrap();
+        let claim = |values: &[(&str, &str)]| {
+            claims.claim(&pack, |name| {
+                values
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+        };
+        assert_eq!(
+            claim(&[]),
+            Claim {
+                size: "500Gi".into(),
+                storage_class: None
+            },
+            "the defaults, and an empty class is the default class"
+        );
+        assert_eq!(
+            claim(&[("size", "100Gi"), ("class", "standard")]),
+            Claim {
+                size: "100Gi".into(),
+                storage_class: Some("standard".into())
+            }
+        );
+        assert_eq!(
+            errors(
+                &text
+                    .replace("sizeParameter: size", "sizeParameter: sise")
+                    .replace("storageClassParameter: class", "storageClassParameter: klass")
+            ),
+            [
+                "requires[0].claims.sizeParameter: sise is not one of the pack's parameters",
+                "requires[0].claims.storageClassParameter: klass is not one of the pack's parameters",
+            ]
+        );
+        assert_eq!(
+            errors(&text.replace("default: 500Gi", "default: big")),
+            ["requires[0].claims.sizeParameter: the default of size: \"big\" is not a quantity such as 4, 500m or 8Gi"]
         );
     }
 

@@ -26,6 +26,7 @@
 //! console: { address: https://tenir.example.com, actForPeople: false }
 //! snapshotStorage: { endpoint: https://fsn1.your-objectstorage.com, bucket: acme-ate-snapshots, region: fsn1 }
 //! imageCredentialProvider: { config: /etc/kubelet/credential-providers.yaml, binDir: /usr/libexec/kubelet-plugins }
+//! databaseVolume: { size: 100Gi, storageClass: standard-rwo }
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +40,7 @@ use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{
     BucketName, ConsoleAddress, Date, Duration, Host, Login, NodePath, Quantity, RegistryPath,
+    StorageClassName,
     SlackChannel, StorageEndpoint, StorageRegion,
 };
 
@@ -99,6 +101,11 @@ pub struct Charter {
     /// anonymously.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_credential_provider: Option<ImageCredentialProvider>,
+    /// The volume of Agent Substrate's database, which its installer makes
+    /// once, on a new install. Without it, 500Gi from the cluster's default
+    /// StorageClass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_volume: Option<DatabaseVolume>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -414,6 +421,40 @@ pub struct ImageCredentialProvider {
     pub bin_dir: NodePath,
 }
 
+/// The volume of Agent Substrate's bundled PostgreSQL. The installer makes
+/// it on a new install, and an installed platform keeps it as it was made.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DatabaseVolume {
+    /// Its size, at least 1Gi. Without it, upstream's 500Gi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<Quantity>,
+    /// The StorageClass it is made from. Without it, the cluster's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<StorageClassName>,
+}
+
+impl DatabaseVolume {
+    /// The smallest volume the database is given.
+    pub const MIN_SIZE: &'static str = "1Gi";
+
+    /// Why `size` cannot be the database's volume, if it cannot.
+    pub fn size_problem(size: &Quantity) -> Option<String> {
+        let least = Quantity::parse(Self::MIN_SIZE).expect("a quantity");
+        if size.millis() % 1000 != 0 {
+            Some(format!("{} is not a whole number of bytes", size.as_str()))
+        } else if size < &least {
+            Some(format!(
+                "{} is smaller than {}, too small for the database",
+                size.as_str(),
+                Self::MIN_SIZE
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 impl Charter {
     pub fn is_held(&self) -> bool {
         self.state == CharterState::Held
@@ -617,6 +658,12 @@ impl Validate for Charter {
                 errors.push("slack.channels", "at least one channel must be named");
             }
             duplicates(&mut errors, "slack.channels", &slack.channels);
+        }
+
+        if let Some(size) = self.database_volume.as_ref().and_then(|v| v.size.as_ref())
+            && let Some(problem) = DatabaseVolume::size_problem(size)
+        {
+            errors.push("databaseVolume.size", problem);
         }
 
         errors.into_vec()
