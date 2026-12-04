@@ -63,7 +63,7 @@ jobs:
       # repository can pull. Whoever administers the record chooses it, as
       # they choose the ruleset.
       TENIR_IMAGE_REPOSITORY: ${{ vars.TENIR_IMAGE_REPOSITORY || 'ghcr.io/tenir-dev/tenir' }}
-      TENIR_RELEASE: "0.7.0"
+      TENIR_RELEASE: "0.7.900"
       GH_TOKEN: ${{ github.token }}
       ONLY: ${{ github.event.pull_request.number || inputs.pr }}
     steps:

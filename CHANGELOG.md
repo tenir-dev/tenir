@@ -4,6 +4,8 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.7.900] - 2026-12-04
+
 A record from 0.7.0 reads as before, and a cluster goes on as it did. The keeper now judges each commit on `main` before Argo CD may apply it, and pins Tenir's two Argo CD applications to the last commit that passed. On a cluster where Tenir installed Argo CD, this starts once the platform's first change after the keeper moves to this release has brought the new `applications.yaml` of the `argo-cd` pack: until then Argo CD follows `main` as before, and the keeper's log says so once. On a cluster whose own Argo CD Tenir reuses, Argo CD never applies those from the record: apply them again from the new release's `tenir install` output, with `tenir install --apply`, for the keeper to pin. A commit that someone pushes to `main` without a pull request now reaches the cluster only when the gate would pass it as that person's alone, with no approval: open a pull request instead.
 
 Agent Substrate keeps sandbox snapshots in an S3-compatible bucket you name, on every cluster, kind's too, and its node agent starts on a node that is not GKE's. Name the bucket in the charter and put its keys on the cluster, with `tenir install --apply --snapshot-keys`, before the keeper's next build or upgrade of Agent Substrate. A cluster on kind no longer gets the installer's own store: Tenir has no kind profile, and the `kindCluster` parameter that a record's `platform.yaml` may hold for `agent-substrate` or `tenir` is no longer read and renders nothing; a platform that had `snapshotBucket`, `snapshotLocation` or `snapshotTransferAccount` in `platform.yaml` for GCS loses them, since the pack takes GCS's settings no more: name an S3-compatible bucket instead, such as GCS through its S3 interoperability with an HMAC key.
@@ -289,7 +291,8 @@ The first release from this repository. Tenir was developed privately before; it
 
 See the [security model](docs/security-model.md) for what this release does not protect against.
 
-[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/tenir-dev/tenir/compare/v0.7.900...HEAD
+[0.7.900]: https://github.com/tenir-dev/tenir/compare/v0.7.0...v0.7.900
 [0.7.0]: https://github.com/tenir-dev/tenir/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/tenir-dev/tenir/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/tenir-dev/tenir/compare/v0.6.0...v0.6.1

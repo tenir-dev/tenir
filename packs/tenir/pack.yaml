@@ -3,7 +3,7 @@
 kind: Pack
 name: tenir
 pin:
-  release: v0.7.0
+  release: v0.7.900
 # The keeper's Deployment mounts Agent Substrate's certificates once Agent
 # Substrate is installed, and its pod waits for their signer. So where both
 # are on the platform, Tenir's objects come after Agent Substrate's. Tenir
