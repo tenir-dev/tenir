@@ -32,11 +32,18 @@ This page lists what Tenir does not protect against and what it has not proven y
 | --- | --- |
 | [Tenir has run on one node at a time](../security-model.md#not-yet-proven): an arm64 node of kind and an amd64 node of GKE; not on more than one node, or on a production cluster. | [A first production-like cluster](../../ROADMAP.md#next) |
 | [The keeper inside the cluster](../security-model.md#not-yet-proven), as `tenir install` deploys it, has built a platform and kept a task on kind and on GKE. No other Kubernetes has been tried. The end-to-end scenarios run the keeper in the suite's own process. | |
-| [Snapshots on Google Cloud Storage](../security-model.md#not-yet-proven): it refuses the signature of Agent Substrate's upload. | |
+| [Snapshots on Google Cloud Storage](../security-model.md#not-yet-proven): it refuses the signature of Agent Substrate's upload ([#184](https://github.com/tenir-dev/tenir/issues/184)). Snapshots have gone to one S3-compatible store, run in the cluster over plain HTTP; no bucket of a real provider over TLS has been tried. | |
 | [The engine has run against a stand-in model](../security-model.md#not-yet-proven), not against real models. | [Evaluation of the engine's drafts against real models](../../ROADMAP.md#later) |
 | [A run over its memory limit, on some hosts](../security-model.md#not-yet-proven), reads as a plain failure when the kernel kills the sandbox itself, as on kind in Rancher Desktop. | |
-| [Tenir moving itself](../guides/upgrading.md#how-tenir-moves-itself) is tested against a local Git host, not yet end to end on a cluster. | [Tenir moving itself](../../ROADMAP.md#now-ready-for-a-real-cluster) |
+| [Upgrades on a cluster](../guides/upgrading.md#an-upgrade-on-gke): one has run, on one GKE node. Tenir moved itself, then Agent Substrate and its workers from v1.0.0 to v1.0.1, a patch release. No upgrade that migrates a database (a minor release) has run on a cluster, nor any undo or restore ([#193](https://github.com/tenir-dev/tenir/issues/193)). A new keeper that does not start is tested against a local Git host only. | [Tenir moving itself](../../ROADMAP.md#now-ready-for-a-real-cluster) |
 
 ## Technical debts
 
 What the packs and the keeper do not do yet is listed with the [pack format](../reference/packs.md#what-tenir-does-not-do-yet): no restore of a backup, no resize of the worker pool after it is installed, no copies of the packs' images by the keeper, and no packs from outside a release.
+
+Four more:
+
+- After a step fails, answering `retry` does not run a failed Job again. Ops delete the Job first ([#181](https://github.com/tenir-dev/tenir/issues/181)). See [upgrading](../guides/upgrading.md#known-limits).
+- Nothing checks that a release's images are in the registry before an upgrade starts. Ops run `tenir copy-images` first ([#182](https://github.com/tenir-dev/tenir/issues/182)). See [upgrading](../guides/upgrading.md#before-an-upgrade-copy-the-images).
+- AX's upgrade takes no backup of AX's database ([#183](https://github.com/tenir-dev/tenir/issues/183)). See [upgrading](../guides/upgrading.md#ax).
+- [`tenir preflight`](../reference/cli.md#tenir-preflight) checks the snapshot bucket from the machine it runs on. A bucket that only the cluster can reach fails that check ([#185](https://github.com/tenir-dev/tenir/issues/185)).

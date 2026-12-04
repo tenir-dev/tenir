@@ -10,7 +10,7 @@ This page takes you from a Kubernetes cluster and a registry of your own to an a
 | --- | --- |
 | A Mac on arm64, or Linux on amd64 or arm64 | Tenir's releases are built for these three |
 | A Kubernetes cluster you may install on, as a context of your kubeconfig, with about 6 CPUs and 8 GiB of memory free | Tenir and the platform it builds run there. Any cluster is one: a cloud's, k3s, or kind, k3d or minikube on a laptop. The platform's requests alone come to more than 4 CPUs. |
-| A default StorageClass that can make a 500 GiB volume and a 10 GiB one | Agent Substrate's bundled PostgreSQL claims 500 GiB, ReadWriteOnce, and AX's claims 10 GiB, both from the cluster's default StorageClass. A cloud's disk quota must allow them, or the volume is never made and the install fails: make a StorageClass of a cheaper kind the default, or ask for a higher quota. |
+| A default StorageClass that can make a 500 GiB volume and a 10 GiB one | Agent Substrate's bundled PostgreSQL claims 500 GiB, ReadWriteOnce, a size Tenir cannot change yet ([#186](https://github.com/tenir-dev/tenir/issues/186)), and AX's claims 10 GiB, both from the cluster's default StorageClass. A cloud's disk quota must allow them, or the volume is never made and the install fails: make a StorageClass of a cheaper kind the default, or ask for a higher quota. |
 | A Linux kernel 6.7 or newer, or 6.6.23 or newer in the 6.6 series, on the cluster's nodes | Agent Substrate's image cache needs overlayfs's `lowerdir+` option |
 | A registry path, such as `ghcr.io/acme/agents`, that the cluster's nodes and pods can read, and a file of credentials that push to it | The cluster pulls every image it runs from it, and the keeper checks the images in it. The images that onboarding copies there take 4.6 GB. The file is a Docker configuration whose `auths` hold the credentials, or one line `<user>:<token>`. |
 | A read-only file for the same registry, on a free GitHub plan | The gate's workflow pulls Tenir's own image from your registry, and nothing else. The record's writers can read the credentials it does that with, so it gets this file through `--registry-read-auth`, not the push file. |
@@ -18,6 +18,8 @@ This page takes you from a Kubernetes cluster and a registry of your own to an a
 | An S3-compatible bucket, and a file of its keys | Agent Substrate keeps its snapshots there. The file has two lines, `AWS_ACCESS_KEY_ID=` and `AWS_SECRET_ACCESS_KEY=`. |
 | [`gh`](https://cli.github.com/), signed in, with the scopes `repo`, `read:org` and `workflow` | Creates the record repository and its gate, as you. `gh auth login` gives the first two, and `gh auth refresh -h github.com -s workflow` adds the third. |
 | A GitHub account or organisation, on any plan | Holds the record. No paid plan and no runner of yours: the gate runs on GitHub's own runners, and the keeper enforces it on every account. Where the plan allows a ruleset on a private repository, onboarding adds one, so that GitHub enforces the gate too. |
+
+On Google Kubernetes Engine, [Tenir on GKE](guides/gke.md) gives the tested cluster, registry and files, ready to copy.
 
 `tenir onboard discover`, in step 2, reports what [`tenir preflight`](reference/cli.md#tenir-preflight) finds on the cluster, and reads the registry, and it says what to change. The step `preflight` of `tenir onboard` then checks each requirement, the bucket too, and stops on one that is not met. It does not need the kernel's memory pressure counters (PSI), but without them Tenir does not learn that a run was killed for memory. Rancher Desktop's VM has them off; [onboarding by hand](guides/onboarding-by-hand.md#what-you-need) says how to see them.
 
@@ -92,6 +94,7 @@ tenir runs growth/echo
 
 ## Next
 
+- [Tenir on Google Kubernetes Engine](guides/gke.md): the setup that was tested on GKE, step by step, and an upgrade.
 - [Onboarding by hand](guides/onboarding-by-hand.md): each step that `tenir onboard` takes, done yourself, and [what it does not show](guides/onboarding-by-hand.md#what-this-page-does-not-show): a real cluster, a model, notifications, reach and credentials.
 - [Concepts](concepts.md) and [architecture](architecture.md): what you just set up, and how a change flows through it.
 - [Security model](security-model.md): who may do what, and what Tenir does not protect against.

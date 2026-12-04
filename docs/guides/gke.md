@@ -1,0 +1,502 @@
+# Tenir on Google Kubernetes Engine
+
+This guide takes you from a Google Cloud project to a task that Tenir keeps on Google Kubernetes Engine (GKE), and then through an upgrade. It is for ops who want to try Tenir on GKE.
+
+Everything here was tested, once, on one cluster with one node. The commands and outputs are the ones from those runs, with names replaced by placeholders such as `<project>`. What was not tested is listed at the end.
+
+## What was tested
+
+| What | In the test |
+| --- | --- |
+| The cluster | One Standard GKE cluster in one zone, with one `e2-standard-8` node (8 vCPUs, 32 GB, amd64), Kubernetes 1.37.2 |
+| The registry | One Artifact Registry repository, with one key that pushes and one that only reads |
+| The bucket for snapshots | RustFS, an S3-compatible store, run in the cluster over plain HTTP |
+| Onboarding | `tenir onboard` of Tenir 0.7.0, from the cluster with nothing of Tenir's on it to the sample task kept, in 12 minutes 42 seconds |
+| An upgrade | Agent Substrate from v1.0.0 to v1.0.1, with Tenir moving itself first, in 40 minutes |
+
+## 1. Make the cluster and the registry
+
+The tested setup was made with [OpenTofu](https://opentofu.org/). `gcloud` can make the same resources, but the steps on this page were tested with OpenTofu only.
+
+### What the cluster needs, and why
+
+| Setting | Why |
+| --- | --- |
+| A Standard cluster, at Kubernetes 1.36 or 1.37 | Tenir's preflight checks this range for Agent Substrate. The test used `1.37.2-gke.1325000` on the Rapid channel, the only channel that offered 1.37 on 2026-12-02. GKE retires versions: if it refuses this one, take a newer 1.37. |
+| The beta APIs `certificates.k8s.io/v1beta1/clustertrustbundles` and `podcertificaterequests` | Agent Substrate issues its pods' certificates through them. |
+| Dataplane V2 (`ADVANCED_DATAPATH`) | It enforces network policies. A network policy is the only guard of AX's server. |
+| Workload Identity | Agent Substrate's node agent, `atelet`, signs in to the registry as its own Kubernetes service account. |
+| A node of about 8 vCPUs and 32 GB | The platform needs about 6 CPUs and 8 GiB free. The test used one `e2-standard-8`. |
+| `COS_CONTAINERD` nodes | The tested node image. Its kernel, 6.18, is new enough for Agent Substrate, which needs 6.7 or newer. |
+| `fs.inotify.max_user_instances` at 65536 and `fs.inotify.max_user_watches` at 1048576 | More than the node image's defaults, for the sandboxes. |
+
+The registry needs one key that pushes and one that only reads. Two more principals must read it: the nodes' service account, and `atelet`'s Workload Identity principal. `atelet` runs the node's credential plugin inside its own pod, so it signs in as itself and not as the node.
+
+To make service account keys, your project must allow them. Some organizations block them with the policy `iam.disableServiceAccountKeyCreation`.
+
+### The OpenTofu file
+
+This is the tested file, cut down to what Tenir needs. It is Tenir's own, under the same licence. Save it as `main.tf` in an empty folder.
+
+```hcl
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+
+terraform {
+  required_version = ">= 1.8.0"
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = "8.12.0"
+    }
+  }
+}
+
+variable "project" { type = string } # the project's id
+variable "region" { type = string }  # such as us-central1
+variable "zone" { type = string }    # in the region, such as us-central1-a
+variable "name" {
+  type    = string
+  default = "tenir"
+}
+
+provider "google" {
+  project = var.project
+  region  = var.region
+  zone    = var.zone
+
+  # Your own sign-in has no project of its own: count its calls on this one.
+  user_project_override = true
+  billing_project       = var.project
+}
+
+locals {
+  # Agent Substrate's atelet runs the node's image credential plugin inside
+  # its own pod, so it signs in as this principal and not as the node.
+  atelet = "principal://iam.googleapis.com/projects/${data.google_project.this.number}/locations/global/workloadIdentityPools/${var.project}.svc.id.goog/subject/ns/ate-system/sa/atelet"
+}
+
+resource "google_project_service" "api" {
+  for_each = toset([
+    "artifactregistry.googleapis.com",
+    "cloudresourcemanager.googleapis.com",
+    "compute.googleapis.com",
+    "container.googleapis.com",
+    "iam.googleapis.com",
+  ])
+
+  service            = each.key
+  disable_on_destroy = false
+}
+
+data "google_project" "this" {
+  depends_on = [google_project_service.api]
+}
+
+# The network.
+
+resource "google_compute_network" "this" {
+  name                    = var.name
+  auto_create_subnetworks = false
+
+  depends_on = [google_project_service.api]
+}
+
+resource "google_compute_subnetwork" "this" {
+  name                     = var.name
+  network                  = google_compute_network.this.id
+  ip_cidr_range            = "10.10.0.0/20"
+  private_ip_google_access = true
+}
+
+# The cluster.
+
+resource "google_service_account" "node" {
+  account_id   = "${var.name}-node"
+  display_name = "Nodes of ${var.name}"
+
+  depends_on = [google_project_service.api]
+}
+
+resource "google_project_iam_member" "node" {
+  project = var.project
+  role    = "roles/container.defaultNodeServiceAccount"
+  member  = google_service_account.node.member
+}
+
+resource "google_container_cluster" "this" {
+  name     = var.name
+  location = var.zone
+
+  network    = google_compute_network.this.id
+  subnetwork = google_compute_subnetwork.this.id
+  ip_allocation_policy {}
+
+  release_channel {
+    channel = "RAPID"
+  }
+  min_master_version = "1.37.2-gke.1325000"
+
+  # Agent Substrate issues its pods' certificates through these.
+  enable_k8s_beta_apis {
+    enabled_apis = [
+      "certificates.k8s.io/v1beta1/clustertrustbundles",
+      "certificates.k8s.io/v1beta1/podcertificaterequests",
+    ]
+  }
+
+  # AX's server is guarded by a network policy alone: Dataplane V2 enforces it.
+  datapath_provider = "ADVANCED_DATAPATH"
+
+  workload_identity_config {
+    workload_pool = "${var.project}.svc.id.goog"
+  }
+
+  # The test turned these off to leave the node's room to the platform.
+  logging_service    = "none"
+  monitoring_service = "none"
+
+  initial_node_count = 1
+  node_config {
+    machine_type    = "e2-standard-8"
+    image_type      = "COS_CONTAINERD"
+    disk_type       = "pd-balanced"
+    disk_size_gb    = 100
+    service_account = google_service_account.node.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    linux_node_config {
+      # More than Container-Optimized OS's 128 and 8192, for the sandboxes.
+      sysctls = {
+        "fs.inotify.max_user_instances" = "65536"
+        "fs.inotify.max_user_watches"   = "1048576"
+      }
+    }
+  }
+
+  deletion_protection = false
+
+  depends_on = [google_project_iam_member.node]
+}
+
+# The registry, and who may read it and push to it.
+
+resource "google_artifact_registry_repository" "this" {
+  repository_id = var.name
+  location      = var.region
+  format        = "DOCKER"
+
+  depends_on = [google_project_service.api]
+}
+
+resource "google_service_account" "registry" {
+  for_each = { push = "Pushes to", read = "Reads" }
+
+  account_id   = "${var.name}-${each.key}"
+  display_name = "${each.value} the registry ${var.name}"
+
+  depends_on = [google_project_service.api]
+}
+
+resource "google_service_account_key" "registry" {
+  for_each = google_service_account.registry
+
+  service_account_id = each.value.name
+}
+
+resource "google_artifact_registry_repository_iam_member" "this" {
+  for_each = {
+    push   = { role = "roles/artifactregistry.writer", member = google_service_account.registry["push"].member }
+    read   = { role = "roles/artifactregistry.reader", member = google_service_account.registry["read"].member }
+    node   = { role = "roles/artifactregistry.reader", member = google_service_account.node.member }
+    atelet = { role = "roles/artifactregistry.reader", member = local.atelet }
+  }
+
+  location   = google_artifact_registry_repository.this.location
+  repository = google_artifact_registry_repository.this.name
+  role       = each.value.role
+  member     = each.value.member
+
+  # The project's workload identity pool comes with its first cluster.
+  depends_on = [google_container_cluster.this]
+}
+
+# What the next steps read.
+
+output "cluster" {
+  value = {
+    endpoint = "https://${google_container_cluster.this.endpoint}"
+    ca       = google_container_cluster.this.master_auth[0].cluster_ca_certificate
+    context  = "gke_${var.project}_${var.zone}_${google_container_cluster.this.name}"
+  }
+}
+
+output "registry" {
+  value = "${var.region}-docker.pkg.dev/${var.project}/${google_artifact_registry_repository.this.repository_id}"
+}
+
+# Docker configurations: the user is _json_key, the password the key's JSON.
+output "docker_config" {
+  sensitive = true
+  value = {
+    for who, key in google_service_account_key.registry : who => jsonencode({
+      auths = {
+        "${var.region}-docker.pkg.dev" = {
+          auth = base64encode("_json_key:${jsonencode(jsondecode(base64decode(key.private_key)))}")
+        }
+      }
+    })
+  }
+}
+```
+
+OpenTofu keeps the keys in its state file, so keep that folder private.
+
+Sign in to Google once. It opens a browser, and saves a file under `~/.config/gcloud` that OpenTofu and the cluster's sign-in plugin read:
+
+```bash
+gcloud auth application-default login
+gcloud components install gke-gcloud-auth-plugin
+```
+
+Then make it all:
+
+```bash
+tofu init
+tofu apply -var project=<project> -var region=<region> -var zone=<zone>
+```
+
+### A default StorageClass the disk quota allows
+
+Agent Substrate's database claims a 500 GiB volume from the cluster's default StorageClass, a size Tenir cannot change yet ([#186](https://github.com/tenir-dev/tenir/issues/186)), and AX's claims 10 GiB. If the region's disk quota does not allow 500 GiB of that kind of disk, the volume is never made and the install fails.
+
+In the test, the region's SSD quota was 250 GB, so the test made a StorageClass of `pd-standard` disks the default, and took the default mark off GKE's own `standard-rwo`. `pd-standard` disks are slower and are not counted against the SSD quota. To use SSD disks instead, ask Google for a higher quota.
+
+```bash
+kubectl apply -f - <<'YAML'
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: tenir-default
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: pd.csi.storage.gke.io
+parameters:
+  type: pd-standard
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+YAML
+kubectl annotate --overwrite storageclass standard-rwo storageclass.kubernetes.io/is-default-class=false
+```
+
+Run these with `kubectl`, once you have the kubeconfig of step 3 (`export KUBECONFIG=$PWD/kubeconfig`). `tenir preflight` then names the class, the size and the quota:
+
+```text
+met      agent-substrate/default-storage-class: tenir-default is the default StorageClass. A volume of 500Gi will be claimed from tenir-default (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, make a StorageClass of a cheaper kind the default, or ask for a higher quota.
+```
+
+## 2. Choose a bucket for snapshots
+
+Agent Substrate saves sandbox snapshots in an S3-compatible bucket. Tenir needs its endpoint, its name, its region and a file of its keys.
+
+**Google Cloud Storage does not work today.** Its S3 interface refuses Agent Substrate's uploads with `403 SignatureDoesNotMatch`. The cause is Agent Substrate's object-store plugin: its signature covers the `Accept-Encoding` header, and Google does not accept that. It is not something Tenir can change ([#184](https://github.com/tenir-dev/tenir/issues/184)).
+
+So use one of these:
+
+- **A bucket of another provider** that speaks S3, such as AWS S3, Cloudflare R2 or Hetzner Object Storage. None has been tested with Tenir yet.
+- **A store you run in the cluster**, such as RustFS or MinIO. This is what the test did: RustFS 1.0.7 in its own namespace, over plain HTTP, at `http://<service>.<namespace>.svc.cluster.local:9000`. Agent Substrate wrote its snapshots there and deleted them when the tasks ended. The test's store had no volume, so it kept nothing across a restart. That is fine for a test, and not for keeping snapshots.
+
+`tenir preflight` checks the bucket from your machine, not from the cluster. It sends one signed `HEAD` request and tries no upload. A store that only the cluster can reach fails this check ([#185](https://github.com/tenir-dev/tenir/issues/185)). The test got past it with a port-forward to the store and a proxy on the machine. A bucket that both your machine and the cluster can reach avoids this.
+
+## 3. Write the files Tenir reads
+
+Tenir reads credentials from files only. It never asks a credential helper or the keychain, and it refuses a Docker configuration that leaves a registry to `credsStore` or `credHelpers`.
+
+**The registry's two files.** Each is a Docker configuration whose `auths` hold an Artifact Registry key as the user `_json_key`:
+
+```json
+{"auths": {"<region>-docker.pkg.dev": {"auth": "<base64 of _json_key:<the key's JSON>>"}}}
+```
+
+The OpenTofu file above makes both:
+
+```bash
+tofu output -json docker_config | jq -er .push > registry-push.json
+tofu output -json docker_config | jq -er .read > registry-read.json
+chmod 600 registry-push.json registry-read.json
+```
+
+**The bucket's keys.** A file of two lines:
+
+```text
+AWS_ACCESS_KEY_ID=<key id>
+AWS_SECRET_ACCESS_KEY=<secret key>
+```
+
+**The kubeconfig and its context.** The test wrote a kubeconfig whose user runs `gke-gcloud-auth-plugin` with your Google sign-in from step 1, both named by their full paths:
+
+```bash
+cluster=$(tofu output -json cluster)
+jq -n --argjson c "$cluster" \
+  --arg plugin "$(command -v gke-gcloud-auth-plugin)" \
+  --arg adc "$HOME/.config/gcloud/application_default_credentials.json" '{
+  apiVersion: "v1", kind: "Config", "current-context": $c.context,
+  clusters: [{name: $c.context, cluster: {server: $c.endpoint, "certificate-authority-data": $c.ca}}],
+  contexts: [{name: $c.context, context: {cluster: $c.context, user: $c.context}}],
+  users: [{name: $c.context, user: {exec: {
+    apiVersion: "client.authentication.k8s.io/v1beta1", command: $plugin,
+    args: ["--use_application_default_credentials"],
+    env: [{name: "GOOGLE_APPLICATION_CREDENTIALS", value: $adc}],
+    interactiveMode: "Never", provideClusterInfo: true}}}]}' > kubeconfig
+chmod 600 kubeconfig
+```
+
+Its context is `gke_<project>_<zone>_<cluster>`. `gcloud container clusters get-credentials` also writes a kubeconfig, but the test did not use it.
+
+## 4. Onboard
+
+You also need what the [quickstart](../quickstart.md#what-you-need) lists for every cluster: `tenir`, a signed-in `gh`, and a GitHub account or organisation. Then:
+
+```bash
+tenir onboard \
+  --kubeconfig kubeconfig --context gke_<project>_<zone>_<cluster> \
+  --registry <region>-docker.pkg.dev/<project>/<repository> \
+  --registry-auth registry-push.json --registry-read-auth registry-read.json \
+  --snapshot-endpoint <url> --snapshot-bucket <bucket> --snapshot-region <region> \
+  --snapshot-keys snapshot-keys.env \
+  --image-credential-provider-config /etc/srv/kubernetes/cri_auth_config.yaml \
+  --image-credential-provider-bin-dir /home/kubernetes/bin \
+  --images-from tenir-images
+```
+
+- The two `--image-credential-provider-*` paths are where a GKE node keeps its image sign-in settings and the program that signs in. Without them, `atelet` pulls the tasks' images without signing in, which a private repository refuses.
+- `--images-from` is there because Tenir's own images are private for now. Download them first with `gh run download --repo tenir-dev/tenir --name tenir-images-<version> --dir tenir-images`.
+- [The reference](../reference/cli.md#tenir-onboard) has every flag.
+
+### What you see and approve
+
+`tenir onboard` asks before its first change on each side: before it installs Tenir on the cluster, and before it creates the record repository on GitHub. On GitHub, you click four pages to make Tenir's two apps, as the [quickstart](../quickstart.md#what-you-will-click) says. Later it asks you twice, as ops: to approve the platform's first build, and to approve the sample task's placement. In the test, `--yes` and `--approve build,placement` gave these answers beforehand.
+
+These are lines from the tested run, cut down:
+
+```text
+12:30:12    5. done   Read the cluster tenir through its context, and judge what it offers against what this release's packs need, with the registry <registry>.
+12:30:33   12. done   Copy every image this release's packs pin into the cluster's registry, by digest.
+12:30:57   13. done   Install Tenir on the cluster tenir, as you, through the context <context>: Argo CD, the keeper and its Secrets. Then wait for the keeper.
+12:32:13   15. done   Build the sample agent echo, push it to the registry, declare it as team growth's workload, and accept it.
+12:32:48        #71 "Build the platform on tenir: 9 steps of 5 components" is open, and the gate judges it
+12:33:24        Approved #71 "Build the platform on tenir: 9 steps of 5 components" in your name, as ops.
+12:34:17        #71 "Build the platform on tenir: 9 steps of 5 components" passed the gate, and the keeper merges it
+12:38:06   16. done   Approve the platform's first build on tenir in your name, as ops, when its pull request is there; then wait until the build is done.
+12:38:59        #73 "Place growth/echo on tenir" is open, and the gate judges it
+12:39:37        Approved #73 "Place growth/echo on tenir" in your name, as ops.
+12:40:34   17. done   Approve the placement of growth/echo on tenir in your name, as ops, when its pull request is there; then wait until it is merged.
+12:42:44   18. done   Wait until growth/echo is kept: its scenario proven.
+12:42:44 Every step is done.
+```
+
+Without `--approve`, it asks `Approve #71 "…" in your name, as ops?` at that point, and goes on once you answer yes.
+
+### How long it takes
+
+In the test, it took 12 minutes 42 seconds from the start to the task kept. The build's pull request opened after 2 minutes 40 seconds. Two things were already done before that run, so a first run takes longer:
+
+- the GitHub apps and the record repository were made in an earlier run;
+- the platform's images were in the registry from an earlier run. Only Tenir's own image was copied. A first run copies about 4.6 GB.
+
+### What preflight said
+
+`tenir preflight` reported `10 met, 0 not met, 2 unknown` on the tested cluster. The two it cannot know from the Kubernetes API are the feature gate `ClusterTrustBundleProjection` and the kernel's memory pressure counters (PSI). The run passed with both unknown.
+
+## 5. Upgrade
+
+A newer Tenir release can pin newer components. The keeper then moves itself and the platform, one pull request per step. [Upgrading](upgrading.md) explains how. On GKE:
+
+**First, copy the new release's images** into your registry, with the new release's `tenir`:
+
+```bash
+tenir copy-images --to <region>-docker.pkg.dev/<project>/<repository> \
+  --registry-config registry-push.json --from-layouts tenir-images
+```
+
+Nothing else checks that the images are there ([#182](https://github.com/tenir-dev/tenir/issues/182)). `tenir copy-images` copies Tenir's own image first, and the keeper finds the new release by that image's tag. So the keeper may open its first pull request while the copy goes on. **Approve nothing until the copy has ended.** In the test it ended like this, after 131 seconds:
+
+```text
+21 images: 11 copied, 10 there already, 0 failed.
+```
+
+**Then approve the pull requests as they come.** In the test, from Agent Substrate v1.0.0 to v1.0.1, they came in this order:
+
+1. `Move tenir <version>: the image step`, then `the keeper step`: Tenir moves itself first.
+2. `Move agent-substrate v1.0.1:` the steps `certificates`, `node-agent`, `pause`, `worker-pools`, `backup`, `api-server`, `controller`, `network`, `sandbox-config`, `rest` and `installer`.
+3. `Move agent-substrate v1.0.1: done`. It needs no approval.
+
+With the charter that `tenir init` writes, ops approve every step: 13 pull requests here. The workers moved before the backup, the backup ended before the API server moved, and the install's Job ran again only at the `installer` step. [Upgrading](upgrading.md#an-upgrade-on-gke) has the times.
+
+**Follow it with `tenir status`.** It names the pull request that waits, and the step each component is at:
+
+```text
+$ tenir status
+tenir: Tenir 0.7.900, waiting on #100, Move agent-substrate v1.0.1: the certificates step; 8 ticks, the last at 2026-12-04T02:25:44.477354705Z
+
+Components
+  NAME             VERSION       WHY
+  argo-cd          v3.6.1        The cluster has no GitOps engine.
+  agent-substrate  v1.0.0        Tasks run in gVisor sandboxes on Agent Substrate.
+  tenir-workers    v1.0.0        The accepted workloads' runs, and AX's canary task.
+  ax               28c414720e32  Tasks are AX tasks.
+  tenir            v0.7.0        Tenir 0.7.900 is released. (changing: upgrade to v0.7.900, at its step keeper (upgrade-tenir-v0-7-900))
+
+Open decisions
+  #100 Move agent-substrate v1.0.1: the certificates step
+    waits for approvals the charter asks for
+
+Workloads
+  NAME         STATE  WHY
+  growth/echo  kept   its scenarios passed at 6af82cab0f70: says-its-goal: 2 of 2 runs passed, 2 needed
+```
+
+0.7.900 was a test build of Tenir, never released. While the runs are paused, from the `pause` step to the end, `tenir run` is refused with `409 Conflict`. This is by design. In the test, a run asked for 40 seconds after the end ran.
+
+If a step fails, answering `retry` does not run its failed Job again ([#181](https://github.com/tenir-dev/tenir/issues/181)). Delete the Job first, as [known limits](upgrading.md#known-limits) says.
+
+## 6. What is not proven on GKE
+
+- More than one node.
+- An upgrade that changes the database, as a minor release would. The tested upgrade was a patch release, so the schema stayed the same.
+- An undo or a restore. No step failed in the tested upgrade ([#193](https://github.com/tenir-dev/tenir/issues/193)).
+- A bucket of a real provider, over TLS. The tested store ran in the cluster over plain HTTP.
+- Google Cloud Storage for snapshots. It refuses them today, as step 2 says.
+- A Kubernetes other than GKE, on Google or anywhere else, apart from kind.
+
+## Remove Tenir
+
+```bash
+tenir onboard down --context gke_<project>_<zone>_<cluster>
+```
+
+It asks first, unless you pass `--yes`. In the test it said:
+
+```text
+Removed from tenir, through the context <context>: Application argocd/tenir-system, Application argocd/tenir-apps, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, Namespace tenir-system, ClusterRoleBinding tenir-reader, ClusterRole tenir-reader. The cluster, the registry and the record stay, and tenir onboard installs Tenir again.
+```
+
+It removes Tenir only, not the platform. These stay:
+
+- the platform's namespaces: `argocd`, `ate-system`, `ax-system`, `podcertificate-controller-system`, `tenir-install`, `tenir-workers` and `tenir-runs-<team>`, with their volumes, the 500 GiB disk among them;
+- the images in your registry, and the bucket;
+- the record repository and the two apps on GitHub.
+
+[Uninstalling](uninstalling.md) says what each of these does and how to remove it. To remove everything Google holds, run `tofu destroy` with the same variables, in the folder that holds the state. GKE keeps the disks of the volumes when a cluster is deleted, so the tested setup's clean-up deleted those disks too. Check for them.
+
+## Related
+
+- [Quickstart](../quickstart.md): the same steps on any cluster.
+- [Upgrading Tenir and the platform](upgrading.md)
+- [How the upstream projects behave](../reference/upstream.md), for snapshot storage and private images
+- [Security model](../security-model.md#not-yet-proven): what is not yet proven, everywhere
