@@ -655,12 +655,16 @@ fn platform_changes(
                         });
                     }
                 }
-                // Opening a change at a step, or moving to the next, is
-                // judged by that step; the marker's other fields stay notes.
+                // Opening a change at a step, moving to the next, or running
+                // the step under way again, which takes its Jobs out of the
+                // tree and brings them back, is judged by that step; the
+                // marker's other fields stay notes.
                 let stepped = h.change.as_ref().filter(|now| {
-                    b.change
-                        .as_ref()
-                        .is_none_or(|before| before.step != now.step || before.phase != now.phase)
+                    b.change.as_ref().is_none_or(|before| {
+                        before.step != now.step
+                            || before.phase != now.phase
+                            || before.rerun != now.rerun
+                    })
                 });
                 if let Some(now) = stepped {
                     out.push(Change::ComponentStepped {
@@ -676,6 +680,7 @@ fn platform_changes(
                         let mut moved = before.clone();
                         moved.step = now.step.clone();
                         moved.phase = now.phase;
+                        moved.rerun = now.rerun;
                         &moved == now
                     }
                     // A marker that opens is the step's change.
