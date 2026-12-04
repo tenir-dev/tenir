@@ -154,7 +154,7 @@ The [roadmap](ROADMAP.md) says what comes next, and the [security model](docs/se
 ## 📚 Documentation
 
 - [Quickstart](docs/quickstart.md) · [Concepts](docs/concepts.md) · [Architecture](docs/architecture.md) · [Security model](docs/security-model.md)
-- Guides: [onboarding by hand](docs/guides/onboarding-by-hand.md) · [setting up the gate](docs/guides/gate-setup.md) · [upgrading](docs/guides/upgrading.md) · [uninstalling](docs/guides/uninstalling.md)
+- Guides: [onboarding by hand](docs/guides/onboarding-by-hand.md) · [GKE](docs/guides/gke.md) · [setting up the gate](docs/guides/gate-setup.md) · [upgrading](docs/guides/upgrading.md) · [uninstalling](docs/guides/uninstalling.md)
 - Reference: [CLI](docs/reference/cli.md) · [the record](docs/reference/record.md) · [packs](docs/reference/packs.md)
 - [Design decisions](docs/adr/README.md)
 

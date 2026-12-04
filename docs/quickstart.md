@@ -19,6 +19,8 @@ This page takes you from a Kubernetes cluster and a registry of your own to an a
 | [`gh`](https://cli.github.com/), signed in, with the scopes `repo`, `read:org` and `workflow` | Creates the record repository and its gate, as you. `gh auth login` gives the first two, and `gh auth refresh -h github.com -s workflow` adds the third. |
 | A GitHub account or organisation, on any plan | Holds the record. No paid plan and no runner of yours: the gate runs on GitHub's own runners, and the keeper enforces it on every account. Where the plan allows a ruleset on a private repository, onboarding adds one, so that GitHub enforces the gate too. |
 
+On Google Kubernetes Engine, [Tenir on GKE](guides/gke.md) gives the tested cluster, registry and files, ready to copy.
+
 `tenir onboard discover`, in step 2, reports what [`tenir preflight`](reference/cli.md#tenir-preflight) finds on the cluster, and reads the registry, and it says what to change. The step `preflight` of `tenir onboard` then checks each requirement, the bucket too, and stops on one that is not met. It does not need the kernel's memory pressure counters (PSI), but without them Tenir does not learn that a run was killed for memory. Rancher Desktop's VM has them off; [onboarding by hand](guides/onboarding-by-hand.md#what-you-need) says how to see them.
 
 Nothing else: `tenir onboard` needs no Docker, Go, Rust, `kubectl`, `crane` or `jq`, and runs no runner of yours.
@@ -92,6 +94,7 @@ tenir runs growth/echo
 
 ## Next
 
+- [Tenir on Google Kubernetes Engine](guides/gke.md): the setup that was tested on GKE, step by step, and an upgrade.
 - [Onboarding by hand](guides/onboarding-by-hand.md): each step that `tenir onboard` takes, done yourself, and [what it does not show](guides/onboarding-by-hand.md#what-this-page-does-not-show): a real cluster, a model, notifications, reach and credentials.
 - [Concepts](concepts.md) and [architecture](architecture.md): what you just set up, and how a change flows through it.
 - [Security model](security-model.md): who may do what, and what Tenir does not protect against.
