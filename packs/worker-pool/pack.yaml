@@ -13,7 +13,7 @@ images:
   worker: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.1@sha256:fd0c6a46d6c69d485856171e632906e774594bea9d00011a4d7038be3e084a2a
 requires:
   - id: memory-pressure
-    source: "Agent Substrate v1.0.0, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records"
+    source: "Agent Substrate v1.0.1, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records"
     check: memoryPressure
 # The planner sizes the pool from the accepted workloads (tenir_packs::sizing):
 # one worker per run that may exist at once, plus one, each fitting the

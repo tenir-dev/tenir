@@ -8,7 +8,7 @@ build:
 components:
 - name: agent-substrate
   pack: agent-substrate
-  version: v1.0.0
+  version: v1.0.1
   parameters:
     routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
     globalOwners: system:serviceaccount:ax-system:ax-server
@@ -27,7 +27,7 @@ components:
   - growth/triage
 - name: tenir-workers
   pack: worker-pool
-  version: v1.0.0
+  version: v1.0.1
   parameters:
     size: 2
     workerCpu: '1'

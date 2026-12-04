@@ -251,19 +251,14 @@ fn an_older_substrate_moves_in_upstream_s_order() {
     .map(|(id, undo)| (id.to_owned(), undo));
     assert_eq!(ids(&minor), upstream);
 
-    // A patch release, from a pack pinned one patch later, backs the database
-    // up too.
-    let pack = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packs/agent-substrate/pack.yaml"),
-    )
-    .unwrap()
-    .replace("  release: v1.0.0", "  release: v1.0.1");
-    let patched = Index::builtin_with([("agent-substrate/pack.yaml".to_owned(), pack)]).unwrap();
+    // A patch release, the move of this release, backs the database up too.
+    let packs_at = packs.get("agent-substrate").unwrap().pin.version();
+    assert_eq!(packs_at, "v1.0.1");
     substrate_at(&mut built, "v1.0.0");
     let patch = plan(
         &with_platform(record(), built),
         &lab(),
-        &patched,
+        &packs,
         &inputs(true),
     );
     assert_eq!(ids(&patch), upstream);

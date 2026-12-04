@@ -7,7 +7,7 @@ approvals: []
 passes: true
 expect:
   - { change: platform lab added, outcome: allowed }
-  - { change: component lab/agent-substrate installed at v1.0.0, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
+  - { change: component lab/agent-substrate installed at v1.0.1, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
   - { change: component lab/agent-substrate at step installer-access of its install, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
   - { change: generated platform/lab/REBUILD.md added, outcome: allowed }
   - { change: generated platform/lab/system/agent-substrate/installer-access.yaml added, outcome: allowed }

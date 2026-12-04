@@ -80,11 +80,11 @@ release: 0.3.0
 components:
   - name: agent-substrate
     pack: agent-substrate
-    version: v1.0.0
+    version: v1.0.1
     reason: Tasks run in gVisor sandboxes on Agent Substrate.
   - name: {POOL}
     pack: worker-pool
-    version: v1.0.0
+    version: v1.0.1
     parameters: {{ size: 2, workerCpu: \"1\", workerMemory: 2Gi }}
     reason: The trial's run.
   - name: ax

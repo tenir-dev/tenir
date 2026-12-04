@@ -10,7 +10,7 @@ expect:
   - { change: changelog lab/build-lab-0-6-2 added, outcome: allowed, why: Tenir writes the changelog }
   - { change: platform lab added, outcome: allowed, why: "Tenir's own notes in platform.yaml" }
   - { change: "platform lab opens its first build, build-lab-0-6-2", outcome: allowed, why: "a first build on an empty cluster: each of its steps is judged" }
-  - { change: component lab/agent-substrate installed at v1.0.0, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
+  - { change: component lab/agent-substrate installed at v1.0.1, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
   - { change: component lab/agent-substrate at step installer-access of its install, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
   - { change: component lab/agent-substrate at step install of its install, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
   - { change: component lab/agent-substrate at step access-policy of its install, outcome: needs, from: [ops], class: reach, why: authority.reach is ask }
@@ -19,7 +19,7 @@ expect:
   - { change: component lab/ax at step server of its install, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
   - { change: component lab/tenir installed at v0.7.0, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
   - { change: component lab/tenir at step keeper of its install, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
-  - { change: component lab/tenir-workers installed at v1.0.0, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
+  - { change: component lab/tenir-workers installed at v1.0.1, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
   - { change: component lab/tenir-workers at step pool of its install, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
   - { change: generated platform/lab/REBUILD.md added, outcome: allowed }
   - { change: generated platform/lab/system/agent-substrate/access-policy.yaml added, outcome: allowed }

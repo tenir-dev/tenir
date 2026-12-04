@@ -18,8 +18,8 @@ Each pack under `packs/` names the version it installs in `pin`. Tenir 0.7.0 pin
 | --- | --- | --- | --- |
 | Tenir itself | `tenir` | release `v0.7.0` | |
 | Argo CD, when the cluster has no GitOps engine | `argo-cd` | release `v3.6.1` | |
-| Agent Substrate | `agent-substrate` | release `v1.0.0` | |
-| The worker pool, `tenir-workers` | `worker-pool` | release `v1.0.0` | Agent Substrate `v1.0.x` |
+| Agent Substrate | `agent-substrate` | release `v1.0.1` | |
+| The worker pool, `tenir-workers` | `worker-pool` | release `v1.0.1` | Agent Substrate `v1.0.x` |
 | AX | `ax` | commit `28c414720e32` | Agent Substrate `v1.0.x` |
 
 The keeper knows only the pins of the release it runs, and moves a component only to the version its release pins. The record's `platform/<cluster>/platform.yaml` says which version each component is at, which Tenir release the record follows (`release`), and any change under way.
@@ -268,8 +268,8 @@ From this release the new workflow reads no workload's image, and the keeper che
 ## How Tenir tests upgrades
 
 - **AX.** An end-to-end scenario builds the platform with the previous release's AX commit and keeps two sample workloads on it. The keeper then runs with this release's packs and moves AX through all eight steps, and both workloads must end kept and running on the new commit, with every step and its evidence in the changelog entry.
-- **Agent Substrate.** Upstream has no release after `v1.0.0` yet. The scenario writes `v0.9.0` into the record and lets the keeper move it to `v1.0.0`: every step's Job runs, the pool rolls and the database is backed up, but no version really changes.
-- **Several components in one release.** The keeper's tests drive Tenir's own move, then Agent Substrate with its workers, against a local Git host with the gate, with the keeper's judging of `main`, and AX after them. No such release exists yet, so no cluster has run one.
+- **Agent Substrate.** An end-to-end scenario builds the platform with Agent Substrate `v1.0.0` and its workers, and keeps a sample workload on it. The keeper then runs with this release's packs and moves both to `v1.0.1`. Every step's Job must run, the workers and the API server must move to the new images, the API server only after the database's backup, and the workload must still run. This scenario has not run on a cluster yet.
+- **Several components in one release.** The keeper's tests drive Tenir's own move, then Agent Substrate with its workers, against a local Git host with the gate, with the keeper's judging of `main`, and AX after them. No cluster has run such a move yet.
 - **Tenir itself.** Covered by the keeper's tests against a local Git host, not yet end to end on a cluster.
 
 See [Testing](../contributing/testing.md) for how to run them.

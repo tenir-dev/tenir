@@ -4,7 +4,7 @@
 # Stand-ins for the cluster, the registry and the bucket a person brings to
 # tenir onboard, made in Docker by the test, never by Tenir:
 #
-#   tenir-any-test      a kind cluster, as Agent Substrate v1.0.0's
+#   tenir-any-test      a kind cluster, as Agent Substrate v1.0.1's
 #                       hack/create-kind-cluster.sh makes it: one node,
 #                       Kubernetes 1.37, IPv4, on the Docker network tenir-any
 #   tenir-any-registry  a registry that anyone may pull from and that takes a
@@ -139,7 +139,7 @@ check_tools() {
 # made, its kubelet has the credential provider in it.
 kind_config() {
   cat <<'EOF'
-# The cluster that Agent Substrate v1.0.0's hack/create-kind-cluster.sh
+# The cluster that Agent Substrate v1.0.1's hack/create-kind-cluster.sh
 # makes, with its defaults: one node, IPv4, and no /dev/kvm.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4

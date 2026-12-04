@@ -5,6 +5,6 @@ release: 0.2.0
 components:
   - name: tenir-workers
     pack: worker-pool
-    version: v1.0.0
+    version: v1.0.1
     parameters: { size: 1, workerCpu: "500m", workerMemory: 512Mi }
     reason: AX's canary task, before any workload is accepted.

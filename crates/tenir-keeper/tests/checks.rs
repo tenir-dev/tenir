@@ -224,7 +224,7 @@ impl Probe for Fake {
         }])
     }
     async fn rolls(&self, to: &str) -> Result<Vec<(String, RollState)>, String> {
-        assert_eq!(to, "agent-substrate v1.0.0", "as the pool's template says");
+        assert_eq!(to, "agent-substrate v1.0.1", "as the pool's template says");
         Ok(self.rolls.clone())
     }
 }
@@ -391,7 +391,7 @@ async fn the_survey_adopts_substrate_at_the_pinned_release_and_refuses_the_rest(
         .survey(&lab(), substrate, packs.get("agent-substrate").unwrap())
         .await
     else {
-        panic!("Agent Substrate v1.0.0 is adoptable");
+        panic!("Agent Substrate v1.0.1 is adoptable");
     };
     assert!(
         evidence
@@ -421,7 +421,7 @@ async fn the_survey_adopts_substrate_at_the_pinned_release_and_refuses_the_rest(
     let mut other = Fake::healthy(&packs);
     other.images.insert(
         ("ate-system".into(), "ate-api-server".into()),
-        vec!["ghcr.io/agent-substrate/substrate/ateapi:v1.0.1@sha256:1111111111111111111111111111111111111111111111111111111111111111".into()],
+        vec!["ghcr.io/agent-substrate/substrate/ateapi:v1.0.0@sha256:1111111111111111111111111111111111111111111111111111111111111111".into()],
     );
     assert_eq!(
         checks(other)
@@ -429,7 +429,7 @@ async fn the_survey_adopts_substrate_at_the_pinned_release_and_refuses_the_rest(
             .await,
         Found::Foreign {
             difference:
-                "Agent Substrate v1.0.1 runs in ate-system, and this release's pack pins v1.0.0"
+                "Agent Substrate v1.0.0 runs in ate-system, and this release's pack pins v1.0.1"
                     .into()
         }
     );
@@ -569,7 +569,7 @@ async fn workers_that_have_rolled_pass() {
     let check = rolled(vec![pool("tenir-workers", RollState::Done { workers: 2 })]).await;
     assert_eq!(check.result, CheckResult::Passed, "{check:?}");
     assert!(
-        check.evidence.contains("agent-substrate v1.0.0"),
+        check.evidence.contains("agent-substrate v1.0.1"),
         "{check:?}"
     );
 }

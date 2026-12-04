@@ -4,6 +4,8 @@ Tenir builds on [Agent Substrate](https://github.com/agent-substrate/substrate) 
 
 Unless a section says otherwise, the measurements were taken with Agent Substrate v1.0.0 (commit `b34fbee74290`) and AX at commit `68877621f9e2`, on one kind node (`kindest/node:v1.37.0`, Kubernetes 1.37.0, containerd 2.3.4, arm64) with 12 CPUs and 7.75 GiB of memory given to Docker.
 
+Tenir pins Agent Substrate v1.0.1 now, and the measurements were not repeated on it. v1.0.1 changes the router, the egress gateway and the credential provider. The API server, the controller, the node agent and the worker have the same source as at v1.0.0, and so do the API's definitions and the database schema.
+
 ## Resources on one kind node
 
 AX's own kind setup (`make e2e-setup`) brings gVisor, Agent Substrate and AX up on one kind node without changes, and AX's end-to-end suite passes there with its default four workers.
@@ -61,7 +63,7 @@ So on kind, the charter's registry must be one that a worker can read without si
 
 ## The installer's settings
 
-Agent Substrate v1.0.0 publishes no installer binary or image, so Tenir builds one around `ate-setup` and runs it as a Kubernetes Job. It reads its settings from a `SubstrateInstall` document mounted from a ConfigMap. The installer refuses a document that breaks its rules:
+Agent Substrate v1.0.1 publishes no installer binary or image, so Tenir builds one around `ate-setup` and runs it as a Kubernetes Job. It reads its settings from a `SubstrateInstall` document mounted from a ConfigMap. The installer refuses a document that breaks its rules:
 
 - a setting that holds a list is one comma-separated string; a YAML list is refused;
 - a setting that holds JSON is a quoted string; a nested map is read as more keys;

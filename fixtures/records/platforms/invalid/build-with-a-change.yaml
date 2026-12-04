@@ -11,6 +11,6 @@ components:
     reason: The cluster has no GitOps engine.
   - name: agent-substrate
     pack: agent-substrate
-    version: v1.0.0
+    version: v1.0.1
     reason: Tasks run in gVisor sandboxes on Agent Substrate.
     change: { phase: install, step: install, entry: 20261201t090000-install-agent-substrate }

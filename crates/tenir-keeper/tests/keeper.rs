@@ -70,7 +70,7 @@ async fn a_valid_record_with_nothing_open_starts_the_plan() {
     let keeper = keeper(host(&dir, "lab"));
     let status = keeper.tick().await;
     assert!(
-        matches!(&status, Status::Opened { title, .. } if title == "Install tenir-workers v1.0.0: the pool step"),
+        matches!(&status, Status::Opened { title, .. } if title == "Install tenir-workers v1.0.1: the pool step"),
         "{status:?}"
     );
 }

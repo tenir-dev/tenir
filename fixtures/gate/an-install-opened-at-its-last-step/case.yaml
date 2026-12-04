@@ -8,7 +8,7 @@ approvals: []
 passes: false
 expect:
   - { change: platform lab added, outcome: allowed }
-  - { change: component lab/agent-substrate installed at v1.0.0, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
+  - { change: component lab/agent-substrate installed at v1.0.1, outcome: allowed, class: platform-install, why: authority.platform-install is alone }
   - { change: component lab/agent-substrate at step installer-access of its install, outcome: allowed, class: platform-install }
   - { change: component lab/agent-substrate at step install of its install, outcome: allowed, class: platform-install }
   - { change: component lab/agent-substrate at step access-policy of its install, outcome: needs, from: [ops], class: reach, why: authority.reach is ask }

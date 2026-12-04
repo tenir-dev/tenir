@@ -190,7 +190,7 @@ async fn builds_the_worker_pool_and_ax_step_by_step() {
     assert_eq!(
         opened,
         [
-            "Install tenir-workers v1.0.0: the pool step",
+            "Install tenir-workers v1.0.1: the pool step",
             "Install ax 28c414720e32: the database step",
             "Install ax 28c414720e32: the server step",
             "Install ax 28c414720e32: done",
@@ -210,13 +210,13 @@ async fn builds_the_worker_pool_and_ax_step_by_step() {
     assert!(
         database
             .lines()
-            .any(|p| p == "changelog/lab/install-tenir-workers-v1-0-0.yaml"),
+            .any(|p| p == "changelog/lab/install-tenir-workers-v1-0-1.yaml"),
         "{database}"
     );
     assert!(
         keeper
             .host
-            .find_change("tenir/install-tenir-workers-v1-0-0-done")
+            .find_change("tenir/install-tenir-workers-v1-0-1-done")
             .await
             .unwrap()
             .is_none()
@@ -225,7 +225,7 @@ async fn builds_the_worker_pool_and_ax_step_by_step() {
     let lab = Name::new("lab").unwrap();
     let workers = &record.changelog[&(
         lab.clone(),
-        tenir_record::Id::new("install-tenir-workers-v1-0-0").unwrap(),
+        tenir_record::Id::new("install-tenir-workers-v1-0-1").unwrap(),
     )];
     assert_eq!(workers.outcome, Some(Outcome::Done));
     assert!(
@@ -331,7 +331,7 @@ async fn a_declined_change_is_not_opened_again() {
     };
     let opened = keeper
         .host
-        .find_change("tenir/install-tenir-workers-v1-0-0-pool")
+        .find_change("tenir/install-tenir-workers-v1-0-1-pool")
         .await
         .unwrap()
         .expect("the change");
@@ -344,7 +344,7 @@ async fn a_declined_change_is_not_opened_again() {
     let lab = Name::new("lab").unwrap();
     let entry = &record.changelog[&(
         lab.clone(),
-        tenir_record::Id::new("install-tenir-workers-v1-0-0").unwrap(),
+        tenir_record::Id::new("install-tenir-workers-v1-0-1").unwrap(),
     )];
     assert_eq!(entry.outcome, Some(Outcome::Declined));
     assert_eq!(entry.steps[0].result, Some(StepResult::Declined));
@@ -413,7 +413,7 @@ async fn a_recorded_decline_is_taken_back_by_its_file_and_reopening() {
     // The planner moves past it, and the status says how to take it back.
     keeper.tick().await;
     let closed = keeper.closed.lines();
-    let entry = "changelog/lab/install-tenir-workers-v1-0-0.yaml";
+    let entry = "changelog/lab/install-tenir-workers-v1-0-1.yaml";
     assert!(
         closed.iter().any(|l| l.number == Some(change)
             && l.way_back.contains(entry)
@@ -464,7 +464,7 @@ async fn a_change_reopened_under_its_recorded_decline_says_what_to_remove() {
         !matches!(next, Status::Failed { .. } | Status::Waiting { .. }),
         "{next:?}"
     );
-    let entry = "changelog/lab/install-tenir-workers-v1-0-0.yaml";
+    let entry = "changelog/lab/install-tenir-workers-v1-0-1.yaml";
     let comments = keeper.host.comments(&first).await.unwrap();
     assert!(
         comments.iter().any(|c| c.body.contains(entry)),
@@ -843,7 +843,7 @@ async fn anything_else_found_is_reported_and_tenir_stops() {
     .unwrap();
     let source = GitDir(host.repository().to_owned());
     let difference =
-        "Agent Substrate v1.0.1 runs in ate-system, and this release's pack pins v1.0.0".to_owned();
+        "Agent Substrate v1.0.0 runs in ate-system, and this release's pack pins v1.0.1".to_owned();
     let keeper = Keeper::new(
         Name::new("lab").unwrap(),
         host,
@@ -869,7 +869,7 @@ async fn anything_else_found_is_reported_and_tenir_stops() {
     assert!(
         keeper
             .host
-            .find_change("tenir/install-agent-substrate-v1-0-0-installer-access")
+            .find_change("tenir/install-agent-substrate-v1-0-1-installer-access")
             .await
             .unwrap()
             .is_none()
@@ -1019,16 +1019,16 @@ async fn a_branch_left_without_a_pull_request_does_not_stop_the_change() {
     let dir = TempDir::new().unwrap();
     let host =
         LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate(false)).unwrap();
-    orphan(host.repository(), "tenir/install-tenir-workers-v1-0-0-pool");
+    orphan(host.repository(), "tenir/install-tenir-workers-v1-0-1-pool");
     let keeper = keeper(host, None);
     let opened = keeper.tick().await;
     assert!(
-        matches!(&opened, Status::Opened { title, .. } if title == "Install tenir-workers v1.0.0: the pool step"),
+        matches!(&opened, Status::Opened { title, .. } if title == "Install tenir-workers v1.0.1: the pool step"),
         "{opened:?}"
     );
     let change = keeper
         .host
-        .find_change("tenir/install-tenir-workers-v1-0-0-pool")
+        .find_change("tenir/install-tenir-workers-v1-0-1-pool")
         .await
         .unwrap()
         .expect("its pull request");
@@ -1454,7 +1454,7 @@ async fn a_step_whose_objects_stay_unhealthy_fails_when_its_time_is_up() {
     keeper.apply_within = std::time::Duration::ZERO;
     let failed = keeper.tick().await;
     assert!(
-        matches!(&failed, Status::Opened { title, .. } if title == "Install tenir-workers v1.0.0: the pool step failed its checks"),
+        matches!(&failed, Status::Opened { title, .. } if title == "Install tenir-workers v1.0.1: the pool step failed its checks"),
         "{failed:?}"
     );
     assert!(matches!(keeper.tick().await, Status::Merged { .. }));
@@ -1628,7 +1628,7 @@ async fn a_step_merged_an_hour_after_it_started_still_gets_its_time() {
     };
     assert_eq!(
         title,
-        "Install tenir-workers v1.0.0: the pool step failed its checks"
+        "Install tenir-workers v1.0.1: the pool step failed its checks"
     );
     let undoing = record_at(&keeper.host, &open_change(&keeper.host, *undo).await.head);
     let checks = &undoing.changelog[&key].steps[0].checks;
@@ -1689,7 +1689,7 @@ async fn a_revert_goes_back_to_where_the_change_began() {
     assert!(record.platforms[&lab].component("ax").is_some());
     let source = GitDir(keeper.host.repository().to_owned());
     let reverted =
-        tenir_keeper::execute::reverting(&source, &record, &lab, "install-tenir-workers-v1-0-0")
+        tenir_keeper::execute::reverting(&source, &record, &lab, "install-tenir-workers-v1-0-1")
             .await
             .unwrap()
             .expect("a revert");
@@ -1853,7 +1853,7 @@ async fn a_build_opens_no_pull_request_only_to_say_done_between_two_components()
                         tenir_charter::Outcome::Allowed { .. }
                     ));
                     assert!(matches!(
-                        outcome("changelog lab/install-tenir-workers-v1-0-0 grew"),
+                        outcome("changelog lab/install-tenir-workers-v1-0-1 grew"),
                         tenir_charter::Outcome::Allowed { .. }
                     ));
                     for waiting in report
@@ -1882,7 +1882,7 @@ async fn a_build_opens_no_pull_request_only_to_say_done_between_two_components()
     assert_eq!(
         opened,
         [
-            "Install tenir-workers v1.0.0: the pool step",
+            "Install tenir-workers v1.0.1: the pool step",
             "Install ax 28c414720e32: the database step",
             "Install ax 28c414720e32: the server step",
             "Install ax 28c414720e32: done",
@@ -1892,7 +1892,7 @@ async fn a_build_opens_no_pull_request_only_to_say_done_between_two_components()
     assert_eq!(
         approved,
         [
-            "Install tenir-workers v1.0.0: the pool step",
+            "Install tenir-workers v1.0.1: the pool step",
             "Install ax 28c414720e32: the database step",
             "Install ax 28c414720e32: the server step",
         ]
@@ -1948,12 +1948,12 @@ async fn closing_the_pull_request_that_ends_a_change_declines_only_the_next() {
             _ => None,
         })
         .collect();
-    assert_eq!(opened, ["Install tenir-workers v1.0.0: done"], "{seen:#?}");
+    assert_eq!(opened, ["Install tenir-workers v1.0.1: done"], "{seen:#?}");
     let record = main_record(&keeper.host).await;
     let lab = Name::new("lab").unwrap();
     let entry = |id: &str| &record.changelog[&(lab.clone(), tenir_record::Id::new(id).unwrap())];
     assert_eq!(
-        entry("install-tenir-workers-v1-0-0").outcome,
+        entry("install-tenir-workers-v1-0-1").outcome,
         Some(Outcome::Done)
     );
     assert_eq!(

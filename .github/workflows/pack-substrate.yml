@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "The release tag the pack pins, such as v1.0.0"
+        description: "The release tag the pack pins, such as v1.0.1"
         required: true
         type: string
 

@@ -5,7 +5,7 @@ release: 0.2.0
 components:
   - name: tenir-workers
     pack: worker-pool
-    version: v1.0.0
+    version: v1.0.1
     parameters: { size: 5, workerCpu: "2", workerMemory: 4Gi }
     reason: Three workloads, four runs at once, the largest needing 2 CPU and 4Gi.
     workloads: [growth/release-notes, growth/summarizer, claims/triage]

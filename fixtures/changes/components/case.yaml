@@ -1,7 +1,7 @@
 base: lab
 expect:
   - platform lab release moved from 0.2.0 to 0.3.0
-  - component lab/agent-substrate moved from v1.0.0 to v1.0.1
+  - component lab/agent-substrate moved from v1.0.1 to v1.0.2
   - "component lab/agent-substrate reconfigured: snapshotBucket"
   - "component lab/agent-substrate at step api-server of its upgrade"
   - component lab/ax installed at 68877621f9e2

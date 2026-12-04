@@ -17,7 +17,7 @@ fn platform_files_load_and_fail_as_expected() {
         .unwrap()
         .1;
     let substrate = built.component("agent-substrate").unwrap();
-    assert_eq!(substrate.version, "v1.0.0");
+    assert_eq!(substrate.version, "v1.0.1");
     assert_eq!(
         substrate.parameters["credentialProvider"],
         Parameter::Flag(true)

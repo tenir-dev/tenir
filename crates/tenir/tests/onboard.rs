@@ -3117,7 +3117,7 @@ impl World {
         build.check = Some((
             "failure",
             needs_ops(&[
-                "component lab/agent-substrate installed at v1.0.0 [platform-install, undo revert]",
+                "component lab/agent-substrate installed at v1.0.1 [platform-install, undo revert]",
                 "component lab/ax installed at 28c414720e32 [platform-install, undo revert]",
             ]),
         ));
@@ -3994,7 +3994,7 @@ async fn yes_gives_neither_approval_and_each_is_asked_once_its_pull_request_is_t
         "{text}"
     );
     assert!(
-        text.contains("One approval from you, as ops, covers what in it waits for ops: 2 changes: component lab/agent-substrate installed at v1.0.0 [platform-install, undo revert]; component lab/ax installed at 28c414720e32 [platform-install, undo revert]."),
+        text.contains("One approval from you, as ops, covers what in it waits for ops: 2 changes: component lab/agent-substrate installed at v1.0.1 [platform-install, undo revert]; component lab/ax installed at 28c414720e32 [platform-install, undo revert]."),
         "{text}"
     );
     assert!(

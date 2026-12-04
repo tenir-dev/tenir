@@ -141,7 +141,7 @@ fn goes_back(step: &tenir_packs::model::Step) -> bool {
 
 #[test]
 fn agent_substrate_s_upgrade_jobs_join_at_their_steps() {
-    let record = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "node-agent");
+    let record = upgrading("agent-substrate", "v1.0.1", "v1.0.0", "node-agent");
     let files = tree(&record);
     let jobs: Vec<&str> = files
         .keys()
@@ -199,12 +199,12 @@ fn rolled_for(record: &Snapshot) -> String {
 
 #[test]
 fn the_pools_roll_at_agent_substrate_s_worker_pools_step() {
-    let before = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "pause");
-    assert_eq!(rolled_for(&before), "agent-substrate v0.9.0");
-    let rolling = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "worker-pools");
-    assert_eq!(rolled_for(&rolling), "agent-substrate v1.0.0");
+    let before = upgrading("agent-substrate", "v1.0.1", "v1.0.0", "pause");
+    assert_eq!(rolled_for(&before), "agent-substrate v1.0.0");
+    let rolling = upgrading("agent-substrate", "v1.0.1", "v1.0.0", "worker-pools");
+    assert_eq!(rolled_for(&rolling), "agent-substrate v1.0.1");
     let done = Snapshot::from_files(built()).0;
-    assert_eq!(rolled_for(&done), "agent-substrate v1.0.0");
+    assert_eq!(rolled_for(&done), "agent-substrate v1.0.1");
 }
 
 /// The step's check asks for the mark that the renderer puts on the pool, and
@@ -214,7 +214,7 @@ fn the_worker_pools_step_checks_for_the_mark_on_the_pool() {
     use tenir_packs::model::PlatformCheckKind;
     let packs = Index::builtin().unwrap();
     let pack = packs.get("agent-substrate").unwrap();
-    let rolling = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "worker-pools");
+    let rolling = upgrading("agent-substrate", "v1.0.1", "v1.0.0", "worker-pools");
     let lab = Name::new("lab").unwrap();
     let component = rolling.platforms[&lab]
         .component("agent-substrate")
@@ -240,7 +240,7 @@ fn the_worker_pools_step_checks_for_the_mark_on_the_pool() {
 #[test]
 fn an_upgrade_backs_the_database_up_at_its_backup_step() {
     const BACKUP: &str = "platform/lab/system/agent-substrate/upgrade-backup.yaml";
-    let backup = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "backup");
+    let backup = upgrading("agent-substrate", "v1.0.1", "v1.0.0", "backup");
     let files = tree(&backup);
     let text = String::from_utf8_lossy(&files[BACKUP]).into_owned();
     assert!(text.contains("pg_dump"), "{text}");
@@ -268,7 +268,7 @@ fn an_upgrade_backs_the_database_up_at_its_backup_step() {
         "it dumps through the database's own socket: {text}"
     );
 
-    let before = upgrading("agent-substrate", "v1.0.0", "v0.9.0", "worker-pools");
+    let before = upgrading("agent-substrate", "v1.0.1", "v1.0.0", "worker-pools");
     assert!(!tree(&before).contains_key(BACKUP));
 }
 
@@ -284,8 +284,8 @@ fn a_move_within_one_minor_release_takes_every_step() {
             .map(|s| s.id.to_string())
             .collect()
     };
-    assert_eq!(ids("v1.0.0-rc.3"), ids("v0.9.0"));
-    assert!(ids("v1.0.0-rc.3").contains(&"backup".to_owned()));
+    assert_eq!(ids("v1.0.0"), ids("v0.9.0"));
+    assert!(ids("v1.0.0").contains(&"backup".to_owned()));
 }
 
 /// A step that a pack marks `minorOnly` is left out of a move within one
@@ -308,6 +308,6 @@ fn a_step_for_a_new_minor_release_alone_is_left_out_of_a_patch() {
             .iter()
             .any(|s| s.id.as_str() == "backup")
     };
-    assert!(!backs_up("v1.0.0-rc.3"));
+    assert!(!backs_up("v1.0.0"));
     assert!(backs_up("v0.9.0"));
 }

@@ -20,6 +20,8 @@ use tenir_keeper::checks::probe::{Canary, KubeProbe};
 use tenir_keeper::plan::{Inputs, plan};
 use tenir_keeper::{GitDir, Keeper};
 use tenir_packs::Index;
+use tenir_packs::render::{ArgoCd, Generated, render};
+use tenir_record::platform::Platform;
 use tenir_record::{Name, Snapshot};
 
 use crate::cluster::Cluster;
@@ -358,6 +360,36 @@ pub fn prepare_from(
     install_tenir(cluster, &inputs.keeper_image, argo)?;
     println!("  Tenir is installed");
     Ok((record, inputs))
+}
+
+/// What the platform renders to when Agent Substrate is all it has.
+pub fn substrate_alone() -> anyhow::Result<Generated> {
+    let files = build_files()?;
+    let sources = files
+        .iter()
+        .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
+        .collect();
+    let (mut record, _) = tenir_record::Snapshot::from_files(sources);
+    let packs = packs()?;
+    let planned = plan(&record, &lab(), &packs, &inputs()?);
+    let substrate = planned
+        .components
+        .iter()
+        .find(|p| p.component.name.as_str() == "agent-substrate")
+        .context("Agent Substrate in the plan")?;
+    record.platforms.insert(
+        lab(),
+        Platform {
+            kind: tenir_record::platform::PlatformKind::Platform,
+            version: tenir_record::Version::V1alpha1,
+            cluster: lab(),
+            release: env!("CARGO_PKG_VERSION").into(),
+            build: None,
+            components: vec![substrate.component.clone()],
+            workloads: Vec::new(),
+        },
+    );
+    render(&record, &lab(), &packs, &ArgoCd).map_err(|e| anyhow::anyhow!("{e:?}"))
 }
 
 /// Whether a change of the build waits for ops under the suite's

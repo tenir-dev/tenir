@@ -5,7 +5,7 @@ release: 0.3.0
 components:
   - name: agent-substrate
     pack: agent-substrate
-    version: v1.0.0
+    version: v1.0.1
     parameters:
       routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
       globalOwners: system:serviceaccount:ax-system:ax-server
@@ -13,7 +13,7 @@ components:
     workloads: [claims/intake, growth/release-notes, growth/triage]
   - name: tenir-workers
     pack: worker-pool
-    version: v1.0.0
+    version: v1.0.1
     parameters: { size: 2, workerCpu: "1", workerMemory: 2Gi }
     reason: The accepted workloads' runs, and AX's canary task.
     workloads: [claims/intake, growth/release-notes, growth/triage]

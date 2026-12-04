@@ -233,6 +233,30 @@ fn base() -> Files {
 
 /// As `base`, with `component` at `old` instead of `at`.
 fn aged(component: &str, at: &str, old: &str) -> Files {
+    let mut files = built(&Index::builtin().unwrap(), &[]);
+    at_version(&mut files, component, at, old);
+    files.into_iter().map(|(k, v)| (k, Some(v))).collect()
+}
+
+/// Puts `component` at `to` instead of `from` in the platform file.
+fn at_version(files: &mut BTreeMap<String, Vec<u8>>, component: &str, from: &str, to: &str) {
+    let text = String::from_utf8(files["platform/lab/platform.yaml"].clone()).unwrap();
+    let entry = text
+        .find(&format!("  - name: {component}\n"))
+        .expect("the component's entry");
+    let version = format!("    version: {from}\n");
+    let line = entry + text[entry..].find(&version).expect("its version");
+    let platform = format!(
+        "{}    version: {to}\n{}",
+        &text[..line],
+        &text[line + version.len()..]
+    );
+    files.insert("platform/lab/platform.yaml".into(), platform.into_bytes());
+}
+
+/// The built tree with `growth/notes` placed, as the release with `packs`
+/// renders it, with each component of `at` at its version.
+fn built(packs: &Index, at: &[(&str, &str, &str)]) -> BTreeMap<String, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -279,37 +303,22 @@ fn aged(component: &str, at: &str, old: &str) -> Files {
     files.retain(|path, _| {
         !(path.starts_with("platform/lab/") && path != "platform/lab/platform.yaml")
     });
+    for (component, from, to) in at {
+        at_version(&mut files, component, from, to);
+    }
     let (record, errors) = Snapshot::from_files(files.clone());
     assert!(errors.is_empty(), "{errors:#?}");
-    let tree = render(
-        &record,
-        &Name::new("lab").unwrap(),
-        &Index::builtin().unwrap(),
-        &ArgoCd,
-    )
-    .unwrap();
+    let tree = render(&record, &Name::new("lab").unwrap(), packs, &ArgoCd).unwrap();
     for (path, bytes) in tree.files {
         files.insert(path.to_string(), bytes);
     }
-    let text = String::from_utf8(files["platform/lab/platform.yaml"].clone()).unwrap();
-    let entry = text
-        .find(&format!("  - name: {component}\n"))
-        .expect("the component's entry");
-    let version = format!("    version: {at}\n");
-    let line = entry + text[entry..].find(&version).expect("its version");
-    let platform = format!(
-        "{}    version: {old}\n{}",
-        &text[..line],
-        &text[line + version.len()..]
-    );
-    files.insert("platform/lab/platform.yaml".into(), platform.into_bytes());
-    files.into_iter().map(|(k, v)| (k, Some(v))).collect()
+    files
 }
 
 /// The gate as `tenir verify` runs it: a revert is judged by being the
 /// revision where the change began. It judges with the packs of `next` once
 /// the platform of the base or the head follows that release, as the record's
-/// workflow picks its image, and with this release's before.
+/// workflow picks its image, and with the previous release's before.
 fn gate(next: Index) -> Box<GateFn> {
     let follows = tenir_keeper::self_update::this_release(&next);
     Box::new(move |input| {
@@ -320,7 +329,7 @@ fn gate(next: Index) -> Box<GateFn> {
         let packs = if moved || follows == env!("CARGO_PKG_VERSION") {
             next.clone()
         } else {
-            Index::builtin().unwrap()
+            previous_release()
         };
         let asked = tenir_packs::gate::Asked {
             actor: input.actor,
@@ -627,26 +636,34 @@ async fn a_failed_proof_reverts_the_whole_ax_upgrade_and_asks_ops_once() {
 
 #[tokio::test]
 async fn an_agent_substrate_upgrade_follows_upstream_s_order_and_finishes() {
-    // The install's Job and its settings as the older release rendered them.
+    follows_upstream_s_order(NEXT, Index::builtin().unwrap()).await;
+}
+
+#[tokio::test]
+async fn so_does_an_upgrade_to_a_new_minor_release() {
+    follows_upstream_s_order("v1.1.0", minor_release()).await;
+}
+
+/// The keeper of the release whose `packs` pin Agent Substrate at `to` moves
+/// the platform that the previous release built.
+async fn follows_upstream_s_order(to: &str, packs: Index) {
     const INSTALL: &str = "platform/lab/system/agent-substrate/install.yaml";
-    let mut files = aged("agent-substrate", "v1.0.0", "v0.9.0");
-    let newer = files[INSTALL].clone().unwrap();
-    let older = String::from_utf8(newer.clone())
-        .unwrap()
-        .replace("v1.0.0", "v0.9.0")
-        .into_bytes();
+    let components = [("agent-substrate", NEXT, to), ("tenir-workers", NEXT, to)];
+    let newer = built(&packs, &components)[INSTALL].clone();
+    let files = built_by_the_previous_release();
+    let older = files[INSTALL].clone().unwrap();
     assert_ne!(older, newer);
-    files.insert(INSTALL.into(), Some(older.clone()));
     let dir = TempDir::new().unwrap();
-    let keeper = keeper_on(&dir, &"e".repeat(64), files);
+    let keeper = keeper_of(packs.clone(), &dir, &"e".repeat(64), files, None);
     let lab = Name::new("lab").unwrap();
     let mut opened = Vec::new();
+    let mut waited = Vec::new();
     for _ in 0..80 {
         let record = head(&keeper).await;
         let substrate = record.platforms[&lab].component("agent-substrate").unwrap();
         let moved = match &substrate.change {
             Some(change) => change.step.as_str() == "installer",
-            None => substrate.version == "v1.0.0",
+            None => substrate.version == to,
         };
         assert_eq!(
             record.files[INSTALL],
@@ -668,6 +685,7 @@ async fn an_agent_substrate_upgrade_follows_upstream_s_order_and_finishes() {
                     "{title}: {gate:?}"
                 );
                 approve(&keeper, change).await;
+                waited.push(title);
             }
             _ => {}
         }
@@ -695,9 +713,19 @@ async fn an_agent_substrate_upgrade_follows_upstream_s_order_and_finishes() {
         ],
         "{opened:#?}"
     );
+    // Ops approve each step. The end alone moves the version, and a move within
+    // one minor release is Tenir's to merge.
+    let needs_ops: Vec<String> = opened
+        .iter()
+        .filter(|t| t.ends_with(" step") || to != NEXT)
+        .filter(|t| t.contains("agent-substrate"))
+        .cloned()
+        .collect();
+    waited.dedup();
+    assert_eq!(waited, needs_ops);
     let record = head(&keeper).await;
     let substrate = record.platforms[&lab].component("agent-substrate").unwrap();
-    assert_eq!(substrate.version, "v1.0.0");
+    assert_eq!(substrate.version, to);
     assert!(substrate.change.is_none());
     let entry = record
         .changelog
@@ -714,7 +742,7 @@ async fn an_agent_substrate_upgrade_follows_upstream_s_order_and_finishes() {
     for action in ["pause-runs", "roll-pools", "backup-database"] {
         assert!(evidence.contains(&action), "{action}: {evidence:?}");
     }
-    let mismatches = tenir_packs::render::check(&record, &Index::builtin().unwrap(), &ArgoCd);
+    let mismatches = tenir_packs::render::check(&record, &packs, &ArgoCd);
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
@@ -761,10 +789,7 @@ fn only_an_upgrade_that_a_revert_undoes_throughout_goes_back_whole() {
     let ax = planned(base(), "ax");
     assert_eq!(ax.phase, tenir_record::platform::Phase::Upgrade);
     assert!(goes_back_whole(&ax), "{:?}", ax.steps);
-    let substrate = planned(
-        aged("agent-substrate", "v1.0.0", "v0.9.0"),
-        "agent-substrate",
-    );
+    let substrate = planned(built_by_the_previous_release(), "agent-substrate");
     assert_eq!(substrate.phase, tenir_record::platform::Phase::Upgrade);
     assert!(!goes_back_whole(&substrate), "{:?}", substrate.steps);
     let mut install = ax;
@@ -772,14 +797,40 @@ fn only_an_upgrade_that_a_revert_undoes_throughout_goes_back_whole() {
     assert!(!goes_back_whole(&install));
 }
 
-/// The next release's version of Agent Substrate and of its workers.
-const NEXT: &str = "v1.1.0";
+/// What the previous release pins of Agent Substrate and of its workers, and
+/// what the next one does: the real move of this release. The next versions of
+/// AX and of Tenir are made up.
+const AT: &str = "v1.0.0";
+const NEXT: &str = "v1.0.1";
+const NEXT_WORKER: &str = "ateworker-gvisor:v1.0.1@sha256:fd0c6a46";
 /// The next release's commit of AX.
 const NEXT_AX: &str = "abcdef012345";
 const POOL: &str = "platform/lab/system/tenir-workers/workerpool.yaml";
 
 /// The next release of Tenir.
 const NEXT_TENIR: &str = "99.0.0";
+
+fn read(path: &str) -> String {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::read_to_string(root.join(path)).unwrap()
+}
+
+/// A pack as this release has it.
+fn pack(name: &str) -> String {
+    read(&format!("packs/{name}/pack.yaml"))
+}
+
+/// The previous release's packs: Agent Substrate's and its workers' at `AT`,
+/// with the images of that release.
+fn previous_release() -> Index {
+    let pack = |name: &str| {
+        (
+            format!("{name}/pack.yaml"),
+            read(&format!("suite/packs/previous/{name}/pack.yaml")),
+        )
+    };
+    Index::builtin_with([pack("agent-substrate"), pack("worker-pool")]).unwrap()
+}
 
 /// The next release's packs: Agent Substrate and the worker pool both pinned
 /// at `NEXT`, as their images come from one release of Agent Substrate, and
@@ -790,36 +841,7 @@ fn next_release(ax: bool) -> Index {
 
 /// As `next_release`, with `tenir` of a Tenir release of its own.
 fn next_packs(ax: bool, tenir: bool) -> Index {
-    let pack = |name: &str| {
-        std::fs::read_to_string(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../packs")
-                .join(name)
-                .join("pack.yaml"),
-        )
-        .unwrap()
-    };
-    let mut packs = vec![
-        (
-            "agent-substrate/pack.yaml".to_owned(),
-            pack("agent-substrate")
-                .replace("  release: v1.0.0", &format!("  release: {NEXT}"))
-                .replace(
-                    "substrate-installer:v1.0.0@sha256:c2077e5d",
-                    &format!("substrate-installer:{NEXT}@sha256:11111111"),
-                ),
-        ),
-        (
-            "worker-pool/pack.yaml".to_owned(),
-            pack("worker-pool")
-                .replace("  release: v1.0.0", &format!("  release: {NEXT}"))
-                .replace("agent-substrate: v1.0.x", "agent-substrate: v1.1.x")
-                .replace(
-                    "ateworker-gvisor:v1.0.0@sha256:f8987236",
-                    &format!("ateworker-gvisor:{NEXT}@sha256:22222222"),
-                ),
-        ),
-    ];
+    let mut packs = Vec::new();
     if ax {
         packs.push((
             "ax/pack.yaml".to_owned(),
@@ -836,9 +858,31 @@ fn next_packs(ax: bool, tenir: bool) -> Index {
     Index::builtin_with(packs).unwrap()
 }
 
-/// The record that this release built, as the next release finds it.
-fn built_by_this_release() -> Files {
-    aged("ax", NEW_AX, NEW_AX)
+/// The packs of a release after the next, which moves Agent Substrate and its
+/// workers to a new minor release, with images of its own.
+fn minor_release() -> Index {
+    let moved = |name: &str, image: &str| {
+        let text = pack(name);
+        let (before, after) = text.split_once(&format!("{image}:{NEXT}@sha256:")).unwrap();
+        let text = format!("{before}{image}:v1.1.0@sha256:11111111{}", &after[8..])
+            .replace(&format!("  release: {NEXT}"), "  release: v1.1.0")
+            .replace("agent-substrate: v1.0.x", "agent-substrate: v1.1.x");
+        (format!("{name}/pack.yaml"), text)
+    };
+    Index::builtin_with([
+        moved("agent-substrate", "substrate-installer"),
+        moved("worker-pool", "ateworker-gvisor"),
+    ])
+    .unwrap()
+}
+
+/// The record that the previous release built, as the next release finds it.
+fn built_by_the_previous_release() -> Files {
+    let components = [("agent-substrate", NEXT, AT), ("tenir-workers", NEXT, AT)];
+    built(&previous_release(), &components)
+        .into_iter()
+        .map(|(path, bytes)| (path, Some(bytes)))
+        .collect()
 }
 
 /// The keeper ticks, and ops approve what waits for them, until `until` says
@@ -915,7 +959,7 @@ async fn a_release_moves_agent_substrate_and_its_workers_together() {
         packs.clone(),
         &dir,
         &"e".repeat(64),
-        built_by_this_release(),
+        built_by_the_previous_release(),
         None,
     );
     let (opened, records) = drive(&keeper, idle).await;
@@ -954,7 +998,7 @@ async fn a_release_moves_agent_substrate_and_its_workers_together() {
         };
         assert_eq!(
             at(record, "tenir-workers"),
-            (if moved { NEXT } else { "v1.0.0" }.to_owned(), None),
+            (if moved { NEXT } else { AT }.to_owned(), None),
             "with Agent Substrate at {step:?}"
         );
         if !moved {
@@ -965,7 +1009,7 @@ async fn a_release_moves_agent_substrate_and_its_workers_together() {
             );
         }
         let pool = String::from_utf8_lossy(&record.files[POOL]).into_owned();
-        assert_eq!(pool.contains("sha256:22222222"), moved, "{step:?}: {pool}");
+        assert_eq!(pool.contains(NEXT_WORKER), moved, "{step:?}: {pool}");
         assert_eq!(
             pool.contains(&format!("tenir.dev/rolled-for: agent-substrate {NEXT}")),
             moved,
@@ -1014,7 +1058,7 @@ async fn tenir_moves_first_to_a_release_that_moves_the_platform() {
     let next = next_packs(false, true);
     let host = LocalHost::create(
         dir.path(),
-        &built_by_this_release(),
+        &built_by_the_previous_release(),
         "tenir[bot]",
         identity(),
         gate(next.clone()),
@@ -1041,7 +1085,7 @@ async fn tenir_moves_first_to_a_release_that_moves_the_platform() {
         keeper.judge = Some(Judge::offline());
         keeper
     };
-    let old = run(host, Index::builtin().unwrap());
+    let old = run(host, previous_release());
     let (opened, _) = drive(
         &old,
         |status, _| matches!(status, Status::Checking { why, .. } if why.contains("whose keeper continues")),
@@ -1091,7 +1135,7 @@ async fn tenir_moves_first_to_a_release_that_moves_the_platform() {
         .iter()
         .filter(|r| {
             r.platforms[&lab].release == NEXT_TENIR
-                && at(r, "agent-substrate") == ("v1.0.0".to_owned(), None)
+                && at(r, "agent-substrate") == (AT.to_owned(), None)
         })
         .collect();
     assert!(!between.is_empty());
@@ -1106,7 +1150,7 @@ async fn tenir_moves_first_to_a_release_that_moves_the_platform() {
             None => substrate == NEXT,
             Some(step) => !["certificates", "node-agent", "pause"].contains(&step),
         };
-        let pool = if moved { NEXT } else { "v1.0.0" };
+        let pool = if moved { NEXT } else { AT };
         assert_eq!(at(record, "tenir-workers").0, pool, "{step:?}");
     }
     let head_now = new.host.head().await.unwrap().0;
@@ -1132,7 +1176,7 @@ async fn a_hand_edit_brings_in_no_version_while_components_wait() {
         packs.clone(),
         &dir,
         &"e".repeat(64),
-        built_by_this_release(),
+        built_by_the_previous_release(),
         None,
     );
     let first = keeper.host.head().await.unwrap().0;
@@ -1141,8 +1185,8 @@ async fn a_hand_edit_brings_in_no_version_while_components_wait() {
     keeper.ask_again_for = std::time::Duration::ZERO;
     let record = head(&keeper).await;
     for (component, from, to) in [
-        ("tenir-workers", "v1.0.0", "v9.9.9"),
-        ("tenir-workers", "v1.0.0", "v0.9.0"),
+        ("tenir-workers", AT, "v9.9.9"),
+        ("tenir-workers", AT, "v0.9.0"),
         ("ax", NEW_AX, "0123456789ab"),
     ] {
         let mut files = Files::new();
@@ -1233,7 +1277,7 @@ async fn the_keeper_renders_no_change_of_a_waiting_component() {
         packs.clone(),
         &dir,
         &"e".repeat(64),
-        built_by_this_release(),
+        built_by_the_previous_release(),
         None,
     );
     let record = head(&keeper).await;
@@ -1253,7 +1297,7 @@ async fn the_keeper_renders_no_change_of_a_waiting_component() {
         c.parameters
             .insert("size".into(), tenir_record::platform::Parameter::Number(9));
     });
-    assert!(resized.unwrap_err().contains("is at v1.0.0"));
+    assert!(resized.unwrap_err().contains(&format!("is at {AT}")));
     let other = files(&|c| c.version = "v9.9.9".into());
     assert!(other.unwrap_err().contains("is at v9.9.9"));
 }
@@ -1268,7 +1312,7 @@ async fn a_pin_of_the_workers_stops_the_upgrade_before_their_step() {
         next_release(false),
         &dir,
         &"e".repeat(64),
-        built_by_this_release(),
+        built_by_the_previous_release(),
         None,
     );
     let at_the = |step: &'static str| {
@@ -1278,16 +1322,16 @@ async fn a_pin_of_the_workers_stops_the_upgrade_before_their_step() {
     };
     drive(&keeper, at_the("node-agent")).await;
     let record = head(&keeper).await;
-    let pin: Files = pinned("worker-pool", "v1.0.0")
+    let pin: Files = pinned("worker-pool", AT)
         .into_iter()
         .filter(|(path, _)| path.starts_with("charter/"))
         .collect();
     push(&keeper, &pin);
-    let stopped = |status: &Status, _: &Snapshot| matches!(status, Status::Checking { why, .. } if why.contains("the charter pins it at v1.0.0"));
+    let stopped = |status: &Status, _: &Snapshot| matches!(status, Status::Checking { why, .. } if why.contains(&format!("the charter pins it at {AT}")));
     let (_, records) = drive(&keeper, stopped).await;
     let end = records.last().unwrap();
     assert_eq!(at(end, "agent-substrate").1.as_deref(), Some("pause"));
-    assert_eq!(at(end, "tenir-workers").0, "v1.0.0");
+    assert_eq!(at(end, "tenir-workers").0, AT);
     push(&keeper, &files_back(&record, &pin));
     let (_, records) = drive(&keeper, idle).await;
     let end = records.last().unwrap();
@@ -1315,7 +1359,7 @@ async fn an_undo_in_the_middle_brings_back_both() {
         packs,
         &dir,
         &"e".repeat(64),
-        built_by_this_release(),
+        built_by_the_previous_release(),
         Some("api-server"),
     );
     let began = head(&keeper).await;
@@ -1324,7 +1368,7 @@ async fn an_undo_in_the_middle_brings_back_both() {
     let stopped = records.last().unwrap();
     assert_eq!(
         at(stopped, "agent-substrate"),
-        ("v1.0.0".to_owned(), Some("api-server".to_owned()))
+        (AT.to_owned(), Some("api-server".to_owned()))
     );
     assert_eq!(at(stopped, "tenir-workers"), (NEXT.to_owned(), None));
     assert_eq!(files_of(stopped, "ax"), files_of(&began, "ax"));
@@ -1376,7 +1420,7 @@ async fn a_failed_ax_upgrade_in_the_same_release_goes_back_alone() {
         packs.clone(),
         &dir,
         "no image passes",
-        built_by_this_release(),
+        built_by_the_previous_release(),
         None,
     );
     let began = head(&keeper).await;
@@ -1423,9 +1467,9 @@ async fn a_failed_ax_upgrade_in_the_same_release_goes_back_alone() {
     }
 }
 
-/// `built_by_this_release`, with the charter pinning a component.
+/// `built_by_the_previous_release`, with the charter pinning a component.
 fn pinned(pack: &str, version: &str) -> Files {
-    let mut files = built_by_this_release();
+    let mut files = built_by_the_previous_release();
     let (path, text) = files
         .iter()
         .find(|(path, _)| path.starts_with("charter/"))
@@ -1450,7 +1494,7 @@ async fn neither_moves_without_the_other() {
             next_release(true),
             &dir,
             &"e".repeat(64),
-            pinned(pack, "v1.0.0"),
+            pinned(pack, AT),
             None,
         );
         let (opened, records) = drive(&keeper, idle).await;
@@ -1460,7 +1504,7 @@ async fn neither_moves_without_the_other() {
         );
         let end = records.last().unwrap();
         for component in ["agent-substrate", "tenir-workers"] {
-            assert_eq!(at(end, component), ("v1.0.0".to_owned(), None), "{pack}");
+            assert_eq!(at(end, component), (AT.to_owned(), None), "{pack}");
         }
         assert_eq!(at(end, "ax"), (NEW_AX.to_owned(), None), "{pack} pinned");
     }

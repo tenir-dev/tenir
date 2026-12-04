@@ -5,12 +5,12 @@ name: agent-substrate
 pin:
   release: v1.0.1
 # The installer's Job defines these kinds (manifests/ate-install/generated/ in
-# Agent Substrate v1.0.0). On an empty cluster an object of one, such as the
+# Agent Substrate v1.0.1). On an empty cluster an object of one, such as the
 # worker pool's WorkerPool, is in the same sync as the Job that defines it.
 defines: [ate.dev/WorkerPool, ate.dev/SandboxConfig, ate.dev/CSIDriverConfig]
 images:
   installer: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:97441aef02246247ad29244b0ad9fd554e08ec1691826437b1e8ea07f07c6949
-  # What the installer runs, as Agent Substrate v1.0.0's manifests pin it.
+  # What the installer runs, as Agent Substrate v1.0.1's manifests pin it.
   # The keeper's platform check compares the running workloads with these.
   apiServer: ghcr.io/agent-substrate/substrate/ateapi:v1.0.1@sha256:5d9f6da2e1446766a48908764891cc3c66cc6ff657279415c0d3839d5e9476ee
   controller: ghcr.io/agent-substrate/substrate/atecontroller:v1.0.1@sha256:b63519a821f4c702a689caf5b1ff549a8d6134ac3da94def30c71f914a70d614
@@ -26,29 +26,29 @@ images:
   kubectl: registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf
 requires:
   - id: kubernetes-version
-    source: "Agent Substrate v1.0.0, README.md, Supported Kubernetes Releases: the latest stable release and the previous minor"
+    source: "Agent Substrate v1.0.1, README.md, Supported Kubernetes Releases: the latest stable release and the previous minor"
     check:
       kubernetes: { min: "1.36", max: "1.37" }
   - id: certificate-apis
-    source: "Agent Substrate v1.0.0, hack/create-kind-cluster.sh: the pod certificate controller depends on ClusterTrustBundle and PodCertificateRequest, not on by default as of Kubernetes 1.36"
+    source: "Agent Substrate v1.0.1, hack/create-kind-cluster.sh: the pod certificate controller depends on ClusterTrustBundle and PodCertificateRequest, not on by default as of Kubernetes 1.36"
     check:
       apiResources:
         group: certificates.k8s.io
         resources: [clustertrustbundles, podcertificaterequests]
   - id: trust-bundle-projection
-    source: "Agent Substrate v1.0.0, hack/create-kind-cluster.sh: the feature gates it turns on"
+    source: "Agent Substrate v1.0.1, hack/create-kind-cluster.sh: the feature gates it turns on"
     check:
       featureGates: [ClusterTrustBundleProjection]
   - id: node-architecture
-    source: "Agent Substrate v1.0.0: release images for linux/amd64 and linux/arm64. Tenir runs on one node architecture for now"
+    source: "Agent Substrate v1.0.1: release images for linux/amd64 and linux/arm64. Tenir runs on one node architecture for now"
     check:
       nodeArchitecture: [amd64, arm64]
   - id: kernel
-    source: "Agent Substrate v1.0.0, internal/imagecache/README.md: minimum supported kernel Linux 6.7, or 6.6.23, for overlayfs's lowerdir+ option"
+    source: "Agent Substrate v1.0.1, internal/imagecache/README.md: minimum supported kernel Linux 6.7, or 6.6.23, for overlayfs's lowerdir+ option"
     check:
       kernel: { min: "6.7", backports: ["6.6.23"] }
   - id: default-storage-class
-    source: "Agent Substrate v1.0.0, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a 500Gi ReadWriteOnce volume without a storage class"
+    source: "Agent Substrate v1.0.1, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a 500Gi ReadWriteOnce volume without a storage class"
     check: defaultStorageClass
     claims: 500Gi
   - id: room
@@ -56,7 +56,7 @@ requires:
     check:
       room: { cpu: 1810m, memory: 2626Mi }
   - id: snapshot-storage
-    source: "Agent Substrate v1.0.0, docs/guides/operator-install.md, Settings: storage.*. Tenir, docs/reference/upstream.md, Snapshot storage"
+    source: "Agent Substrate v1.0.1, docs/guides/operator-install.md, Settings: storage.*. Tenir, docs/reference/upstream.md, Snapshot storage"
     check: snapshotStorage
 # The installer's account, agent-substrate-installer in tenir-install, is
 # cluster-admin, because the installer creates CRDs, cluster roles and their
