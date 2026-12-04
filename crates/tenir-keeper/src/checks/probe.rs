@@ -16,9 +16,10 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Resource;
 use kube::api::{ApiResource, ListParams};
-use kube::core::GroupVersionKind;
+use kube::core::{DynamicObject, GroupVersionKind};
 use serde::de::DeserializeOwned;
 use tenir_ax::{Ax, AxApi, Task, TaskState};
 use tenir_cluster::Reader;
@@ -26,7 +27,7 @@ use tenir_packs::model::WorkloadKind;
 use tenir_record::values::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::platform::{JobState, LiveObject, PoolState, Probe, Workload};
+use super::platform::{JobState, LiveObject, PoolState, Probe, RollState, Workload};
 
 /// The canary task: a command in AX's default task image.
 #[derive(Debug, Clone)]
@@ -141,6 +142,125 @@ fn job_state(job: &Job, last: Option<String>, now: Timestamp) -> JobState {
         limit,
         late: started.is_none_or(|at| crate::past(at, wait, now)),
         last,
+    }
+}
+
+/// The annotation on a pool's template that names what it rolled for, which
+/// `rollsWith` writes.
+const ROLLED_FOR: &str = "tenir.dev/rolled-for";
+
+/// The label on every worker of a pool: Agent Substrate v1.0.0 and v1.0.1,
+/// cmd/atecontroller/internal/controllers/workerpool_apply.go.
+const POOL_LABEL: &str = "ate.dev/worker-pool";
+
+/// The time a roll of a pool's workers has, from its start. It is over the 80
+/// minutes without progress after which Kubernetes itself fails such a roll
+/// (`progressDeadlineSeconds`, in the same file): a worker has an hour to end.
+const ROLL_WITHIN: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// When an object was last changed, its status and its scale apart. Writing
+/// the same again moves no time.
+fn changed(meta: &ObjectMeta) -> Option<Timestamp> {
+    meta.managed_fields
+        .iter()
+        .flatten()
+        .filter(|f| f.subresource.as_deref().unwrap_or_default().is_empty())
+        .filter_map(|f| f.time.as_ref())
+        .chain(&meta.creation_timestamp)
+        .max_by_key(|t| t.0)
+        .and_then(|t| Timestamp::parse(&t.0.to_string()).ok())
+}
+
+/// What a pool's template says it rolled for.
+fn rolled_for(pool: &DynamicObject) -> Option<&str> {
+    pool.data["spec"]["template"]["annotations"][ROLLED_FOR].as_str()
+}
+
+/// A pool's roll, judged as `kubectl rollout status` judges one. The pool's
+/// own status has no generation and counts no new workers, so the truth is
+/// its Deployment, once that follows the pool. A worker that still ends runs
+/// as before, so a roll is done only when none is left: `ending` counts them.
+fn roll_state(
+    pool: &DynamicObject,
+    deployment: Option<&Deployment>,
+    ending: usize,
+    to: &str,
+    now: Timestamp,
+) -> RollState {
+    // The roll starts with the last change of the pool or of its Deployment,
+    // which Agent Substrate's controller makes to follow the pool.
+    let started = [
+        changed(&pool.metadata),
+        deployment.and_then(|d| changed(&d.metadata)),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|t| t.as_jiff());
+    let rolling = |why: String| RollState::Rolling {
+        why,
+        limit: ROLL_WITHIN,
+        late: started.is_none_or(|at| crate::past(at, ROLL_WITHIN, now)),
+    };
+    let mark = rolled_for(pool).unwrap_or_default();
+    if mark != to {
+        return rolling(format!("its template is for {mark}, not yet for {to}"));
+    }
+    let Some(deployment) = deployment else {
+        return rolling("it has no Deployment yet".into());
+    };
+    let spec = deployment.spec.clone().unwrap_or_default();
+    let status = deployment.status.clone().unwrap_or_default();
+    let image = pool.data["spec"]["workerImage"]
+        .as_str()
+        .unwrap_or_default();
+    let template_mark = spec
+        .template
+        .metadata
+        .as_ref()
+        .and_then(|m| m.annotations.as_ref()?.get(ROLLED_FOR))
+        .map(String::as_str);
+    let wanted = i64::from(spec.replicas.unwrap_or(1));
+    if template_mark != Some(to)
+        || !images(spec.template.spec.as_ref()).contains(&image.to_owned())
+        || pool.data["spec"]["replicas"].as_i64().unwrap_or(0) != wanted
+    {
+        return rolling("its Deployment does not follow it yet".into());
+    }
+    if status.observed_generation.unwrap_or(0) < deployment.metadata.generation.unwrap_or(0) {
+        return rolling("Kubernetes has not looked at its Deployment's new template yet".into());
+    }
+    if let Some(c) = status.conditions.iter().flatten().find(|c| {
+        c.type_ == "Progressing" && c.reason.as_deref() == Some("ProgressDeadlineExceeded")
+    }) {
+        return RollState::Failed {
+            why: format!(
+                "Kubernetes says that its roll failed: {}",
+                c.message.as_deref().unwrap_or("ProgressDeadlineExceeded")
+            ),
+        };
+    }
+    if wanted == 0 {
+        return RollState::Failed {
+            why: "it wants no worker".into(),
+        };
+    }
+    let count = |n: Option<i32>| i64::from(n.unwrap_or(0));
+    let updated = count(status.updated_replicas);
+    let old = count(status.replicas) - updated;
+    let ready = count(status.ready_replicas);
+    let available = count(status.available_replicas);
+    if updated < wanted {
+        rolling(format!("{updated} of {wanted} workers are new"))
+    } else if old > 0 {
+        rolling(format!("{old} old workers are left"))
+    } else if ready < wanted || available < wanted {
+        rolling(format!(
+            "of {wanted} new workers {ready} are ready and {available} available"
+        ))
+    } else if ending > 0 {
+        rolling(format!("{ending} workers have not ended yet"))
+    } else {
+        RollState::Done { workers: wanted }
     }
 }
 
@@ -509,13 +629,238 @@ impl Probe for KubeProbe {
             })
             .collect())
     }
+
+    async fn rolls(&self, to: &str) -> Result<Vec<(String, RollState)>, String> {
+        // The pack `to` names, without its release: a pool that rolled for
+        // another release of it is not there yet.
+        let with = to.split(' ').next().unwrap_or(to);
+        let pools = self
+            .reader
+            .list_dynamic(&worker_pools(), None, &ListParams::default())
+            .await
+            .map_err(text)?;
+        let mut out = Vec::new();
+        for pool in pools.items {
+            if rolled_for(&pool).and_then(|mark| mark.split(' ').next()) != Some(with) {
+                continue;
+            }
+            let namespace = pool.metadata.namespace.clone().unwrap_or_default();
+            let name = pool.metadata.name.clone().unwrap_or_default();
+            let deployment = self
+                .reader
+                .get_in::<Deployment>(&namespace, &name)
+                .await
+                .map_err(text)?;
+            let workers = self
+                .reader
+                .list_in::<Pod>(
+                    &namespace,
+                    &ListParams::default().labels(&format!("{POOL_LABEL}={name}")),
+                )
+                .await
+                .map_err(text)?;
+            let ending = workers
+                .items
+                .iter()
+                .filter(|p| p.metadata.deletion_timestamp.is_some())
+                .count();
+            let state = roll_state(&pool, deployment.as_ref(), ending, to, crate::now());
+            out.push((format!("{namespace}/{name}"), state));
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
+
+    const TO: &str = "agent-substrate v1.0.1";
+
+    /// A pool of two workers as the record has it, changed at `START`.
+    fn pool() -> DynamicObject {
+        serde_json::from_value(json!({
+            "apiVersion": "ate.dev/v1", "kind": "WorkerPool",
+            "metadata": {
+                "name": "tenir-workers", "namespace": "tenir-workers",
+                "creationTimestamp": "2026-11-01T10:00:00Z",
+                "managedFields": [
+                    { "manager": "argocd-controller", "operation": "Update", "time": START },
+                    { "manager": "atecontroller", "operation": "Update", "subresource": "status",
+                      "time": "2026-12-03T23:00:00Z" },
+                ],
+            },
+            "spec": {
+                "replicas": 2, "workerImage": "ateworker:new",
+                "template": { "annotations": { ROLLED_FOR: TO } },
+            },
+            "status": { "replicas": 2, "readyReplicas": 2 },
+        }))
+        .unwrap()
+    }
+
+    /// The pool's Deployment at the end of its roll, with `edit` made to it.
+    fn deployment(edit: impl Fn(&mut Value)) -> Deployment {
+        let mut value = json!({
+            "metadata": {
+                "name": "tenir-workers", "namespace": "tenir-workers", "generation": 4,
+                "creationTimestamp": "2026-11-01T10:00:00Z",
+                "managedFields": [
+                    { "manager": "atecontroller", "operation": "Apply", "time": START },
+                    { "manager": "kube-controller-manager", "operation": "Update",
+                      "subresource": "status", "time": "2026-12-03T23:00:00Z" },
+                ],
+            },
+            "spec": {
+                "replicas": 2,
+                "selector": { "matchLabels": { POOL_LABEL: "tenir-workers" } },
+                "template": {
+                    "metadata": { "annotations": { ROLLED_FOR: TO } },
+                    "spec": { "containers": [{ "name": "worker", "image": "ateworker:new" }] },
+                },
+            },
+            "status": {
+                "observedGeneration": 4, "replicas": 2, "updatedReplicas": 2,
+                "readyReplicas": 2, "availableReplicas": 2,
+                "conditions": [{ "type": "Progressing", "status": "True",
+                    "reason": "NewReplicaSetAvailable" }],
+            },
+        });
+        edit(&mut value);
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn roll(edit: impl Fn(&mut Value)) -> RollState {
+        roll_state(&pool(), Some(&deployment(edit)), 0, TO, at(5))
+    }
+
+    /// Why a roll that goes on is not done, inside its time.
+    fn rolling(state: RollState) -> String {
+        match state {
+            RollState::Rolling {
+                why, late: false, ..
+            } => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_roll_is_done_when_every_worker_is_new_and_available() {
+        assert_eq!(roll(|_| {}), RollState::Done { workers: 2 });
+    }
+
+    /// What the check before this one passed: the old workers are ready.
+    #[test]
+    fn old_workers_that_are_ready_are_no_roll() {
+        let acted = |d: &mut Value| d["status"]["updatedReplicas"] = json!(0);
+        assert_eq!(rolling(roll(acted)), "0 of 2 workers are new");
+        let unseen = |d: &mut Value| d["status"]["observedGeneration"] = json!(3);
+        assert!(rolling(roll(unseen)).contains("has not looked"));
+        let image = |d: &mut Value| {
+            d["spec"]["template"]["spec"]["containers"][0]["image"] = json!("ateworker:old");
+        };
+        assert!(rolling(roll(image)).contains("does not follow it"));
+        let mark = |d: &mut Value| {
+            d["spec"]["template"]["metadata"]["annotations"][ROLLED_FOR] =
+                json!("agent-substrate v1.0.0");
+        };
+        assert!(rolling(roll(mark)).contains("does not follow it"));
+        let size = |d: &mut Value| d["spec"]["replicas"] = json!(1);
+        assert!(rolling(roll(size)).contains("does not follow it"));
+        let old = |d: &mut Value| d["status"]["replicas"] = json!(3);
+        assert_eq!(rolling(roll(old)), "1 old workers are left");
+        assert!(rolling(roll_state(&pool(), None, 0, TO, at(5))).contains("no Deployment"));
+        let before = roll_state(
+            &pool(),
+            Some(&deployment(|_| {})),
+            0,
+            "agent-substrate v1.0.2",
+            at(5),
+        );
+        assert_eq!(
+            rolling(before),
+            "its template is for agent-substrate v1.0.1, not yet for agent-substrate v1.0.2"
+        );
+        let ends = roll_state(&pool(), Some(&deployment(|_| {})), 1, TO, at(5));
+        assert_eq!(rolling(ends), "1 workers have not ended yet");
+    }
+
+    /// What the check before this one failed after a minute: a roll that goes
+    /// well, one worker at a time.
+    #[test]
+    fn a_roll_that_goes_on_is_waited_for() {
+        let one = |d: &mut Value| {
+            d["status"]["updatedReplicas"] = json!(1);
+            d["status"]["readyReplicas"] = json!(1);
+            d["status"]["availableReplicas"] = json!(1);
+        };
+        assert_eq!(rolling(roll(one)), "1 of 2 workers are new");
+        for count in ["readyReplicas", "availableReplicas"] {
+            let starting = |d: &mut Value| d["status"][count] = json!(1);
+            assert!(
+                rolling(roll(starting)).contains("of 2 new workers"),
+                "{count}"
+            );
+        }
+    }
+
+    /// The limit runs from the last change of the pool or its Deployment, and
+    /// a status that moves does not move it.
+    #[test]
+    fn a_roll_past_its_limit_is_late() {
+        let late = |minutes, edit: &dyn Fn(&mut Value)| {
+            let found = deployment(|d| {
+                d["status"]["updatedReplicas"] = json!(1);
+                edit(d);
+            });
+            match roll_state(&pool(), Some(&found), 0, TO, at(minutes)) {
+                RollState::Rolling { late, limit, .. } => {
+                    assert_eq!(limit, Duration::from_secs(7200));
+                    late
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(!late(119, &|_| {}));
+        assert!(late(120, &|_| {}));
+        let later = |d: &mut Value| {
+            d["metadata"]["managedFields"][0]["time"] = json!("2026-12-03T10:30:00Z");
+        };
+        assert!(!late(149, &later));
+        assert!(late(150, &later));
+        let done = roll_state(&pool(), Some(&deployment(|_| {})), 0, TO, at(500));
+        assert_eq!(done, RollState::Done { workers: 2 });
+    }
+
+    #[test]
+    fn a_roll_that_kubernetes_says_failed_is_failed() {
+        let failed = roll(|d| {
+            d["status"]["updatedReplicas"] = json!(1);
+            d["status"]["conditions"] = json!([{ "type": "Progressing", "status": "False",
+                "reason": "ProgressDeadlineExceeded",
+                "message": "ReplicaSet \"w-1\" has timed out progressing." }]);
+        });
+        let RollState::Failed { why } = failed else {
+            panic!("{failed:?}");
+        };
+        assert!(why.contains("timed out progressing"), "{why}");
+        // The same words of a roll before this one say nothing.
+        let unseen = roll(|d| {
+            d["status"]["observedGeneration"] = json!(3);
+            d["status"]["conditions"] = json!([{ "type": "Progressing", "status": "False",
+                "reason": "ProgressDeadlineExceeded" }]);
+        });
+        assert!(rolling(unseen).contains("has not looked"));
+        let empty = deployment(|d| d["spec"]["replicas"] = json!(0));
+        let mut none = pool();
+        none.data["spec"]["replicas"] = json!(0);
+        assert!(matches!(
+            roll_state(&none, Some(&empty), 0, TO, at(5)),
+            RollState::Failed { .. }
+        ));
+    }
 
     const START: &str = "2026-12-03T10:00:00Z";
 

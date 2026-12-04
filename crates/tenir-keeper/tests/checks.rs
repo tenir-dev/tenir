@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use tenir_keeper::checks::platform::{
-    JobState, LiveObject, PlatformChecks, PoolState, Probe, Workload,
+    JobState, LiveObject, PlatformChecks, PoolState, Probe, RollState, Workload,
 };
 use tenir_keeper::execute::Checker;
 use tenir_keeper::plan::{Inputs, plan};
@@ -61,6 +61,8 @@ struct Fake {
     canary_fails: bool,
     /// What every Job is found at.
     job: JobState,
+    /// The worker pools that roll, and how far each is.
+    rolls: Vec<(String, RollState)>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -116,6 +118,10 @@ impl Fake {
             unreachable: false,
             canary_fails: false,
             job: JobState::Complete,
+            rolls: vec![(
+                "tenir-workers/tenir-workers".into(),
+                RollState::Done { workers: 2 },
+            )],
             asked: Mutex::new(Vec::new()),
         }
     }
@@ -217,6 +223,10 @@ impl Probe for Fake {
             unresolved: Vec::new(),
         }])
     }
+    async fn rolls(&self, to: &str) -> Result<Vec<(String, RollState)>, String> {
+        assert_eq!(to, "agent-substrate v1.0.0", "as the pool's template says");
+        Ok(self.rolls.clone())
+    }
 }
 
 fn checks(probe: Fake) -> PlatformChecks<Fake> {
@@ -262,6 +272,10 @@ async fn every_platform_check_passes_after_the_build() {
             .iter()
             .any(|n| n.ends_with("/installed") || n.ends_with("/password")),
         "Jobs prove only their step"
+    );
+    assert!(
+        !names.iter().any(|n| n.ends_with("/workers-rolled")),
+        "a roll proves only its step"
     );
 }
 
@@ -505,6 +519,92 @@ async fn a_job_that_completed_passes_and_says_nothing_of_its_tries() {
     let (check, tried) = installed(JobState::Complete).await;
     assert_eq!(check.result, CheckResult::Passed, "{check:?}");
     assert!(tried.is_empty(), "{tried:?}");
+}
+
+/// What the step that rolls the worker pools proves, with every Deployment
+/// ready, the old workers' too, and the pools' rolls as `rolls` says.
+async fn rolled(rolls: Vec<(String, RollState)>) -> CheckRecord {
+    let packs = Index::builtin().unwrap();
+    let record = built(&packs);
+    let mut fake = Fake::healthy(&packs);
+    fake.rolls = rolls;
+    let component = record.platforms[&lab()]
+        .component("agent-substrate")
+        .unwrap();
+    let pack = packs.get("agent-substrate").unwrap();
+    let step = pack
+        .steps
+        .upgrade
+        .iter()
+        .find(|s| s.id.as_str() == "worker-pools")
+        .unwrap();
+    let checks = checks(fake);
+    checks.check(&lab(), component, pack, step).await.remove(0)
+}
+
+fn pool(name: &str, state: RollState) -> (String, RollState) {
+    (format!("{name}/{name}"), state)
+}
+
+fn rolling(late: bool) -> RollState {
+    RollState::Rolling {
+        why: "1 of 2 workers are new".into(),
+        limit: Duration::from_secs(120 * 60),
+        late,
+    }
+}
+
+#[tokio::test]
+async fn workers_that_still_roll_are_waited_for() {
+    let check = rolled(vec![pool("tenir-workers", rolling(false))]).await;
+    assert_eq!(check.result, CheckResult::Unknown, "{check:?}");
+    assert_eq!(
+        check.evidence,
+        "WorkerPool tenir-workers/tenir-workers: 1 of 2 workers are new, and the roll has 120m from its start"
+    );
+}
+
+#[tokio::test]
+async fn workers_that_have_rolled_pass() {
+    let check = rolled(vec![pool("tenir-workers", RollState::Done { workers: 2 })]).await;
+    assert_eq!(check.result, CheckResult::Passed, "{check:?}");
+    assert!(
+        check.evidence.contains("agent-substrate v1.0.0"),
+        "{check:?}"
+    );
+}
+
+#[tokio::test]
+async fn workers_that_did_not_roll_in_time_or_failed_are_a_failed_check() {
+    let late = rolled(vec![pool("tenir-workers", rolling(true))]).await;
+    assert_eq!(late.result, CheckResult::Failed, "{late:?}");
+    assert!(
+        late.evidence.contains("120m from the roll's start"),
+        "{late:?}"
+    );
+    let failed = RollState::Failed {
+        why: "Kubernetes says that its roll failed".into(),
+    };
+    let failed = rolled(vec![pool("tenir-workers", failed)]).await;
+    assert_eq!(failed.result, CheckResult::Failed, "{failed:?}");
+    let none = rolled(Vec::new()).await;
+    assert_eq!(none.result, CheckResult::Failed, "{none:?}");
+}
+
+/// Every pool rolls before the API server moves, a team's own too.
+#[tokio::test]
+async fn one_pool_that_still_rolls_holds_the_step() {
+    let done = || pool("tenir-workers", RollState::Done { workers: 2 });
+    let check = rolled(vec![done(), pool("claims", rolling(false))]).await;
+    assert_eq!(check.result, CheckResult::Unknown, "{check:?}");
+    let check = rolled(vec![pool("claims", rolling(false)), done()]).await;
+    assert_eq!(check.result, CheckResult::Unknown, "{check:?}");
+    let check = rolled(vec![
+        pool("claims", rolling(true)),
+        pool("a", rolling(false)),
+    ])
+    .await;
+    assert_eq!(check.result, CheckResult::Failed, "{check:?}");
 }
 
 /// The keeper still waits for a step's objects when Kubernetes ends the
