@@ -11,7 +11,7 @@ growth/release-notes and growth/triage need a platform, and the cluster has none
 - **agent-substrate v1.0.1, installer-access:** a platform-install step, undone by revert. It applies installer-access.yaml (3 objects). Its check: that its objects are applied.
 - **agent-substrate v1.0.1, install:** a platform-install step, undone by revert. It applies install.yaml (2 objects). Its checks: that its objects are applied, then installed, api-server, controller, idp-server, router, egress, credential-provider, database, atelet, crds and trust-bundles.
 - **agent-substrate v1.0.1, access-policy:** a reach step, undone by revert. It applies access-policy.yaml and keeper-access.yaml (4 objects). Its checks: that its objects are applied, then access-policy. It names who may reach Agent Substrate's router: spiffe://cluster.local/ns/ax-system/sa/ax-server and spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper.
-- **tenir v0.7.0, keeper:** a platform-install step, undone by revert. It applies namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml, slack.yaml, agent.yaml and console.yaml (14 objects). Its checks: that its objects are applied, then keeper.
+- **tenir v0.8.0, keeper:** a platform-install step, undone by revert. It applies namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml, slack.yaml, agent.yaml and console.yaml (14 objects). Its checks: that its objects are applied, then keeper.
 - **tenir-workers v1.0.1, pool:** a platform-install step, undone by revert. It applies namespace.yaml, workerpool.yaml and trial-access.yaml (4 objects). Its checks: that its objects are applied, then workers.
 - **ax 28c414720e32, database:** a platform-install step, undone by revert. It applies namespace.yaml and postgres.yaml (8 objects). Its checks: that its objects are applied, then password and database.
 - **ax 28c414720e32, server:** a platform-install step, undone by revert. It applies rbac.yaml, server.yaml and network-policy.yaml (7 objects). Its checks: that its objects are applied, then server, healthz and canary-task.
@@ -31,7 +31,7 @@ One approval from ops covers every step, and the gate judges each step by its ow
 
 ## After the merge
 
-Argo CD applies the steps in their sync waves, in this order. Tenir checks each in turn once its objects are applied, and writes every step's evidence into `changelog/lab/build-lab-0-7-0.yaml` in the pull request that ends the build.
+Argo CD applies the steps in their sync waves, in this order. Tenir checks each in turn once its objects are applied, and writes every step's evidence into `changelog/lab/build-lab-0-8-0.yaml` in the pull request that ends the build.
 
 ## If a step fails
 
