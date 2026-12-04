@@ -13,11 +13,11 @@ This guide explains how Tenir moves itself, and the components it keeps, to newe
 
 ## What a release pins
 
-Each pack under `packs/` names the version it installs in `pin`. Tenir 0.7.0 pins:
+Each pack under `packs/` names the version it installs in `pin`. Tenir 0.8.0 pins:
 
 | Component | Pack | Pinned at | Needs |
 | --- | --- | --- | --- |
-| Tenir itself | `tenir` | release `v0.7.0` | |
+| Tenir itself | `tenir` | release `v0.8.0` | |
 | Argo CD, when the cluster has no GitOps engine | `argo-cd` | release `v3.6.1` | |
 | Agent Substrate | `agent-substrate` | release `v1.0.1` | |
 | The worker pool, `tenir-workers` | `worker-pool` | release `v1.0.1` | Agent Substrate `v1.0.x` |
@@ -33,7 +33,7 @@ The cluster pulls every image from your registry, by digest. The keeper copies n
 tenir copy-images --to <registry> --registry-config <push file>
 ```
 
-Tenir's own images are private for now. Download the release's image export and add `--from-layouts`, as [the reference](../reference/cli.md#tenir-copy-images) says.
+It reads Tenir's own images from `ghcr.io/tenir-dev` with no sign-in. On a machine that cannot reach `ghcr.io`, add `--from-layouts` with the images as files, as [the reference](../reference/cli.md#tenir-copy-images) says.
 
 `tenir copy-images` copies Tenir's own image first and tags it with the release's version. When the keeper's image comes from your registry, as `tenir onboard` sets it up, that tag is what the keeper looks for. So the keeper may open the first pull request, `Move tenir <version>: the image step`, while the other images are still being copied. **Approve nothing until `tenir copy-images` has ended.** Its last lines say how it went. On GKE, with 21 images:
 
