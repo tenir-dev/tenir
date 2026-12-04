@@ -327,24 +327,13 @@ An action is code in the keeper. A pack can name one and cannot add one. Only up
 | `switch-templates` | Moves every workload to its wrapped image, and resumes the schedules. | The step's commit. |
 | `remove-old` | Removes what the old version left. | The step's commit. |
 | `roll-pools` | Moves every worker pool to the release's worker image. | The step's commit, through the [`rollsWith`](#rollswith) annotation. |
-| `backup-database` | Backs the database up before its schema can change. | The step's own files: in the Agent Substrate pack, a Job that dumps PostgreSQL onto a volume that outlives the upgrade. |
+| `backup-database` | Backs the database up before the new release can change it. | The step's own files: in the Agent Substrate pack, a Job that dumps PostgreSQL onto a volume that outlives the upgrade. |
 
 Where the work is the step's commit, the keeper does nothing of its own: the action counts as done once the GitOps engine has applied that commit, and AX's objects follow the record because the keeper syncs AX to the record's `ax/` tree after every merge.
 
 ### `minorOnly` and `byCurrent`
 
-The Agent Substrate pack backs its database up only before a new minor release can change the schema:
-
-```yaml
-# packs/agent-substrate/pack.yaml
-    - id: backup
-      class: platform-upgrade
-      undo: restore
-      action: backup-database
-      minorOnly: true
-      renders: [upgrade-backup.yaml]
-      checks: [backup-done]
-```
+A step marked `minorOnly: true` is left out of a move within one minor release, such as `v1.0.0` to `v1.0.1`. No pack of this release marks one: the Agent Substrate pack backs its database up on every move, as upstream's runbook asks.
 
 The `tenir` pack moves Tenir itself in two steps. The release the keeper runs renders the first, which changes only the keeper's image. The keeper then restarts on the new release, which continues from the changelog entry and renders the rest of its own pack:
 
@@ -406,11 +395,12 @@ checks:
 | `trustBundles: { signer }` | A signer publishes a trust bundle. |
 | `http: { namespace, service, port, path }` | A service answers 200 on a path. |
 | `jobComplete: { namespace, name }` | A Job has completed. It is unknown, and the keeper waits, while the Job's tries have time left: its `activeDeadlineSeconds` and two minutes for Kubernetes to end it, or 30 minutes from its start when it has no limit. It fails once Kubernetes says that the Job failed, or when that time is up, and says how many tries failed and what the last one said. |
+| `poolsRolled: { to }` | Every worker pool that [`rollsWith`](#rollswith) marks for the pack in `to`, such as `agent-substrate v1.0.1`, runs its new workers. Its template and its Deployment's name `to`, the Deployment has the pool's image and size, and Kubernetes has seen that template. All its workers are updated, ready and available, and no old one is left or still ending. It is unknown, and the keeper waits, for 2 hours from the last change of the pool or its Deployment. It fails after that, or once Kubernetes says that the roll passed its progress deadline. |
 | `canaryTask` | A canary task runs a command in a sandbox, through AX. |
 
 A check's text fields are filled in as templates are, so `namespace: "{{ params.namespace }}"` follows the parameter.
 
-Besides proving steps, the keeper runs every installed component's checks as part of its platform checks, except `jobComplete`, which proves a one-time step. A check whose answer could not be read is unknown, not failed.
+Besides proving steps, the keeper runs every installed component's checks as part of its platform checks, except `jobComplete` and `poolsRolled`, which prove a one-time step. A check whose answer could not be read is unknown, not failed.
 
 ### The installer's Jobs
 
@@ -767,7 +757,7 @@ The tests in `crates/tenir-packs/tests/` render the shipped packs against fixtur
 | `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind and with S3 snapshots, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
 | `classes.rs` | Every parameter of every shipped pack has a `change`, and removing one stops the packs from loading. |
 | `render.rs` | The renderer's rules: an install renders its steps so far, a removal keeps the install's files and adds its own, an upgrade renders at the target, the same input gives the same bytes, every error names its file, and a patch names one object. |
-| `upgrade.rs` | During an upgrade, a file stays as committed until its step and moves there; the gate holds a file the upgrade has not reached; the pools roll at Agent Substrate's `worker-pools` step; a minor move backs the database up at the `backup` step. |
+| `upgrade.rs` | During an upgrade, a file stays as committed until its step and moves there; the gate holds a file the upgrade has not reached; the pools roll at Agent Substrate's `worker-pools` step; every move, a patch's too, backs the database up at the `backup` step; a step marked `minorOnly` is left out of a patch. |
 | `revert.rs` | A revert to where the change began is judged by being that commit's tree, and a revert that differs by one file, or names no commit, is not one. |
 
 The pack index's own tests check that the shipped packs load, that the binary carries every pack file under `packs/`, and that the `tenir` pack's pin is the release's version.

@@ -1,6 +1,6 @@
 {#- Copyright The Tenir Authors
     SPDX-License-Identifier: Apache-2.0 -#}
-# Before a minor release's API server can change the schema, the bundled
+# Before the new release's API server can change the schema, the bundled
 # PostgreSQL is dumped through its local socket, the only connection it
 # trusts for the postgres user, onto its own volume, then copied onto a
 # volume that outlives the upgrade, so that ops can restore it. Argo CD never

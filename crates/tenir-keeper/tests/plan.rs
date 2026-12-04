@@ -235,33 +235,24 @@ fn an_older_substrate_moves_in_upstream_s_order() {
     };
     let restore = UndoKind::Restore;
     let revert = UndoKind::Revert;
-    let upstream = |with_backup: bool| {
-        let mut steps = vec![
-            ("certificates".to_owned(), restore),
-            ("node-agent".to_owned(), restore),
-            ("pause".to_owned(), revert),
-            ("worker-pools".to_owned(), restore),
-        ];
-        if with_backup {
-            steps.push(("backup".to_owned(), restore));
-        }
-        steps.extend([
-            ("api-server".to_owned(), restore),
-            ("controller".to_owned(), restore),
-            ("network".to_owned(), restore),
-            ("sandbox-config".to_owned(), restore),
-            ("rest".to_owned(), restore),
-            ("installer".to_owned(), restore),
-        ]);
-        steps
-    };
-    assert_eq!(
-        ids(&minor),
-        upstream(true),
-        "a new minor release backs the database up"
-    );
+    let upstream = [
+        ("certificates", restore),
+        ("node-agent", restore),
+        ("pause", revert),
+        ("worker-pools", restore),
+        ("backup", restore),
+        ("api-server", restore),
+        ("controller", restore),
+        ("network", restore),
+        ("sandbox-config", restore),
+        ("rest", restore),
+        ("installer", restore),
+    ]
+    .map(|(id, undo)| (id.to_owned(), undo));
+    assert_eq!(ids(&minor), upstream);
 
-    // A patch release, from a pack pinned one patch later, takes no backup.
+    // A patch release, from a pack pinned one patch later, backs the database
+    // up too.
     let pack = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packs/agent-substrate/pack.yaml"),
     )
@@ -275,7 +266,7 @@ fn an_older_substrate_moves_in_upstream_s_order() {
         &patched,
         &inputs(true),
     );
-    assert_eq!(ids(&patch), upstream(false));
+    assert_eq!(ids(&patch), upstream);
 }
 
 fn substrate_at(built: &mut [tenir_record::platform::Component], version: &str) {
