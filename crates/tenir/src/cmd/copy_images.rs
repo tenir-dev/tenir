@@ -146,7 +146,7 @@ fn tag_of(wanted: &mirror::Copy, tenir: Option<&str>) -> Option<String> {
     ImageRef::parse(&wanted.to).ok()?.tag().map(str::to_owned)
 }
 
-/// The repository of Tenir's own images, which is private for now.
+/// The repository of Tenir's own images.
 const TENIR_IMAGES: &str = "ghcr.io/tenir-dev/";
 
 /// Whether an image that failed is one of Tenir's own, which a person
