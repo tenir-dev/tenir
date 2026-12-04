@@ -37,6 +37,7 @@
       "$ref": "#/$defs/Rule"
     },
     "steps": {
+      "description": "The change's steps in the order they started. A step appears again\nonly as its next try, once its last try failed.",
       "type": "array",
       "default": [],
       "items": {
