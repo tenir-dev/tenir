@@ -65,12 +65,18 @@ steps:
       checks: [server, healthz, canary-task]
   # Everything AX stores for Tenir can be made again from the record, so
   # each step is undone by a revert. The schedules stay paused from the
-  # first step until the workloads switch to their new templates.
+  # first step until the workloads switch to their new templates. The
+  # database moves once no run is running, before the server that uses it.
   upgrade:
     - id: pause
       class: platform-upgrade
       undo: revert
       action: pause-runs
+    - id: database
+      class: platform-upgrade
+      undo: revert
+      renders: [postgres.yaml]
+      checks: [password, database]
     - id: server
       class: platform-upgrade
       undo: revert

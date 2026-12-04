@@ -182,7 +182,7 @@ fn an_older_ax_is_an_upgrade() {
         .map(|s| (s.id.clone(), s.class, s.undo))
         .collect();
     let expected: Vec<(String, ChangeClass, UndoKind)> = [
-        "pause", "server", "wrap", "objects", "prove", "switch", "clean",
+        "pause", "database", "server", "wrap", "objects", "prove", "switch", "clean",
     ]
     .iter()
     .map(|id| {

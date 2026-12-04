@@ -54,7 +54,7 @@ use crate::ax_sync::{AxSync, Synced};
 
 use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
 use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
-use tenir_packs::model::Step;
+use tenir_packs::model::{Action, Step};
 use tenir_packs::{Index, Pack};
 use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::platform::{Component, InChange, Phase, Platform, PlatformKind};
@@ -2364,6 +2364,7 @@ where
                     &p.component.version,
                 )
                 || execute::declined(record, &self.cluster, &execute::stem(p))
+                || self.out_of_turn(record, p)
         };
         let mut held_by = None;
         let next = plan
@@ -2385,6 +2386,33 @@ where
             })
             .cloned();
         (next, held_by)
+    }
+
+    /// Whether `planned` waits for another component of this release. The
+    /// packs of one release are tested together, so a component does not move
+    /// to its version on one that is still at another, as one the charter pins
+    /// or ops left where it is; nor does one move without those that roll with
+    /// it.
+    fn out_of_turn(&self, record: &Snapshot, planned: &Planned) -> bool {
+        if planned.phase == Phase::Remove {
+            return false;
+        }
+        let pack = planned.component.pack.as_str();
+        let behind = |need: &Name| {
+            let pinned = self.packs.get(need.as_str()).map(|p| p.pin.version());
+            record
+                .platforms
+                .get(&self.cluster)
+                .into_iter()
+                .flat_map(|p| p.components.iter())
+                .any(|c| &c.pack == need && pinned.is_some_and(|pinned| c.version != pinned))
+        };
+        self.packs
+            .get(pack)
+            .is_some_and(|p| p.pin.needs.keys().any(behind))
+            || (planned.phase == Phase::Upgrade
+                && plan::rolling_with(record, &self.cluster, &self.packs, &self.inputs_now(), pack)
+                    .is_err())
     }
 
     /// Whether `component` is built on `other`: on Argo CD, whose
@@ -3026,6 +3054,32 @@ where
         Ok(past(since.at(), self.apply_within, checked).then_some(since))
     }
 
+    /// Moves in `next` the components that roll with `pack`, and says so.
+    fn roll_pools(
+        &self,
+        record: &Snapshot,
+        pack: &Name,
+        next: &mut Platform,
+    ) -> Result<String, String> {
+        let mut said = String::new();
+        for moved in plan::rolling_with(
+            record,
+            &self.cluster,
+            &self.packs,
+            &self.inputs_now(),
+            pack.as_str(),
+        )? {
+            said.push_str(&format!(
+                " {} moves to {} with this one.",
+                moved.name, moved.version
+            ));
+            if let Some(slot) = next.components.iter_mut().find(|c| c.name == moved.name) {
+                *slot = moved;
+            }
+        }
+        Ok(said)
+    }
+
     async fn continue_change(
         &self,
         record: &Snapshot,
@@ -3211,6 +3265,19 @@ where
                 if component.pack.as_str() == "tenir" && !following.by_current {
                     next.release = self_update::this_release(&self.packs);
                 }
+                let mut body = format!("The {} step passed its checks.", step.id);
+                if following.action == Some(Action::RollPools) {
+                    match self.roll_pools(record, &component.pack, &mut next) {
+                        Ok(moved) => body.push_str(&moved),
+                        Err(why) => {
+                            return Ok(Status::Checking {
+                                component: component.name.to_string(),
+                                step: following.id.to_string(),
+                                why,
+                            });
+                        }
+                    }
+                }
                 let title = format!("{}: the {} step", entry.summary, following.id);
                 return self
                     .open(
@@ -3222,7 +3289,7 @@ where
                             decision: None,
                             branch: self.step_branch(id, following.id.as_str()),
                             title,
-                            body: format!("The {} step passed its checks.", step.id),
+                            body,
                         },
                     )
                     .await;

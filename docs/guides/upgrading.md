@@ -46,7 +46,7 @@ It does not move when:
 A release can render only its own templates, so Tenir moves itself in two steps, each one a pull request:
 
 1. **`image`**, rendered by the release that runs now. It changes only the keeper's image, in `platform/<cluster>/system/tenir/keeper.yaml`. Once it merges, Argo CD rolls the keeper's Deployment with one pod more and none fewer: the running keeper stays up until the new one is ready, and the lease `tenir-keeper` lets only one of them act. The step's check is that the Deployment `tenir-keeper` is ready. Once it passes, the old keeper leaves the rest to the new one: the next step is the new release's to render.
-2. **`keeper`**, rendered by the new release. The new keeper reads where the move stands from its changelog entry, renders the rest of its own pack (its namespace, its roles, the keeper and the engine's objects), and moves the platform file's `release` to its own. A last pull request, `Move tenir v0.5.0: done`, moves the component's version, unless another change starts in the same tick: its first pull request then moves the version too.
+2. **`keeper`**, rendered by the new release. The new keeper reads where the move stands from its changelog entry, renders the rest of its own pack (its namespace, its roles, the keeper and the engine's objects), and moves the platform file's `release` to its own. The other components are still at the versions they had, and [keep their files](#planning) until their turn. A last pull request, `Move tenir v0.5.0: done`, moves the component's version, unless another change starts in the same tick: its first pull request then moves the version too.
 
 From the `keeper` step on, the gate judges with the new release too: its workflow takes the newest release among the one it names and those the platform files of the base and the head name.
 
@@ -63,6 +63,10 @@ Tenir's keeper tests run both cases against a local Git host. Tenir moving itsel
 On each tick with nothing of Tenir's open, the keeper compares the version of each component in `platform.yaml` with the version its pack pins. A component at another version, with no change under way, gets an upgrade: the pack's upgrade steps, in the pack's order. Argo CD comes first; otherwise a component that needs others comes after them. Only one component changes at a time, and while one change waits for an approval, the keeper opens no other change.
 
 Every move takes every step, a move within one minor release, such as `v1.0.0` to `v1.0.1`, too. A pack can mark a step `minorOnly`, which such a move then leaves out; no pack of this release does.
+
+A release often moves several components. Until a component's turn comes, the record still has it at its old version, and the new release cannot render that version. So such a component keeps the files the record holds, byte for byte, and `REBUILD.md` keeps its commands. The keeper, the gate on the pull request and the keeper's judging of `main` all hold to this. They accept an old version only when the record they judge from already runs it, with the same parameters and the same local patches, and when its files say they are of that version. Any other version the release does not pin is refused, in a hand edit of `platform.yaml` too. So a change of a waiting component's parameters or patches is refused until it has moved. What the cluster needs, at the top of `REBUILD.md`, is what the new release says.
+
+A component moves only once what its pack needs is at this release's version: AX and the workers wait for Agent Substrate. Agent Substrate's workers move with it, at its `worker-pools` step. When the charter pins one of the two at its old version, the other waits too.
 
 ### Steps
 
@@ -112,12 +116,15 @@ Everything AX stores for Tenir can be made again from the record, so every step 
 | Step | What happens |
 | --- | --- |
 | `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. |
+| `database` | AX's PostgreSQL and the Job that makes its password move, now that no run is running. Checks: the Job has completed, and the database is ready. |
 | `server` | AX's server, its roles and its network policy move to the new commit. Checks: the server is ready, `/healthz` answers, and a canary task runs. |
 | `wrap` | The keeper wraps every placed workload's original image again, with the new commit's runner layer. |
 | `objects` | AX's objects are applied again. |
 | `prove` | The keeper runs every workload's scenarios against its newly wrapped image. A scenario whose runs fall short of its pass rule fails the step. |
 | `switch` | The workloads move to their new images, and the schedules resume. |
 | `clean` | What the old commit left is removed. |
+
+The AX pack takes no backup of its database. What it holds can be made again from the record, and a revert puts the old image back on the same volume. That suits a newer image of the same major version of PostgreSQL. A new major version does not read the data of the one before, so a release must not move AX's database to one until the pack has a step for it.
 
 AX's server and its runner have to come from the same commit, so an AX upgrade cannot be tried beside the running one on the same cluster. The workloads' proof comes after the server has moved, and a failed proof rolls the whole upgrade back.
 
@@ -132,7 +139,7 @@ The install's own Job, `agent-substrate-install`, deploys every part at once. Up
 | `certificates` | The certificates move, and the upgrade's settings join the record. Checks: the Job completed, and the trust bundles are there. |
 | `node-agent` | The node agent, `atelet`, moves. |
 | `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. The schedules resume when the move is done. |
-| `worker-pools` | The worker pools roll onto the new release's template, one worker or a tenth of them at a time. The step passes once every worker is new and available, and no old one is left or still ending. Until then the keeper waits. It fails when Kubernetes says that the roll made no progress in time, which is 80 minutes for a pool, or 2 hours after the roll's start. |
+| `worker-pools` | The worker pools roll onto the new release's template, one worker or a tenth of them at a time. The step passes once every worker is new and available, and no old one is left or still ending. Until then the keeper waits. It fails when Kubernetes says that the roll made no progress in time, which is 80 minutes for a pool, or 2 hours after the roll's start. Where the release moves the pool too, as a release that moves Agent Substrate does, this step moves `tenir-workers` whole, its version in `platform.yaml` included: a worker may not be newer than the node agent, nor the API server newer than a worker. The pool then has no move of its own. |
 | `backup` | On every move, a patch's too, as upstream's runbook asks: `pg_dump` of Agent Substrate's database, copied onto the volume `agent-substrate-backup` in `ate-system`. Tenir takes the backup, and does not restore from it by itself. The volume stays after the move, and Argo CD neither prunes it nor counts it out of sync; ops delete it. Each move adds one dump, `atepg-before-<version>.dump`, to that volume of 1 GiB and to the database's own volume; ops delete the old ones. |
 | `api-server` | The API server moves. |
 | `controller` | The controller moves. |
@@ -143,7 +150,7 @@ The install's own Job, `agent-substrate-install`, deploys every part at once. Up
 
 ### Worker pool, Argo CD and Tenir
 
-- **Worker pool**: one step, `pool`, which renders the pool at the new release, undone by `restore`. Agent Substrate's `worker-pools` step also rolls the pool, since the pool's template names the release.
+- **Worker pool**: one step, `pool`, which renders the pool at the new release, undone by `restore`. It is taken only when the pool moves and Agent Substrate does not: otherwise Agent Substrate's `worker-pools` step moves the pool.
 - **Argo CD**: one step, `argo-cd`, which applies upstream's manifests at the new release, undone by `restore`.
 - **Tenir**: the two steps above, `image` and `keeper`.
 
@@ -195,6 +202,8 @@ While the pin holds:
 
 - when the pin names another version than the release carries, the component stays where it is, and `tenir status` lists it under "Held by the charter's pins", with the pin's reason and end date;
 - a component that is not installed yet stays out, unless the pin names the version the release carries;
+- a component that needs a pinned one waits with it, and so do Agent Substrate and its workers for each other: the packs of one release are tested together;
+- while AX stays at another commit than the release's, no new workload is placed, since its image would be wrapped for the new commit;
 - a pin at the version the release carries lets the move go ahead;
 - a pin of `tenir`, whatever its version or end date, stops the keeper from moving itself.
 
@@ -258,8 +267,9 @@ From this release the new workflow reads no workload's image, and the keeper che
 
 ## How Tenir tests upgrades
 
-- **AX.** An end-to-end scenario builds the platform with the previous release's AX commit and keeps two sample workloads on it. The keeper then runs with this release's packs and moves AX through all seven steps, and both workloads must end kept and running on the new commit, with every step and its evidence in the changelog entry.
+- **AX.** An end-to-end scenario builds the platform with the previous release's AX commit and keeps two sample workloads on it. The keeper then runs with this release's packs and moves AX through all eight steps, and both workloads must end kept and running on the new commit, with every step and its evidence in the changelog entry.
 - **Agent Substrate.** Upstream has no release after `v1.0.0` yet. The scenario writes `v0.9.0` into the record and lets the keeper move it to `v1.0.0`: every step's Job runs, the pool rolls and the database is backed up, but no version really changes.
+- **Several components in one release.** The keeper's tests drive Tenir's own move, then Agent Substrate with its workers, against a local Git host with the gate, with the keeper's judging of `main`, and AX after them. No such release exists yet, so no cluster has run one.
 - **Tenir itself.** Covered by the keeper's tests against a local Git host, not yet end to end on a cluster.
 
 See [Testing](../contributing/testing.md) for how to run them.

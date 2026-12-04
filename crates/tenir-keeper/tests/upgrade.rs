@@ -13,14 +13,16 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
-use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
+use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, Target};
 use tenir_githost::local::{GateFn, LocalHost};
 use tenir_githost::repo::Identity;
-use tenir_githost::{Files, Gate, GitHost};
+use tenir_githost::{Files, Gate, GitHost, NewChange};
+use tenir_keeper::accepted::Judge;
 use tenir_keeper::checks::scenario::{ScenarioOutcome, ScenarioPlan, ScenarioRun, Scenarios};
 use tenir_keeper::execute::Checker;
 use tenir_keeper::run::RunResult;
 use tenir_keeper::runs::{RunSummary, RunsError};
+use tenir_keeper::self_update::{Release, Releases};
 use tenir_keeper::{GitDir, Keeper, Status, now};
 use tenir_packs::model::Step;
 use tenir_packs::render::{ArgoCd, render};
@@ -34,28 +36,69 @@ const OLD_AX: &str = "0123456789ab";
 /// The commit this release's AX pack pins, as the built tree has it.
 const NEW_AX: &str = "28c414720e32";
 
-struct Applies;
+/// Argo CD, which applies the commit it is pinned to, and main when it is
+/// pinned to none.
+#[derive(Clone, Default)]
+struct Applies(Arc<Mutex<Option<String>>>);
+
+impl Applies {
+    fn at(&self) -> Option<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
 
 impl GitOpsEngine for Applies {
     async fn applied(&self, _: &AppRef, revision: &str) -> Result<Applied, tenir_cluster::Error> {
+        let applies = self.at().unwrap_or_else(|| revision.to_owned());
         Ok(Applied {
-            revision: Some(revision.to_owned()),
-            synced: true,
+            synced: applies == revision,
+            revision: Some(applies),
             healthy: true,
             message: None,
         })
     }
+
+    async fn target(&self, _: &AppRef) -> Result<Target, tenir_cluster::Error> {
+        let at = self.at();
+        Ok(Target {
+            revision: at.clone().unwrap_or_else(|| "main".into()),
+            keeps_a_pin: at.is_some(),
+            synced: at,
+        })
+    }
+
+    async fn pin(&self, _: &AppRef, revision: &str) -> Result<(), tenir_cluster::Error> {
+        *self.0.lock().unwrap() = Some(revision.to_owned());
+        Ok(())
+    }
 }
 
-struct Passes;
+/// The releases of Tenir that are out.
+struct Out(Vec<Release>);
+
+impl Releases for Out {
+    fn list(&self) -> Pin<Box<dyn Future<Output = Result<Vec<Release>, String>> + Send + '_>> {
+        let listed = self.0.clone();
+        Box::pin(async move { Ok(listed) })
+    }
+}
+
+/// Every step's check passes, but for that of the step it names, if any.
+#[derive(Default)]
+struct Passes(Option<&'static str>);
 
 impl Checker for Passes {
     async fn check(&self, _: &Name, _: &Component, _: &Pack, step: &Step) -> Vec<CheckRecord> {
+        let fails = self.0 == Some(step.id.as_str());
         vec![CheckRecord {
             name: format!("{}-moved", step.id),
-            result: CheckResult::Passed,
+            result: if fails {
+                CheckResult::Failed
+            } else {
+                CheckResult::Passed
+            },
             at: now(),
-            evidence: "ready".into(),
+            evidence: if fails { "not ready" } else { "ready" }.into(),
         }]
     }
 }
@@ -264,10 +307,21 @@ fn aged(component: &str, at: &str, old: &str) -> Files {
 }
 
 /// The gate as `tenir verify` runs it: a revert is judged by being the
-/// revision where the change began.
-fn gate() -> Box<GateFn> {
-    Box::new(|input| {
-        let packs = Index::builtin().unwrap();
+/// revision where the change began. It judges with the packs of `next` once
+/// the platform of the base or the head follows that release, as the record's
+/// workflow picks its image, and with this release's before.
+fn gate(next: Index) -> Box<GateFn> {
+    let follows = tenir_keeper::self_update::this_release(&next);
+    Box::new(move |input| {
+        let moved = [&input.base.0, &input.head.0].iter().any(|revision| {
+            let (record, _) = Snapshot::from_git(input.repository, revision).unwrap();
+            record.platforms[&Name::new("lab").unwrap()].release == follows
+        });
+        let packs = if moved || follows == env!("CARGO_PKG_VERSION") {
+            next.clone()
+        } else {
+            Index::builtin().unwrap()
+        };
         let asked = tenir_packs::gate::Asked {
             actor: input.actor,
             pushers: Some(input.pushers),
@@ -301,19 +355,40 @@ fn keeper(dir: &TempDir, passing: &str) -> Upgrading {
     keeper_on(dir, passing, base())
 }
 
-fn keeper_on(dir: &TempDir, passing: &str, files: Files) -> Upgrading {
-    let identity = Identity {
+fn identity() -> Identity {
+    Identity {
         name: "tenir[bot]".into(),
         email: "tenir@example.test".into(),
-    };
-    let host = LocalHost::create(dir.path(), &files, "tenir[bot]", identity, gate()).unwrap();
+    }
+}
+
+fn keeper_on(dir: &TempDir, passing: &str, files: Files) -> Upgrading {
+    keeper_of(Index::builtin().unwrap(), dir, passing, files, None)
+}
+
+/// A keeper of the release whose packs these are, with the gate of the same
+/// release, on a new record. The checks of the step `fails` fail.
+fn keeper_of(
+    packs: Index,
+    dir: &TempDir,
+    passing: &str,
+    files: Files,
+    fails: Option<&'static str>,
+) -> Upgrading {
+    let gate = gate(packs.clone());
+    let host = LocalHost::create(dir.path(), &files, "tenir[bot]", identity(), gate).unwrap();
+    keeper_at(host, packs, passing, Passes(fails), Applies::default())
+}
+
+fn keeper_at(
+    host: LocalHost,
+    packs: Index,
+    passing: &str,
+    checks: Passes,
+    argo: Applies,
+) -> Upgrading {
     let source = GitDir(host.repository().to_owned());
-    let keeper = Keeper::new(
-        Name::new("lab").unwrap(),
-        host,
-        source,
-        Index::builtin().unwrap(),
-    );
+    let keeper = Keeper::new(Name::new("lab").unwrap(), host, source, packs);
     let inputs = tenir_keeper::plan::Inputs {
         keeper_image: format!("ghcr.io/tenir-dev/tenir:0.4.0@sha256:{}", "1".repeat(64)),
         keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
@@ -326,7 +401,7 @@ fn keeper_on(dir: &TempDir, passing: &str, files: Files) -> Upgrading {
         registry_read: false,
     };
     keeper
-        .with(Applies, Passes, inputs)
+        .with(argo, checks, inputs)
         .with_scenarios(Arc::new(ByImage(passing.into())))
         .with_trials(Arc::new(Wraps))
         .with_runs(Arc::new(OneRunning::default()))
@@ -422,6 +497,7 @@ async fn an_ax_upgrade_pauses_wraps_proves_switches_and_finishes() {
         steps,
         [
             "the pause step",
+            "the database step",
             "the server step",
             "the wrap step",
             "the objects step",
@@ -694,4 +770,724 @@ fn only_an_upgrade_that_a_revert_undoes_throughout_goes_back_whole() {
     let mut install = ax;
     install.phase = tenir_record::platform::Phase::Install;
     assert!(!goes_back_whole(&install));
+}
+
+/// The next release's version of Agent Substrate and of its workers.
+const NEXT: &str = "v1.1.0";
+/// The next release's commit of AX.
+const NEXT_AX: &str = "abcdef012345";
+const POOL: &str = "platform/lab/system/tenir-workers/workerpool.yaml";
+
+/// The next release of Tenir.
+const NEXT_TENIR: &str = "99.0.0";
+
+/// The next release's packs: Agent Substrate and the worker pool both pinned
+/// at `NEXT`, as their images come from one release of Agent Substrate, and
+/// AX at `NEXT_AX` with `ax`.
+fn next_release(ax: bool) -> Index {
+    next_packs(ax, false)
+}
+
+/// As `next_release`, with `tenir` of a Tenir release of its own.
+fn next_packs(ax: bool, tenir: bool) -> Index {
+    let pack = |name: &str| {
+        std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packs")
+                .join(name)
+                .join("pack.yaml"),
+        )
+        .unwrap()
+    };
+    let mut packs = vec![
+        (
+            "agent-substrate/pack.yaml".to_owned(),
+            pack("agent-substrate")
+                .replace("  release: v1.0.0", &format!("  release: {NEXT}"))
+                .replace(
+                    "substrate-installer:v1.0.0@sha256:c2077e5d",
+                    &format!("substrate-installer:{NEXT}@sha256:11111111"),
+                ),
+        ),
+        (
+            "worker-pool/pack.yaml".to_owned(),
+            pack("worker-pool")
+                .replace("  release: v1.0.0", &format!("  release: {NEXT}"))
+                .replace("agent-substrate: v1.0.x", "agent-substrate: v1.1.x")
+                .replace(
+                    "ateworker-gvisor:v1.0.0@sha256:f8987236",
+                    &format!("ateworker-gvisor:{NEXT}@sha256:22222222"),
+                ),
+        ),
+    ];
+    if ax {
+        packs.push((
+            "ax/pack.yaml".to_owned(),
+            pack("ax").replace(NEW_AX, NEXT_AX),
+        ));
+    }
+    if tenir {
+        let ours = format!("release: v{}", env!("CARGO_PKG_VERSION"));
+        packs.push((
+            "tenir/pack.yaml".to_owned(),
+            pack("tenir").replace(&ours, &format!("release: v{NEXT_TENIR}")),
+        ));
+    }
+    Index::builtin_with(packs).unwrap()
+}
+
+/// The record that this release built, as the next release finds it.
+fn built_by_this_release() -> Files {
+    aged("ax", NEW_AX, NEW_AX)
+}
+
+/// The keeper ticks, and ops approve what waits for them, until `until` says
+/// so. The titles of what the keeper opened, and the record after each tick.
+async fn drive(
+    keeper: &Upgrading,
+    until: impl Fn(&Status, &Snapshot) -> bool,
+) -> (Vec<String>, Vec<Snapshot>) {
+    let mut opened = Vec::new();
+    let mut records = vec![head(keeper).await];
+    for _ in 0..160 {
+        let status = keeper.tick().await;
+        match &status {
+            Status::Opened { title, .. } => opened.push(title.clone()),
+            Status::Failed { error, .. } => panic!("after {opened:#?}: {error}"),
+            Status::Waiting {
+                change,
+                title,
+                gate,
+            } => {
+                assert!(
+                    format!("{gate:?}").contains("approval from ops"),
+                    "{title}: {gate:?}"
+                );
+                approve(keeper, *change).await;
+            }
+            _ => {}
+        }
+        let record = head(keeper).await;
+        let done = until(&status, &record);
+        records.push(record);
+        if done {
+            return (opened, records);
+        }
+    }
+    panic!("the keeper is still at it: {opened:#?}");
+}
+
+fn idle(status: &Status, _: &Snapshot) -> bool {
+    matches!(status, Status::Idle { .. })
+}
+
+/// The version that the record has `component` at, and its change's step.
+fn at(record: &Snapshot, component: &str) -> (String, Option<String>) {
+    let found = record.platforms[&Name::new("lab").unwrap()]
+        .component(component)
+        .unwrap();
+    (
+        found.version.clone(),
+        found.change.as_ref().map(|c| c.step.to_string()),
+    )
+}
+
+/// Every file of a component in the record.
+fn files_of(record: &Snapshot, component: &str) -> BTreeMap<String, Vec<u8>> {
+    let dir = format!("platform/lab/system/{component}/");
+    record
+        .files
+        .iter()
+        .filter(|(path, _)| path.starts_with(&dir))
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect()
+}
+
+/// A release moves Agent Substrate and its workers together. The workers move
+/// at Agent Substrate's own step for them: after the node agent, which a
+/// worker may not be newer than, and before the API server, which may not be
+/// newer than a worker.
+#[tokio::test]
+async fn a_release_moves_agent_substrate_and_its_workers_together() {
+    let dir = TempDir::new().unwrap();
+    let packs = next_release(false);
+    let keeper = keeper_of(
+        packs.clone(),
+        &dir,
+        &"e".repeat(64),
+        built_by_this_release(),
+        None,
+    );
+    let (opened, records) = drive(&keeper, idle).await;
+    let moves: Vec<&str> = opened
+        .iter()
+        .filter(|t| t.starts_with("Move "))
+        .map(String::as_str)
+        .collect();
+    let title = |step: &str| format!("Move agent-substrate {NEXT}: {step}");
+    let steps: Vec<String> = [
+        "the certificates step",
+        "the node-agent step",
+        "the pause step",
+        "the worker-pools step",
+        "the backup step",
+        "the api-server step",
+        "the controller step",
+        "the network step",
+        "the sandbox-config step",
+        "the rest step",
+        "the installer step",
+        "done",
+    ]
+    .iter()
+    .map(|s| title(s))
+    .collect();
+    assert_eq!(moves, steps, "{opened:#?}");
+
+    let before = records.first().unwrap();
+    let mut saw = Vec::new();
+    for record in &records {
+        let (substrate, step) = at(record, "agent-substrate");
+        let moved = match step.as_deref() {
+            None => substrate == NEXT,
+            Some(step) => !["certificates", "node-agent", "pause"].contains(&step),
+        };
+        assert_eq!(
+            at(record, "tenir-workers"),
+            (if moved { NEXT } else { "v1.0.0" }.to_owned(), None),
+            "with Agent Substrate at {step:?}"
+        );
+        if !moved {
+            assert_eq!(
+                files_of(record, "tenir-workers"),
+                files_of(before, "tenir-workers"),
+                "{step:?}: what is not being moved keeps its bytes"
+            );
+        }
+        let pool = String::from_utf8_lossy(&record.files[POOL]).into_owned();
+        assert_eq!(pool.contains("sha256:22222222"), moved, "{step:?}: {pool}");
+        assert_eq!(
+            pool.contains(&format!("tenir.dev/rolled-for: agent-substrate {NEXT}")),
+            moved,
+            "{step:?}: {pool}"
+        );
+        assert_eq!(files_of(record, "ax"), files_of(before, "ax"), "{step:?}");
+        saw.push(step);
+    }
+    assert!(saw.contains(&Some("worker-pools".to_owned())), "{saw:?}");
+
+    // The record alone builds both at the new release.
+    let end = records.last().unwrap();
+    assert_eq!(at(end, "agent-substrate"), (NEXT.to_owned(), None));
+    let mut alone = end.clone();
+    alone
+        .files
+        .retain(|p, _| !p.starts_with("platform/lab/") || p == "platform/lab/platform.yaml");
+    let tree = render(&alone, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap();
+    for (path, bytes) in &tree.files {
+        assert_eq!(end.files.get(&path.to_string()), Some(bytes), "{path}");
+    }
+    let generated = end
+        .files
+        .keys()
+        .filter(|p| p.starts_with("platform/lab/") && *p != "platform/lab/platform.yaml")
+        .count();
+    assert_eq!(generated, tree.files.len());
+    let notes = String::from_utf8_lossy(&end.files["platform/lab/REBUILD.md"]).into_owned();
+    for line in [
+        format!("### agent-substrate {NEXT} (agent-substrate pack)"),
+        format!("### tenir-workers {NEXT} (worker-pool pack)"),
+    ] {
+        assert!(notes.contains(&line), "{line}: {notes}");
+    }
+}
+
+/// The whole way: Tenir moves itself to a release that moves Agent Substrate
+/// and its workers, then the new keeper moves them. Three judge every change
+/// with the new release's packs while the record still runs the old versions:
+/// the keeper that renders it, the gate on its pull request, and the keeper
+/// that judges main's commits before Argo CD applies them.
+#[tokio::test]
+async fn tenir_moves_first_to_a_release_that_moves_the_platform() {
+    let dir = TempDir::new().unwrap();
+    let lab = Name::new("lab").unwrap();
+    let next = next_packs(false, true);
+    let host = LocalHost::create(
+        dir.path(),
+        &built_by_this_release(),
+        "tenir[bot]",
+        identity(),
+        gate(next.clone()),
+    )
+    .unwrap();
+    let argo = Applies(Arc::new(Mutex::new(Some(host.head().await.unwrap().0))));
+    let image = format!(
+        "ghcr.io/tenir-dev/tenir:{NEXT_TENIR}@sha256:{}",
+        "2".repeat(64)
+    );
+    let run = |host, packs| {
+        let mut keeper = keeper_at(
+            host,
+            packs,
+            &"e".repeat(64),
+            Passes::default(),
+            argo.clone(),
+        )
+        .with_releases(Arc::new(Out(vec![Release {
+            version: NEXT_TENIR.into(),
+            image: image.clone(),
+        }])));
+        keeper.inputs.also = vec!["tenir".into()];
+        keeper.judge = Some(Judge::offline());
+        keeper
+    };
+    let old = run(host, Index::builtin().unwrap());
+    let (opened, _) = drive(
+        &old,
+        |status, _| matches!(status, Status::Checking { why, .. } if why.contains("whose keeper continues")),
+    )
+    .await;
+    assert_eq!(
+        opened.last().map(String::as_str),
+        Some(format!("Move tenir v{NEXT_TENIR}: the image step").as_str()),
+        "{opened:#?}"
+    );
+
+    // The keeper restarts on the new release, on the same record.
+    let host = LocalHost::open(dir.path(), "tenir[bot]", identity(), gate(next.clone())).unwrap();
+    let mut new = run(host, next.clone());
+    new.inputs.keeper_image = image.clone();
+    let (opened, records) = drive(&new, idle).await;
+    let of = |component: &str, version: &str, step: &str| {
+        format!("Move {component} {version}: the {step} step")
+    };
+    let mut moves = vec![of("tenir", &format!("v{NEXT_TENIR}"), "keeper")];
+    for step in [
+        "certificates",
+        "node-agent",
+        "pause",
+        "worker-pools",
+        "backup",
+        "api-server",
+        "controller",
+        "network",
+        "sandbox-config",
+        "rest",
+        "installer",
+    ] {
+        moves.push(of("agent-substrate", NEXT, step));
+    }
+    moves.push(format!("Move agent-substrate {NEXT}: done"));
+    let opened: Vec<String> = opened
+        .into_iter()
+        .filter(|t| t.starts_with("Move "))
+        .collect();
+    assert_eq!(opened, moves);
+
+    // Tenir has moved and Agent Substrate has not: the record says so, and
+    // the files are those that ran.
+    let before = records.first().unwrap();
+    let between: Vec<&Snapshot> = records
+        .iter()
+        .filter(|r| {
+            r.platforms[&lab].release == NEXT_TENIR
+                && at(r, "agent-substrate") == ("v1.0.0".to_owned(), None)
+        })
+        .collect();
+    assert!(!between.is_empty());
+    for record in between {
+        for waits in ["agent-substrate", "tenir-workers", "ax"] {
+            assert_eq!(files_of(record, waits), files_of(before, waits), "{waits}");
+        }
+    }
+    for record in &records {
+        let (substrate, step) = at(record, "agent-substrate");
+        let moved = match step.as_deref() {
+            None => substrate == NEXT,
+            Some(step) => !["certificates", "node-agent", "pause"].contains(&step),
+        };
+        let pool = if moved { NEXT } else { "v1.0.0" };
+        assert_eq!(at(record, "tenir-workers").0, pool, "{step:?}");
+    }
+    let head_now = new.host.head().await.unwrap().0;
+    assert_eq!(
+        argo.at(),
+        Some(head_now.clone()),
+        "every commit was accepted"
+    );
+    let end = records.last().unwrap();
+    assert_eq!(at(end, "tenir"), (format!("v{NEXT_TENIR}"), None));
+    assert!(tenir_packs::render::check(end, &next, &ArgoCd).is_empty());
+}
+
+/// While the record waits for the new versions, someone in ops brings in one
+/// that neither the release pins nor the record runs, with files that say so,
+/// in a pull request, and then straight on main. The gate and the keeper that
+/// judges main refuse it, whoever approves.
+#[tokio::test]
+async fn a_hand_edit_brings_in_no_version_while_components_wait() {
+    let dir = TempDir::new().unwrap();
+    let packs = next_release(true);
+    let mut keeper = keeper_of(
+        packs.clone(),
+        &dir,
+        &"e".repeat(64),
+        built_by_this_release(),
+        None,
+    );
+    let first = keeper.host.head().await.unwrap().0;
+    *keeper.gitops.0.lock().unwrap() = Some(first);
+    keeper.judge = Some(Judge::offline());
+    keeper.ask_again_for = std::time::Duration::ZERO;
+    let record = head(&keeper).await;
+    for (component, from, to) in [
+        ("tenir-workers", "v1.0.0", "v9.9.9"),
+        ("tenir-workers", "v1.0.0", "v0.9.0"),
+        ("ax", NEW_AX, "0123456789ab"),
+    ] {
+        let mut files = Files::new();
+        const PLATFORM: &str = "platform/lab/platform.yaml";
+        let text = String::from_utf8(record.files[PLATFORM].clone()).unwrap();
+        let start = text.find(&format!("  - name: {component}\n")).unwrap();
+        let edited = format!("{}{}", &text[..start], text[start..].replacen(from, to, 1));
+        files.insert(PLATFORM.into(), Some(edited.into_bytes()));
+        for (path, bytes) in files_of(&record, component) {
+            let text = String::from_utf8(bytes).unwrap().replace(from, to);
+            files.insert(path, Some(text.into_bytes()));
+        }
+        let change = NewChange {
+            branch: format!("by-hand-{component}-{to}").replace('.', "-"),
+            title: format!("{component} {to}"),
+            body: String::new(),
+            files,
+        };
+        let opened = keeper.host.open_change_as(change.clone(), "avery").unwrap();
+        keeper.host.approve(&opened, "avery").unwrap();
+        let open = keeper.host.all_open_changes().await.unwrap();
+        let found = open
+            .iter()
+            .find(|c| c.change.number == opened.number)
+            .unwrap();
+        let Gate::Failed { summary } = &found.gate else {
+            panic!("{component} {to}: {:?}", found.gate);
+        };
+        assert!(
+            summary.contains("cannot be rendered") && summary.contains(&format!("is at {to}")),
+            "{summary}"
+        );
+
+        // Straight on main: what brought it is judged the same.
+        let applied = keeper.host.head().await.unwrap().0;
+        push(&keeper, &change.files);
+        let pushed = keeper.host.head().await.unwrap().0;
+        let brought = tenir_githost::Brought {
+            actor: "avery".into(),
+            pushers: Some(vec!["avery".into()]),
+            approvals: vec!["avery".into()],
+            at: None,
+            change: None,
+        };
+        let refused = Judge::offline()
+            .judge(
+                keeper.host.repository(),
+                &applied,
+                &pushed,
+                Some(&brought),
+                &packs,
+            )
+            .unwrap_err();
+        assert!(refused.contains("cannot be rendered"), "{refused}");
+        let status = keeper.tick().await;
+        assert!(
+            !matches!(status, Status::Failed { .. }),
+            "{component} {to}: {status:?}"
+        );
+        assert_eq!(keeper.gitops.at(), Some(applied), "{component} {to}");
+        // The next case starts from the record as it was.
+        push(&keeper, &files_back(&record, &change.files));
+    }
+}
+
+/// Commits `files` straight to main.
+fn push(keeper: &Upgrading, files: &Files) {
+    let clone = TempDir::new().unwrap();
+    let work = tenir_githost::repo::Workdir::clone(
+        keeper.host.repository().to_str().unwrap(),
+        &clone.path().join("work"),
+        identity(),
+    )
+    .unwrap();
+    work.checkout("main").unwrap();
+    work.commit(files, "By hand").unwrap();
+    work.push("main").unwrap();
+}
+
+/// The keeper renders nothing for a waiting component either: what would need
+/// a render is an error, and a platform that says one thing with files that
+/// say another never leaves the keeper.
+#[tokio::test]
+async fn the_keeper_renders_no_change_of_a_waiting_component() {
+    let dir = TempDir::new().unwrap();
+    let packs = next_release(false);
+    let keeper = keeper_of(
+        packs.clone(),
+        &dir,
+        &"e".repeat(64),
+        built_by_this_release(),
+        None,
+    );
+    let record = head(&keeper).await;
+    let lab = Name::new("lab").unwrap();
+    let files = |edit: &dyn Fn(&mut Component)| {
+        let mut platform = record.platforms[&lab].clone();
+        let workers = platform
+            .components
+            .iter_mut()
+            .find(|c| c.name.as_str() == "tenir-workers")
+            .unwrap();
+        edit(workers);
+        tenir_keeper::execute::platform_files(&record, &lab, &packs, &platform)
+    };
+    assert!(files(&|_| {}).is_ok());
+    let resized = files(&|c| {
+        c.parameters
+            .insert("size".into(), tenir_record::platform::Parameter::Number(9));
+    });
+    assert!(resized.unwrap_err().contains("is at v1.0.0"));
+    let other = files(&|c| c.version = "v9.9.9".into());
+    assert!(other.unwrap_err().contains("is at v9.9.9"));
+}
+
+/// The charter pins the workers while Agent Substrate's upgrade is under way:
+/// it stops before the step that would move them, and goes on once the pin is
+/// gone.
+#[tokio::test]
+async fn a_pin_of_the_workers_stops_the_upgrade_before_their_step() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper_of(
+        next_release(false),
+        &dir,
+        &"e".repeat(64),
+        built_by_this_release(),
+        None,
+    );
+    let at_the = |step: &'static str| {
+        move |_: &Status, record: &Snapshot| {
+            at(record, "agent-substrate").1.as_deref() == Some(step)
+        }
+    };
+    drive(&keeper, at_the("node-agent")).await;
+    let record = head(&keeper).await;
+    let pin: Files = pinned("worker-pool", "v1.0.0")
+        .into_iter()
+        .filter(|(path, _)| path.starts_with("charter/"))
+        .collect();
+    push(&keeper, &pin);
+    let stopped = |status: &Status, _: &Snapshot| matches!(status, Status::Checking { why, .. } if why.contains("the charter pins it at v1.0.0"));
+    let (_, records) = drive(&keeper, stopped).await;
+    let end = records.last().unwrap();
+    assert_eq!(at(end, "agent-substrate").1.as_deref(), Some("pause"));
+    assert_eq!(at(end, "tenir-workers").0, "v1.0.0");
+    push(&keeper, &files_back(&record, &pin));
+    let (_, records) = drive(&keeper, idle).await;
+    let end = records.last().unwrap();
+    assert_eq!(at(end, "agent-substrate"), (NEXT.to_owned(), None));
+    assert_eq!(at(end, "tenir-workers"), (NEXT.to_owned(), None));
+}
+
+/// The files of a change as `record` has them.
+fn files_back(record: &Snapshot, files: &Files) -> Files {
+    files
+        .keys()
+        .map(|path| (path.clone(), record.files.get(path).cloned()))
+        .collect()
+}
+
+/// A step of Agent Substrate's that fails stays where it is, for ops: the
+/// workers have moved, the rest has not, and nothing else is rendered. An undo
+/// brings back the tree of the commit the move began from, and the gate takes
+/// it once ops approve.
+#[tokio::test]
+async fn an_undo_in_the_middle_brings_back_both() {
+    let dir = TempDir::new().unwrap();
+    let packs = next_release(true);
+    let keeper = keeper_of(
+        packs,
+        &dir,
+        &"e".repeat(64),
+        built_by_this_release(),
+        Some("api-server"),
+    );
+    let began = head(&keeper).await;
+    let held = |status: &Status, _: &Snapshot| matches!(status, Status::HeldBack { .. });
+    let (_, records) = drive(&keeper, held).await;
+    let stopped = records.last().unwrap();
+    assert_eq!(
+        at(stopped, "agent-substrate"),
+        ("v1.0.0".to_owned(), Some("api-server".to_owned()))
+    );
+    assert_eq!(at(stopped, "tenir-workers"), (NEXT.to_owned(), None));
+    assert_eq!(files_of(stopped, "ax"), files_of(&began, "ax"));
+    assert_eq!(
+        stopped.decisions.values().filter(|d| d.is_open()).count(),
+        1
+    );
+
+    let tree = |record: &Snapshot| -> Files {
+        record
+            .files
+            .iter()
+            .filter(|(path, _)| path.starts_with("platform/lab/"))
+            .map(|(path, bytes)| (path.clone(), Some(bytes.clone())))
+            .collect()
+    };
+    let mut files: Files = tree(stopped).into_keys().map(|path| (path, None)).collect();
+    files.extend(tree(&began));
+    let change = NewChange {
+        branch: "tenir/undo".into(),
+        title: "Back to where the move began".into(),
+        body: String::new(),
+        files,
+    };
+    let opened = keeper.host.open_change(change).await.unwrap();
+    keeper.host.approve(&opened, "avery").unwrap();
+    let open = keeper.host.all_open_changes().await.unwrap();
+    let found = open
+        .iter()
+        .find(|c| c.change.number == opened.number)
+        .unwrap();
+    assert_eq!(found.gate, Gate::Passed, "{:?}", found.gate);
+    keeper.host.merge(&found.change).await.unwrap();
+    let back = head(&keeper).await;
+    assert_eq!(tree(&back), tree(&began));
+    // The decision holds the next try back, and nothing breaks meanwhile.
+    let status = keeper.tick().await;
+    assert!(!matches!(status, Status::Failed { .. }), "{status:?}");
+    assert_eq!(tree(&head(&keeper).await), tree(&began));
+}
+
+/// AX moves after them in the same release. When its proof fails, its whole
+/// upgrade goes back: AX is as it was, the others stay where they moved to.
+#[tokio::test]
+async fn a_failed_ax_upgrade_in_the_same_release_goes_back_alone() {
+    let dir = TempDir::new().unwrap();
+    let packs = next_release(true);
+    let keeper = keeper_of(
+        packs.clone(),
+        &dir,
+        "no image passes",
+        built_by_this_release(),
+        None,
+    );
+    let began = head(&keeper).await;
+    let (opened, records) = drive(&keeper, |_, record| {
+        record
+            .changelog
+            .values()
+            .any(|e| e.outcome == Some(Outcome::Undone))
+    })
+    .await;
+    let place = |title: String| opened.iter().position(|t| *t == title).unwrap();
+    assert!(
+        place(format!("Move agent-substrate {NEXT}: done"))
+            < place(format!("Move ax {NEXT_AX}: the pause step")),
+        "{opened:#?}"
+    );
+    let end = records.last().unwrap();
+    assert_eq!(at(end, "agent-substrate"), (NEXT.to_owned(), None));
+    assert_eq!(at(end, "tenir-workers"), (NEXT.to_owned(), None));
+    assert_eq!(at(end, "ax"), (NEW_AX.to_owned(), None));
+    assert_eq!(files_of(end, "ax"), files_of(&began, "ax"));
+    // While AX waits, the notes apply its objects with the CLI of the AX
+    // there.
+    let waiting: Vec<&Snapshot> = records
+        .iter()
+        .filter(|r| at(r, "ax") == (NEW_AX.to_owned(), None))
+        .collect();
+    assert!(waiting.len() > 10, "{}", waiting.len());
+    for record in waiting {
+        let notes = String::from_utf8_lossy(&record.files["platform/lab/REBUILD.md"]);
+        assert!(notes.contains(&format!("/ax-cli:{NEW_AX}@")), "{notes}");
+        assert!(!notes.contains(&format!("/ax-cli:{NEXT_AX}@")), "{notes}");
+    }
+    let tree = render(end, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap();
+    for (path, bytes) in files_of(end, "ax") {
+        assert_eq!(
+            tree.files
+                .iter()
+                .find(|(p, _)| p.to_string() == path)
+                .map(|(_, b)| b),
+            Some(&bytes),
+            "{path}"
+        );
+    }
+}
+
+/// `built_by_this_release`, with the charter pinning a component.
+fn pinned(pack: &str, version: &str) -> Files {
+    let mut files = built_by_this_release();
+    let (path, text) = files
+        .iter()
+        .find(|(path, _)| path.starts_with("charter/"))
+        .map(|(path, bytes)| {
+            let text = String::from_utf8(bytes.clone().unwrap()).unwrap();
+            (path.clone(), text)
+        })
+        .unwrap();
+    assert!(!text.contains("\npins:"), "{text}");
+    let text = format!("{text}pins:\n  - {{ component: {pack}, version: {version} }}\n");
+    files.insert(path, Some(text.into_bytes()));
+    files
+}
+
+/// Upstream forbids a worker newer than its node agent, and an API server
+/// newer than a worker. So a pin of either holds both, and nothing fails.
+#[tokio::test]
+async fn neither_moves_without_the_other() {
+    for pack in ["agent-substrate", "worker-pool"] {
+        let dir = TempDir::new().unwrap();
+        let keeper = keeper_of(
+            next_release(true),
+            &dir,
+            &"e".repeat(64),
+            pinned(pack, "v1.0.0"),
+            None,
+        );
+        let (opened, records) = drive(&keeper, idle).await;
+        assert!(
+            !opened.iter().any(|t| t.starts_with("Move ")),
+            "{pack} pinned: {opened:#?}"
+        );
+        let end = records.last().unwrap();
+        for component in ["agent-substrate", "tenir-workers"] {
+            assert_eq!(at(end, component), ("v1.0.0".to_owned(), None), "{pack}");
+        }
+        assert_eq!(at(end, "ax"), (NEW_AX.to_owned(), None), "{pack} pinned");
+    }
+}
+
+/// While the charter pins AX at its old commit, no image is wrapped for the
+/// new one: a new workload waits, and the status says why.
+#[tokio::test]
+async fn no_workload_is_placed_on_an_ax_that_waits() {
+    let dir = TempDir::new().unwrap();
+    let mut files = pinned("ax", NEW_AX);
+    for path in [
+        "workloads/growth/notes/workload.yaml",
+        "workloads/growth/notes/scenarios/writes-notes/scenario.yaml",
+    ] {
+        let copy = files[path].clone();
+        files.insert(path.replace("/notes/", "/more-notes/"), copy);
+    }
+    let keeper = keeper_of(next_release(true), &dir, &"e".repeat(64), files, None);
+    let waits = |status: &Status, _: &Snapshot| matches!(status, Status::Materialising { why, .. } if why.contains("AX is at"));
+    let (opened, records) = drive(&keeper, waits).await;
+    assert!(
+        !opened.iter().any(|t| t.starts_with("Place ")),
+        "{opened:#?}"
+    );
+    let end = records.last().unwrap();
+    assert_eq!(at(end, "agent-substrate").0, NEXT, "the rest moves");
+    assert_eq!(at(end, "tenir-workers").0, NEXT);
+    assert_eq!(at(end, "ax"), (NEW_AX.to_owned(), None));
 }

@@ -23,7 +23,7 @@ use crate::cluster::Cluster;
 /// The release that the platform is built with.
 const PREVIOUS: &str = "v0.3.0";
 const STEPS: &[&str] = &[
-    "pause", "server", "wrap", "objects", "prove", "switch", "clean",
+    "pause", "database", "server", "wrap", "objects", "prove", "switch", "clean",
 ];
 
 pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
@@ -91,7 +91,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
             let moved = setup.head()?.platforms[&lab()]
                 .component("ax")
                 .and_then(|c| c.change.as_ref())
-                .is_some_and(|c| !["pause", "server"].contains(&c.step.as_str()));
+                .is_some_and(|c| !["pause", "database", "server"].contains(&c.step.as_str()));
             if moved {
                 setup.connect_ax()?;
                 connected = true;

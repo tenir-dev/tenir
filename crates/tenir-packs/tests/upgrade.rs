@@ -83,11 +83,6 @@ fn ax_s_server_stays_as_committed_until_its_step_and_moves_there() {
         files[SERVER], paused.files[SERVER],
         "the pause step keeps the server as committed"
     );
-    assert_eq!(
-        files[POSTGRES],
-        built()[POSTGRES],
-        "a file no upgrade step names moves at the first"
-    );
 
     let moved = upgrading("ax", "28c414720e32", "0123456789ab", "server");
     let files = tree(&moved);
@@ -96,6 +91,52 @@ fn ax_s_server_stays_as_committed_until_its_step_and_moves_there() {
         built()[SERVER],
         "the server step renders the server at the target"
     );
+}
+
+/// A release that moves AX's database moves it once no run is running, which
+/// is what the pause step waits for, and waits for it before AX's server moves.
+#[test]
+fn ax_s_database_moves_after_the_runs_have_ended() {
+    let pack = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packs/ax/pack.yaml"),
+    )
+    .unwrap()
+    .replace(
+        "postgres:17-alpine@sha256:a77aa70e",
+        "postgres:17-alpine@sha256:33333333",
+    );
+    let packs = Index::builtin_with([("ax/pack.yaml".to_owned(), pack)]).unwrap();
+    let ax = packs.get("ax").unwrap();
+    let steps = ax.upgrade_steps("0123456789ab");
+    let mut moved_at = Vec::new();
+    for step in &steps {
+        let record = upgrading("ax", "28c414720e32", "0123456789ab", step.id.as_str());
+        let tree = render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap();
+        let text = tree
+            .files
+            .iter()
+            .find(|(path, _)| path.to_string() == POSTGRES)
+            .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+            .unwrap();
+        if text.contains("sha256:33333333") {
+            moved_at.push(step.id.as_str());
+        } else {
+            assert_eq!(text.as_bytes(), record.files[POSTGRES], "{}", step.id);
+        }
+    }
+    let ids: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(&ids[..3], ["pause", "database", "server"]);
+    assert_eq!(moved_at, &ids[1..], "from the database step on");
+    let checks: Vec<&str> = steps[1].checks.iter().map(|c| c.as_str()).collect();
+    assert_eq!(checks, ["password", "database"]);
+    assert!(
+        goes_back(steps[1]),
+        "AX's whole upgrade goes back by a revert"
+    );
+}
+
+fn goes_back(step: &tenir_packs::model::Step) -> bool {
+    step.undo == tenir_record::UndoKind::Revert
 }
 
 #[test]

@@ -20,7 +20,7 @@ use std::future::Future;
 
 use tenir_githost::{Files, NewChange};
 use tenir_packs::model::Step;
-use tenir_packs::render::{ArgoCd, render};
+use tenir_packs::render::{ArgoCd, render_with};
 use tenir_packs::{Index, Pack};
 use tenir_record::changelog::CheckRecord;
 use tenir_record::decision::{Crew, DecisionKind, DecisionOption};
@@ -155,7 +155,7 @@ fn rendered(
     packs: &Index,
     mut files: Files,
 ) -> Result<Files, String> {
-    let tree = render(next, cluster, packs, &ArgoCd).map_err(|errors| {
+    let tree = render_with(next, record, cluster, packs, &ArgoCd).map_err(|errors| {
         errors
             .iter()
             .map(ToString::to_string)
