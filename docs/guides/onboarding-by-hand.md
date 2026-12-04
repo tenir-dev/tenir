@@ -137,26 +137,7 @@ cd ..
 
 [The record repository](../reference/record.md) describes every file and field.
 
-## 5. Set up the gate
-
-> `tenir onboard`'s steps `verify-app`, `verify-install`, `tenir-app` and `tenir-install` are the four pages you click; its step `gate` does the guide's other steps. It starts no runner: its gate runs on GitHub's own runners, which read no image but Tenir's own, and it adds the ruleset only where the owner's plan allows one.
-
-Every change to the record is a pull request, and the gate, the check `tenir/verify`, judges each one against the charter. Follow [Setting up the gate on GitHub](gate-setup.md) from its step 2; step 1 is done. When you finish, you have:
-
-- the `tenir-verify` app installed on `acme/record`, with its key in the environment `tenir-verify` (a repository secret where the plan allows no environment) and its IDs in the repository's variables;
-- the `tenir` app installed on `acme/record`, with its device flow on, and its App ID, Client ID, installation ID and private key file at hand;
-- Tenir's bot named in the charter, if your `tenir` app's slug is not `tenir`;
-- the ruleset `tenir-gate`, where the plan allows one, and a test pull request that showed the check comes from your `tenir-verify` app. Without a ruleset the keeper enforces the gate, and the test pull request still shows the check.
-
-The check on GitHub reads no workload's image: the keeper checks them from inside the cluster. GitHub's runners read one image, Tenir's own. If that image is private and the workflow's own token cannot read it, give the workflow read-only credentials for it, as the record's secret `TENIR_REGISTRY_AUTH`: the environment's where the plan has environments, else the repository's. If it is not, skip this command.
-
-```bash
-gh secret set TENIR_REGISTRY_AUTH --repo acme/record --env tenir-verify < ~/registry-read.json
-```
-
-On a free plan, whoever can change the record's workflow can read that secret, so never put credentials that can push in it.
-
-## 6. Copy the images
+## 5. Copy the images
 
 > `tenir onboard`'s step `images` makes the same copy.
 
@@ -173,6 +154,25 @@ echo "$TENIR_IMAGE"
 ```
 
 Use the version of the release you run in place of `0.7.0`. An image that the layouts do not hold is read from its registry. Running it again copies nothing, so the last command only reads where Tenir's own image went.
+
+## 6. Set up the gate
+
+> `tenir onboard`'s steps `verify-app`, `verify-install`, `tenir-app` and `tenir-install` are the four pages you click; its step `gate` does the guide's other steps. It starts no runner: its gate runs on GitHub's own runners, which read no image but Tenir's own, and it adds the ruleset only where the owner's plan allows one.
+
+Every change to the record is a pull request, and the gate, the check `tenir/verify`, judges each one against the charter. Follow [Setting up the gate on GitHub](gate-setup.md) from its step 2; step 1 is done. When you finish, you have:
+
+- the `tenir-verify` app installed on `acme/record`, with its key in the environment `tenir-verify` (a repository secret where the plan allows no environment) and its IDs in the repository's variables;
+- the `tenir` app installed on `acme/record`, with its device flow on, and its App ID, Client ID, installation ID and private key file at hand;
+- Tenir's bot named in the charter, if your `tenir` app's slug is not `tenir`;
+- the ruleset `tenir-gate`, where the plan allows one, and a test pull request that showed the check comes from your `tenir-verify` app. Without a ruleset the keeper enforces the gate, and the test pull request still shows the check.
+
+The check on GitHub reads no workload's image: the keeper checks them from inside the cluster. GitHub's runners read one image, Tenir's own, from the repository that the record's variable `TENIR_IMAGE_REPOSITORY` names, or `ghcr.io/tenir-dev/tenir`. When that is your registry, the copy in step 5 put it there, so the test pull request finds it. If that image is private and the workflow's own token cannot read it, give the workflow read-only credentials for it, as the record's secret `TENIR_REGISTRY_AUTH`: the environment's where the plan has environments, else the repository's. If it is not, skip this command.
+
+```bash
+gh secret set TENIR_REGISTRY_AUTH --repo acme/record --env tenir-verify < ~/registry-read.json
+```
+
+On a free plan, whoever can change the record's workflow can read that secret, so never put credentials that can push in it.
 
 ## 7. Install Tenir on the cluster
 
