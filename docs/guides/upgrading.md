@@ -6,6 +6,7 @@ This guide explains how Tenir moves itself, and the components it keeps, to newe
 
 - A Tenir release carries one set of pins: the version of every component it can install, and the digest of every image. The packs that hold them are built into the `tenir` binary and the keeper's image.
 - To get newer components, a cluster moves to a newer Tenir release. The keeper finds the new release, moves itself to it, and the new keeper then moves each component to the version it pins.
+- Before that, ops copy the new release's images into the cluster's registry with `tenir copy-images`. Nothing else checks that they are there.
 - Every move is a series of pull requests to the record, one per step. Each step is applied by Argo CD, checked, and recorded with its evidence in the changelog before the next one opens. A step that fails its checks is undone where its pack says a revert undoes it, and goes to ops as a decision.
 - With the charter that `tenir init` writes, ops approve every upgrade step.
 - `tenir pin` keeps a component where it is. `tenir hold` stops every change Tenir makes.
@@ -23,6 +24,24 @@ Each pack under `packs/` names the version it installs in `pin`. Tenir 0.7.0 pin
 | AX | `ax` | commit `28c414720e32` | Agent Substrate `v1.0.x` |
 
 The keeper knows only the pins of the release it runs, and moves a component only to the version its release pins. The record's `platform/<cluster>/platform.yaml` says which version each component is at, which Tenir release the record follows (`release`), and any change under way.
+
+## Before an upgrade: copy the images
+
+The cluster pulls every image from your registry, by digest. The keeper copies no image, and nothing checks that the new release's images are in the registry before the upgrade starts. So copy them first, with the new release's `tenir`:
+
+```bash
+tenir copy-images --to <registry> --registry-config <push file>
+```
+
+Tenir's own images are private for now. Download the release's image export and add `--from-layouts`, as [the reference](../reference/cli.md#tenir-copy-images) says.
+
+`tenir copy-images` copies Tenir's own image first and tags it with the release's version. When the keeper's image comes from your registry, as `tenir onboard` sets it up, that tag is what the keeper looks for. So the keeper may open the first pull request, `Move tenir <version>: the image step`, while the other images are still being copied. **Approve nothing until `tenir copy-images` has ended.** Its last lines say how it went. On GKE, with 21 images:
+
+```text
+21 images: 11 copied, 10 there already, 0 failed.
+```
+
+It took 131 seconds there.
 
 ## How Tenir moves itself
 
@@ -54,7 +73,7 @@ From the `keeper` step on, the gate judges with the new release too: its workflo
 
 If the new keeper never becomes ready, the old one is still running. Each step has 30 minutes from its merge for Argo CD to report it synced and healthy. Past that, the image step fails its checks, and the old keeper undoes its own move: a pull request, rendered by the old release, puts the old image back and opens one decision for ops. The keeper does not try to move itself again until ops have answered it, and then tries again whichever option they took; a pin of `tenir` stops it.
 
-Tenir's keeper tests run both cases against a local Git host. Tenir moving itself has not yet been run end to end on a cluster.
+Tenir's keeper tests run both cases against a local Git host. On a cluster, only the first has run: on GKE, Tenir moved itself and then the platform, as [an upgrade on GKE](#an-upgrade-on-gke) shows. A new release that does not start has not been tried on a cluster.
 
 ## How a component upgrade runs
 
@@ -105,6 +124,8 @@ Until ops answer, Tenir makes no further change to that component, and installs 
 tenir decide upgrade-ax-28c414720e32-prove-check leave
 ```
 
+`retry` does not run a Job that failed again: delete the Job first, as [known limits](#known-limits) says.
+
 When the change was undone, `leave` keeps the component where it is: Tenir does not plan the move to that version again, and a later release that pins another version plans a new move. Tenir's own move is the exception: once the decision is answered, either way, the keeper tries the move again. To stop it, [pin `tenir`](#pin-a-component).
 
 ## What each pack's upgrade does
@@ -138,7 +159,7 @@ The install's own Job, `agent-substrate-install`, deploys every part at once. Up
 | --- | --- |
 | `certificates` | The certificates move, and the upgrade's settings join the record. Checks: the Job completed, and the trust bundles are there. |
 | `node-agent` | The node agent, `atelet`, moves. |
-| `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. The schedules resume when the move is done. |
+| `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. The schedules resume when the move is done. Until then, the keeper refuses a run that someone asks for, with `409 Conflict`. |
 | `worker-pools` | The worker pools roll onto the new release's template, one worker or a tenth of them at a time. The step passes once every worker is new and available, and no old one is left or still ending. Until then the keeper waits. It fails when Kubernetes says that the roll made no progress in time, which is 80 minutes for a pool, or 2 hours after the roll's start. Where the release moves the pool too, as a release that moves Agent Substrate does, this step moves `tenir-workers` whole, its version in `platform.yaml` included: a worker may not be newer than the node agent, nor the API server newer than a worker. The pool then has no move of its own. |
 | `backup` | On every move, a patch's too, as upstream's runbook asks: `pg_dump` of Agent Substrate's database, copied onto the volume `agent-substrate-backup` in `ate-system`. Tenir takes the backup, and does not restore from it by itself. The volume stays after the move, and Argo CD neither prunes it nor counts it out of sync; ops delete it. Each move adds one dump, `atepg-before-<version>.dump`, to that volume of 1 GiB and to the database's own volume; ops delete the old ones. |
 | `api-server` | The API server moves. |
@@ -265,12 +286,76 @@ From this release the new workflow reads no workload's image, and the keeper che
 3. **Replace the workflow**, as above. Until you do, a placement's check fails with a message that the sign-in cannot be read: the old workflow's container cannot read the runner's sign-in, and `tenir verify` no longer goes on without it.
 4. **Clean up the secret `TENIR_REGISTRY_AUTH`.** Onboarding may have put push credentials there when it got no `--registry-read-auth`. Replace them with read-only ones, or delete the secret if the workflow's own token can pull Tenir's image.
 
+## An upgrade on GKE
+
+On 2026-12-04, a platform on one GKE node moved from Agent Substrate v1.0.0 to v1.0.1. Tenir moved too: from a build of 0.7.0 to a test build of `main`, numbered 0.7.900 and never released, which pins v1.0.1. The sample task `echo` was kept before the upgrade. The charter was the one `tenir init` writes, so ops approved every step. The test gave those 13 approvals in ops' name. Nothing was done by hand on the cluster.
+
+First, `tenir copy-images` copied the new images, from 02:18:08 to 02:20:19 (UTC). Then came 14 pull requests, in this order:
+
+| Merged | Pull request | What the cluster showed |
+| --- | --- | --- |
+| 02:21:36 | `Move tenir v0.7.900: the image step` | |
+| 02:24:17 | `Move tenir v0.7.900: the keeper step` | The new keeper took over |
+| 02:27:17 | `Move agent-substrate v1.0.1: the certificates step` | Its Job ran for 12 s |
+| 02:29:47 | `… the node-agent step` | Its Job ran for 22 s |
+| 02:32:47 | `… the pause step` | |
+| 02:35:17 | `… the worker-pools step` | All three workers ran v1.0.1 by 02:35:55, and the API server still ran v1.0.0 |
+| 02:37:47 | `… the backup step` | The backup Job ran from 02:38:16 to 02:38:31: a dump of 22 tables, at schema 1, on its own 1 GiB volume |
+| 02:40:17 | `… the api-server step` | The API server's v1.0.1 pods were made at 02:40:48 |
+| 02:43:47 | `… the controller step` | |
+| 02:46:47 | `… the network step` | |
+| 02:49:47 | `… the sandbox-config step` | |
+| 02:52:16 | `… the rest step` | |
+| 02:55:47 | `… the installer step` | `agent-substrate-install` ran again, from 02:56:16 to 02:56:44, for the first time since the install. Then the access policy's Job ran |
+| 02:58:16 | `Move agent-substrate v1.0.1: done` | It needed no approval: the end of a move within one minor release is a `platform-patch` |
+
+Tenir's own move had no `done` pull request: the next change's first pull request moved its version, as [steps](#steps) says.
+
+After the upgrade:
+
+- `tenir status` showed every component at its new version, and the task still kept:
+
+  ```text
+  $ tenir status
+  tenir: Tenir 0.7.900, idle at c706541; 76 ticks, the last at 2026-12-04T02:59:41.483227471Z
+
+  Components
+    NAME             VERSION       WHY
+    argo-cd          v3.6.1        The cluster has no GitOps engine.
+    tenir-workers    v1.0.1        The accepted workloads' runs, and AX's canary task.
+    ax               28c414720e32  Tasks are AX tasks.
+    tenir            v0.7.900      Tenir 0.7.900 is released.
+    agent-substrate  v1.0.1        Tasks run in gVisor sandboxes on Agent Substrate.
+
+  Workloads
+    NAME         STATE  WHY
+    growth/echo  kept   its scenarios passed at 6af82cab0f70: says-its-goal: 2 of 2 runs passed, 2 needed
+  ```
+
+- The database's schema numbers were the same as before, as upstream says of v1.0.1.
+- A run asked for at 02:58:36, while the runs were still paused, was refused with `409 Conflict`. One asked for at 02:59:16 ran and succeeded.
+
+The whole upgrade took 40 minutes, from the start of the copy to the last merge. This was a patch release, so it shows no migration of the database. No step failed, so it shows no undo or restore either.
+
+## Known limits
+
+- **`retry` does not run a failed Job again.** When a step fails, answering `retry` does not run its failed Job again. Delete the Job first, then answer. The upgrade's Jobs are in `tenir-install`, except the backup's, which is in `ate-system`:
+
+  ```bash
+  kubectl -n tenir-install delete job agent-substrate-upgrade-<step>
+  tenir decide upgrade-agent-substrate-v1-0-1-<step>-check retry
+  ```
+
+- **Nothing checks that the images are there.** Run `tenir copy-images` before the upgrade, and approve nothing until it ends. See [before an upgrade](#before-an-upgrade-copy-the-images).
+- **AX's upgrade takes no backup of AX's database.** See [AX](#ax).
+- **Runs pause.** From the `pause` step until the move is done, a run that someone asks for is refused with `409 Conflict`. This is by design.
+
 ## How Tenir tests upgrades
 
 - **AX.** An end-to-end scenario builds the platform with the previous release's AX commit and keeps two sample workloads on it. The keeper then runs with this release's packs and moves AX through all eight steps, and both workloads must end kept and running on the new commit, with every step and its evidence in the changelog entry.
-- **Agent Substrate.** An end-to-end scenario builds the platform with Agent Substrate `v1.0.0` and its workers, and keeps a sample workload on it. The keeper then runs with this release's packs and moves both to `v1.0.1`. Every step's Job must run, the workers and the API server must move to the new images, the API server only after the database's backup, and the workload must still run. This scenario has not run on a cluster yet.
-- **Several components in one release.** The keeper's tests drive Tenir's own move, then Agent Substrate with its workers, against a local Git host with the gate, with the keeper's judging of `main`, and AX after them. No cluster has run such a move yet.
-- **Tenir itself.** Covered by the keeper's tests against a local Git host, not yet end to end on a cluster.
+- **Agent Substrate.** An end-to-end scenario builds the platform with Agent Substrate `v1.0.0` and its workers, and keeps a sample workload on it. The keeper then runs with this release's packs and moves both to `v1.0.1`. Every step's Job must run, the workers and the API server must move to the new images, the API server only after the database's backup, and the workload must still run. This scenario has not run yet. The same move ran on GKE, outside the suite, as [an upgrade on GKE](#an-upgrade-on-gke) shows.
+- **Several components in one release.** The keeper's tests drive Tenir's own move, then Agent Substrate with its workers, against a local Git host with the gate, with the keeper's judging of `main`, and AX after them. On GKE, Tenir's move and then Agent Substrate's with its workers ran on a cluster. A release that also moves AX has not.
+- **Tenir itself.** Covered by the keeper's tests against a local Git host, and run once on GKE. A new release that does not start has been tried against the local Git host only.
 
 See [Testing](../contributing/testing.md) for how to run them.
 
