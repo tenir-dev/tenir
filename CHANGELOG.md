@@ -2,6 +2,8 @@
 
 All notable changes to Tenir are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Tenir uses [Semantic Versioning](https://semver.org/). Until 1.0, a minor release may change the record's format; its entry says how to move.
 
+## [Unreleased]
+
 ## [0.8.0] - 2026-12-04
 
 **`tenir onboard` now takes a cluster, a registry and a bucket that you already have.** It makes no kind cluster, no registry and no runner, and it needs no Docker. Name the cluster with `--context`, a context of your kubeconfig, and the registry its nodes pull from with `--registry`. Agent Substrate keeps sandbox snapshots in an S3-compatible bucket, which you name with `--snapshot-endpoint` and `--snapshot-bucket`. Tenir reads these files and never asks a credential helper or the keychain:
