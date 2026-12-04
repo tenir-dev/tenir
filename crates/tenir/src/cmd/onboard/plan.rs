@@ -32,8 +32,8 @@ pub enum StepId {
     VerifyInstall,
     TenirApp,
     TenirInstall,
-    Gate,
     Images,
+    Gate,
     Install,
     Context,
     Sample,
@@ -55,8 +55,10 @@ impl StepId {
         Self::VerifyInstall,
         Self::TenirApp,
         Self::TenirInstall,
-        Self::Gate,
+        // Before the gate: its first trial pulls Tenir's image, which may
+        // come from the person's registry.
         Self::Images,
+        Self::Gate,
         Self::Install,
         Self::Context,
         Self::Sample,
@@ -78,8 +80,8 @@ impl StepId {
             Self::VerifyInstall => "verify-install",
             Self::TenirApp => "tenir-app",
             Self::TenirInstall => "tenir-install",
-            Self::Gate => "gate",
             Self::Images => "images",
+            Self::Gate => "gate",
             Self::Install => "install",
             Self::Context => "context",
             Self::Sample => "sample",
@@ -451,7 +453,7 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
         ),
         StepId::Images => (
             "Copy every image this release's packs pin into the cluster's registry, by digest.".to_owned(),
-            "The cluster pulls only from the registry its owners chose.".to_owned(),
+            "The cluster pulls only from the registry its owners chose. The gate, tried next, may pull Tenir's own image from there too.".to_owned(),
             None,
         ),
         StepId::Install => (
@@ -557,8 +559,8 @@ pub(crate) mod tests {
                 "verify-install",
                 "tenir-app",
                 "tenir-install",
-                "gate",
                 "images",
+                "gate",
                 "install",
                 "context",
                 "sample",
@@ -586,6 +588,45 @@ pub(crate) mod tests {
                 "Create the private repository alice/tenir-record on GitHub, with the charter of tenir as its first commit?"
             )
         );
+    }
+
+    /// The gate's first trial pulls Tenir's image, which may come from the
+    /// person's registry: the images are copied there first.
+    #[test]
+    fn the_images_are_copied_before_the_gate_is_tried() {
+        let place = |id: StepId| StepId::ALL.iter().position(|s| *s == id).expect("a step");
+        assert!(place(StepId::Images) < place(StepId::Gate));
+        // What each needs is made before it: the registry and its files by
+        // preflight, the record and the apps by the clicks.
+        assert!(place(StepId::Preflight) < place(StepId::Images));
+        assert!(place(StepId::TenirInstall) < place(StepId::Gate));
+        assert!(place(StepId::Gate) < place(StepId::Install));
+        let steps: Vec<StepId> = build(&only_gh(), &chosen(), None)
+            .steps
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        let images = steps.iter().position(|s| *s == StepId::Images);
+        assert_eq!(images.map(|at| steps[at + 1]), Some(StepId::Gate));
+    }
+
+    /// A release before this one tried the gate before the images: a state
+    /// it saved after the gate goes on with the images, the gate left done.
+    #[test]
+    fn a_state_saved_after_the_gate_and_before_the_images_goes_on_with_the_images() {
+        let mut state = State::new("tenir");
+        for id in StepId::ALL {
+            if id == StepId::Images {
+                break;
+            }
+            state.mark_done(id, None);
+        }
+        state.mark_done(StepId::Gate, None);
+        let plan = build(&only_gh(), &chosen(), Some(&state));
+        assert_eq!(plan.next().map(|s| s.id), Some(StepId::Images));
+        let next: Vec<StepId> = plan.steps.iter().map(|s| s.id).take(2).collect();
+        assert_eq!(next, [StepId::Images, StepId::Install]);
+        assert!(plan.done.contains(&StepId::Gate));
     }
 
     #[test]
@@ -648,10 +689,10 @@ pub(crate) mod tests {
     #[test]
     fn app_names_fit_github() {
         assert_eq!(
-            app_names("AymenSegni"),
+            app_names("AveryQuinn"),
             AppNames {
-                verify: "tenir-verify-aymensegni".into(),
-                tenir: "tenir-aymensegni".into()
+                verify: "tenir-verify-averyquinn".into(),
+                tenir: "tenir-averyquinn".into()
             }
         );
         let long = app_names("a-very-long-organisation-name-of-thirty-nine");

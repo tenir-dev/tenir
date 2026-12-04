@@ -411,8 +411,8 @@ async fn with_only_gh_every_step_is_planned_and_a_run_goes_on_from_where_it_stop
             "verify-install",
             "tenir-app",
             "tenir-install",
-            "gate",
             "images",
+            "gate",
             "install",
             "context",
             "sample",
@@ -2115,6 +2115,12 @@ struct GateWrong {
     run_failed: bool,
     /// The record holds the gate's variables already.
     variables_set: bool,
+    /// The failed run's step that pulls Tenir's image failed, as its jobs say.
+    image_not_pulled: bool,
+    /// A run before left a test pull request open, whose gate run failed.
+    left_open: bool,
+    /// The person's registry lacks Tenir's image.
+    registry_lacks_tenir: bool,
 }
 
 async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
@@ -2230,7 +2236,44 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
             format!("{repo}/rulesets"),
             answer(201, json!({ "id": 77, "name": "tenir-gate" })),
         ),
-        ("GET", format!("{repo}/pulls"), answer(200, json!([]))),
+        (
+            "GET",
+            format!("{repo}/pulls"),
+            if wrong.left_open {
+                answer(
+                    200,
+                    json!([{ "number": 2, "head": { "sha": "beef" }, "created_at": "2026-11-28T08:00:00Z" }]),
+                )
+            } else {
+                answer(200, json!([]))
+            },
+        ),
+        (
+            "GET",
+            format!("{repo}/commits/beef/check-runs"),
+            answer(200, json!({ "total_count": 0, "check_runs": [] })),
+        ),
+        (
+            "PATCH",
+            format!("{repo}/pulls/2"),
+            answer(200, json!({ "number": 2, "state": "closed" })),
+        ),
+        (
+            "GET",
+            format!("{repo}/actions/runs/2/jobs"),
+            if wrong.image_not_pulled {
+                answer(
+                    200,
+                    json!({ "total_count": 1, "jobs": [{ "name": "verify", "conclusion": "failure", "steps": [
+                        { "name": "A token of the tenir-verify app, for checks only", "conclusion": "success" },
+                        { "name": "The Tenir image", "conclusion": "failure" },
+                        { "name": "Check each pull request and post tenir/verify", "conclusion": "skipped" },
+                    ] }] }),
+                )
+            } else {
+                ResponseTemplate::new(404)
+            },
+        ),
         (
             "GET",
             format!("{repo}/git/ref/heads/main"),
@@ -2280,8 +2323,8 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
             answer(
                 200,
                 json!({ "total_count": 2, "workflow_runs": [
-                    { "path": ".github/workflows/tenir-verify.yml", "created_at": "2026-11-28T09:00:00Z", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/alice/tenir-record/actions/runs/1" },
-                    { "path": ".github/workflows/tenir-verify.yml", "created_at": "2026-11-28T10:00:02Z", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/alice/tenir-record/actions/runs/2" },
+                    { "id": 1, "path": ".github/workflows/tenir-verify.yml", "created_at": "2026-11-28T09:00:00Z", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/alice/tenir-record/actions/runs/1" },
+                    { "id": 2, "path": ".github/workflows/tenir-verify.yml", "created_at": "2026-11-28T10:00:02Z", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/alice/tenir-record/actions/runs/2" },
                 ] }),
             ),
         ),
@@ -2306,14 +2349,17 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
     server
 }
 
-/// A machine after the four clicks: preflight done on the person's
-/// cluster, the record made, both apps made and installed, their keys in
-/// their files.
+/// A machine after the four clicks and the images: preflight done on the
+/// person's cluster, the record made, both apps made and installed, their
+/// keys in their files, and the release's images in the person's registry.
 struct Gate {
     host: Host,
     github: MockServer,
     _cluster: MockServer,
     _registry: MockServer,
+    /// A repository of Tenir's image that serves it.
+    _source: MockServer,
+    source: String,
     api: String,
     verify_key: String,
 }
@@ -2336,10 +2382,17 @@ impl Gate {
     }
 
     async fn with_files(wrong: GateWrong, files: &RegistryFiles) -> Self {
+        let lacks_tenir = wrong.registry_lacks_tenir;
         let github = github_for_the_gate(wrong).await;
         let cluster = cluster_stand_in().await;
-        let registry = registry().await;
+        let registry = if lacks_tenir {
+            registry().await
+        } else {
+            holding_registry().await
+        };
         let port = registry.address().port();
+        let served = tenir_source(Source::Serves).await;
+        let source = format!("localhost:{}/tenir-dev/tenir", served.address().port());
         let host = Host::new(&cluster);
         let keys = host.machine.path("tenir/onboard/tenir");
         std::fs::create_dir_all(&keys).expect("keys' folder");
@@ -2373,7 +2426,9 @@ impl Gate {
             "done": {
                 "owner": at, "repository": at, "cluster": at, "team": at, "preflight": at,
                 "record": at, "verify-app": at, "verify-install": at, "tenir-app": at, "tenir-install": at,
+                "images": at,
             },
+            "images": { "tenirImage": format!("localhost:{port}/tenir/tenir@{}", tenir_digest()) },
             "apps": {
                 "verify": {
                     "id": 5_957_373, "slug": "tenir-verify-alice", "clientId": "Iv23liVerify",
@@ -2398,6 +2453,8 @@ impl Gate {
             github,
             _cluster: cluster,
             _registry: registry,
+            _source: served,
+            source,
             api,
             verify_key,
         }
@@ -2406,6 +2463,17 @@ impl Gate {
     fn run(&self) -> Output {
         self.host
             .tenir(&["onboard", "--json", "--until", "gate", "--api", &self.api])
+    }
+
+    /// The state, changed by `change`.
+    fn change_state(&self, change: impl FnOnce(&mut Value)) {
+        let mut state = self.host.state();
+        change(&mut state);
+        std::fs::write(
+            self.host.machine.path("tenir/onboard/tenir.json"),
+            state.to_string(),
+        )
+        .expect("state");
     }
 
     async fn requests(&self) -> Vec<wiremock::Request> {
@@ -2617,6 +2685,137 @@ async fn a_gate_run_that_fails_before_its_check_is_named_at_once() {
         "it stays open, for a run again"
     );
     assert!(gate.host.state()["done"].get("gate").is_none());
+}
+
+/// A fresh run from the four clicks: Tenir's image is in the person's
+/// registry before the gate's first trial, whose workflow pulls it from
+/// there.
+#[tokio::test]
+async fn a_run_copies_tenir_s_image_into_the_registry_before_the_gate_is_tried() {
+    let gate = Gate::new(GateWrong::default()).await;
+    let registry = gate.host.state()["chosen"]["registry"]
+        .as_str()
+        .expect("registry")
+        .to_owned();
+    gate.change_state(|state| {
+        state["done"]
+            .as_object_mut()
+            .expect("done")
+            .remove("images");
+        state.as_object_mut().expect("state").remove("images");
+        state["chosen"]["imageRepository"] = json!(gate.source);
+    });
+    let output = gate.run();
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
+    assert_eq!(ids(&ran["done"]), ["images", "gate"], "{ran:#}");
+    let state = gate.host.state();
+    assert_eq!(
+        state["images"]["tenirImage"],
+        format!("{registry}/tenir@{}", tenir_digest()).as_str(),
+        "{state:#}"
+    );
+    // Tenir's image was asked for in the registry under the release's tag,
+    // where the copy puts it and the gate's workflow pulls it from.
+    let tagged = format!(
+        "/v2/{}/tenir/manifests/",
+        registry.split_once('/').expect("a path").1
+    );
+    let asked = gate._registry.received_requests().await.expect("recorded");
+    assert!(
+        asked.iter().any(|r| r
+            .url
+            .path()
+            .strip_prefix(tagged.as_str())
+            .is_some_and(|tag| !tag.starts_with("sha256:"))),
+        "{tagged}<tag>: {:?}",
+        asked.iter().map(|r| r.url.path()).collect::<Vec<_>>()
+    );
+    assert!(state["done"]["gate"].is_object(), "{state:#}");
+}
+
+/// A test pull request left open by a run before, whose gate run ended
+/// without the check, is closed and a new one tries the gate again.
+#[tokio::test]
+async fn a_test_pull_request_whose_gate_run_failed_is_replaced_by_a_new_one() {
+    let gate = Gate::new(GateWrong {
+        left_open: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let output = gate.run();
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
+    let requests = gate.requests().await;
+    let repo = "/repos/alice/tenir-record";
+    assert_eq!(
+        bodies(&requests, "PATCH", &format!("{repo}/pulls/2")),
+        [json!({ "state": "closed" })]
+    );
+    assert_eq!(bodies(&requests, "POST", &format!("{repo}/pulls")).len(), 1);
+    assert_eq!(gate.host.state()["gate"]["checkedWith"], 3);
+}
+
+/// The gate's workflow could not pull Tenir's image from the person's
+/// registry, which lacks it: onboarding says so, and a run again copies it
+/// before it tries the gate again.
+#[tokio::test]
+async fn a_gate_run_that_could_not_pull_tenir_s_image_from_the_registry_says_so() {
+    let gate = Gate::new(GateWrong {
+        run_failed: true,
+        image_not_pulled: true,
+        registry_lacks_tenir: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let registry = gate.host.state()["chosen"]["registry"]
+        .as_str()
+        .expect("registry")
+        .to_owned();
+    let repository = format!("{registry}/tenir");
+    gate.change_state(|state| state["chosen"]["imageRepository"] = json!(repository));
+    let output = gate.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        stderr.contains(&format!(
+            "Tenir's image {repository}:{} is not in your registry yet, so the gate's workflow run https://github.com/alice/tenir-record/actions/runs/2 could not pull it",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{stderr}"
+    );
+    let state = gate.host.state();
+    assert!(state["done"].get("gate").is_none(), "{state:#}");
+    assert!(
+        state["done"].get("images").is_none(),
+        "a run again copies the images first: {state:#}"
+    );
+}
+
+/// Where the registry holds Tenir's image, or the image is elsewhere, the
+/// step that could not pull it is named, without a cause onboarding cannot
+/// tell.
+#[tokio::test]
+async fn a_gate_run_that_could_not_pull_tenir_s_image_names_the_step() {
+    let gate = Gate::new(GateWrong {
+        run_failed: true,
+        image_not_pulled: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let output = gate.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        stderr.contains(&format!(
+            "the gate's workflow run https://github.com/alice/tenir-record/actions/runs/2 could not pull Tenir's image ghcr.io/tenir-dev/tenir:{}",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("not in your registry"), "{stderr}");
+    let state = gate.host.state();
+    assert!(state["done"].get("images").is_some(), "{state:#}");
 }
 
 #[tokio::test]
@@ -3648,8 +3847,8 @@ impl Sample {
             "verify-install",
             "tenir-app",
             "tenir-install",
-            "gate",
             "images",
+            "gate",
             "install",
             "context",
         ] {
@@ -4956,6 +5155,34 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
     );
 }
 
+/// A release before this one tried the gate before the images: a state it
+/// saved with the gate done and the images not goes on with the images, and
+/// the gate is not tried again.
+#[tokio::test]
+async fn a_state_saved_after_the_gate_and_before_the_images_goes_on() {
+    let images = Images::new(Source::Serves).await;
+    let state = images.sample.state();
+    assert!(state["done"]["gate"].is_object(), "{state:#}");
+    assert!(state["done"].get("images").is_none(), "{state:#}");
+    let status = parsed(&images.sample.run(&["status", "--json"]));
+    assert_eq!(status["next"]["id"], "images", "{status:#}");
+    let output = images.run();
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
+    assert_eq!(ids(&ran["done"]), ["images"], "{ran:#}");
+    // The gate stays done: the next step is the install.
+    let status = parsed(&images.sample.run(&["status", "--json"]));
+    assert_eq!(status["next"]["id"], "install", "{status:#}");
+    let world = images.sample.world.lock().expect("the world");
+    assert!(
+        !world
+            .seen
+            .iter()
+            .any(|(verb, at, _, _)| verb == "POST" && at.ends_with("/pulls")),
+        "no test pull request again"
+    );
+}
+
 #[tokio::test]
 async fn the_step_images_waits_for_a_sign_in_that_a_registry_asks_for_and_names_the_file_to_give() {
     let images = Images::new(Source::AsksForASignIn).await;
@@ -5007,9 +5234,15 @@ async fn another_image_repository_is_named_to_the_gate_which_is_set_up_again() {
         "--api",
         &gate.api,
         "--image-repository",
-        "ghcr.io/acme/tenir/",
+        &format!("{}/", gate.source),
     ]);
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
+    assert_eq!(
+        ids(&ran["done"]),
+        ["images", "gate"],
+        "the images from it are copied, then the gate is tried: {ran:#}"
+    );
     let requests = gate.requests().await;
     let variables = bodies(
         &requests,
@@ -5024,7 +5257,7 @@ async fn another_image_repository_is_named_to_the_gate_which_is_set_up_again() {
             json!({ "name": "TENIR_IMAGE_REPOSITORY", "value": "ghcr.io/tenir-dev/tenir" }),
             json!({ "name": "TENIR_VERIFY_APP_ID", "value": "5957373" }),
             json!({ "name": "TENIR_VERIFY_CLIENT_ID", "value": "Iv23liVerify" }),
-            json!({ "name": "TENIR_IMAGE_REPOSITORY", "value": "ghcr.io/acme/tenir" }),
+            json!({ "name": "TENIR_IMAGE_REPOSITORY", "value": gate.source }),
         ],
         "another image repository sets the gate up again with it"
     );
@@ -5033,7 +5266,7 @@ async fn another_image_repository_is_named_to_the_gate_which_is_set_up_again() {
             .expect("the state"),
     )
     .expect("JSON");
-    assert_eq!(state["chosen"]["imageRepository"], "ghcr.io/acme/tenir");
+    assert_eq!(state["chosen"]["imageRepository"], gate.source.as_str());
 }
 
 #[tokio::test]

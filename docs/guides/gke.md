@@ -399,6 +399,8 @@ These are lines from the tested run, cut down:
 12:42:44 Every step is done.
 ```
 
+That run's release tried the gate before it copied the images, so its numbers differ from a run now: the images are step 11, the gate step 12, and the install step 13 as before.
+
 Without `--approve`, it asks `Approve #71 "…" in your name, as ops?` at that point, and goes on once you answer yes.
 
 ### How long it takes
