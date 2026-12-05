@@ -6,7 +6,7 @@ This guide explains how Tenir moves itself, and the components it keeps, to newe
 
 - A Tenir release carries one set of pins: the version of every component it can install, and the digest of every image. The packs that hold them are built into the `tenir` binary and the keeper's image.
 - To get newer components, a cluster moves to a newer Tenir release. The keeper finds the new release, moves itself to it, and the new keeper then moves each component to the version it pins.
-- Before that, ops copy the new release's images into the cluster's registry with `tenir copy-images`. Nothing else checks that they are there.
+- Before that, ops copy the new release's images into the cluster's registry with `tenir copy-images`. The keeper starts no move of a component until the registry holds every image its plan pins.
 - Every move is a series of pull requests to the record, one per step. Each step is applied by Argo CD, checked, and recorded with its evidence in the changelog before the next one opens. A step that fails its checks is undone where its pack says a revert undoes it, and goes to ops as a decision.
 - With the charter that `tenir init` writes, ops approve every upgrade step.
 - `tenir pin` keeps a component where it is. `tenir hold` stops every change Tenir makes.
@@ -27,7 +27,7 @@ The keeper knows only the pins of the release it runs, and moves a component onl
 
 ## Before an upgrade: copy the images
 
-The cluster pulls every image from your registry, by digest. The keeper copies no image, and nothing checks that the new release's images are in the registry before the upgrade starts ([#182](https://github.com/tenir-dev/tenir/issues/182)). So copy them first, with the new release's `tenir`:
+The cluster pulls every image from your registry, by digest. The keeper copies no image, so copy them first, with the new release's `tenir`:
 
 ```bash
 tenir copy-images --to <registry> --registry-config <push file>
@@ -35,13 +35,17 @@ tenir copy-images --to <registry> --registry-config <push file>
 
 It reads Tenir's own images from `ghcr.io/tenir-dev` with no sign-in. On a machine that cannot reach `ghcr.io`, add `--from-layouts` with the images as files, as [the reference](../reference/cli.md#tenir-copy-images) says.
 
-`tenir copy-images` copies Tenir's own image first and tags it with the release's version. When the keeper's image comes from your registry, as `tenir onboard` sets it up, that tag is what the keeper looks for. So the keeper may open the first pull request, `Move tenir <version>: the image step`, while the other images are still being copied. **Approve nothing until `tenir copy-images` has ended.** Its last lines say how it went. On GKE, with 21 images:
+`tenir copy-images` copies the images the packs pin first, and Tenir's own image last, tagged with the release's version. When the keeper's image comes from your registry, as `tenir onboard` sets it up, that tag is what the keeper looks for. So the keeper finds the new release only once the other images are in. The last lines of `tenir copy-images` say how it went. On GKE, with 21 images:
 
 ```text
 21 images: 11 copied, 10 there already, 0 failed.
 ```
 
 It took 131 seconds there.
+
+The keeper checks too. Before the first pull request of a component's move, it looks in your registry for every image the plan pins, with the pull credentials it reads the registry with already. While one is missing, or the registry does not answer for one, the keeper opens nothing. `tenir status` then says `waiting:`, names the missing images, and gives the `tenir copy-images` command that copies them. Once they are all there, the move starts on the next tick.
+
+Tenir's own move does not wait: the keeper found the new release's image in your registry, and the `tenir` pack pins no other. If the copy failed part of the way, Tenir may still move itself; the next component's move then waits for its images. The first build is not held this way: `tenir onboard` copies the images before it installs.
 
 ## How Tenir moves itself
 
@@ -112,7 +116,7 @@ Every step names how it is undone:
 | `restore` | The previous state needs a backup that an earlier step took. |
 | `none` | The step cannot be undone, so Tenir never takes it alone: it goes to ops. |
 
-When a step fails its checks, the keeper opens a pull request titled `Move <component> <version>: the <step> step failed its checks`, with the evidence. It carries a decision for ops, `decisions/<entry>-<step>-check.yaml`, with two options: `retry`, "Try the step again", and `leave`, "Keep the component at its version for now". What else the pull request does depends on the step's undo:
+When a step fails its checks, the keeper opens a pull request titled `Move <component> <version>: the <step> step failed its checks`, with the evidence. It carries a decision for ops, `decisions/<entry>-<step>-check.yaml`, with two options: `retry`, which runs the step again, and `leave`, "Keep the component at its version for now". A later try that fails has a decision of its own, `decisions/<entry>-<step>-check-<n>.yaml` for try `n`, since a decision is answered only once. What else the pull request does depends on the step's undo:
 
 - **A `revert` step in an upgrade whose steps are all `revert`**, which no pack of this release has: the whole upgrade goes back. The cluster's tree under `platform/<cluster>/` returns to the commit where the change began, as it was committed there, and the gate accepts it by comparing it with that commit.
 - **Tenir's own `image` step**: the `tenir` component goes back to what it was where the move began.
@@ -124,7 +128,12 @@ Until ops answer, Tenir makes no further change to that component, and installs 
 tenir decide upgrade-ax-28c414720e32-prove-check leave
 ```
 
-For a step that runs a Job, `retry` does not run the failed Job again unless ops delete it first ([#181](https://github.com/tenir-dev/tenir/issues/181)). [Known limits](#known-limits) shows how.
+When the change stays at the failed step, as after a failed `restore` step, `retry` runs that step again. Argo CD runs a Job only when it creates it, and a Job whose manifest stays the same is never created again, so the keeper does it in two pull requests:
+
+1. `Move <component> <version>: the <step> step again, its Jobs deleted first` takes the step's Jobs out of the tree. Argo CD deletes them, the failed one included. The decision's `retry` option names these Jobs.
+2. Once Argo CD has applied that, `Move <component> <version>: the <step> step, try <n>` brings them back as they were. Argo CD creates them, they run anew, and the keeper checks the step again, with the same time to apply as the first try.
+
+The gate judges both as the step itself, so ops approve them as they approved the step. A step that runs no Job goes straight to the second, which only starts the step's next try in the changelog entry. If Argo CD does not delete the Jobs, the keeper waits and says so in `tenir status`.
 
 When the change was undone, `leave` keeps the component where it is: Tenir does not plan the move to that version again, and a later release that pins another version plans a new move. Tenir's own move is the exception: once the decision is answered, either way, the keeper tries the move again. To stop it, [pin `tenir`](#pin-a-component).
 
@@ -340,14 +349,6 @@ The whole upgrade took 40 minutes, from the start of the copy to the last merge.
 
 ## Known limits
 
-- **`retry` does not run a failed Job again.** When a step fails, answering `retry` does not run its failed Job again ([#181](https://github.com/tenir-dev/tenir/issues/181)). Delete the Job first, then answer. The upgrade's Jobs are in `tenir-install`, except the backup's, which is in `ate-system`:
-
-  ```bash
-  kubectl -n tenir-install delete job agent-substrate-upgrade-<step>
-  tenir decide upgrade-agent-substrate-v1-0-1-<step>-check retry
-  ```
-
-- **Nothing checks that the images are there** ([#182](https://github.com/tenir-dev/tenir/issues/182)). Run `tenir copy-images` before the upgrade, and approve nothing until it ends. See [before an upgrade](#before-an-upgrade-copy-the-images).
 - **Runs pause.** From the `pause` step until the move is done, a run that someone asks for is refused with `409 Conflict`. This is by design.
 
 ## How Tenir tests upgrades

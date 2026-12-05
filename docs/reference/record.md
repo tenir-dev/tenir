@@ -470,7 +470,7 @@ One of: string.
 | `outcome` | `Outcome` | no |  |
 | `reason` | string | yes | Why Tenir made the change, in the terms of the workloads it serves. |
 | `rule` | `Rule` | yes | The charter rule that allowed the change. |
-| `steps` | list of `Step` | no |  |
+| `steps` | list of `Step` | no | The change's steps in the order they started. A step appears again only as its next try, once its last try failed. |
 | `summary` | string | yes |  |
 | `undo` | `UndoKind` | yes |  |
 | `version` | `Version` | yes |  |
@@ -655,6 +655,7 @@ One of: string.
 | `from` | string | no | The record's revision when the change began. An undo that reverts the whole change brings the cluster's tree back to it, as it was committed there, since a release renders only its own versions. |
 | `paused` | boolean | no | While true, the workloads' schedules are paused: the step that pauses runs sets it, and the change's end or its undo clears it. |
 | `phase` | `Phase` | yes |  |
+| `rerun` | boolean | no | While true, the step under way runs again: the tree leaves out the step's Jobs, so that the GitOps engine deletes the ones that ran, and the commit that clears it brings them back to run anew. A Job whose manifest stays the same never runs again. Ops' answer `retry` to a failed step sets it. |
 | `step` | `Name` | yes | The step of the change that is under way: the steps before it are done. |
 | `switched` | boolean | no | Whether the workloads' templates run the wrapped images: from the step that switches them, until the change ends and they become the placements' own, or its undo drops them. |
 | `target` | string | no | The version an upgrade moves the component to. An install or a removal has none. |

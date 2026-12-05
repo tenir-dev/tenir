@@ -308,15 +308,84 @@ pub fn phase_steps<'p>(pack: &'p Pack, phase: Phase, from: &str) -> Vec<&'p Step
     }
 }
 
-/// A decision for ops about a step whose checks failed.
+/// How many tries `step` has had in a change's entry: one for each time it
+/// started. A step runs again when ops answer `retry` to its failure.
+pub fn tries(entry: &ChangelogEntry, step: &str) -> usize {
+    entry
+        .steps
+        .iter()
+        .filter(|s| s.id.as_str() == step)
+        .count()
+        .max(1)
+}
+
+/// What the names of try `n` of a step end with: nothing for the first,
+/// whose names stay as they were, and `-<n>` for a later one.
+pub fn try_suffix(n: usize) -> String {
+    if n > 1 {
+        format!("-{n}")
+    } else {
+        String::new()
+    }
+}
+
+/// The id of the decision about the failure of try `n` of `step`. Each
+/// failure has a decision of its own, since one is answered only once.
+pub fn failed_decision_id(entry: &Id, step: &str, n: usize) -> String {
+    format!("{entry}-{step}-check{}", try_suffix(n))
+}
+
+/// The Jobs that `step` of `component` has in the record's tree, as
+/// `<namespace>/<name>`.
+pub fn step_jobs(record: &Snapshot, cluster: &Name, component: &Name, step: &Step) -> Vec<String> {
+    let mut tree = tenir_packs::render::Generated::default();
+    for (path, bytes) in &record.files {
+        if let Ok(parsed @ RecordPath::Generated { .. }) = RecordPath::parse(path)
+            && parsed.cluster() == Some(cluster)
+        {
+            tree.files.insert(parsed, bytes.clone());
+        }
+    }
+    tenir_packs::render::step_objects(&tree, cluster, component, step)
+        .into_iter()
+        .filter(|o| o.kind == "Job")
+        .map(|o| format!("{}/{}", o.namespace, o.name))
+        .collect()
+}
+
+/// A decision for ops about a step whose checks failed. `jobs` are the
+/// step's Jobs, which `retry` deletes and applies anew, so that they run
+/// once more: a Job whose manifest stays the same never runs again.
 pub fn failed_decision(
     cluster: &Name,
     component: &Component,
     phase: Phase,
     step: &str,
+    jobs: &[String],
     evidence: &str,
     now: Timestamp,
 ) -> Decision {
+    // The summary is a button's label in Slack, so it stays short; the
+    // cost names the Jobs.
+    let (retry, retry_cost) = match jobs {
+        [] => (
+            format!("Check the {step} step again."),
+            "None, if the cause has gone.".to_owned(),
+        ),
+        [job] => (
+            format!("Run the {step} step again: its Job is deleted, then applied anew."),
+            format!(
+                "{job} runs once more, in two pull requests judged as the step was. Nothing else, if the cause has gone."
+            ),
+        ),
+        jobs => (
+            format!("Run the {step} step again: its Jobs are deleted, then applied anew."),
+            format!(
+                "{} run once more, in two pull requests judged as the step was. Nothing else, if the cause has gone.",
+                jobs.join(", ")
+            ),
+        ),
+    };
     let (leave, cost, fallback) = match phase {
         Phase::Install => (
             format!("Leave {} out for now.", component.name),
@@ -352,8 +421,8 @@ pub fn failed_decision(
         options: vec![
             DecisionOption {
                 id: Name::new("retry").expect("a name"),
-                summary: "Try the step again.".into(),
-                cost: "None, if the cause has gone.".into(),
+                summary: retry,
+                cost: retry_cost,
             },
             DecisionOption {
                 id: Name::new("leave").expect("a name"),

@@ -28,7 +28,7 @@ use tenir_keeper::{GitDir, Keeper, Status, now};
 use tenir_packs::model::Step;
 use tenir_packs::render::{ArgoCd, render};
 use tenir_packs::{Index, Pack};
-use tenir_record::changelog::{CheckRecord, CheckResult, Outcome};
+use tenir_record::changelog::{CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::platform::Component;
 use tenir_record::values::WorkloadRef;
 use tenir_record::{Name, Snapshot};
@@ -397,6 +397,17 @@ fn keeper_at(
     checks: Passes,
     argo: Applies,
 ) -> Upgrading {
+    keeper_with(host, packs, passing, checks, argo)
+}
+
+/// As `keeper_at`, with any GitOps engine and checker.
+fn keeper_with<G, C>(
+    host: LocalHost,
+    packs: Index,
+    passing: &str,
+    checks: C,
+    argo: G,
+) -> Keeper<LocalHost, GitDir, G, C> {
     let source = GitDir(host.repository().to_owned());
     let keeper = Keeper::new(Name::new("lab").unwrap(), host, source, packs);
     let inputs = tenir_keeper::plan::Inputs {
@@ -1271,6 +1282,266 @@ async fn tenir_moves_first_to_a_release_that_moves_the_platform() {
     assert!(tenir_packs::render::check(end, &next, &ArgoCd).is_empty());
 }
 
+/// The charter's registry as the keeper looks in it: every image is there
+/// but those whose name holds one of `missing`, and none can be looked for
+/// while `unreadable` says why. It keeps what it was asked, in order.
+#[derive(Default)]
+struct Registry {
+    missing: Mutex<Vec<&'static str>>,
+    unreadable: Mutex<Option<&'static str>>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Registry {
+    fn missing(names: &[&'static str]) -> Arc<Self> {
+        let registry = Self::default();
+        *registry.missing.lock().unwrap() = names.to_vec();
+        Arc::new(registry)
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl tenir_keeper::images::Images for Registry {
+    fn held<'a>(
+        &'a self,
+        image: &'a str,
+    ) -> Pin<Box<dyn Future<Output = tenir_keeper::images::Held> + Send + 'a>> {
+        use tenir_keeper::images::Held;
+        self.asked.lock().unwrap().push(image.to_owned());
+        let held = if let Some(why) = *self.unreadable.lock().unwrap() {
+            Held::Unknown(why.to_owned())
+        } else if self
+            .missing
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|name| image.contains(name))
+        {
+            Held::Missing
+        } else {
+            Held::There
+        };
+        Box::pin(async move { held })
+    }
+}
+
+/// The images the plan pins, as the keeper looks for them in the charter's
+/// registry.
+async fn copies(keeper: &Upgrading) -> Vec<String> {
+    let plan = tenir_keeper::plan::plan(
+        &head(keeper).await,
+        &Name::new("lab").unwrap(),
+        &next_release(false),
+        &keeper.inputs,
+    );
+    plan.copies.into_iter().map(|copy| copy.to).collect()
+}
+
+/// An upgrade's first pull request waits until the charter's registry holds
+/// every image the plan pins. Meanwhile the keeper opens nothing, and says
+/// which images are missing and how to copy them; once they are there, the
+/// upgrade starts.
+#[tokio::test]
+async fn an_upgrade_waits_for_its_images_and_says_which_are_missing() {
+    let dir = TempDir::new().unwrap();
+    let registry = Registry::missing(&["/atelet:", "/ateworker-gvisor:"]);
+    let keeper = keeper_of(
+        next_release(false),
+        &dir,
+        &"e".repeat(64),
+        built_by_the_previous_release(),
+        None,
+    )
+    .with_images(registry.clone());
+    let copies = copies(&keeper).await;
+    assert_eq!(
+        copies.len(),
+        12,
+        "Agent Substrate's eleven and its workers' one"
+    );
+    assert!(
+        copies
+            .iter()
+            .all(|c| c.starts_with("ghcr.io/acme/agents/") && c.contains("@sha256:")),
+        "{copies:#?}"
+    );
+    for _ in 0..2 {
+        let status = keeper.tick().await;
+        let Status::AwaitingImages {
+            change,
+            missing,
+            why,
+        } = &status
+        else {
+            panic!("{status:?}");
+        };
+        assert_eq!(change, &format!("agent-substrate {NEXT}"));
+        assert_eq!(missing.len(), 2, "{missing:#?}");
+        for said in [
+            "2 of the 12 images",
+            "not in ghcr.io/acme/agents",
+            "atelet:v1.0.1 and ateworker-gvisor:v1.0.1",
+            "tenir copy-images --to ghcr.io/acme/agents",
+        ] {
+            assert!(why.contains(said), "{said}: {why}");
+        }
+        assert!(
+            keeper.host.all_open_changes().await.unwrap().is_empty(),
+            "nothing opens while images are missing"
+        );
+    }
+    assert_eq!(
+        registry.asked(),
+        [copies.clone(), copies].concat(),
+        "each tick looks for every image the plan pins"
+    );
+
+    registry.missing.lock().unwrap().clear();
+    let status = keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Opened { title, .. }
+            if *title == format!("Move agent-substrate {NEXT}: the certificates step")),
+        "{status:?}"
+    );
+}
+
+/// An image the keeper cannot look for is never taken as there: a registry
+/// that refuses the keeper holds the upgrade back. The keeper stops looking
+/// at the first such image, as one it cannot reach takes as long for each.
+#[tokio::test]
+async fn an_upgrade_waits_while_the_registry_cannot_be_read() {
+    let dir = TempDir::new().unwrap();
+    let registry = Registry::missing(&[]);
+    *registry.unreadable.lock().unwrap() = Some("ghcr.io refused the keeper's credentials");
+    let keeper = keeper_of(
+        next_release(false),
+        &dir,
+        &"e".repeat(64),
+        built_by_the_previous_release(),
+        None,
+    )
+    .with_images(registry.clone());
+    let copies = copies(&keeper).await;
+    let status = keeper.tick().await;
+    let Status::AwaitingImages { missing, why, .. } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(missing, &copies, "none is known to be there");
+    assert!(
+        why.contains("could not look for") && why.contains("refused the keeper's credentials"),
+        "{why}"
+    );
+    assert_eq!(registry.asked(), copies[..1]);
+    assert!(keeper.host.all_open_changes().await.unwrap().is_empty());
+}
+
+/// As on GKE, the copy of a release is not over when the new keeper takes
+/// over. Tenir's own move needs no other image, so it goes on and ends
+/// alone; the move of Agent Substrate waits and says why, then runs whole
+/// once the images are in.
+#[tokio::test]
+async fn the_new_keeper_moves_the_platform_once_the_release_s_images_are_in() {
+    let dir = TempDir::new().unwrap();
+    let next = next_packs(false, true);
+    let host = LocalHost::create(
+        dir.path(),
+        &built_by_the_previous_release(),
+        "tenir[bot]",
+        identity(),
+        gate(next.clone()),
+    )
+    .unwrap();
+    let argo = Applies(Arc::new(Mutex::new(Some(host.head().await.unwrap().0))));
+    let image = format!(
+        "ghcr.io/tenir-dev/tenir:{NEXT_TENIR}@sha256:{}",
+        "2".repeat(64)
+    );
+    let registry = Registry::missing(&["/atelet:"]);
+    let run = |host, packs| {
+        let mut keeper = keeper_at(
+            host,
+            packs,
+            &"e".repeat(64),
+            Passes::default(),
+            argo.clone(),
+        )
+        .with_releases(Arc::new(Out(vec![Release {
+            version: NEXT_TENIR.into(),
+            image: image.clone(),
+        }])))
+        .with_images(registry.clone());
+        keeper.inputs.also = vec!["tenir".into()];
+        keeper.judge = Some(Judge::offline());
+        keeper
+    };
+    let old = run(host, previous_release());
+    let (opened, _) = drive(
+        &old,
+        |status, _| matches!(status, Status::Checking { why, .. } if why.contains("whose keeper continues")),
+    )
+    .await;
+    assert_eq!(
+        opened.last().map(String::as_str),
+        Some(format!("Move tenir v{NEXT_TENIR}: the image step").as_str()),
+        "{opened:#?}"
+    );
+    assert_eq!(
+        registry.asked(),
+        Vec::<String>::new(),
+        "the old release plans no image of the new one"
+    );
+
+    let host = LocalHost::open(dir.path(), "tenir[bot]", identity(), gate(next.clone())).unwrap();
+    let mut new = run(host, next.clone());
+    new.inputs.keeper_image = image.clone();
+    let (opened, records) = drive(&new, |status, _| {
+        matches!(status, Status::AwaitingImages { .. })
+    })
+    .await;
+    let opened: Vec<String> = opened
+        .into_iter()
+        .filter(|t| t.starts_with("Move "))
+        .collect();
+    assert_eq!(
+        opened,
+        [
+            format!("Move tenir v{NEXT_TENIR}: the keeper step"),
+            format!("Move tenir v{NEXT_TENIR}: done"),
+        ],
+        "Tenir's move ends alone, without the next change's first step"
+    );
+    let end = records.last().unwrap();
+    assert_eq!(at(end, "tenir"), (format!("v{NEXT_TENIR}"), None));
+    assert_eq!(at(end, "agent-substrate"), (AT.to_owned(), None));
+    let status = new.tick().await;
+    let Status::AwaitingImages { change, why, .. } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(change, &format!("agent-substrate {NEXT}"));
+    assert!(why.contains("1 of the 12 images"), "{why}");
+    assert!(why.contains("atelet:v1.0.1"), "{why}");
+
+    registry.missing.lock().unwrap().clear();
+    let (opened, _) = drive(&new, idle).await;
+    let opened: Vec<String> = opened
+        .into_iter()
+        .filter(|t| t.starts_with("Move "))
+        .collect();
+    assert_eq!(
+        opened.first().map(String::as_str),
+        Some(format!("Move agent-substrate {NEXT}: the certificates step").as_str()),
+        "{opened:#?}"
+    );
+    assert_eq!(
+        opened.last().map(String::as_str),
+        Some(format!("Move agent-substrate {NEXT}: done").as_str()),
+        "{opened:#?}"
+    );
+}
+
 /// While the record waits for the new versions, someone in ops brings in one
 /// that neither the release pins nor the record runs, with files that say so,
 /// in a pull request, and then straight on main. The gate and the keeper that
@@ -1642,4 +1913,332 @@ async fn no_workload_is_placed_on_an_ax_that_waits() {
     assert_eq!(at(end, "agent-substrate").0, NEXT, "the rest moves");
     assert_eq!(at(end, "tenir-workers").0, NEXT);
     assert_eq!(at(end, "ax"), (NEW_AX.to_owned(), None));
+}
+
+/// Argo CD as it treats Jobs. It applies the commit it is pinned to, and
+/// main when it is pinned to none. Every Job carries
+/// `Force=true,Replace=true` and Tenir's applications sync only what is out
+/// of sync, so a Job runs when Argo CD creates it: when it was missing, or
+/// when its manifest changed. One that a revision leaves out is deleted, and
+/// one whose manifest stays the same keeps how it ended.
+#[derive(Clone)]
+struct RunsJobs {
+    argo: Applies,
+    repository: PathBuf,
+    jobs: Arc<Mutex<OnCluster>>,
+}
+
+/// The Jobs on the cluster, by `<namespace>/<name>`.
+#[derive(Default)]
+struct OnCluster {
+    /// Their manifests.
+    manifests: BTreeMap<String, String>,
+    /// How many times each ran.
+    runs: BTreeMap<String, u32>,
+}
+
+impl RunsJobs {
+    fn new(repository: &Path) -> Self {
+        Self {
+            argo: Applies::default(),
+            repository: repository.to_owned(),
+            jobs: Arc::default(),
+        }
+    }
+
+    /// How many times the Job `<namespace>/<name>` ran.
+    fn runs(&self, job: &str) -> u32 {
+        self.jobs
+            .lock()
+            .unwrap()
+            .runs
+            .get(job)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Argo CD syncs `revision`: it creates the Jobs that are missing or
+    /// whose manifest changed, and deletes those the revision leaves out.
+    fn sync(&self, revision: &str) {
+        let (record, _) = Snapshot::from_git(&self.repository, revision).unwrap();
+        let mut now = BTreeMap::new();
+        for (path, bytes) in &record.files {
+            if !path.starts_with("platform/lab/system/") {
+                continue;
+            }
+            let text = String::from_utf8_lossy(bytes);
+            let documents: Vec<serde_json::Value> =
+                serde_saphyr::from_multiple(&text).unwrap_or_default();
+            for job in documents.iter().filter(|d| d["kind"] == "Job") {
+                let name = format!(
+                    "{}/{}",
+                    job["metadata"]["namespace"].as_str().unwrap_or_default(),
+                    job["metadata"]["name"].as_str().unwrap_or_default()
+                );
+                now.insert(name, job.to_string());
+            }
+        }
+        let mut jobs = self.jobs.lock().unwrap();
+        for (name, manifest) in &now {
+            if jobs.manifests.get(name) != Some(manifest) {
+                *jobs.runs.entry(name.clone()).or_default() += 1;
+            }
+        }
+        jobs.manifests = now;
+    }
+}
+
+impl GitOpsEngine for RunsJobs {
+    async fn applied(&self, app: &AppRef, revision: &str) -> Result<Applied, tenir_cluster::Error> {
+        let applies = self.argo.at().unwrap_or_else(|| revision.to_owned());
+        self.sync(&applies);
+        self.argo.applied(app, revision).await
+    }
+
+    async fn target(&self, app: &AppRef) -> Result<Target, tenir_cluster::Error> {
+        self.argo.target(app).await
+    }
+
+    async fn pin(&self, app: &AppRef, revision: &str) -> Result<(), tenir_cluster::Error> {
+        self.argo.pin(app, revision).await
+    }
+}
+
+/// The network step's Job fails for good on each of its first `fails`
+/// runs, and completes on the next. Every other step passes.
+struct NetworkFails {
+    cluster: RunsJobs,
+    fails: u32,
+}
+
+const NETWORK_JOB: &str = "tenir-install/agent-substrate-upgrade-network";
+
+impl Checker for NetworkFails {
+    async fn check(&self, _: &Name, _: &Component, _: &Pack, step: &Step) -> Vec<CheckRecord> {
+        let runs = self.cluster.runs(NETWORK_JOB);
+        let (result, evidence) = match step.id.as_str() {
+            "network" if runs <= self.fails => (
+                CheckResult::Failed,
+                format!("{NETWORK_JOB} failed: 3 of 3 tries failed, run {runs}"),
+            ),
+            "network" => (
+                CheckResult::Passed,
+                format!("{NETWORK_JOB} completed, run {runs}"),
+            ),
+            _ => (CheckResult::Passed, "ready".to_owned()),
+        };
+        vec![CheckRecord {
+            name: format!("{}-moved", step.id),
+            result,
+            at: now(),
+            evidence,
+        }]
+    }
+}
+
+/// Ops answer the open decision whose cause ends with `/<step>`, on main.
+fn answer_open(host: &LocalHost, record: &Snapshot, step: &str, option: &str) -> String {
+    let (id, _) = record
+        .decisions
+        .iter()
+        .find(|(_, d)| d.is_open() && d.cause.ends_with(&format!("/{step}")))
+        .unwrap_or_else(|| panic!("an open decision about the {step} step"));
+    let path = format!("decisions/{id}.yaml");
+    let text = String::from_utf8(record.files[&path].clone()).unwrap();
+    let clone = TempDir::new().unwrap();
+    let ops = Identity {
+        name: "avery".into(),
+        email: "avery@example.test".into(),
+    };
+    let work = tenir_githost::repo::Workdir::clone(
+        host.repository().to_str().unwrap(),
+        &clone.path().join("work"),
+        ops,
+    )
+    .unwrap();
+    work.checkout("main").unwrap();
+    let answered = format!(
+        "{text}answer: {{ option: {option}, by: avery, at: {} }}\n",
+        now()
+    );
+    work.commit(
+        &BTreeMap::from([(path, Some(answered.into_bytes()))]),
+        "ops answer",
+    )
+    .unwrap();
+    work.push("main").unwrap();
+    id.to_string()
+}
+
+/// A step whose Job failed for good runs again when ops answer `retry`: the
+/// first pull request takes the step's Jobs out of the tree, so that Argo CD
+/// deletes the one that failed, and the second brings it back as it was, so
+/// that Argo CD creates it and it runs anew. Each failure has a decision of
+/// its own, the gate judges both pull requests as the step, and no other Job
+/// runs again.
+#[tokio::test]
+async fn a_failed_job_runs_again_when_ops_answer_retry() {
+    const NETWORK: &str = "platform/lab/system/agent-substrate/upgrade-network.yaml";
+    let packs = Index::builtin().unwrap();
+    let dir = TempDir::new().unwrap();
+    let host = LocalHost::create(
+        dir.path(),
+        &built_by_the_previous_release(),
+        "tenir[bot]",
+        identity(),
+        gate(packs.clone()),
+    )
+    .unwrap();
+    let cluster = RunsJobs::new(host.repository());
+    let checks = NetworkFails {
+        cluster: cluster.clone(),
+        fails: 2,
+    };
+    let keeper = keeper_with(
+        host,
+        packs.clone(),
+        &"e".repeat(64),
+        checks,
+        cluster.clone(),
+    );
+    let lab = Name::new("lab").unwrap();
+    let mut opened = Vec::new();
+    let mut waited = Vec::new();
+    let mut answered = Vec::new();
+    let mut first: Option<Vec<u8>> = None;
+    let mut held = 0;
+    for _ in 0..200 {
+        let status = keeper.tick().await;
+        match &status {
+            Status::Opened { title, .. } => opened.push(title.clone()),
+            Status::Idle { .. } => break,
+            Status::Failed { error, .. } => panic!("after {opened:#?}: {error}"),
+            Status::Waiting {
+                change,
+                title,
+                gate,
+            } => {
+                assert!(
+                    format!("{gate:?}").contains("approval from ops"),
+                    "{title}: {gate:?}"
+                );
+                let found = keeper.host.all_open_changes().await.unwrap();
+                let found = found
+                    .iter()
+                    .find(|c| c.change.number == *change)
+                    .expect("the change waiting");
+                keeper.host.approve(&found.change, "avery").unwrap();
+                waited.push(title.clone());
+            }
+            Status::HeldBack { component } => {
+                assert_eq!(component, "agent-substrate");
+                held += 1;
+                let head = keeper.host.head().await.unwrap();
+                let (record, errors) =
+                    Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
+                assert!(errors.is_empty(), "{errors:#?}");
+                let decision = record
+                    .decisions
+                    .values()
+                    .find(|d| d.is_open())
+                    .expect("the decision that holds it back");
+                let retry = &decision.options[0];
+                assert_eq!(retry.id.as_str(), "retry");
+                assert_eq!(
+                    retry.summary,
+                    "Run the network step again: its Job is deleted, then applied anew."
+                );
+                assert!(
+                    retry.summary.len() <= 75,
+                    "a button's label in Slack: {retry:?}"
+                );
+                assert!(
+                    retry
+                        .cost
+                        .starts_with(&format!("{NETWORK_JOB} runs once more")),
+                    "the decision names the Job: {retry:?}"
+                );
+                assert_eq!(cluster.runs(NETWORK_JOB), held, "one run for each try");
+                let bytes = record.files[NETWORK].clone();
+                assert_eq!(
+                    first.get_or_insert_with(|| bytes.clone()),
+                    &bytes,
+                    "each try runs the same Job"
+                );
+                answered.push(answer_open(&keeper.host, &record, "network", "retry"));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(held, 2, "{opened:#?}");
+    let entry_id = answered[0].trim_end_matches("-network-check").to_owned();
+    assert_eq!(
+        answered,
+        [
+            format!("{entry_id}-network-check"),
+            format!("{entry_id}-network-check-2")
+        ],
+        "each failure has a decision of its own"
+    );
+    let retries: Vec<&str> = opened
+        .iter()
+        .filter(|t| t.contains("network"))
+        .map(|t| t.rsplit(": ").next().unwrap())
+        .collect();
+    assert_eq!(
+        retries,
+        [
+            "the network step",
+            "the network step failed its checks",
+            "the network step again, its Jobs deleted first",
+            "the network step, try 2",
+            "the network step failed its checks",
+            "the network step again, its Jobs deleted first",
+            "the network step, try 3",
+        ],
+        "{opened:#?}"
+    );
+    // Ops approve a step's run again as they approved the step.
+    for title in opened
+        .iter()
+        .filter(|t| t.contains("Jobs deleted first") || t.contains(", try "))
+    {
+        assert!(
+            waited.contains(title),
+            "{title} waited for ops: {waited:#?}"
+        );
+    }
+    assert_eq!(cluster.runs(NETWORK_JOB), 3, "the Job ran once a try");
+    for job in ["controller", "sandbox-config", "rest"] {
+        let job = format!("tenir-install/agent-substrate-upgrade-{job}");
+        assert_eq!(cluster.runs(&job), 1, "{job} ran once");
+    }
+    let head = keeper.host.head().await.unwrap();
+    let (record, _) = Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
+    let substrate = record.platforms[&lab].component("agent-substrate").unwrap();
+    assert_eq!(substrate.version, NEXT);
+    assert!(substrate.change.is_none());
+    let entry = record
+        .changelog
+        .iter()
+        .find(|((_, id), _)| id.as_str() == entry_id)
+        .map(|(_, e)| e)
+        .expect("the upgrade's entry");
+    assert_eq!(entry.outcome, Some(Outcome::Done));
+    let network: Vec<Option<StepResult>> = entry
+        .steps
+        .iter()
+        .filter(|s| s.id.as_str() == "network")
+        .map(|s| s.result)
+        .collect();
+    assert_eq!(
+        network,
+        [
+            Some(StepResult::Failed),
+            Some(StepResult::Failed),
+            Some(StepResult::Passed)
+        ]
+    );
+    let mismatches = tenir_packs::render::check(&record, &packs, &ArgoCd);
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
 }

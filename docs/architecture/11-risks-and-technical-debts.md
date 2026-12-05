@@ -41,8 +41,6 @@ This page lists what Tenir does not protect against and what it has not proven y
 
 What the packs and the keeper do not do yet is listed with the [pack format](../reference/packs.md#what-tenir-does-not-do-yet): no restore of a backup, no resize of the worker pool after it is installed, no copies of the packs' images by the keeper, and no packs from outside a release.
 
-Three more:
+One more:
 
-- After a step fails, answering `retry` does not run a failed Job again. Ops delete the Job first ([#181](https://github.com/tenir-dev/tenir/issues/181)). See [upgrading](../guides/upgrading.md#known-limits).
-- Nothing checks that a release's images are in the registry before an upgrade starts. Ops run `tenir copy-images` first ([#182](https://github.com/tenir-dev/tenir/issues/182)). See [upgrading](../guides/upgrading.md#before-an-upgrade-copy-the-images).
-- [`tenir preflight`](../reference/cli.md#tenir-preflight) checks the snapshot bucket from the machine it runs on. A bucket that only the cluster can reach fails that check ([#185](https://github.com/tenir-dev/tenir/issues/185)).
+- The keeper looks for a release's images in the registry before an upgrade, but not before the first build: there, `tenir onboard` copies them before it installs. See [upgrading](../guides/upgrading.md#before-an-upgrade-copy-the-images).

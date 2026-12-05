@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `tenir copy-images --list`: the images a release runs, as the packs pin
-//! them, and Tenir's own. The copy itself is tested in tenir-oci, against a
-//! registry.
+//! them, and Tenir's own last, in the order the copy goes. The copy itself
+//! is tested in tenir-oci, against a registry.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -42,8 +42,10 @@ fn pinned_in_the_packs() -> BTreeSet<String> {
     found
 }
 
+/// Tenir's own image goes last: the keeper finds a new release by its tag,
+/// and must not start the upgrade before the other images are in.
 #[test]
-fn the_list_is_every_image_the_packs_pin_and_tenir_s_own_first() {
+fn the_list_is_every_image_the_packs_pin_and_tenir_s_own_last() {
     let output = copy_images(&["--to", "localhost:5001/acme", "--list"]);
     assert!(
         output.status.success(),
@@ -56,20 +58,18 @@ fn the_list_is_every_image_the_packs_pin_and_tenir_s_own_first() {
         .map(|line| line.split_once(' ').expect("from to"))
         .collect();
     let version = env!("CARGO_PKG_VERSION");
+    let (tenir, pinned) = lines.split_last().expect("lines");
     assert_eq!(
-        lines.first(),
-        Some(&(
+        tenir,
+        &(
             format!("ghcr.io/tenir-dev/tenir:{version}").as_str(),
             format!("localhost:5001/acme/tenir:{version}").as_str()
-        ))
+        )
     );
-    let listed: BTreeSet<String> = lines[1..]
-        .iter()
-        .map(|(from, _)| (*from).to_owned())
-        .collect();
-    assert_eq!(listed.len(), lines.len() - 1, "each image once");
+    let listed: BTreeSet<String> = pinned.iter().map(|(from, _)| (*from).to_owned()).collect();
+    assert_eq!(listed.len(), pinned.len(), "each image once");
     assert_eq!(listed, pinned_in_the_packs());
-    for (from, to) in &lines[1..] {
+    for (from, to) in pinned {
         let (name, digest) = from.split_once('@').expect("pinned by digest");
         let last = name.rsplit('/').next().expect("a name");
         let last = last.split(':').next().expect("a name");
@@ -94,7 +94,7 @@ fn a_registry_path_that_is_not_one_is_refused() {
 #[test]
 fn tenir_s_own_image_comes_from_the_repository_named_under_this_release_s_tag() {
     let version = env!("CARGO_PKG_VERSION");
-    let first = |output: Output| {
+    let last = |output: Output| {
         assert!(
             output.status.success(),
             "{}",
@@ -103,13 +103,13 @@ fn tenir_s_own_image_comes_from_the_repository_named_under_this_release_s_tag() 
         String::from_utf8(output.stdout)
             .expect("text")
             .lines()
-            .next()
+            .last()
             .expect("a line")
             .to_owned()
     };
     let wanted = format!("ghcr.io/avery/tenir:{version} localhost:5001/acme/tenir:{version}");
     assert_eq!(
-        first(copy_images(&[
+        last(copy_images(&[
             "--to",
             "localhost:5001/acme",
             "--list",
@@ -124,7 +124,7 @@ fn tenir_s_own_image_comes_from_the_repository_named_under_this_release_s_tag() 
         .output()
         .expect("tenir runs");
     assert_eq!(
-        first(by_variable),
+        last(by_variable),
         wanted,
         "TENIR_IMAGE_REPOSITORY names it too"
     );
