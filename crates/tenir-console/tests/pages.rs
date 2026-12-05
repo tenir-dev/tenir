@@ -305,6 +305,26 @@ async fn a_held_platform_says_so_first() {
     );
 }
 
+/// A keeper idle but for a change that a person closed without a merge
+/// waits on them: Home and the Platform page say so, with the way on.
+#[tokio::test]
+async fn an_idle_keeper_waits_on_whoever_closed_its_change() {
+    let closed = serde_json::from_value(serde_json::json!({
+        "number": 79,
+        "title": "Place growth/echo on lab",
+        "wayBack": tenir_keeper::branch::way_back(79),
+    }))
+    .unwrap();
+    let keeper = standin::serve_closed(runs(), views(), idle(), vec![closed]).await;
+    let world = world_at(&keeper, false).await;
+    let waits = "Tenir waits on a person for a change: Place growth/echo on lab. #79 was closed without a merge. To let Tenir go on, reopen it.";
+    for path in ["/", "/platform"] {
+        let (_, _, read) = page(&world, "avery", path).await;
+        assert!(read.contains(waits), "{path}: {read}");
+        assert!(!read.contains("nothing to do"), "{path}: {read}");
+    }
+}
+
 #[tokio::test]
 async fn the_platform_without_components_or_pins() {
     let mut bare = views();

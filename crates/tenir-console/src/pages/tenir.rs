@@ -4,6 +4,7 @@
 //! The sentence about Tenir, from the keeper's last pass, as Home ends with
 //! it and the Platform page begins with it.
 
+use crate::keeper::Closed;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -33,10 +34,30 @@ fn waits_for(gate: &Value) -> String {
     }
 }
 
-/// The sentence for the keeper's last pass.
-pub fn sentence(last: &Value) -> Sentence {
+/// What Tenir waits for when it has nothing to do but what people closed
+/// without a merge: each change, and how to let Tenir go on with it.
+fn waits_on_people(closed: &[Closed]) -> Option<String> {
+    let each = |line: &Closed| format!("{}: {}", line.title, line.way_back);
+    match closed {
+        [] => None,
+        [one] => Some(format!(
+            "Tenir waits on a person for a change: {}. {}",
+            one.title, one.way_back
+        )),
+        several => Some(format!(
+            "Tenir waits on people for {} changes. {}",
+            several.len(),
+            several.iter().map(each).collect::<Vec<_>>().join(" ")
+        )),
+    }
+}
+
+/// The sentence for the keeper's last pass, and the changes that people
+/// closed without a merge, which Tenir would go on with.
+pub fn sentence(last: &Value, closed: &[Closed]) -> Sentence {
     let text = match field(last, "status") {
-        "idle" => "Tenir has nothing to do right now.".to_owned(),
+        "idle" => waits_on_people(closed)
+            .unwrap_or_else(|| "Tenir has nothing to do right now.".to_owned()),
         "waiting" => format!(
             "A change waits: #{}, {}, {}.",
             last["change"].as_u64().unwrap_or_default(),
@@ -136,7 +157,7 @@ mod tests {
 
     #[test]
     fn each_report_of_the_keeper_has_its_sentence() {
-        let says = |last: Value| sentence(&last).text;
+        let says = |last: Value| sentence(&last, &[]).text;
         assert_eq!(
             says(json!({ "status": "idle", "revision": "3f9c2e1" })),
             "Tenir has nothing to do right now."
@@ -224,11 +245,49 @@ mod tests {
         );
         let invalid = sentence(
             &json!({ "status": "invalid", "revision": "abc", "errors": ["charter/lab.yaml: people.ops: at least one person must be ops"] }),
+            &[],
         );
         assert_eq!(
             invalid.text,
             "The record has errors. Nothing moves until they are fixed."
         );
         assert_eq!(invalid.errors.len(), 1);
+    }
+
+    /// A keeper with nothing to do but what people closed without a merge
+    /// waits on them: the sentence names each change and how to let Tenir go
+    /// on, in the keeper's words. Any other last pass reads as before.
+    #[test]
+    fn an_idle_keeper_waits_on_whoever_closed_its_changes() {
+        let idle = json!({ "status": "idle", "revision": "aa5236b" });
+        let line = |line: Value| -> Closed { serde_json::from_value(line).unwrap() };
+        let placement = line(json!({
+            "number": 79,
+            "title": "Place iota/echo on lab",
+            "wayBack": tenir_keeper::branch::way_back(79),
+        }));
+        let recorded = line(json!({
+            "title": "ax v1: the server step",
+            "wayBack": tenir_keeper::branch::way_back_from_record(
+                "changelog/lab/install-ax-v1.yaml",
+                None,
+            ),
+        }));
+        assert_eq!(
+            sentence(&idle, std::slice::from_ref(&placement)).text,
+            "Tenir waits on a person for a change: Place iota/echo on lab. #79 was closed without a merge. To let Tenir go on, reopen it. If GitHub cannot, because its branch was deleted, use \"Restore branch\" on the pull request first."
+        );
+        assert_eq!(
+            sentence(&idle, &[placement.clone(), recorded]).text,
+            "Tenir waits on people for 2 changes. Place iota/echo on lab: #79 was closed without a merge. To let Tenir go on, reopen it. If GitHub cannot, because its branch was deleted, use \"Restore branch\" on the pull request first. ax v1: the server step: The record holds that decline, in changelog/lab/install-ax-v1.yaml. To let Tenir go on, remove that file from main in a pull request, then reopen the change's pull request. If GitHub cannot reopen it, because its branch was deleted, use \"Restore branch\" on the pull request first."
+        );
+        assert_eq!(
+            sentence(
+                &json!({ "status": "waiting", "change": 80, "title": "t", "gate": { "result": "pending" } }),
+                &[placement],
+            )
+            .text,
+            "A change waits: #80, t, for its checks."
+        );
     }
 }

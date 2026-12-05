@@ -333,7 +333,17 @@ pub fn runs() -> Arc<StandinRuns> {
 /// The stand-in keeper's address: the keeper's own endpoints over the
 /// fixture record and the views, with these runs.
 pub async fn serve(runs: Arc<StandinRuns>, views: Views, status: Status) -> String {
-    serve_with(runs, views, status, record()).await
+    serve_with(runs, views, status, record(), Vec::new()).await
+}
+
+/// As [`serve`], with these changes that people closed without a merge.
+pub async fn serve_closed(
+    runs: Arc<StandinRuns>,
+    views: Views,
+    status: Status,
+    closed: Vec<tenir_keeper::branch::ClosedLine>,
+) -> String {
+    serve_with(runs, views, status, record(), closed).await
 }
 
 /// As [`serve`], with the keeper's endpoints for what people ask for
@@ -366,7 +376,7 @@ pub async fn serve_preparing(
 
 /// As [`serve`], over another record tree, with the keeper idle.
 pub async fn serve_record(runs: Arc<StandinRuns>, views: Views, tree: &str) -> String {
-    serve_with(runs, views, idle(), record_of(tree)).await
+    serve_with(runs, views, idle(), record_of(tree), Vec::new()).await
 }
 
 /// The filter reads its rules on its first use, and compiles each rule's
@@ -389,12 +399,14 @@ async fn serve_with(
     views: Views,
     status: Status,
     record: Snapshot,
+    closed: Vec<tenir_keeper::branch::ClosedLine>,
 ) -> String {
     warm();
     let shared = Shared::new("lab");
     shared.record_snapshot(Arc::new(record)).await;
     shared.record_views(views).await;
     shared.record(status).await;
+    shared.record_closed(closed).await;
     let app =
         tenir_keeper::r#loop::app_with(shared, Some(runs), Callers::new(None, Some(KEEPER_TOKEN)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
