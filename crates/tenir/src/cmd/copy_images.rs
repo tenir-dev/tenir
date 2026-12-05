@@ -214,26 +214,14 @@ pub async fn copy_release(
     for wanted in release(&packs, registry, repository) {
         let started = Instant::now();
         let tag = tag_of(&wanted, tenir.as_deref());
-        let done = async {
-            let to = target_repository(&wanted.to)?;
-            let found = layouts.and_then(|l| in_layouts(l, &wanted.from, &to));
-            let image = match found {
-                Some(found) => pinned_to(&wanted.from, &found.digest),
-                None => copy::pin(&wanted.from, credentials, endpoints).await?,
-            };
-            let copy = ImageCopy {
-                image: &image,
-                to: &to,
-                tag: tag.as_deref(),
-                credentials,
-                endpoints,
-                jobs,
-            };
-            match found {
-                Some(found) => copy::copy_from_layout(&copy, &found.layout).await,
-                None => copy::copy(&copy).await,
-            }
-        }
+        let done = copy_one(
+            &wanted,
+            tag.as_deref(),
+            credentials,
+            endpoints,
+            jobs,
+            layouts,
+        )
         .await;
         match done {
             Ok(copied) => {
@@ -266,6 +254,61 @@ pub async fn copy_release(
         }
     }
     Ok(report)
+}
+
+/// One image copied into the registry, from the layouts when they hold it.
+async fn copy_one(
+    wanted: &mirror::Copy,
+    tag: Option<&str>,
+    credentials: &CredentialSource,
+    endpoints: &[Endpoint],
+    jobs: usize,
+    layouts: Option<&Layouts>,
+) -> Result<Copied, CopyError> {
+    let to = target_repository(&wanted.to)?;
+    let found = layouts.and_then(|l| in_layouts(l, &wanted.from, &to));
+    let image = match found {
+        Some(found) => pinned_to(&wanted.from, &found.digest),
+        None => copy::pin(&wanted.from, credentials, endpoints).await?,
+    };
+    let copy = ImageCopy {
+        image: &image,
+        to: &to,
+        tag,
+        credentials,
+        endpoints,
+        jobs,
+    };
+    match found {
+        Some(found) => copy::copy_from_layout(&copy, &found.layout).await,
+        None => copy::copy(&copy).await,
+    }
+}
+
+/// Tenir's own image alone, copied into `registry` from `repository` as
+/// [`copy_release`] copies it, under the release's tag: its name there,
+/// pinned by its digest. One there already is left alone.
+pub async fn copy_tenir_own(
+    registry: &RegistryPath,
+    repository: &str,
+    credentials: &CredentialSource,
+    layouts: Option<&Layouts>,
+) -> anyhow::Result<String> {
+    let packs = super::packs()?;
+    let Some(wanted) = mirror::tenir_copy(&packs, registry, repository) else {
+        anyhow::bail!("this build's packs name no image of Tenir's own");
+    };
+    let tag = tag_of(&wanted, Some(&wanted.from));
+    let copied = copy_one(
+        &wanted,
+        tag.as_deref(),
+        credentials,
+        &[],
+        copy::JOBS,
+        layouts,
+    )
+    .await?;
+    Ok(copied.to)
 }
 
 /// The images of the layouts in `dir`.
