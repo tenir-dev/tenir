@@ -298,6 +298,7 @@ The gate runs on GitHub's own runners, `ubuntu-latest`, so no runner of the pers
 - **One waiting change stops the rest.** While one of Tenir's changes waits for its gate or an approval, the keeper places, proves and repairs nothing else. It still drafts declarations, checks runs and tells crews. A slow approval delays every repair. A change that no longer means anything does not wait: the keeper withdraws it, with a comment that says why. It does so only for its own app's pull requests, and only in these cases:
   - a decision about a refused commit that `main` no longer holds. While `main` holds the commit, the decision stays, whatever is pushed to its branch;
   - a placement, proof, switch, pause, repair or decision of a workload that the record no longer holds;
+  - a change that takes a workload off the platform, once the record accepts that workload again or `main` no longer places it. While `main` places a workload that the record does not accept, its change stays, and a withdrawn one opens again when the workload is to come off again;
   - a change made on a commit that `main` no longer holds. Merging it would bring that history back, so it is withdrawn even when its gate passed;
   - a change reopened while the record still holds its decline, and the record of a decline whose change was reopened.
 

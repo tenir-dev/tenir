@@ -105,6 +105,30 @@ impl Keys {
         }
     }
 
+    /// The keys from the environment, as a Secret gives them to a pod:
+    /// `get` reads a variable. An error names the variable, never a value.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let read = |name: &str| match get(name) {
+            Some(value) if !value.is_empty() => Ok(value),
+            _ => Err(anyhow::anyhow!("the environment has no {name}")),
+        };
+        Ok(Self {
+            access_key_id: read(ACCESS_KEY)?,
+            secret_access_key: read(SECRET_KEY)?,
+        })
+    }
+
+    /// The Secret's data: both keys, under the variables' names.
+    pub fn data(&self) -> std::collections::BTreeMap<String, ByteString> {
+        [
+            (ACCESS_KEY, &self.access_key_id),
+            (SECRET_KEY, &self.secret_access_key),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), ByteString(v.as_bytes().to_vec())))
+        .collect()
+    }
+
     /// The Secret that holds them, in `namespace`.
     pub fn secret(&self, namespace: &str) -> Secret {
         Secret {
@@ -121,15 +145,7 @@ impl Keys {
                 ..ObjectMeta::default()
             },
             type_: Some("Opaque".to_owned()),
-            data: Some(
-                [
-                    (ACCESS_KEY, &self.access_key_id),
-                    (SECRET_KEY, &self.secret_access_key),
-                ]
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), ByteString(v.as_bytes().to_vec())))
-                .collect(),
-            ),
+            data: Some(self.data()),
             ..Secret::default()
         }
     }
@@ -235,6 +251,30 @@ mod tests {
             ("AWS_ACCESS_KEY_ID=\n".to_owned(), "is empty"),
         ] {
             let error = format!("{:#}", Keys::parse(&text).unwrap_err());
+            assert!(error.contains(why), "{error}");
+            no_keys(&error);
+        }
+    }
+
+    #[test]
+    fn the_keys_are_read_from_the_environment_a_pod_has() {
+        fn env(
+            access: Option<&'static str>,
+            secret: Option<&'static str>,
+        ) -> impl Fn(&str) -> Option<String> {
+            move |name: &str| match name {
+                "AWS_ACCESS_KEY_ID" => access.map(str::to_owned),
+                "AWS_SECRET_ACCESS_KEY" => secret.map(str::to_owned),
+                _ => None,
+            }
+        }
+        let keys = Keys::from_env(env(Some(ACCESS), Some(SECRET_VALUE))).unwrap();
+        assert_eq!(keys, Keys::parse(&file()).unwrap());
+        for (get, why) in [
+            (env(None, Some(SECRET_VALUE)), "no AWS_ACCESS_KEY_ID"),
+            (env(Some(ACCESS), Some("")), "no AWS_SECRET_ACCESS_KEY"),
+        ] {
+            let error = format!("{:#}", Keys::from_env(get).unwrap_err());
             assert!(error.contains(why), "{error}");
             no_keys(&error);
         }

@@ -78,6 +78,33 @@ fn a_later_upgrade_step_whose_undo_is_restore_waits_for_ops() {
     assert!(!report.passed);
 }
 
+/// Running a step again is judged as the step: setting `rerun`, which takes
+/// the step's Jobs out of the tree, and clearing it, which brings them back
+/// to run anew, each wait for ops as the move to the step did. Neither is a
+/// note that Tenir writes alone.
+#[test]
+fn running_a_step_again_is_judged_as_the_step() {
+    let rerun = |step: &str| marker(step).replace(" }\n", ", rerun: true }\n");
+    for (base, head) in [
+        (marker("network"), rerun("network")),
+        (rerun("network"), marker("network")),
+    ] {
+        let report = judge(built(&base, REASON), built(&head, REASON));
+        let changes: Vec<&str> = report.verdicts.iter().map(|v| v.change.as_str()).collect();
+        assert_eq!(
+            changes,
+            ["component lab/agent-substrate at step network of its upgrade"],
+            "{head}"
+        );
+        assert!(
+            matches!(&report.verdicts[0].outcome, Outcome::Needs { from } if from.iter().any(|r| r.crew == "ops")),
+            "{:#?}",
+            report.verdicts
+        );
+        assert!(!report.passed);
+    }
+}
+
 /// A note that changes only a component's reason passes alone.
 #[test]
 fn a_note_that_changes_only_a_reason_passes() {

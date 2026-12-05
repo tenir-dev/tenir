@@ -722,6 +722,8 @@ When a check fails, the keeper records the failure, opens a decision for ops wit
 | `revert` | remove | The removal stops, and the component stays as it was. |
 | any other case | | The change stays at the failed step in `platform.yaml`, the cluster stays as it is, and ops decide. This covers every `restore` and `none` step. |
 
+When the change stays at the failed step and ops answer `retry`, the step runs again. With [`Force=true,Replace=true`](#what-the-renderer-writes) and `ApplyOutOfSyncOnly=true`, Argo CD runs a Job only when it creates it, so rendering the same Job again would change nothing. The keeper sets `rerun` on the change in a first pull request: the renderer then leaves the step's Jobs out of its files, after patches, and Argo CD deletes them. Once Argo CD has applied that commit, a second pull request clears `rerun` and starts the step's next try in the changelog entry: the Jobs come back byte for byte as they were, Argo CD creates them, and they run anew. Since their bytes are the same as before, no later commit runs them again. The gate judges a change of `rerun` by the step, as it judges a move to the step. A step that renders no Job skips the first pull request. Each failed try has its own decision, `<entry>-<step>-check` for the first and `<entry>-<step>-check-<n>` for try `n`.
+
 When a model is configured, the engine may also propose a local patch for the failed step, which the keeper opens as a separate pull request for ops to review and never merges.
 
 A step that claims `revert` must really be undone by a revert. A step whose undo needs a backup is `restore`, and an earlier step must take that backup, as Agent Substrate's `backup` step does before its API server moves.

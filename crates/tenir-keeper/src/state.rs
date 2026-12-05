@@ -32,7 +32,8 @@ pub enum Status {
     Standby {
         holder: String,
     },
-    /// Nothing to do.
+    /// Nothing to do, but what people closed without a merge, which the
+    /// report's closed list names.
     Idle {
         revision: String,
     },
@@ -695,14 +696,8 @@ pub fn workload_views(
                         ),
                     }
                 }
-                Some(_) => (
-                    WorkloadState::Unmet,
-                    format!("accepted as changed: Tenir is placing the new version on {cluster}"),
-                ),
-                None => (
-                    WorkloadState::Unmet,
-                    format!("accepted: Tenir is placing it on {cluster}"),
-                ),
+                Some(_) => (WorkloadState::Unmet, placing(cluster, true, None)),
+                None => (WorkloadState::Unmet, placing(cluster, false, None)),
             },
         };
         let last_run = runs.iter().find(|r| &r.workload == w);
@@ -799,6 +794,77 @@ pub fn workload_views(
         );
     }
     views.into_values().collect()
+}
+
+/// A pull request of Tenir's that places a workload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub workload: tenir_record::values::WorkloadRef,
+    pub change: u64,
+    /// Whether a person closed it without a merge.
+    pub closed: bool,
+}
+
+/// Why an accepted workload is unmet while Tenir places it, or its new
+/// version when it is `changed`, and the pull request that does, once
+/// Tenir knows it.
+fn placing(cluster: &tenir_record::Name, changed: bool, by: Option<&Placement>) -> String {
+    let (accepted, what, placement) = if changed {
+        (
+            "accepted as changed",
+            "the new version",
+            "its new version's placement",
+        )
+    } else {
+        ("accepted", "it", "its placement")
+    };
+    match by {
+        Some(p) if p.closed => format!(
+            "{accepted}: #{}, {placement} on {cluster}, was closed without a merge; to let Tenir go on, reopen it",
+            p.change
+        ),
+        Some(p) => format!(
+            "{accepted}: Tenir is placing {what} on {cluster} in #{}",
+            p.change
+        ),
+        None => format!("{accepted}: Tenir is placing {what} on {cluster}"),
+    }
+}
+
+/// Names the pull request on each workload of `views` that Tenir is placing:
+/// the open one it is placed in, or the one a person closed, which Tenir
+/// waits on them to reopen. The keeper learns of a closed one only when it
+/// would place the workload, after its views are made, so it names it then.
+pub fn name_placements(
+    views: &mut [WorkloadView],
+    record: &tenir_record::Snapshot,
+    cluster: &tenir_record::Name,
+    placements: &[Placement],
+) {
+    use tenir_record::workload::Completeness;
+    let placed = record
+        .platforms
+        .get(cluster)
+        .map_or(&[][..], |p| &p.workloads[..]);
+    for p in placements {
+        let Some(dir) = record.workloads.get(&p.workload) else {
+            continue;
+        };
+        if dir.workload.completeness(dir.scenarios.len()) != Completeness::Complete {
+            continue;
+        }
+        let on = placed.iter().find(|placed| placed.workload == p.workload);
+        if on.is_some_and(|on| crate::materialise::placed_as_accepted(on, &dir.workload)) {
+            continue;
+        }
+        let name = p.workload.to_string();
+        if let Some(view) = views
+            .iter_mut()
+            .find(|v| v.workload == name && v.state == WorkloadState::Unmet)
+        {
+            view.because = placing(cluster, on.is_some(), Some(p));
+        }
+    }
 }
 
 /// The platform's components, with the reasons they are there.

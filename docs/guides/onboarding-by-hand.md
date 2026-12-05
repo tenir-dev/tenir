@@ -84,7 +84,7 @@ If you have no cluster and you are on a laptop, kind is one way to have one. Age
 
 > `tenir onboard discover` reports the same preflight among its findings, and `tenir onboard`'s step `preflight` stops on a requirement that is not met.
 
-`tenir preflight` reads what the cluster offers and judges it against what every pack in this release needs. It only reads. `--registry` names the registry path that will hold the images Tenir runs, read with `--registry-auth`; the snapshot flags name the bucket, which preflight asks for a signed `HEAD` with the keys.
+`tenir preflight` reads what the cluster offers and judges it against what every pack in this release needs. It only reads, except for one check of the bucket. `--registry` names the registry path that will hold the images Tenir runs, read with `--registry-auth`; the snapshot flags name the bucket, which preflight asks for a signed `HEAD` with the keys. When this machine cannot reach the bucket, as with MinIO or RustFS in the cluster, preflight asks it from the cluster, in a short-lived pod of Tenir's own image from your registry, which it removes after; the cluster's answer then decides. Tenir's image reaches your registry in [step 5](#5-copy-the-images): until then the pod cannot pull it, and the check is not met, saying so. For such a bucket, run `tenir preflight` again after step 5.
 
 ```bash
 FLAGS="--context lab-context --registry registry.example.com/acme --registry-auth $HOME/registry-push.json
