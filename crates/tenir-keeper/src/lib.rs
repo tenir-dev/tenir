@@ -27,6 +27,7 @@ pub mod engine_jobs;
 pub mod evidence;
 pub mod execute;
 pub mod expiry;
+pub mod images;
 mod leftover;
 pub mod look;
 pub mod r#loop;
@@ -225,6 +226,11 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub engine: Arc<dyn tenir_engine::Engine>,
     /// Where the keeper finds newer releases of Tenir, when it moves itself.
     pub releases: Option<Arc<dyn self_update::Releases>>,
+    /// Where the keeper looks for the plan's images in the charter's
+    /// registry before it opens a change of a component. `tenir keeper`
+    /// always sets it; without it, as in tests that do not look, nothing is
+    /// looked for.
+    pub images: Option<Arc<dyn images::Images>>,
     /// For each of Tenir's pull requests, the head and the approvals at
     /// which the keeper last asked the gate to judge it again.
     asked: Mutex<BTreeMap<u64, (Revision, Vec<String>)>>,
@@ -333,6 +339,7 @@ impl<H, S> Keeper<H, S> {
             notifier: None,
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
+            images: None,
             asked: Mutex::new(BTreeMap::new()),
             build_checks: Mutex::new(BTreeMap::new()),
             open_read: Mutex::new(None),
@@ -384,6 +391,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             notifier: self.notifier,
             engine: self.engine,
             releases: self.releases,
+            images: self.images,
             asked: self.asked,
             build_checks: self.build_checks,
             open_read: Mutex::new(None),
@@ -414,6 +422,13 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
 
     pub fn with_releases(mut self, releases: Arc<dyn self_update::Releases>) -> Self {
         self.releases = Some(releases);
+        self
+    }
+
+    /// The same keeper, looking for the plan's images in the charter's
+    /// registry before it opens a change of a component.
+    pub fn with_images(mut self, images: Arc<dyn images::Images>) -> Self {
+        self.images = Some(images);
         self
     }
 
@@ -2345,7 +2360,11 @@ where
                 }
                 Ok(placing.unwrap_or(Status::Idle { revision: head.0 }))
             }
-            Some(planned) => self.start(&record, &platform, &planned).await,
+            Some(planned) => {
+                let copies =
+                    plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now()).copies;
+                self.start(&record, &platform, &planned, &copies).await
+            }
         }
     }
 
@@ -2515,7 +2534,10 @@ where
         if execute::declined(record, &self.cluster, &execute::stem(&planned)) {
             return Ok(None);
         }
-        self.start(record, platform, &planned).await.map(Some)
+        // The release's image is in the registry, where it was listed, and
+        // the `tenir` pack pins no other: the new keeper looks for the images
+        // of what it moves next.
+        self.start(record, platform, &planned, &[]).await.map(Some)
     }
 
     /// What the status says of a change with this stem whose decline the
@@ -2718,6 +2740,7 @@ where
         record: &Snapshot,
         platform: &Platform,
         planned: &Planned,
+        copies: &[tenir_packs::mirror::Copy],
     ) -> Result<Status, Error> {
         let Some(first) = planned.steps.first() else {
             return Ok(Status::Idle {
@@ -2730,6 +2753,9 @@ where
             return self
                 .record_declined(record, platform, planned, first, id, found)
                 .await;
+        }
+        if let Some(waiting) = self.awaiting_images(record, planned, copies).await {
+            return Ok(waiting);
         }
         if planned.phase == Phase::Install
             && let Some(pack) = self.packs.get(planned.component.pack.as_str())
@@ -2878,6 +2904,16 @@ where
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
             Branch::Open(found) if self.rebuilds(&found) => {}
             Branch::Open(_) | Branch::Closed(_) => return Ok(None),
+        }
+        // The end goes alone while the next change waits for its images,
+        // and the next tick says which.
+        let copies = plan::plan(&after, &self.cluster, &self.packs, &self.inputs_now()).copies;
+        if self
+            .awaiting_images(&after, &planned, &copies)
+            .await
+            .is_some()
+        {
+            return Ok(None);
         }
         if planned.phase == Phase::Install
             && let Some(pack) = self.packs.get(planned.component.pack.as_str())

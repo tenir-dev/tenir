@@ -94,6 +94,16 @@ pub enum Status {
     AwaitingSignIn {
         why: String,
     },
+    /// The charter's registry does not hold every image the plan pins, or
+    /// the keeper cannot tell, so the next change of a component waits.
+    AwaitingImages {
+        /// The change that waits, such as `agent-substrate v1.0.1`.
+        change: String,
+        /// The images not there, or not looked for, as the tree pulls them.
+        missing: Vec<String>,
+        /// Which are missing, and how to copy them.
+        why: String,
+    },
     /// The Git host does not say yet who brought a commit onto main, so the
     /// gate has no verdict on it: the keeper asks again on the next tick,
     /// and the GitOps engine stays on the last commit that passed.

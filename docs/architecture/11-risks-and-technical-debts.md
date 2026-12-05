@@ -44,6 +44,6 @@ What the packs and the keeper do not do yet is listed with the [pack format](../
 Four more:
 
 - After a step fails, answering `retry` does not run a failed Job again. Ops delete the Job first ([#181](https://github.com/tenir-dev/tenir/issues/181)). See [upgrading](../guides/upgrading.md#known-limits).
-- Nothing checks that a release's images are in the registry before an upgrade starts. Ops run `tenir copy-images` first ([#182](https://github.com/tenir-dev/tenir/issues/182)). See [upgrading](../guides/upgrading.md#before-an-upgrade-copy-the-images).
+- The keeper looks for a release's images in the registry before an upgrade, but not before the first build: there, `tenir onboard` copies them before it installs. See [upgrading](../guides/upgrading.md#before-an-upgrade-copy-the-images).
 - AX's upgrade takes no backup of AX's database ([#183](https://github.com/tenir-dev/tenir/issues/183)). See [upgrading](../guides/upgrading.md#ax).
 - [`tenir preflight`](../reference/cli.md#tenir-preflight) checks the snapshot bucket from the machine it runs on. A bucket that only the cluster can reach fails that check ([#185](https://github.com/tenir-dev/tenir/issues/185)).

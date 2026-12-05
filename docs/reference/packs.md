@@ -699,7 +699,7 @@ The images must be in the charter's registry before the components that use them
 tenir render --repo . --cluster lab --copies
 ```
 
-`tenir copy-images --to <registry>` copies every image the release runs, Tenir's own included, with your Docker credentials, by digest; a second run copies nothing. Run it before the build reaches the components. [How the upstream projects behave](upstream.md#private-images-on-kind) says why, on kind, the registry must be one that workers can read without signing in.
+`tenir copy-images --to <registry>` copies every image the release runs, Tenir's own included, with your Docker credentials, by digest; a second run copies nothing. Run it before the build reaches the components. Before an upgrade, the keeper opens no move of a component until the registry holds every image the plan pins, and `tenir status` names those missing. [How the upstream projects behave](upstream.md#private-images-on-kind) says why, on kind, the registry must be one that workers can read without signing in.
 
 ## How a step is checked and undone
 

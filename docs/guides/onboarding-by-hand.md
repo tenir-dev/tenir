@@ -141,7 +141,7 @@ cd ..
 
 > `tenir onboard`'s step `images` makes the same copy.
 
-Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. `tenir copy-images` copies every image this release runs into your registry: Tenir's own image, then each image the packs pin, each under its digest. It reads the credentials of `--registry-config`, as a file alone, for each registry, and when a registry refuses an image for want of them, it names the entry the file lacks.
+Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. `tenir copy-images` copies every image this release runs into your registry: each image the packs pin, then Tenir's own image, each under its digest. It reads the credentials of `--registry-config`, as a file alone, for each registry, and when a registry refuses an image for want of them, it names the entry the file lacks.
 
 Tenir's own images on `ghcr.io/tenir-dev` are private for now. Download the release's image export as files, and copy from them:
 

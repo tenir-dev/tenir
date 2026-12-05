@@ -426,7 +426,7 @@ tenir copy-images --to <region>-docker.pkg.dev/<project>/<repository> \
   --registry-config registry-push.json --from-layouts tenir-images
 ```
 
-Nothing else checks that the images are there ([#182](https://github.com/tenir-dev/tenir/issues/182)). `tenir copy-images` copies Tenir's own image first, and the keeper finds the new release by that image's tag. So the keeper may open its first pull request while the copy goes on. **Approve nothing until the copy has ended.** In the test it ended like this, after 131 seconds:
+`tenir copy-images` copies Tenir's own image last, and the keeper finds the new release by that image's tag, so it opens nothing before the other images are in. The keeper also moves a component only once your registry holds every image its plan pins; until then, `tenir status` names the missing images. In the test the copy ended like this, after 131 seconds:
 
 ```text
 21 images: 11 copied, 10 there already, 0 failed.

@@ -1164,6 +1164,266 @@ async fn tenir_moves_first_to_a_release_that_moves_the_platform() {
     assert!(tenir_packs::render::check(end, &next, &ArgoCd).is_empty());
 }
 
+/// The charter's registry as the keeper looks in it: every image is there
+/// but those whose name holds one of `missing`, and none can be looked for
+/// while `unreadable` says why. It keeps what it was asked, in order.
+#[derive(Default)]
+struct Registry {
+    missing: Mutex<Vec<&'static str>>,
+    unreadable: Mutex<Option<&'static str>>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Registry {
+    fn missing(names: &[&'static str]) -> Arc<Self> {
+        let registry = Self::default();
+        *registry.missing.lock().unwrap() = names.to_vec();
+        Arc::new(registry)
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl tenir_keeper::images::Images for Registry {
+    fn held<'a>(
+        &'a self,
+        image: &'a str,
+    ) -> Pin<Box<dyn Future<Output = tenir_keeper::images::Held> + Send + 'a>> {
+        use tenir_keeper::images::Held;
+        self.asked.lock().unwrap().push(image.to_owned());
+        let held = if let Some(why) = *self.unreadable.lock().unwrap() {
+            Held::Unknown(why.to_owned())
+        } else if self
+            .missing
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|name| image.contains(name))
+        {
+            Held::Missing
+        } else {
+            Held::There
+        };
+        Box::pin(async move { held })
+    }
+}
+
+/// The images the plan pins, as the keeper looks for them in the charter's
+/// registry.
+async fn copies(keeper: &Upgrading) -> Vec<String> {
+    let plan = tenir_keeper::plan::plan(
+        &head(keeper).await,
+        &Name::new("lab").unwrap(),
+        &next_release(false),
+        &keeper.inputs,
+    );
+    plan.copies.into_iter().map(|copy| copy.to).collect()
+}
+
+/// An upgrade's first pull request waits until the charter's registry holds
+/// every image the plan pins. Meanwhile the keeper opens nothing, and says
+/// which images are missing and how to copy them; once they are there, the
+/// upgrade starts.
+#[tokio::test]
+async fn an_upgrade_waits_for_its_images_and_says_which_are_missing() {
+    let dir = TempDir::new().unwrap();
+    let registry = Registry::missing(&["/atelet:", "/ateworker-gvisor:"]);
+    let keeper = keeper_of(
+        next_release(false),
+        &dir,
+        &"e".repeat(64),
+        built_by_the_previous_release(),
+        None,
+    )
+    .with_images(registry.clone());
+    let copies = copies(&keeper).await;
+    assert_eq!(
+        copies.len(),
+        12,
+        "Agent Substrate's eleven and its workers' one"
+    );
+    assert!(
+        copies
+            .iter()
+            .all(|c| c.starts_with("ghcr.io/acme/agents/") && c.contains("@sha256:")),
+        "{copies:#?}"
+    );
+    for _ in 0..2 {
+        let status = keeper.tick().await;
+        let Status::AwaitingImages {
+            change,
+            missing,
+            why,
+        } = &status
+        else {
+            panic!("{status:?}");
+        };
+        assert_eq!(change, &format!("agent-substrate {NEXT}"));
+        assert_eq!(missing.len(), 2, "{missing:#?}");
+        for said in [
+            "2 of the 12 images",
+            "not in ghcr.io/acme/agents",
+            "atelet:v1.0.1 and ateworker-gvisor:v1.0.1",
+            "tenir copy-images --to ghcr.io/acme/agents",
+        ] {
+            assert!(why.contains(said), "{said}: {why}");
+        }
+        assert!(
+            keeper.host.all_open_changes().await.unwrap().is_empty(),
+            "nothing opens while images are missing"
+        );
+    }
+    assert_eq!(
+        registry.asked(),
+        [copies.clone(), copies].concat(),
+        "each tick looks for every image the plan pins"
+    );
+
+    registry.missing.lock().unwrap().clear();
+    let status = keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Opened { title, .. }
+            if *title == format!("Move agent-substrate {NEXT}: the certificates step")),
+        "{status:?}"
+    );
+}
+
+/// An image the keeper cannot look for is never taken as there: a registry
+/// that refuses the keeper holds the upgrade back. The keeper stops looking
+/// at the first such image, as one it cannot reach takes as long for each.
+#[tokio::test]
+async fn an_upgrade_waits_while_the_registry_cannot_be_read() {
+    let dir = TempDir::new().unwrap();
+    let registry = Registry::missing(&[]);
+    *registry.unreadable.lock().unwrap() = Some("ghcr.io refused the keeper's credentials");
+    let keeper = keeper_of(
+        next_release(false),
+        &dir,
+        &"e".repeat(64),
+        built_by_the_previous_release(),
+        None,
+    )
+    .with_images(registry.clone());
+    let copies = copies(&keeper).await;
+    let status = keeper.tick().await;
+    let Status::AwaitingImages { missing, why, .. } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(missing, &copies, "none is known to be there");
+    assert!(
+        why.contains("could not look for") && why.contains("refused the keeper's credentials"),
+        "{why}"
+    );
+    assert_eq!(registry.asked(), copies[..1]);
+    assert!(keeper.host.all_open_changes().await.unwrap().is_empty());
+}
+
+/// As on GKE, the copy of a release is not over when the new keeper takes
+/// over. Tenir's own move needs no other image, so it goes on and ends
+/// alone; the move of Agent Substrate waits and says why, then runs whole
+/// once the images are in.
+#[tokio::test]
+async fn the_new_keeper_moves_the_platform_once_the_release_s_images_are_in() {
+    let dir = TempDir::new().unwrap();
+    let next = next_packs(false, true);
+    let host = LocalHost::create(
+        dir.path(),
+        &built_by_the_previous_release(),
+        "tenir[bot]",
+        identity(),
+        gate(next.clone()),
+    )
+    .unwrap();
+    let argo = Applies(Arc::new(Mutex::new(Some(host.head().await.unwrap().0))));
+    let image = format!(
+        "ghcr.io/tenir-dev/tenir:{NEXT_TENIR}@sha256:{}",
+        "2".repeat(64)
+    );
+    let registry = Registry::missing(&["/atelet:"]);
+    let run = |host, packs| {
+        let mut keeper = keeper_at(
+            host,
+            packs,
+            &"e".repeat(64),
+            Passes::default(),
+            argo.clone(),
+        )
+        .with_releases(Arc::new(Out(vec![Release {
+            version: NEXT_TENIR.into(),
+            image: image.clone(),
+        }])))
+        .with_images(registry.clone());
+        keeper.inputs.also = vec!["tenir".into()];
+        keeper.judge = Some(Judge::offline());
+        keeper
+    };
+    let old = run(host, previous_release());
+    let (opened, _) = drive(
+        &old,
+        |status, _| matches!(status, Status::Checking { why, .. } if why.contains("whose keeper continues")),
+    )
+    .await;
+    assert_eq!(
+        opened.last().map(String::as_str),
+        Some(format!("Move tenir v{NEXT_TENIR}: the image step").as_str()),
+        "{opened:#?}"
+    );
+    assert_eq!(
+        registry.asked(),
+        Vec::<String>::new(),
+        "the old release plans no image of the new one"
+    );
+
+    let host = LocalHost::open(dir.path(), "tenir[bot]", identity(), gate(next.clone())).unwrap();
+    let mut new = run(host, next.clone());
+    new.inputs.keeper_image = image.clone();
+    let (opened, records) = drive(&new, |status, _| {
+        matches!(status, Status::AwaitingImages { .. })
+    })
+    .await;
+    let opened: Vec<String> = opened
+        .into_iter()
+        .filter(|t| t.starts_with("Move "))
+        .collect();
+    assert_eq!(
+        opened,
+        [
+            format!("Move tenir v{NEXT_TENIR}: the keeper step"),
+            format!("Move tenir v{NEXT_TENIR}: done"),
+        ],
+        "Tenir's move ends alone, without the next change's first step"
+    );
+    let end = records.last().unwrap();
+    assert_eq!(at(end, "tenir"), (format!("v{NEXT_TENIR}"), None));
+    assert_eq!(at(end, "agent-substrate"), (AT.to_owned(), None));
+    let status = new.tick().await;
+    let Status::AwaitingImages { change, why, .. } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(change, &format!("agent-substrate {NEXT}"));
+    assert!(why.contains("1 of the 12 images"), "{why}");
+    assert!(why.contains("atelet:v1.0.1"), "{why}");
+
+    registry.missing.lock().unwrap().clear();
+    let (opened, _) = drive(&new, idle).await;
+    let opened: Vec<String> = opened
+        .into_iter()
+        .filter(|t| t.starts_with("Move "))
+        .collect();
+    assert_eq!(
+        opened.first().map(String::as_str),
+        Some(format!("Move agent-substrate {NEXT}: the certificates step").as_str()),
+        "{opened:#?}"
+    );
+    assert_eq!(
+        opened.last().map(String::as_str),
+        Some(format!("Move agent-substrate {NEXT}: done").as_str()),
+        "{opened:#?}"
+    );
+}
+
 /// While the record waits for the new versions, someone in ops brings in one
 /// that neither the release pins nor the record runs, with files that say so,
 /// in a pull request, and then straight on main. The gate and the keeper that
