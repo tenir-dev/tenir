@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- **Tenir's pull request to take off a workload that is back, or already off, does not stop it.** Once the record accepted the workload again, or a person had taken it off `main` by hand, the pull request still waited for a person, and every other change waited behind it. The keeper now says why on it and closes it. While `main` places a workload that the record does not accept, the pull request stays, and a withdrawn one opens again when the workload is to come off again.
+
 ## [0.8.0] - 2026-12-05
 
 **`tenir onboard` now takes a cluster, a registry and a bucket that you already have.** It makes no kind cluster, no registry and no runner, and it needs no Docker. Name the cluster with `--context`, a context of your kubeconfig, and the registry its nodes pull from with `--registry`. Agent Substrate keeps sandbox snapshots in an S3-compatible bucket, which you name with `--snapshot-endpoint` and `--snapshot-bucket`. Tenir reads these files and never asks a credential helper or the keychain:
