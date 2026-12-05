@@ -34,15 +34,17 @@ A manual run of the release workflow builds everything and publishes nothing, wh
 
 ## Tenir's images as files
 
-Tenir's images, its own and those its packs build, are private packages on `ghcr.io/tenir-dev` for now, so a registry of your own gets them from files. The workflow `.github/workflows/release-images.yml`, started by hand, exports one artifact, `tenir-images-<version>`, that holds Tenir's own image of a release and every image the packs pin at the commit it runs on, each an OCI layout in a folder of its own with a `REFERENCE` file that names it; it is kept for 90 days. Start it on the release's tag, or on `main` for main's pins, with the version whose image it takes; it defaults to the workspace's version:
+Tenir's images, its own and those its packs build, are public packages on `ghcr.io/tenir-dev`. `tenir onboard` and `tenir copy-images` copy them from there into your registry, with no sign-in.
+
+For a machine that cannot reach `ghcr.io`, the workflow `.github/workflows/release-images.yml`, started by hand, exports them as files. It makes one artifact, `tenir-images-<version>`, that holds Tenir's own image of a release and every image the packs pin at the commit it runs on, each an OCI layout in a folder of its own with a `REFERENCE` file that names it. The artifact is kept for 90 days. Start the workflow on the release's tag, or on `main` for main's pins, with the version whose image it takes; it defaults to the workspace's version:
 
 ```bash
-gh workflow run release-images.yml --repo tenir-dev/tenir --ref v0.7.0 -f release=0.7.0
-gh run download --repo tenir-dev/tenir --name tenir-images-0.7.0 --dir tenir-images
+gh workflow run release-images.yml --repo tenir-dev/tenir --ref v0.8.0 -f release=0.8.0
+gh run download --repo tenir-dev/tenir --name tenir-images-0.8.0 --dir tenir-images
 tenir copy-images --to registry.example.com/acme --registry-config push.json --from-layouts tenir-images
 ```
 
-`gh run download` needs read access to `tenir-dev/tenir`. `tenir onboard --images-from tenir-images` copies from the same folder in its step `images`. Every manifest and blob is checked against its digest as it is read.
+Starting the workflow needs write access to `tenir-dev/tenir`, and `gh run download` needs a GitHub sign-in. Carry the folder to the machine that copies. `tenir onboard --images-from tenir-images` copies from the same folder in its step `images`. Every manifest and blob is checked against its digest as it is read.
 
 ## The acceptance run
 
@@ -56,7 +58,7 @@ A release's acceptance needs every scenario run, `conflict-allocation` and `engi
   gh workflow run suite.yml --repo tenir-dev/tenir --ref <its branch> -f candidate=<run>
   ```
 
-- **The rest**, on the machine that holds the keys and the seed: `suite/acceptance.sh v<version> --candidate <run> --except cluster` runs the gate's proofs, the live contract test, and the onboarding test, `suite/onboard.sh`. The onboarding test copies the packs' images, so while they are private it waits until they can be pulled without signing in, and runs on its own then, with `--only onboarding`. The onboarding test installs the candidate with its line, from the candidate's files served on that machine, and runs `tenir onboard` until the sample task is kept. It needs the test's seed in `TENIR_ONBOARD_SEED`, and its record in `TENIR_ONBOARD_RESET`, which the test resets, as [Testing](testing.md#the-onboarding-test) says. The candidate's image goes to `TENIR_IMAGE_REPOSITORY`, a repository that the gate's runner can pull, such as a registry on that machine.
+- **The rest**, on the machine that holds the keys and the seed: `suite/acceptance.sh v<version> --candidate <run> --except cluster` runs the gate's proofs, the live contract test, and the onboarding test, `suite/onboard.sh`. The onboarding test copies the packs' images from `ghcr.io/tenir-dev`, without signing in. The onboarding test installs the candidate with its line, from the candidate's files served on that machine, and runs `tenir onboard` until the sample task is kept. It needs the test's seed in `TENIR_ONBOARD_SEED`, and its record in `TENIR_ONBOARD_RESET`, which the test resets, as [Testing](testing.md#the-onboarding-test) says. The candidate's image goes to `TENIR_IMAGE_REPOSITORY`, a repository that the gate's runner can pull, such as a registry on that machine.
 
 Without `--only` or `--except`, one machine runs every part. For a published release, the onboarding test installs from `dl.tenir.dev`.
 
@@ -82,7 +84,7 @@ DL_S3_PREFIX=test DL_S3_BUCKET=tenir-dl AWS_DEFAULT_REGION=auto AWS_ENDPOINT_URL
 TENIR_DOWNLOAD_URL=https://dl.tenir.dev/test bash dist/install.sh
 ```
 
-After the next release, `curl -fsSL https://dl.tenir.dev/install.sh | bash` installs it on a machine with no GitHub sign-in. [Testing](testing.md#the-install-line) says how the line and the copy are tested.
+Once a release is copied there, `curl -fsSL https://dl.tenir.dev/install.sh | bash` installs it on a machine with no GitHub sign-in. [Testing](testing.md#the-install-line) says how the line and the copy are tested.
 
 ## The packs' images
 
