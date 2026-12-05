@@ -3,7 +3,9 @@
 
 //! Tenir's own open pull requests that the record no longer leads to. Main
 //! can be moved back, and a workload can leave the record, while a pull
-//! request about either is open. It would wait for a person, and everything
+//! request about either is open. A workload can also come back, or leave
+//! the platform by a person's hand, while Tenir's pull request to take it
+//! off is open. Such a pull request would wait for a person, and everything
 //! else would wait behind it, so the keeper withdraws it: it says why on
 //! the pull request, then closes it. Whatever it cannot tell for certain
 //! stays open, and so does every decision that a person answered.
@@ -17,9 +19,9 @@ use tenir_record::changelog::Outcome;
 use tenir_record::values::WorkloadRef;
 use tenir_record::{RecordPath, Snapshot};
 
-use crate::branch;
 use crate::execute::{Checker, of_a_component};
 use crate::{Error, Keeper, RecordSource};
+use crate::{branch, materialise};
 
 /// How many characters of a commit a branch's name holds.
 const SHORT: usize = 12;
@@ -56,6 +58,13 @@ fn named_workload(rest: &str) -> Option<WorkloadRef> {
         _ => return None,
     };
     WorkloadRef::parse(named).ok()
+}
+
+/// The workload that the branch of a change that takes one off the
+/// platform names. The record does not hold such a workload, or does not
+/// accept it, so the branch is read apart from [`named_workload`].
+fn unplaced_workload(rest: &str) -> Option<WorkloadRef> {
+    WorkloadRef::parse(rest.strip_prefix("unplace/")?).ok()
 }
 
 /// Whether `rest`, a branch under `repair/`, is named after a workload that
@@ -139,6 +148,8 @@ where
             Some(format!(
                 "It is about {gone}, which the record no longer holds."
             ))
+        } else if let Some(why) = self.nothing_to_take_off(record, reads, rest) {
+            Some(why)
         } else if self.on_main(change, head).await? == Some(false) {
             Some(
                 "It was made on a commit that main no longer holds: merging it would bring that history back. Tenir opens it again, on main as it is, if the record still leads to it."
@@ -241,6 +252,35 @@ where
         }
         let names: Vec<String> = about.iter().map(ToString::to_string).collect();
         Ok(Some(names.join(" and ")))
+    }
+
+    /// Why a change that takes a workload off the platform, by the name of
+    /// its branch, `rest`, has nothing left to do: the record accepts the
+    /// workload again, or main no longer places it. Each is read as the
+    /// keeper reads what to take off, so a workload that is still to come
+    /// off keeps its change, and one withdrawn is opened again, on main as
+    /// it is, once the workload is to come off again.
+    fn nothing_to_take_off(&self, record: &Snapshot, reads: bool, rest: &str) -> Option<String> {
+        let workload = unplaced_workload(rest).filter(|_| reads)?;
+        if record
+            .workloads
+            .get(&workload)
+            .is_some_and(materialise::accepts)
+        {
+            return Some(format!(
+                "It takes {workload} off the platform, and the record accepts {workload} again."
+            ));
+        }
+        let placed = record
+            .platforms
+            .get(&self.cluster)
+            .is_some_and(|platform| platform.workloads.iter().any(|p| p.workload == workload));
+        (!placed).then(|| {
+            format!(
+                "It takes {workload} off the platform, and main no longer places {workload} on {}.",
+                self.cluster
+            )
+        })
     }
 
     /// Whether a person answered a decision that `change` brings. One whose

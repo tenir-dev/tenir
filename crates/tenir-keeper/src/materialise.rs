@@ -13,12 +13,21 @@ use crate::branch::Branch;
 use tenir_githost::{GitHost, NewChange};
 use tenir_record::charter::WorkloadType;
 use tenir_record::platform::{Placed, Platform};
+use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::{ImageRef, WorkloadRef};
 use tenir_record::workload::{Completeness, Workload};
 use tenir_record::{Name, Snapshot};
 
 use crate::trial::{Trials, Wrap};
 use crate::{Error, Status, execute};
+
+/// Whether the record accepts the workload of `dir` on the platform: a task
+/// that is more than declared. A placed workload that the record does not
+/// accept comes off, in a change of its own.
+pub fn accepts(dir: &WorkloadDir) -> bool {
+    dir.workload.workload_type == WorkloadType::Task
+        && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+}
 
 /// Whether the placed entry is the accepted file.
 pub fn placed_as_accepted(placed: &Placed, accepted: &Workload) -> bool {
@@ -109,10 +118,7 @@ pub async fn materialise<H: GitHost + Sync>(
     let accepted: Vec<(&WorkloadRef, &Workload)> = record
         .workloads
         .iter()
-        .filter(|(_, dir)| {
-            dir.workload.workload_type == WorkloadType::Task
-                && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
-        })
+        .filter(|(_, dir)| accepts(dir))
         .map(|(w, dir)| (w, &dir.workload))
         .collect();
     let mut failed = None;
