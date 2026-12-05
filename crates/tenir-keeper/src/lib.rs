@@ -1917,6 +1917,21 @@ where
             .filter(|c| c.change.branch.starts_with(&self.branch_prefix))
             .cloned()
             .collect();
+        let placements: Vec<state::Placement> = record
+            .workloads
+            .iter()
+            .filter_map(|(workload, dir)| {
+                let branch = materialise::branch(&self.branch_prefix, workload, &dir.workload);
+                changes
+                    .iter()
+                    .find(|c| c.change.branch == branch)
+                    .map(|c| state::Placement {
+                        workload: workload.clone(),
+                        change: c.change.number,
+                        closed: false,
+                    })
+            })
+            .collect();
         let mut open = Vec::new();
         for status in changes {
             let Some(workload) = status
@@ -2004,6 +2019,8 @@ where
             }
         }
         let matters = self.matters(record, &runs, &waiting).await;
+        let mut workloads = state::workload_views(record, &self.cluster, &open, &runs);
+        state::name_placements(&mut workloads, record, &self.cluster, &placements);
         let views = state::Views {
             matters,
             slack: record
@@ -2014,7 +2031,7 @@ where
                 .charters
                 .get(&self.cluster)
                 .and_then(|c| c.console.clone()),
-            workloads: state::workload_views(record, &self.cluster, &open, &runs),
+            workloads,
             components: state::component_views(record, &self.cluster),
             moves: moves.into_iter().map(|(_, _, line)| line).collect(),
             decisions: decisions::list(record, &self.cluster, &waiting),
@@ -2276,6 +2293,7 @@ where
                     }
                     None => None,
                 };
+                self.name_closed_placements(&record);
                 // Proofs go on while an image is being wrapped or cannot be.
                 if let Some(status) = &placing
                     && !matches!(status, Status::Materialising { .. })
@@ -2560,6 +2578,7 @@ where
                 &format!("changelog/{}/{id}.yaml", self.cluster),
                 number,
             ),
+            workload: None,
         };
         self.closed.say(line.clone());
         line
@@ -2626,6 +2645,31 @@ where
             *read = Some(open.clone());
         }
         Ok(open)
+    }
+
+    /// Names, on each workload whose placement a person closed, that pull
+    /// request: the workload waits on them, as the closed list says.
+    fn name_closed_placements(&self, record: &Snapshot) {
+        let placements: Vec<state::Placement> = self
+            .closed
+            .lines()
+            .into_iter()
+            .filter_map(|line| {
+                Some(state::Placement {
+                    workload: line.workload?,
+                    change: line.number?,
+                    closed: true,
+                })
+            })
+            .collect();
+        if placements.is_empty() {
+            return;
+        }
+        if let Ok(mut views) = self.views.lock()
+            && let Some(views) = views.as_mut()
+        {
+            state::name_placements(&mut views.workloads, record, &self.cluster, &placements);
+        }
     }
 
     fn forget_open(&self) {

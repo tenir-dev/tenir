@@ -134,6 +134,9 @@ pub struct ClosedLine {
     pub title: String,
     /// What a person does to let Tenir go on.
     pub way_back: String,
+    /// The workload it places, for a workload's placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<tenir_record::values::WorkloadRef>,
 }
 
 /// The closed changes a tick came across, for the status.
@@ -151,11 +154,12 @@ impl Closed {
         self.0.lock().map(|l| l.clone()).unwrap_or_default()
     }
 
-    fn add(&self, number: u64, title: &str) {
+    fn add(&self, number: u64, title: &str, workload: Option<&tenir_record::values::WorkloadRef>) {
         self.say(ClosedLine {
             number: Some(number),
             title: title.to_owned(),
             way_back: way_back(number),
+            workload: workload.cloned(),
         });
     }
 
@@ -171,7 +175,22 @@ impl Closed {
     pub async fn branch<H: GitHost + Sync>(&self, host: &H, name: &str) -> Result<Branch, Error> {
         let found = branch(host, name).await?;
         if let Branch::Closed(closed) = &found {
-            self.add(closed.change.number, &closed.title);
+            self.add(closed.change.number, &closed.title, None);
+        }
+        Ok(found)
+    }
+
+    /// The same for the branch of `workload`'s placement: a closed one's
+    /// line names the workload, so that its state can say who it waits on.
+    pub async fn placement<H: GitHost + Sync>(
+        &self,
+        host: &H,
+        name: &str,
+        workload: &tenir_record::values::WorkloadRef,
+    ) -> Result<Branch, Error> {
+        let found = branch(host, name).await?;
+        if let Branch::Closed(closed) = &found {
+            self.add(closed.change.number, &closed.title, Some(workload));
         }
         Ok(found)
     }
