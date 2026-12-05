@@ -12,6 +12,9 @@ images:
   runnerLayer: ghcr.io/tenir-dev/tenir-packs/ax-runner-layer:28c414720e32@sha256:7c1a1c0f94a92c130e7ea37af9f4c9f4e5e6be4b569f2e512d9255af02a5c2ec
   cli: ghcr.io/tenir-dev/tenir-packs/ax-cli:28c414720e32@sha256:b089961479d27641466b7d40f13326dc8c5b68d8cc521677f0d30e4882e4370b
   postgres: postgres:17-alpine@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7
+  # What the backup step runs: pg_dump inside the database's pod, and the copy
+  # of the dump onto its own volume. The same image as Agent Substrate's.
+  kubectl: registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf
 requires:
   - id: default-storage-class
     source: "AX 28c414720e32, docs/installation.md, Prerequisites: a default StorageClass for PostgreSQL's 10 GiB ReadWriteOnce volume"
@@ -47,10 +50,11 @@ parameters:
   - name: tenirImage
     from: keeper.image
     change: { class: platform-upgrade, undo: revert }
-# AX's own store holds nothing Tenir cannot make again from the record.
+# A new commit may migrate AX's schema, or move PostgreSQL to a new major
+# version, which a revert cannot take back: a restore of the backup does.
 moves:
   patch: { class: platform-patch, undo: revert }
-  other: { class: platform-upgrade, undo: revert }
+  other: { class: platform-upgrade, undo: restore }
 steps:
   install:
     - id: database
@@ -63,50 +67,60 @@ steps:
       undo: revert
       renders: [rbac.yaml, server.yaml, network-policy.yaml]
       checks: [server, healthz, canary-task]
-  # Everything AX stores for Tenir can be made again from the record, so
-  # each step is undone by a revert. The schedules stay paused from the
-  # first step until the workloads switch to their new templates. The
-  # database moves once no run is running, before the server that uses it.
+  # The schedules stay paused from the first step until the workloads switch
+  # to their new templates. Once no run is running, the database is backed
+  # up, then moves, before the server that uses it. The new server, or a new
+  # PostgreSQL, may change what the database holds, so from the backup on a
+  # restore undoes each step.
   upgrade:
     - id: pause
       class: platform-upgrade
       undo: revert
       action: pause-runs
+    - id: backup-database
+      class: platform-upgrade
+      undo: restore
+      action: backup-database
+      renders: [upgrade-backup.yaml]
+      checks: [backup-done]
     - id: database
       class: platform-upgrade
-      undo: revert
+      undo: restore
       renders: [postgres.yaml]
       checks: [password, database]
     - id: server
       class: platform-upgrade
-      undo: revert
+      undo: restore
       renders: [rbac.yaml, server.yaml, network-policy.yaml]
       checks: [server, healthz, canary-task]
     - id: wrap
       class: platform-upgrade
-      undo: revert
+      undo: restore
       action: wrap-images
     - id: objects
       class: platform-upgrade
-      undo: revert
+      undo: restore
       action: apply-objects
     - id: prove
       class: platform-upgrade
-      undo: revert
+      undo: restore
       action: prove-workloads
     - id: switch
       class: platform-upgrade
-      undo: revert
+      undo: restore
       action: switch-templates
     - id: clean
       class: platform-upgrade
-      undo: revert
+      undo: restore
       action: remove-old
   remove:
     - id: remove
       class: platform-remove
       undo: none
 checks:
+  - id: backup-done
+    check:
+      jobComplete: { namespace: "{{ params.namespace }}", name: ax-upgrade-backup }
   - id: password
     check:
       jobComplete: { namespace: "{{ params.namespace }}", name: ax-postgres-password }

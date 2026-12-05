@@ -175,23 +175,27 @@ fn an_older_ax_is_an_upgrade() {
     );
     assert_eq!(again.components.len(), 1);
     assert_eq!(again.components[0].phase, Phase::Upgrade);
-    // The upgrade's order, each step a platform upgrade that a revert undoes.
+    // The upgrade's order, each step a platform upgrade. The runs end, then
+    // the database is backed up before the database or the server moves,
+    // and from the backup on a restore undoes each step.
     let planned: Vec<(String, ChangeClass, UndoKind)> = again.components[0]
         .steps
         .iter()
         .map(|s| (s.id.clone(), s.class, s.undo))
         .collect();
     let expected: Vec<(String, ChangeClass, UndoKind)> = [
-        "pause", "database", "server", "wrap", "objects", "prove", "switch", "clean",
+        ("pause", UndoKind::Revert),
+        ("backup-database", UndoKind::Restore),
+        ("database", UndoKind::Restore),
+        ("server", UndoKind::Restore),
+        ("wrap", UndoKind::Restore),
+        ("objects", UndoKind::Restore),
+        ("prove", UndoKind::Restore),
+        ("switch", UndoKind::Restore),
+        ("clean", UndoKind::Restore),
     ]
     .iter()
-    .map(|id| {
-        (
-            id.to_string(),
-            ChangeClass::PlatformUpgrade,
-            UndoKind::Revert,
-        )
-    })
+    .map(|(id, undo)| (id.to_string(), ChangeClass::PlatformUpgrade, *undo))
     .collect();
     assert_eq!(planned, expected);
 }

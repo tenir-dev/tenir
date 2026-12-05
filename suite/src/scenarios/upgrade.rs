@@ -5,7 +5,7 @@
 //! AX is at an older commit, keeps the two sample workloads. Then the new
 //! release, whose AX pack moves to a newer commit, becomes available, and
 //! the keeper upgrades AX: it pauses the schedules and waits for running
-//! runs, moves the server, wraps both images again with the new runner,
+//! runs, backs the database up, moves the database and the server, wraps both images again with the new runner,
 //! applies AX's objects again, proves both workloads, switches them and
 //! removes what is old. The cluster ends on the new commit with both kept,
 //! and the changelog entry holds every step with its evidence, for ops to
@@ -23,7 +23,15 @@ use crate::cluster::Cluster;
 /// The release that the platform is built with.
 const PREVIOUS: &str = "v0.3.0";
 const STEPS: &[&str] = &[
-    "pause", "database", "server", "wrap", "objects", "prove", "switch", "clean",
+    "pause",
+    "backup-database",
+    "database",
+    "server",
+    "wrap",
+    "objects",
+    "prove",
+    "switch",
+    "clean",
 ];
 
 pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
@@ -91,7 +99,9 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
             let moved = setup.head()?.platforms[&lab()]
                 .component("ax")
                 .and_then(|c| c.change.as_ref())
-                .is_some_and(|c| !["pause", "database", "server"].contains(&c.step.as_str()));
+                .is_some_and(|c| {
+                    !["pause", "backup-database", "database", "server"].contains(&c.step.as_str())
+                });
             if moved {
                 setup.connect_ax()?;
                 connected = true;
@@ -151,6 +161,19 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         "the upgrade is done: {:?}",
         upgrade.outcome
     );
+    let checks: Vec<&str> = upgrade
+        .steps
+        .iter()
+        .flat_map(|s| s.checks.iter().map(|c| c.name.as_str()))
+        .collect();
+    for check in ["backup-database", "backup-done"] {
+        ensure!(
+            checks.contains(&check),
+            "{check} is in the evidence: {checks:?}"
+        );
+    }
+    cluster.kubectl(&["-n", "ax-system", "get", "pvc", "ax-backup", "-o", "name"])?;
+    println!("  the database's backup stays in ax-system/ax-backup");
     println!("  the changelog entry, as ops read it:");
     for step in &upgrade.steps {
         println!("    {}: {:?}", step.id, step.result);

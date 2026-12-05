@@ -286,8 +286,8 @@ mod tests {
         );
         assert_eq!(
             index.movement("ax", "68877621f9e2", "1a2b3c4d5e6f"),
-            (ChangeClass::PlatformUpgrade, UndoKind::Revert),
-            "AX's store holds nothing the record cannot make again"
+            (ChangeClass::PlatformUpgrade, UndoKind::Restore),
+            "a new AX may migrate its schema: a restore of the backup takes it back"
         );
         assert_eq!(
             index.movement("argo-cd", "v3.2.1", "v3.2.1-rc.1"),

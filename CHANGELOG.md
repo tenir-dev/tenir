@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Changed
+
+- **AX's upgrade backs its database up before the database or the server moves.** A new step, `backup-database`, comes after `pause` and before `database` and `server`, as Agent Substrate's `backup` does before its API server: its Job, `ax-upgrade-backup`, runs `pg_dump` in AX's PostgreSQL pod and copies the dump onto the volume `ax-backup`, which stays after the move for ops to restore from or delete. The volume is as large as `databaseSize`, from the same StorageClass. The pack pins the same `kubectl` image as Agent Substrate's, so `tenir copy-images` copies nothing new. A new commit of AX may migrate its schema, or move PostgreSQL to a new major version, which a revert cannot take back, so the backup step and every step after it, and a move of AX in `platform.yaml`, are undone by `restore` now. A failed step of AX's upgrade, a failed proof among them, no longer reverts the whole upgrade: the upgrade stops at that step, with the schedules paused, and ops decide, as for Agent Substrate (#183).
+
 ## [0.8.0] - 2026-12-05
 
 **`tenir onboard` now takes a cluster, a registry and a bucket that you already have.** It makes no kind cluster, no registry and no runner, and it needs no Docker. Name the cluster with `--context`, a context of your kubeconfig, and the registry its nodes pull from with `--registry`. Agent Substrate keeps sandbox snapshots in an S3-compatible bucket, which you name with `--snapshot-endpoint` and `--snapshot-bucket`. Tenir reads these files and never asks a credential helper or the keychain:

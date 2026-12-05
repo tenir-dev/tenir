@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! AX's upgrade, as the keeper takes part in it. Its steps pause the
-//! schedules and wait for running runs, move the server, wrap every
-//! workload's image with the new runner, apply the AX objects again, run
-//! every workload's scenarios against its new image, switch the templates
-//! and remove what is old. The server, the objects, the switch and the
+//! schedules and wait for running runs, back the database up, move the
+//! database and the server, wrap every workload's image with the new
+//! runner, apply the AX objects again, run every workload's scenarios
+//! against its new image, switch the templates and remove what is old. The
+//! backup's Job, the database, the server, the objects, the switch and the
 //! removal are what the steps render. The keeper waits for the runs, wraps
-//! and proves. Everything AX stores for Tenir is created again from the
-//! record, so a revert undoes the whole upgrade.
+//! and proves. The new server or PostgreSQL may change what the database
+//! holds, so from the backup on a restore undoes each step, and ops decide.
 
 use std::collections::BTreeMap;
 
