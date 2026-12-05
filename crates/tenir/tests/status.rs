@@ -10,6 +10,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tenir_keeper::branch::ClosedLine;
 use tenir_keeper::r#loop::serve;
 use tenir_keeper::run::RunResult;
 use tenir_keeper::runs::{RunSummary, Runs, RunsError};
@@ -181,6 +182,11 @@ async fn keeper() -> String {
         report.ticks = 412;
         report.at = Some("2026-11-21T07:00:31Z".into());
     }
+    serving(shared).await
+}
+
+/// The keeper's endpoints over `shared`.
+async fn serving(shared: Shared) -> String {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -235,5 +241,96 @@ async fn the_platform_and_one_workload() {
     assert!(
         error.contains("growth/nothing is not a workload of lab"),
         "{error}"
+    );
+}
+
+/// growth/echo, accepted, while Tenir places it: its placement waits for
+/// ops, then ops close it without a merge. The keeper waits on them, and
+/// the workload's line names the pull request as the closed list does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placement_open_and_then_closed_without_a_merge() {
+    let echo = |because: &str| Views {
+        workloads: vec![WorkloadView {
+            workload: "growth/echo".into(),
+            state: WorkloadState::Unmet,
+            because: because.into(),
+            card: vec![],
+            change: None,
+            decisions: vec![],
+        }],
+        decisions: Vec::new(),
+        blocked: Vec::new(),
+        ..views()
+    };
+    let shared = Shared::new("lab");
+    let keeper = serving(shared.clone()).await;
+    let snapshot = |name: &'static str, platform: String| {
+        insta::with_settings!({ filters => vec![(r"Tenir \d+\.\d+\.\d+", "Tenir [version]")] }, {
+            insta::assert_snapshot!(name, platform);
+        });
+    };
+    // The keeper's tick, at a time of its own.
+    let tick = |status: Status, ticks: u64, at: &'static str| {
+        let shared = shared.clone();
+        async move {
+            shared.record(status).await;
+            let mut report = shared.0.write().await;
+            report.ticks = ticks;
+            report.at = Some(at.into());
+        }
+    };
+
+    tick(
+        Status::Waiting {
+            change: 79,
+            title: "Place growth/echo on lab".into(),
+            gate: tenir_githost::Gate::Pending,
+        },
+        7,
+        "2026-12-04T21:40:12Z",
+    )
+    .await;
+    shared
+        .record_views(Views {
+            decisions: vec![tenir_keeper::decisions::Item::Change {
+                change: 79,
+                title: "Place growth/echo on lab".into(),
+                waits_for: "approval from ops (avery): authority.team is ask".into(),
+                kind: "a new team".into(),
+            }],
+            ..echo("accepted: Tenir is placing it on lab in #79")
+        })
+        .await;
+    snapshot("placement_open", status(&keeper, &[]).await);
+
+    tick(
+        Status::Idle {
+            revision: "aa5236b1c9d0".into(),
+        },
+        8,
+        "2026-12-04T21:41:12Z",
+    )
+    .await;
+    shared
+        .record_closed(vec![ClosedLine {
+            number: Some(79),
+            title: "Place growth/echo on lab".into(),
+            way_back: tenir_keeper::branch::way_back(79),
+            workload: Some(WorkloadRef::parse("growth/echo").unwrap()),
+        }])
+        .await;
+    shared
+        .record_views(echo(
+            "accepted: #79, its placement on lab, was closed without a merge; to let Tenir go on, reopen it",
+        ))
+        .await;
+    snapshot("placement_closed", status(&keeper, &[]).await);
+    let one = status(&keeper, &["growth/echo"]).await;
+    assert_eq!(
+        one.lines().next(),
+        Some(
+            "growth/echo is unmet: accepted: #79, its placement on lab, was closed without a merge; to let Tenir go on, reopen it"
+        ),
+        "{one}"
     );
 }

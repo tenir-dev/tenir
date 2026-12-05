@@ -67,6 +67,17 @@ pub fn entry(
     })
 }
 
+/// The branch of the change that places `accepted`, the file of `workload`:
+/// one for each image.
+pub fn branch(branch_prefix: &str, workload: &WorkloadRef, accepted: &Workload) -> String {
+    format!(
+        "{branch_prefix}place/{}/{}-{}",
+        workload.team,
+        workload.name,
+        short(&accepted.image)
+    )
+}
+
 fn short(image: &ImageRef) -> String {
     let digest = image.digest().unwrap_or_default();
     let hex = digest.split_once(':').map_or(digest, |(_, h)| h);
@@ -121,13 +132,8 @@ pub async fn materialise<H: GitHost + Sync>(
         }) {
             continue;
         }
-        let branch = format!(
-            "{branch_prefix}place/{}/{}-{}",
-            workload.team,
-            workload.name,
-            short(&file.image)
-        );
-        match closed.branch(host, &branch).await? {
+        let branch = branch(branch_prefix, workload, file);
+        match closed.placement(host, &branch, workload).await? {
             // Declined for this image; a new image is a new change.
             Branch::Closed(_) => continue,
             // Under way: it waits for its gate.

@@ -132,6 +132,30 @@ fn last(status: &Value) -> String {
     }
 }
 
+/// The keeper's last tick when it found nothing to do but what people
+/// closed without a merge: it is not idle, it waits on them.
+fn waiting_on_a_person(
+    status: &Value,
+    closed: &[tenir_keeper::branch::ClosedLine],
+) -> Option<String> {
+    if status["status"].as_str() != Some("idle") {
+        return None;
+    }
+    let at = short(status["revision"].as_str().unwrap_or(""));
+    match closed {
+        [] => None,
+        [one] => Some(format!(
+            "waiting on a person at {at}: {} was closed without a merge",
+            one.number
+                .map_or_else(|| "a pull request".to_owned(), |n| format!("#{n}"))
+        )),
+        several => Some(format!(
+            "waiting on people at {at}: {} pull requests were closed without a merge",
+            several.len()
+        )),
+    }
+}
+
 fn short(revision: &str) -> String {
     revision[..revision.len().min(7)].to_owned()
 }
@@ -167,6 +191,8 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
         serde_json::from_value(report["components"].clone()).unwrap_or_default();
     let workloads: Vec<WorkloadView> =
         serde_json::from_value(report["workloads"].clone()).unwrap_or_default();
+    let closed: Vec<tenir_keeper::branch::ClosedLine> =
+        serde_json::from_value(report["closed"].clone()).unwrap_or_default();
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -175,7 +201,7 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
             .as_str()
             .context("the keeper's report has no cluster")?,
         report["version"].as_str().unwrap_or("?"),
-        last(&report["last"]),
+        waiting_on_a_person(&report["last"], &closed).unwrap_or_else(|| last(&report["last"])),
         report["ticks"].as_u64().unwrap_or_default(),
         report["at"].as_str().unwrap_or("-"),
     );
@@ -249,8 +275,6 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
         }
         out.push('\n');
     }
-    let closed: Vec<tenir_keeper::branch::ClosedLine> =
-        serde_json::from_value(report["closed"].clone()).unwrap_or_default();
     if !closed.is_empty() {
         out.push_str("Closed without a merge\n");
         for line in &closed {
@@ -479,6 +503,65 @@ mod tests {
             !platform(&super::tests::report(None))
                 .unwrap()
                 .contains("Closed without")
+        );
+    }
+
+    /// A keeper with nothing to do but what people closed without a merge
+    /// waits on them: its line says so, and the list below says how to let
+    /// Tenir go on. Any other last tick reads as before.
+    #[test]
+    fn an_idle_keeper_with_a_closed_pull_request_waits_on_a_person() {
+        let first = |closed: Value, last: Option<Value>| {
+            let mut report = report(None);
+            report["closed"] = closed;
+            if let Some(last) = last {
+                report["last"] = last;
+            }
+            let out = platform(&report).unwrap();
+            out.lines().next().unwrap().to_owned()
+        };
+        let line = |number: Option<u64>, title: &str| json!({ "number": number, "title": title, "wayBack": "To let Tenir go on, reopen it." });
+        let tail = "; 3 ticks, the last at 2026-11-30T10:30:00Z";
+        assert_eq!(
+            first(json!([]), None),
+            format!("lab: Tenir 0.6.2, idle at aba5d6d{tail}")
+        );
+        assert_eq!(
+            first(json!([line(Some(79), "Place iota/echo on lab")]), None),
+            format!(
+                "lab: Tenir 0.6.2, waiting on a person at aba5d6d: #79 was closed without a merge{tail}"
+            )
+        );
+        assert_eq!(
+            first(json!([line(None, "ax v1: the server step")]), None),
+            format!(
+                "lab: Tenir 0.6.2, waiting on a person at aba5d6d: a pull request was closed without a merge{tail}"
+            )
+        );
+        assert_eq!(
+            first(
+                json!([
+                    line(Some(79), "Place iota/echo on lab"),
+                    line(Some(80), "Place iota/notes on lab"),
+                ]),
+                None
+            ),
+            format!(
+                "lab: Tenir 0.6.2, waiting on people at aba5d6d: 2 pull requests were closed without a merge{tail}"
+            )
+        );
+        let waiting = serde_json::to_value(tenir_keeper::Status::Waiting {
+            change: 81,
+            title: "Place iota/notes on lab".into(),
+            gate: tenir_githost::Gate::Pending,
+        })
+        .unwrap();
+        assert_eq!(
+            first(
+                json!([line(Some(79), "Place iota/echo on lab")]),
+                Some(waiting)
+            ),
+            format!("lab: Tenir 0.6.2, waiting on #81, Place iota/notes on lab{tail}")
         );
     }
 
