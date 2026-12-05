@@ -190,6 +190,18 @@ func TestTenirBaseReadsTheSnapshotStore(t *testing.T) {
 	}
 }
 
+// The base holds no object of GKE's managed Prometheus, whose kinds other
+// clusters do not define: ate-setup's apply of one fails the whole install.
+func TestTenirBaseAppliesOnAnyCluster(t *testing.T) {
+	dir := manifests(t)
+	tenirManifests(t, dir, nil)
+	for _, o := range render(t, dir, "base") {
+		if version, _ := o["apiVersion"].(string); strings.HasPrefix(version, "monitoring.googleapis.com/") {
+			t.Errorf("the base holds %v %v, which only GKE defines", o["kind"], get(o, "metadata", "name"))
+		}
+	}
+}
+
 func TestTenirBaseWithSettings(t *testing.T) {
 	dir := manifests(t)
 	tenirManifests(t, dir, map[string]string{
