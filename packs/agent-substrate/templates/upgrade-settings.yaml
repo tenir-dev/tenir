@@ -14,6 +14,10 @@ atenet:
 ateapi:
   authz:
     bootstrapOwners: system:serviceaccount:tenir-install:agent-substrate-installer
+{%- if params.databaseStorageClass %}
+  postgres:
+    storageClass: {{ params.databaseStorageClass | tojson }}
+{%- endif %}
 ingressAllowedSPIFFEIDs: {{ params.routerIdentities }}
 {%- if params.snapshotBucket %}
 storage:
@@ -41,6 +45,11 @@ data:
   AWS_S3_USE_PATH_STYLE: "true"
 {% endif -%}
 {%- endset -%}
+{#- The size of the bundled PostgreSQL's volume, which tenir-manifests writes
+    into its volume claim. Upstream's manifests claim 500Gi already, so that
+    size is not written: a platform installed before the parameter keeps its
+    settings, and so its Job, byte for byte. #}
+{%- set size = params.databaseVolumeSize if params.databaseVolumeSize != "500Gi" else "" -%}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -56,4 +65,7 @@ data:
 {%- endif %}
 {%- if params.imageCredentialProviderBinDir %}
   image-credential-provider-bin-dir: {{ params.imageCredentialProviderBinDir | tojson }}
+{%- endif %}
+{%- if size %}
+  database-volume-size: {{ size | tojson }}
 {%- endif %}

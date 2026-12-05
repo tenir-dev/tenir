@@ -19,6 +19,7 @@ use kube::api::ListParams;
 use serde::Serialize;
 use tenir_cluster::Reader;
 use tenir_oci::registry::CredentialSource;
+use tenir_record::charter::DatabaseVolume;
 
 use super::finding::{Choice, Finding, Probe};
 use crate::cmd::bucket::{Bucket, Cluster};
@@ -41,6 +42,8 @@ pub struct Inputs<'a> {
     pub registry_auth: Option<&'a Path>,
     /// The bucket for snapshots, which preflight asks with its keys.
     pub bucket: Option<&'a Bucket>,
+    /// The volume of Agent Substrate's database, which preflight judges.
+    pub database_volume: Option<&'a DatabaseVolume>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -79,6 +82,7 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
             credentials,
             inputs.bucket,
             Cluster::Skip("the step preflight asks it from the cluster".to_owned()),
+            inputs.database_volume,
         )
         .await;
         findings.push(preflight_finding(&context, &judged));
@@ -239,6 +243,7 @@ pub async fn read_preflight(
     credentials: CredentialSource,
     bucket: Option<&Bucket>,
     cluster: Cluster<'_>,
+    volume: Option<&DatabaseVolume>,
 ) -> Result<Judged, String> {
     let limit = match (&cluster, bucket) {
         (Cluster::Ask(_), Some(_)) => PREFLIGHT_LIMIT + FROM_CLUSTER_LIMIT,
@@ -264,7 +269,7 @@ pub async fn read_preflight(
         )
         .await
         .map_err(|e| format!("{e:#}"))?;
-        preflight::judge(observed).map_err(|e| format!("{e:#}"))
+        preflight::judge(observed, volume).map_err(|e| format!("{e:#}"))
     };
     match tokio::time::timeout(limit, read).await {
         Ok(judged) => judged,
@@ -325,6 +330,7 @@ mod tests {
             registry: None,
             registry_auth: None,
             bucket: None,
+            database_volume: None,
         }
     }
 

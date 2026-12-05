@@ -42,7 +42,7 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use serde::Serialize;
 use tenir_packs::mirror;
-use tenir_record::charter::ImageCredentialProvider;
+use tenir_record::charter::{DatabaseVolume, ImageCredentialProvider};
 use tenir_record::name::Name;
 use tenir_record::values::{ImageRef, Login, RegistryPath};
 
@@ -187,6 +187,18 @@ pub struct Options {
         requires = "image_credential_provider_config"
     )]
     pub image_credential_provider_bin_dir: Option<String>,
+    /// The size of Agent Substrate's database volume, such as 100Gi: a
+    /// cloud's disk quota must allow it. Preflight tells it, and the charter
+    /// names it in `databaseVolume`. Default: the one chosen before, or
+    /// 500Gi.
+    #[arg(long, global = true, value_name = "SIZE")]
+    pub database_volume_size: Option<String>,
+    /// The StorageClass that Agent Substrate's database volume is made
+    /// from: preflight checks that the cluster has it, and the charter names
+    /// it in `databaseVolume`. Default: the one chosen before, or the
+    /// cluster's default.
+    #[arg(long, global = true, value_name = "CLASS")]
+    pub database_storage_class: Option<String>,
     /// The repository Tenir's own image is pulled from, under this
     /// release's tag: the step `gate` names it to the gate's workflow, and
     /// the step `images` copies Tenir's image from it. Another one serves a
@@ -315,6 +327,8 @@ struct Resolved {
     snapshot: Option<Bucket>,
     /// The nodes' image credential provider: given, or kept.
     image_credential_provider: Option<ImageCredentialProvider>,
+    /// The volume of Agent Substrate's database: given, or kept.
+    database_volume: Option<DatabaseVolume>,
     /// Where Tenir's own image comes from: given, kept, or tenir-dev's.
     image_repository: String,
     /// The image layouts given for this run.
@@ -368,6 +382,25 @@ fn given_provider(options: &Options) -> anyhow::Result<Option<ImageCredentialPro
         options.image_credential_provider_config.as_deref(),
         options.image_credential_provider_bin_dir.as_deref(),
     )
+}
+
+/// The volume of Agent Substrate's database that the flags name, each
+/// flag not given as it was `kept`.
+fn given_volume(
+    options: &Options,
+    kept: Option<&DatabaseVolume>,
+) -> anyhow::Result<Option<DatabaseVolume>> {
+    let given = super::init::database_volume(
+        options.database_volume_size.as_deref(),
+        options.database_storage_class.as_deref(),
+    )?;
+    Ok(match (given, kept) {
+        (Some(given), Some(kept)) => Some(DatabaseVolume {
+            size: given.size.or_else(|| kept.size.clone()),
+            storage_class: given.storage_class.or_else(|| kept.storage_class.clone()),
+        }),
+        (given, _) => given,
+    })
 }
 
 /// The region of a bucket named without one, as the charter's default.
@@ -456,6 +489,8 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
     };
     let snapshot = given_bucket(options).or(kept.snapshot);
     let image_credential_provider = given_provider(options)?.or(kept.image_credential_provider);
+    let database_volume =
+        given_volume(options, kept.database_volume.as_ref())?.or(kept.database_volume);
     // A keys file that cannot be used is refused before any step, by its
     // path and line alone.
     if let Some(bucket) = &snapshot {
@@ -510,6 +545,7 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
         registry_auth,
         snapshot,
         image_credential_provider,
+        database_volume,
         image_repository: given_repository
             .map(str::to_owned)
             .or(kept.image_repository)
@@ -660,6 +696,19 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
         }
         state.undo(StepId::Preflight);
     }
+    // The charter names the database volume from the step record on. Until
+    // then preflight judges another one again.
+    if let Some(given) = given_volume(options, state.chosen.database_volume.as_ref())?
+        && state.chosen.database_volume.as_ref() != Some(&given)
+    {
+        if state.is_done(StepId::Record) {
+            bail!(
+                "--database-volume-size, --database-storage-class: the record's charter of {} is written already, and Agent Substrate makes its database's volume once: name it in the charter's databaseVolume, in a pull request, before the platform's first build",
+                state.cluster
+            );
+        }
+        state.undo(StepId::Preflight);
+    }
     // Other credentials' files, or a pull secret asked for, are given again
     // to the record's gate and to the cluster.
     let whole = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone());
@@ -729,6 +778,7 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         registry: resolved.registry.as_deref(),
         registry_auth: resolved.registry_auth.reader(),
         bucket: resolved.snapshot.as_ref(),
+        database_volume: resolved.database_volume.as_ref(),
     };
     let registry = registry::Inputs {
         named: resolved.registry.as_deref(),
@@ -787,6 +837,7 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
         registry_auth: resolved.registry_auth.clone(),
         snapshot: resolved.snapshot.clone(),
         image_credential_provider: resolved.image_credential_provider.clone(),
+        database_volume: resolved.database_volume.clone(),
         image_repository: resolved.image_repository.clone(),
         images_from: resolved.images_from.clone(),
         registry_endpoint: resolved.registry_endpoint.clone(),

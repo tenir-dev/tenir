@@ -3,11 +3,14 @@
 
 //! The packs this release carries, rendered: golden tests of their steps.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tenir_packs::Index;
+use tenir_packs::model::Claim;
 use tenir_packs::render::{ArgoCd, Generated, render};
+use tenir_record::platform::Parameter;
 use tenir_record::{Name, RecordPath, Snapshot};
 use tenir_substrate::Settings;
 
@@ -182,6 +185,86 @@ fn only_the_jobs_that_are_safe_to_run_again_are_tried_again() {
         assert!(text.contains("  backoffLimit: 0\n"), "{name}");
         assert!(!text.contains("activeDeadlineSeconds"), "{name}");
     }
+}
+
+/// The default volume of Agent Substrate's database renders as it did
+/// before the parameters: a platform installed then keeps its settings and
+/// its Job byte for byte, since a changed Job runs again. The same holds
+/// when `platform.yaml` names the defaults.
+#[test]
+fn the_default_database_volume_renders_as_before() {
+    let before = rendered("agent-substrate/without-a-bucket");
+    let named = rendered("agent-substrate/database-volume-as-before");
+    assert_eq!(named.files, before.files);
+    let install = objects(&before, "platform/lab/system/agent-substrate/install.yaml");
+    assert!(install[0]["data"].get("database-volume-size").is_none());
+    let (settings, _) = settings(&before);
+    assert_eq!(settings.get("ateapi.postgres.storageClass"), None);
+}
+
+/// Another size goes to the installer's settings, for Tenir's installer
+/// image to write into the database's volume claim
+/// (`packs/agent-substrate/installer/tenir-manifests`, tested by
+/// `tenir_render_test.go` when the image is built), and the StorageClass
+/// to the installer's own setting. Both change the Job, through the
+/// settings' digest.
+#[test]
+fn a_database_volume_reaches_the_installer_s_settings() {
+    let tree = rendered("agent-substrate/database-volume");
+    let install = objects(&tree, "platform/lab/system/agent-substrate/install.yaml");
+    assert_eq!(install[0]["data"]["database-volume-size"], "100Gi");
+    let (document, hash) = settings(&tree);
+    assert_eq!(
+        document.get("ateapi.postgres.storageClass").as_deref(),
+        Some("standard-rwo")
+    );
+    assert_eq!(
+        document.get("ateapi.authz.bootstrapOwners").as_deref(),
+        Some("system:serviceaccount:tenir-install:agent-substrate-installer"),
+        "the rest of ateapi stays"
+    );
+    assert!(document.problems().is_empty(), "{:?}", document.problems());
+    let (_, before) = settings(&rendered("agent-substrate/without-a-bucket"));
+    assert_ne!(hash, before, "the Job runs again with the new settings");
+
+    // The size alone: the settings' document stays, and the digest moves.
+    let size_alone = rendered_with("agent-substrate/without-a-bucket", |parameters| {
+        parameters.insert("databaseVolumeSize".into(), Parameter::Text("50Gi".into()));
+    });
+    let install = objects(
+        &size_alone,
+        "platform/lab/system/agent-substrate/install.yaml",
+    );
+    assert_eq!(install[0]["data"]["database-volume-size"], "50Gi");
+    let (document, hash) = settings(&size_alone);
+    assert_eq!(
+        document,
+        settings(&rendered("agent-substrate/without-a-bucket")).0
+    );
+    assert_ne!(hash, before);
+}
+
+/// The tree under `system/` of `case`, with Agent Substrate's parameters
+/// changed by `change`.
+fn rendered_with(case: &str, change: impl Fn(&mut BTreeMap<String, Parameter>)) -> Generated {
+    let (mut record, errors) = Snapshot::from_dir(&fixtures().join(case)).expect("readable");
+    assert!(errors.is_empty(), "{case}: {errors:#?}");
+    let lab = Name::new("lab").unwrap();
+    let component = record
+        .platforms
+        .get_mut(&lab)
+        .unwrap()
+        .components
+        .iter_mut()
+        .find(|c| c.name.as_str() == "agent-substrate")
+        .unwrap();
+    change(&mut component.parameters);
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let mut tree =
+        render(&record, &lab, &packs, &ArgoCd).unwrap_or_else(|e| panic!("{case}: {e:#?}"));
+    tree.files
+        .retain(|path, _| !matches!(path, RecordPath::Rebuild { .. }));
+    tree
 }
 
 #[test]
@@ -1560,21 +1643,43 @@ fn without_agent_substrate_tenir_comes_first() {
     assert_eq!(retry(&undone), Some(serde_json::json!({ "limit": 0 })));
 }
 
-/// The sizes that preflight tells come from the packs' data, not from code.
+/// The sizes that preflight tells come from the packs' data, not from code:
+/// Agent Substrate's from its parameters, 500Gi from the default class
+/// unless the charter's database volume says otherwise.
 #[test]
 fn the_packs_name_the_volumes_they_claim_from_the_default_storage_class() {
     let packs = Index::builtin().expect("the packs in packs/ load");
-    let claimed = |pack: &str| -> Option<String> {
-        packs
-            .packs()
-            .find(|p| p.name.as_str() == pack)?
+    let claimed = |pack: &str, values: &[(&str, &str)]| -> Option<Claim> {
+        let pack = packs.packs().find(|p| p.name.as_str() == pack)?;
+        let claims = pack
             .requires
             .iter()
             .find(|r| r.id.as_str() == "default-storage-class")?
             .claims
-            .as_ref()
-            .map(|size| size.as_str().to_owned())
+            .as_ref()?;
+        Some(claims.claim(pack, |name| {
+            values
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| (*v).to_owned())
+        }))
     };
-    assert_eq!(claimed("agent-substrate").as_deref(), Some("500Gi"));
-    assert_eq!(claimed("ax").as_deref(), Some("10Gi"));
+    let claim = |size: &str, storage_class: Option<&str>| {
+        Some(Claim {
+            size: size.to_owned(),
+            storage_class: storage_class.map(str::to_owned),
+        })
+    };
+    assert_eq!(claimed("agent-substrate", &[]), claim("500Gi", None));
+    assert_eq!(
+        claimed(
+            "agent-substrate",
+            &[
+                ("databaseVolumeSize", "100Gi"),
+                ("databaseStorageClass", "standard-rwo")
+            ]
+        ),
+        claim("100Gi", Some("standard-rwo"))
+    );
+    assert_eq!(claimed("ax", &[]), claim("10Gi", None));
 }

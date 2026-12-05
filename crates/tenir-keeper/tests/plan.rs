@@ -563,6 +563,87 @@ fn the_charter_s_image_credential_provider_fills_agent_substrate_s_parameters() 
     );
 }
 
+/// The charter's database volume fills Agent Substrate's parameters on a
+/// new install. The installer makes the volume once, so an upgrade keeps it
+/// as the platform was installed, whatever the charter says now.
+#[test]
+fn the_charter_s_database_volume_fills_a_new_install_and_an_upgrade_keeps_it() {
+    let packs = Index::builtin().unwrap();
+    let substrate = |record: &Snapshot| {
+        plan(record, &lab(), &packs, &inputs(true))
+            .components
+            .into_iter()
+            .find(|c| c.component.name.as_str() == "agent-substrate")
+            .unwrap()
+            .component
+            .parameters
+    };
+    let text = |s: &str| Parameter::Text(s.into());
+    let with_volume = |mut record: Snapshot, volume: &str| {
+        record.charters.get_mut(&lab()).unwrap().database_volume =
+            Some(serde_saphyr::from_str(volume).unwrap());
+        record
+    };
+
+    let without = substrate(&with_platform(record(), Vec::new()));
+    assert!(
+        !without.contains_key("databaseVolumeSize")
+            && !without.contains_key("databaseStorageClass"),
+        "the pack's defaults without the charter's entry: {without:?}"
+    );
+    let new = substrate(&with_volume(
+        with_platform(record(), Vec::new()),
+        "{ size: 100Gi, storageClass: standard-rwo }",
+    ));
+    assert_eq!(new["databaseVolumeSize"], text("100Gi"));
+    assert_eq!(new["databaseStorageClass"], text("standard-rwo"));
+    let size_alone = substrate(&with_volume(
+        with_platform(record(), Vec::new()),
+        "{ size: 100Gi }",
+    ));
+    assert!(!size_alone.contains_key("databaseStorageClass"));
+
+    // Installed with 100Gi; the charter now asks for 200Gi of another class.
+    let built = |parameters: &[(&str, &str)]| {
+        let full = plan(
+            &with_platform(record(), Vec::new()),
+            &lab(),
+            &packs,
+            &inputs(true),
+        );
+        let mut built: Vec<_> = full
+            .components
+            .iter()
+            .map(|c| c.component.clone())
+            .collect();
+        let substrate = built
+            .iter_mut()
+            .find(|c| c.name.as_str() == "agent-substrate")
+            .unwrap();
+        substrate.version = "v0.9.3".into();
+        for (name, value) in parameters {
+            substrate.parameters.insert((*name).into(), text(value));
+        }
+        built
+    };
+    let changed = "{ size: 200Gi, storageClass: premium-rwo }";
+    let upgrade = substrate(&with_volume(
+        with_platform(record(), built(&[("databaseVolumeSize", "100Gi")])),
+        changed,
+    ));
+    assert_eq!(upgrade["databaseVolumeSize"], text("100Gi"));
+    assert!(
+        !upgrade.contains_key("databaseStorageClass"),
+        "installed from the default class: {upgrade:?}"
+    );
+    // A platform installed before the charter named a volume keeps 500Gi.
+    let older = substrate(&with_volume(with_platform(record(), built(&[])), changed));
+    assert!(
+        !older.contains_key("databaseVolumeSize") && !older.contains_key("databaseStorageClass"),
+        "{older:?}"
+    );
+}
+
 #[test]
 fn an_upgrade_keeps_what_ops_set_and_nothing_fills() {
     let packs = Index::builtin().unwrap();

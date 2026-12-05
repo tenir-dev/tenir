@@ -39,7 +39,7 @@ spec:
         env:
         - name: ATE_API_ENDPOINT
           value: api.ate-system.svc:443
-        image: ghcr.io/acme/agents/substrate-installer:v1.0.1@sha256:8f5d429c3e3898d6f9015f824af3ce26780516e99ad65487f373474d82b8cd15
+        image: ghcr.io/acme/agents/substrate-installer:v1.0.1@sha256:56ebbd04f49c81be48e098f723b6acf657e8ce5711acc6095aaa79f5ef25fe96
         name: access-policy
         volumeMounts:
         - mountPath: /policy
