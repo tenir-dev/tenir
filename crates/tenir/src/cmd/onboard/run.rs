@@ -6,8 +6,12 @@
 //! killed after any step goes on from there. A step that waits on the
 //! person, or that this release cannot run, stops the run and says why.
 
+use tenir_record::values::RegistryPath;
+
 use super::plan::{Plan, Step, StepId};
 use super::state::{State, Store};
+use crate::cmd::bucket::{Bucket, Cluster, pod};
+use crate::cmd::copy_images;
 
 /// How a step ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -784,8 +788,11 @@ impl Release<'_> {
 
     /// The person's cluster, read through their context with preflight,
     /// and the registry it pulls from: kept among the choices once
-    /// preflight finds every requirement met. It changes nothing on the
-    /// cluster, so it asks nothing.
+    /// preflight finds every requirement met. A bucket chosen that this
+    /// machine cannot reach is asked from the cluster, in a short-lived pod
+    /// of Tenir's own image, which it copies into the registry first, as the
+    /// step `images` would. It leaves nothing on the cluster, so it asks
+    /// nothing.
     async fn preflight(&self, state: &mut State) -> anyhow::Result<Outcome> {
         let chosen = &self.plan.chosen;
         let Some(context) = chosen.context.clone() else {
@@ -799,6 +806,11 @@ impl Release<'_> {
             ));
         };
         let prepared = self.credentials(state, &registry)?;
+        let kept = state.images.as_ref().map(|made| made.tenir_image.clone());
+        let cluster = match &chosen.snapshot {
+            Some(bucket) => self.bucket_from_cluster(kept, &registry, &prepared, &context, bucket),
+            None => Cluster::Skip("no bucket is named".to_owned()),
+        };
         (self.env.say)(&format!(
             "Reading the cluster {} through the context {context} with tenir preflight.",
             chosen.cluster
@@ -809,6 +821,7 @@ impl Release<'_> {
             Some(&registry),
             prepared.read_source(),
             chosen.snapshot.as_ref(),
+            cluster,
         )
         .await
         .map_err(|why| anyhow::anyhow!("tenir preflight could not read {context}: {why}"))?;
@@ -832,6 +845,80 @@ impl Release<'_> {
             "tenir preflight on {context}: {} met, 0 not met, {} unknown",
             judged.met, judged.unknown
         ))))
+    }
+
+    /// How preflight asks the bucket from the cluster, when this machine
+    /// cannot reach it: with Tenir's own image in the registry, `kept` by
+    /// the step `images`, or else copied there alone then, and the
+    /// registry's read credentials for the pod's pull when the nodes pull
+    /// with a pull secret.
+    fn bucket_from_cluster<'a>(
+        &'a self,
+        kept: Option<String>,
+        registry: &'a str,
+        prepared: &'a super::credentials::Prepared,
+        context: &'a str,
+        bucket: &'a Bucket,
+    ) -> Cluster<'a> {
+        Cluster::Ask(Box::pin(async move {
+            let chosen = &self.plan.chosen;
+            let image = match kept {
+                Some(image) => image,
+                None => {
+                    (self.env.say)(&format!(
+                        "{} does not answer this machine: copying Tenir's own image into {registry}, for the cluster to ask it.",
+                        bucket.bucket
+                    ));
+                    self.copy_tenir_image(registry, prepared)
+                        .await
+                        .map_err(|e| {
+                            format!("Tenir's image could not be copied into {registry}: {e:#}")
+                        })?
+                }
+            };
+            let pull = if chosen.registry_auth.pull_secret {
+                Some(prepared.read_json().map_err(|e| format!("{e:#}"))?)
+            } else {
+                None
+            };
+            let client = pod::client(chosen.kubeconfig.as_deref(), Some(context))
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            (self.env.say)(&format!(
+                "Asking {} from the cluster, with {image} in a pod in {} that preflight removes after.",
+                bucket.bucket,
+                pod::NAMESPACE
+            ));
+            Ok(pod::InCluster {
+                client,
+                image,
+                pull,
+            })
+        }))
+    }
+
+    /// Tenir's own image alone, copied into the registry as the step
+    /// `images` copies it, from `--images-from` when given.
+    async fn copy_tenir_image(
+        &self,
+        registry: &str,
+        prepared: &super::credentials::Prepared,
+    ) -> anyhow::Result<String> {
+        let chosen = &self.plan.chosen;
+        let path = RegistryPath::parse(registry)
+            .map_err(|e| anyhow::anyhow!("the cluster's registry: {e}"))?;
+        let layouts = chosen
+            .images_from
+            .as_deref()
+            .map(copy_images::open_layouts)
+            .transpose()?;
+        copy_images::copy_tenir_own(
+            &path,
+            &chosen.image_repository,
+            &prepared.copy_source(),
+            layouts.as_ref(),
+        )
+        .await
     }
 }
 
