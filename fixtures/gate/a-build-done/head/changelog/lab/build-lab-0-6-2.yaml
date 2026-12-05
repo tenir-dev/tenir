@@ -73,7 +73,7 @@ steps:
     at: '2026-11-21T09:12:00Z'
     evidence: 'Argo CD applied the step''s objects at 3f9c2e1: synced and healthy'
 - id: tenir-keeper
-  summary: The keeper step of tenir v0.8.0, a platform-install change
+  summary: The keeper step of tenir v0.8.1, a platform-install change
   startedAt: '2026-11-21T09:00:00Z'
   change: acme/record#12
   revision: 3f9c2e1d4b5a69788796a5b4c3d2e1f0a9b8c7d6
