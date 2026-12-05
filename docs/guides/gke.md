@@ -11,7 +11,7 @@ Everything here was tested, once, on one cluster with one node. The commands and
 | The cluster | One Standard GKE cluster in one zone, with one `e2-standard-8` node (8 vCPUs, 32 GB, amd64), Kubernetes 1.37.2 |
 | The registry | One Artifact Registry repository, with one key that pushes and one that only reads |
 | The bucket for snapshots | RustFS, an S3-compatible store, run in the cluster over plain HTTP |
-| Onboarding | `tenir onboard` of Tenir 0.7.0, from the cluster with nothing of Tenir's on it to the sample task kept, in 12 minutes 42 seconds |
+| Onboarding | `tenir onboard` of a test build of Tenir, from the cluster with nothing of Tenir's on it to the sample task kept, in 12 minutes 42 seconds |
 | An upgrade | Agent Substrate from v1.0.0 to v1.0.1, with Tenir moving itself first, in 40 minutes |
 
 ## 1. Make the cluster and the registry
@@ -370,12 +370,11 @@ tenir onboard \
   --snapshot-endpoint <url> --snapshot-bucket <bucket> --snapshot-region <region> \
   --snapshot-keys snapshot-keys.env \
   --image-credential-provider-config /etc/srv/kubernetes/cri_auth_config.yaml \
-  --image-credential-provider-bin-dir /home/kubernetes/bin \
-  --images-from tenir-images
+  --image-credential-provider-bin-dir /home/kubernetes/bin
 ```
 
 - The two `--image-credential-provider-*` paths are where a GKE node keeps its image sign-in settings and the program that signs in. Without them, `atelet` pulls the tasks' images without signing in, which a private repository refuses.
-- `--images-from` is there because Tenir's own images are private for now. Download them first with `gh run download --repo tenir-dev/tenir --name tenir-images-<version> --dir tenir-images`.
+- Tenir copies its own images from `ghcr.io/tenir-dev` into the Artifact Registry repository itself, with no sign-in. On a machine that cannot reach `ghcr.io`, add `--images-from <folder>`, a folder that holds the images as files, as [Releasing](../contributing/releasing.md#tenirs-images-as-files) says. The tested runs read them from such a folder.
 - [The reference](../reference/cli.md#tenir-onboard) has every flag.
 
 ### What you see and approve
