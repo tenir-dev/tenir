@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `tenir preflight`: what the cluster offers, against what every pack needs.
-//! It only reads: the cluster through a client that can only read, the
-//! registry with a pull, or a push of a probe image when asked, and the
-//! snapshot bucket with a signed `HEAD`.
+//! It reads the cluster through a client that can only read, the registry
+//! with a pull, or a push of a probe image when asked, and the snapshot
+//! bucket with a signed `HEAD`. When this machine cannot reach the bucket,
+//! preflight asks it from the cluster: the one thing it makes there, a
+//! short-lived pod of Tenir's own image from the registry, and its Secret,
+//! both removed after.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -19,10 +22,11 @@ use tenir_oci::registry::{CredentialSource, Probe, ProbeReport};
 use tenir_packs::requirements::{
     BucketAccess, Capacity, HeldBack, Node, RegistryAccess, ServerVersion, StorageClass,
 };
-use tenir_packs::{Finding, Index, Observations, Status, evaluate};
+use tenir_packs::{Finding, Index, Observations, Status, evaluate, mirror};
 use tenir_record::charter::DatabaseVolume;
+use tenir_record::values::RegistryPath;
 
-use super::bucket::{Bucket, BucketProbe};
+use super::bucket::{Bucket, BucketProbe, Cluster, pod};
 
 #[derive(Debug, clap::Args)]
 pub struct Preflight {
@@ -50,7 +54,9 @@ pub struct Preflight {
     #[arg(long, value_name = "URL", requires = "snapshot_bucket")]
     pub snapshot_endpoint: Option<String>,
     /// The bucket for snapshots. Preflight asks it for a HEAD signed with
-    /// the keys file, from this machine.
+    /// the keys file, from this machine; when this machine cannot reach it,
+    /// with --registry, from the cluster, in a short-lived pod of Tenir's
+    /// own image from that registry, which it removes after.
     #[arg(long, value_name = "NAME", requires_all = ["snapshot_endpoint", "snapshot_keys"])]
     pub snapshot_bucket: Option<String>,
     /// The bucket's region, such as fsn1, as the charter's
@@ -67,6 +73,16 @@ pub struct Preflight {
     /// Never printed.
     #[arg(long, value_name = "FILE", requires = "snapshot_bucket")]
     pub snapshot_keys: Option<PathBuf>,
+    /// The repository Tenir's own image was copied from into --registry,
+    /// as tenir copy-images names it: the pod that asks the bucket from the
+    /// cluster runs that image from the registry.
+    #[arg(
+        long,
+        env = "TENIR_IMAGE_REPOSITORY",
+        default_value = mirror::TENIR_REPOSITORY,
+        value_name = "REPOSITORY"
+    )]
+    pub image_repository: String,
     /// The size of Agent Substrate's database volume, such as 100Gi, as the
     /// charter's databaseVolume names it. Preflight tells it, since a
     /// cloud's disk quota must allow it. Without it, 500Gi.
@@ -195,25 +211,58 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
         }),
         _ => None,
     };
+    let cluster = match (&bucket, &args.registry) {
+        (None, _) => None,
+        (Some(_), None) => Some(Cluster::Skip(
+            "no registry is named for the cluster to pull Tenir's image from: give --registry"
+                .to_owned(),
+        )),
+        (Some(_), Some(registry)) => Some(Cluster::Ask(Box::pin(async move {
+            let image = tenir_image_in(registry, &args.image_repository)?;
+            let client = pod::client(args.kubeconfig.as_deref(), args.context.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            Ok(pod::InCluster {
+                client,
+                image,
+                pull: None,
+            })
+        }))),
+    };
     collect(
         &reader,
         args.registry.as_deref(),
         credentials,
         args.push,
-        bucket.as_ref(),
+        bucket.as_ref().zip(cluster),
     )
     .await
 }
 
+/// Tenir's own image in `registry`, where `tenir copy-images` copies it
+/// from `repository`, under the release's tag.
+fn tenir_image_in(registry: &str, repository: &str) -> Result<String, String> {
+    let path = RegistryPath::parse(registry.trim_end_matches('/'))
+        .map_err(|e| format!("--registry: {e}"))?;
+    mirror::tenir_copy(
+        &super::packs().map_err(|e| format!("{e:#}"))?,
+        &path,
+        repository,
+    )
+    .map(|copy| copy.to)
+    .ok_or_else(|| "this build's packs name no image of Tenir's own".to_owned())
+}
+
 /// What a cluster offers, read through `reader`, the registry path's
 /// answers when one is given, with the credentials of `credentials`, and
-/// the snapshot bucket's when one is named.
+/// the snapshot bucket's when one is named, from the cluster as its
+/// [`Cluster`] says.
 pub(crate) async fn collect(
     reader: &Reader,
     registry: Option<&str>,
     credentials: CredentialSource,
     push: bool,
-    bucket: Option<&Bucket>,
+    bucket: Option<(&Bucket, Cluster<'_>)>,
 ) -> anyhow::Result<Observed> {
     let index = super::packs()?;
     let mut ask = Ask::default();
@@ -240,7 +289,7 @@ pub(crate) async fn collect(
         None => None,
     };
     let bucket = match bucket {
-        Some(bucket) => Some(super::bucket::probe(bucket).await),
+        Some((bucket, cluster)) => Some(super::bucket::probe(bucket, cluster).await),
         None => None,
     };
     Ok(Observed {
@@ -425,7 +474,7 @@ fn observations(observed: &Observed) -> Observations {
         }),
         bucket: observed.bucket.as_ref().map(|probe| BucketAccess {
             bucket: probe.bucket.clone(),
-            answer: probe.answer(),
+            answer: probe.verdict(),
         }),
     }
 }

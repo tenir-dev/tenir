@@ -383,6 +383,12 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
             args,
             &keeper.inputs.keeper_image,
         )));
+        // The plan's images are looked for in the charter's registry with
+        // the credentials the keeper pulls with, as its Jobs reach it.
+        keeper.images = Some(std::sync::Arc::new(tenir_keeper::images::RegistryImages {
+            credentials: registry_read(args),
+            endpoints: args.registry_endpoint.clone(),
+        }));
         let runs: std::sync::Arc<dyn tenir_keeper::runs::Runs> =
             std::sync::Arc::new(tenir_keeper::runs::ClusterRuns {
                 reader: reader.clone(),

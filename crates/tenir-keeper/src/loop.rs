@@ -605,6 +605,7 @@ async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {
         Status::Refused { .. } => "refused",
         Status::Unnamed { .. } => "unnamed",
         Status::AwaitingSignIn { .. } => "awaiting_sign_in",
+        Status::AwaitingImages { .. } => "awaiting_images",
         Status::Foreign { .. } => "foreign",
         Status::Failed { .. } => "failed",
     };

@@ -26,6 +26,8 @@ use tenir_record::values::WorkloadRef;
 use tenir_record::{Name, RecordPath, Snapshot};
 
 const NOSY: &str = "workloads/growth/nosy/workload.yaml";
+const TRIAGE: &str = "workloads/growth/triage/workload.yaml";
+const TAKE_OFF: &str = "Take growth/nosy off lab";
 
 /// The built platform, with one accepted workload, `growth/nosy`, to place.
 fn tree() -> Files {
@@ -47,9 +49,17 @@ fn tree() -> Files {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/built");
     let mut files = BTreeMap::new();
     walk(&root, &root, &mut files);
-    let accepted = files["workloads/growth/triage/workload.yaml"].clone();
+    let accepted = files[TRIAGE].clone();
     files.retain(|path, _| !path.starts_with("workloads/"));
     files.insert(NOSY.into(), accepted);
+    files
+}
+
+/// The same with a second accepted workload, `growth/triage`, so that a
+/// task is still accepted, and AX still wanted, once nosy leaves.
+fn two() -> Files {
+    let mut files = tree();
+    files.insert(TRIAGE.into(), files[NOSY].clone());
     files
 }
 
@@ -216,6 +226,10 @@ struct Setup {
 }
 
 fn setup() -> Setup {
+    setup_on(&tree())
+}
+
+fn setup_on(files: &Files) -> Setup {
     let dir = TempDir::new().unwrap();
     let passes = Arc::new(AtomicBool::new(false));
     let gate: Box<GateFn> = {
@@ -230,7 +244,7 @@ fn setup() -> Setup {
     };
     let local = LocalHost::create(
         dir.path(),
-        &tree(),
+        files,
         "tenir[bot]",
         identity("tenir[bot]"),
         gate,
@@ -332,6 +346,73 @@ impl Setup {
         assert_eq!(closed, !said.is_empty(), "closed and said go together");
         assert!(said.len() < 2, "said once: {said:#?}");
         said.into_iter().next()
+    }
+
+    /// The workloads that main places on lab.
+    fn placed_on_main(&self) -> Vec<String> {
+        let (record, _) = Snapshot::from_git(&self.bare, "main").unwrap();
+        record
+            .platforms
+            .get(&Name::new("lab").unwrap())
+            .map(|p| p.workloads.iter().map(|w| w.workload.to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Ticks until the keeper opens the change titled `title`, a few ticks
+    /// at most.
+    async fn opens(&self, title: &str) -> ChangeRef {
+        let mut status = self.keeper.tick().await;
+        for _ in 0..4 {
+            if matches!(&status, Status::Opened { title: t, .. } if t == title) {
+                break;
+            }
+            status = self.keeper.tick().await;
+        }
+        let Status::Opened { change, title: t } = &status else {
+            panic!("{status:?}");
+        };
+        assert_eq!(t, title);
+        ChangeRef {
+            number: *change,
+            branch: "tenir/unplace/growth/nosy".into(),
+        }
+    }
+
+    /// On a setup of [`two`]: the keeper places both workloads, the record
+    /// retires nosy, and the keeper opens the change that takes nosy off,
+    /// which waits for its gate.
+    async fn taking_off(&self) -> ChangeRef {
+        let both = ["growth/nosy", "growth/triage"];
+        self.passes.store(true, Ordering::SeqCst);
+        for _ in 0..8 {
+            if self.placed_on_main() == both {
+                break;
+            }
+            self.keeper.tick().await;
+        }
+        assert_eq!(self.placed_on_main(), both);
+        self.passes.store(false, Ordering::SeqCst);
+        self.commit(&BTreeMap::from([(NOSY.to_owned(), None)]), "Retire nosy");
+        let change = self.opens(TAKE_OFF).await;
+        let waiting = self.keeper.tick().await;
+        assert!(
+            matches!(waiting, Status::Waiting { change: c, .. } if c == change.number),
+            "{waiting:?}"
+        );
+        assert_eq!(self.withdrawn(&change).await, None, "it is held");
+        change
+    }
+
+    /// A few ticks, none of which opens a change to take nosy off.
+    async fn takes_nothing_off(&self) {
+        for _ in 0..3 {
+            let status = self.keeper.tick().await;
+            assert!(
+                !matches!(&status, Status::Opened { title, .. } if title == TAKE_OFF)
+                    && !matches!(status, Status::Failed { .. }),
+                "{status:?}"
+            );
+        }
     }
 }
 
@@ -519,6 +600,155 @@ async fn what_is_about_a_workload_that_left_is_withdrawn_and_nothing_else() {
             change.branch
         );
     }
+    for change in &stays {
+        assert_eq!(setup.withdrawn(change).await, None, "{}", change.branch);
+    }
+}
+
+/// The change that takes off a workload the record accepts again is
+/// withdrawn, with why, and nothing comes off. That is nobody's no:
+/// retired again, the workload comes off in a new change.
+#[tokio::test]
+async fn a_change_taking_off_a_workload_accepted_again_is_withdrawn() {
+    let setup = setup_on(&two());
+    let off = setup.taking_off().await;
+    setup.commit(
+        &BTreeMap::from([(NOSY.to_owned(), two()[NOSY].clone())]),
+        "Accept nosy again",
+    );
+    setup.keeper.tick().await;
+    let said = setup.withdrawn(&off).await.expect("withdrawn");
+    assert!(
+        said.contains(
+            "It takes growth/nosy off the platform, and the record accepts growth/nosy again."
+        ),
+        "{said}"
+    );
+    setup.takes_nothing_off().await;
+    assert_eq!(setup.placed_on_main(), ["growth/nosy", "growth/triage"]);
+
+    setup.commit(
+        &BTreeMap::from([(NOSY.to_owned(), None)]),
+        "Retire nosy again",
+    );
+    let again = setup.opens(TAKE_OFF).await;
+    assert_ne!(again.number, off.number);
+}
+
+/// The change that takes off a workload that main no longer places, since
+/// a person took it off by hand, is withdrawn, and nothing more comes off.
+/// Put back by hand, the workload comes off in a new change.
+#[tokio::test]
+async fn a_change_taking_off_a_workload_main_no_longer_places_is_withdrawn() {
+    let setup = setup_on(&two());
+    let off = setup.taking_off().await;
+    let status = setup.keeper.host.change(&off).await.unwrap();
+    let (at, _) = Snapshot::from_git(&setup.bare, &status.head.0).unwrap();
+    let (before, _) = Snapshot::from_git(&setup.bare, "main").unwrap();
+    let as_of = |of: &Snapshot| -> Files {
+        status
+            .paths
+            .iter()
+            .map(|p| (p.clone(), of.files.get(p).cloned()))
+            .collect()
+    };
+    setup.commit(&as_of(&at), "Take nosy off by hand");
+    assert_eq!(setup.placed_on_main(), ["growth/triage"]);
+    setup.keeper.tick().await;
+    let said = setup.withdrawn(&off).await.expect("withdrawn");
+    assert!(
+        said.contains(
+            "It takes growth/nosy off the platform, and main no longer places growth/nosy on lab."
+        ),
+        "{said}"
+    );
+    setup.takes_nothing_off().await;
+
+    setup.commit(&as_of(&before), "Put nosy back by hand");
+    assert_eq!(setup.placed_on_main(), ["growth/nosy", "growth/triage"]);
+    let again = setup.opens(TAKE_OFF).await;
+    assert_ne!(again.number, off.number);
+}
+
+/// The change that takes off a workload that main places and the record
+/// does not accept stays: while main moves on, and while the record holds
+/// the workload again, declared but not accepted. Once its gate passes, it
+/// merges, and the workload is off.
+#[tokio::test]
+async fn a_change_taking_off_a_workload_still_to_come_off_stays() {
+    let setup = setup_on(&two());
+    let off = setup.taking_off().await;
+    setup.notes();
+    setup.keeper.tick().await;
+    assert_eq!(setup.withdrawn(&off).await, None, "main moved on");
+
+    let accepted = String::from_utf8(two()[NOSY].clone().unwrap()).unwrap();
+    let declared: String = accepted
+        .lines()
+        .filter(|line| !line.starts_with("allocation:"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(declared, accepted);
+    setup.commit(
+        &BTreeMap::from([(NOSY.to_owned(), Some(declared.into_bytes()))]),
+        "Declare nosy again",
+    );
+    let (record, errors) = Snapshot::from_git(&setup.bare, "main").unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert!(
+        record
+            .workloads
+            .contains_key(&WorkloadRef::parse("growth/nosy").unwrap())
+    );
+    setup.keeper.tick().await;
+    assert_eq!(setup.withdrawn(&off).await, None, "declared, not accepted");
+
+    setup.passes.store(true, Ordering::SeqCst);
+    let merged = setup.keeper.tick().await;
+    assert!(
+        matches!(merged, Status::Merged { change, .. } if change == off.number),
+        "{merged:?}"
+    );
+    assert_eq!(setup.placed_on_main(), ["growth/triage"]);
+}
+
+/// By its branch: Tenir's change that takes off a workload the record
+/// accepts, or one that main does not place, is withdrawn. One that brings
+/// a decision a person answered stays, and so do one by anyone else and
+/// one whose branch names no workload.
+#[tokio::test]
+async fn a_change_taking_off_nothing_is_withdrawn_unless_a_person_answered() {
+    let setup = setup();
+    let files = |path: &str, bytes: &[u8]| -> Files {
+        BTreeMap::from([(path.to_owned(), Some(bytes.to_vec()))])
+    };
+    let bot = "tenir[bot]";
+    let accepted = setup.open("tenir/unplace/growth/nosy", files("docs/a.md", b"a\n"), bot);
+    let unplaced = setup.open("tenir/unplace/growth/gone", files("docs/b.md", b"b\n"), bot);
+    let stays = [
+        setup.open(
+            "tenir/unplace/growth/asked",
+            files("decisions/1-asked.yaml", &decision("growth/asked", true)),
+            bot,
+        ),
+        setup.open(
+            "tenir/unplace/growth/left",
+            files("docs/c.md", b"c\n"),
+            "mallory",
+        ),
+        setup.open("tenir/unplace/nobody", files("docs/d.md", b"d\n"), bot),
+    ];
+    setup.keeper.tick().await;
+    let said = setup.withdrawn(&accepted).await.expect("accepted");
+    assert!(
+        said.contains("the record accepts growth/nosy again"),
+        "{said}"
+    );
+    let said = setup.withdrawn(&unplaced).await.expect("not placed");
+    assert!(
+        said.contains("main no longer places growth/gone on lab"),
+        "{said}"
+    );
     for change in &stays {
         assert_eq!(setup.withdrawn(change).await, None, "{}", change.branch);
     }

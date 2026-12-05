@@ -17,8 +17,8 @@ use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference, RegistryOperation};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tenir_oci::copy::{CHUNK, Copied, CopyError, ImageCopy, copy, pin};
-use tenir_oci::registry::CredentialSource;
+use tenir_oci::copy::{CHUNK, Copied, CopyError, ImageCopy, copy, held, pin};
+use tenir_oci::registry::{Access, CredentialSource};
 use tenir_oci::releases::{Tagged, versions};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -205,6 +205,45 @@ async fn an_index_listed_as_an_image_is_refused_too() {
     .expect_err("an index of indexes");
     assert!(matches!(error, CopyError::Nested { .. }), "{error}");
     assert_eq!(writes(&server).await, Vec::<String>::new());
+}
+
+// Whether a registry holds an image, as the keeper looks before an upgrade.
+
+#[tokio::test]
+async fn a_registry_holds_an_image_by_its_digest_or_says_it_does_not() {
+    let served = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":2},"layers":[]}"#;
+    let there = sha256(served);
+    let server = stand_in(&[(&there, served, OCI_MANIFEST)]).await;
+    let registry = host(&server);
+    let asked = |image: String| async move { held(&image, &CredentialSource::None, &[]).await };
+    assert_eq!(
+        asked(format!("{registry}/acme/app:1.0@{there}")).await,
+        Access::Allowed {
+            digest: there.clone()
+        }
+    );
+    assert_eq!(
+        asked(format!("{registry}/acme/app@{}", sha256(b"not copied yet"))).await,
+        Access::Missing
+    );
+    assert!(
+        matches!(asked(format!("{registry}/acme/app:1.0")).await,
+            Access::Failed { reason } if reason.contains("not pinned")),
+        "a tag alone says nothing of the image"
+    );
+    assert_eq!(writes(&server).await, Vec::<String>::new());
+
+    // A registry that refuses the reader is not one without the image.
+    let refuses = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&refuses)
+        .await;
+    let image = format!("{}/acme/app@{there}", host(&refuses));
+    assert!(
+        matches!(asked(image).await, Access::Denied { .. }),
+        "refused"
+    );
 }
 
 // What the copy copies, against a real registry.

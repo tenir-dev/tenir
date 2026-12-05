@@ -119,9 +119,21 @@ pub struct RegistryAccess {
 pub struct BucketAccess {
     /// The bucket, as `<endpoint>/<bucket>`.
     pub bucket: String,
-    /// `Ok` when the bucket answered a request signed with the keys given,
-    /// else why not.
-    pub answer: Result<(), String>,
+    pub answer: BucketAnswer,
+}
+
+/// What the bucket answered, as preflight judges it: from the cluster when
+/// the cluster was asked, else from the machine preflight runs on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BucketAnswer {
+    /// It answered a request signed with the keys given. `from` says from
+    /// where, such as `from the cluster`, and what else was seen; empty
+    /// when there is nothing to add.
+    Answered { from: String },
+    /// It did not answer where it has to, and why.
+    Refused(String),
+    /// Whether the cluster reaches it is not known, and why.
+    Unknown(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -526,17 +538,18 @@ fn snapshot_storage(observed: &Observations) -> (Status, String) {
              --snapshot-keys)"
                 .to_owned(),
         ),
-        Some(BucketAccess {
-            bucket,
-            answer: Ok(()),
-        }) => (
-            Status::Met,
-            format!("{bucket} answers a request signed with the keys given"),
-        ),
-        Some(BucketAccess {
-            bucket,
-            answer: Err(why),
-        }) => (Status::NotMet, format!("{bucket} {why}")),
+        Some(BucketAccess { bucket, answer }) => match answer {
+            BucketAnswer::Answered { from } if from.is_empty() => (
+                Status::Met,
+                format!("{bucket} answers a request signed with the keys given"),
+            ),
+            BucketAnswer::Answered { from } => (
+                Status::Met,
+                format!("{bucket} answers a request signed with the keys given, {from}"),
+            ),
+            BucketAnswer::Refused(why) => (Status::NotMet, format!("{bucket} {why}")),
+            BucketAnswer::Unknown(why) => (Status::Unknown, format!("{bucket} {why}")),
+        },
     }
 }
 
@@ -1020,8 +1033,8 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_storage_answered_refused_and_unnamed() {
-        let with = |answer: Result<(), String>| Observations {
+    fn snapshot_storage_answered_refused_unknown_and_unnamed() {
+        let with = |answer: BucketAnswer| Observations {
             bucket: Some(BucketAccess {
                 bucket: "https://s3.example.net/snapshots".to_owned(),
                 answer,
@@ -1029,7 +1042,12 @@ mod tests {
             ..Observations::default()
         };
         assert_eq!(
-            status(Check::SnapshotStorage, &with(Ok(()))),
+            status(
+                Check::SnapshotStorage,
+                &with(BucketAnswer::Answered {
+                    from: String::new()
+                })
+            ),
             (
                 Status::Met,
                 "https://s3.example.net/snapshots answers a request signed with the keys given"
@@ -1039,7 +1057,32 @@ mod tests {
         assert_eq!(
             status(
                 Check::SnapshotStorage,
-                &with(Err("refused the keys given (HTTP 403)".to_owned()))
+                &with(BucketAnswer::Answered {
+                    from: "from the cluster".to_owned()
+                })
+            ),
+            (
+                Status::Met,
+                "https://s3.example.net/snapshots answers a request signed with the keys given, from the cluster"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            status(
+                Check::SnapshotStorage,
+                &with(BucketAnswer::Unknown("could not be reached".to_owned()))
+            ),
+            (
+                Status::Unknown,
+                "https://s3.example.net/snapshots could not be reached".to_owned()
+            )
+        );
+        assert_eq!(
+            status(
+                Check::SnapshotStorage,
+                &with(BucketAnswer::Refused(
+                    "refused the keys given (HTTP 403)".to_owned()
+                ))
             ),
             (
                 Status::NotMet,

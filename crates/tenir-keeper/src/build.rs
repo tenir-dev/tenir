@@ -96,7 +96,7 @@ fn undo_word(undo: UndoKind) -> String {
 }
 
 /// `a`, `a and b`, `a, b and c`.
-fn and_list(items: &[String]) -> String {
+pub(crate) fn and_list(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [one] => one.clone(),
@@ -1012,7 +1012,7 @@ fn failed_build_decision(
     at: Timestamp,
 ) -> Decision {
     let mut decision =
-        execute::failed_decision(cluster, component, Phase::Install, step, evidence, at);
+        execute::failed_decision(cluster, component, Phase::Install, step, &[], evidence, at);
     decision.question = format!(
         "The {step} step of {} {} failed its checks in the platform's first build, which is undone whole: {evidence}",
         component.name, component.version
@@ -1023,6 +1023,7 @@ fn failed_build_decision(
         .find(|o| o.id.as_str() == "retry")
     {
         retry.summary = "Build the platform again, whole.".into();
+        retry.cost = "The undo deletes what the build brought, its Jobs among them, so that the next build runs them anew. Nothing else, if the cause has gone.".into();
     }
     if BOOTSTRAP.contains(&component.pack.as_str())
         && let Some(leave) = decision

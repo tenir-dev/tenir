@@ -8,7 +8,9 @@
 //! is read once, and the copy names it for `tenir install --image`. It goes
 //! under that tag too, the release's: the keeper reads newer releases from
 //! the tags of the repository its image comes from, and a repository that
-//! holds an image by digest alone has none.
+//! holds an image by digest alone has none. So Tenir's own image goes last:
+//! a keeper that moves itself sees the release once the release's other
+//! images are in, and the next keeper finds them there.
 //!
 //! With `--from-layouts`, the images come from OCI image layouts on disk
 //! instead, as the release workflows export them, for a machine that
@@ -127,12 +129,14 @@ fn host(image: &str) -> String {
     }
 }
 
-/// Every image this release runs, copied into `registry`: Tenir's own from
-/// `repository`, then each image the packs pin.
+/// Every image this release runs, copied into `registry`: each image the
+/// packs pin, then Tenir's own from `repository`, last. The keeper reads
+/// newer releases from the tags Tenir's own image goes under, so it sees
+/// this release only once the others are copied.
 fn release(packs: &Index, registry: &RegistryPath, repository: &str) -> Vec<mirror::Copy> {
-    mirror::tenir_copy(packs, registry, repository)
+    mirror::release_copies(packs, registry)
         .into_iter()
-        .chain(mirror::release_copies(packs, registry))
+        .chain(mirror::tenir_copy(packs, registry, repository))
         .collect()
 }
 
@@ -193,9 +197,9 @@ fn size(bytes: u64) -> String {
     format!("{megabytes:.1} MB")
 }
 
-/// Copies every image this release runs into `registry`: Tenir's own first,
-/// from `repository` under this release's tag, such as
-/// [`mirror::TENIR_REPOSITORY`], then each image the packs pin. It uses the
+/// Copies every image this release runs into `registry`: each image the
+/// packs pin, then Tenir's own last, from `repository` under this release's
+/// tag, such as [`mirror::TENIR_REPOSITORY`]. It uses the
 /// credentials `credentials` gives for each registry, and tells `each` how
 /// each image ended. An image that fails does not stop the others. An image
 /// that `layouts` holds is read from there, not from its registry.
@@ -214,26 +218,14 @@ pub async fn copy_release(
     for wanted in release(&packs, registry, repository) {
         let started = Instant::now();
         let tag = tag_of(&wanted, tenir.as_deref());
-        let done = async {
-            let to = target_repository(&wanted.to)?;
-            let found = layouts.and_then(|l| in_layouts(l, &wanted.from, &to));
-            let image = match found {
-                Some(found) => pinned_to(&wanted.from, &found.digest),
-                None => copy::pin(&wanted.from, credentials, endpoints).await?,
-            };
-            let copy = ImageCopy {
-                image: &image,
-                to: &to,
-                tag: tag.as_deref(),
-                credentials,
-                endpoints,
-                jobs,
-            };
-            match found {
-                Some(found) => copy::copy_from_layout(&copy, &found.layout).await,
-                None => copy::copy(&copy).await,
-            }
-        }
+        let done = copy_one(
+            &wanted,
+            tag.as_deref(),
+            credentials,
+            endpoints,
+            jobs,
+            layouts,
+        )
         .await;
         match done {
             Ok(copied) => {
@@ -266,6 +258,61 @@ pub async fn copy_release(
         }
     }
     Ok(report)
+}
+
+/// One image copied into the registry, from the layouts when they hold it.
+async fn copy_one(
+    wanted: &mirror::Copy,
+    tag: Option<&str>,
+    credentials: &CredentialSource,
+    endpoints: &[Endpoint],
+    jobs: usize,
+    layouts: Option<&Layouts>,
+) -> Result<Copied, CopyError> {
+    let to = target_repository(&wanted.to)?;
+    let found = layouts.and_then(|l| in_layouts(l, &wanted.from, &to));
+    let image = match found {
+        Some(found) => pinned_to(&wanted.from, &found.digest),
+        None => copy::pin(&wanted.from, credentials, endpoints).await?,
+    };
+    let copy = ImageCopy {
+        image: &image,
+        to: &to,
+        tag,
+        credentials,
+        endpoints,
+        jobs,
+    };
+    match found {
+        Some(found) => copy::copy_from_layout(&copy, &found.layout).await,
+        None => copy::copy(&copy).await,
+    }
+}
+
+/// Tenir's own image alone, copied into `registry` from `repository` as
+/// [`copy_release`] copies it, under the release's tag: its name there,
+/// pinned by its digest. One there already is left alone.
+pub async fn copy_tenir_own(
+    registry: &RegistryPath,
+    repository: &str,
+    credentials: &CredentialSource,
+    layouts: Option<&Layouts>,
+) -> anyhow::Result<String> {
+    let packs = super::packs()?;
+    let Some(wanted) = mirror::tenir_copy(&packs, registry, repository) else {
+        anyhow::bail!("this build's packs name no image of Tenir's own");
+    };
+    let tag = tag_of(&wanted, Some(&wanted.from));
+    let copied = copy_one(
+        &wanted,
+        tag.as_deref(),
+        credentials,
+        &[],
+        copy::JOBS,
+        layouts,
+    )
+    .await?;
+    Ok(copied.to)
 }
 
 /// The images of the layouts in `dir`.
@@ -366,7 +413,10 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::{host, in_layouts, open_layouts, pinned_to, release, tag_of};
+    use super::{
+        Outcome, copy_release, host, in_layouts, open_layouts, pinned_to, release, tag_of,
+    };
+    use tenir_oci::registry::CredentialSource;
     use tenir_packs::mirror;
     use tenir_record::values::RegistryPath;
 
@@ -396,6 +446,51 @@ mod tests {
                 .any(|w| Some(w.from.as_str()) == tenir.as_deref()),
             "Tenir's own image is among the copies"
         );
+    }
+
+    /// The keeper finds a new release by the tag Tenir's own image goes
+    /// under, so that image goes last, once the others are in. With a
+    /// credentials file that is not there, each copy ends before it reads a
+    /// registry, and says which image it was, in the order of the copy.
+    #[tokio::test]
+    async fn tenir_s_own_image_is_copied_last() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let credentials = CredentialSource::File(dir.path().join("not-there.json"));
+        let registry = RegistryPath::parse("localhost:5001/acme").expect("a registry path");
+        let mut ended = Vec::new();
+        let report = copy_release(
+            &registry,
+            mirror::TENIR_REPOSITORY,
+            &credentials,
+            &[],
+            1,
+            None,
+            |outcome| match outcome {
+                Outcome::Failed { error } => ended.push(error.to_string()),
+                Outcome::Copied { copied, .. } => panic!("{copied:?} was copied"),
+            },
+        )
+        .await
+        .expect("the copy runs");
+        let packs = crate::cmd::packs().expect("the packs");
+        let tenir = mirror::tenir_image(&packs, mirror::TENIR_REPOSITORY).expect("Tenir's image");
+        assert_eq!(
+            ended.len(),
+            release(&packs, &registry, mirror::TENIR_REPOSITORY).len()
+        );
+        let (last, before) = ended.split_last().expect("images");
+        assert!(last.starts_with(&format!("{tenir}:")), "{last}");
+        assert!(
+            !before
+                .iter()
+                .any(|e| e.contains("ghcr.io/tenir-dev/tenir:")),
+            "{before:#?}"
+        );
+        assert_eq!(
+            report.failed.last().map(|f| f.image.as_str()),
+            Some(tenir.as_str())
+        );
+        assert_eq!(report.tenir_image, None);
     }
 
     #[test]

@@ -215,6 +215,45 @@ pub async fn pin(
     Ok(format!("{image}@{}", wrap::sha256(&bytes)))
 }
 
+/// Whether `image`'s registry holds it under the digest it is pinned by, as
+/// a reader with `credentials` is answered: [`Access::Allowed`] when it
+/// does, [`Access::Missing`] when the registry answered without it, and
+/// otherwise why nobody can tell. An image named by its tag alone is a
+/// failure: only a digest says that the registry holds that image.
+pub async fn held(image: &str, credentials: &CredentialSource, endpoints: &[Endpoint]) -> Access {
+    let name = match parse(image) {
+        Ok(name) => name,
+        Err(error) => {
+            return Access::Failed {
+                reason: error.to_string(),
+            };
+        }
+    };
+    let Some(digest) = name.digest().map(str::to_owned) else {
+        return Access::Failed {
+            reason: CopyError::NotPinned {
+                reference: image.to_owned(),
+            }
+            .to_string(),
+        };
+    };
+    let (client, auth, at) = match open(&name, credentials, endpoints) {
+        Ok(opened) => opened,
+        Err(error) => {
+            return Access::Denied {
+                reason: error.to_string(),
+            };
+        }
+    };
+    match patiently(|| client.fetch_manifest_digest(&at, &auth)).await {
+        Ok(found) if found == digest => Access::Allowed { digest: found },
+        Ok(found) => Access::Failed {
+            reason: format!("{image}: the registry gave {found} for it"),
+        },
+        Err(error) => registry::access(&error),
+    }
+}
+
 /// A manifest read by its digest.
 struct Manifest {
     digest: String,

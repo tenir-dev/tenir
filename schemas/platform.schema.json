@@ -183,6 +183,10 @@
         "phase": {
           "$ref": "#/$defs/Phase"
         },
+        "rerun": {
+          "description": "While true, the step under way runs again: the tree leaves out the\nstep's Jobs, so that the GitOps engine deletes the ones that ran, and\nthe commit that clears it brings them back to run anew. A Job whose\nmanifest stays the same never runs again. Ops' answer `retry` to a\nfailed step sets it.",
+          "type": "boolean"
+        },
         "step": {
           "description": "The step of the change that is under way: the steps before it are done.",
           "$ref": "#/$defs/Name"

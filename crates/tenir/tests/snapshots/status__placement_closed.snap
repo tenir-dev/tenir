@@ -1,0 +1,19 @@
+---
+source: crates/tenir/tests/status.rs
+expression: platform
+---
+lab: Tenir [version], waiting on a person at aa5236b: #79 was closed without a merge; 8 ticks, the last at 2026-12-04T21:41:12Z
+
+Components
+  NAME             VERSION               WHY
+  agent-substrate  v1.0.1                growth/release-notes needs a sandbox platform
+  ax               sha256:c6299c34b8fc…  growth/release-notes runs as AX tasks (pinned at sha256:c6299c34b8fc until 2026-12-31)
+  worker-pool      0.3.0                 growth/release-notes needs workers (changing: upgrade to 0.4.0, at its step resize (upgrade-worker-pool-0-4-0))
+
+Closed without a merge
+  #79 Place growth/echo on lab
+    #79 was closed without a merge. To let Tenir go on, reopen it. If GitHub cannot, because its branch was deleted, use "Restore branch" on the pull request first.
+
+Workloads
+  NAME         STATE  WHY
+  growth/echo  unmet  accepted: #79, its placement on lab, was closed without a merge; to let Tenir go on, reopen it

@@ -4,7 +4,10 @@
 //! The cluster: a context of the person's kubeconfig, which Tenir creates
 //! nothing for, and what `tenir preflight` reports through it. Any cluster
 //! the person may install on is one: a cloud's, k3s, or kind on a laptop.
-//! The cluster is read through a client that can only read.
+//! The cluster is read through a client that can only read. Only the step
+//! `preflight` asks the snapshot bucket from the cluster, with a
+//! short-lived pod, when this machine cannot reach it: the probes leave it
+//! to that step.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -19,10 +22,13 @@ use tenir_oci::registry::CredentialSource;
 use tenir_record::charter::DatabaseVolume;
 
 use super::finding::{Choice, Finding, Probe};
-use crate::cmd::bucket::Bucket;
+use crate::cmd::bucket::{Bucket, Cluster};
 use crate::cmd::preflight::{self, Judged};
 
 const PREFLIGHT_LIMIT: Duration = Duration::from_secs(45);
+/// What the bucket's check from the cluster may add: copying Tenir's image
+/// into the registry, then the pod's own limit.
+const FROM_CLUSTER_LIMIT: Duration = Duration::from_secs(480);
 
 pub struct Inputs<'a> {
     /// The context named with `--context` or kept in the state.
@@ -75,6 +81,7 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
             inputs.registry,
             credentials,
             inputs.bucket,
+            Cluster::Skip("the step preflight asks it from the cluster".to_owned()),
             inputs.database_volume,
         )
         .await;
@@ -228,14 +235,20 @@ async fn reader(kubeconfig: Option<&Path>, context: &str) -> Result<Reader, teni
 
 /// What preflight reports on a context, read through a client that can only
 /// read: the kubeconfig at `kubeconfig`, or the one `kubectl` would use.
+/// The bucket is asked from the cluster as `cluster` says.
 pub async fn read_preflight(
     kubeconfig: Option<&Path>,
     context: &str,
     registry: Option<&str>,
     credentials: CredentialSource,
     bucket: Option<&Bucket>,
+    cluster: Cluster<'_>,
     volume: Option<&DatabaseVolume>,
 ) -> Result<Judged, String> {
+    let limit = match (&cluster, bucket) {
+        (Cluster::Ask(_), Some(_)) => PREFLIGHT_LIMIT + FROM_CLUSTER_LIMIT,
+        _ => PREFLIGHT_LIMIT,
+    };
     let read = async {
         let reader = reader(kubeconfig, context)
             .await
@@ -247,16 +260,22 @@ pub async fn read_preflight(
             .apiserver_version()
             .await
             .map_err(|e| format!("it does not answer: {e}"))?;
-        let observed = preflight::collect(&reader, registry, credentials, false, bucket)
-            .await
-            .map_err(|e| format!("{e:#}"))?;
+        let observed = preflight::collect(
+            &reader,
+            registry,
+            credentials,
+            false,
+            bucket.map(|bucket| (bucket, cluster)),
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))?;
         preflight::judge(observed, volume).map_err(|e| format!("{e:#}"))
     };
-    match tokio::time::timeout(PREFLIGHT_LIMIT, read).await {
+    match tokio::time::timeout(limit, read).await {
         Ok(judged) => judged,
         Err(_) => Err(format!(
             "{context} did not answer within {} s",
-            PREFLIGHT_LIMIT.as_secs()
+            limit.as_secs()
         )),
     }
 }

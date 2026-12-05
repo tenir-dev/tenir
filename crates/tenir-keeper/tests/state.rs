@@ -7,8 +7,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use tenir_keeper::state::{OpenWorkload, WorkloadState, component_views, workload_views};
-use tenir_record::values::WorkloadRef;
+use tenir_keeper::state::{
+    OpenWorkload, Placement, WorkloadState, component_views, name_placements, workload_views,
+};
+use tenir_record::values::{ImageRef, WorkloadRef};
 use tenir_record::{Name, Snapshot};
 
 const ORIGINAL: &str = "docker.io/library/python@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -292,6 +294,93 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
     let components = component_views(&record, &lab);
     assert!(!components.is_empty());
     assert!(components.iter().all(|c| !c.reason.is_empty()));
+}
+
+/// While Tenir places an accepted workload, or the new version of one, its
+/// state names the pull request that places it once there is one: the open
+/// one, or the one a person closed without a merge, which Tenir waits on them
+/// to reopen. A workload placed as accepted, and a draft, stay as they are.
+#[test]
+fn a_workload_tenir_places_names_its_placement() {
+    let mut record = record();
+    let lab = Name::new("lab").unwrap();
+    let w = |name: &str| WorkloadRef::parse(&format!("growth/{name}")).unwrap();
+    // fresh is accepted at a new image, and placed at the one before.
+    record
+        .workloads
+        .get_mut(&w("fresh"))
+        .unwrap()
+        .workload
+        .image = ImageRef::parse(&format!(
+        "docker.io/library/python@sha256:{}",
+        "d".repeat(64)
+    ))
+    .unwrap();
+    let why = |placements: &[Placement]| -> Vec<(String, String)> {
+        let mut views = workload_views(&record, &lab, &[], &[]);
+        name_placements(&mut views, &record, &lab, placements);
+        views
+            .into_iter()
+            .filter(|v| {
+                [
+                    "growth/drafty",
+                    "growth/fresh",
+                    "growth/kept",
+                    "growth/placing",
+                ]
+                .contains(&v.workload.as_str())
+            })
+            .map(|v| (v.workload, v.because))
+            .collect()
+    };
+    let placements = |closed: bool| -> Vec<Placement> {
+        [("drafty", 11), ("fresh", 12), ("kept", 13), ("placing", 14)]
+            .into_iter()
+            .map(|(name, change)| Placement {
+                workload: w(name),
+                change,
+                closed,
+            })
+            .collect()
+    };
+    let draft = "accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios";
+    let kept = "its scenarios passed at dddddddddddd: weekly: 5 of 5 runs passed, 4 needed";
+    let expect = |fresh: &str, placing: &str| -> Vec<(String, String)> {
+        [
+            ("growth/drafty", draft),
+            ("growth/fresh", fresh),
+            ("growth/kept", kept),
+            ("growth/placing", placing),
+        ]
+        .into_iter()
+        .map(|(w, why)| (w.to_owned(), why.to_owned()))
+        .collect()
+    };
+
+    // Before Tenir opens the pull request, while its image is wrapped.
+    assert_eq!(
+        why(&[]),
+        expect(
+            "accepted as changed: Tenir is placing the new version on lab",
+            "accepted: Tenir is placing it on lab",
+        )
+    );
+    // Open, while it waits for its gate or an approval.
+    assert_eq!(
+        why(&placements(false)),
+        expect(
+            "accepted as changed: Tenir is placing the new version on lab in #12",
+            "accepted: Tenir is placing it on lab in #14",
+        )
+    );
+    // Closed by a person without a merge.
+    assert_eq!(
+        why(&placements(true)),
+        expect(
+            "accepted as changed: #12, its new version's placement on lab, was closed without a merge; to let Tenir go on, reopen it",
+            "accepted: #14, its placement on lab, was closed without a merge; to let Tenir go on, reopen it",
+        )
+    );
 }
 
 #[test]

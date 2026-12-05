@@ -405,6 +405,7 @@ fn the_copies_list_every_pack_image_once() {
         targets,
         [
             "localhost:5001/tenir/ax-cli:28c414720e32",
+            "localhost:5001/tenir/kubectl:v1.37.0",
             "localhost:5001/tenir/postgres:17-alpine",
             "localhost:5001/tenir/ax-task-runner:28c414720e32",
             "localhost:5001/tenir/ax-runner-layer:28c414720e32",
@@ -787,14 +788,14 @@ fn a_workload_whose_credential_the_charter_does_not_define() {
 }
 
 #[test]
-fn the_verdict_takes_a_new_ax_commit_for_a_platform_upgrade_that_a_revert_undoes() {
+fn the_verdict_takes_a_new_ax_commit_for_a_platform_upgrade_that_a_restore_undoes() {
     use tenir_charter::PackIndex;
     use tenir_record::{ChangeClass, UndoKind};
     let packs = Index::builtin().unwrap();
     let ax = packs.get("ax").unwrap().pin.version().to_owned();
     assert_eq!(
         packs.movement("ax", "68877621f9e2", &ax),
-        (ChangeClass::PlatformUpgrade, UndoKind::Revert)
+        (ChangeClass::PlatformUpgrade, UndoKind::Restore)
     );
     let classified = tenir_charter::classify::classify(
         &[tenir_charter::change::Change::ComponentMoved {
@@ -807,7 +808,7 @@ fn the_verdict_takes_a_new_ax_commit_for_a_platform_upgrade_that_a_revert_undoes
         &packs,
     );
     assert_eq!(classified[0].class, Some(ChangeClass::PlatformUpgrade));
-    assert_eq!(classified[0].undo, Some(UndoKind::Revert));
+    assert_eq!(classified[0].undo, Some(UndoKind::Restore));
 }
 
 /// The keeper reads the crews' webhook Secrets the charter names, and no

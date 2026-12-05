@@ -84,7 +84,7 @@ If you have no cluster and you are on a laptop, kind is one way to have one. Age
 
 > `tenir onboard discover` reports the same preflight among its findings, and `tenir onboard`'s step `preflight` stops on a requirement that is not met.
 
-`tenir preflight` reads what the cluster offers and judges it against what every pack in this release needs. It only reads. `--registry` names the registry path that will hold the images Tenir runs, read with `--registry-auth`; the snapshot flags name the bucket, which preflight asks for a signed `HEAD` with the keys.
+`tenir preflight` reads what the cluster offers and judges it against what every pack in this release needs. It only reads, except for one check of the bucket. `--registry` names the registry path that will hold the images Tenir runs, read with `--registry-auth`; the snapshot flags name the bucket, which preflight asks for a signed `HEAD` with the keys. When this machine cannot reach the bucket, as with MinIO or RustFS in the cluster, preflight asks it from the cluster, in a short-lived pod of Tenir's own image from your registry, which it removes after; the cluster's answer then decides. Tenir's image reaches your registry in [step 5](#5-copy-the-images): until then the pod cannot pull it, and the check is not met, saying so. For such a bucket, run `tenir preflight` again after step 5.
 
 ```bash
 FLAGS="--context lab-context --registry registry.example.com/acme --registry-auth $HOME/registry-push.json
@@ -141,7 +141,7 @@ cd ..
 
 > `tenir onboard`'s step `images` makes the same copy.
 
-Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. `tenir copy-images` copies every image this release runs into your registry: Tenir's own image, then each image the packs pin, each under its digest. It reads the credentials of `--registry-config`, as a file alone, for each registry, and when a registry refuses an image for want of them, it names the entry the file lacks.
+Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. `tenir copy-images` copies every image this release runs into your registry: each image the packs pin, then Tenir's own image, each under its digest. It reads the credentials of `--registry-config`, as a file alone, for each registry, and when a registry refuses an image for want of them, it names the entry the file lacks.
 
 Tenir's own images are on `ghcr.io/tenir-dev`, which anyone can read without signing in:
 
