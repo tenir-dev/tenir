@@ -10,6 +10,9 @@
 # ate-setup asks for a GCS transfer service account on every install but
 # kind's; an install whose snapshot location is s3:// needs none, so that an
 # S3-compatible bucket serves any cluster, kind among them.
+# The base leaves out the router's PodMonitoring, a kind of GKE's managed
+# Prometheus that other clusters do not define: its apply failed the install
+# on kind.
 --- a/manifests/ate-install/ate-api-server.yaml
 +++ b/manifests/ate-install/ate-api-server.yaml
 @@ -78,6 +78,7 @@ spec:
@@ -169,3 +172,15 @@
  		return nil
  	}
  	if c.TransferGSAName == "" {
+--- a/manifests/ate-install/base/kustomization.yaml
++++ b/manifests/ate-install/base/kustomization.yaml
+@@ -32,6 +32,8 @@ resources:
+   - ../ate-controller.yaml
+   - ../atelet.yaml
+   - ../atenet-router.yaml
+-  - ../atenet-router-monitoring.yaml
++  # Tenir: atenet-router-monitoring.yaml holds a PodMonitoring, a kind of
++  # GKE's managed Prometheus that no other cluster defines, and its apply
++  # fails the install there.
+   - ../ate-otel-config.yaml
+   - ../ate-system-networkpolicies.yaml
