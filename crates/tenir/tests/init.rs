@@ -577,3 +577,45 @@ fn init_names_the_nodes_image_credential_provider_when_asked() {
         assert!(stderr.contains(why), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn init_names_the_database_volume_when_asked() {
+    const SIZE: &str = "--database-volume-size";
+    const CLASS: &str = "--database-storage-class";
+    let charter = |args: &[&str]| {
+        let repo = tempfile::tempdir().unwrap();
+        let mut all = vec!["--cluster", "lab", "--ops", "avery"];
+        all.extend_from_slice(args);
+        let out = init(repo.path(), &all);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !out.status.success() {
+            assert!(!repo.path().join("charter").exists(), "{args:?}");
+            return Err(stderr);
+        }
+        let (snapshot, errors) = Snapshot::from_dir(repo.path()).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        Ok(snapshot.charters.into_values().next().unwrap())
+    };
+    let named = charter(&[SIZE, "100Gi", CLASS, "standard-rwo"])
+        .unwrap()
+        .database_volume
+        .unwrap();
+    assert_eq!(named.size.unwrap().as_str(), "100Gi");
+    assert_eq!(named.storage_class.unwrap().as_str(), "standard-rwo");
+    let size_alone = charter(&[SIZE, "50Gi"]).unwrap().database_volume.unwrap();
+    assert_eq!(size_alone.size.unwrap().as_str(), "50Gi");
+    assert!(size_alone.storage_class.is_none());
+    assert!(charter(&[]).unwrap().database_volume.is_none());
+
+    for (args, why) in [
+        (&[SIZE, "a lot"][..], "is not a quantity"),
+        (&[SIZE, "500Mi"][..], "smaller than 1Gi"),
+        (
+            &[CLASS, "Standard_RWO"][..],
+            "is not the name of a StorageClass",
+        ),
+    ] {
+        let stderr = charter(args).unwrap_err();
+        assert!(stderr.contains(why), "{args:?}: {stderr}");
+    }
+}

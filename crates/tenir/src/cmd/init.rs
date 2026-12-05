@@ -10,9 +10,10 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use tenir_record::Name;
-use tenir_record::charter::ImageCredentialProvider;
+use tenir_record::charter::{DatabaseVolume, ImageCredentialProvider};
 use tenir_record::values::{
-    BucketName, Login, NodePath, RegistryPath, StorageEndpoint, StorageRegion,
+    BucketName, Login, NodePath, Quantity, RegistryPath, StorageClassName, StorageEndpoint,
+    StorageRegion,
 };
 
 #[derive(Debug, clap::Args)]
@@ -35,7 +36,8 @@ pub struct Init {
 }
 
 /// `tenir init`'s flags: [`Init`]'s, which onboarding fills too, the
-/// snapshot bucket and the nodes' image credential provider.
+/// snapshot bucket, the nodes' image credential provider and the volume of
+/// Agent Substrate's database.
 #[derive(Debug, clap::Args)]
 pub struct InitCommand {
     #[command(flatten)]
@@ -44,6 +46,59 @@ pub struct InitCommand {
     pub snapshot_storage: SnapshotStorageArgs,
     #[command(flatten)]
     pub image_credential_provider: ImageCredentialProviderArgs,
+    #[command(flatten)]
+    pub database_volume: DatabaseVolumeArgs,
+}
+
+/// The volume of Agent Substrate's database, for the charter's
+/// `databaseVolume`.
+#[derive(Debug, Default, clap::Args)]
+pub struct DatabaseVolumeArgs {
+    /// The size of Agent Substrate's database volume, such as 100Gi, for
+    /// the charter's databaseVolume. A cloud's disk quota must allow it.
+    /// Without it, 500Gi.
+    #[arg(long, value_name = "SIZE")]
+    pub database_volume_size: Option<String>,
+    /// The StorageClass that Agent Substrate's database volume is made
+    /// from, for the charter's databaseVolume. Without it, the cluster's
+    /// default.
+    #[arg(long, value_name = "CLASS")]
+    pub database_storage_class: Option<String>,
+}
+
+/// The database volume that the two flags name, checked as the charter
+/// checks it; none without either.
+pub fn database_volume(
+    size: Option<&str>,
+    storage_class: Option<&str>,
+) -> anyhow::Result<Option<DatabaseVolume>> {
+    if size.is_none() && storage_class.is_none() {
+        return Ok(None);
+    }
+    let size = match size {
+        Some(size) => {
+            let size = Quantity::parse(size)
+                .map_err(anyhow::Error::msg)
+                .context("--database-volume-size")?;
+            if let Some(problem) = DatabaseVolume::size_problem(&size) {
+                bail!("--database-volume-size: {problem}");
+            }
+            Some(size)
+        }
+        None => None,
+    };
+    let storage_class = match storage_class {
+        Some(class) => Some(
+            StorageClassName::parse(class)
+                .map_err(anyhow::Error::msg)
+                .context("--database-storage-class")?,
+        ),
+        None => None,
+    };
+    Ok(Some(DatabaseVolume {
+        size,
+        storage_class,
+    }))
 }
 
 /// The nodes' image credential provider, for the charter's
@@ -116,6 +171,10 @@ const STORAGE_LINE: &str = "# snapshotStorage: { endpoint: https://objects.examp
 /// image credential provider replace.
 const PROVIDER_LINE: &str = "# imageCredentialProvider: { config: /etc/kubelet/credential-providers.yaml, binDir: /usr/libexec/kubelet-plugins }\n";
 
+/// The commented line of the charter template that the two flags of the
+/// database volume replace.
+const VOLUME_LINE: &str = "# databaseVolume: { size: 100Gi, storageClass: standard-rwo }\n";
+
 /// The charter's `snapshotStorage` line for these flags, checked as the
 /// charter checks it; none without them.
 fn storage_line(args: &SnapshotStorageArgs) -> anyhow::Result<Option<String>> {
@@ -143,7 +202,8 @@ fn storage_line(args: &SnapshotStorageArgs) -> anyhow::Result<Option<String>> {
 }
 
 /// The files `init` writes, by path, filled in for these arguments, the
-/// charter's snapshot bucket and the nodes' image credential provider.
+/// charter's snapshot bucket, the nodes' image credential provider and the
+/// database volume.
 fn files_for(command: &InitCommand) -> anyhow::Result<Vec<(String, String)>> {
     let storage = &command.snapshot_storage;
     let provider = &command.image_credential_provider;
@@ -152,11 +212,39 @@ fn files_for(command: &InitCommand) -> anyhow::Result<Vec<(String, String)>> {
         provider.image_credential_provider_config.as_deref(),
         provider.image_credential_provider_bin_dir.as_deref(),
     )?;
+    let volume = database_volume(
+        command.database_volume.database_volume_size.as_deref(),
+        command.database_volume.database_storage_class.as_deref(),
+    )?;
     let mut files = files_from(&command.init)?;
     let (_, charter) = &mut files[0];
     *charter = charter_with_storage(charter, storage)?;
     *charter = charter_with_provider(charter, provider.as_ref())?;
+    *charter = charter_with_database_volume(charter, volume.as_ref())?;
     Ok(files)
+}
+
+/// The charter `init` writes, with its `databaseVolume` line for `volume`,
+/// or as it is without one.
+pub fn charter_with_database_volume(
+    charter: &str,
+    volume: Option<&DatabaseVolume>,
+) -> anyhow::Result<String> {
+    let Some(volume) = volume else {
+        return Ok(charter.to_owned());
+    };
+    if !charter.contains(VOLUME_LINE) {
+        bail!("the charter template no longer has the line --database-volume-size fills");
+    }
+    let mut fields = Vec::new();
+    if let Some(size) = &volume.size {
+        fields.push(format!("size: \"{size}\""));
+    }
+    if let Some(class) = &volume.storage_class {
+        fields.push(format!("storageClass: \"{class}\""));
+    }
+    let line = format!("databaseVolume: {{ {} }}\n", fields.join(", "));
+    Ok(charter.replacen(VOLUME_LINE, &line, 1))
 }
 
 /// The charter `init` writes, with its `imageCredentialProvider` line for

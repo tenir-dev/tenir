@@ -656,6 +656,47 @@ string_schema!(
     "An absolute path on the cluster's nodes."
 );
 
+/// The name of a Kubernetes StorageClass, such as `standard-rwo`: at most 253
+/// lowercase letters, digits, `-` and `.`, starting and ending with a letter
+/// or a digit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StorageClassName {
+    text: String,
+}
+
+impl StorageClassName {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        let valid = text.len() <= 253
+            && edge(text.as_bytes().first())
+            && edge(text.as_bytes().last())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+        if valid {
+            Ok(Self {
+                text: text.to_owned(),
+            })
+        } else {
+            Err(format!(
+                "{text:?} is not the name of a StorageClass, such as standard-rwo: lowercase letters, digits, '-' and '.'"
+            ))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+text_value!(StorageClassName);
+string_deserialize!(StorageClassName);
+string_schema!(
+    StorageClassName,
+    "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$",
+    "The name of a Kubernetes StorageClass."
+);
+
 /// A login on the Git host, such as `alice`, or an app's bot such as
 /// `tenir[bot]`. Logins compare without regard to case, as GitHub's do.
 #[derive(Debug, Clone)]

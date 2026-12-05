@@ -54,7 +54,7 @@ requires:
   - id: default-storage-class
     source: "Agent Substrate v1.0.0, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a 500Gi ReadWriteOnce volume without a storage class"
     check: defaultStorageClass
-    claims: 500Gi
+    claims: { sizeParameter: databaseVolumeSize, storageClassParameter: databaseStorageClass }
   - id: room
     source: "Tenir, docs/reference/upstream.md, Resources on one kind node"
     check:
@@ -96,6 +96,20 @@ parameters:
     default: ""
     change: { class: platform-upgrade, undo: revert }
   - name: imageCredentialProviderBinDir
+    default: ""
+    change: { class: platform-upgrade, undo: revert }
+  # The volume of the bundled PostgreSQL, from the charter's databaseVolume:
+  # its size, upstream's 500Gi by default, and its StorageClass, the
+  # cluster's default when empty. The installer makes the volume once, on a
+  # new install. Kubernetes does not let a StatefulSet's volume claim
+  # change, so on an installed platform a new value fails the install's Job,
+  # and the change is undone.
+  - name: databaseVolumeSize
+    from: charter.databaseVolume
+    default: 500Gi
+    change: { class: platform-upgrade, undo: revert }
+  - name: databaseStorageClass
+    from: charter.databaseVolume
     default: ""
     change: { class: platform-upgrade, undo: revert }
   # AX's server and the keeper, comma-separated SPIFFE IDs.

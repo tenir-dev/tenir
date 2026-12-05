@@ -6,7 +6,8 @@
 # and the Secret ate-snapshot-store-keys, in place of the literal
 # ATE_STORAGE_BACKEND=gcs; atelet's image credential provider flags, mounts
 # and GKE host paths go, so that atelet starts on any node. The markers it
-# leaves are where tenir-manifests puts what the install's settings name.
+# leaves are where tenir-manifests puts what the install's settings name,
+# the size of the bundled PostgreSQL's volume among them.
 # ate-setup asks for a GCS transfer service account on every install but
 # kind's; an install whose snapshot location is s3:// needs none, so that an
 # S3-compatible bucket serves any cluster, kind among them.
@@ -154,6 +155,16 @@
        # Identity for mutual TLS with the ate-apiserver. atelet is not behind a
        # Service, so it uses a podidentity (SPIFFE) cert rather than a servicedns
        # serving cert (which requires DNS SANs it would not have); the
+--- a/manifests/ate-install/postgres/postgres.yaml
++++ b/manifests/ate-install/postgres/postgres.yaml
+@@ -255,4 +255,7 @@ spec:
+           # PANIC that drops every connection. Size also scales provisioned
+           # IOPS/throughput on PD-backed storage classes. The kind overlay
+           # shrinks this claim back down.
++          # Tenir: the size is a setting, this one by default. Tenir's
++          # installer writes another on the line below the marker.
++          # tenir:database-volume-size
+           storage: 500Gi
 --- a/cmd/ate-setup/internal/config/config.go
 +++ b/cmd/ate-setup/internal/config/config.go
 @@ -304,9 +304,10 @@

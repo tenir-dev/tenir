@@ -111,7 +111,7 @@ tenir init --cluster lab --ops avery --from-preflight ../preflight.json \
   --snapshot-endpoint https://fsn1.your-objectstorage.com --snapshot-bucket acme-snapshots --snapshot-region fsn1
 ```
 
-`tenir init` writes the charter `charter/lab.yaml`, the gate's workflow, `CODEOWNERS` and a `README.md`. From the preflight report, the charter's `mustReuse` names the registry: `mustReuse: { registry: registry.example.com/acme }`. With the snapshot flags, its `snapshotStorage` names the bucket and its region; the keys go in no file of the record. With the two flags of the nodes' image credential provider, `imageCredentialProvider` names its paths.
+`tenir init` writes the charter `charter/lab.yaml`, the gate's workflow, `CODEOWNERS` and a `README.md`. From the preflight report, the charter's `mustReuse` names the registry: `mustReuse: { registry: registry.example.com/acme }`. With the snapshot flags, its `snapshotStorage` names the bucket and its region; the keys go in no file of the record. With the two flags of the nodes' image credential provider, `imageCredentialProvider` names its paths. With `--database-volume-size` or `--database-storage-class`, `databaseVolume` names the volume of Agent Substrate's database, which its installer makes on the platform's first build: a cloud's disk quota must allow its size, 500Gi by default.
 
 The charter says what may run on the cluster, each team's share, and what Tenir may do alone, must ask about, or must never do. Read it, then give it a team and the team a share. Edit `charter/lab.yaml` so that `people` and `allocations` read:
 

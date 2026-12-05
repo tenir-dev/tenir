@@ -15,11 +15,15 @@
 #     Host paths of the kubelet's credential provider config and plugins on
 #     the nodes. With both, atelet gets the flags, mounts and volumes that
 #     upstream gives it with GKE's paths.
+#   database-volume-size  The size of the bundled PostgreSQL's volume, such
+#     as 100Gi, in place of upstream's 500Gi. It goes on the line below its
+#     marker in postgres.yaml, the StatefulSet's volume claim.
 set -eu
 settings="${1:-/settings}"
 dir="${2:-/substrate/manifests/ate-install}"
 atelet="${dir}/atelet.yaml"
 api="${dir}/ate-api-server.yaml"
+postgres="${dir}/postgres/postgres.yaml"
 
 store="${settings}/snapshot-store.yaml"
 if [ -s "${store}" ]; then
@@ -78,4 +82,20 @@ EOF
 elif [ -n "${config}${bins}" ]; then
   echo "tenir-manifests: name both image-credential-provider-config and image-credential-provider-bin-dir, or neither" >&2
   exit 1
+fi
+
+if [ -s "${settings}/database-volume-size" ]; then
+  size=$(cat "${settings}/database-volume-size")
+  case "${size}" in
+    *[!0-9A-Za-z.]* | '') size="" ;;
+  esac
+  if ! printf '%s\n' "${size}" | grep -Eqx '[0-9]+(\.[0-9]+)?([kMGTPE]|[KMGTPE]i)?'; then
+    echo "tenir-manifests: database-volume-size must be a size such as 100Gi" >&2
+    exit 1
+  fi
+  sed -i "/^ *# tenir:database-volume-size\$/{n;s|^\( *\)storage: .*\$|\1storage: ${size}|;}" "${postgres}"
+  if ! grep -A 1 '^ *# tenir:database-volume-size$' "${postgres}" | grep -Eqx " *storage: ${size}"; then
+    echo "tenir-manifests: ${postgres} has no volume claim below the marker tenir:database-volume-size" >&2
+    exit 1
+  fi
 fi

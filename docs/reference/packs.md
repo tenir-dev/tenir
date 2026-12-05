@@ -174,7 +174,15 @@ The `tenir` pack has no `images`. The keeper's image is its `image` parameter, o
 
 ## `requires`
 
-What the cluster must offer. Each requirement has an `id`, a `source` and a `check`. A `defaultStorageClass` check also takes `claims`, the size of the volume the pack claims from that class, such as `500Gi`: `tenir preflight` tells it, since a cloud's disk quota must allow it.
+What the cluster must offer. Each requirement has an `id`, a `source` and a `check`. A `defaultStorageClass` check also takes `claims`, the volume the pack claims from that class: `tenir preflight` tells its size, since a cloud's disk quota must allow it. `claims` is a size, such as `10Gi`, or the pack's parameters that set the volume, `{ sizeParameter, storageClassParameter }`. The size parameter's default must be a size. Preflight then judges the size and the StorageClass that the charter gives, or the defaults, and a volume claimed from a StorageClass it names needs that class instead of a default one:
+
+```yaml
+# packs/agent-substrate/pack.yaml
+  - id: default-storage-class
+    source: "Agent Substrate v1.0.1, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a 500Gi ReadWriteOnce volume without a storage class"
+    check: defaultStorageClass
+    claims: { sizeParameter: databaseVolumeSize, storageClassParameter: databaseStorageClass }
+```
 
 ```yaml
 # packs/agent-substrate/pack.yaml
@@ -203,7 +211,7 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `nodeArchitecture: [...]` | Every node has the same architecture, one of these (`amd64`, `arm64`). |
 | `kernel: { min, backports }` | Every node runs at least `min`, or at least one of the `backports` in that backport's older series. A backport must be older than `min`. A vendor kernel that looks older is unknown, since it may carry the backport. |
 | `memoryPressure` | Every node's kernel counts memory pressure (PSI). The API does not show it, so this is always reported as unknown, with where to look on a node. Without it, Tenir does not learn that a run was killed for memory: [How the upstream projects behave](upstream.md#usage-records) says why. |
-| `defaultStorageClass` | A StorageClass is marked as the default. |
+| `defaultStorageClass` | A StorageClass is marked as the default, or, when the volume claimed names a StorageClass, the cluster has that class. |
 | `room: { cpu, memory }` | The nodes have this much allocatable CPU and memory left over. Neither may be zero. |
 | `registry` | The workers can pull from the charter's registry. |
 | `snapshotStorage` | The installer has somewhere to keep snapshots. |
@@ -637,6 +645,7 @@ Every parameter of the shipped packs, with what fills it:
 | `agent-substrate` | `namespace` | | `ate-system` | `platform-upgrade`, `restore` | |
 | | `snapshotEndpoint`, `snapshotBucket`, `snapshotRegion` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the charter's `snapshotStorage`, with the region `us-east-1` when it names none. Every cluster, kind's too, needs one: the installer has no store of its own |
 | | `imageCredentialProviderConfig`, `imageCredentialProviderBinDir` | | empty | `platform-upgrade`, `revert` | the charter's `imageCredentialProvider`. Without it, an upgrade keeps what ops set in `platform.yaml`. They are two paths on the nodes: the image credential provider's config file and the folder of its plugins. Needed when the registry asks the nodes to sign in. Set both or neither. On GKE, for example, they are `/etc/srv/kubernetes/cri_auth_config.yaml` and `/home/kubernetes/bin` |
+| | `databaseVolumeSize`, `databaseStorageClass` | `charter.databaseVolume` | `500Gi`, empty | `platform-upgrade`, `revert` | the charter's `databaseVolume`, on a new install: the size of the volume that Agent Substrate's PostgreSQL claims, and the StorageClass it is made from, the cluster's default when empty. A cloud's disk quota must allow the size. The installer makes the volume once, so an upgrade keeps the values the platform was installed with, whatever the charter says by then. Kubernetes refuses a change to a StatefulSet's volume claim: a new value in `platform.yaml` on an installed platform fails the install's Job, and the change is undone |
 | | `routerIdentities` | `platform.routerIdentities` | | `reach`, `revert` | AX's server and the keeper, as SPIFFE IDs |
 | | `globalOwners` | `platform.globalOwners` | | `reach`, `revert` | AX's server account |
 | | `rolloutTimeout` | | `5m` | `platform-patch`, `revert` | |

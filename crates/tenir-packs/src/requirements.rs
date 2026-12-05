@@ -11,9 +11,8 @@ use std::fmt;
 
 use serde::Serialize;
 use tenir_record::name::Name;
-use tenir_record::values::Quantity;
 
-use crate::model::{Architecture, Check, KernelVersion, MinorVersion, Pack};
+use crate::model::{Architecture, Check, Claim, KernelVersion, MinorVersion, Pack};
 
 /// What preflight saw. `None` means the fact could not be read.
 #[derive(Debug, Clone, Default)]
@@ -153,12 +152,22 @@ pub struct Finding {
     pub reason: String,
 }
 
-/// Judges every requirement of `pack` against what was observed.
-pub fn evaluate(pack: &Pack, observed: &Observations) -> Vec<Finding> {
+/// Judges every requirement of `pack` against what was observed, with
+/// `parameters` for the pack's parameters that are given, by name, and the
+/// pack's defaults for the rest.
+pub fn evaluate(
+    pack: &Pack,
+    observed: &Observations,
+    parameters: &BTreeMap<String, String>,
+) -> Vec<Finding> {
     pack.requires
         .iter()
         .map(|requirement| {
-            let (status, reason) = judge(&requirement.check, requirement.claims.as_ref(), observed);
+            let claim = requirement
+                .claims
+                .as_ref()
+                .map(|claims| claims.claim(pack, |name| parameters.get(name).cloned()));
+            let (status, reason) = judge(&requirement.check, claim.as_ref(), observed);
             Finding {
                 pack: pack.name.clone(),
                 id: requirement.id.clone(),
@@ -170,7 +179,7 @@ pub fn evaluate(pack: &Pack, observed: &Observations) -> Vec<Finding> {
         .collect()
 }
 
-fn judge(check: &Check, claims: Option<&Quantity>, observed: &Observations) -> (Status, String) {
+fn judge(check: &Check, claim: Option<&Claim>, observed: &Observations) -> (Status, String) {
     match check {
         Check::Kubernetes { min, max } => kubernetes(*min, *max, observed),
         Check::ApiResources { group, resources } => api_resources(group, resources, observed),
@@ -191,7 +200,7 @@ fn judge(check: &Check, claims: Option<&Quantity>, observed: &Observations) -> (
              learn that a run was killed for memory"
                 .to_owned(),
         ),
-        Check::DefaultStorageClass => default_storage_class(claims, observed),
+        Check::DefaultStorageClass => default_storage_class(claim, observed),
         Check::Room { cpu, memory } => room(cpu.millis(), memory.millis() / 1000, observed),
         Check::Registry => registry(observed),
         Check::SnapshotStorage => snapshot_storage(observed),
@@ -350,10 +359,33 @@ fn new_enough(found: &KernelVersion, min: &KernelVersion, backports: &[KernelVer
         })
 }
 
-fn default_storage_class(claims: Option<&Quantity>, observed: &Observations) -> (Status, String) {
+fn default_storage_class(claim: Option<&Claim>, observed: &Observations) -> (Status, String) {
     let Some(classes) = &observed.storage_classes else {
         return (Status::Unknown, format!("the storage classes {UNREAD}"));
     };
+    // A volume claimed from a class it names needs that class, not a default.
+    if let Some(Claim {
+        size,
+        storage_class: Some(name),
+    }) = claim
+    {
+        let Some(class) = classes.iter().find(|c| &c.name == name) else {
+            return (
+                Status::NotMet,
+                format!(
+                    "a volume of {size} is to be claimed from the StorageClass {name}, which the cluster does not have"
+                ),
+            );
+        };
+        return (
+            Status::Met,
+            format!(
+                "A volume of {size} will be claimed from {name} (provisioner {}): {}",
+                class.provisioner,
+                quota(size, "name a StorageClass of a cheaper kind")
+            ),
+        );
+    }
     let defaults: Vec<&StorageClass> = classes.iter().filter(|c| c.default).collect();
     if defaults.is_empty() {
         return (
@@ -366,7 +398,7 @@ fn default_storage_class(claims: Option<&Quantity>, observed: &Observations) -> 
         .map(|c| c.name.as_str())
         .collect::<Vec<_>>()
         .join(" and ");
-    let Some(size) = claims else {
+    let Some(Claim { size, .. }) = claim else {
         return (Status::Met, format!("{names} is the default StorageClass"));
     };
     // Only a default class is read: whether the cloud's disk quota allows the
@@ -379,13 +411,18 @@ fn default_storage_class(claims: Option<&Quantity>, observed: &Observations) -> 
     (
         Status::Met,
         format!(
-            "{names} is the default StorageClass. A volume of {} will be claimed from {from}: \
-             on a cloud, its disk quota must allow {}, or the volume is never made and the \
-             install fails. If it does not, make a StorageClass of a cheaper kind the default, \
-             or ask for a higher quota",
-            size.as_str(),
-            size.as_str()
+            "{names} is the default StorageClass. A volume of {size} will be claimed from {from}: {}",
+            quota(size, "make a StorageClass of a cheaper kind the default")
         ),
+    )
+}
+
+/// What a cloud's disk quota must allow, and what to do when it does not.
+fn quota(size: &str, cheaper: &str) -> String {
+    format!(
+        "on a cloud, its disk quota must allow {size}, or the volume is never made and the \
+         install fails. If it does not, claim a smaller volume, {cheaper}, or ask for a \
+         higher quota"
     )
 }
 
@@ -531,6 +568,13 @@ mod tests {
 
     fn status(check: Check, observed: &Observations) -> (Status, String) {
         judge(&check, None, observed)
+    }
+
+    fn claim(size: &str, storage_class: Option<&str>) -> Claim {
+        Claim {
+            size: size.to_owned(),
+            storage_class: storage_class.map(str::to_owned),
+        }
     }
 
     fn server(minor: u32) -> Option<ServerVersion> {
@@ -768,14 +812,18 @@ mod tests {
             ]),
             ..Observations::default()
         };
-        let size = Quantity::parse("500Gi").expect("a quantity");
-        let (status, why) = judge(&Check::DefaultStorageClass, Some(&size), &observed);
+        let (status, why) = judge(
+            &Check::DefaultStorageClass,
+            Some(&claim("500Gi", None)),
+            &observed,
+        );
         // Met, as with no size: nothing here asks the cloud about its quota.
         assert_eq!(status, Status::Met);
         for words in [
             "premium-rwo is the default StorageClass",
             "A volume of 500Gi will be claimed from premium-rwo (provisioner pd.csi.storage.gke.io)",
             "disk quota must allow 500Gi",
+            "claim a smaller volume",
             "a StorageClass of a cheaper kind the default",
             "a higher quota",
         ] {
@@ -785,6 +833,63 @@ mod tests {
         // Without a size, the words are the short ones.
         let (_, short) = judge(&Check::DefaultStorageClass, None, &observed);
         assert_eq!(short, "premium-rwo is the default StorageClass");
+        // Another size is the one told.
+        let (_, smaller) = judge(
+            &Check::DefaultStorageClass,
+            Some(&claim("100Gi", None)),
+            &observed,
+        );
+        assert!(
+            smaller.contains("A volume of 100Gi will be claimed from premium-rwo"),
+            "{smaller}"
+        );
+        assert!(smaller.contains("must allow 100Gi"), "{smaller}");
+    }
+
+    /// A volume claimed from a class it names needs that class, and no
+    /// default.
+    #[test]
+    fn a_named_storage_class_is_the_one_judged() {
+        let observed = Observations {
+            storage_classes: Some(vec![StorageClass {
+                name: "budget-ssd".into(),
+                provisioner: "pd.csi.storage.gke.io".into(),
+                default: false,
+            }]),
+            ..Observations::default()
+        };
+        let judged = |class| {
+            judge(
+                &Check::DefaultStorageClass,
+                Some(&claim("100Gi", Some(class))),
+                &observed,
+            )
+        };
+        let (status, why) = judged("budget-ssd");
+        assert_eq!(status, Status::Met, "{why}");
+        for words in [
+            "A volume of 100Gi will be claimed from budget-ssd (provisioner pd.csi.storage.gke.io)",
+            "disk quota must allow 100Gi",
+            "name a StorageClass of a cheaper kind",
+        ] {
+            assert!(why.contains(words), "{words:?} is not in {why:?}");
+        }
+        assert_eq!(
+            judged("premium-rwo"),
+            (
+                Status::NotMet,
+                "a volume of 100Gi is to be claimed from the StorageClass premium-rwo, which the cluster does not have".to_owned()
+            )
+        );
+        assert_eq!(
+            judge(
+                &Check::DefaultStorageClass,
+                Some(&claim("100Gi", Some("budget-ssd"))),
+                &Observations::default()
+            )
+            .0,
+            Status::Unknown
+        );
     }
 
     #[test]
