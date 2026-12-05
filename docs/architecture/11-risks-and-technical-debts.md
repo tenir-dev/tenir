@@ -43,5 +43,5 @@ What the packs and the keeper do not do yet is listed with the [pack format](../
 
 Two more:
 
-- Nothing checks that a release's images are in the registry before an upgrade starts. Ops run `tenir copy-images` first ([#182](https://github.com/tenir-dev/tenir/issues/182)). See [upgrading](../guides/upgrading.md#before-an-upgrade-copy-the-images).
+- The keeper looks for a release's images in the registry before an upgrade, but not before the first build: there, `tenir onboard` copies them before it installs. See [upgrading](../guides/upgrading.md#before-an-upgrade-copy-the-images).
 - AX's upgrade takes no backup of AX's database ([#183](https://github.com/tenir-dev/tenir/issues/183)). See [upgrading](../guides/upgrading.md#ax).

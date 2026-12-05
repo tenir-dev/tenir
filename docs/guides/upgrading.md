@@ -6,7 +6,7 @@ This guide explains how Tenir moves itself, and the components it keeps, to newe
 
 - A Tenir release carries one set of pins: the version of every component it can install, and the digest of every image. The packs that hold them are built into the `tenir` binary and the keeper's image.
 - To get newer components, a cluster moves to a newer Tenir release. The keeper finds the new release, moves itself to it, and the new keeper then moves each component to the version it pins.
-- Before that, ops copy the new release's images into the cluster's registry with `tenir copy-images`. Nothing else checks that they are there.
+- Before that, ops copy the new release's images into the cluster's registry with `tenir copy-images`. The keeper starts no move of a component until the registry holds every image its plan pins.
 - Every move is a series of pull requests to the record, one per step. Each step is applied by Argo CD, checked, and recorded with its evidence in the changelog before the next one opens. A step that fails its checks is undone where its pack says a revert undoes it, and goes to ops as a decision.
 - With the charter that `tenir init` writes, ops approve every upgrade step.
 - `tenir pin` keeps a component where it is. `tenir hold` stops every change Tenir makes.
@@ -27,7 +27,7 @@ The keeper knows only the pins of the release it runs, and moves a component onl
 
 ## Before an upgrade: copy the images
 
-The cluster pulls every image from your registry, by digest. The keeper copies no image, and nothing checks that the new release's images are in the registry before the upgrade starts ([#182](https://github.com/tenir-dev/tenir/issues/182)). So copy them first, with the new release's `tenir`:
+The cluster pulls every image from your registry, by digest. The keeper copies no image, so copy them first, with the new release's `tenir`:
 
 ```bash
 tenir copy-images --to <registry> --registry-config <push file>
@@ -35,13 +35,17 @@ tenir copy-images --to <registry> --registry-config <push file>
 
 It reads Tenir's own images from `ghcr.io/tenir-dev` with no sign-in. On a machine that cannot reach `ghcr.io`, add `--from-layouts` with the images as files, as [the reference](../reference/cli.md#tenir-copy-images) says.
 
-`tenir copy-images` copies Tenir's own image first and tags it with the release's version. When the keeper's image comes from your registry, as `tenir onboard` sets it up, that tag is what the keeper looks for. So the keeper may open the first pull request, `Move tenir <version>: the image step`, while the other images are still being copied. **Approve nothing until `tenir copy-images` has ended.** Its last lines say how it went. On GKE, with 21 images:
+`tenir copy-images` copies the images the packs pin first, and Tenir's own image last, tagged with the release's version. When the keeper's image comes from your registry, as `tenir onboard` sets it up, that tag is what the keeper looks for. So the keeper finds the new release only once the other images are in. The last lines of `tenir copy-images` say how it went. On GKE, with 21 images:
 
 ```text
 21 images: 11 copied, 10 there already, 0 failed.
 ```
 
 It took 131 seconds there.
+
+The keeper checks too. Before the first pull request of a component's move, it looks in your registry for every image the plan pins, with the pull credentials it reads the registry with already. While one is missing, or the registry does not answer for one, the keeper opens nothing. `tenir status` then says `waiting:`, names the missing images, and gives the `tenir copy-images` command that copies them. Once they are all there, the move starts on the next tick.
+
+Tenir's own move does not wait: the keeper found the new release's image in your registry, and the `tenir` pack pins no other. If the copy failed part of the way, Tenir may still move itself; the next component's move then waits for its images. The first build is not held this way: `tenir onboard` copies the images before it installs.
 
 ## How Tenir moves itself
 
@@ -344,7 +348,6 @@ The whole upgrade took 40 minutes, from the start of the copy to the last merge.
 
 ## Known limits
 
-- **Nothing checks that the images are there** ([#182](https://github.com/tenir-dev/tenir/issues/182)). Run `tenir copy-images` before the upgrade, and approve nothing until it ends. See [before an upgrade](#before-an-upgrade-copy-the-images).
 - **AX's upgrade takes no backup of AX's database** ([#183](https://github.com/tenir-dev/tenir/issues/183)). See [AX](#ax).
 - **Runs pause.** From the `pause` step until the move is done, a run that someone asks for is refused with `409 Conflict`. This is by design.
 

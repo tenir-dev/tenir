@@ -5118,9 +5118,9 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
     let list = stdout(&listed);
     let tenir_to = list
         .lines()
-        .next()
+        .last()
         .and_then(|line| line.split_whitespace().nth(1))
-        .expect("Tenir's own image first");
+        .expect("Tenir's own image last");
     let (_, at) = tenir_to.split_once('/').expect("a registry");
     let (name, tag) = at.rsplit_once(':').expect("Tenir's own image by its tag");
     looked_up.insert(format!("/v2/{name}/manifests/{tag}"));

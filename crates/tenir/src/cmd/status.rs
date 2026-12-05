@@ -104,7 +104,7 @@ fn last(status: &Value) -> String {
             short(&field("applied")),
             field("why")
         ),
-        "awaitingSignIn" => format!("waiting: {}", field("why")),
+        "awaitingSignIn" | "awaitingImages" => format!("waiting: {}", field("why")),
         "unnamed" => format!(
             "asking who brought {} onto the default branch; the cluster stays on {}",
             short(&field("revision")),

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The step `images`: every image this release runs, copied into the
-//! cluster's registry by digest, Tenir's own first, so that the cluster
+//! cluster's registry by digest, Tenir's own last, so that the cluster
 //! pulls only from the registry its owners chose. An image there already is
 //! left alone, so a run again copies only what is missing. With
 //! `--images-from`, the images come from OCI image layouts on disk, for a
