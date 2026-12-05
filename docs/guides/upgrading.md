@@ -102,7 +102,7 @@ Once the step has merged, the keeper:
 3. runs the step's checks from the pack, such as a Deployment being ready or a Job having completed;
 4. writes each check's result and evidence into the changelog entry, and opens the next step.
 
-When every step has passed, a last pull request, `Move <component> <version>: done`, moves the component's version in `platform.yaml`. When the keeper starts another change in the same tick, such as the next component's move, that change's first pull request moves the version instead, and no pull request only says "done". It does not before an upgrade whose every step undoes by a revert, such as AX's. Until a step renders a file, that file stays as it was committed: an upgrade moves each file at the step that renders it.
+When every step has passed, a last pull request, `Move <component> <version>: done`, moves the component's version in `platform.yaml`. When the keeper starts another change in the same tick, such as the next component's move, that change's first pull request moves the version instead, and no pull request only says "done". It does not before an upgrade whose every step undoes by a revert, which no pack of this release has. Until a step renders a file, that file stays as it was committed: an upgrade moves each file at the step that renders it.
 
 `tenir status` shows a change under way on the component's line, with the step it is at and its changelog entry.
 
@@ -118,7 +118,7 @@ Every step names how it is undone:
 
 When a step fails its checks, the keeper opens a pull request titled `Move <component> <version>: the <step> step failed its checks`, with the evidence. It carries a decision for ops, `decisions/<entry>-<step>-check.yaml`, with two options: `retry`, which runs the step again, and `leave`, "Keep the component at its version for now". A later try that fails has a decision of its own, `decisions/<entry>-<step>-check-<n>.yaml` for try `n`, since a decision is answered only once. What else the pull request does depends on the step's undo:
 
-- **A `revert` step in an upgrade whose steps are all `revert`**, as AX's are: the whole upgrade goes back. The cluster's tree under `platform/<cluster>/` returns to the commit where the change began, as it was committed there, and the gate accepts it by comparing it with that commit.
+- **A `revert` step in an upgrade whose steps are all `revert`**, which no pack of this release has: the whole upgrade goes back. The cluster's tree under `platform/<cluster>/` returns to the commit where the change began, as it was committed there, and the gate accepts it by comparing it with that commit.
 - **Tenir's own `image` step**: the `tenir` component goes back to what it was where the move began.
 - **A `restore` step**: Tenir does not restore by itself. The change stays at the failed step and waits for ops.
 
@@ -141,11 +141,12 @@ When the change was undone, `leave` keeps the component where it is: Tenir does 
 
 ### AX
 
-Everything AX stores for Tenir can be made again from the record, so every step of AX's upgrade is undone by a revert, and a failed step reverts the whole upgrade. The schedules stay paused from the first step until the workloads switch.
+Once no run is running, AX's database is backed up before it moves, since a new commit may migrate AX's schema or move PostgreSQL to a new major version. A revert cannot take either back, so the backup step and every step after it are undone by `restore`: a failed step stops the upgrade there and goes to ops. The schedules stay paused from the first step until the workloads switch.
 
 | Step | What happens |
 | --- | --- |
 | `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. |
+| `backup-database` | `pg_dump` of AX's database, copied onto the volume `ax-backup` in AX's namespace, `ax-system` by default. Tenir takes the backup, and does not restore from it by itself. The volume is as large as the database's, `databaseSize`, from the same StorageClass. It stays after the move, and Argo CD neither prunes it nor counts it out of sync; ops delete it. Each move adds one dump, `ax-before-<commit>.dump`, to that volume and to the database's own volume; ops delete the old ones. Check: the Job `ax-upgrade-backup` has completed. |
 | `database` | AX's PostgreSQL and the Job that makes its password move, now that no run is running. Checks: the Job has completed, and the database is ready. |
 | `server` | AX's server, its roles and its network policy move to the new commit. Checks: the server is ready, `/healthz` answers, and a canary task runs. |
 | `wrap` | The keeper wraps every placed workload's original image again, with the new commit's runner layer. |
@@ -154,9 +155,9 @@ Everything AX stores for Tenir can be made again from the record, so every step 
 | `switch` | The workloads move to their new images, and the schedules resume. |
 | `clean` | What the old commit left is removed. |
 
-The AX pack takes no backup of its database ([#183](https://github.com/tenir-dev/tenir/issues/183)). What it holds can be made again from the record, and a revert puts the old image back on the same volume. That suits a newer image of the same major version of PostgreSQL. A new major version does not read the data of the one before, so a release must not move AX's database to one until the pack has a step for it.
+The backup is what ops restore when a failed step leaves AX's database changed. A new major version of PostgreSQL does not read the data of the one before, and the `database` step does not convert it: a release that moves AX's database to one fails that step, and ops restore the dump into the new version.
 
-AX's server and its runner have to come from the same commit, so an AX upgrade cannot be tried beside the running one on the same cluster. The workloads' proof comes after the server has moved, and a failed proof rolls the whole upgrade back.
+AX's server and its runner have to come from the same commit, so an AX upgrade cannot be tried beside the running one on the same cluster. The workloads' proof comes after the server has moved, and a failed proof stops the upgrade there, with the schedules paused, until ops decide.
 
 ### Agent Substrate
 
@@ -348,12 +349,11 @@ The whole upgrade took 40 minutes, from the start of the copy to the last merge.
 
 ## Known limits
 
-- **AX's upgrade takes no backup of AX's database** ([#183](https://github.com/tenir-dev/tenir/issues/183)). See [AX](#ax).
 - **Runs pause.** From the `pause` step until the move is done, a run that someone asks for is refused with `409 Conflict`. This is by design.
 
 ## How Tenir tests upgrades
 
-- **AX.** An end-to-end scenario builds the platform with the previous release's AX commit and keeps two sample workloads on it. The keeper then runs with this release's packs and moves AX through all eight steps, and both workloads must end kept and running on the new commit, with every step and its evidence in the changelog entry.
+- **AX.** An end-to-end scenario builds the platform with the previous release's AX commit and keeps two sample workloads on it. The keeper then runs with this release's packs and moves AX through all nine steps, and both workloads must end kept and running on the new commit, with every step and its evidence in the changelog entry.
 - **Agent Substrate.** An end-to-end scenario builds the platform with Agent Substrate `v1.0.0` and its workers, and keeps a sample workload on it. The keeper then runs with this release's packs and moves both to `v1.0.1`. Every step's Job must run, the workers and the API server must move to the new images, the API server only after the database's backup, and the workload must still run. This scenario has not run yet. The same move ran on GKE, outside the suite, as [an upgrade on GKE](#an-upgrade-on-gke) shows.
 - **Several components in one release.** The keeper's tests drive Tenir's own move, then Agent Substrate with its workers, against a local Git host with the gate, with the keeper's judging of `main`, and AX after them. On GKE, Tenir's move and then Agent Substrate's with its workers ran on a cluster. A release that also moves AX has not.
 - **Tenir itself.** Covered by the keeper's tests against a local Git host, and run once on GKE. A new release that does not start has been tried against the local Git host only.

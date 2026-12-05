@@ -202,8 +202,10 @@ pub fn declined_as<'r>(record: &'r Snapshot, cluster: &Name, stem: &str) -> Opti
 
 /// Whether a failed step of `planned` may take the cluster's whole tree back
 /// to the commit the change began from: an upgrade whose every step undoes
-/// by a revert, as AX's. Such a change begins from a commit where no other
-/// change is under way, so that going back to it leaves no change half done.
+/// by a revert. No shipped pack's upgrade does: AX's and Agent Substrate's
+/// back their databases up and are restored from there. Such a change begins
+/// from a commit where no other change is under way, so that going back to
+/// it leaves no change half done.
 pub fn goes_back_whole(planned: &crate::plan::Planned) -> bool {
     planned.phase == Phase::Upgrade
         && planned

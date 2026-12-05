@@ -3617,10 +3617,11 @@ where
         );
         // A step that a revert undoes goes back: an install takes the
         // component out, and a removal leaves it as it was. An upgrade that a
-        // revert undoes throughout, as AX's, goes back whole: the change
-        // clears, so the component renders at its old version, with its old
-        // images and its schedules running. Other upgrades' steps undo by
-        // restoring, which this release cannot render.
+        // revert undoes throughout goes back whole: the change clears, so the
+        // component renders at its old version, with its old images and its
+        // schedules running. Other upgrades' steps, AX's and Agent
+        // Substrate's from their backup on, undo by restoring, which this
+        // release cannot render.
         if step.undo == tenir_record::UndoKind::Revert {
             let whole = steps
                 .iter()

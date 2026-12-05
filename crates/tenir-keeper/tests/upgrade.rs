@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! AX's upgrade with fake adapters: the keeper pauses the schedules and
-//! waits for the running run, wraps the workload's image with the new
-//! runner, proves it, switches to it and finishes; or, when the proof
-//! fails, reverts the whole upgrade and opens one decision for ops.
+//! waits for the running run, backs the database up, wraps the workload's
+//! image with the new runner, proves it, switches to it and finishes; or,
+//! when the proof fails, stops there and opens one decision for ops. An
+//! upgrade that a revert undoes throughout goes back whole instead.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -517,6 +518,7 @@ async fn an_ax_upgrade_pauses_wraps_proves_switches_and_finishes() {
         steps,
         [
             "the pause step",
+            "the backup-database step",
             "the database step",
             "the server step",
             "the wrap step",
@@ -555,6 +557,7 @@ async fn an_ax_upgrade_pauses_wraps_proves_switches_and_finishes() {
         .collect();
     for action in [
         "pause-runs",
+        "backup-database",
         "wrap-images",
         "apply-objects",
         "prove-workloads",
@@ -567,10 +570,112 @@ async fn an_ax_upgrade_pauses_wraps_proves_switches_and_finishes() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
+/// The new server may have changed the database by the time the proof runs,
+/// so a failed proof leaves AX's upgrade where it stands, with its backup,
+/// and asks ops once.
 #[tokio::test]
-async fn a_failed_proof_reverts_the_whole_ax_upgrade_and_asks_ops_once() {
+async fn a_failed_proof_stops_ax_s_upgrade_there_and_asks_ops_once() {
     let dir = TempDir::new().unwrap();
     let keeper = keeper(&dir, "no-image-passes");
+    let lab = Name::new("lab").unwrap();
+    let mut opened = Vec::new();
+    for _ in 0..80 {
+        match keeper.tick().await {
+            Status::Opened { title, .. } => opened.push(title),
+            Status::Idle { .. } | Status::HeldBack { .. } => break,
+            Status::Failed { error, .. } => panic!("{error}"),
+            Status::Waiting {
+                change,
+                title,
+                gate,
+            } => {
+                assert!(
+                    format!("{gate:?}").contains("approval from ops"),
+                    "{title}: {gate:?}"
+                );
+                approve(&keeper, change).await;
+            }
+            _ => {}
+        }
+    }
+    let failed: Vec<&String> = opened
+        .iter()
+        .filter(|t| t.contains("the prove step failed its checks"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{opened:#?}");
+    assert!(
+        !opened.iter().any(|t| t.ends_with("the switch step")),
+        "{opened:#?}"
+    );
+
+    let record = head(&keeper).await;
+    let platform = &record.platforms[&lab];
+    let ax = platform.component("ax").unwrap();
+    let change = ax.change.as_ref().expect("the upgrade stays under way");
+    assert_eq!(change.step.as_str(), "prove", "it stops at the failed step");
+    assert_eq!(change.target.as_deref(), Some(NEW_AX));
+    assert!(platform.paused(), "the schedules stay paused");
+    assert!(
+        platform.workloads[0]
+            .image
+            .as_str()
+            .ends_with(&"d".repeat(64)),
+        "the workload keeps its image"
+    );
+    assert!(
+        record
+            .files
+            .contains_key("platform/lab/system/ax/upgrade-backup.yaml"),
+        "the backup's Job and volume stay"
+    );
+    let entry = ax_entry(&record);
+    assert_eq!(entry.outcome, None, "nothing is undone");
+    let backed_up = entry
+        .steps
+        .iter()
+        .find(|s| s.id.as_str() == "backup-database")
+        .expect("the backup step");
+    assert_eq!(
+        backed_up.result,
+        Some(tenir_record::changelog::StepResult::Passed),
+        "{backed_up:?}"
+    );
+    assert!(
+        backed_up
+            .checks
+            .iter()
+            .any(|c| c.name == "backup-database" && c.result == CheckResult::Passed),
+        "{backed_up:?}"
+    );
+    let open: Vec<_> = record
+        .decisions
+        .iter()
+        .filter(|(_, d)| d.is_open() && d.owner.to_string() == "ops")
+        .collect();
+    assert_eq!(
+        open.len(),
+        1,
+        "one decision for ops: {:#?}",
+        open.iter()
+            .map(|(id, d)| (id.to_string(), d.question.clone()))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// AX's pack with every upgrade step undone by a revert, as it was before
+/// its upgrade backed the database up: an upgrade that goes back whole.
+fn reverting(ax: &str) -> (String, String) {
+    (
+        "ax/pack.yaml".to_owned(),
+        ax.replace("      undo: restore\n", "      undo: revert\n"),
+    )
+}
+
+#[tokio::test]
+async fn a_failed_proof_of_an_upgrade_that_a_revert_undoes_throughout_goes_back_whole() {
+    let dir = TempDir::new().unwrap();
+    let packs = Index::builtin_with([reverting(&pack("ax"))]).unwrap();
+    let keeper = keeper_of(packs, &dir, "no-image-passes", base(), None);
     let lab = Name::new("lab").unwrap();
     let mut opened = Vec::new();
     for _ in 0..80 {
@@ -759,6 +864,10 @@ async fn follows_upstream_s_order(to: &str, packs: Index) {
 
 /// What the planner plans for `component` on the record `files`.
 fn planned(files: Files, component: &str) -> tenir_keeper::plan::Planned {
+    planned_with(files, component, &Index::builtin().unwrap())
+}
+
+fn planned_with(files: Files, component: &str, packs: &Index) -> tenir_keeper::plan::Planned {
     let (record, errors) = Snapshot::from_files(
         files
             .into_iter()
@@ -777,33 +886,31 @@ fn planned(files: Files, component: &str) -> tenir_keeper::plan::Planned {
         registry_endpoints: Vec::new(),
         registry_read: false,
     };
-    tenir_keeper::plan::plan(
-        &record,
-        &Name::new("lab").unwrap(),
-        &Index::builtin().unwrap(),
-        &inputs,
-    )
-    .components
-    .into_iter()
-    .find(|p| p.component.name.as_str() == component)
-    .unwrap_or_else(|| panic!("no change of {component} is planned"))
+    tenir_keeper::plan::plan(&record, &Name::new("lab").unwrap(), packs, &inputs)
+        .components
+        .into_iter()
+        .find(|p| p.component.name.as_str() == component)
+        .unwrap_or_else(|| panic!("no change of {component} is planned"))
 }
 
-/// A failed step of AX's upgrade takes the cluster's whole tree back to the
-/// commit the upgrade began from, since every step undoes by a revert; so the
+/// A failed step of an upgrade whose every step undoes by a revert takes the
+/// cluster's whole tree back to the commit the upgrade began from; so the
 /// keeper never puts the end of the change before it into its first pull
-/// request. Agent Substrate's upgrade, whose steps mostly restore, and an
-/// install go back a step at a time, and do take that end.
+/// request. AX's and Agent Substrate's upgrades, which restore from their
+/// backup on, and an install go back a step at a time, and do take that end.
 #[test]
 fn only_an_upgrade_that_a_revert_undoes_throughout_goes_back_whole() {
     use tenir_keeper::execute::goes_back_whole;
+    let reverting = Index::builtin_with([reverting(&pack("ax"))]).unwrap();
+    let whole = planned_with(base(), "ax", &reverting);
+    assert_eq!(whole.phase, tenir_record::platform::Phase::Upgrade);
+    assert!(goes_back_whole(&whole), "{:?}", whole.steps);
     let ax = planned(base(), "ax");
-    assert_eq!(ax.phase, tenir_record::platform::Phase::Upgrade);
-    assert!(goes_back_whole(&ax), "{:?}", ax.steps);
+    assert!(!goes_back_whole(&ax), "{:?}", ax.steps);
     let substrate = planned(built_by_the_previous_release(), "agent-substrate");
     assert_eq!(substrate.phase, tenir_record::platform::Phase::Upgrade);
     assert!(!goes_back_whole(&substrate), "{:?}", substrate.steps);
-    let mut install = ax;
+    let mut install = whole;
     install.phase = tenir_record::platform::Phase::Install;
     assert!(!goes_back_whole(&install));
 }
@@ -1681,12 +1788,13 @@ async fn an_undo_in_the_middle_brings_back_both() {
     assert_eq!(tree(&head(&keeper).await), tree(&began));
 }
 
-/// AX moves after them in the same release. When its proof fails, its whole
-/// upgrade goes back: AX is as it was, the others stay where they moved to.
+/// AX moves after them in the same release. When the proof of an AX whose
+/// every step a revert undoes fails, its whole upgrade goes back: AX is as it
+/// was, the others stay where they moved to.
 #[tokio::test]
 async fn a_failed_ax_upgrade_in_the_same_release_goes_back_alone() {
     let dir = TempDir::new().unwrap();
-    let packs = next_release(true);
+    let packs = Index::builtin_with([reverting(&pack("ax").replace(NEW_AX, NEXT_AX))]).unwrap();
     let keeper = keeper_of(
         packs.clone(),
         &dir,

@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use tenir_packs::Index;
+use tenir_packs::model::PlatformCheckKind;
 use tenir_packs::render::{ArgoCd, check_change, render};
-use tenir_record::{Name, Snapshot};
+use tenir_record::{Name, Snapshot, UndoKind};
 
 fn built() -> BTreeMap<String, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
@@ -125,18 +126,157 @@ fn ax_s_database_moves_after_the_runs_have_ended() {
         }
     }
     let ids: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(&ids[..3], ["pause", "database", "server"]);
-    assert_eq!(moved_at, &ids[1..], "from the database step on");
-    let checks: Vec<&str> = steps[1].checks.iter().map(|c| c.as_str()).collect();
+    assert_eq!(
+        &ids[..4],
+        ["pause", "backup-database", "database", "server"]
+    );
+    assert_eq!(moved_at, &ids[2..], "from the database step on");
+    let checks: Vec<&str> = steps[2].checks.iter().map(|c| c.as_str()).collect();
     assert_eq!(checks, ["password", "database"]);
-    assert!(
-        goes_back(steps[1]),
-        "AX's whole upgrade goes back by a revert"
+    assert_eq!(
+        steps[2].undo,
+        UndoKind::Restore,
+        "a new PostgreSQL may change the data: the backup takes it back"
     );
 }
 
-fn goes_back(step: &tenir_packs::model::Step) -> bool {
-    step.undo == tenir_record::UndoKind::Revert
+/// AX's upgrade backs its database up as Agent Substrate's does: a step
+/// whose Job dumps PostgreSQL onto a volume that outlives the upgrade, after
+/// the runs have ended and before the database or the server moves. A
+/// restore undoes that step and every one after it.
+#[test]
+fn ax_s_upgrade_backs_the_database_up_before_the_database_and_the_server_move() {
+    use tenir_packs::model::Action;
+    let packs = Index::builtin().unwrap();
+    let ax = packs.get("ax").unwrap();
+    let steps = ax.upgrade_steps("0123456789ab");
+    let ids: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
+    let at = |id: &str| {
+        ids.iter()
+            .position(|s| *s == id)
+            .unwrap_or_else(|| panic!("AX's upgrade has no {id} step: {ids:?}"))
+    };
+    let backup = at("backup-database");
+    assert!(at("pause") < backup, "the runs end first: {ids:?}");
+    assert!(backup < at("database"), "{ids:?}");
+    assert!(backup < at("server"), "{ids:?}");
+    let step = steps[backup];
+    assert_eq!(step.action, Some(Action::BackupDatabase));
+    assert_eq!(step.renders, ["upgrade-backup.yaml"]);
+    let checks: Vec<&str> = step.checks.iter().map(|c| c.as_str()).collect();
+    assert_eq!(checks, ["backup-done"]);
+    for step in &steps[backup..] {
+        assert_eq!(step.undo, UndoKind::Restore, "{}", step.id);
+    }
+    for step in &steps[..backup] {
+        assert_eq!(
+            step.undo,
+            UndoKind::Revert,
+            "{}: nothing has changed the data yet",
+            step.id
+        );
+    }
+    let move_rule = ax.moves.of("28c414720e32", "0123456789ab");
+    assert_eq!(move_rule.undo, UndoKind::Restore, "a move between commits");
+
+    let lab = Name::new("lab").unwrap();
+    let record = upgrading("ax", "28c414720e32", "0123456789ab", "backup-database");
+    let component = record.platforms[&lab].component("ax").unwrap();
+    let filled = tenir_packs::render::checks(&lab, component, ax).unwrap();
+    let done = filled.iter().find(|c| c.id.as_str() == "backup-done");
+    assert!(
+        matches!(
+            done.map(|c| &c.check),
+            Some(PlatformCheckKind::JobComplete { namespace, name })
+                if namespace == "ax-system" && name == "ax-upgrade-backup"
+        ),
+        "the step waits for its Job: {done:?}"
+    );
+}
+
+#[test]
+fn ax_s_backup_step_renders_its_job_and_nothing_else() {
+    const BACKUP: &str = "platform/lab/system/ax/upgrade-backup.yaml";
+    let paused = tree(&upgrading("ax", "28c414720e32", "0123456789ab", "pause"));
+    assert!(!paused.contains_key(BACKUP));
+    let backup = tree(&upgrading(
+        "ax",
+        "28c414720e32",
+        "0123456789ab",
+        "backup-database",
+    ));
+    const NOTES: &str = "platform/lab/REBUILD.md";
+    let changed: std::collections::BTreeSet<&str> = paused
+        .keys()
+        .chain(backup.keys())
+        .filter(|path| paused.get(*path) != backup.get(*path))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        changed,
+        [NOTES, BACKUP].into(),
+        "neither the database nor the server moves at the backup step"
+    );
+    let notes = String::from_utf8_lossy(&backup[NOTES]);
+    assert!(
+        notes.contains(&format!(
+            "kubectl apply --server-side --force-conflicts -f {BACKUP}"
+        )),
+        "the rebuild notes apply what the step adds: {notes}"
+    );
+
+    let text = String::from_utf8_lossy(&backup[BACKUP]).into_owned();
+    let object = |kind: &str| {
+        text.split("\n---\n")
+            .find(|o| o.contains(&format!("kind: {kind}\n")))
+            .unwrap_or_else(|| panic!("the backup's {kind}: {text}"))
+            .to_owned()
+    };
+    let volume = object("PersistentVolumeClaim");
+    assert!(
+        volume.contains("Prune=false"),
+        "the dump outlives the upgrade"
+    );
+    // Once the move is done the record no longer renders the volume, which
+    // stays for ops: Argo CD must not count it out of sync.
+    assert!(
+        volume.contains("argocd.argoproj.io/compare-options: IgnoreExtraneous"),
+        "{volume}"
+    );
+    assert!(
+        volume.contains("storage: 10Gi"),
+        "as large as the database's volume, where the dump is written first: {volume}"
+    );
+    let job = object("Job");
+    assert!(job.contains("  name: ax-upgrade-backup\n"), "{job}");
+    assert!(job.contains("  namespace: ax-system\n"), "{job}");
+    assert!(
+        job.contains("  backoffLimit: 0\n"),
+        "a dump is not tried again: {job}"
+    );
+    assert!(
+        job.contains("- ax-postgres-0\n")
+            && job.contains("- pg_dump\n")
+            && job.contains("- --username=ax\n"),
+        "it dumps AX's database through its own socket, as AX's superuser: {job}"
+    );
+    assert!(
+        job.contains("/kubectl:v1.37.0@sha256:5ed410eb"),
+        "the same image as Agent Substrate's backup: {job}"
+    );
+    let role = object("Role");
+    assert!(
+        role.matches("  - ax-postgres-0\n").count() == 2
+            && role.contains("  - pods/exec\n")
+            && role.matches("resourceNames:").count() == 2,
+        "it may only run a command in the database's pod: {role}"
+    );
+
+    let done = Snapshot::from_files(built()).0;
+    assert!(
+        !tree(&done).contains_key(BACKUP),
+        "the record renders the backup only during the move"
+    );
 }
 
 #[test]
