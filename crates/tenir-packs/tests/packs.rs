@@ -213,17 +213,17 @@ fn a_database_volume_reaches_the_installer_s_settings() {
     let tree = rendered("agent-substrate/database-volume");
     let install = objects(&tree, "platform/lab/system/agent-substrate/install.yaml");
     assert_eq!(install[0]["data"]["database-volume-size"], "100Gi");
-    let (settings, hash) = settings(&tree);
+    let (document, hash) = settings(&tree);
     assert_eq!(
-        settings.get("ateapi.postgres.storageClass").as_deref(),
+        document.get("ateapi.postgres.storageClass").as_deref(),
         Some("standard-rwo")
     );
     assert_eq!(
-        settings.get("ateapi.authz.bootstrapOwners").as_deref(),
+        document.get("ateapi.authz.bootstrapOwners").as_deref(),
         Some("system:serviceaccount:tenir-install:agent-substrate-installer"),
         "the rest of ateapi stays"
     );
-    assert!(settings.problems().is_empty(), "{:?}", settings.problems());
+    assert!(document.problems().is_empty(), "{:?}", document.problems());
     let (_, before) = settings(&rendered("agent-substrate/without-a-bucket"));
     assert_ne!(hash, before, "the Job runs again with the new settings");
 
@@ -231,10 +231,16 @@ fn a_database_volume_reaches_the_installer_s_settings() {
     let size_alone = rendered_with("agent-substrate/without-a-bucket", |parameters| {
         parameters.insert("databaseVolumeSize".into(), Parameter::Text("50Gi".into()));
     });
-    let install = objects(&size_alone, "platform/lab/system/agent-substrate/install.yaml");
+    let install = objects(
+        &size_alone,
+        "platform/lab/system/agent-substrate/install.yaml",
+    );
     assert_eq!(install[0]["data"]["database-volume-size"], "50Gi");
-    let (settings, hash) = settings(&size_alone);
-    assert_eq!(settings, self::settings(&rendered("agent-substrate/without-a-bucket")).0);
+    let (document, hash) = settings(&size_alone);
+    assert_eq!(
+        document,
+        settings(&rendered("agent-substrate/without-a-bucket")).0
+    );
     assert_ne!(hash, before);
 }
 
@@ -254,7 +260,8 @@ fn rendered_with(case: &str, change: impl Fn(&mut BTreeMap<String, Parameter>)) 
         .unwrap();
     change(&mut component.parameters);
     let packs = Index::builtin().expect("the packs in packs/ load");
-    let mut tree = render(&record, &lab, &packs, &ArgoCd).unwrap_or_else(|e| panic!("{case}: {e:#?}"));
+    let mut tree =
+        render(&record, &lab, &packs, &ArgoCd).unwrap_or_else(|e| panic!("{case}: {e:#?}"));
     tree.files
         .retain(|path, _| !matches!(path, RecordPath::Rebuild { .. }));
     tree

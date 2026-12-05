@@ -610,7 +610,10 @@ fn init_names_the_database_volume_when_asked() {
     for (args, why) in [
         (&[SIZE, "a lot"][..], "is not a quantity"),
         (&[SIZE, "500Mi"][..], "smaller than 1Gi"),
-        (&[CLASS, "Standard_RWO"][..], "is not the name of a StorageClass"),
+        (
+            &[CLASS, "Standard_RWO"][..],
+            "is not the name of a StorageClass",
+        ),
     ] {
         let stderr = charter(args).unwrap_err();
         assert!(stderr.contains(why), "{args:?}: {stderr}");

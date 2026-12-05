@@ -11,7 +11,6 @@ use std::fmt;
 
 use serde::Serialize;
 use tenir_record::name::Name;
-use tenir_record::values::Quantity;
 
 use crate::model::{Architecture, Check, Claim, KernelVersion, MinorVersion, Pack};
 
@@ -840,7 +839,10 @@ mod tests {
             Some(&claim("100Gi", None)),
             &observed,
         );
-        assert!(smaller.contains("A volume of 100Gi will be claimed from premium-rwo"), "{smaller}");
+        assert!(
+            smaller.contains("A volume of 100Gi will be claimed from premium-rwo"),
+            "{smaller}"
+        );
         assert!(smaller.contains("must allow 100Gi"), "{smaller}");
     }
 

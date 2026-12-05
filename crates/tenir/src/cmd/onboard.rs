@@ -384,12 +384,23 @@ fn given_provider(options: &Options) -> anyhow::Result<Option<ImageCredentialPro
     )
 }
 
-/// The volume of Agent Substrate's database that the flags name.
-fn given_volume(options: &Options) -> anyhow::Result<Option<DatabaseVolume>> {
-    super::init::database_volume(
+/// The volume of Agent Substrate's database that the flags name, each
+/// flag not given as it was `kept`.
+fn given_volume(
+    options: &Options,
+    kept: Option<&DatabaseVolume>,
+) -> anyhow::Result<Option<DatabaseVolume>> {
+    let given = super::init::database_volume(
         options.database_volume_size.as_deref(),
         options.database_storage_class.as_deref(),
-    )
+    )?;
+    Ok(match (given, kept) {
+        (Some(given), Some(kept)) => Some(DatabaseVolume {
+            size: given.size.or_else(|| kept.size.clone()),
+            storage_class: given.storage_class.or_else(|| kept.storage_class.clone()),
+        }),
+        (given, _) => given,
+    })
 }
 
 /// The region of a bucket named without one, as the charter's default.
@@ -478,7 +489,8 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
     };
     let snapshot = given_bucket(options).or(kept.snapshot);
     let image_credential_provider = given_provider(options)?.or(kept.image_credential_provider);
-    let database_volume = given_volume(options)?.or(kept.database_volume);
+    let database_volume =
+        given_volume(options, kept.database_volume.as_ref())?.or(kept.database_volume);
     // A keys file that cannot be used is refused before any step, by its
     // path and line alone.
     if let Some(bucket) = &snapshot {
@@ -686,7 +698,7 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
     }
     // The charter names the database volume from the step record on. Until
     // then preflight judges another one again.
-    if let Some(given) = given_volume(options)?
+    if let Some(given) = given_volume(options, state.chosen.database_volume.as_ref())?
         && state.chosen.database_volume.as_ref() != Some(&given)
     {
         if state.is_done(StepId::Record) {

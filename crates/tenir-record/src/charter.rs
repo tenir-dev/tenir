@@ -40,8 +40,7 @@ use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{
     BucketName, ConsoleAddress, Date, Duration, Host, Login, NodePath, Quantity, RegistryPath,
-    StorageClassName,
-    SlackChannel, StorageEndpoint, StorageRegion,
+    SlackChannel, StorageClassName, StorageEndpoint, StorageRegion,
 };
 
 /// The key under `allocations` that holds the allocation for draft
@@ -441,7 +440,7 @@ impl DatabaseVolume {
     /// Why `size` cannot be the database's volume, if it cannot.
     pub fn size_problem(size: &Quantity) -> Option<String> {
         let least = Quantity::parse(Self::MIN_SIZE).expect("a quantity");
-        if size.millis() % 1000 != 0 {
+        if !size.millis().is_multiple_of(1000) {
             Some(format!("{} is not a whole number of bytes", size.as_str()))
         } else if size < &least {
             Some(format!(

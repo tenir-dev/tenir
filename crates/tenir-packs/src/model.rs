@@ -728,7 +728,10 @@ fn claim_errors(pack: &Pack, claims: &ClaimParameters, at: &str, errors: &mut Er
     match parameter(&claims.size_parameter) {
         None => errors.push(
             format!("{at}.sizeParameter"),
-            format!("{} is not one of the pack's parameters", claims.size_parameter),
+            format!(
+                "{} is not one of the pack's parameters",
+                claims.size_parameter
+            ),
         ),
         Some(found) => {
             if let Err(e) = Quantity::parse(found.default.as_deref().unwrap_or_default()) {
@@ -919,17 +922,22 @@ mod tests {
         assert_eq!(
             errors(
                 &text
-                    .replace("sizeParameter: size", "sizeParameter: sise")
-                    .replace("storageClassParameter: class", "storageClassParameter: klass")
+                    .replace("sizeParameter: size", "sizeParameter: noSuchSize")
+                    .replace(
+                        "storageClassParameter: class",
+                        "storageClassParameter: noSuchClass"
+                    )
             ),
             [
-                "requires[0].claims.sizeParameter: sise is not one of the pack's parameters",
-                "requires[0].claims.storageClassParameter: klass is not one of the pack's parameters",
+                "requires[0].claims.sizeParameter: noSuchSize is not one of the pack's parameters",
+                "requires[0].claims.storageClassParameter: noSuchClass is not one of the pack's parameters",
             ]
         );
         assert_eq!(
             errors(&text.replace("default: 500Gi", "default: big")),
-            ["requires[0].claims.sizeParameter: the default of size: \"big\" is not a quantity such as 4, 500m or 8Gi"]
+            [
+                "requires[0].claims.sizeParameter: the default of size: \"big\" is not a quantity such as 4, 500m or 8Gi"
+            ]
         );
     }
 

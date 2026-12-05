@@ -583,7 +583,8 @@ fn the_charter_s_database_volume_fills_a_new_install_and_an_upgrade_keeps_it() {
 
     let without = substrate(&with_platform(record(), Vec::new()));
     assert!(
-        !without.contains_key("databaseVolumeSize") && !without.contains_key("databaseStorageClass"),
+        !without.contains_key("databaseVolumeSize")
+            && !without.contains_key("databaseStorageClass"),
         "the pack's defaults without the charter's entry: {without:?}"
     );
     let new = substrate(&with_volume(
