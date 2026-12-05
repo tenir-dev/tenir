@@ -542,8 +542,9 @@ mod tests {
             serde_json::to_string(probe).expect("json"),
             probe.verdict()
         );
+        // Says that a key shows, never the text that holds it.
         for key in [ACCESS, SECRET, "WRONG-SECRET"] {
-            assert!(!shown.contains(key), "{shown}");
+            assert!(!shown.contains(key), "a key shows in the probe");
         }
     }
 

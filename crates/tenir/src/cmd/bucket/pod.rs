@@ -479,10 +479,11 @@ mod tests {
         }
     }
 
-    fn holds_no_keys(text: &str) {
+    /// Says where a key shows, never the text that holds it.
+    fn holds_no_keys(text: &str, what: &str) {
         assert!(
             !text.contains(ACCESS) && !text.contains(SECRET),
-            "a key shows: {text}"
+            "a key shows in {what}"
         );
     }
 
@@ -490,7 +491,7 @@ mod tests {
     fn the_pod_runs_check_bucket_with_the_keys_from_its_secret_alone() {
         let pod = pod(IMAGE, &bucket(), "tenir-bucket-check-abcde", None);
         let shown = serde_json::to_value(&pod).expect("json");
-        holds_no_keys(&shown.to_string());
+        holds_no_keys(&shown.to_string(), "the pod");
         assert_eq!(shown["metadata"]["generateName"], "tenir-bucket-check-");
         assert_eq!(shown["metadata"]["namespace"], "default");
         assert_eq!(
@@ -546,21 +547,39 @@ mod tests {
             shown["spec"]["imagePullSecrets"],
             json!([{ "name": "tenir-bucket-check-pull" }])
         );
-        let secret = serde_json::to_value(pull_secret(r#"{"auths":{}}"#)).expect("json");
-        assert_eq!(secret["type"], "kubernetes.io/dockerconfigjson");
-        assert!(secret["data"][".dockerconfigjson"].is_string(), "{secret}");
+        // What a Secret holds is compared, never printed.
+        let pull = pull_secret(r#"{"auths":{}}"#);
+        assert_eq!(
+            pull.type_.as_deref(),
+            Some("kubernetes.io/dockerconfigjson")
+        );
+        let config = pull.data.unwrap_or_default();
+        assert!(
+            config
+                .get(".dockerconfigjson")
+                .is_some_and(|held| held.0 == br#"{"auths":{}}"#),
+            "the pull Secret does not hold the configuration given"
+        );
     }
 
     #[test]
     fn the_keys_secret_holds_both_keys() {
-        let secret = keys_secret(&keys());
-        let data = secret.data.expect("data");
-        assert_eq!(data["AWS_ACCESS_KEY_ID"].0, ACCESS.as_bytes());
-        assert_eq!(data["AWS_SECRET_ACCESS_KEY"].0, SECRET.as_bytes());
+        let made = keys_secret(&keys());
         assert_eq!(
-            secret.metadata.generate_name.as_deref(),
+            made.metadata.generate_name.as_deref(),
             Some("tenir-bucket-check-")
         );
+        // What a Secret holds is compared, never printed.
+        let held = made.data.unwrap_or_default();
+        for (name, value) in [
+            ("AWS_ACCESS_KEY_ID", ACCESS),
+            ("AWS_SECRET_ACCESS_KEY", SECRET),
+        ] {
+            assert!(
+                held.get(name).is_some_and(|v| v.0 == value.as_bytes()),
+                "the Secret does not hold {name} as given"
+            );
+        }
     }
 
     fn seen(status: serde_json::Value) -> Pod {
@@ -732,6 +751,8 @@ mod tests {
     }
 
     fn in_cluster(server: &MockServer, pull: Option<&str>) -> InCluster {
+        // A client needs the process's TLS provider, whichever test runs first.
+        tenir_cluster::tls();
         let config = Config::new(server.uri().parse().expect("a URL"));
         InCluster {
             client: Client::try_from(config).expect("a client"),
@@ -781,7 +802,7 @@ mod tests {
         );
         // The keys go in the Secret's body alone.
         for request in requests.iter().skip(1) {
-            holds_no_keys(request);
+            holds_no_keys(request, "a request after the Secret's");
         }
     }
 
