@@ -188,6 +188,13 @@ pub struct InChange {
     /// committed there, since a release renders only its own versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// While true, the step under way runs again: the tree leaves out the
+    /// step's Jobs, so that the GitOps engine deletes the ones that ran, and
+    /// the commit that clears it brings them back to run anew. A Job whose
+    /// manifest stays the same never runs again. Ops' answer `retry` to a
+    /// failed step sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rerun: bool,
 }
 
 /// Which of its pack's steps a change goes through.

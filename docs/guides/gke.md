@@ -464,7 +464,7 @@ Workloads
 
 0.7.900 was a test build of Tenir, never released. While the runs are paused, from the `pause` step to the end, `tenir run` is refused with `409 Conflict`. This is by design. In the test, a run asked for 40 seconds after the end ran.
 
-If a step fails, answering `retry` does not run its failed Job again ([#181](https://github.com/tenir-dev/tenir/issues/181)). Delete the Job first, as [known limits](upgrading.md#known-limits) says.
+If a step fails, answering `retry` runs the step again: Tenir deletes its Jobs, then brings them back, so that they run anew, as [undo](upgrading.md#undo) says.
 
 ## 6. What is not proven on GKE
 

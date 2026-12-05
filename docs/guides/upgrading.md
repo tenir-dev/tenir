@@ -112,7 +112,7 @@ Every step names how it is undone:
 | `restore` | The previous state needs a backup that an earlier step took. |
 | `none` | The step cannot be undone, so Tenir never takes it alone: it goes to ops. |
 
-When a step fails its checks, the keeper opens a pull request titled `Move <component> <version>: the <step> step failed its checks`, with the evidence. It carries a decision for ops, `decisions/<entry>-<step>-check.yaml`, with two options: `retry`, "Try the step again", and `leave`, "Keep the component at its version for now". What else the pull request does depends on the step's undo:
+When a step fails its checks, the keeper opens a pull request titled `Move <component> <version>: the <step> step failed its checks`, with the evidence. It carries a decision for ops, `decisions/<entry>-<step>-check.yaml`, with two options: `retry`, which runs the step again, and `leave`, "Keep the component at its version for now". A later try that fails has a decision of its own, `decisions/<entry>-<step>-check-<n>.yaml` for try `n`, since a decision is answered only once. What else the pull request does depends on the step's undo:
 
 - **A `revert` step in an upgrade whose steps are all `revert`**, as AX's are: the whole upgrade goes back. The cluster's tree under `platform/<cluster>/` returns to the commit where the change began, as it was committed there, and the gate accepts it by comparing it with that commit.
 - **Tenir's own `image` step**: the `tenir` component goes back to what it was where the move began.
@@ -124,7 +124,12 @@ Until ops answer, Tenir makes no further change to that component, and installs 
 tenir decide upgrade-ax-28c414720e32-prove-check leave
 ```
 
-For a step that runs a Job, `retry` does not run the failed Job again unless ops delete it first ([#181](https://github.com/tenir-dev/tenir/issues/181)). [Known limits](#known-limits) shows how.
+When the change stays at the failed step, as after a failed `restore` step, `retry` runs that step again. Argo CD runs a Job only when it creates it, and a Job whose manifest stays the same is never created again, so the keeper does it in two pull requests:
+
+1. `Move <component> <version>: the <step> step again, its Jobs deleted first` takes the step's Jobs out of the tree. Argo CD deletes them, the failed one included. The decision's `retry` option names these Jobs.
+2. Once Argo CD has applied that, `Move <component> <version>: the <step> step, try <n>` brings them back as they were. Argo CD creates them, they run anew, and the keeper checks the step again, with the same time to apply as the first try.
+
+The gate judges both as the step itself, so ops approve them as they approved the step. A step that runs no Job goes straight to the second, which only starts the step's next try in the changelog entry. If Argo CD does not delete the Jobs, the keeper waits and says so in `tenir status`.
 
 When the change was undone, `leave` keeps the component where it is: Tenir does not plan the move to that version again, and a later release that pins another version plans a new move. Tenir's own move is the exception: once the decision is answered, either way, the keeper tries the move again. To stop it, [pin `tenir`](#pin-a-component).
 
@@ -338,13 +343,6 @@ After the upgrade:
 The whole upgrade took 40 minutes, from the start of the copy to the last merge. This was a patch release, so it shows no migration of the database. No step failed, so it shows no undo or restore either.
 
 ## Known limits
-
-- **`retry` does not run a failed Job again.** When a step fails, answering `retry` does not run its failed Job again ([#181](https://github.com/tenir-dev/tenir/issues/181)). Delete the Job first, then answer. The upgrade's Jobs are in `tenir-install`, except the backup's, which is in `ate-system`:
-
-  ```bash
-  kubectl -n tenir-install delete job agent-substrate-upgrade-<step>
-  tenir decide upgrade-agent-substrate-v1-0-1-<step>-check retry
-  ```
 
 - **Nothing checks that the images are there** ([#182](https://github.com/tenir-dev/tenir/issues/182)). Run `tenir copy-images` before the upgrade, and approve nothing until it ends. See [before an upgrade](#before-an-upgrade-copy-the-images).
 - **AX's upgrade takes no backup of AX's database** ([#183](https://github.com/tenir-dev/tenir/issues/183)). See [AX](#ax).
