@@ -164,9 +164,9 @@ fn compare(
 
 /// What a failed step's change says, while the cluster still shows it: the
 /// questions of the decisions it opens, which carry the checks' evidence,
-/// the pods that are not running, and the last lines of the failed ones'
-/// logs. Its undo, once merged, takes the step's objects away, and the
-/// scenario's record ends with it.
+/// the pods that are not running, why the scheduler leaves the pending ones,
+/// and the last lines of the failed ones' logs. Its undo, once merged, takes
+/// the step's objects away, and the scenario's record ends with it.
 async fn why_a_step_failed<G, C>(
     keeper: &Keeper<LocalHost, GitDir, G, C>,
     cluster: &Cluster,
@@ -198,6 +198,32 @@ async fn why_a_step_failed<G, C>(
             "    pods not running:\n      {}",
             pods.trim().replace('\n', "\n      ")
         );
+    }
+    // Why the scheduler left a pod pending, such as too little CPU.
+    if let Ok(pending) = cluster.kubectl(&[
+        "get",
+        "pods",
+        "-A",
+        "--field-selector=status.phase=Pending",
+        "-o",
+        "jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}: {.status.conditions[?(@.type==\"PodScheduled\")].message}{\"\\n\"}{end}",
+    ]) && !pending.trim().is_empty()
+    {
+        println!(
+            "    why pods are pending:\n      {}",
+            pending.trim().replace('\n', "\n      ")
+        );
+        // And what each node's pods ask for already, pod by pod.
+        if let Ok(nodes) = cluster.kubectl(&["describe", "nodes"]) {
+            let mut lines = nodes.lines();
+            while lines.any(|l| l.starts_with("Non-terminated Pods:")) {
+                let block: Vec<&str> = lines
+                    .by_ref()
+                    .take_while(|l| !l.starts_with("Events:"))
+                    .collect();
+                println!("    requests on a node:\n    {}", block.join("\n    "));
+            }
+        }
     }
     // What a failed pod said last, such as an install Job's try: the log is
     // all that tells why, and the undo deletes the pod.
