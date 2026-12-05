@@ -2,7 +2,7 @@
 
 This page takes you from a Kubernetes cluster and a registry of your own to an agent that Tenir runs and keeps there. Tenir creates neither: it installs itself on your cluster through a context of your kubeconfig. One line installs `tenir`, and `tenir onboard` does the rest, with you or with your coding agent: you run two commands, answer its questions, and click four pages on GitHub. It is for someone trying Tenir for the first time; the [concepts](concepts.md) page has the words in one place.
 
-`tenir onboard` comes with Tenir's next release, and until then the steps by hand are in [onboarding by hand](guides/onboarding-by-hand.md), which also says what `tenir onboard` does at each step.
+To take each step yourself instead, follow [onboarding by hand](guides/onboarding-by-hand.md), which also says what `tenir onboard` does at each step.
 
 ## What you need
 
@@ -48,7 +48,7 @@ tenir onboard --context <your-context> --registry <your-registry> --registry-aut
   --snapshot-endpoint <url> --snapshot-bucket <name> --snapshot-region <region> --snapshot-keys <keys file>
 ```
 
-Add `--registry-read-auth <read-only file>` on a free plan. Tenir's own images are private for now: download the release's image export with `gh run download --repo tenir-dev/tenir --name tenir-images-<version> --dir tenir-images`, and add `--images-from tenir-images`. `--kubeconfig <file>` names a kubeconfig other than the default, and `--pull-secret` writes a pull secret for kubelet's pulls of Tenir's own images. [The reference](reference/cli.md#tenir-onboard) has every flag.
+Add `--registry-read-auth <read-only file>` on a free plan. Tenir copies its own images from `ghcr.io/tenir-dev` into your registry itself, with no sign-in. On a machine that cannot reach `ghcr.io`, add `--images-from <folder>`, a folder that holds the images as files, as [Releasing](contributing/releasing.md#tenirs-images-as-files) says. `--kubeconfig <file>` names a kubeconfig other than the default, and `--pull-secret` writes a pull secret for kubelet's pulls of Tenir's own images. [The reference](reference/cli.md#tenir-onboard) has every flag.
 
 It runs the plan's steps in order, and keeps the context, the registry and the bucket for the runs after. It copies the release's images into your registry before it tries the gate, since the gate's workflow pulls Tenir's own image from there. Before its first change on each side it asks once: before it installs Tenir on your cluster, and before it creates the record repository on GitHub. Later it asks twice more, in your name as ops: to approve the platform's first build, and to approve the sample task's placement, the two pull requests that the charter asks ops about. `--yes` answers the first two questions beforehand, and `--approve build,placement` the last two.
 

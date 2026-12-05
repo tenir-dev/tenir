@@ -7,12 +7,12 @@ approvals: [avery]
 passes: false
 expect:
   - { change: changelog lab/build-lab-0-6-2 added, outcome: allowed, why: Tenir writes the changelog }
-  - { change: platform lab release moved from 0.3.0 to 0.7.0, outcome: allowed, class: platform-upgrade, why: "ops: approved by avery" }
+  - { change: platform lab release moved from 0.3.0 to 0.8.0, outcome: allowed, class: platform-upgrade, why: "ops: approved by avery" }
   - { change: "platform lab opens its first build, build-lab-0-6-2", outcome: refused, why: "a first build opens only on an empty cluster: lab holds more" }
   - { change: component lab/argo-cd installed at v3.6.1, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/argo-cd at step argo-cd of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/argo-cd at step applications of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
-  - { change: component lab/tenir installed at v0.7.0, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
+  - { change: component lab/tenir installed at v0.8.0, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/tenir at step keeper of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: "component lab/ax reconfigured: tenirImage", outcome: allowed, class: platform-upgrade, why: "ops: approved by avery" }
   - { change: generated platform/lab/REBUILD.md changed, outcome: allowed }
