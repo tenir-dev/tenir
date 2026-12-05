@@ -168,6 +168,61 @@ fn the_snapshot_bucket_is_judged_by_its_answer_alone() {
 }
 
 #[test]
+fn the_cluster_s_answer_decides_the_snapshot_bucket() {
+    let mut observations = recorded();
+    observations["bucket"] = json!({
+        "bucket": "http://rustfs.rustfs.svc:9000/snapshots",
+        "region": "us-east-1",
+        "answer": { "result": "unreachable", "reason": "dns error" },
+        "fromCluster": { "check": "asked", "answer": { "result": "answered" } }
+    });
+    let text = stdout(&preflight(&observations, false));
+    assert!(
+        text.contains(
+            "met      agent-substrate/snapshot-storage: http://rustfs.rustfs.svc:9000/snapshots answers a request signed with the keys given, from the cluster, where Agent Substrate asks it; it could not be reached from this machine: dns error."
+        ),
+        "{text}"
+    );
+    observations["bucket"]["fromCluster"] = json!({
+        "check": "asked",
+        "answer": { "result": "unreachable", "reason": "connection refused" }
+    });
+    let output = preflight(&observations, false);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains(
+            "not met  agent-substrate/snapshot-storage: http://rustfs.rustfs.svc:9000/snapshots could not be reached from the cluster: connection refused; and it could not be reached from this machine: dns error."
+        ),
+        "{}",
+        stdout(&output)
+    );
+    observations["bucket"]["fromCluster"] = json!({
+        "check": "failed",
+        "reason": "the nodes could not pull registry.example/acme/tenir:0.8.0: ErrImagePull: not found"
+    });
+    let output = preflight(&observations, false);
+    assert!(
+        stdout(&output).contains(
+            "not met  agent-substrate/snapshot-storage: http://rustfs.rustfs.svc:9000/snapshots could not be reached from this machine: dns error; and the check from the cluster could not run: the nodes could not pull registry.example/acme/tenir:0.8.0: ErrImagePull: not found."
+        ),
+        "{}",
+        stdout(&output)
+    );
+    observations["bucket"]["fromCluster"] = json!({
+        "check": "skipped",
+        "reason": "the step preflight asks it from the cluster"
+    });
+    let output = preflight(&observations, false);
+    let text = stdout(&output);
+    assert!(
+        text.contains(
+            "unknown  agent-substrate/snapshot-storage: http://rustfs.rustfs.svc:9000/snapshots could not be reached from this machine: dns error; whether the cluster reaches it was not checked: the step preflight asks it from the cluster."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
 fn unreadable_observations_exit_with_2() {
     let output = preflight(&json!({ "collection": "nothing" }), false);
     assert_eq!(output.status.code(), Some(2));

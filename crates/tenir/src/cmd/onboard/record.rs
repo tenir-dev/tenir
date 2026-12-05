@@ -319,7 +319,16 @@ pub async fn make(
         Some(inputs.registry),
         inputs.credentials.clone(),
         false,
-        inputs.snapshot,
+        // The step `preflight` asked the bucket from the cluster; this report
+        // only reads.
+        inputs.snapshot.map(|bucket| {
+            (
+                bucket,
+                crate::cmd::bucket::Cluster::Skip(
+                    "the step preflight asked it from the cluster".to_owned(),
+                ),
+            )
+        }),
     )
     .await?;
     let report = preflight::report_json(observed)?;
