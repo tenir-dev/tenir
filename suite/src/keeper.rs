@@ -164,8 +164,9 @@ fn compare(
 
 /// What a failed step's change says, while the cluster still shows it: the
 /// questions of the decisions it opens, which carry the checks' evidence,
-/// and the pods that are not running. Its undo, once merged, takes the
-/// step's objects away, and the scenario's record ends with it.
+/// the pods that are not running, and the last lines of the failed ones'
+/// logs. Its undo, once merged, takes the step's objects away, and the
+/// scenario's record ends with it.
 async fn why_a_step_failed<G, C>(
     keeper: &Keeper<LocalHost, GitDir, G, C>,
     cluster: &Cluster,
@@ -197,6 +198,33 @@ async fn why_a_step_failed<G, C>(
             "    pods not running:\n      {}",
             pods.trim().replace('\n', "\n      ")
         );
+    }
+    // What a failed pod said last, such as an install Job's try: the log is
+    // all that tells why, and the undo deletes the pod.
+    if let Ok(failed) = cluster.kubectl(&[
+        "get",
+        "pods",
+        "-A",
+        "--field-selector=status.phase=Failed",
+        "-o",
+        "jsonpath={range .items[*]}{.metadata.namespace} {.metadata.name}{\"\\n\"}{end}",
+    ]) {
+        for (namespace, name) in failed.lines().filter_map(|l| l.split_once(' ')) {
+            let log = cluster
+                .kubectl(&[
+                    "-n",
+                    namespace,
+                    "logs",
+                    name,
+                    "--all-containers",
+                    "--tail=40",
+                ])
+                .unwrap_or_else(|e| format!("no log: {e}"));
+            println!(
+                "    the log of {namespace}/{name}, its last 40 lines:\n      {}",
+                log.trim().replace('\n', "\n      ")
+            );
+        }
     }
 }
 
