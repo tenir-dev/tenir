@@ -171,6 +171,18 @@ pub(super) fn render(
                 }
             }
         }
+        // A step that runs again leaves its Jobs out, after the patches have
+        // matched them, so that the GitOps engine deletes the ones that ran:
+        // a Job whose manifest stays the same never runs again. The commit
+        // that clears `rerun` brings them back as they were.
+        let rerun = rerun_files(cluster, component, pack);
+        for file in files
+            .iter_mut()
+            .filter(|f| f.kept.is_none() && rerun.contains(&f.path))
+        {
+            file.objects.retain(|o| kind_of(o) != Some("Job"));
+        }
+        files.retain(|f| f.kept.is_some() || !rerun.contains(&f.path) || !f.objects.is_empty());
         for mut file in files {
             if let Some(bytes) = file.kept.take() {
                 generated.files.insert(file.path, bytes);
@@ -402,6 +414,33 @@ fn component_files(
     } else {
         Err(errors)
     }
+}
+
+/// The files of the step under way while it runs again, whose Jobs the tree
+/// leaves out. Empty when no step of the component runs again.
+fn rerun_files(cluster: &Name, component: &Component, pack: &Pack) -> BTreeSet<RecordPath> {
+    if !component.change.as_ref().is_some_and(|c| c.rerun) {
+        return BTreeSet::new();
+    }
+    let Ok((steps, _)) = steps(component, pack) else {
+        return BTreeSet::new();
+    };
+    let Some((_, under_way)) = steps.last() else {
+        return BTreeSet::new();
+    };
+    under_way
+        .renders
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.strip_prefix("upstream/").unwrap_or(entry);
+            let file = RelPath::new(format!("{}/{name}", component.name)).ok()?;
+            Some(RecordPath::Generated {
+                cluster: cluster.clone(),
+                tree: Tree::System,
+                file,
+            })
+        })
+        .collect()
 }
 
 /// A pack patch's value, each text in it rendered as a template.

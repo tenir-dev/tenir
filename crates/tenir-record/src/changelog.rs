@@ -65,6 +65,8 @@ pub struct ChangelogEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workloads: Vec<WorkloadRef>,
     pub opened_at: Timestamp,
+    /// The change's steps in the order they started. A step appears again
+    /// only as its next try, once its last try failed.
     #[serde(default)]
     pub steps: Vec<Step>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -269,10 +271,17 @@ impl Validate for ChangelogEntry {
                 "must name a charter field under authority, allocations or reach",
             );
         }
+        // A step appears again only as its next try, once its last try
+        // failed: ops answered `retry`, and it runs again.
         let mut ids = BTreeSet::new();
         for (i, step) in self.steps.iter().enumerate() {
             let field = format!("steps[{i}]");
-            if !ids.insert(&step.id) {
+            let again = self.steps[..i]
+                .iter()
+                .rev()
+                .find(|s| s.id == step.id)
+                .is_some_and(|last| last.result == Some(StepResult::Failed));
+            if !ids.insert(&step.id) && !again {
                 errors.push(
                     format!("{field}.id"),
                     format!("{} appears more than once", step.id),

@@ -22,7 +22,8 @@
 # The contract test runs against a record repository on GitHub with the
 # gate's apps (`docs/guides/gate-setup.md`), and only when all five
 # TENIR_CONTRACT_* variables are set; without them it is reported not run.
-# It leaves the pull request it opens for a person to close.
+# It closes the pull request it opens and deletes its branch, one of its
+# own each run (crates/tenir-githost/tests/contract.rs says how).
 # `suite/live.sh contract` runs it alone, with no cluster.
 set -euo pipefail
 
@@ -216,7 +217,7 @@ elif [[ ${#missing[@]} -gt 0 ]]; then
   echo "NOT RUN live contract (tenir-githost tests/contract.rs): it needs the gate's GitHub app and a record repository (docs/guides/gate-setup.md); not set: ${missing[*]}"
 elif cargo test --locked -p tenir-githost --test contract -- --ignored --nocapture --test-threads 1 \
   > "${logs}/contract.log" 2>&1; then
-  echo "PASS live contract (tenir-githost tests/contract.rs) on ${TENIR_CONTRACT_REPOSITORY}: $(grep -m1 'close pull request' "${logs}/contract.log" || true)"
+  echo "PASS live contract (tenir-githost tests/contract.rs) on ${TENIR_CONTRACT_REPOSITORY}: $(grep -m1 'closed pull request' "${logs}/contract.log" || true)"
 else
   echo "FAIL live contract (tenir-githost tests/contract.rs): $(grep -m1 -E 'panicked|error' "${logs}/contract.log" || tail -n1 "${logs}/contract.log")"
   status=1

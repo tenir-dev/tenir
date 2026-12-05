@@ -311,7 +311,7 @@ So use one of these:
 - **A bucket of another provider** that speaks S3, such as AWS S3, Cloudflare R2 or Hetzner Object Storage. None has been tested with Tenir yet.
 - **A store you run in the cluster**, such as RustFS or MinIO. This is what the test did: RustFS 1.0.7 in its own namespace, over plain HTTP, at `http://<service>.<namespace>.svc.cluster.local:9000`. Agent Substrate wrote its snapshots there and deleted them when the tasks ended. The test's store had no volume, so it kept nothing across a restart. That is fine for a test, and not for keeping snapshots.
 
-`tenir preflight` checks the bucket from your machine, not from the cluster. It sends one signed `HEAD` request and tries no upload. A store that only the cluster can reach fails this check ([#185](https://github.com/tenir-dev/tenir/issues/185)). The test got past it with a port-forward to the store and a proxy on the machine. A bucket that both your machine and the cluster can reach avoids this.
+`tenir preflight` sends the bucket one signed `HEAD` request from your machine, and tries no upload. When your machine cannot reach the store, preflight sends the same request from the cluster, in a short-lived pod of Tenir's own image from your registry, and the cluster's answer decides, so a store that only the cluster can reach passes. The test ran before preflight asked from the cluster, and got past the check with a port-forward to the store and a proxy on the machine.
 
 ## 3. Write the files Tenir reads
 
@@ -464,7 +464,7 @@ Workloads
 
 0.7.900 was a test build of Tenir, never released. While the runs are paused, from the `pause` step to the end, `tenir run` is refused with `409 Conflict`. This is by design. In the test, a run asked for 40 seconds after the end ran.
 
-If a step fails, answering `retry` does not run its failed Job again ([#181](https://github.com/tenir-dev/tenir/issues/181)). Delete the Job first, as [known limits](upgrading.md#known-limits) says.
+If a step fails, answering `retry` runs the step again: Tenir deletes its Jobs, then brings them back, so that they run anew, as [undo](upgrading.md#undo) says.
 
 ## 6. What is not proven on GKE
 

@@ -290,6 +290,8 @@ sequenceDiagram
   O->>R: tenir decide, retry or leave
 ```
 
+When ops answer `retry` to a step whose change stays where it is, the step runs again. Argo CD runs a Job only when it creates it, and a Job whose manifest stays the same is never created again, so the keeper opens two pull requests, each judged by the gate as the step itself. The first sets `rerun` on the change: the tree leaves out the step's Jobs, and Argo CD deletes them. Once Argo CD has applied it, the second clears `rerun` and starts the step's next try in the changelog entry: the Jobs come back as they were, Argo CD creates them, and they run anew. Since their bytes are the same as before, no later commit runs them again. A failed try after that has a decision of its own.
+
 ## How a failing workload is repaired
 
 A failing workload is handled the same way, inside the charter's authority. The keeper first finds where the failure started: its own last change, the platform, the workload, its reach, or something outside such as the model provider. Then it repairs what it may: it reverts its own last change when that change undoes by revert, in a pull request the gate judges as a `platform-upgrade`; it raises the workload's memory limit inside the team's allocation when a run ended near it and the charter lets Tenir resize alone; or it runs the workload again, twice at most since its last good run. Each repair is a changelog entry, and each run is repaired once. What it may not repair alone becomes one decision for the crew that owns it.
