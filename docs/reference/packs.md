@@ -24,7 +24,7 @@ Packs ship inside the Tenir release: the `tenir` binary carries them, and one re
 | `worker-pool` | release `v1.0.1` | A pool of gVisor sandbox workers, sized by the planner from the accepted workloads. |
 | `ax` | commit `28c414720e32` | [AX](https://github.com/google/ax)'s server and its PostgreSQL. Its images are built by Tenir's pipeline at the pinned commit. |
 | `argo-cd` | release `v3.6.1` | Argo CD, for a cluster that has no GitOps engine. Upstream's manifest as it is, with its images pinned. |
-| `tenir` | release `v0.7.0`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
+| `tenir` | release `v0.8.0`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
 
 The end-to-end suite keeps two packs of its own under `suite/packs/`: `suite-fault`, whose check never passes, and `previous/ax`, the AX pack of the previous Tenir release, for the upgrade scenario. Neither is part of a release.
 
@@ -721,6 +721,8 @@ When a check fails, the keeper records the failure, opens a decision for ops wit
 | `revert` | upgrade, `byCurrent` step | The component returns to its entry where the move began, which the release it is at renders. |
 | `revert` | remove | The removal stops, and the component stays as it was. |
 | any other case | | The change stays at the failed step in `platform.yaml`, the cluster stays as it is, and ops decide. This covers every `restore` and `none` step. |
+
+When the change stays at the failed step and ops answer `retry`, the step runs again. With [`Force=true,Replace=true`](#what-the-renderer-writes) and `ApplyOutOfSyncOnly=true`, Argo CD runs a Job only when it creates it, so rendering the same Job again would change nothing. The keeper sets `rerun` on the change in a first pull request: the renderer then leaves the step's Jobs out of its files, after patches, and Argo CD deletes them. Once Argo CD has applied that commit, a second pull request clears `rerun` and starts the step's next try in the changelog entry: the Jobs come back byte for byte as they were, Argo CD creates them, and they run anew. Since their bytes are the same as before, no later commit runs them again. The gate judges a change of `rerun` by the step, as it judges a move to the step. A step that renders no Job skips the first pull request. Each failed try has its own decision, `<entry>-<step>-check` for the first and `<entry>-<step>-check-<n>` for try `n`.
 
 When a model is configured, the engine may also propose a local patch for the failed step, which the keeper opens as a separate pull request for ops to review and never merges.
 

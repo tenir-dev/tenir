@@ -84,7 +84,7 @@ If you have no cluster and you are on a laptop, kind is one way to have one. Age
 
 > `tenir onboard discover` reports the same preflight among its findings, and `tenir onboard`'s step `preflight` stops on a requirement that is not met.
 
-`tenir preflight` reads what the cluster offers and judges it against what every pack in this release needs. It only reads. `--registry` names the registry path that will hold the images Tenir runs, read with `--registry-auth`; the snapshot flags name the bucket, which preflight asks for a signed `HEAD` with the keys.
+`tenir preflight` reads what the cluster offers and judges it against what every pack in this release needs. It only reads, except for one check of the bucket. `--registry` names the registry path that will hold the images Tenir runs, read with `--registry-auth`; the snapshot flags name the bucket, which preflight asks for a signed `HEAD` with the keys. When this machine cannot reach the bucket, as with MinIO or RustFS in the cluster, preflight asks it from the cluster, in a short-lived pod of Tenir's own image from your registry, which it removes after; the cluster's answer then decides. Tenir's image reaches your registry in [step 5](#5-copy-the-images): until then the pod cannot pull it, and the check is not met, saying so. For such a bucket, run `tenir preflight` again after step 5.
 
 ```bash
 FLAGS="--context lab-context --registry registry.example.com/acme --registry-auth $HOME/registry-push.json
@@ -143,17 +143,18 @@ cd ..
 
 Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. `tenir copy-images` copies every image this release runs into your registry: Tenir's own image, then each image the packs pin, each under its digest. It reads the credentials of `--registry-config`, as a file alone, for each registry, and when a registry refuses an image for want of them, it names the entry the file lacks.
 
-Tenir's own images on `ghcr.io/tenir-dev` are private for now. Download the release's image export as files, and copy from them:
+Tenir's own images are on `ghcr.io/tenir-dev`, which anyone can read without signing in:
 
 ```bash
-gh run download --repo tenir-dev/tenir --name tenir-images-0.7.0 --dir tenir-images
-tenir copy-images --to registry.example.com/acme --registry-config ~/registry-push.json --from-layouts tenir-images
+tenir copy-images --to registry.example.com/acme --registry-config ~/registry-push.json
 TENIR_IMAGE=$(tenir copy-images --to registry.example.com/acme --registry-config ~/registry-push.json \
-  --from-layouts tenir-images --json | jq -r .tenirImage)
+  --json | jq -r .tenirImage)
 echo "$TENIR_IMAGE"
 ```
 
-Use the version of the release you run in place of `0.7.0`. An image that the layouts do not hold is read from its registry. Running it again copies nothing, so the last command only reads where Tenir's own image went.
+Running it again copies nothing, so the second command only reads where Tenir's own image went.
+
+On a machine that cannot reach `ghcr.io`, add `--from-layouts <folder>` to both commands: a folder that holds the images as files, as [Releasing](../contributing/releasing.md#tenirs-images-as-files) says. An image that the folder does not hold is read from its registry.
 
 ## 6. Set up the gate
 

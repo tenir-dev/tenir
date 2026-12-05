@@ -1,0 +1,12 @@
+# expect: steps[1].id | network appears more than once
+kind: ChangelogEntry
+version: v1alpha1
+summary: Move agent-substrate v1.0.1
+reason: Agent Substrate v1.0.1 is out.
+class: platform-upgrade
+undo: restore
+rule: { field: authority.platform-upgrade, authority: ask }
+openedAt: 2026-11-21T03:00:00Z
+steps:
+  - { id: network, summary: The network step, startedAt: 2026-11-21T03:00:00Z, finishedAt: 2026-11-21T03:20:00Z, result: passed }
+  - { id: network, summary: The network step, startedAt: 2026-11-21T04:10:00Z }

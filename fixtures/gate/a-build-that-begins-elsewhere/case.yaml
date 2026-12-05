@@ -19,7 +19,7 @@ expect:
   - { change: component lab/ax installed at 28c414720e32, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/ax at step database of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/ax at step server of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
-  - { change: component lab/tenir installed at v0.7.0, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
+  - { change: component lab/tenir installed at v0.8.0, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/tenir at step keeper of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/tenir-workers installed at v1.0.1, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
   - { change: component lab/tenir-workers at step pool of its install, outcome: allowed, class: platform-install, why: "ops: approved by avery" }
