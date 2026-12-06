@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- **Preflight's `room` check asks for what Tenir's install of Agent Substrate requests: 2310m CPU and 1824 MiB.** It asked for 1810m and 2626 MiB, measured with Agent Substrate's kind setup, which trims its PostgreSQL. Tenir installs Agent Substrate without the kind setup, where the database alone requests 2 CPUs, so a cluster could pass preflight and then leave the database or the workers Pending. The keeper's build pull request now says "Footprint of agent-substrate" for that figure, which it called the measured footprint of the shared components. The docs list the requests of the whole platform, about 5 CPUs and 5 GiB, and the end-to-end suite's Docker needs 6 CPUs as well as 8 GiB. The quickstart's 6 CPUs and 8 GiB free stay as they were.
+
 ## [0.8.1] - 2026-12-06
 
 **0.8.1 fixes what 0.8.0's acceptance found. A platform that runs 0.8.0 moves to it with no change to its charter or its record.** A charter without `databaseVolume` installs Agent Substrate's database on 500Gi of the default StorageClass, as before, and an installed platform keeps its volume. The 0.8.0 keeper looks for a newer release among the tags of the repository its own image comes from, and once it finds 0.8.1 there, it opens Tenir's move. If the cluster pulls from your own registry, copy 0.8.1's images there first, with 0.8.1's `tenir copy-images`: it copies Tenir's own image last, so the keeper finds 0.8.1 only once the other images are there. From 0.8.1 on, the keeper also waits for a component's images before it moves that component; its own move does not wait.

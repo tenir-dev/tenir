@@ -38,7 +38,7 @@ Security problems are not issues: follow [SECURITY.md](SECURITY.md).
 | --- | --- | --- |
 | Rust | pinned in [`rust-toolchain.toml`](rust-toolchain.toml); `rustup` installs it | everything |
 | [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) | latest | the licence and advisory check |
-| Docker | with at least 8 GiB of memory | the end-to-end suite only |
+| Docker | with at least 6 CPUs and 8 GiB of memory | the end-to-end suite only |
 | [kind](https://kind.sigs.k8s.io/), `kubectl` | recent | the end-to-end suite only |
 
 ### Clone and build
@@ -123,7 +123,7 @@ TENIR_SUITE_REUSE=1 suite/run.sh hold   # on a cluster that is already up
 suite/run.sh                            # every scenario
 ```
 
-The scenarios are listed in [`suite/src/scenarios/mod.rs`](suite/src/scenarios/mod.rs); each scenario's own file opens with a comment that says what it proves. Docker needs at least 8 GiB of memory: the suite's single node holds Agent Substrate, AX, Argo CD and a worker pool at once.
+The scenarios are listed in [`suite/src/scenarios/mod.rs`](suite/src/scenarios/mod.rs); each scenario's own file opens with a comment that says what it proves. Docker needs at least 6 CPUs and 8 GiB of memory: the suite's single node holds Agent Substrate, AX, Argo CD and a worker pool at once.
 
 ## 📦 Changing a pack
 

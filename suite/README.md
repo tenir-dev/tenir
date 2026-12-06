@@ -8,7 +8,7 @@ TENIR_SUITE_REUSE=1 suite/run.sh hold   # on a cluster that is already up
 suite/run.sh                            # every scenario
 ```
 
-Docker needs at least 8 GiB of memory. A full run takes about an hour and a half, because each scenario builds what it needs from scratch.
+Docker needs at least 6 CPUs and 8 GiB of memory. A full run takes about an hour and a half, because each scenario builds what it needs from scratch.
 
 Beside other kind clusters on the same Docker, such as a lab in Rancher Desktop, set `KIND_EXPERIMENTAL_DOCKER_NETWORK=tenir-suite` for the whole run. The suite's cluster then has a Docker network of its own and a registry of its own on it, `tenir-suite-registry`, which pods reach as `kind-registry` and this machine at `localhost:5001`, through [`cluster/substrate-registry.patch`](cluster/substrate-registry.patch) to Agent Substrate's script. Without it, `cluster/up.sh` stops when the Docker's `kind-registry` is another cluster's, which that script would delete. Either way, it stops when `localhost:5001` on this machine is another Docker's, such as Docker Desktop's beside Rancher Desktop, or another cluster's registry: then set `KIND_REGISTRY_PORT` to a free port for the whole run, and Agent Substrate's script, the scripts under `cluster/` and the suite put the registry there, and name it there in the fixtures' charters.
 
