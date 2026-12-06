@@ -59,6 +59,16 @@ wait_for 600 "the worker deployment" kubectl -n tenir-workers get deployment ten
 kubectl -n tenir-workers rollout status deployment/tenir-workers --timeout=10m 2>&1 | tee -a "${CHECK_LOG}"
 [[ ${PIPESTATUS[0]} == 0 ]] || fail "workers"
 
+step "atelet reads the kind registry"
+# Tenir's install has no kind overlay (the kind profile went in #158), so atelet
+# has no --localhost-registry-replacement: an image named localhost:5001/... is
+# looked for in atelet's own pod (run 3: "dial tcp [::1]:5001: connection refused").
+# Upstream's kind overlay passes this very flag; the spike adds it the same way.
+kubectl -n ate-system patch daemonset atelet --type json \
+  -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--localhost-registry-replacement=kind-registry:5000"}]' 2>&1 | tee -a "${CHECK_LOG}"
+kubectl -n ate-system rollout status daemonset/atelet --timeout=5m 2>&1 | tee -a "${CHECK_LOG}"
+kubectl -n ate-system get daemonset atelet -o jsonpath='{.spec.template.spec.containers[0].args}' 2>&1 | tee -a "${CHECK_LOG}"; echo
+
 step "the images"
 wait "${images_pid}"
 images_status=$?
