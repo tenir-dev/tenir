@@ -356,6 +356,7 @@ fn describe(check: &Check, claim: Option<&Claim>) -> String {
             Some(Claim {
                 size,
                 storage_class: Some(class),
+                ..
             }) => format!(
                 "The storage class `{class}` exists, and a volume of {size} can be made from it: on a cloud, its disk quota must allow it."
             ),

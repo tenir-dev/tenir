@@ -400,6 +400,9 @@ pub struct Claim {
     pub size: String,
     /// The StorageClass it is claimed from, or `None` for the default.
     pub storage_class: Option<String>,
+    /// Whether the pack's parameters set it, so that another size or
+    /// StorageClass can be chosen. A claim of a plain size is fixed.
+    pub from_parameters: bool,
 }
 
 impl Claims {
@@ -418,6 +421,7 @@ impl Claims {
             Claims::Size(size) => Claim {
                 size: size.as_str().to_owned(),
                 storage_class: None,
+                from_parameters: false,
             },
             Claims::Parameters(parameters) => Claim {
                 size: of(&parameters.size_parameter).unwrap_or_default(),
@@ -426,6 +430,7 @@ impl Claims {
                     .as_deref()
                     .and_then(of)
                     .filter(|class| !class.is_empty()),
+                from_parameters: true,
             },
         }
     }
@@ -908,7 +913,8 @@ mod tests {
             claim(&[]),
             Claim {
                 size: "500Gi".into(),
-                storage_class: None
+                storage_class: None,
+                from_parameters: true
             },
             "the defaults, and an empty class is the default class"
         );
@@ -916,7 +922,8 @@ mod tests {
             claim(&[("size", "100Gi"), ("class", "standard")]),
             Claim {
                 size: "100Gi".into(),
-                storage_class: Some("standard".into())
+                storage_class: Some("standard".into()),
+                from_parameters: true
             }
         );
         assert_eq!(
