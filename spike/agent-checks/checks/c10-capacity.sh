@@ -59,8 +59,8 @@ for i in 1 2 3; do
 done
 
 step "C10: a parked request is served when room appears (a suspend frees it)"
-victim=$(kate get actors -a "${AS}" | awk '$4 == "ACTOR_STATE_RUNNING" {print $2; exit}')
-waiting=$(kate get actors -a "${AS}" | awk '$4 != "ACTOR_STATE_RUNNING" {print $2; exit}')
+victim=$(kate get actors -a "${AS}" | awk 'NR > 1 && $4 == "ACTOR_STATE_RUNNING" {print $2; exit}')
+waiting=$(kate get actors -a "${AS}" | awk 'NR > 1 && $4 == "ACTOR_STATE_SUSPENDED" {print $2; exit}')
 log "will suspend ${victim} while a request for ${waiting} is parked"
 tb sh -c "
 s=\$(date +%s%3N)

@@ -76,4 +76,20 @@ sleep 15
 run kate get actor s1 -a "${AS}"
 out=$(via "${AS}/s1" /healthz)
 result "C1 slow image after waiting 15 s: $(tail -n 1 <<<"${out}")"
+
+step "C1: an agent that keeps no files: a template with the trust bundle volume only, at VOLUMES and at ROOTFS fidelity, and the same with an empty durable directory"
+for variant in volumes-only rootfs-only volumes-empty-dir; do
+  case "${variant}" in
+    volumes-only) tpl=$(template_yaml "${AS}" "nk-${variant}" "${SAMPLE}" no) ;;
+    rootfs-only) tpl=$(template_yaml "${AS}" "nk-${variant}" "${SAMPLE}" no | jq '.snapshotConfig.preferredFidelity = "SNAPSHOT_FIDELITY_ROOTFS"') ;;
+    volumes-empty-dir) tpl=$(template_yaml "${AS}" "nk-${variant}" "${SAMPLE}" yes) ;;
+  esac
+  printf '%s' "${tpl}" | run kate_in create actor-template -f -
+  run kate create actor "nk-${variant}" --template="nk-${variant}" -a "${AS}"
+  out=$(via "${AS}/nk-${variant}" /healthz | tail -n 1)
+  sus=$(kate suspend actor "nk-${variant}" -a "${AS}" --mode=sync 2>&1 | tr '\n' ' ' | cut -c1-300)
+  state=$(actor_state "${AS}" "nk-${variant}")
+  out2=$(via "${AS}/nk-${variant}" /healthz | tail -n 1)
+  result "C1 ${variant}: first start ${out}; sync suspend: [${sus}]; state ${state}; request after: ${out2}"
+done
 snapshot_cluster c01
