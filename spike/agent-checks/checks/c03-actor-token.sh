@@ -117,4 +117,21 @@ result "C3 patched egress, actor token at the door: $(jq -c '{status, body: (.bo
 kubectl -n tenir-door logs deploy/door -c stub 2>&1 | grep '"kind":"authz"' | tail -n 3 | tee -a "${CHECK_LOG}"
 out=$(fetch_any "${AS}/wrongaud--c5" "/growth/release-helper/healthz" "&h=Tenir-Session:${sess}" agents.tenir-door.svc)
 result "C3 patched egress, a token with another audience at the door: $(jq -c '{status, body: (.body | .[0:120])}' <<<"${out}")"
+
+step "C3: which names the egress policy must list for an actor to resolve a Service (the in-cluster echo server; the answer 503 means the name resolved and the gateway then failed, an error means the name did not resolve)"
+for case in short-only fqdn-only both; do
+  case "${case}" in
+    short-only) hosts="echo.spike.svc" ;;
+    fqdn-only) hosts="echo.spike.svc.cluster.local" ;;
+    both) hosts="echo.spike.svc echo.spike.svc.cluster.local" ;;
+  esac
+  kate create actor "dns-${case}" --template=sample -a "${AS}" >/dev/null 2>&1
+  # shellcheck disable=SC2086
+  policy https://agents.tenir-door.svc 900 ${hosts} | kate_in create egress-policy "dns-${case}" -a "${AS}" -f - | tail -n 1 >/dev/null
+  until_200 "${AS}/dns-${case}" /healthz >/dev/null
+  for name in echo.spike.svc echo.spike.svc.cluster.local; do
+    o=$(MAXTIME=60 via "${AS}/dns-${case}" "/fetch?url=https://${name}/who&header=Authorization&value=x" | head -n 1)
+    result "C3 egress policy lists [${hosts}], the actor calls ${name}: $(jq -c '{status, error}' <<<"${o}" 2>/dev/null || echo "${o:0:120}")"
+  done
+done
 snapshot_cluster c03
