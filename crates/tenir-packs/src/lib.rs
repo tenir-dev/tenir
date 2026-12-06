@@ -16,4 +16,4 @@ pub mod sizing;
 pub use index::{Index, IndexError};
 pub use model::{Check, Pack, Requirement};
 pub use render::{Generated, RenderError, render};
-pub use requirements::{Finding, Observations, Status, evaluate};
+pub use requirements::{Finding, Observations, Status, evaluate, platform_room};

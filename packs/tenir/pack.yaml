@@ -3,12 +3,21 @@
 kind: Pack
 name: tenir
 pin:
-  release: v0.8.0
+  release: v0.8.1
 # The keeper's Deployment mounts Agent Substrate's certificates once Agent
 # Substrate is installed, and its pod waits for their signer. So where both
 # are on the platform, Tenir's objects come after Agent Substrate's. Tenir
 # does not need it: on a platform without it, it comes first.
 after: [agent-substrate]
+# What the templates request with every part on: 100m and 256Mi for the
+# keeper, 50m and 256Mi for the agent, 20m and 32Mi each for the console and
+# Slack. Preflight judges it with every other pack's room and the worker
+# pool's.
+requires:
+  - id: room
+    source: "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it"
+    check:
+      room: { cpu: 190m, memory: 576Mi }
 # Tenir itself: the keeper and its rights, the same objects whether `tenir
 # install` prints them for the first apply or the record holds them under
 # system/tenir/ afterwards. The keeper reads the cluster but not secret values,

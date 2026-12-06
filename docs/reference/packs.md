@@ -24,7 +24,7 @@ Packs ship inside the Tenir release: the `tenir` binary carries them, and one re
 | `worker-pool` | release `v1.0.1` | A pool of gVisor sandbox workers, sized by the planner from the accepted workloads. |
 | `ax` | commit `28c414720e32` | [AX](https://github.com/google/ax)'s server and its PostgreSQL. Its images are built by Tenir's pipeline at the pinned commit. |
 | `argo-cd` | release `v3.6.1` | Argo CD, for a cluster that has no GitOps engine. Upstream's manifest as it is, with its images pinned. |
-| `tenir` | release `v0.8.0`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
+| `tenir` | release `v0.8.1`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
 
 The end-to-end suite keeps two packs of its own under `suite/packs/`: `suite-fault`, whose check never passes, and `previous/ax`, the AX pack of the previous Tenir release, for the upgrade scenario. Neither is part of a release.
 
@@ -199,9 +199,9 @@ requires:
     check:
       kernel: { min: "6.7", backports: ["6.6.23"] }
   - id: room
-    source: "Tenir, docs/reference/upstream.md, Resources on one kind node"
+    source: "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it"
     check:
-      room: { cpu: 1810m, memory: 2626Mi }
+      room: { cpu: 2310m, memory: 1824Mi }
 ```
 
 The `source` is a sentence that says where upstream states the requirement: the project and version, the document and its section. It cannot be empty. When Tenir found a requirement by measuring, the source says so and names the section of [How the upstream projects behave](upstream.md) that records it.
@@ -215,11 +215,29 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `kernel: { min, backports }` | Every node runs at least `min`, or at least one of the `backports` in that backport's older series. A backport must be older than `min`. A vendor kernel that looks older is unknown, since it may carry the backport. |
 | `memoryPressure` | Every node's kernel counts memory pressure (PSI). The API does not show it, so this is always reported as unknown, with where to look on a node. Without it, Tenir does not learn that a run was killed for memory: [How the upstream projects behave](upstream.md#usage-records) says why. |
 | `defaultStorageClass` | A StorageClass is marked as the default, or, when the volume claimed names a StorageClass, the cluster has that class. |
-| `room: { cpu, memory }` | The nodes have this much allocatable CPU and memory left over. Neither may be zero. |
+| `room: { cpu, memory }` | What the pack's own pods request. Neither may be zero. It is judged with every other pack's room and the worker pool's, as one requirement: see [Room for the whole platform](#room-for-the-whole-platform). |
 | `registry` | The workers can pull from the charter's registry. |
 | `snapshotStorage` | The installer has somewhere to keep snapshots. |
 
 `tenir preflight` reads a cluster and judges it against the requirements of every pack in the release, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
+
+### Room for the whole platform
+
+A pack's `room` is what its own pods request. Preflight does not judge each one alone: a cluster with room for Agent Substrate alone left the database or the workers Pending ([#200](https://github.com/tenir-dev/tenir/issues/200)). It adds up the rooms of every pack in the release and the worker pool's workers, and reports one requirement, `platform/room`. It is met when the nodes that take pods have that much CPU and memory free, beyond what the pods there request already, and the reason names each part.
+
+| Part | CPU | Memory |
+| --- | --- | --- |
+| `agent-substrate`'s `room` | 2310m | 1824Mi |
+| `ax`'s `room` | 200m | 384Mi |
+| `tenir`'s `room`: the keeper, the agent, the console and Slack | 190m | 576Mi |
+| `argo-cd` | none | none |
+| The worker pool | a worker's size times the workers | |
+
+The worker pool's size comes from the charter, the same way as the planner sizes it ([`worker-pool`'s parameters](#how-parameters-get-their-values)), but before any task is accepted: one worker for AX's canary, one for each run that a team's allocation allows at once, and one for each of the draft's. Each worker fits a run of the draft allocation, as big as Tenir drafts a task, plus 250m and 256Mi for its sandbox; without a draft, a team's allocation split evenly over its runs. `tenir onboard`'s charter, one team of one run at once and a draft of 500m and 512Mi, makes three workers of 750m and 768Mi, so the platform needs 4950m and about 5.0 GiB. A task whose allocation asks for bigger runs makes every worker bigger.
+
+`tenir onboard` counts its charter's pool, and `tenir preflight --charter` counts the pool of the charter it is given. Without a charter, preflight counts the pool at its least, one worker of 500m and 512Mi for AX's canary, 3200m and about 3.2 GiB in all, and says that the charter's allocations add more. Preflight judges a cluster before the platform is there: on one where it is, its pods' requests are counted among those already on the nodes as well.
+
+`REBUILD.md` gives the same sum as one line, with the worker pool that `platform.yaml` sizes and without Tenir's own pack, which a rebuild leaves out.
 
 ## `parameters`
 

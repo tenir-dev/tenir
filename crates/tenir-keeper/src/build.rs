@@ -487,9 +487,10 @@ where
             }
         }
         // The cost, as the planner words it.
-        for line in summary.iter().filter(|l| {
-            l.starts_with("The worker pool holds ") || l.starts_with("Measured footprint ")
-        }) {
+        for line in summary
+            .iter()
+            .filter(|l| l.starts_with("The worker pool holds ") || l.starts_with("Footprint of "))
+        {
             out.push_str(&format!("- {line}\n"));
         }
         // Tenir sets Argo CD's retries only on the Argo CD it builds.

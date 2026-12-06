@@ -2,7 +2,7 @@
 
 This page lists every `tenir` command, in the order `tenir --help` gives them, with its purpose, its usage line, its flags and one example. It is for anyone who runs Tenir by hand: ops setting up a cluster, a team declaring a workload, or someone reading what the gate runs.
 
-The text here follows `tenir <command> --help` for Tenir 0.8.0. When the two differ, `--help` is right for the binary you have.
+The text here follows `tenir <command> --help` for Tenir 0.8.1. When the two differ, `--help` is right for the binary you have.
 
 A command line that `tenir` cannot parse, such as an unknown flag or a missing argument, exits with 64, sysexits' `EX_USAGE`, on every command; `--help` and `--version` exit with 0.
 
@@ -46,7 +46,7 @@ For the commands that act in your name, "Who may use it" is what the charter all
 
 ```console
 $ tenir --version
-tenir 0.8.0
+tenir 0.8.1
 ```
 
 A command that fails prints `tenir: <why>` and exits with status 2. Some commands also use status 1, as their sections say.
@@ -196,8 +196,8 @@ It reads `release` from `platform/<cluster>/platform.yaml` at each revision and 
 | `--repo <REPO>` | The record repository, as a local directory. Default: `.`. |
 
 ```console
-$ tenir follows --at-least 0.8.0 main HEAD
-0.8.0
+$ tenir follows --at-least 0.8.1 main HEAD
+0.8.1
 ```
 
 ## `tenir starts`
@@ -366,7 +366,7 @@ The Deployment that `tenir install` prints and the record renders sets `TENIR_RE
 ```yaml
 containers:
   - name: keeper
-    image: ghcr.io/tenir-dev/tenir:0.8.0
+    image: ghcr.io/tenir-dev/tenir:0.8.1
     args: [keeper]
 ```
 
@@ -505,6 +505,8 @@ tenir preflight [OPTIONS]
 
 It only reads, except to ask the snapshot bucket from the cluster, below. For each requirement of each pack in this release, it reports `met`, `not met` or `unknown`, with the source upstream gives for the requirement. It also reports the GitOps engine it found and any part of the platform already on the cluster. It exits with status 1 when a requirement is not met, and 0 otherwise. A requirement it cannot read, such as a feature gate that the API does not show, is `unknown`.
 
+The packs' `room` requirements are judged together, as one requirement, `platform/room`: the nodes that take pods must have free what every pack's pods request and what the worker pool's workers request. With `--charter`, the worker pool is the one its allocations make room for: one worker for AX's canary, one for each run a team's allocation allows at once, and one for each of the draft's, each as big as a run of the draft allocation, with room for its sandbox. Without it, the pool is counted at its least, one worker of 500m and 512 MiB for AX's canary, and the finding says that the charter's allocations add more. [Packs](packs.md#room-for-the-whole-platform) says how the parts add up.
+
 With `--snapshot-bucket`, preflight asks the bucket for a `HEAD` on the bucket, path-style, signed with AWS Signature Version 4 and the keys file, from this machine. The check is met when the bucket answers, and not met when it refuses the keys or does not exist. When this machine cannot reach the store, as with MinIO or RustFS in the cluster or an endpoint inside a private network, preflight asks it from the cluster, where Agent Substrate asks it, given `--registry`. The same request runs once in a pod in the namespace `default`, named `tenir-bucket-check-<suffix>`, of Tenir's own image from the registry, `<registry>/tenir:<version>`, where `tenir copy-images` puts it. The nodes pull it as they pull the keeper's image. The keys go to the pod in a Secret of its own, never on its command line, and the pod gives its answer in its termination message, so preflight reads no logs. Preflight removes the pod and the Secret after, whatever the answer. A check cut short leaves them until a later check, four minutes on, removes them, or `kubectl -n default delete pod,secret -l app.kubernetes.io/name=tenir-bucket-check` does. The context needs to create, read and delete pods, and to create and delete Secrets, in `default`.
 
 The cluster's answer then decides. The check is met when the bucket answers the cluster. It is not met when, from the cluster too, the bucket cannot be reached, refuses the keys or does not exist, or when the pod cannot run, as when the nodes cannot pull its image or the image is a Tenir older than this one. Without `--registry`, a bucket this machine cannot reach is `unknown`. The finding says which check failed, and why.
@@ -523,6 +525,7 @@ The cluster's answer then decides. The check is met when the bucket answers the 
 | `--image-repository <REPOSITORY>` | The repository Tenir's own image was copied from into `--registry`, as `tenir copy-images --image-repository` names it: the pod that asks the bucket from the cluster runs that image from the registry. Also read from `TENIR_IMAGE_REPOSITORY`. Default: `ghcr.io/tenir-dev/tenir`. |
 | `--database-volume-size <SIZE>` | The size of Agent Substrate's database volume, as the charter's `databaseVolume` names it, such as `100Gi`. Preflight tells it, since a cloud's disk quota must allow it. Without it, `500Gi`. |
 | `--database-storage-class <CLASS>` | The StorageClass of Agent Substrate's database volume, as the charter's `databaseVolume` names it. The check is met when the cluster has this class, and needs no default class. Without it, the cluster's default. |
+| `--charter <FILE>` | The charter to judge with, such as `charter/lab.yaml`, read as the gate reads it. Preflight counts the worker pool that its allocations make room for in `platform/room`, and judges its `databaseVolume`. It cannot be combined with `--database-volume-size` or `--database-storage-class`. |
 | `--observations <FILE>` | Judge observations saved from an earlier run instead of reading the cluster. It cannot be combined with `--kubeconfig`, `--context`, `--registry` or `--snapshot-bucket`. |
 | `--json` | Print the report as JSON. [`tenir init --from-preflight`](#tenir-init) reads this form. |
 
