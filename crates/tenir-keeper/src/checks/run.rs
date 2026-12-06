@@ -186,8 +186,8 @@ pub fn judge(result: &RunResult, placed: &Placed) -> Vec<Finding> {
 }
 
 /// The hosts the egress gateway refused an actor, from the `ext-proc`
-/// container's JSON log.
-pub fn refusals(log: &str, atespace: &str, actor: &str) -> Vec<String> {
+/// container's JSON log. A run's actor has one of the names `actors` lists.
+pub fn refusals(log: &str, atespace: &str, actors: &[String]) -> Vec<String> {
     let mut hosts = BTreeSet::new();
     for line in log.lines() {
         let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -198,7 +198,9 @@ pub fn refusals(log: &str, atespace: &str, actor: &str) -> Vec<String> {
             .is_some_and(|m| m.starts_with("egress denied"));
         if !denied
             || entry["actor"]["atespace"].as_str() != Some(atespace)
-            || entry["actor"]["name"].as_str() != Some(actor)
+            || !entry["actor"]["name"]
+                .as_str()
+                .is_some_and(|name| actors.iter().any(|actor| actor == name))
         {
             continue;
         }
@@ -279,9 +281,11 @@ impl ClusterRunChecks {
             .ok()?
             .items;
         let mut check = last_of(&jobs, placed)?;
-        let actor = format!("{}-{}", w.name, check.result.run);
+        // The run's actor is named after its task: with two hyphens, or with
+        // one when the run started before the run driver wrote two.
+        let actors = crate::run::task_names(w.name.as_str(), &check.result.run);
         let log = self.gateway_log(check.started.as_deref()).await;
-        check.result.refused_hosts = refusals(&log, w.team.as_str(), &actor);
+        check.result.refused_hosts = refusals(&log, w.team.as_str(), &actors);
         check.findings = judge(&check.result, placed);
         Some(check)
     }
@@ -619,14 +623,24 @@ mod tests {
             r#"{"time":"t","level":"WARN","msg":"egress denied: no rule allows the destination","actor":{"type":"*ateapi.Actor","atespace":"growth","name":"notes-20261120t070003-7f3a"},"leg":"egress_http","method":"GET","host":"example.com","dialedPort":80,"sni":"","rule":-1}"#,
             r#"{"time":"t","level":"WARN","msg":"egress denied: no https rule covers the connection's SNI","actor":{"type":"*ateapi.Actor","atespace":"growth","name":"notes-20261120t070003-7f3a"},"host":"","sni":"evil.example","dialedPort":443}"#,
             r#"{"time":"t","level":"WARN","msg":"egress denied: no rule allows the destination","actor":{"type":"*ateapi.Actor","atespace":"growth","name":"notes-20261120t070003-7f3a"},"host":"example.com:8080","dialedPort":8080}"#,
+            r#"{"time":"t","level":"WARN","msg":"egress denied: no rule allows the destination","actor":{"type":"*ateapi.Actor","atespace":"growth","name":"notes--20261120t070003-7f3a"},"host":"two.example"}"#,
+            r#"{"time":"t","level":"WARN","msg":"egress denied: no rule allows the destination","actor":{"type":"*ateapi.Actor","atespace":"growth","name":"notes--20261120t070003-0002"},"host":"another-run.example"}"#,
             r#"{"time":"t","level":"WARN","msg":"egress denied: no rule allows the destination","actor":{"type":"*ateapi.Actor","atespace":"growth","name":"other-20261120t070003-0001"},"host":"elsewhere.example"}"#,
             r#"{"time":"t","level":"WARN","msg":"egress denied: no rule allows the destination","actor":{"type":"*ateapi.Actor","atespace":"claims","name":"notes-20261120t070003-7f3a"},"host":"claims.example"}"#,
             "not JSON",
         ]
         .join("\n");
+        // The run's actor is named after its task, with two hyphens, or with
+        // one when the run started before the run driver wrote two.
+        let actors = crate::run::task_names("notes", "20261120t070003-7f3a");
         assert_eq!(
-            refusals(&log, "growth", "notes-20261120t070003-7f3a"),
-            ["evil.example", "example.com"]
+            refusals(&log, "growth", &actors),
+            ["evil.example", "example.com", "two.example"]
+        );
+        assert_eq!(
+            refusals(&log, "growth", &actors[..1]),
+            ["two.example"],
+            "the current name alone"
         );
     }
 }
