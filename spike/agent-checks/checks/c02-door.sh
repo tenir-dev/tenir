@@ -104,7 +104,7 @@ kubectl -n tenir-door create configmap door-config \
 for i in $(seq 1 90); do
   r1=$(as_toolbox -H 'Tenir-Session: s1' "${DOOR}/growth/second-agent/note?name=who")
   code=$(tail -n 1 <<<"${r1}" | awk '{print $1}')
-  [[ "${code}" != 404 ]] && break
+  [[ "$(head -n 1 <<<"${r1}")" != "no such agent" ]] && break
   sleep 2
 done
 result "C2 the new route answered ${code} after $(secs "${t0}" "$(now_ms)")s (a ConfigMap volume reaches the pod after up to a minute): $(head -n 1 <<<"${r1}")"
