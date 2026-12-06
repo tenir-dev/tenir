@@ -120,7 +120,8 @@ pub fn charter_lines(storage: &SnapshotSettings) -> String {
     if !storage.plugin.is_empty() {
         out.push_str("  plugin:\n");
         for (name, value) in &storage.plugin {
-            out.push_str(&format!("    {name}: {}\n", quoted(value)));
+            // A name such as ON or NULL reads as a flag or as nothing unquoted.
+            out.push_str(&format!("    {}: {}\n", quoted(name), quoted(value)));
         }
     }
     if let Some(secret) = &storage.secret {
@@ -140,16 +141,34 @@ pub fn secret_commands(
 ) -> String {
     let mut kubectl = String::from("kubectl");
     if let Some(kubeconfig) = kubeconfig {
-        kubectl.push_str(&format!(" --kubeconfig {kubeconfig}"));
+        kubectl.push_str(&format!(" --kubeconfig {}", shell_word(kubeconfig)));
     }
     if let Some(context) = context {
-        kubectl.push_str(&format!(" --context {context}"));
+        kubectl.push_str(&format!(" --context {}", shell_word(context)));
     }
-    let namespace = namespace();
-    let file = file.map_or_else(|| "<your file>".to_owned(), |f| f.display().to_string());
+    let namespace = shell_word(&namespace());
+    let name = shell_word(name);
+    let file = file.map_or_else(
+        || "<your file>".to_owned(),
+        |f| shell_word(&f.display().to_string()),
+    );
     format!(
         "{kubectl} create namespace {namespace}\n{kubectl} -n {namespace} create secret generic {name} --from-env-file={file}"
     )
+}
+
+/// `text` as one word of a POSIX shell: as it is when it holds nothing the
+/// shell reads as its own, else in single quotes.
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:=@%+,-".contains(&b));
+    if plain {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
 }
 
 /// Whether the Secret `name` is in Agent Substrate's namespace, read from
@@ -193,7 +212,7 @@ mod tests {
         assert_eq!(storage.location(), Some("s3://acme-snapshots/"));
         assert_eq!(
             charter_lines(&storage),
-            "snapshotStorage:\n  settings:\n    storage.bucketName: \"acme-snapshots\"\n    storage.snapshotLocation: \"s3://acme-snapshots/\"\n  plugin:\n    ATE_STORAGE_BACKEND: \"s3\"\n    AWS_ENDPOINT_URL: \"https://fsn1.your-objectstorage.com\"\n  secret: acme-snapshot-keys\n"
+            "snapshotStorage:\n  settings:\n    storage.bucketName: \"acme-snapshots\"\n    storage.snapshotLocation: \"s3://acme-snapshots/\"\n  plugin:\n    \"ATE_STORAGE_BACKEND\": \"s3\"\n    \"AWS_ENDPOINT_URL\": \"https://fsn1.your-objectstorage.com\"\n  secret: acme-snapshot-keys\n"
         );
     }
 
@@ -231,6 +250,14 @@ mod tests {
             refused(&["storage.snapshotLocation=s3://a/"], &["1BAD=x"], None)
                 .starts_with("--snapshot-plugin-env 1BAD:")
         );
+        assert!(
+            refused(
+                &["storage.snapshotLocation=s3://a/"],
+                &["AWS_SECRET_ACCESS_KEY=x"],
+                None
+            )
+            .contains("looks like a credential")
+        );
         // A value is written as a JSON string, so a query string passes.
         assert!(
             storage(
@@ -267,6 +294,16 @@ mod tests {
         assert_eq!(
             secret_commands("acme-snapshot-keys", Some("lab"), None, None),
             "kubectl --context lab create namespace ate-system\nkubectl --context lab -n ate-system create secret generic acme-snapshot-keys --from-env-file=<your file>"
+        );
+        // Paths with spaces or quotes stay one word each.
+        assert_eq!(
+            secret_commands(
+                "snapshot-keys",
+                Some("lab"),
+                Some("/home/al ice/kube config"),
+                Some(std::path::Path::new("/home/al ice/o'keys.env"))
+            ),
+            "kubectl --kubeconfig '/home/al ice/kube config' --context lab create namespace ate-system\nkubectl --kubeconfig '/home/al ice/kube config' --context lab -n ate-system create secret generic snapshot-keys --from-env-file='/home/al ice/o'\\''keys.env'"
         );
     }
 }

@@ -791,6 +791,12 @@ fn context(
                         Shape::StorageSettings => tenir_record::values::is_storage_setting(key),
                         _ => tenir_record::values::is_environment_name(key),
                     };
+                    let named = match shape {
+                        Shape::Environment if key_ok => {
+                            tenir_record::values::plugin_variable_problem(key)
+                        }
+                        _ => None,
+                    };
                     if !key_ok {
                         errors.push(refuse(format!(
                             ".{key}: is not {}",
@@ -799,6 +805,9 @@ fn context(
                                 _ => "an environment variable's name",
                             }
                         )));
+                        wrong = true;
+                    } else if let Some(problem) = named {
+                        errors.push(refuse(format!(".{key}: {problem}")));
                         wrong = true;
                     } else if !tenir_record::values::is_plain_quoted(text) {
                         errors.push(refuse(format!(

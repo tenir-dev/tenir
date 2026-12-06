@@ -386,7 +386,7 @@ pub struct Console {
 
 /// Where Agent Substrate keeps sandbox snapshots, in one of two forms:
 /// Agent Substrate's own settings, passed on unchanged, or the bucket of an
-/// S3-compatible store that Tenir 0.8.0 wrote.
+/// S3-compatible store that Tenir 0.8.0 and 0.8.1 write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum SnapshotStorage {
@@ -459,6 +459,8 @@ impl SnapshotSettings {
                     format!("plugin.{name}"),
                     "is not an environment variable's name: letters, digits and _, not starting with a digit".to_owned(),
                 ));
+            } else if let Some(problem) = crate::values::plugin_variable_problem(name) {
+                problems.push((format!("plugin.{name}"), problem.to_owned()));
             }
             if !crate::values::is_plain_quoted(value) {
                 problems.push((format!("plugin.{name}"), PLAIN.to_owned()));
@@ -476,7 +478,7 @@ impl SnapshotSettings {
 const PLAIN: &str =
     "holds a line break or a character YAML reads as its own, which a value passed on may not";
 
-/// A bucket in an S3-compatible object store, the form Tenir 0.8.0 wrote.
+/// A bucket in an S3-compatible object store, the form that Tenir 0.8.0 and 0.8.1 write.
 /// The cluster's object-store sidecars reach it at the endpoint, with the
 /// keys of the Secret `ate-snapshot-store-keys`. Tenir passes it on as the
 /// settings `storage.bucketName` and `storage.snapshotLocation`, and the

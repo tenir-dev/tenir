@@ -22,6 +22,13 @@ fn recorded() -> Value {
 /// configuration of the test's own: the developer's sign-in is not read,
 /// and no credential helper is asked.
 fn preflight(observations: &Value, json: bool) -> Output {
+    let flag = std::ffi::OsStr::new("--json");
+    let args = if json { vec![flag] } else { Vec::new() };
+    preflight_with(observations, &args)
+}
+
+/// `tenir preflight` on recorded observations, with more arguments.
+fn preflight_with(observations: &Value, args: &[&std::ffi::OsStr]) -> Output {
     let dir = TempDir::new().expect("temp dir");
     let file = dir.path().join("observations.json");
     std::fs::write(&file, serde_json::to_vec(observations).expect("JSON")).expect("write");
@@ -32,10 +39,8 @@ fn preflight(observations: &Value, json: bool) -> Output {
         .arg("preflight")
         .arg("--observations")
         .arg(&file)
+        .args(args)
         .env("DOCKER_CONFIG", &docker);
-    if json {
-        command.arg("--json");
-    }
     command.output().expect("run tenir")
 }
 
@@ -109,6 +114,60 @@ fn flux_without_argo_cd_gives_the_options() {
         .collect::<Vec<_>>()
         .join("\n");
     insta::assert_snapshot!("flux_without_argo_cd", gitops);
+}
+
+/// With a charter, the room the platform needs counts the worker pool that
+/// its allocations make room for: the lab's six workers of 1250m and 2304Mi
+/// do not fit in the recorded cluster's 5.3 GiB, which has room for the
+/// pool's least.
+#[test]
+fn a_charter_s_allocations_size_the_worker_pool() {
+    let charter = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records/trees/lab/charter/lab.yaml");
+    let output = preflight_with(
+        &recorded(),
+        &[std::ffi::OsStr::new("--charter"), charter.as_os_str()],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    for words in [
+        "not met  platform/room: only 10250m CPU and 5.3 GiB are free, the platform needs 10200m CPU and 16.2 GiB: ",
+        ", and 7500m CPU and 13.5 GiB for the worker pool, 6 workers of 1250m CPU and ",
+        ", as the charter's allocations size it. Source: ",
+    ] {
+        assert!(text.contains(words), "{words:?} is not in {text}");
+    }
+
+    let without = stdout(&preflight(&recorded(), false));
+    assert!(
+        without.contains("met      platform/room: 10250m CPU and 5.3 GiB are free, the platform needs 3200m CPU and 3.2 GiB: "),
+        "{without}"
+    );
+}
+
+/// The charter gives the snapshot storage, as it gives the database volume:
+/// with `--charter`, no `--snapshot-*` flag.
+#[test]
+fn a_charter_takes_the_place_of_the_snapshot_flags() {
+    let charter = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records/trees/lab/charter/lab.yaml");
+    for flag in [
+        "--snapshot-setting",
+        "--snapshot-plugin-env",
+        "--snapshot-secret",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tenir"))
+            .arg("preflight")
+            .arg("--charter")
+            .arg(&charter)
+            .args([flag, "storage.snapshotLocation=s3://a/"])
+            .output()
+            .expect("tenir runs");
+        // Tenir refuses a command line with 64, as sysexits names it.
+        assert_eq!(output.status.code(), Some(64), "{flag}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot be used with"), "{flag}: {stderr}");
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 This page lists every `tenir` command, in the order `tenir --help` gives them, with its purpose, its usage line, its flags and one example. It is for anyone who runs Tenir by hand: ops setting up a cluster, a team declaring a workload, or someone reading what the gate runs.
 
-The text here follows `tenir <command> --help` for Tenir 0.8.0. When the two differ, `--help` is right for the binary you have.
+The text here follows `tenir <command> --help` for Tenir 0.8.1. When the two differ, `--help` is right for the binary you have.
 
 A command line that `tenir` cannot parse, such as an unknown flag or a missing argument, exits with 64, sysexits' `EX_USAGE`, on every command; `--help` and `--version` exit with 0.
 
@@ -46,7 +46,7 @@ For the commands that act in your name, "Who may use it" is what the charter all
 
 ```console
 $ tenir --version
-tenir 0.8.0
+tenir 0.8.1
 ```
 
 A command that fails prints `tenir: <why>` and exits with status 2. Some commands also use status 1, as their sections say.
@@ -196,8 +196,8 @@ It reads `release` from `platform/<cluster>/platform.yaml` at each revision and 
 | `--repo <REPO>` | The record repository, as a local directory. Default: `.`. |
 
 ```console
-$ tenir follows --at-least 0.8.0 main HEAD
-0.8.0
+$ tenir follows --at-least 0.8.1 main HEAD
+0.8.1
 ```
 
 ## `tenir starts`
@@ -357,7 +357,7 @@ The Deployment that `tenir install` prints and the record renders sets `TENIR_RE
 ```yaml
 containers:
   - name: keeper
-    image: ghcr.io/tenir-dev/tenir:0.8.0
+    image: ghcr.io/tenir-dev/tenir:0.8.1
     args: [keeper]
 ```
 
@@ -397,7 +397,7 @@ kubectl --context <context> create namespace ate-system
 kubectl --context <context> -n ate-system create secret generic <name> --from-env-file=<your file>
 ```
 
-Make it, then run `tenir onboard` again. Tenir reads the Secret's metadata alone, never its keys. A state that 0.8.0's `tenir onboard` left with a bucket and its keys' file stops before the step `record` with the same commands, from that file, and the flags to give instead; once the record's charter names that bucket in 0.8.0's form, the step `install` waits the same way for `ate-snapshot-store-keys`. It leaves nothing on the cluster, so it asks nothing. A requirement not met stops it, with what each needs. The state keeps the context, the kubeconfig `--kubeconfig` named, the registry and the settings for snapshots among the choices, with the Secret by its name; every later step reaches the cluster through that context, with your own credentials.
+Make it, then run `tenir onboard` again. Tenir reads the Secret's metadata alone, never its keys. A state that the `tenir onboard` of 0.8.0 or 0.8.1 left with a bucket and its keys' file stops before the step `record` with the same commands, from that file, and the flags to give instead; once the record's charter names that bucket in the form of 0.8.0 and 0.8.1, the step `install` waits the same way for `ate-snapshot-store-keys`. It leaves nothing on the cluster, so it asks nothing. A requirement not met stops it, with what each needs. The state keeps the context, the kubeconfig `--kubeconfig` named, the registry and the settings for snapshots among the choices, with the Secret by its name; every later step reaches the cluster through that context, with your own credentials.
 
 The step `record` creates the private record repository through GitHub's API, as you, with `gh`'s token, and commits what [step 4 of onboarding by hand](../guides/onboarding-by-hand.md#4-write-the-record) makes: what `tenir init` writes from preflight's report on the cluster, with you as ops and as the first team, its shares, Tenir's bot, `tenir-<owner>[bot]`, the settings for snapshots that the step `preflight` judged, in `snapshotStorage`, the nodes' image credential provider, if you named one, in `imageCredentialProvider`, and the volume of Agent Substrate's database, if you named one, in `databaseVolume`. The gate's workflow is `tenir init`'s: it runs on GitHub's own runners, `ubuntu-latest`. Where the owner's plan has no environments on a private repository, as on a free personal account, the committed workflow names no `environment:`: GitHub makes an environment with no secret and no rule for a job that names a missing one, and its key is a secret of the repository there. It needs `gh`'s `workflow` scope, and keeps the preflight report it used in `onboard/<cluster>/preflight.json`.
 
@@ -443,8 +443,8 @@ Its exit status says to an agent what comes next: 0 when done, 1 when something 
 | `--pull-secret` | Write the pull secret `tenir-registry-pull` from the read credentials, for kubelet's pulls of Tenir's own images. Without it the nodes pull as they are set up to: anonymously, or with their own image credential provider. Agent Substrate's `atelet` never reads a pull secret. |
 | `--registry-endpoint <URL>` | Where the cluster's pods reach the registry when not at its own name, such as `http://registry.internal:5000` for a registry this machine reaches at `localhost:5021`: the step `install` tells the keeper, as `tenir install --registry-endpoint` does, and the keeper and its Jobs read and push there, while the images keep the registry's own name. A bare `<host>:<port>` is reached over https. Given for this run alone. |
 | `--snapshot-setting <KEY=VALUE>` | One of Agent Substrate's storage settings, under the installer's own name: `storage.snapshotLocation`, which is needed, such as `s3://acme-snapshots/` or `gs://acme-snapshots/`, the other `storage.*` settings, and `gcp.projectID`. The step `preflight` judges them, and the step `record` passes them on in the charter's `snapshotStorage`. Every cluster needs a store, kind's too. Repeat it for each. Default: the ones chosen before. |
-| `--snapshot-plugin-env <NAME=VALUE>` | One variable of the object-store plugin's environment, such as `ATE_STORAGE_BACKEND=s3` and `AWS_ENDPOINT_URL=<url>`. The plugin speaks S3 and GCS; without any variable, GCS, with the pods' own identity. Repeat it for each. Default: the ones chosen before. |
-| `--snapshot-secret <NAME>` | A Secret you make in `ate-system`, whose keys become the plugin's environment too, such as an S3 store's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The step `preflight` waits until it is there, and prints the commands that make it. Tenir never reads it. Default: the one chosen before. |
+| `--snapshot-plugin-env <NAME=VALUE>` | One variable of the object-store plugin's environment, such as `ATE_STORAGE_BACKEND=s3` and `AWS_ENDPOINT_URL=<url>`. The plugin speaks S3 and GCS; without any variable, GCS, with the pods' own identity. A name that looks like a credential, such as `AWS_SECRET_ACCESS_KEY`, is refused, since the charter holds it in the clear: keys go in the Secret. So is an `LD_` variable. Repeat it for each. Default: the ones chosen before. |
+| `--snapshot-secret <NAME>` | A Secret you make in `ate-system`, whose keys become the plugin's environment too, such as an S3 store's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The step `preflight` waits until it is there, and prints the commands that make it, from a file of plain `NAME=value` lines with no quotes and no `export`. The settings given are kept, so a run again needs no flags. Tenir never reads it. Default: the one chosen before. |
 | `--image-credential-provider-config <PATH>`, `--image-credential-provider-bin-dir <PATH>` | How the nodes sign in to your registry: the config file of their image credential provider, and the folder of its plugins, both as paths on the nodes. Needed when your registry asks the nodes to sign in. Give both or neither. On GKE, for example, they are `/etc/srv/kubernetes/cri_auth_config.yaml` and `/home/kubernetes/bin`. The step `record` writes them to the charter's `imageCredentialProvider`, so the first build has them. They can change until then. Default: the ones chosen before. |
 | `--database-volume-size <SIZE>`, `--database-storage-class <CLASS>` | The volume of Agent Substrate's database: its size, such as `100Gi`, which a cloud's disk quota must allow, and the StorageClass it is made from. The step `preflight` judges them, and the step `record` writes them to the charter's `databaseVolume`, so the first build makes the volume so. They can change until then: Agent Substrate makes the volume once. Default: the ones chosen before, or `500Gi` from the cluster's default StorageClass. |
 | `--image-repository <REPOSITORY>` | The repository Tenir's own image is pulled from, under this release's tag: the step `gate` names it to the gate's workflow, and the step `images` copies Tenir's image from it. Another one serves a build of Tenir published before its release. Its variable is `TENIR_IMAGE_REPOSITORY`. Default: `ghcr.io/tenir-dev/tenir`. |
@@ -502,7 +502,9 @@ tenir preflight [OPTIONS]
 
 It only reads. For each requirement of each pack in this release, it reports `met`, `not met` or `unknown`, with the source upstream gives for the requirement. It also reports the GitOps engine it found and any part of the platform already on the cluster. It exits with status 1 when a requirement is not met, and 0 otherwise. A requirement it cannot read, such as a feature gate that the API does not show, is `unknown`.
 
-Of the store for snapshots, it checks what it can judge without knowing the store, and never refuses one for its kind. With `--snapshot-setting`, the check is met when `storage.snapshotLocation` is given and the Secret that `--snapshot-secret` names, if any, is in Agent Substrate's namespace: the one its pack names, `ate-system`, which a new install takes. A `platform.yaml` that later sets the pack's `namespace` to another moves the sidecars there, and their Secret must be there too: preflight does not read `platform.yaml`. It reads that Secret's metadata alone, never its keys, so the context needs to read Secrets there. A Secret named and not there is not met; nothing given is unknown, and says what to give. The first snapshot that Agent Substrate writes proves the store works.
+The packs' `room` requirements are judged together, as one requirement, `platform/room`: the nodes that take pods must have free what every pack's pods request and what the worker pool's workers request. With `--charter`, the worker pool is the one its allocations make room for: one worker for AX's canary, one for each run a team's allocation allows at once, and one for each of the draft's, each as big as a run of the draft allocation, with room for its sandbox. Without it, the pool is counted at its least, one worker of 500m and 512 MiB for AX's canary, and the finding says that the charter's allocations add more. [Packs](packs.md#room-for-the-whole-platform) says how the parts add up.
+
+Of the store for snapshots, it checks what it can judge without knowing the store, and never refuses one for its kind. With `--snapshot-setting`, or with `--charter` and its `snapshotStorage`, the check is met when `storage.snapshotLocation` is given and the Secret that `--snapshot-secret` names, if any, is in Agent Substrate's namespace: the one its pack names, `ate-system`, which a new install takes. A `platform.yaml` that later sets the pack's `namespace` to another moves the sidecars there, and their Secret must be there too: preflight does not read `platform.yaml`. It reads that Secret's metadata alone, never its keys, so the context needs to read Secrets there. A Secret named and not there is not met; nothing given is unknown, and says what to give. The first snapshot that Agent Substrate writes proves the store works.
 
 | Flag | Meaning |
 | --- | --- |
@@ -516,6 +518,7 @@ Of the store for snapshots, it checks what it can judge without knowing the stor
 | `--snapshot-secret <NAME>` | The Secret in `ate-system` that `snapshotStorage.secret` names. Preflight checks that it is there. Needs `--snapshot-setting`. |
 | `--database-volume-size <SIZE>` | The size of Agent Substrate's database volume, as the charter's `databaseVolume` names it, such as `100Gi`. Preflight tells it, since a cloud's disk quota must allow it. Without it, `500Gi`. |
 | `--database-storage-class <CLASS>` | The StorageClass of Agent Substrate's database volume, as the charter's `databaseVolume` names it. The check is met when the cluster has this class, and needs no default class. Without it, the cluster's default. |
+| `--charter <FILE>` | The charter to judge with, such as `charter/lab.yaml`, read as the gate reads it. Preflight counts the worker pool that its allocations make room for in `platform/room`, and judges its `databaseVolume` and its `snapshotStorage`, in either form: for a bucket in the form that 0.8.0 and 0.8.1 write, the Secret it checks is `ate-snapshot-store-keys`. It cannot be combined with `--database-volume-size`, `--database-storage-class` or the `--snapshot-*` flags. |
 | `--observations <FILE>` | Judge observations saved from an earlier run instead of reading the cluster. It cannot be combined with `--kubeconfig`, `--context`, `--registry`, `--snapshot-setting` or `--snapshot-secret`. |
 | `--json` | Print the report as JSON. [`tenir init --from-preflight`](#tenir-init) reads this form. |
 

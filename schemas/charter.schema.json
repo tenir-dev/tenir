@@ -579,7 +579,7 @@
       "pattern": "^[CG][A-Z0-9]{8,20}$"
     },
     "SnapshotBucket": {
-      "description": "A bucket in an S3-compatible object store, the form Tenir 0.8.0 wrote.\nThe cluster's object-store sidecars reach it at the endpoint, with the\nkeys of the Secret `ate-snapshot-store-keys`. Tenir passes it on as the\nsettings `storage.bucketName` and `storage.snapshotLocation`, and the\nplugin's environment `ATE_STORAGE_BACKEND=s3`, `AWS_ENDPOINT_URL`,\n`AWS_REGION` and `AWS_S3_USE_PATH_STYLE=true`.",
+      "description": "A bucket in an S3-compatible object store, the form that Tenir 0.8.0 and 0.8.1 write.\nThe cluster's object-store sidecars reach it at the endpoint, with the\nkeys of the Secret `ate-snapshot-store-keys`. Tenir passes it on as the\nsettings `storage.bucketName` and `storage.snapshotLocation`, and the\nplugin's environment `ATE_STORAGE_BACKEND=s3`, `AWS_ENDPOINT_URL`,\n`AWS_REGION` and `AWS_S3_USE_PATH_STYLE=true`.",
       "type": "object",
       "properties": {
         "bucket": {
@@ -650,7 +650,7 @@
       ]
     },
     "SnapshotStorage": {
-      "description": "Where Agent Substrate keeps sandbox snapshots, in one of two forms:\nAgent Substrate's own settings, passed on unchanged, or the bucket of an\nS3-compatible store that Tenir 0.8.0 wrote.",
+      "description": "Where Agent Substrate keeps sandbox snapshots, in one of two forms:\nAgent Substrate's own settings, passed on unchanged, or the bucket of an\nS3-compatible store that Tenir 0.8.0 and 0.8.1 write.",
       "anyOf": [
         {
           "$ref": "#/$defs/SnapshotSettings"

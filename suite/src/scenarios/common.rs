@@ -225,7 +225,7 @@ pub fn install_tenir(cluster: &Cluster, image: &str, argo: ArgoImages) -> anyhow
 
 /// The keys of the suite's S3 store, `tenir-any-s3`, in the Secret both
 /// object-store sidecars read, made with kubectl as ops make it: the suite's
-/// charter names the bucket in the form of Tenir 0.8.0, whose Secret is
+/// charter names the bucket in the form of Tenir 0.8.0 and 0.8.1, whose Secret is
 /// `ate-snapshot-store-keys`. `suite/cluster/up.sh` makes the store and the
 /// keys file.
 pub fn put_snapshot_keys(cluster: &Cluster) -> anyhow::Result<()> {

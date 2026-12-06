@@ -234,7 +234,9 @@ pub(crate) async fn reader(
 
 /// What preflight reports on a context, read through a client that can only
 /// read: the kubeconfig at `kubeconfig`, or the one `kubectl` would use.
-/// `storage` is judged with the cluster: whether the Secret it names is there.
+/// `storage` is judged with the cluster: whether the Secret its plugin
+/// reads is there. The room the platform needs counts the worker pool of
+/// onboarding's charter.
 pub async fn read_preflight(
     kubeconfig: Option<&Path>,
     context: &str,
@@ -258,7 +260,12 @@ pub async fn read_preflight(
         let observed = preflight::collect(&reader, registry, credentials, false, storage)
             .await
             .map_err(|e| format!("{e:#}"))?;
-        preflight::judge(observed, volume).map_err(|e| format!("{e:#}"))
+        let pool = super::record::worker_pool();
+        let judging = preflight::Judging {
+            volume,
+            pool: Some(&pool),
+        };
+        preflight::judge(observed, judging).map_err(|e| format!("{e:#}"))
     };
     match tokio::time::timeout(limit, read).await {
         Ok(judged) => judged,

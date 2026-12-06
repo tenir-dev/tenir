@@ -20,7 +20,33 @@ AX's own kind setup (`make e2e-setup`) brings gVisor, Agent Substrate and AX up 
 
 AX's workers carry no CPU or memory requests in AX's own `WorkerPool`; only `atelet` (50m, 128 MiB), the two PostgreSQL servers and `ax-server` request anything. Agent Substrate's kind setup also installs an observability stack in `otel-system` (Jaeger, the OpenTelemetry collector and Prometheus), which is part of the figures above.
 
-The Agent Substrate pack's `room` requirement asks for the requests above to be free on the cluster.
+Agent Substrate's kind setup trims its PostgreSQL to fit a laptop. Tenir installs Agent Substrate without that setup on every cluster, kind included, so its install requests more, as the next section shows.
+
+## Agent Substrate's requests as Tenir installs it
+
+Tenir's installer runs `ate-setup deploy` without the kind setup on every cluster. It applies Agent Substrate v1.0.1's base manifests with Tenir's patch, the bundled PostgreSQL, the egress gateway and the pod certificate controller. The requests below are read from those manifests, not measured on a cluster.
+
+| Pod | CPU | Memory |
+| --- | --- | --- |
+| `postgres`, the database, with its `tls-reloader` | 2010m | 1056 MiB |
+| `atenet-egress`, the egress gateway | 200m | 512 MiB |
+| `atelet`, on each node: `atelet` and `objectstore-plugin`, 50m and 128 MiB each | 100m | 256 MiB |
+| The API server, the controller, the identity server, the router and the pod certificate controller | none | none |
+| Agent Substrate, on one node | 2310m | 1824 MiB |
+
+Upstream's base gives the database 2 CPUs, since it uses several cores under load; its kind setup shrinks that for a CI runner. The Agent Substrate pack's `room` requirement is these requests.
+
+The rest of the platform requests:
+
+| Part | CPU | Memory |
+| --- | --- | --- |
+| AX: its PostgreSQL and `ax-server`, the AX pack's `room` | 200m | 384 MiB |
+| Tenir: the keeper, and the agent, the console and Slack when they are on, the Tenir pack's `room` | up to 190m | up to 576 MiB |
+| Argo CD | none | none |
+| The worker pool of `tenir onboard`'s charter: three workers of 750m and 768 MiB | 2250m | 2304 MiB |
+| The platform, with Agent Substrate | 4950m | about 5.0 GiB |
+
+`tenir preflight` adds these up and reports them as one requirement, `platform/room`, with the worker pool that the charter's allocations make room for, or, without a charter, the pool's one worker for AX's canary. [Packs](packs.md#room-for-the-whole-platform) says how it sizes the pool. Kubernetes' own pods come on top, and the pods that request nothing still use memory. That is why the [quickstart](../quickstart.md) asks for about 6 CPUs and 8 GiB free.
 
 ## The exit record
 
@@ -81,7 +107,7 @@ The installer's storage settings (`storage.bucketName`, `storage.snapshotLocatio
 
 Tenir's installer image therefore carries its own patch of the base manifests (`packs/agent-substrate/installer/base.patch`). Both sidecars read the ConfigMap `ate-snapshot-store`, which is optional, in place of the literal, and the Secret that the charter names, which the installer's entrypoint (`tenir-manifests`) adds below a marker the patch leaves. Without either, the backend is unset, which is GCS, as before.
 
-Tenir passes the charter's `snapshotStorage` on unchanged and keeps no list of stores. Its `settings` go into the installer's settings under their own names, such as `storage.snapshotLocation`; its `plugin` variables go into the ConfigMap; its `secret` goes to both sidecars, which do not start without it. Ops make that Secret: Tenir writes none and reads none. `tenir-manifests` applies the ConfigMap with atelet, since `ate-system` exists only once the installer runs, and its digest on both pod templates rolls them when it changes. With settings and no plugin variables the ConfigMap is empty, so the plugin's default backend serves and no variable of an earlier store stays. A charter of Tenir 0.8.0 names a bucket instead (`endpoint`, `bucket`, `region`). The pack renders it as 0.8.0 did: `storage.bucketName`, `storage.snapshotLocation: s3://<bucket>/`, and the variables `ATE_STORAGE_BACKEND=s3`, `AWS_ENDPOINT_URL`, `AWS_REGION` and `AWS_S3_USE_PATH_STYLE=true`, with the Secret `ate-snapshot-store-keys` when it is there.
+Tenir passes the charter's `snapshotStorage` on unchanged and keeps no list of stores. Its `settings` go into the installer's settings under their own names, such as `storage.snapshotLocation`; its `plugin` variables go into the ConfigMap; its `secret` goes to both sidecars, which do not start without it. Ops make that Secret: Tenir writes none and reads none. `tenir-manifests` applies the ConfigMap with atelet, since `ate-system` exists only once the installer runs, and its digest on both pod templates rolls them when it changes. With settings and no plugin variables the ConfigMap is empty, so the plugin's default backend serves and no variable of an earlier store stays. A charter of Tenir 0.8.0 or 0.8.1 names a bucket instead (`endpoint`, `bucket`, `region`). The pack renders it as they did: `storage.bucketName`, `storage.snapshotLocation: s3://<bucket>/`, and the variables `ATE_STORAGE_BACKEND=s3`, `AWS_ENDPOINT_URL`, `AWS_REGION` and `AWS_S3_USE_PATH_STYLE=true`, with the Secret `ate-snapshot-store-keys` when it is there.
 
 Every cluster, kind's among them, gets the same base manifests: Tenir never sets the installer's `kindCluster` profile, which would bring RustFS and kind's own manifests. The plugin speaks S3 and GCS. On GCS, upstream's own setup runs each snapshot transfer on a token scoped to its actor: ate-api-server's credential exchange impersonates the transfer account `storage.transferGSAName` in `gcp.projectID`, and ops grant ate-api-server's identity that right. S3 has no per-actor credential: every node's sidecar holds a key to the whole bucket. GCS through its S3 interoperability does not work: the plugin's signature covers `Accept-Encoding`, and Google answers its uploads with `403 SignatureDoesNotMatch` (seen on 2026-12-02, [#184](https://github.com/tenir-dev/tenir/issues/184)). That is upstream's to fix. On GKE, Agent Substrate wrote its snapshots to RustFS, an S3-compatible store that the test ran in the cluster over plain HTTP, and deleted them when the tasks ended (seen on 2026-12-03). No bucket of a real provider over TLS, and no GCS bucket through the plugin's own GCS backend, has been tried with Tenir. The installer asks for a GCS transfer service account on every install but kind's, so the same patch lets an install whose snapshot location is `s3://` go without one. When `gcp.projectID` is set and no context is, the installer fetches GKE credentials with `gcloud`, which the installer's pod does not have: the same patch makes it use the pod's own account when it runs in a pod.
 

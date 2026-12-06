@@ -54,7 +54,7 @@ TENIR_SUITE_KEEP=1 suite/run.sh         # every scenario, keeping the cluster af
 
 The suite creates a kind cluster with Agent Substrate's own setup at the version the Agent Substrate pack pins, runs a Git server in it for Argo CD to read, builds Tenir's image from the checkout and pushes it to the kind registry. Each scenario then starts from a record, drives the keeper tick by tick, approves what the charter says a person must approve, and checks the cluster and the record at the end.
 
-Requirements: Docker with at least 8 GiB of memory, kind and kubectl. A full run takes about an hour and a half. The `suite` workflow runs chosen scenarios on GitHub's runners on demand.
+Requirements: Docker with at least 6 CPUs and 8 GiB of memory, kind and kubectl. A full run takes about an hour and a half. The `suite` workflow runs chosen scenarios on GitHub's runners on demand.
 
 `conflict-allocation` and `engine-eval` also need the node's kernel to count memory pressure (PSI), so that a run killed for memory is known as such. Where the kernel does not, the suite reports the two as not run, with the reason, runs the rest, and exits with 3 rather than 0; the [suite's README](../../suite/README.md) says why and what the statuses mean.
 

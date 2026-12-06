@@ -217,7 +217,7 @@ One of: string.
 
 ### `SnapshotBucket`
 
-A bucket in an S3-compatible object store, the form Tenir 0.8.0 wrote. The cluster's object-store sidecars reach it at the endpoint, with the keys of the Secret `ate-snapshot-store-keys`. Tenir passes it on as the settings `storage.bucketName` and `storage.snapshotLocation`, and the plugin's environment `ATE_STORAGE_BACKEND=s3`, `AWS_ENDPOINT_URL`, `AWS_REGION` and `AWS_S3_USE_PATH_STYLE=true`.
+A bucket in an S3-compatible object store, the form that Tenir 0.8.0 and 0.8.1 write. The cluster's object-store sidecars reach it at the endpoint, with the keys of the Secret `ate-snapshot-store-keys`. Tenir passes it on as the settings `storage.bucketName` and `storage.snapshotLocation`, and the plugin's environment `ATE_STORAGE_BACKEND=s3`, `AWS_ENDPOINT_URL`, `AWS_REGION` and `AWS_S3_USE_PATH_STYLE=true`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -237,7 +237,7 @@ Agent Substrate's storage settings and the environment of its object-store plugi
 
 ### `SnapshotStorage`
 
-Where Agent Substrate keeps sandbox snapshots, in one of two forms: Agent Substrate's own settings, passed on unchanged, or the bucket of an S3-compatible store that Tenir 0.8.0 wrote.
+Where Agent Substrate keeps sandbox snapshots, in one of two forms: Agent Substrate's own settings, passed on unchanged, or the bucket of an S3-compatible store that Tenir 0.8.0 and 0.8.1 write.
 
 One of: `SnapshotSettings` or `SnapshotBucket`.
 

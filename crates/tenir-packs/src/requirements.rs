@@ -13,6 +13,15 @@ use serde::Serialize;
 use tenir_record::name::Name;
 
 use crate::model::{Architecture, Check, Claim, KernelVersion, MinorVersion, Pack};
+use crate::sizing::{PoolSize, worker_pool};
+
+/// What [`platform_room`]'s finding names as its pack: it is about the whole
+/// platform, not one pack.
+pub const PLATFORM: &str = "platform";
+
+/// Where the platform's requests, the worker pool's among them, are listed.
+const PLATFORM_SOURCE: &str =
+    "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it";
 
 /// What preflight saw. `None` means the fact could not be read.
 #[derive(Debug, Clone, Default)]
@@ -155,9 +164,10 @@ impl fmt::Display for Status {
     }
 }
 
-/// One requirement of one pack, judged.
+/// One requirement of one pack, judged, or of the whole platform.
 #[derive(Debug, Clone, Serialize)]
 pub struct Finding {
+    /// The pack, or [`PLATFORM`] for the requirement of the whole platform.
     pub pack: Name,
     pub id: Name,
     pub source: String,
@@ -167,7 +177,8 @@ pub struct Finding {
 
 /// Judges every requirement of `pack` against what was observed, with
 /// `parameters` for the pack's parameters that are given, by name, and the
-/// pack's defaults for the rest.
+/// pack's defaults for the rest. A `room` is left out: [`platform_room`]
+/// judges the rooms of every pack together, with the worker pool's.
 pub fn evaluate(
     pack: &Pack,
     observed: &Observations,
@@ -175,6 +186,7 @@ pub fn evaluate(
 ) -> Vec<Finding> {
     pack.requires
         .iter()
+        .filter(|requirement| !matches!(requirement.check, Check::Room { .. }))
         .map(|requirement| {
             let claim = requirement
                 .claims
@@ -190,6 +202,91 @@ pub fn evaluate(
             }
         })
         .collect()
+}
+
+/// The room the whole platform needs, as one requirement: the nodes must
+/// have free what every pack's pods request, each pack's `room`, and what
+/// the worker pool's workers request. `pool` is the pool that the charter's
+/// allocations make room for ([`crate::sizing::charter_pool`]). Without a
+/// charter, the pool is counted at its least, one worker for AX's canary,
+/// and the reason says that the allocations add more.
+pub fn platform_room<'a>(
+    packs: impl IntoIterator<Item = &'a Pack>,
+    pool: Option<&PoolSize>,
+    observed: &Observations,
+) -> Finding {
+    let mut cpu_millis = 0;
+    let mut memory_bytes = 0;
+    let mut parts = Vec::new();
+    let mut sources: Vec<&str> = Vec::new();
+    for pack in packs {
+        for requirement in &pack.requires {
+            let Check::Room { cpu: c, memory: m } = &requirement.check else {
+                continue;
+            };
+            let (c, m) = (c.millis(), m.millis() / 1000);
+            cpu_millis += c;
+            memory_bytes += m;
+            parts.push(format!("{} and {} for {}", cpu(c), memory(m), pack.name));
+            if !sources.contains(&requirement.source.as_str()) {
+                sources.push(&requirement.source);
+            }
+        }
+    }
+    let least = worker_pool([]);
+    let size = pool.unwrap_or(&least);
+    let workers = u128::from(size.replicas);
+    let (worker_cpu, worker_memory) = (size.cpu.millis(), size.memory.millis() / 1000);
+    cpu_millis += workers * worker_cpu;
+    memory_bytes += workers * worker_memory;
+    let spent = format!(
+        "{} and {}",
+        cpu(workers * worker_cpu),
+        memory(workers * worker_memory)
+    );
+    parts.push(match pool {
+        Some(_) => format!(
+            "{spent} for the worker pool, {} worker{} of {} and {}, as the charter's allocations size it",
+            size.replicas,
+            if size.replicas == 1 { "" } else { "s" },
+            cpu(worker_cpu),
+            memory(worker_memory)
+        ),
+        None => format!("{spent} for the worker pool at its least, one worker for AX's canary"),
+    });
+    if !sources.contains(&PLATFORM_SOURCE) {
+        sources.push(PLATFORM_SOURCE);
+    }
+    let needs = format!(
+        "the platform needs {} and {}: {}",
+        cpu(cpu_millis),
+        memory(memory_bytes),
+        listed(&parts)
+    );
+    let (status, mut reason) = room(cpu_millis, memory_bytes, &needs, observed);
+    if pool.is_none() {
+        reason.push_str(
+            ". The charter's allocations add a worker for each run they allow at once: \
+             give the charter with --charter to count them",
+        );
+    }
+    Finding {
+        pack: Name::new(PLATFORM).expect("a valid name"),
+        id: Name::new("room").expect("a valid name"),
+        source: sources.join(". "),
+        status,
+        reason,
+    }
+}
+
+/// `a`, `a and b`, or `a, b, and c`.
+pub(crate) fn listed(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.clone(),
+        [one, two] => format!("{one} and {two}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
 }
 
 fn judge(check: &Check, claim: Option<&Claim>, observed: &Observations) -> (Status, String) {
@@ -214,7 +311,15 @@ fn judge(check: &Check, claim: Option<&Claim>, observed: &Observations) -> (Stat
                 .to_owned(),
         ),
         Check::DefaultStorageClass => default_storage_class(claim, observed),
-        Check::Room { cpu, memory } => room(cpu.millis(), memory.millis() / 1000, observed),
+        Check::Room { cpu: c, memory: m } => {
+            let (c, m) = (c.millis(), m.millis() / 1000);
+            room(
+                c,
+                m,
+                &format!("it needs {} and {}", cpu(c), memory(m)),
+                observed,
+            )
+        }
         Check::Registry => registry(observed),
         Check::SnapshotStorage => snapshot_storage(observed),
     }
@@ -439,11 +544,18 @@ fn quota(size: &str, cheaper: &str) -> String {
     )
 }
 
-fn room(cpu_millis: u128, memory_bytes: u128, observed: &Observations) -> (Status, String) {
+/// Whether `cpu_millis` and `memory_bytes` are free on the nodes that take
+/// pods, with `needs` saying what needs them.
+fn room(
+    cpu_millis: u128,
+    memory_bytes: u128,
+    needs: &str,
+    observed: &Observations,
+) -> (Status, String) {
     let Some(capacity) = &observed.capacity else {
         return (
             Status::Unknown,
-            format!("the nodes' capacity or the pods' requests {UNREAD}"),
+            format!("the nodes' capacity or the pods' requests {UNREAD}; {needs}"),
         );
     };
     let free_cpu = capacity
@@ -452,10 +564,9 @@ fn room(cpu_millis: u128, memory_bytes: u128, observed: &Observations) -> (Statu
     let free_memory = capacity
         .allocatable_memory_bytes
         .saturating_sub(capacity.requested_memory_bytes);
-    let needs = format!("needs {} and {}", cpu(cpu_millis), memory(memory_bytes));
     let free = format!("{} and {} are free", cpu(free_cpu), memory(free_memory));
     if free_cpu >= cpu_millis && free_memory >= memory_bytes {
-        return (Status::Met, format!("{free}, it {needs}"));
+        return (Status::Met, format!("{free}, {needs}"));
     }
     let held: Vec<String> = capacity.held_back.iter().map(ToString::to_string).collect();
     if capacity.taking_pods == 0 {
@@ -468,7 +579,7 @@ fn room(cpu_millis: u128, memory_bytes: u128, observed: &Observations) -> (Statu
         };
         return (
             Status::NotMet,
-            format!("no node can take pods{why}; it {needs}"),
+            format!("no node can take pods{why}; {needs}"),
         );
     }
     let also = if held.is_empty() {
@@ -476,7 +587,7 @@ fn room(cpu_millis: u128, memory_bytes: u128, observed: &Observations) -> (Statu
     } else {
         format!("; not counted: {}", held.join("; "))
     };
-    (Status::NotMet, format!("only {free}, it {needs}{also}"))
+    (Status::NotMet, format!("only {free}, {needs}{also}"))
 }
 
 fn cpu(millis: u128) -> String {
@@ -1020,6 +1131,182 @@ mod tests {
             "no node can take pods; it needs 1810m CPU and 2.6 GiB",
             "a cluster with no node"
         );
+    }
+
+    const ROOMS: &str =
+        "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it";
+
+    fn pack(name: &str, requires: &str) -> Pack {
+        tenir_record::from_yaml(&format!(
+            "kind: Pack\nname: {name}\npin: {{ release: v1.0.1 }}\n{requires}"
+        ))
+        .expect("a valid pack")
+    }
+
+    fn room_of(cpu: &str, memory: &str, source: &str) -> String {
+        format!(
+            "  - {{ id: room, source: {source:?}, check: {{ room: {{ cpu: {cpu}, memory: {memory} }} }} }}\n"
+        )
+    }
+
+    /// The release's packs, with their rooms as the packs in packs/ have
+    /// them, Argo CD's none, and one requirement besides.
+    fn release() -> Vec<Pack> {
+        vec![
+            pack(
+                "agent-substrate",
+                &format!(
+                    "requires:\n{}  - {{ id: kernel, source: imagecache, check: {{ kernel: {{ min: \"6.7\" }} }} }}\n",
+                    room_of("2310m", "1824Mi", ROOMS)
+                ),
+            ),
+            pack("argo-cd", ""),
+            pack(
+                "ax",
+                &format!("requires:\n{}", room_of("200m", "384Mi", ROOMS)),
+            ),
+            pack(
+                "tenir",
+                &format!("requires:\n{}", room_of("190m", "576Mi", ROOMS)),
+            ),
+        ]
+    }
+
+    /// A cluster of 16 CPUs and 32 GiB with this much of each free.
+    fn free(cpu_millis: u128, memory_mib: u128) -> Observations {
+        Observations {
+            capacity: Some(Capacity {
+                allocatable_cpu_millis: 16_000,
+                allocatable_memory_bytes: 32 << 30,
+                requested_cpu_millis: 16_000 - cpu_millis,
+                requested_memory_bytes: (32 << 30) - (memory_mib << 20),
+                taking_pods: 3,
+                held_back: Vec::new(),
+            }),
+            ..Observations::default()
+        }
+    }
+
+    /// The worker pool of `tenir onboard`'s charter: three workers of 750m
+    /// and 768Mi.
+    fn onboard_pool() -> PoolSize {
+        let share = |cpu: &str, memory: &str| tenir_record::charter::Allocation {
+            cpu: quantity(cpu),
+            memory: quantity(memory),
+            at_once: 1,
+            expires_after: None,
+        };
+        crate::sizing::charter_pool([&share("1", "1Gi")], Some(&share("500m", "512Mi")))
+    }
+
+    /// The platform's room adds up every pack's and the worker pool's: 4950m
+    /// and about 5 GiB with `tenir onboard`'s charter. A cluster with 4 CPUs
+    /// free had room for Agent Substrate alone, and not for the platform.
+    #[test]
+    fn the_platform_s_room_on_an_ample_and_a_short_cluster() {
+        let packs = release();
+        let pool = onboard_pool();
+        let ample = platform_room(&packs, Some(&pool), &free(12_000, 16 << 10));
+        assert_eq!(
+            (
+                ample.pack.as_str(),
+                ample.id.as_str(),
+                ample.source.as_str()
+            ),
+            ("platform", "room", ROOMS)
+        );
+        assert_eq!(
+            (ample.status, ample.reason.as_str()),
+            (
+                Status::Met,
+                "12 CPU and 16.0 GiB are free, the platform needs 4950m CPU and 5.0 GiB: \
+                 2310m CPU and 1.8 GiB for agent-substrate, 200m CPU and 384 MiB for ax, \
+                 190m CPU and 576 MiB for tenir, and 2250m CPU and 2.2 GiB for the worker pool, \
+                 3 workers of 750m CPU and 768 MiB, as the charter's allocations size it"
+            )
+        );
+
+        let short = free(4_000, 16 << 10);
+        let judged = platform_room(&packs, Some(&pool), &short);
+        assert_eq!(judged.status, Status::NotMet, "{}", judged.reason);
+        assert!(
+            judged
+                .reason
+                .starts_with("only 4 CPU and 16.0 GiB are free, the platform needs 4950m CPU"),
+            "{}",
+            judged.reason
+        );
+        let alone = Check::Room {
+            cpu: quantity("2310m"),
+            memory: quantity("1824Mi"),
+        };
+        assert_eq!(
+            status(alone, &short).0,
+            Status::Met,
+            "Agent Substrate alone fits"
+        );
+
+        let memory_short = platform_room(&packs, Some(&pool), &free(12_000, 4 << 10));
+        assert_eq!(memory_short.status, Status::NotMet, "too little memory");
+
+        let unread = platform_room(&packs, Some(&pool), &Observations::default());
+        assert_eq!(unread.status, Status::Unknown);
+        assert!(
+            unread.reason.contains("the platform needs 4950m CPU"),
+            "{}",
+            unread.reason
+        );
+    }
+
+    /// Without a charter the worker pool is counted at its least, and the
+    /// reason says that the allocations add more.
+    #[test]
+    fn without_a_charter_the_pool_is_counted_at_its_least() {
+        let judged = platform_room(&release(), None, &free(4_000, 16 << 10));
+        assert_eq!(judged.status, Status::Met, "{}", judged.reason);
+        for words in [
+            "the platform needs 3200m CPU and 3.2 GiB",
+            "and 500m CPU and 512 MiB for the worker pool at its least, one worker for AX's canary",
+            ". The charter's allocations add a worker for each run they allow at once: give the charter with --charter to count them",
+        ] {
+            assert!(
+                judged.reason.contains(words),
+                "{words:?} is not in {:?}",
+                judged.reason
+            );
+        }
+        assert_eq!(
+            platform_room(&release(), None, &free(3_000, 16 << 10)).status,
+            Status::NotMet
+        );
+    }
+
+    /// Each source is named once.
+    #[test]
+    fn the_platform_s_room_names_each_source_once() {
+        let mut packs = release();
+        packs.push(pack(
+            "other",
+            &format!("requires:\n{}", room_of("1", "1Gi", "Other, README.md")),
+        ));
+        let judged = platform_room(&packs, None, &free(12_000, 16 << 10));
+        assert_eq!(judged.source, format!("{ROOMS}. Other, README.md"));
+        assert!(
+            judged.reason.contains("1 CPU and 1.0 GiB for other"),
+            "{}",
+            judged.reason
+        );
+    }
+
+    /// A pack's own findings leave its room to the platform's.
+    #[test]
+    fn a_pack_s_findings_leave_out_its_room() {
+        let packs = release();
+        let ids: Vec<String> = evaluate(&packs[0], &Observations::default(), &BTreeMap::new())
+            .into_iter()
+            .map(|f| f.id.to_string())
+            .collect();
+        assert_eq!(ids, ["kernel"]);
     }
 
     #[test]

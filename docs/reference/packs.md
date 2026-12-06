@@ -24,7 +24,7 @@ Packs ship inside the Tenir release: the `tenir` binary carries them, and one re
 | `worker-pool` | release `v1.0.1` | A pool of gVisor sandbox workers, sized by the planner from the accepted workloads. |
 | `ax` | commit `28c414720e32` | [AX](https://github.com/google/ax)'s server and its PostgreSQL. Its images are built by Tenir's pipeline at the pinned commit. |
 | `argo-cd` | release `v3.6.1` | Argo CD, for a cluster that has no GitOps engine. Upstream's manifest as it is, with its images pinned. |
-| `tenir` | release `v0.8.0`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
+| `tenir` | release `v0.8.1`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
 
 The end-to-end suite keeps two packs of its own under `suite/packs/`: `suite-fault`, whose check never passes, and `previous/ax`, the AX pack of the previous Tenir release, for the upgrade scenario. Neither is part of a release.
 
@@ -199,9 +199,9 @@ requires:
     check:
       kernel: { min: "6.7", backports: ["6.6.23"] }
   - id: room
-    source: "Tenir, docs/reference/upstream.md, Resources on one kind node"
+    source: "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it"
     check:
-      room: { cpu: 1810m, memory: 2626Mi }
+      room: { cpu: 2310m, memory: 1824Mi }
 ```
 
 The `source` is a sentence that says where upstream states the requirement: the project and version, the document and its section. It cannot be empty. When Tenir found a requirement by measuring, the source says so and names the section of [How the upstream projects behave](upstream.md) that records it.
@@ -215,11 +215,29 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `kernel: { min, backports }` | Every node runs at least `min`, or at least one of the `backports` in that backport's older series. A backport must be older than `min`. A vendor kernel that looks older is unknown, since it may carry the backport. |
 | `memoryPressure` | Every node's kernel counts memory pressure (PSI). The API does not show it, so this is always reported as unknown, with where to look on a node. Without it, Tenir does not learn that a run was killed for memory: [How the upstream projects behave](upstream.md#usage-records) says why. |
 | `defaultStorageClass` | A StorageClass is marked as the default, or, when the volume claimed names a StorageClass, the cluster has that class. |
-| `room: { cpu, memory }` | The nodes have this much allocatable CPU and memory left over. Neither may be zero. |
+| `room: { cpu, memory }` | What the pack's own pods request. Neither may be zero. It is judged with every other pack's room and the worker pool's, as one requirement: see [Room for the whole platform](#room-for-the-whole-platform). |
 | `registry` | The workers can pull from the charter's registry. |
-| `snapshotStorage` | The settings say where snapshots go (`storage.snapshotLocation`), and the Secret the object-store plugin reads, if any, is in Agent Substrate's namespace, as its metadata shows: the one the settings name, or `ate-snapshot-store-keys` for a bucket in 0.8.0's form. Tenir never reads the Secret, and it judges no store by its kind: the first snapshot that Agent Substrate writes proves the store works. Unknown when nothing is given. |
+| `snapshotStorage` | The settings say where snapshots go (`storage.snapshotLocation`), and the Secret the object-store plugin reads, if any, is in Agent Substrate's namespace, as its metadata shows: the one the settings name, or `ate-snapshot-store-keys` for a bucket in the form of 0.8.0 and 0.8.1. Tenir never reads the Secret, and it judges no store by its kind: the first snapshot that Agent Substrate writes proves the store works. Unknown when nothing is given. |
 
 `tenir preflight` reads a cluster and judges it against the requirements of every pack in the release, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
+
+### Room for the whole platform
+
+A pack's `room` is what its own pods request. Preflight does not judge each one alone: a cluster with room for Agent Substrate alone left the database or the workers Pending ([#200](https://github.com/tenir-dev/tenir/issues/200)). It adds up the rooms of every pack in the release and the worker pool's workers, and reports one requirement, `platform/room`. It is met when the nodes that take pods have that much CPU and memory free, beyond what the pods there request already, and the reason names each part.
+
+| Part | CPU | Memory |
+| --- | --- | --- |
+| `agent-substrate`'s `room` | 2310m | 1824Mi |
+| `ax`'s `room` | 200m | 384Mi |
+| `tenir`'s `room`: the keeper, the agent, the console and Slack | 190m | 576Mi |
+| `argo-cd` | none | none |
+| The worker pool | a worker's size times the workers | |
+
+The worker pool's size comes from the charter, the same way as the planner sizes it ([`worker-pool`'s parameters](#how-parameters-get-their-values)), but before any task is accepted: one worker for AX's canary, one for each run that a team's allocation allows at once, and one for each of the draft's. Each worker fits a run of the draft allocation, as big as Tenir drafts a task, plus 250m and 256Mi for its sandbox; without a draft, a team's allocation split evenly over its runs. `tenir onboard`'s charter, one team of one run at once and a draft of 500m and 512Mi, makes three workers of 750m and 768Mi, so the platform needs 4950m and about 5.0 GiB. A task whose allocation asks for bigger runs makes every worker bigger.
+
+`tenir onboard` counts its charter's pool, and `tenir preflight --charter` counts the pool of the charter it is given. Without a charter, preflight counts the pool at its least, one worker of 500m and 512Mi for AX's canary, 3200m and about 3.2 GiB in all, and says that the charter's allocations add more. Preflight judges a cluster before the platform is there: on one where it is, its pods' requests are counted among those already on the nodes as well.
+
+`REBUILD.md` gives the same sum as one line, with the worker pool that `platform.yaml` sizes and without Tenir's own pack, which a rebuild leaves out.
 
 ## `parameters`
 
@@ -250,7 +268,7 @@ parameters:
 | `change` | Yes | The class and the undo kind of changing the value. The gate judges a change of each parameter by its own class, so a pack with a parameter that has no `change` does not load. In the shipped packs, a parameter that decides what the cluster applies or runs, such as an image or Argo CD's `revision`, is a `platform-upgrade` or a `platform-swap`, which asks ops by default. |
 | `from` | No | Where the value comes from, such as `keeper.image` or `workloads.atOnce`. It documents the source for readers; Tenir does not read it. |
 | `default` | No | The value when nothing else gives one. |
-| `shape` | No | What the value must be, which the renderer, and so the gate, holds: `storage-settings`, a map of Agent Substrate's storage settings by their installer names, `storage.<name>` or `gcp.projectID` and no other; `environment`, a map of environment variables by name; or `name`, a Kubernetes object's name, or empty. A template writes a map key by key, with `{% for key, value in params.<name> \| items %}`, and each value as a JSON string with `tojson`, so a map's values may hold `&`, `%`, `#` and `'` too. A map is empty by default and takes no `default`. Without a shape the value is text, a number or a flag, and a map given to it fails the render. |
+| `shape` | No | What the value must be, which the renderer, and so the gate, holds: `storage-settings`, a map of Agent Substrate's storage settings by their installer names, `storage.<name>` or `gcp.projectID` and no other; `environment`, a map of environment variables by name, none of which looks like a credential, such as `AWS_SECRET_ACCESS_KEY`, or is an `LD_` variable; or `name`, a Kubernetes object's name, or empty. A template writes a map key by key, with `{% for key, value in params.<name> \| items %}`, and each value as a JSON string with `tojson`, so a map's values may hold `&`, `%`, `#` and `'` too. A map is empty by default and takes no `default`. Without a shape the value is text, a number or a flag, and a map given to it fails the render. |
 
 [How parameters get their values](#how-parameters-get-their-values) says what fills each one.
 
@@ -649,7 +667,7 @@ Every parameter of the shipped packs, with what fills it:
 | --- | --- | --- | --- | --- | --- |
 | `agent-substrate` | `namespace` | | `ate-system` | `platform-upgrade`, `restore` | |
 | | `snapshotSettings` (`storage-settings`), `snapshotPlugin` (`environment`), `snapshotSecret` (`name`) | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the charter's `snapshotStorage`, unchanged: Agent Substrate's storage settings, which go into the installer's settings under their own names; the object-store plugin's environment, which goes into the ConfigMap `ate-snapshot-store`; and the Secret in `ate-system` that both sidecars read. Every cluster, kind's too, needs a store: the installer has none of its own |
-| | `snapshotEndpoint`, `snapshotBucket`, `snapshotRegion` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the bucket that a charter of Tenir 0.8.0 names, with the region `us-east-1` when it names none, rendered as 0.8.0 rendered it, with the Secret `ate-snapshot-store-keys` |
+| | `snapshotEndpoint`, `snapshotBucket`, `snapshotRegion` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the bucket that a charter of Tenir 0.8.0 or 0.8.1 or 0.8.1 names, with the region `us-east-1` when it names none, rendered as they render it, with the Secret `ate-snapshot-store-keys` |
 | | `imageCredentialProviderConfig`, `imageCredentialProviderBinDir` | | empty | `platform-upgrade`, `revert` | the charter's `imageCredentialProvider`. Without it, an upgrade keeps what ops set in `platform.yaml`. They are two paths on the nodes: the image credential provider's config file and the folder of its plugins. Needed when the registry asks the nodes to sign in. Set both or neither. On GKE, for example, they are `/etc/srv/kubernetes/cri_auth_config.yaml` and `/home/kubernetes/bin` |
 | | `databaseVolumeSize`, `databaseStorageClass` | `charter.databaseVolume` | `500Gi`, empty | `platform-upgrade`, `revert` | the charter's `databaseVolume`, on a new install: the size of the volume that Agent Substrate's PostgreSQL claims, and the StorageClass it is made from, the cluster's default when empty. A cloud's disk quota must allow the size. The installer makes the volume once, so an upgrade keeps the values the platform was installed with, whatever the charter says by then. Kubernetes refuses a change to a StatefulSet's volume claim: a new value in `platform.yaml` on an installed platform fails the install's Job, and the change is undone |
 | | `routerIdentities` | `platform.routerIdentities` | | `reach`, `revert` | AX's server and the keeper, as SPIFFE IDs |
@@ -791,7 +809,7 @@ The tests in `crates/tenir-packs/tests/` render the shipped packs against fixtur
 
 | Test file | What it shows |
 | --- | --- |
-| `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind, with the settings a charter passes on, on GCS with settings alone, and with a charter of 0.8.0's bucket, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
+| `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind, with the settings a charter passes on, on GCS with settings alone, and with a charter of 0.8.0 or 0.8.1's bucket, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
 | `classes.rs` | Every parameter of every shipped pack has a `change`, and removing one stops the packs from loading. |
 | `render.rs` | The renderer's rules: an install renders its steps so far, a removal keeps the install's files and adds its own, an upgrade renders at the target, the same input gives the same bytes, every error names its file, and a patch names one object. |
 | `upgrade_together.rs` | In a release that moves several components, one whose turn has not come keeps its files, every step renders and passes the gate, an undo brings back what was there, and no version comes in that neither the release pins nor the record runs. |

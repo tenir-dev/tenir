@@ -52,9 +52,9 @@ requires:
     check: defaultStorageClass
     claims: { sizeParameter: databaseVolumeSize, storageClassParameter: databaseStorageClass }
   - id: room
-    source: "Tenir, docs/reference/upstream.md, Resources on one kind node"
+    source: "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it"
     check:
-      room: { cpu: 1810m, memory: 2626Mi }
+      room: { cpu: 2310m, memory: 1824Mi }
   - id: snapshot-storage
     source: "Agent Substrate v1.0.1, docs/guides/operator-install.md, Settings: storage.*. Tenir, docs/reference/upstream.md, Snapshot storage"
     check: snapshotStorage
@@ -91,9 +91,9 @@ parameters:
     shape: name
     default: ""
     change: { class: platform-upgrade, undo: restore }
-  # The bucket of an S3-compatible store that a charter of Tenir 0.8.0 names
+  # The bucket of an S3-compatible store that a charter of Tenir 0.8.0 or 0.8.1 or 0.8.1 names
   # in its snapshotStorage, with the keys of the Secret
-  # ate-snapshot-store-keys, rendered as 0.8.0 rendered it.
+  # ate-snapshot-store-keys, rendered as they render it.
   - name: snapshotEndpoint
     from: charter.snapshotStorage
     default: ""

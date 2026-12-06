@@ -68,7 +68,7 @@ spec:
         - ax-postgres
         - --key
         - password
-        image: ghcr.io/tenir-dev/tenir:0.8.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+        image: ghcr.io/tenir-dev/tenir:0.8.1@sha256:1111111111111111111111111111111111111111111111111111111111111111
         name: ensure-secret
       restartPolicy: Never
       serviceAccountName: ax-postgres-password

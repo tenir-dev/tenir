@@ -243,6 +243,43 @@ fn a_setting_passed_on_writes_no_yaml() {
             "{key}: {why}"
         );
     }
+    for value in [
+        "s3://a/\nimages.repo: evil.example/x",
+        "s3://a/\" images.repo: x",
+    ] {
+        let why = refused(&|p| {
+            p.insert(
+                "snapshotSettings".into(),
+                Parameter::Map(BTreeMap::from([(
+                    "storage.snapshotLocation".into(),
+                    value.into(),
+                )])),
+            );
+        });
+        assert!(
+            why.contains(
+                "parameters.snapshotSettings.storage.snapshotLocation: holds a line break"
+            ),
+            "{value:?}: {why}"
+        );
+    }
+    for (name, words) in [
+        ("AWS_SECRET_ACCESS_KEY", "looks like a credential"),
+        ("AWS_ACCESS_KEY_ID", "looks like a credential"),
+        ("AWS_SESSION_TOKEN", "looks like a credential"),
+        ("LD_PRELOAD", "changes how the plugin's programs load"),
+    ] {
+        let why = refused(&|p| {
+            p.insert(
+                "snapshotPlugin".into(),
+                Parameter::Map(BTreeMap::from([(name.into(), "x".into())])),
+            );
+        });
+        assert!(
+            why.contains(&format!("parameters.snapshotPlugin.{name}: {words}")),
+            "{name}: {why}"
+        );
+    }
     let why = refused(&|p| {
         p.insert(
             "snapshotPlugin".into(),

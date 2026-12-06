@@ -1,17 +1,19 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `tenir preflight`: what the cluster offers, against what every pack needs.
-//! It reads the cluster through a client that can only read, and the
-//! registry with a pull, or a push of a probe image when asked. Of the store
-//! for snapshots it checks what it can judge without knowing the store: that
-//! the settings say where snapshots go, and that the Secret they name is in
-//! `ate-system`, from its metadata alone. The first snapshot that Agent
-//! Substrate writes proves the store works.
+//! `tenir preflight`: what the cluster offers, against what every pack needs,
+//! and against the room the whole platform needs, the worker pool that the
+//! charter's allocations make room for included. It reads the cluster
+//! through a client that can only read, and the registry with a pull, or a
+//! push of a probe image when asked. Of the store for snapshots it checks
+//! what it can judge without knowing the store: that the settings say where
+//! snapshots go, and that the Secret its plugin reads is in Agent
+//! Substrate's namespace, from its metadata alone. The first snapshot that
+//! Agent Substrate writes proves the store works.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Context;
@@ -23,8 +25,9 @@ use tenir_packs::requirements::{
     Capacity, HeldBack, NamedObject, Node, RegistryAccess, ServerVersion, SnapshotStorageSeen,
     StorageClass,
 };
-use tenir_packs::{Finding, Index, Observations, Status, evaluate};
-use tenir_record::charter::{DatabaseVolume, SnapshotStorage};
+use tenir_packs::sizing::{self, PoolSize};
+use tenir_packs::{Finding, Index, Observations, Status, evaluate, platform_room};
+use tenir_record::charter::{Charter, DRAFT, DatabaseVolume, SnapshotStorage};
 
 use super::snapshot_storage::SnapshotStorageArgs;
 
@@ -66,8 +69,25 @@ pub struct Preflight {
     /// has it. Without it, the cluster's default.
     #[arg(long, value_name = "CLASS")]
     pub database_storage_class: Option<String>,
+    /// The charter to judge with, such as charter/lab.yaml. Preflight counts
+    /// the worker pool that its allocations make room for, in the room the
+    /// platform needs, and judges its databaseVolume and its
+    /// snapshotStorage, in either form. Without it, the pool is counted at
+    /// its least, one worker for AX's canary.
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = [
+            "database_volume_size",
+            "database_storage_class",
+            "snapshot_setting",
+            "snapshot_plugin_env",
+            "snapshot_secret",
+        ]
+    )]
+    pub charter: Option<PathBuf>,
     /// Judge observations saved from an earlier run instead of reading the cluster.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["kubeconfig", "context", "registry", "snapshot_setting", "snapshot_secret"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["kubeconfig", "context", "registry", "snapshot_setting", "snapshot_plugin_env", "snapshot_secret"])]
     pub observations: Option<PathBuf>,
     /// Print the report as JSON.
     #[arg(long)]
@@ -156,10 +176,27 @@ struct Component {
 /// Exits with 0 when nothing is not met, 1 when something is, and 2 when the
 /// cluster or the observations cannot be read.
 pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
-    let volume = super::init::database_volume(
-        args.database_volume_size.as_deref(),
-        args.database_storage_class.as_deref(),
-    )?;
+    let charter = args.charter.as_deref().map(read_charter).transpose()?;
+    let volume = match &charter {
+        Some(charter) => charter.database_volume.clone(),
+        None => super::init::database_volume(
+            args.database_volume_size.as_deref(),
+            args.database_storage_class.as_deref(),
+        )?,
+    };
+    let pool = charter.as_ref().map(pool_of);
+    // Where snapshots go: the charter's, in either form, or the flags'.
+    let storage = match &charter {
+        Some(charter) => charter.snapshot_storage.clone(),
+        None => args
+            .snapshot_storage
+            .storage()?
+            .map(SnapshotStorage::Settings),
+    };
+    let judging = Judging {
+        volume: volume.as_ref(),
+        pool: pool.as_ref(),
+    };
     let observed = match &args.observations {
         Some(file) => {
             let text = std::fs::read_to_string(file)
@@ -171,10 +208,10 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
             .enable_all()
             .build()
             .context("starting the async runtime")?
-            .block_on(observe(args))?,
+            .block_on(observe(args, storage.as_ref()))?,
     };
     let index = super::packs()?;
-    let report = report(&index, observed, volume.as_ref());
+    let report = report(&index, observed, judging);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -187,7 +224,46 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
     })
 }
 
-async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
+/// The charter in `file`, read as the gate reads it.
+fn read_charter(file: &Path) -> anyhow::Result<Charter> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    tenir_record::parse::from_yaml(&text).map_err(|errors| {
+        anyhow::anyhow!(
+            "{} is not a charter: {}",
+            file.display(),
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })
+}
+
+/// The worker pool that the charter's allocations make room for: its
+/// teams' and its draft's.
+fn pool_of(charter: &Charter) -> PoolSize {
+    sizing::charter_pool(
+        charter
+            .allocations
+            .iter()
+            .filter(|(name, _)| name.as_str() != DRAFT)
+            .map(|(_, allocation)| allocation),
+        charter.draft_allocation(),
+    )
+}
+
+/// What preflight judges with, from the charter: Agent Substrate's database
+/// volume, and the worker pool that its allocations make room for. Without
+/// a pool, the pool is counted at its least.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Judging<'a> {
+    pub volume: Option<&'a DatabaseVolume>,
+    pub pool: Option<&'a PoolSize>,
+}
+
+async fn observe(args: &Preflight, storage: Option<&SnapshotStorage>) -> anyhow::Result<Observed> {
     let reader = match (&args.kubeconfig, &args.context) {
         (Some(path), context) => Reader::from_kubeconfig(path, context.as_deref()).await?,
         (None, Some(context)) => Reader::from_default_kubeconfig(Some(context)).await?,
@@ -200,16 +276,12 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
         },
         _ => CredentialSource::None,
     };
-    let storage = args
-        .snapshot_storage
-        .storage()?
-        .map(SnapshotStorage::Settings);
     collect(
         &reader,
         args.registry.as_deref(),
         credentials,
         args.push,
-        storage.as_ref(),
+        storage,
     )
     .await
 }
@@ -218,8 +290,8 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
 /// answers when one is given, with the credentials of `credentials`, and
 /// what `storage` gives for snapshots, in either of the charter's forms,
 /// with whether the Secret its plugin reads is in Agent Substrate's
-/// namespace: the one it names, or `ate-snapshot-store-keys` for 0.8.0's
-/// bucket.
+/// namespace: the one it names, or `ate-snapshot-store-keys` for the
+/// bucket of 0.8.0 and 0.8.1.
 pub(crate) async fn collect(
     reader: &Reader,
     registry: Option<&str>,
@@ -292,21 +364,19 @@ pub(crate) struct Judged {
 }
 
 /// The report of `tenir preflight --json` on what was observed, for the
-/// charter's database volume.
-pub(crate) fn report_json(
-    observed: Observed,
-    volume: Option<&DatabaseVolume>,
-) -> anyhow::Result<String> {
+/// charter's database volume and worker pool.
+pub(crate) fn report_json(observed: Observed, judging: Judging<'_>) -> anyhow::Result<String> {
     let index = super::packs()?;
     Ok(serde_json::to_string_pretty(&report(
-        &index, observed, volume,
+        &index, observed, judging,
     ))?)
 }
 
-/// The judgement of what was observed, for the charter's database volume.
-pub(crate) fn judge(observed: Observed, volume: Option<&DatabaseVolume>) -> anyhow::Result<Judged> {
+/// The judgement of what was observed, for the charter's database volume
+/// and worker pool.
+pub(crate) fn judge(observed: Observed, judging: Judging<'_>) -> anyhow::Result<Judged> {
     let index = super::packs()?;
-    let report = report(&index, observed, volume);
+    let report = report(&index, observed, judging);
     Ok(Judged {
         met: report.summary.met,
         not_met: report.summary.not_met,
@@ -320,11 +390,11 @@ pub(crate) fn judge(observed: Observed, volume: Option<&DatabaseVolume>) -> anyh
     })
 }
 
-fn report(index: &Index, observed: Observed, volume: Option<&DatabaseVolume>) -> Report {
+fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
     let observations = observations(&observed);
-    let parameters = parameters(volume);
+    let parameters = parameters(judging.volume);
     let none = BTreeMap::new();
-    let findings: Vec<Finding> = index
+    let mut findings: Vec<Finding> = index
         .packs()
         .flat_map(|pack| {
             evaluate(
@@ -334,6 +404,7 @@ fn report(index: &Index, observed: Observed, volume: Option<&DatabaseVolume>) ->
             )
         })
         .collect();
+    findings.push(platform_room(index.packs(), judging.pool, &observations));
     let mut summary = Summary::default();
     for finding in &findings {
         match finding.status {

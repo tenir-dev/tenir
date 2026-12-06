@@ -27,6 +27,13 @@ requires:
     source: "Tenir builds AX's images for linux/amd64 and linux/arm64 (.github/workflows/pack-ax.yml)"
     check:
       nodeArchitecture: [amd64, arm64]
+  # What templates/postgres.yaml and templates/server.yaml request: 100m and
+  # 256Mi for PostgreSQL, 100m and 128Mi for the server. Preflight judges it
+  # with every other pack's room and the worker pool's.
+  - id: room
+    source: "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it"
+    check:
+      room: { cpu: 200m, memory: 384Mi }
 # AX checks no credential at all, so its network policy is its only guard:
 # only pods labelled tenir.dev/ax-client=true, in namespaces labelled
 # app.kubernetes.io/managed-by=tenir, reach the server. Upstream's policy

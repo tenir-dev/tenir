@@ -489,7 +489,7 @@ fn init_passes_the_snapshot_settings_on_when_asked() {
     );
     let charter = std::fs::read_to_string(repo.path().join("charter/lab.yaml")).unwrap();
     assert!(
-        charter.contains("\nsnapshotStorage:\n  settings:\n    storage.bucketName: \"acme-ate-snapshots\"\n    storage.snapshotLocation: \"s3://acme-ate-snapshots/\"\n  plugin:\n    ATE_STORAGE_BACKEND: \"s3\"\n    AWS_S3_USE_PATH_STYLE: \"true\"\n  secret: acme-snapshot-keys\n"),
+        charter.contains("\nsnapshotStorage:\n  settings:\n    storage.bucketName: \"acme-ate-snapshots\"\n    storage.snapshotLocation: \"s3://acme-ate-snapshots/\"\n  plugin:\n    \"ATE_STORAGE_BACKEND\": \"s3\"\n    \"AWS_S3_USE_PATH_STYLE\": \"true\"\n  secret: acme-snapshot-keys\n"),
         "{charter}"
     );
     let (snapshot, errors) = Snapshot::from_dir(repo.path()).unwrap();

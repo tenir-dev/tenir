@@ -32,7 +32,7 @@ rolloutTimeout: {{ params.rolloutTimeout }}
 {% endset -%}
 {#- The environment both object-store sidecars read, beside the keys of the
     Secret the charter names, or of ate-snapshot-store-keys for a charter of
-    0.8.0. The installer applies it with atelet, in its own namespace, which
+    0.8.0 or 0.8.1. The installer applies it with atelet, in its own namespace, which
     exists only once the installer runs (tenir-manifests). With settings and
     no environment it is empty, so that the plugin's default backend, GCS,
     serves and no environment of an earlier store stays. #}
@@ -47,7 +47,7 @@ metadata:
     app.kubernetes.io/managed-by: tenir
 data:
 {%- for name, value in params.snapshotPlugin | items %}
-  {{ name }}: {{ value | tojson }}
+  {{ name | tojson }}: {{ value | tojson }}
 {%- else %} {}
 {%- endfor %}
 {% elif params.snapshotBucket -%}
@@ -70,10 +70,6 @@ data:
     size is not written: a platform installed before the parameter keeps its
     settings, and so its Job, byte for byte. #}
 {%- set size = params.databaseVolumeSize if params.databaseVolumeSize != "500Gi" else "" -%}
-{#- The Secret that tenir-manifests points both sidecars at: the one the
-    charter names, or none when it names none. A charter of 0.8.0 gives no
-    such setting, and the sidecars read ate-snapshot-store-keys. #}
-{%- set secret = params.snapshotSecret if params.snapshotSettings else "" -%}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -84,6 +80,9 @@ data:
 {%- if store %}
   snapshot-store.yaml: {{ store | tojson }}
 {%- endif %}
+{#- The Secret that tenir-manifests points both sidecars at: the one the
+    charter names, or none when it names none. A charter of 0.8.0 or 0.8.1
+    gives no such setting, and the sidecars read ate-snapshot-store-keys. #}
 {%- if params.snapshotSettings %}
   snapshot-store-secret: {{ params.snapshotSecret | tojson }}
 {%- endif %}

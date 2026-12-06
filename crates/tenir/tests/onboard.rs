@@ -904,17 +904,30 @@ async fn a_secret_not_there_waits_with_the_commands_that_make_it_and_wrong_setti
             )),
         "{why}"
     );
-    assert!(own.host.state()["chosen"].get("snapshotStorage").is_none());
     only_reads(&own.cluster, "the cluster").await;
 
-    // Once it is there, the run goes on.
+    assert!(
+        why.contains("plain NAME=value lines, with no quotes and no export"),
+        "{why}"
+    );
+    // The settings given are kept, so that the run again with no flags, as
+    // the wait says, goes on with them once the Secret is there.
+    assert_eq!(
+        own.host.state()["chosen"]["snapshotStorage"]["secret"],
+        SNAPSHOT_SECRET
+    );
     secret_there(&own.cluster).await;
-    let output = own.run(&args);
+    let output = own.run(&[]);
     let ran = parsed(&output);
     assert_eq!(
         ids(&ran["done"]).last().map(String::as_str),
         Some("preflight"),
-        "{ran:#}"
+        "{ran:#}\n{}",
+        both(&output)
+    );
+    assert_eq!(
+        own.host.state()["chosen"]["snapshotStorage"]["settings"]["storage.snapshotLocation"],
+        "s3://snapshots/"
     );
 
     // Settings without where snapshots go are refused before any step.
@@ -927,7 +940,7 @@ async fn a_secret_not_there_waits_with_the_commands_that_make_it_and_wrong_setti
     );
 }
 
-/// The state that 0.8.0's `tenir onboard` left after its step preflight,
+/// The state that the `tenir onboard` of 0.8.0 or 0.8.1 left after its step preflight,
 /// with a bucket and its keys' file, and the step record done or not.
 fn as_0_8_0_left_it(own: &Own, recorded: bool) {
     let path = own.host.machine.path("tenir/onboard/tenir.json");
@@ -961,7 +974,7 @@ async fn a_bucket_kept_by_0_8_0_stops_onboarding_with_what_to_give_instead() {
     ] {
         assert!(said.contains(line), "{line}\n{said}");
     }
-    // Given the settings, it goes on, and the bucket of 0.8.0 is gone.
+    // Given the settings, it goes on, and the bucket of 0.8.0 or 0.8.1 is gone.
     secret_there(&own.cluster).await;
     let flags = storage_flags("s3://acme-snapshots/");
     let output = own.run(&flags.iter().map(String::as_str).collect::<Vec<_>>());
@@ -988,7 +1001,7 @@ async fn a_bucket_that_a_charter_of_0_8_0_names_is_checked_for_its_secret() {
     let output = own.run(&[]);
     let said = both(&output);
     assert!(!said.contains("no longer reads"), "{said}");
-    // Preflight asked for 0.8.0's Secret, by its metadata alone.
+    // Preflight asked for that form's Secret, by its metadata alone.
     let asked: Vec<_> = own
         .cluster
         .received_requests()

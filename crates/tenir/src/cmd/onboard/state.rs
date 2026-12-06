@@ -103,7 +103,7 @@ pub struct Choices {
     /// charter, once the step `preflight` judged them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_storage: Option<tenir_record::charter::SnapshotSettings>,
-    /// The bucket and keys' file that a state of 0.8.0 kept. This release
+    /// The bucket and keys' file that a state of 0.8.0 or 0.8.1 kept. This release
     /// reads no key file: before the record, onboarding stops on it and
     /// says what to give instead; once the record's charter names that
     /// bucket, the step `install` waits for its Secret.
@@ -123,7 +123,7 @@ pub struct Choices {
     pub image_repository: Option<String>,
 }
 
-/// The bucket for snapshots as a state of 0.8.0 kept it, with its keys'
+/// The bucket for snapshots as a state of 0.8.0 or 0.8.1 kept it, with its keys'
 /// file by its path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,7 +135,7 @@ pub struct LegacyBucket {
 }
 
 impl LegacyBucket {
-    /// The bucket as 0.8.0's charter names it, if it reads as one.
+    /// The bucket as a charter of 0.8.0 or 0.8.1 names it, if it reads as one.
     pub fn charter_form(&self) -> Option<tenir_record::charter::SnapshotBucket> {
         use tenir_record::values::{BucketName, StorageEndpoint, StorageRegion};
         Some(tenir_record::charter::SnapshotBucket {

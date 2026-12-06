@@ -9,7 +9,7 @@ To take each step yourself instead, follow [onboarding by hand](guides/onboardin
 | What | Why |
 | --- | --- |
 | A Mac on arm64, or Linux on amd64 or arm64 | Tenir's releases are built for these three |
-| A Kubernetes cluster you may install on, as a context of your kubeconfig, with about 6 CPUs and 8 GiB of memory free | Tenir and the platform it builds run there. Any cluster is one: a cloud's, k3s, or kind, k3d or minikube on a laptop. The platform's requests alone come to more than 4 CPUs. |
+| A Kubernetes cluster you may install on, as a context of your kubeconfig, with about 6 CPUs and 8 GiB of memory free | Tenir and the platform it builds run there. Any cluster is one: a cloud's, k3s, or kind, k3d or minikube on a laptop. The platform's own pods request about 5 CPUs and 5 GiB; [How the upstream projects behave](reference/upstream.md#agent-substrates-requests-as-tenir-installs-it) lists them. |
 | A default StorageClass that can make a 500 GiB volume and a 10 GiB one | Agent Substrate's bundled PostgreSQL claims 500 GiB, ReadWriteOnce, and AX's claims 10 GiB, both from the cluster's default StorageClass. A cloud's disk quota must allow them, or the volume is never made and the install fails. `tenir onboard --database-volume-size 100Gi` claims a smaller volume for Agent Substrate, and `--database-storage-class <class>` claims it from another StorageClass. Or make a StorageClass of a cheaper kind the default, or ask for a higher quota. |
 | A Linux kernel 6.7 or newer, or 6.6.23 or newer in the 6.6 series, on the cluster's nodes | Agent Substrate's image cache needs overlayfs's `lowerdir+` option |
 | A registry path, such as `ghcr.io/acme/agents`, that the cluster's nodes and pods can read, and a file of credentials that push to it | The cluster pulls every image it runs from it, and the keeper checks the images in it. The images that onboarding copies there take 4.6 GB. The file is a Docker configuration whose `auths` hold the credentials, or one line `<user>:<token>`. |
@@ -43,7 +43,7 @@ It reads the machine, GitHub, your cluster through the context and the registry,
 
 ## 3. Onboard
 
-For a bucket in an S3-compatible store, first put its keys in a Secret in `ate-system`, from a file of two lines, `AWS_ACCESS_KEY_ID=` and `AWS_SECRET_ACCESS_KEY=`:
+For a bucket in an S3-compatible store, first put its keys in a Secret in `ate-system`, from a file of two lines, `AWS_ACCESS_KEY_ID=` and `AWS_SECRET_ACCESS_KEY=`. Write them as plain `NAME=value` lines, with no quotes and no `export`: `kubectl` keeps quotes in a value and refuses a line that starts with `export`.
 
 ```bash
 kubectl --context <your-context> create namespace ate-system

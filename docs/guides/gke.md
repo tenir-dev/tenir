@@ -348,7 +348,7 @@ This path has not been tried with Tenir yet. GCS through its S3 interface does n
 
 Any bucket that speaks S3 and that the cluster reaches. The test ran its own store in the cluster: RustFS 1.0.7 in its own namespace, over plain HTTP, at `http://<service>.<namespace>.svc.cluster.local:9000`. Agent Substrate wrote its snapshots there and deleted them when the tasks ended. The test's store had no volume, so it kept nothing across a restart. That is fine for a test, and not for keeping snapshots.
 
-S3 has no token for each actor: the plugin on every node reads the same key, so give it a key to this bucket alone. Write it to a file of two lines, readable by you alone, and make a Secret of it in `ate-system`:
+S3 has no token for each actor: the plugin on every node reads the same key, so give it a key to this bucket alone. Write it to a file of two plain `NAME=value` lines, with no quotes and no `export`, readable by you alone, and make a Secret of it in `ate-system`:
 
 ```text
 AWS_ACCESS_KEY_ID=<key id>

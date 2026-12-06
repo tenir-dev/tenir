@@ -104,7 +104,7 @@ fn an_empty_platform_with_a_task_workload_gives_the_build() {
         plan.summary
     );
     assert!(
-        plan.summary.iter().any(|l| l.contains("footprint")),
+        plan.summary.iter().any(|l| l.starts_with("Footprint of ")),
         "{:#?}",
         plan.summary
     );

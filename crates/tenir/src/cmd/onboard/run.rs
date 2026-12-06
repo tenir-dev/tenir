@@ -637,15 +637,8 @@ impl Release<'_> {
         };
         // The build that follows installs Agent Substrate: the Secret its
         // object-store plugin reads is there first, the named one, or the
-        // one of a bucket that a charter of 0.8.0 names.
-        let (storage, file) = match (&state.chosen.snapshot_storage, &state.chosen.snapshot) {
-            (Some(settings), _) => (Some(SnapshotStorage::Settings(settings.clone())), None),
-            (None, Some(old)) => (
-                old.charter_form().map(SnapshotStorage::Bucket),
-                Some(old.keys.clone()),
-            ),
-            (None, None) => (None, None),
-        };
+        // one of a bucket that a charter of 0.8.0 or 0.8.1 or 0.8.1 names.
+        let (storage, file) = install_storage(&state.chosen);
         if let Some(storage) = &storage
             && let Some(why) = self
                 .secret_waits(
@@ -831,6 +824,17 @@ impl Release<'_> {
                 .secret_waits(storage, &context, chosen.kubeconfig.as_deref(), None)
                 .await?
         {
+            // What was given is kept, so that the run again that the wait
+            // asks for, with no flags, takes the same cluster and settings.
+            state.chosen.context = Some(context.clone());
+            state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
+            state.chosen.registry = Some(registry.clone());
+            state
+                .chosen
+                .snapshot_storage
+                .clone_from(&chosen.snapshot_storage);
+            state.chosen.snapshot = None;
+            self.env.store.save(state)?;
             return Ok(Outcome::Waits(why));
         }
         (self.env.say)(&format!(
@@ -862,7 +866,7 @@ impl Release<'_> {
             .chosen
             .snapshot_storage
             .clone_from(&chosen.snapshot_storage);
-        // The settings replace the bucket that a state of 0.8.0 kept.
+        // The settings replace the bucket that a state of 0.8.0 or 0.8.1 kept.
         if state.chosen.snapshot_storage.is_some() {
             state.chosen.snapshot = None;
         }
@@ -908,14 +912,30 @@ impl Release<'_> {
         let whose = match storage {
             SnapshotStorage::Settings(_) => "that the settings for snapshots name",
             SnapshotStorage::Bucket(_) => {
-                "of the bucket that the record's charter names in 0.8.0's form"
+                "of the bucket that the record's charter names in the form of 0.8.0 and 0.8.1"
             }
         };
         Ok(Some(format!(
-            "the Secret {secret} {whose} is not in {} yet. Make it there with the keys of your store, as NAME=VALUE lines in a file, then run tenir onboard again:\n{}",
+            "the Secret {secret} {whose} is not in {} yet. Make it there with the keys of your store, from a file of plain NAME=value lines, with no quotes and no export, which kubectl would keep or refuse, then run tenir onboard again:\n{}",
             snapshot_storage::namespace(),
             snapshot_storage::secret_commands(secret, Some(context), kubeconfig.as_deref(), file)
         )))
+    }
+}
+
+/// Where snapshots go, as the step install checks it before the build: the
+/// settings chosen, or the bucket that a state of 0.8.0 or 0.8.1 kept and
+/// the record's charter names, with its keys' file, for the commands.
+fn install_storage(
+    chosen: &super::state::Choices,
+) -> (Option<SnapshotStorage>, Option<std::path::PathBuf>) {
+    match (&chosen.snapshot_storage, &chosen.snapshot) {
+        (Some(settings), _) => (Some(SnapshotStorage::Settings(settings.clone())), None),
+        (None, Some(old)) => (
+            old.charter_form().map(SnapshotStorage::Bucket),
+            Some(old.keys.clone()),
+        ),
+        (None, None) => (None, None),
     }
 }
 
@@ -1260,5 +1280,43 @@ mod tests {
         assert_eq!(state.chosen.team.as_deref(), Some("growth"));
         assert!(state.agreed.cluster.is_none(), "nothing was agreed");
         assert!(state.chosen.context.is_none(), "no context was read");
+    }
+
+    #[test]
+    fn the_step_install_checks_the_secret_of_the_bucket_a_state_of_0_8_0_kept() {
+        let mut chosen = state::Choices {
+            snapshot: Some(state::LegacyBucket {
+                endpoint: "https://fsn1.your-objectstorage.com".into(),
+                bucket: "acme-snapshots".into(),
+                region: "fsn1".into(),
+                keys: "/home/alice/snapshot-keys.env".into(),
+            }),
+            ..state::Choices::default()
+        };
+        let (storage, file) = install_storage(&chosen);
+        let storage = storage.expect("the bucket");
+        assert_eq!(storage.secret(), Some("ate-snapshot-store-keys"));
+        assert_eq!(storage.location().as_deref(), Some("s3://acme-snapshots/"));
+        assert_eq!(
+            file.as_deref(),
+            Some(std::path::Path::new("/home/alice/snapshot-keys.env"))
+        );
+        // The settings, once given, take its place.
+        chosen.snapshot_storage = Some(tenir_record::charter::SnapshotSettings {
+            settings: [(
+                "storage.snapshotLocation".to_owned(),
+                "gs://acme/".to_owned(),
+            )]
+            .into(),
+            plugin: Default::default(),
+            secret: None,
+        });
+        let (storage, file) = install_storage(&chosen);
+        assert_eq!(
+            storage.and_then(|s| s.location()).as_deref(),
+            Some("gs://acme/")
+        );
+        assert_eq!(file, None);
+        assert_eq!(install_storage(&state::Choices::default()).0, None);
     }
 }

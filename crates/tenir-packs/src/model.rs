@@ -186,7 +186,8 @@ pub enum Shape {
     /// A map of Agent Substrate's storage settings by their installer
     /// names: `storage.<name>` or `gcp.projectID`, and no other setting.
     StorageSettings,
-    /// A map of environment variables by name.
+    /// A map of environment variables by name, of which none looks like a
+    /// credential or changes how programs load: those belong elsewhere.
     Environment,
     /// A Kubernetes object's name, such as a Secret's, or empty.
     Name,

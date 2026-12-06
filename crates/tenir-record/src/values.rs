@@ -109,6 +109,32 @@ pub fn is_environment_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Why a variable of the object-store plugin's environment may not have
+/// this name, which the charter and a ConfigMap hold in the clear: one that
+/// looks like a credential belongs in the Secret the charter names, and one
+/// that changes how programs load is no store's setting.
+pub fn plugin_variable_problem(name: &str) -> Option<&'static str> {
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("LD_") || upper.starts_with("DYLD_") {
+        return Some("changes how the plugin's programs load, which no store's setting does");
+    }
+    let credential = [
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "SESSION_TOKEN",
+    ]
+    .iter()
+    .any(|word| upper.contains(word))
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_KEY");
+    credential.then_some(
+        "looks like a credential, which goes in the Secret that secret names, never in the record",
+    )
+}
+
 /// A Kubernetes resource quantity such as `4`, `500m`, `1.5` or `8Gi`.
 ///
 /// Two quantities are equal when they denote the same amount, so `1` equals
