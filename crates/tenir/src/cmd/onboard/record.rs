@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tenir_cluster::Reader;
 use tenir_oci::registry::CredentialSource;
-use tenir_record::charter::ImageCredentialProvider;
+use tenir_record::charter::{DatabaseVolume, ImageCredentialProvider};
 
 use super::gh::GitHub;
 use super::plan;
@@ -63,6 +63,9 @@ pub struct Inputs<'a> {
     pub snapshot: Option<&'a Bucket>,
     /// The nodes' image credential provider, which the charter names.
     pub image_credential_provider: Option<&'a ImageCredentialProvider>,
+    /// The volume of Agent Substrate's database, which preflight judges
+    /// and the charter names.
+    pub database_volume: Option<&'a DatabaseVolume>,
     /// The folder beside the state where the step keeps preflight's report.
     pub keep: &'a Path,
     /// Keeps in the state, at once, the repository the step just made, so
@@ -105,19 +108,33 @@ fn block(text: &str, start: &str, end: &str) -> anyhow::Result<String> {
     Ok(text[from..to].to_owned())
 }
 
+/// What the charter names besides its people: the bucket for snapshots, the
+/// nodes' image credential provider and Agent Substrate's database volume.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Named<'a> {
+    pub snapshot: Option<&'a Bucket>,
+    pub provider: Option<&'a ImageCredentialProvider>,
+    pub volume: Option<&'a DatabaseVolume>,
+}
+
 /// The record's files: `tenir init`'s from preflight's report, with the
 /// charter as the quickstart's step 4 changes it, the bucket for snapshots
-/// in its `snapshotStorage`, and the nodes' image credential provider in its
-/// `imageCredentialProvider`.
+/// in its `snapshotStorage`, the nodes' image credential provider in its
+/// `imageCredentialProvider`, and the database volume in its
+/// `databaseVolume`.
 pub fn files(
     cluster: &str,
     login: &str,
     team: &str,
     owner: &str,
     report: &str,
-    snapshot: Option<&Bucket>,
-    provider: Option<&ImageCredentialProvider>,
+    named: Named<'_>,
 ) -> anyhow::Result<Vec<(String, String)>> {
+    let Named {
+        snapshot,
+        provider,
+        volume,
+    } = named;
     let storage = init::SnapshotStorageArgs {
         snapshot_endpoint: snapshot.map(|b| b.endpoint.clone()),
         snapshot_bucket: snapshot.map(|b| b.bucket.clone()),
@@ -136,7 +153,8 @@ pub fn files(
         if path.starts_with("charter/") {
             let charter = charter_for(content, login, team)?;
             let charter = init::charter_with_storage(&charter, &storage)?;
-            *content = init::charter_with_provider(&charter, provider)?;
+            let charter = init::charter_with_provider(&charter, provider)?;
+            *content = init::charter_with_database_volume(&charter, volume)?;
         }
     }
     Ok(files)
@@ -331,7 +349,7 @@ pub async fn make(
         }),
     )
     .await?;
-    let report = preflight::report_json(observed)?;
+    let report = preflight::report_json(observed, inputs.database_volume)?;
     // The keys' folder: the apps' keys go there next.
     super::state::private_dir(inputs.keep)?;
     std::fs::write(inputs.keep.join("preflight.json"), &report)?;
@@ -342,8 +360,11 @@ pub async fn make(
         inputs.team,
         inputs.owner,
         &report,
-        inputs.snapshot,
-        inputs.image_credential_provider,
+        Named {
+            snapshot: inputs.snapshot,
+            provider: inputs.image_credential_provider,
+            volume: inputs.database_volume,
+        },
     )?;
     // Where the owner's plan has no environments, the gate's workflow
     // names none: its key is a secret of the repository.
@@ -495,7 +516,7 @@ mod tests {
             "../../../tests/fixtures/preflight/ax-e2e.json"
         ))
         .expect("recorded observations");
-        let report = preflight::report_json(observed).expect("report");
+        let report = preflight::report_json(observed, None).expect("report");
         let report = report.as_str();
         let bucket = Bucket {
             endpoint: "https://fsn1.your-objectstorage.com".to_owned(),
@@ -504,12 +525,22 @@ mod tests {
             keys: "/home/alice/snapshot-keys.env".into(),
         };
         let charter = |snapshot: Option<&Bucket>| {
-            files("lab", "alice", "growth", "alice", report, snapshot, None)
-                .expect("files")
-                .into_iter()
-                .find(|(path, _)| path.starts_with("charter/"))
-                .expect("the charter")
-                .1
+            files(
+                "lab",
+                "alice",
+                "growth",
+                "alice",
+                report,
+                Named {
+                    snapshot,
+                    ..Named::default()
+                },
+            )
+            .expect("files")
+            .into_iter()
+            .find(|(path, _)| path.starts_with("charter/"))
+            .expect("the charter")
+            .1
         };
         let named = charter(Some(&bucket));
         assert!(
@@ -528,17 +559,27 @@ mod tests {
             "../../../tests/fixtures/preflight/ax-e2e.json"
         ))
         .expect("recorded observations");
-        let report = preflight::report_json(observed).expect("report");
+        let report = preflight::report_json(observed, None).expect("report");
         let provider =
             init::image_credential_provider(Some("/etc/kubelet/providers.yaml"), Some("/opt/bin"))
                 .expect("two paths");
         let charter = |provider: Option<&ImageCredentialProvider>| {
-            files("lab", "alice", "growth", "alice", &report, None, provider)
-                .expect("files")
-                .into_iter()
-                .find(|(path, _)| path.starts_with("charter/"))
-                .expect("the charter")
-                .1
+            files(
+                "lab",
+                "alice",
+                "growth",
+                "alice",
+                &report,
+                Named {
+                    provider,
+                    ..Named::default()
+                },
+            )
+            .expect("files")
+            .into_iter()
+            .find(|(path, _)| path.starts_with("charter/"))
+            .expect("the charter")
+            .1
         };
         let named = charter(provider.as_ref());
         assert!(
@@ -548,6 +589,45 @@ mod tests {
             "{named}"
         );
         assert!(!charter(None).contains("\nimageCredentialProvider:"));
+    }
+
+    #[test]
+    fn the_charter_names_the_database_volume() {
+        let observed = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/preflight/ax-e2e.json"
+        ))
+        .expect("recorded observations");
+        let report = preflight::report_json(observed, None).expect("report");
+        let charter = |volume: Option<&DatabaseVolume>| {
+            files(
+                "lab",
+                "alice",
+                "growth",
+                "alice",
+                &report,
+                Named {
+                    volume,
+                    ..Named::default()
+                },
+            )
+            .expect("files")
+            .into_iter()
+            .find(|(path, _)| path.starts_with("charter/"))
+            .expect("the charter")
+            .1
+        };
+        let volume =
+            init::database_volume(Some("100Gi"), Some("standard-rwo")).expect("a size and a class");
+        let named = charter(volume.as_ref());
+        assert!(
+            named.contains(
+                "\ndatabaseVolume: { size: \"100Gi\", storageClass: \"standard-rwo\" }\n"
+            ),
+            "{named}"
+        );
+        let charter_of: tenir_record::Charter = serde_saphyr::from_str(&named).expect("a charter");
+        assert_eq!(charter_of.database_volume, volume);
+        assert!(!charter(None).contains("\ndatabaseVolume:"));
     }
 
     #[test]

@@ -201,6 +201,9 @@ pub struct Chosen {
     /// The nodes' image credential provider, which the charter names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_credential_provider: Option<tenir_record::charter::ImageCredentialProvider>,
+    /// The volume of Agent Substrate's database, which the charter names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_volume: Option<tenir_record::charter::DatabaseVolume>,
     /// The repository Tenir's own image is pulled from.
     pub image_repository: String,
     /// The OCI image layouts the step `images` reads from, given for this
@@ -510,6 +513,7 @@ pub(crate) mod tests {
             registry_auth: Default::default(),
             snapshot: None,
             image_credential_provider: None,
+            database_volume: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
             images_from: None,
             registry_endpoint: None,

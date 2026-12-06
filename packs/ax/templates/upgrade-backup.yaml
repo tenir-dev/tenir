@@ -1,0 +1,106 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+# Before the database or the new server can change it, AX's PostgreSQL is
+# dumped through its local socket, which trusts every local connection, as
+# its superuser `ax`, onto its own volume, then copied onto a volume that
+# outlives the upgrade, so that ops can restore it. The volume is as large as
+# the database's: the dump is written there first, so it fits. Argo CD never
+# prunes that volume, nor counts it out of sync once the record no longer
+# renders it after the move; ops delete it. The Job may only read the
+# database's pod and run a command in it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ax-backup
+  namespace: {{ params.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false
+    argocd.argoproj.io/compare-options: IgnoreExtraneous
+spec:
+  accessModes: [ReadWriteOnce]
+{%- if params.storageClass %}
+  storageClassName: {{ params.storageClass }}
+{%- endif %}
+  resources:
+    requests:
+      storage: {{ params.databaseSize }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ax-backup
+  namespace: {{ params.namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ax-backup
+  namespace: {{ params.namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    resourceNames: [ax-postgres-0]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    resourceNames: [ax-postgres-0]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ax-backup
+  namespace: {{ params.namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ax-backup
+subjects:
+  - kind: ServiceAccount
+    name: ax-backup
+    namespace: {{ params.namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ax-upgrade-backup
+  namespace: {{ params.namespace }}
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: { app: ax-backup }
+      annotations:
+        tenir.dev/release: {{ component.version }}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: ax-backup
+      initContainers:
+        - name: dump
+          image: {{ images.kubectl }}
+          args:
+            - exec
+            - --namespace={{ params.namespace }}
+            - --container=postgres
+            - ax-postgres-0
+            - --
+            - pg_dump
+            - --username=ax
+            - --format=custom
+            - --file=/var/lib/postgresql/data/ax-before-{{ component.version }}.dump
+            - ax
+      containers:
+        - name: copy
+          image: {{ images.kubectl }}
+          args:
+            - cp
+            - --namespace={{ params.namespace }}
+            - --container=postgres
+            - ax-postgres-0:/var/lib/postgresql/data/ax-before-{{ component.version }}.dump
+            - /backup/ax-before-{{ component.version }}.dump
+          volumeMounts:
+            - { name: backup, mountPath: /backup }
+      volumes:
+        - name: backup
+          persistentVolumeClaim:
+            claimName: ax-backup

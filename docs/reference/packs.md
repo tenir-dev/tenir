@@ -164,6 +164,9 @@ images:
   runnerLayer: ghcr.io/tenir-dev/tenir-packs/ax-runner-layer:28c414720e32@sha256:7c1a1c0f94a92c130e7ea37af9f4c9f4e5e6be4b569f2e512d9255af02a5c2ec
   cli: ghcr.io/tenir-dev/tenir-packs/ax-cli:28c414720e32@sha256:b089961479d27641466b7d40f13326dc8c5b68d8cc521677f0d30e4882e4370b
   postgres: postgres:17-alpine@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7
+  # What the backup step runs: pg_dump inside the database's pod, and the copy
+  # of the dump onto its own volume. The same image as Agent Substrate's.
+  kubectl: registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf
 ```
 
 Templates use the names, as `{{ images.server }}`. The [section on images](#how-images-are-pinned-and-mirrored) says where they come from and how they reach a cluster.
@@ -174,7 +177,15 @@ The `tenir` pack has no `images`. The keeper's image is its `image` parameter, o
 
 ## `requires`
 
-What the cluster must offer. Each requirement has an `id`, a `source` and a `check`. A `defaultStorageClass` check also takes `claims`, the size of the volume the pack claims from that class, such as `500Gi`: `tenir preflight` tells it, since a cloud's disk quota must allow it.
+What the cluster must offer. Each requirement has an `id`, a `source` and a `check`. A `defaultStorageClass` check also takes `claims`, the volume the pack claims from that class: `tenir preflight` tells its size, since a cloud's disk quota must allow it. `claims` is a size, such as `10Gi`, or the pack's parameters that set the volume, `{ sizeParameter, storageClassParameter }`. The size parameter's default must be a size. Preflight then judges the size and the StorageClass that the charter gives, or the defaults, and a volume claimed from a StorageClass it names needs that class instead of a default one:
+
+```yaml
+# packs/agent-substrate/pack.yaml
+  - id: default-storage-class
+    source: "Agent Substrate v1.0.1, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a 500Gi ReadWriteOnce volume without a storage class"
+    check: defaultStorageClass
+    claims: { sizeParameter: databaseVolumeSize, storageClassParameter: databaseStorageClass }
+```
 
 ```yaml
 # packs/agent-substrate/pack.yaml
@@ -203,7 +214,7 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `nodeArchitecture: [...]` | Every node has the same architecture, one of these (`amd64`, `arm64`). |
 | `kernel: { min, backports }` | Every node runs at least `min`, or at least one of the `backports` in that backport's older series. A backport must be older than `min`. A vendor kernel that looks older is unknown, since it may carry the backport. |
 | `memoryPressure` | Every node's kernel counts memory pressure (PSI). The API does not show it, so this is always reported as unknown, with where to look on a node. Without it, Tenir does not learn that a run was killed for memory: [How the upstream projects behave](upstream.md#usage-records) says why. |
-| `defaultStorageClass` | A StorageClass is marked as the default. |
+| `defaultStorageClass` | A StorageClass is marked as the default, or, when the volume claimed names a StorageClass, the cluster has that class. |
 | `room: { cpu, memory }` | The nodes have this much allocatable CPU and memory left over. Neither may be zero. |
 | `registry` | The workers can pull from the charter's registry. |
 | `snapshotStorage` | The installer has somewhere to keep snapshots. |
@@ -248,16 +259,17 @@ How a move of the component from one version to another is classed, as a class a
 
 ```yaml
 # packs/ax/pack.yaml
-# AX's own store holds nothing Tenir cannot make again from the record.
+# A new commit may migrate AX's schema, or move PostgreSQL to a new major
+# version, which a revert cannot take back: a restore of the backup does.
 moves:
   patch: { class: platform-patch, undo: revert }
-  other: { class: platform-upgrade, undo: revert }
+  other: { class: platform-upgrade, undo: restore }
 ```
 
 - `patch` applies when both versions are release tags of the form `vX.Y.Z` with the same `X.Y`, such as `v1.0.0` to `v1.0.1`.
 - `other` applies to every other move: a new minor or major release, a pre-release such as `v1.0.1-rc.1`, and every move between commits.
 
-Without `moves`, a patch is `platform-patch` undone by `revert`, and any other move is `platform-upgrade` undone by `restore`. The AX pack overrides `other` because AX's store holds nothing that Tenir cannot create again from the record, so a revert undoes the whole upgrade.
+Without `moves`, a patch is `platform-patch` undone by `revert`, and any other move is `platform-upgrade` undone by `restore`. Every shipped pack writes its `moves` out. AX is pinned by commit, so its every move is `other`: a new commit may migrate AX's schema, or move its PostgreSQL to a new major version, so the move is undone by restoring the backup that its upgrade takes first.
 
 ## `steps`
 
@@ -331,13 +343,13 @@ An action is code in the keeper. A pack can name one and cannot add one. Only up
 | `switch-templates` | Moves every workload to its wrapped image, and resumes the schedules. | The step's commit. |
 | `remove-old` | Removes what the old version left. | The step's commit. |
 | `roll-pools` | Moves every worker pool to the release's worker image. | The step's commit, through [`rollsWith`](#rollswith). |
-| `backup-database` | Backs the database up before the new release can change it. | The step's own files: in the Agent Substrate pack, a Job that dumps PostgreSQL onto a volume that outlives the upgrade. |
+| `backup-database` | Backs the database up before the new release can change it. | The step's own files: in the Agent Substrate and AX packs, a Job that dumps PostgreSQL onto a volume that outlives the upgrade. |
 
 Where the work is the step's commit, the keeper does nothing of its own: the action counts as done once the GitOps engine has applied that commit, and AX's objects follow the record because the keeper syncs AX to the record's `ax/` tree after every merge.
 
 ### `minorOnly` and `byCurrent`
 
-A step marked `minorOnly: true` is left out of a move within one minor release, such as `v1.0.0` to `v1.0.1`. No pack of this release marks one: the Agent Substrate pack backs its database up on every move, as upstream's runbook asks.
+A step marked `minorOnly: true` is left out of a move within one minor release, such as `v1.0.0` to `v1.0.1`. No pack of this release marks one: the Agent Substrate pack backs its database up on every move, as upstream's runbook asks, and AX, pinned by commit, has no move within one minor release.
 
 The `tenir` pack moves Tenir itself in two steps. The release the keeper runs renders the first, which changes only the keeper's image. The keeper then restarts on the new release, which continues from the changelog entry and renders the rest of its own pack:
 
@@ -637,6 +649,7 @@ Every parameter of the shipped packs, with what fills it:
 | `agent-substrate` | `namespace` | | `ate-system` | `platform-upgrade`, `restore` | |
 | | `snapshotEndpoint`, `snapshotBucket`, `snapshotRegion` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the charter's `snapshotStorage`, with the region `us-east-1` when it names none. Every cluster, kind's too, needs one: the installer has no store of its own |
 | | `imageCredentialProviderConfig`, `imageCredentialProviderBinDir` | | empty | `platform-upgrade`, `revert` | the charter's `imageCredentialProvider`. Without it, an upgrade keeps what ops set in `platform.yaml`. They are two paths on the nodes: the image credential provider's config file and the folder of its plugins. Needed when the registry asks the nodes to sign in. Set both or neither. On GKE, for example, they are `/etc/srv/kubernetes/cri_auth_config.yaml` and `/home/kubernetes/bin` |
+| | `databaseVolumeSize`, `databaseStorageClass` | `charter.databaseVolume` | `500Gi`, empty | `platform-upgrade`, `revert` | the charter's `databaseVolume`, on a new install: the size of the volume that Agent Substrate's PostgreSQL claims, and the StorageClass it is made from, the cluster's default when empty. A cloud's disk quota must allow the size. The installer makes the volume once, so an upgrade keeps the values the platform was installed with, whatever the charter says by then. Kubernetes refuses a change to a StatefulSet's volume claim: a new value in `platform.yaml` on an installed platform fails the install's Job, and the change is undone |
 | | `routerIdentities` | `platform.routerIdentities` | | `reach`, `revert` | AX's server and the keeper, as SPIFFE IDs |
 | | `globalOwners` | `platform.globalOwners` | | `reach`, `revert` | AX's server account |
 | | `rolloutTimeout` | | `5m` | `platform-patch`, `revert` | |
@@ -699,7 +712,7 @@ The images must be in the charter's registry before the components that use them
 tenir render --repo . --cluster lab --copies
 ```
 
-`tenir copy-images --to <registry>` copies every image the release runs, Tenir's own included, with your Docker credentials, by digest; a second run copies nothing. Run it before the build reaches the components. [How the upstream projects behave](upstream.md#private-images-on-kind) says why, on kind, the registry must be one that workers can read without signing in.
+`tenir copy-images --to <registry>` copies every image the release runs, Tenir's own included, with your Docker credentials, by digest; a second run copies nothing. Run it before the build reaches the components. Before an upgrade, the keeper opens no move of a component until the registry holds every image the plan pins, and `tenir status` names those missing. [How the upstream projects behave](upstream.md#private-images-on-kind) says why, on kind, the registry must be one that workers can read without signing in.
 
 ## How a step is checked and undone
 
@@ -717,14 +730,30 @@ When a check fails, the keeper records the failure, opens a decision for ops wit
 | Undo | Phase | What happens |
 | --- | --- | --- |
 | `revert` | install | The component leaves `platform.yaml`, and its files go. |
-| `revert` | upgrade, every step `revert` | The whole upgrade goes back: every file under `platform/<cluster>/` returns to the commit the change began from, as it was committed there. The gate accepts this pull request by comparing it with that commit, byte for byte. AX's upgrade works this way. |
+| `revert` | upgrade, every step `revert` | The whole upgrade goes back: every file under `platform/<cluster>/` returns to the commit the change began from, as it was committed there. The gate accepts this pull request by comparing it with that commit, byte for byte. No pack of this release has such an upgrade. |
 | `revert` | upgrade, `byCurrent` step | The component returns to its entry where the move began, which the release it is at renders. |
 | `revert` | remove | The removal stops, and the component stays as it was. |
 | any other case | | The change stays at the failed step in `platform.yaml`, the cluster stays as it is, and ops decide. This covers every `restore` and `none` step. |
 
+When the change stays at the failed step and ops answer `retry`, the step runs again. With [`Force=true,Replace=true`](#what-the-renderer-writes) and `ApplyOutOfSyncOnly=true`, Argo CD runs a Job only when it creates it, so rendering the same Job again would change nothing. The keeper sets `rerun` on the change in a first pull request: the renderer then leaves the step's Jobs out of its files, after patches, and Argo CD deletes them. Once Argo CD has applied that commit, a second pull request clears `rerun` and starts the step's next try in the changelog entry: the Jobs come back byte for byte as they were, Argo CD creates them, and they run anew. Since their bytes are the same as before, no later commit runs them again. The gate judges a change of `rerun` by the step, as it judges a move to the step. A step that renders no Job skips the first pull request. Each failed try has its own decision, `<entry>-<step>-check` for the first and `<entry>-<step>-check-<n>` for try `n`.
+
 When a model is configured, the engine may also propose a local patch for the failed step, which the keeper opens as a separate pull request for ops to review and never merges.
 
-A step that claims `revert` must really be undone by a revert. A step whose undo needs a backup is `restore`, and an earlier step must take that backup, as Agent Substrate's `backup` step does before its API server moves.
+A step that claims `revert` must really be undone by a revert. A step whose undo needs a backup is `restore`, and an earlier step must take that backup, as Agent Substrate's `backup` step does before its API server moves, and AX's `backup-database` step before its database and its server move.
+
+### Backing up a database
+
+The Agent Substrate and AX packs back their PostgreSQL up the same way: a step with the action `backup-database`, which renders `upgrade-backup.yaml`, and whose check is that its Job has completed. The step and every step after it are undone by `restore`. The Job's first container runs `pg_dump --format=custom` in the database's pod, through `kubectl exec` and PostgreSQL's local socket, which needs no password. Its second copies the dump, with `kubectl cp`, onto a volume of its own. That volume is marked `Prune=false` and `IgnoreExtraneous`, so it stays after the upgrade, when the record no longer renders it, and Argo CD does not count it out of sync. Ops delete it. The Job's account may only read the database's pod and run a command in it. The Job is not tried again (`backoffLimit: 0`): a dump must hold the database as it was before the move.
+
+| | Agent Substrate | AX |
+| --- | --- | --- |
+| Step | `backup`, after `worker-pools` and before `api-server` | `backup-database`, after `pause` and before `database` and `server` |
+| Job | `agent-substrate-upgrade-backup` in `ate-system` | `ax-upgrade-backup` in AX's `namespace` |
+| Database | user `postgres`, database `atepg`, in the pod `postgres-0` | user `ax`, AX's superuser, database `ax`, in the pod `ax-postgres-0` |
+| Volume | `agent-substrate-backup`, 1Gi, from the default StorageClass | `ax-backup`, as large as `databaseSize`, from `storageClass` |
+| Dump | `/backup/atepg-before-<version>.dump` | `/backup/ax-before-<commit>.dump` |
+
+Both run the image `kubectl`, which each pack lists under `images` with the same pin. AX's volume is as large as its database's, since the dump is first written on the database's own volume.
 
 ## How a pack change is proven
 

@@ -27,6 +27,7 @@ pub mod engine_jobs;
 pub mod evidence;
 pub mod execute;
 pub mod expiry;
+pub mod images;
 mod leftover;
 pub mod look;
 pub mod r#loop;
@@ -225,6 +226,11 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub engine: Arc<dyn tenir_engine::Engine>,
     /// Where the keeper finds newer releases of Tenir, when it moves itself.
     pub releases: Option<Arc<dyn self_update::Releases>>,
+    /// Where the keeper looks for the plan's images in the charter's
+    /// registry before it opens a change of a component. `tenir keeper`
+    /// always sets it; without it, as in tests that do not look, nothing is
+    /// looked for.
+    pub images: Option<Arc<dyn images::Images>>,
     /// For each of Tenir's pull requests, the head and the approvals at
     /// which the keeper last asked the gate to judge it again.
     asked: Mutex<BTreeMap<u64, (Revision, Vec<String>)>>,
@@ -333,6 +339,7 @@ impl<H, S> Keeper<H, S> {
             notifier: None,
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
+            images: None,
             asked: Mutex::new(BTreeMap::new()),
             build_checks: Mutex::new(BTreeMap::new()),
             open_read: Mutex::new(None),
@@ -384,6 +391,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             notifier: self.notifier,
             engine: self.engine,
             releases: self.releases,
+            images: self.images,
             asked: self.asked,
             build_checks: self.build_checks,
             open_read: Mutex::new(None),
@@ -414,6 +422,13 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
 
     pub fn with_releases(mut self, releases: Arc<dyn self_update::Releases>) -> Self {
         self.releases = Some(releases);
+        self
+    }
+
+    /// The same keeper, looking for the plan's images in the charter's
+    /// registry before it opens a change of a component.
+    pub fn with_images(mut self, images: Arc<dyn images::Images>) -> Self {
+        self.images = Some(images);
         self
     }
 
@@ -1917,6 +1932,21 @@ where
             .filter(|c| c.change.branch.starts_with(&self.branch_prefix))
             .cloned()
             .collect();
+        let placements: Vec<state::Placement> = record
+            .workloads
+            .iter()
+            .filter_map(|(workload, dir)| {
+                let branch = materialise::branch(&self.branch_prefix, workload, &dir.workload);
+                changes
+                    .iter()
+                    .find(|c| c.change.branch == branch)
+                    .map(|c| state::Placement {
+                        workload: workload.clone(),
+                        change: c.change.number,
+                        closed: false,
+                    })
+            })
+            .collect();
         let mut open = Vec::new();
         for status in changes {
             let Some(workload) = status
@@ -2004,6 +2034,8 @@ where
             }
         }
         let matters = self.matters(record, &runs, &waiting).await;
+        let mut workloads = state::workload_views(record, &self.cluster, &open, &runs);
+        state::name_placements(&mut workloads, record, &self.cluster, &placements);
         let views = state::Views {
             matters,
             slack: record
@@ -2014,7 +2046,7 @@ where
                 .charters
                 .get(&self.cluster)
                 .and_then(|c| c.console.clone()),
-            workloads: state::workload_views(record, &self.cluster, &open, &runs),
+            workloads,
             components: state::component_views(record, &self.cluster),
             moves: moves.into_iter().map(|(_, _, line)| line).collect(),
             decisions: decisions::list(record, &self.cluster, &waiting),
@@ -2276,6 +2308,7 @@ where
                     }
                     None => None,
                 };
+                self.name_closed_placements(&record);
                 // Proofs go on while an image is being wrapped or cannot be.
                 if let Some(status) = &placing
                     && !matches!(status, Status::Materialising { .. })
@@ -2345,7 +2378,11 @@ where
                 }
                 Ok(placing.unwrap_or(Status::Idle { revision: head.0 }))
             }
-            Some(planned) => self.start(&record, &platform, &planned).await,
+            Some(planned) => {
+                let copies =
+                    plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now()).copies;
+                self.start(&record, &platform, &planned, &copies).await
+            }
         }
     }
 
@@ -2515,7 +2552,10 @@ where
         if execute::declined(record, &self.cluster, &execute::stem(&planned)) {
             return Ok(None);
         }
-        self.start(record, platform, &planned).await.map(Some)
+        // The release's image is in the registry, where it was listed, and
+        // the `tenir` pack pins no other: the new keeper looks for the images
+        // of what it moves next.
+        self.start(record, platform, &planned, &[]).await.map(Some)
     }
 
     /// What the status says of a change with this stem whose decline the
@@ -2560,6 +2600,7 @@ where
                 &format!("changelog/{}/{id}.yaml", self.cluster),
                 number,
             ),
+            workload: None,
         };
         self.closed.say(line.clone());
         line
@@ -2626,6 +2667,31 @@ where
             *read = Some(open.clone());
         }
         Ok(open)
+    }
+
+    /// Names, on each workload whose placement a person closed, that pull
+    /// request: the workload waits on them, as the closed list says.
+    fn name_closed_placements(&self, record: &Snapshot) {
+        let placements: Vec<state::Placement> = self
+            .closed
+            .lines()
+            .into_iter()
+            .filter_map(|line| {
+                Some(state::Placement {
+                    workload: line.workload?,
+                    change: line.number?,
+                    closed: true,
+                })
+            })
+            .collect();
+        if placements.is_empty() {
+            return;
+        }
+        if let Ok(mut views) = self.views.lock()
+            && let Some(views) = views.as_mut()
+        {
+            state::name_placements(&mut views.workloads, record, &self.cluster, &placements);
+        }
     }
 
     fn forget_open(&self) {
@@ -2718,6 +2784,7 @@ where
         record: &Snapshot,
         platform: &Platform,
         planned: &Planned,
+        copies: &[tenir_packs::mirror::Copy],
     ) -> Result<Status, Error> {
         let Some(first) = planned.steps.first() else {
             return Ok(Status::Idle {
@@ -2730,6 +2797,9 @@ where
             return self
                 .record_declined(record, platform, planned, first, id, found)
                 .await;
+        }
+        if let Some(waiting) = self.awaiting_images(record, planned, copies).await {
+            return Ok(waiting);
         }
         if planned.phase == Phase::Install
             && let Some(pack) = self.packs.get(planned.component.pack.as_str())
@@ -2788,6 +2858,7 @@ where
             wrapped: BTreeMap::new(),
             switched: false,
             from: Some(self.host.head().await?.0),
+            rerun: false,
         };
         let first_action = self.packs.get(component.pack.as_str()).and_then(|pack| {
             execute::phase_steps(pack, planned.phase, &component.version)
@@ -2878,6 +2949,16 @@ where
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
             Branch::Open(found) if self.rebuilds(&found) => {}
             Branch::Open(_) | Branch::Closed(_) => return Ok(None),
+        }
+        // The end goes alone while the next change waits for its images,
+        // and the next tick says which.
+        let copies = plan::plan(&after, &self.cluster, &self.packs, &self.inputs_now()).copies;
+        if self
+            .awaiting_images(&after, &planned, &copies)
+            .await
+            .is_some()
+        {
+            return Ok(None);
         }
         if planned.phase == Phase::Install
             && let Some(pack) = self.packs.get(planned.component.pack.as_str())
@@ -3019,19 +3100,32 @@ where
         format!("{}{entry}-{step}", self.branch_prefix)
     }
 
+    /// The branch of try `n` of a change's step: the step's own for the
+    /// first, and for a later one, the pull request that brings its Jobs
+    /// back.
+    fn try_branch(&self, entry: &Id, step: &str, n: usize) -> String {
+        if n > 1 {
+            format!("{}-try-{n}", self.step_branch(entry, step))
+        } else {
+            self.step_branch(entry, step)
+        }
+    }
+
     /// What the step under way is late from, once its objects' time is up.
-    /// The time runs from the merge of the step's pull request, when its
-    /// change reached main, so a step that waited for ops' approval has all
-    /// of it once merged; without a merge the host knows of, from the step's
-    /// start. `None` while time is left, or when the changelog has no such
-    /// step. The merge comes after the start, so the host is asked only once
-    /// the start is that long ago.
+    /// The time runs from the merge of the pull request of the step's try,
+    /// when its change reached main, so a step that waited for ops' approval
+    /// has all of it once merged; without a merge the host knows of, from
+    /// the try's start. `None` while time is left, or when the changelog has
+    /// no such step. The merge comes after the start, so the host is asked
+    /// only once the start is that long ago.
     async fn late(&self, record: &Snapshot, change: &InChange) -> Result<Option<Since>, Error> {
-        let Some(started) = record
+        let Some((started, tries)) = record
             .changelog
             .get(&(self.cluster.clone(), change.entry.clone()))
-            .and_then(|e| e.steps.iter().rev().find(|s| s.id == change.step))
-            .map(|s| s.started_at)
+            .and_then(|e| {
+                let latest = e.steps.iter().rev().find(|s| s.id == change.step)?;
+                Some((latest.started_at, execute::tries(e, change.step.as_str())))
+            })
         else {
             return Ok(None);
         };
@@ -3039,7 +3133,7 @@ where
         if !past(started, self.apply_within, checked) {
             return Ok(None);
         }
-        let branch = self.step_branch(&change.entry, change.step.as_str());
+        let branch = self.try_branch(&change.entry, change.step.as_str(), tries);
         let since = match branch::branch(&self.host, &branch).await? {
             Branch::Merged(ChangeStatus {
                 change: pull,
@@ -3080,6 +3174,148 @@ where
         Ok(said)
     }
 
+    /// Runs the step under way again once ops answered `retry` to the
+    /// failure of its last try. A Job whose manifest stays the same never
+    /// runs again, so a first pull request sets `rerun`, which takes the
+    /// step's Jobs out of the tree. Once the GitOps engine has applied it,
+    /// which deletes them, a second clears it, which brings them back as they
+    /// were, and starts the step's next try. A step without a Job goes to the
+    /// second at once. The gate judges both as the step itself. `None` when
+    /// the step does not run again.
+    async fn run_again(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        platform: &Platform,
+        component: &Component,
+        change: &InChange,
+        tries: usize,
+    ) -> Result<Option<Status>, Error> {
+        let Some(mut entry) = record
+            .changelog
+            .get(&(self.cluster.clone(), change.entry.clone()))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let id = &change.entry;
+        let step = change.step.as_str();
+        if !change.rerun {
+            let failed = entry
+                .steps
+                .iter()
+                .rev()
+                .find(|s| s.id.as_str() == step)
+                .is_some_and(|s| s.result == Some(StepResult::Failed));
+            let asked = execute::failed_decision_id(id, step, tries);
+            let retried = record.decisions.iter().any(|(d, decision)| {
+                d.as_str() == asked
+                    && decision
+                        .answer
+                        .as_ref()
+                        .is_some_and(|a| a.option.as_str() == "retry")
+            });
+            if !(failed && retried) {
+                return Ok(None);
+            }
+        }
+        let pack = self.packs.get(component.pack.as_str()).ok_or_else(|| {
+            Error::Change(format!("this release carries no {} pack", component.pack))
+        })?;
+        let Some(pack_step) = execute::phase_steps(pack, change.phase, &component.version)
+            .into_iter()
+            .find(|s| s.id.as_str() == step)
+        else {
+            return Err(Error::Change(format!(
+                "{step} is not one of the pack's steps"
+            )));
+        };
+        let mut next = platform.clone();
+        let Some(slot) = next
+            .components
+            .iter_mut()
+            .find(|c| c.name == component.name)
+            .and_then(|c| c.change.as_mut())
+        else {
+            return Ok(None);
+        };
+        let jobs = execute::step_jobs(record, &self.cluster, &component.name, pack_step);
+        if !change.rerun && !jobs.is_empty() {
+            slot.rerun = true;
+            let title = format!(
+                "{}: the {step} step again, its Jobs deleted first",
+                entry.summary
+            );
+            let body = format!(
+                "Ops answered retry to the failed {step} step. A Job whose manifest stays the same never runs again, so this pull request takes the step's Jobs out of the tree, and Argo CD deletes them: {}. Once Argo CD has applied it, the next pull request brings them back as they were, and they run anew.",
+                jobs.join(", ")
+            );
+            return self
+                .open(
+                    record,
+                    Transition {
+                        platform: next,
+                        entry: (id.clone(), entry),
+                        closes: None,
+                        decision: None,
+                        branch: format!("{}{id}-{step}-rerun-{}", self.branch_prefix, tries + 1),
+                        title,
+                        body,
+                    },
+                )
+                .await
+                .map(Some);
+        }
+        let body = if change.rerun {
+            // The Jobs come back only once the engine has deleted them:
+            // brought back before, they would stay as they ended.
+            let applied = self
+                .gitops
+                .applied(&self.app, &head.0)
+                .await
+                .map_err(|e| Error::Engine(e.to_string()))?;
+            if !applied.synced {
+                return Ok(Some(Status::Applying {
+                    revision: head.0.clone(),
+                    why: format!(
+                        "the {step} step runs again once the GitOps engine has deleted its Jobs: {}",
+                        applied.message.unwrap_or_else(|| "not applied yet".into())
+                    ),
+                }));
+            }
+            format!(
+                "Argo CD has deleted the {step} step's Jobs. This pull request brings them back as they were, so that they run anew, and the step's checks run again."
+            )
+        } else {
+            format!("Ops answered retry to the failed {step} step: its checks run again.")
+        };
+        slot.rerun = false;
+        let n = tries + 1;
+        entry.steps.push(changelog::started(
+            &PlannedStep {
+                id: step.to_owned(),
+                class: pack_step.class,
+                undo: pack_step.undo,
+            },
+            now(),
+        ));
+        let title = format!("{}: the {step} step, try {n}", entry.summary);
+        self.open(
+            record,
+            Transition {
+                platform: next,
+                entry: (id.clone(), entry),
+                closes: None,
+                decision: None,
+                branch: self.try_branch(id, step, n),
+                title,
+                body,
+            },
+        )
+        .await
+        .map(Some)
+    }
+
     async fn continue_change(
         &self,
         record: &Snapshot,
@@ -3088,11 +3324,18 @@ where
         component: &Component,
     ) -> Result<Status, Error> {
         let change = component.change.clone().expect("a change under way");
+        let tries = record
+            .changelog
+            .get(&(self.cluster.clone(), change.entry.clone()))
+            .map_or(1, |e| execute::tries(e, change.step.as_str()));
         // A step that failed waits for its change to reach ops, before
         // anything else of the change moves.
         let undo = format!(
-            "{}{}-undo-{}",
-            self.branch_prefix, change.entry, change.step
+            "{}{}-undo-{}{}",
+            self.branch_prefix,
+            change.entry,
+            change.step,
+            execute::try_suffix(tries)
         );
         match self.closed.branch(&self.host, &undo).await? {
             Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
@@ -3108,6 +3351,12 @@ where
             Branch::Open(found) => return Ok(self.waiting(found).await),
             Branch::Closed(found) => return Ok(Status::declined(found.title, found.change.number)),
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+        }
+        if let Some(status) = self
+            .run_again(record, head, platform, component, &change, tries)
+            .await?
+        {
+            return Ok(status);
         }
         let applied = self
             .gitops
@@ -3349,22 +3598,30 @@ where
             &head.0,
             at,
         );
+        let jobs = execute::step_jobs(record, &self.cluster, &component.name, step);
         let decision = execute::failed_decision(
             &self.cluster,
             component,
             change.phase,
             step.id.as_str(),
+            &jobs,
             &evidence,
             at,
         );
-        let decision_id =
-            Id::new(format!("{id}-{}-check", step.id)).map_err(|e| Error::Change(e.to_string()))?;
+        let decision_id = Id::new(execute::failed_decision_id(id, step.id.as_str(), tries))
+            .map_err(|e| Error::Change(e.to_string()))?;
+        let undo_branch = format!(
+            "{prefix}{id}-undo-{}{}",
+            step.id,
+            execute::try_suffix(tries)
+        );
         // A step that a revert undoes goes back: an install takes the
         // component out, and a removal leaves it as it was. An upgrade that a
-        // revert undoes throughout, as AX's, goes back whole: the change
-        // clears, so the component renders at its old version, with its old
-        // images and its schedules running. Other upgrades' steps undo by
-        // restoring, which this release cannot render.
+        // revert undoes throughout goes back whole: the change clears, so the
+        // component renders at its old version, with its old images and its
+        // schedules running. Other upgrades' steps, AX's and Agent
+        // Substrate's from their backup on, undo by restoring, which this
+        // release cannot render.
         if step.undo == tenir_record::UndoKind::Revert {
             let whole = steps
                 .iter()
@@ -3401,7 +3658,7 @@ where
                             entry: (id.clone(), entry),
                             closes: None,
                             decision: Some((decision_id, decision)),
-                            branch: format!("{prefix}{id}-undo-{}", step.id),
+                            branch: undo_branch.clone(),
                             title,
                             body: format!(
                                 "The {} step failed its checks: {evidence}. The whole upgrade is reverted: the cluster's tree goes back to {from}, as it was committed there.",
@@ -3443,7 +3700,7 @@ where
                 entry: (id.clone(), entry),
                 closes: None,
                 decision: Some((decision_id, decision)),
-                branch: format!("{prefix}{id}-undo-{}", step.id),
+                branch: undo_branch,
                 title,
                 body: format!("The {} step failed its checks: {evidence}", step.id),
             },

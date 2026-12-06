@@ -107,6 +107,10 @@ pub struct Choices {
     /// the step `preflight` read the cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_credential_provider: Option<tenir_record::charter::ImageCredentialProvider>,
+    /// The volume of Agent Substrate's database, for the record's charter,
+    /// once the step `preflight` judged the cluster with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_volume: Option<tenir_record::charter::DatabaseVolume>,
     /// The repository Tenir's own image came from, once the step `gate` or
     /// `images` used it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

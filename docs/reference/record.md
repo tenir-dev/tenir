@@ -12,6 +12,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `cluster` | `Name` | yes | The cluster this charter governs. It names the file: `charter/<cluster>.yaml`. |
 | `console` | `Console` | no | Tenir's console, in this cluster. Without it, no console runs. |
 | `credentials` | object | no | What each credential named under `reach` is, by name. |
+| `databaseVolume` | `DatabaseVolume` | no | The volume of Agent Substrate's database, which its installer makes once, on a new install. Without it, 500Gi from the cluster's default StorageClass. |
 | `imageCredentialProvider` | `ImageCredentialProvider` | no | The nodes' image credential provider, for a registry that asks the nodes to sign in. Without it, Agent Substrate pulls sandbox images anonymously. |
 | `kind` | `CharterKind` | yes |  |
 | `mayRun` | list of `MayRun` | yes | The kinds of workload that may run on the cluster. |
@@ -78,6 +79,15 @@ A credential: a Secret of its name in each team's runs namespace, `tenir-runs-<t
 | `host` | `Host` | yes | The host whose requests get it, named without a wildcard. |
 | `key` | string | no | The Secret's key that holds the value. |
 | `prefix` | string | no | What goes before the value, such as `Bearer` and a space for `Authorization`. |
+
+### `DatabaseVolume`
+
+The volume of Agent Substrate's bundled PostgreSQL. The installer makes it on a new install, and an installed platform keeps it as it was made.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `size` | `Quantity` | no | Its size, at least 1Gi. Without it, upstream's 500Gi. |
+| `storageClass` | `StorageClassName` | no | The StorageClass it is made from. Without it, the cluster's default. |
 
 ### `Date`
 
@@ -214,6 +224,12 @@ Where Agent Substrate keeps sandbox snapshots: a bucket in any S3-compatible obj
 | `bucket` | `BucketName` | yes | The bucket, which must exist. |
 | `endpoint` | `StorageEndpoint` | yes | Where the object store answers, such as `https://fsn1.your-objectstorage.com`. |
 | `region` | `StorageRegion` | no | The store's region. Without it, `us-east-1`, which stores with no regions of their own accept. |
+
+### `StorageClassName`
+
+The name of a Kubernetes StorageClass.
+
+One of: string.
 
 ### `StorageEndpoint`
 
@@ -470,7 +486,7 @@ One of: string.
 | `outcome` | `Outcome` | no |  |
 | `reason` | string | yes | Why Tenir made the change, in the terms of the workloads it serves. |
 | `rule` | `Rule` | yes | The charter rule that allowed the change. |
-| `steps` | list of `Step` | no |  |
+| `steps` | list of `Step` | no | The change's steps in the order they started. A step appears again only as its next try, once its last try failed. |
 | `summary` | string | yes |  |
 | `undo` | `UndoKind` | yes |  |
 | `version` | `Version` | yes |  |
@@ -655,6 +671,7 @@ One of: string.
 | `from` | string | no | The record's revision when the change began. An undo that reverts the whole change brings the cluster's tree back to it, as it was committed there, since a release renders only its own versions. |
 | `paused` | boolean | no | While true, the workloads' schedules are paused: the step that pauses runs sets it, and the change's end or its undo clears it. |
 | `phase` | `Phase` | yes |  |
+| `rerun` | boolean | no | While true, the step under way runs again: the tree leaves out the step's Jobs, so that the GitOps engine deletes the ones that ran, and the commit that clears it brings them back to run anew. A Job whose manifest stays the same never runs again. Ops' answer `retry` to a failed step sets it. |
 | `step` | `Name` | yes | The step of the change that is under way: the steps before it are done. |
 | `switched` | boolean | no | Whether the workloads' templates run the wrapped images: from the step that switches them, until the change ends and they become the placements' own, or its undo drops them. |
 | `target` | string | no | The version an upgrade moves the component to. An install or a removal has none. |

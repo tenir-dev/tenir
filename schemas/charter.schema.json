@@ -49,6 +49,17 @@
         }
       }
     },
+    "databaseVolume": {
+      "description": "The volume of Agent Substrate's database, which its installer makes\nonce, on a new install. Without it, 500Gi from the cluster's default\nStorageClass.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DatabaseVolume"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "imageCredentialProvider": {
       "description": "The nodes' image credential provider, for a registry that asks the\nnodes to sign in. Without it, Agent Substrate pulls sandbox images\nanonymously.",
       "anyOf": [
@@ -272,6 +283,35 @@
       "required": [
         "host"
       ]
+    },
+    "DatabaseVolume": {
+      "description": "The volume of Agent Substrate's bundled PostgreSQL. The installer makes\nit on a new install, and an installed platform keeps it as it was made.",
+      "type": "object",
+      "properties": {
+        "size": {
+          "description": "Its size, at least 1Gi. Without it, upstream's 500Gi.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Quantity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "storageClass": {
+          "description": "The StorageClass it is made from. Without it, the cluster's default.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StorageClassName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "Date": {
       "description": "A date written as YYYY-MM-DD.",
@@ -567,6 +607,11 @@
         "endpoint",
         "bucket"
       ]
+    },
+    "StorageClassName": {
+      "description": "The name of a Kubernetes StorageClass.",
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$"
     },
     "StorageEndpoint": {
       "description": "Where an S3-compatible object store answers: `https://` or `http://`, a host and an optional port.",

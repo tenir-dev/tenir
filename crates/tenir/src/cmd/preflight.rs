@@ -23,6 +23,7 @@ use tenir_packs::requirements::{
     BucketAccess, Capacity, HeldBack, Node, RegistryAccess, ServerVersion, StorageClass,
 };
 use tenir_packs::{Finding, Index, Observations, Status, evaluate, mirror};
+use tenir_record::charter::DatabaseVolume;
 use tenir_record::values::RegistryPath;
 
 use super::bucket::{Bucket, BucketProbe, Cluster, pod};
@@ -82,6 +83,16 @@ pub struct Preflight {
         value_name = "REPOSITORY"
     )]
     pub image_repository: String,
+    /// The size of Agent Substrate's database volume, such as 100Gi, as the
+    /// charter's databaseVolume names it. Preflight tells it, since a
+    /// cloud's disk quota must allow it. Without it, 500Gi.
+    #[arg(long, value_name = "SIZE")]
+    pub database_volume_size: Option<String>,
+    /// The StorageClass of Agent Substrate's database volume, as the
+    /// charter's databaseVolume names it: preflight checks that the cluster
+    /// has it. Without it, the cluster's default.
+    #[arg(long, value_name = "CLASS")]
+    pub database_storage_class: Option<String>,
     /// Judge observations saved from an earlier run instead of reading the cluster.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["kubeconfig", "context", "registry", "snapshot_bucket"])]
     pub observations: Option<PathBuf>,
@@ -143,6 +154,10 @@ struct Component {
 /// Exits with 0 when nothing is not met, 1 when something is, and 2 when the
 /// cluster or the observations cannot be read.
 pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
+    let volume = super::init::database_volume(
+        args.database_volume_size.as_deref(),
+        args.database_storage_class.as_deref(),
+    )?;
     let observed = match &args.observations {
         Some(file) => {
             let text = std::fs::read_to_string(file)
@@ -157,7 +172,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
             .block_on(observe(args))?,
     };
     let index = super::packs()?;
-    let report = report(&index, observed);
+    let report = report(&index, observed, volume.as_ref());
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -295,16 +310,22 @@ pub(crate) struct Judged {
     pub not_met_reasons: Vec<String>,
 }
 
-/// The report of `tenir preflight --json` on what was observed.
-pub(crate) fn report_json(observed: Observed) -> anyhow::Result<String> {
+/// The report of `tenir preflight --json` on what was observed, for the
+/// charter's database volume.
+pub(crate) fn report_json(
+    observed: Observed,
+    volume: Option<&DatabaseVolume>,
+) -> anyhow::Result<String> {
     let index = super::packs()?;
-    Ok(serde_json::to_string_pretty(&report(&index, observed))?)
+    Ok(serde_json::to_string_pretty(&report(
+        &index, observed, volume,
+    ))?)
 }
 
-/// The judgement of what was observed.
-pub(crate) fn judge(observed: Observed) -> anyhow::Result<Judged> {
+/// The judgement of what was observed, for the charter's database volume.
+pub(crate) fn judge(observed: Observed, volume: Option<&DatabaseVolume>) -> anyhow::Result<Judged> {
     let index = super::packs()?;
-    let report = report(&index, observed);
+    let report = report(&index, observed, volume);
     Ok(Judged {
         met: report.summary.met,
         not_met: report.summary.not_met,
@@ -318,11 +339,19 @@ pub(crate) fn judge(observed: Observed) -> anyhow::Result<Judged> {
     })
 }
 
-fn report(index: &Index, observed: Observed) -> Report {
+fn report(index: &Index, observed: Observed, volume: Option<&DatabaseVolume>) -> Report {
     let observations = observations(&observed);
+    let parameters = parameters(volume);
+    let none = BTreeMap::new();
     let findings: Vec<Finding> = index
         .packs()
-        .flat_map(|pack| evaluate(pack, &observations))
+        .flat_map(|pack| {
+            evaluate(
+                pack,
+                &observations,
+                parameters.get(pack.name.as_str()).unwrap_or(&none),
+            )
+        })
         .collect();
     let mut summary = Summary::default();
     for finding in &findings {
@@ -351,6 +380,22 @@ fn report(index: &Index, observed: Observed) -> Report {
         platform: platform(&installed),
         observed,
     }
+}
+
+/// The packs' parameters that the requirements are judged with, by pack,
+/// as the keeper fills them from the charter: Agent Substrate's database
+/// volume. The packs' defaults hold for the rest.
+fn parameters(volume: Option<&DatabaseVolume>) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut substrate = BTreeMap::new();
+    if let Some(volume) = volume {
+        if let Some(size) = &volume.size {
+            substrate.insert("databaseVolumeSize".to_owned(), size.to_string());
+        }
+        if let Some(class) = &volume.storage_class {
+            substrate.insert("databaseStorageClass".to_owned(), class.to_string());
+        }
+    }
+    BTreeMap::from([("agent-substrate".to_owned(), substrate)])
 }
 
 fn observations(observed: &Observed) -> Observations {

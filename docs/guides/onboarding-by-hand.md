@@ -111,7 +111,7 @@ tenir init --cluster lab --ops avery --from-preflight ../preflight.json \
   --snapshot-endpoint https://fsn1.your-objectstorage.com --snapshot-bucket acme-snapshots --snapshot-region fsn1
 ```
 
-`tenir init` writes the charter `charter/lab.yaml`, the gate's workflow, `CODEOWNERS` and a `README.md`. From the preflight report, the charter's `mustReuse` names the registry: `mustReuse: { registry: registry.example.com/acme }`. With the snapshot flags, its `snapshotStorage` names the bucket and its region; the keys go in no file of the record. With the two flags of the nodes' image credential provider, `imageCredentialProvider` names its paths.
+`tenir init` writes the charter `charter/lab.yaml`, the gate's workflow, `CODEOWNERS` and a `README.md`. From the preflight report, the charter's `mustReuse` names the registry: `mustReuse: { registry: registry.example.com/acme }`. With the snapshot flags, its `snapshotStorage` names the bucket and its region; the keys go in no file of the record. With the two flags of the nodes' image credential provider, `imageCredentialProvider` names its paths. With `--database-volume-size` or `--database-storage-class`, `databaseVolume` names the volume of Agent Substrate's database, which its installer makes on the platform's first build: a cloud's disk quota must allow its size, 500Gi by default.
 
 The charter says what may run on the cluster, each team's share, and what Tenir may do alone, must ask about, or must never do. Read it, then give it a team and the team a share. Edit `charter/lab.yaml` so that `people` and `allocations` read:
 
@@ -141,7 +141,7 @@ cd ..
 
 > `tenir onboard`'s step `images` makes the same copy.
 
-Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. `tenir copy-images` copies every image this release runs into your registry: Tenir's own image, then each image the packs pin, each under its digest. It reads the credentials of `--registry-config`, as a file alone, for each registry, and when a registry refuses an image for want of them, it names the entry the file lacks.
+Because the charter names a registry, every image the platform runs is pulled from there, under the same digest, so a cluster pulls only from the registry its owners chose. `tenir copy-images` copies every image this release runs into your registry: each image the packs pin, then Tenir's own image, each under its digest. It reads the credentials of `--registry-config`, as a file alone, for each registry, and when a registry refuses an image for want of them, it names the entry the file lacks.
 
 Tenir's own images are on `ghcr.io/tenir-dev`, which anyone can read without signing in:
 

@@ -290,3 +290,58 @@ func TestTenirSettingsNeedBothPaths(t *testing.T) {
 		t.Errorf("one path of two was taken: %s", out)
 	}
 }
+
+// databaseClaim is the bundled PostgreSQL's volume claim, as postgres.yaml
+// holds it. ate-setup applies that file by itself, outside any overlay.
+func databaseClaim(t *testing.T, dir string) object {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "postgres", "postgres.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, _ := get(find(t, documents(t, raw), "StatefulSet", "postgres"), "spec", "volumeClaimTemplates").([]any)
+	for _, c := range claims {
+		if get(c, "metadata", "name") == "data" {
+			return c.(object)
+		}
+	}
+	t.Fatal("postgres has no volume claim data")
+	return nil
+}
+
+func TestTenirDatabaseVolumeIsUpstreamsWithoutASetting(t *testing.T) {
+	dir := manifests(t)
+	tenirManifests(t, dir, nil)
+	claim := databaseClaim(t, dir)
+	if size := get(claim, "spec", "resources", "requests", "storage"); size != "500Gi" {
+		t.Errorf("the database's volume claims %v, not upstream's 500Gi", size)
+	}
+	if class := get(claim, "spec", "storageClassName"); class != nil {
+		t.Errorf("the database's volume names the StorageClass %v", class)
+	}
+}
+
+func TestTenirDatabaseVolumeTakesTheSettingsSize(t *testing.T) {
+	dir := manifests(t)
+	tenirManifests(t, dir, map[string]string{"database-volume-size": "100Gi"})
+	claim := databaseClaim(t, dir)
+	if size := get(claim, "spec", "resources", "requests", "storage"); size != "100Gi" {
+		t.Errorf("the database's volume claims %v, not the settings' 100Gi", size)
+	}
+	if modes, _ := get(claim, "spec", "accessModes").([]any); len(modes) != 1 || modes[0] != "ReadWriteOnce" {
+		t.Errorf("the rest of the claim changed: %v", claim)
+	}
+}
+
+func TestTenirDatabaseVolumeSizeMustBeASize(t *testing.T) {
+	for _, size := range []string{"100 Gi", "100Gi\nstorageClassName: other", "a lot", "100Gi|", "100m"} {
+		dir := manifests(t)
+		folder := t.TempDir()
+		if err := os.WriteFile(filepath.Join(folder, "database-volume-size"), []byte(size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("sh", os.Getenv("TENIR_MANIFESTS"), folder, dir).CombinedOutput(); err == nil {
+			t.Errorf("the size %q was taken: %s", size, out)
+		}
+	}
+}

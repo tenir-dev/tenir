@@ -238,7 +238,7 @@ The workflow is ops' file, and Tenir never changes it. It judges each pull reque
 
 ## For Tenir's own end-to-end tests
 
-Tenir's GitHub host has a contract test that runs against real GitHub: it opens a pull request on a throwaway record repository set up as above, reads it, comments on it, checks that it cannot merge before the gate has passed, and leaves it for you to close. It is ignored unless asked for, and reads these variables:
+Tenir's GitHub host has a contract test that runs against real GitHub: it opens a pull request on a throwaway record repository set up as above, reads it, comments on it, checks that it cannot merge before the gate has passed, closes it, and deletes its branch. Each run has a branch of its own, `tenir/contract-<first 12 characters of main>-<8 random hex digits>`, so the test can run again on the same repository while its `main` stays where it is. A run deletes its branch also when a case fails, and never another `tenir/contract-` branch; a run that is killed leaves its branch, which you can delete when you like. It is ignored unless asked for, and reads these variables:
 
 | Variable | Value |
 | --- | --- |

@@ -270,11 +270,18 @@ tofu init
 tofu apply -var project=<project> -var region=<region> -var zone=<zone>
 ```
 
-### A default StorageClass the disk quota allows
+### A database disk the quota allows
 
-Agent Substrate's database claims a 500 GiB volume from the cluster's default StorageClass, a size Tenir cannot change yet ([#186](https://github.com/tenir-dev/tenir/issues/186)), and AX's claims 10 GiB. If the region's disk quota does not allow 500 GiB of that kind of disk, the volume is never made and the install fails.
+Agent Substrate's database claims a 500 GiB volume from the cluster's default StorageClass, and AX's claims 10 GiB. If the region's disk quota does not allow 500 GiB of that kind of disk, the volume is never made and the install fails. On GKE, the default class, `standard-rwo`, makes SSD disks.
 
-In the test, the region's SSD quota was 250 GB, so the test made a StorageClass of `pd-standard` disks the default, and took the default mark off GKE's own `standard-rwo`. `pd-standard` disks are slower and are not counted against the SSD quota. To use SSD disks instead, ask Google for a higher quota.
+You can choose the database's volume when you onboard, with two flags of `tenir onboard`, `tenir init` and `tenir preflight`:
+
+- `--database-volume-size 100Gi` claims a smaller volume. Upstream chose 500 GiB for headroom: a full write-ahead log stops the database. On Persistent Disk, a smaller disk is also slower.
+- `--database-storage-class <class>` makes it from another StorageClass, such as one of `pd-standard` disks. `pd-standard` disks are slower and are not counted against the SSD quota.
+
+The charter keeps them in `databaseVolume: { size, storageClass }`. Agent Substrate's installer makes the volume once, on the platform's first build, so choose before then: an installed platform keeps its volume as it was made. `tenir preflight` judges the size you give, and checks that the cluster has the class you name.
+
+The test ran before these flags. Its region's SSD quota was 250 GB, so it made a StorageClass of `pd-standard` disks the default for the whole cluster, and took the default mark off GKE's own `standard-rwo`. This still works, and it changes the disks of AX's database too. To use SSD disks of 500 GiB instead, ask Google for a higher quota.
 
 ```bash
 kubectl apply -f - <<'YAML'
@@ -297,7 +304,13 @@ kubectl annotate --overwrite storageclass standard-rwo storageclass.kubernetes.i
 Run these with `kubectl`, once you have the kubeconfig of step 3 (`export KUBECONFIG=$PWD/kubeconfig`). `tenir preflight` then names the class, the size and the quota:
 
 ```text
-met      agent-substrate/default-storage-class: tenir-default is the default StorageClass. A volume of 500Gi will be claimed from tenir-default (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, make a StorageClass of a cheaper kind the default, or ask for a higher quota.
+met      agent-substrate/default-storage-class: tenir-default is the default StorageClass. A volume of 500Gi will be claimed from tenir-default (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume, make a StorageClass of a cheaper kind the default, or ask for a higher quota.
+```
+
+With `--database-volume-size 100Gi --database-storage-class standard-rwo` instead, it says:
+
+```text
+met      agent-substrate/default-storage-class: A volume of 100Gi will be claimed from standard-rwo (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 100Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume, name a StorageClass of a cheaper kind, or ask for a higher quota.
 ```
 
 ## 2. Choose a bucket for snapshots
@@ -374,6 +387,7 @@ tenir onboard \
 ```
 
 - The two `--image-credential-provider-*` paths are where a GKE node keeps its image sign-in settings and the program that signs in. Without them, `atelet` pulls the tasks' images without signing in, which a private repository refuses.
+- To give Agent Substrate's database a smaller disk, or one of another StorageClass, add `--database-volume-size` or `--database-storage-class`, as [a database disk the quota allows](#a-database-disk-the-quota-allows) says. The test did not.
 - Tenir copies its own images from `ghcr.io/tenir-dev` into the Artifact Registry repository itself, with no sign-in. On a machine that cannot reach `ghcr.io`, add `--images-from <folder>`, a folder that holds the images as files, as [Releasing](../contributing/releasing.md#tenirs-images-as-files) says. The tested runs read them from such a folder.
 - [The reference](../reference/cli.md#tenir-onboard) has every flag.
 
@@ -425,7 +439,7 @@ tenir copy-images --to <region>-docker.pkg.dev/<project>/<repository> \
   --registry-config registry-push.json --from-layouts tenir-images
 ```
 
-Nothing else checks that the images are there ([#182](https://github.com/tenir-dev/tenir/issues/182)). `tenir copy-images` copies Tenir's own image first, and the keeper finds the new release by that image's tag. So the keeper may open its first pull request while the copy goes on. **Approve nothing until the copy has ended.** In the test it ended like this, after 131 seconds:
+`tenir copy-images` copies Tenir's own image last, and the keeper finds the new release by that image's tag, so it opens nothing before the other images are in. The keeper also moves a component only once your registry holds every image its plan pins; until then, `tenir status` names the missing images. In the test the copy ended like this, after 131 seconds:
 
 ```text
 21 images: 11 copied, 10 there already, 0 failed.
@@ -464,7 +478,7 @@ Workloads
 
 0.7.900 was a test build of Tenir, never released. While the runs are paused, from the `pause` step to the end, `tenir run` is refused with `409 Conflict`. This is by design. In the test, a run asked for 40 seconds after the end ran.
 
-If a step fails, answering `retry` does not run its failed Job again ([#181](https://github.com/tenir-dev/tenir/issues/181)). Delete the Job first, as [known limits](upgrading.md#known-limits) says.
+If a step fails, answering `retry` runs the step again: Tenir deletes its Jobs, then brings them back, so that they run anew, as [undo](upgrading.md#undo) says.
 
 ## 6. What is not proven on GKE
 
@@ -489,7 +503,7 @@ Removed from tenir, through the context <context>: Application argocd/tenir-syst
 
 It removes Tenir only, not the platform. These stay:
 
-- the platform's namespaces: `argocd`, `ate-system`, `ax-system`, `podcertificate-controller-system`, `tenir-install`, `tenir-workers` and `tenir-runs-<team>`, with their volumes, the 500 GiB disk among them;
+- the platform's namespaces: `argocd`, `ate-system`, `ax-system`, `podcertificate-controller-system`, `tenir-install`, `tenir-workers` and `tenir-runs-<team>`, with their volumes, the database's disk among them;
 - the images in your registry, and the bucket;
 - the record repository and the two apps on GitHub.
 

@@ -7,7 +7,8 @@
 //! its change again on main's head. What ops approved before is not what
 //! is open now, so the change waits for them again, and merges once they
 //! approve it. When main moves so that the record no longer leads to the
-//! change, the keeper closes it, says why, and goes on.
+//! change, the keeper closes it, says why, and goes on. A placement that a
+//! person closes instead holds its workload until they reopen it.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -370,6 +371,110 @@ async fn a_step_the_record_no_longer_leads_to_is_closed_and_the_keeper_goes_on()
     assert!(
         !declined(&keeper.host, &bare).await,
         "nobody declined the removal"
+    );
+}
+
+/// A person closes the placement of an accepted workload without a merge.
+/// The keeper does not place it: it has nothing else to do, and the closed
+/// list and the workload's state both name the pull request, which waits on
+/// that person. Once they reopen it, the workload's state names it as open.
+#[tokio::test]
+async fn a_placement_a_person_closed_is_what_its_workload_waits_on() {
+    let dir = TempDir::new().unwrap();
+    let mut files = retired();
+    // nosy with a scenario, so that it is unmet until it is placed and
+    // proven, not a draft.
+    let mut accepted = nosy()[NOSY].clone().unwrap();
+    accepted.extend_from_slice(b"pass: 1 of 1\n");
+    files.insert(NOSY.to_owned(), Some(accepted));
+    files.insert(
+        "workloads/growth/nosy/scenarios/says-hello/scenario.yaml".to_owned(),
+        Some(
+            b"kind: Scenario\nversion: v1alpha1\ngoal: Say hello\ncheck: { exitCode: 0 }\n"
+                .to_vec(),
+        ),
+    );
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        identity("tenir[bot]"),
+        gate(),
+    )
+    .unwrap();
+    let bare = host.repository().to_owned();
+    let keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        GitDir(bare),
+        Index::builtin().unwrap(),
+    )
+    .with_trials(Arc::new(Wraps));
+    let nosy = tenir_record::values::WorkloadRef::parse("growth/nosy").unwrap();
+    let why = |keeper: &Keeper<_, _, _, _>| {
+        keeper
+            .last_views()
+            .and_then(|v| {
+                v.workloads
+                    .into_iter()
+                    .find(|w| w.workload == "growth/nosy")
+            })
+            .map(|w| (w.state, w.because))
+    };
+
+    let mut seen = Vec::new();
+    let change = loop {
+        let status = keeper.tick().await;
+        if let Status::Opened { change, title } = &status
+            && title == "Place growth/nosy on lab"
+        {
+            break *change;
+        }
+        seen.push(status);
+        assert!(seen.len() < 4, "the keeper places nothing: {seen:#?}");
+    };
+    let reference = ChangeRef {
+        number: change,
+        branch: String::new(),
+    };
+    keeper.last_views();
+
+    keeper.host.close(&reference).unwrap();
+    let status = keeper.tick().await;
+    assert!(matches!(status, Status::Idle { .. }), "{status:?}");
+    let closed = keeper.closed.lines();
+    assert_eq!(closed.len(), 1, "{closed:#?}");
+    assert_eq!(
+        (
+            closed[0].number,
+            closed[0].title.as_str(),
+            closed[0].workload.as_ref()
+        ),
+        (Some(change), "Place growth/nosy on lab", Some(&nosy))
+    );
+    assert_eq!(
+        why(&keeper),
+        Some((
+            tenir_keeper::state::WorkloadState::Unmet,
+            format!(
+                "accepted: #{change}, its placement on lab, was closed without a merge; to let Tenir go on, reopen it"
+            )
+        ))
+    );
+
+    keeper.host.reopen(&reference).unwrap();
+    let status = keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Waiting { change: c, .. } | Status::Merged { change: c, .. } if *c == change),
+        "{status:?}"
+    );
+    assert!(keeper.closed.lines().is_empty());
+    assert_eq!(
+        why(&keeper),
+        Some((
+            tenir_keeper::state::WorkloadState::Unmet,
+            format!("accepted: Tenir is placing it on lab in #{change}")
+        ))
     );
 }
 

@@ -6,7 +6,7 @@ This guide explains how Tenir moves itself, and the components it keeps, to newe
 
 - A Tenir release carries one set of pins: the version of every component it can install, and the digest of every image. The packs that hold them are built into the `tenir` binary and the keeper's image.
 - To get newer components, a cluster moves to a newer Tenir release. The keeper finds the new release, moves itself to it, and the new keeper then moves each component to the version it pins.
-- Before that, ops copy the new release's images into the cluster's registry with `tenir copy-images`. Nothing else checks that they are there.
+- Before that, ops copy the new release's images into the cluster's registry with `tenir copy-images`. The keeper starts no move of a component until the registry holds every image its plan pins.
 - Every move is a series of pull requests to the record, one per step. Each step is applied by Argo CD, checked, and recorded with its evidence in the changelog before the next one opens. A step that fails its checks is undone where its pack says a revert undoes it, and goes to ops as a decision.
 - With the charter that `tenir init` writes, ops approve every upgrade step.
 - `tenir pin` keeps a component where it is. `tenir hold` stops every change Tenir makes.
@@ -27,7 +27,7 @@ The keeper knows only the pins of the release it runs, and moves a component onl
 
 ## Before an upgrade: copy the images
 
-The cluster pulls every image from your registry, by digest. The keeper copies no image, and nothing checks that the new release's images are in the registry before the upgrade starts ([#182](https://github.com/tenir-dev/tenir/issues/182)). So copy them first, with the new release's `tenir`:
+The cluster pulls every image from your registry, by digest. The keeper copies no image, so copy them first, with the new release's `tenir`:
 
 ```bash
 tenir copy-images --to <registry> --registry-config <push file>
@@ -35,13 +35,17 @@ tenir copy-images --to <registry> --registry-config <push file>
 
 It reads Tenir's own images from `ghcr.io/tenir-dev` with no sign-in. On a machine that cannot reach `ghcr.io`, add `--from-layouts` with the images as files, as [the reference](../reference/cli.md#tenir-copy-images) says.
 
-`tenir copy-images` copies Tenir's own image first and tags it with the release's version. When the keeper's image comes from your registry, as `tenir onboard` sets it up, that tag is what the keeper looks for. So the keeper may open the first pull request, `Move tenir <version>: the image step`, while the other images are still being copied. **Approve nothing until `tenir copy-images` has ended.** Its last lines say how it went. On GKE, with 21 images:
+`tenir copy-images` copies the images the packs pin first, and Tenir's own image last, tagged with the release's version. When the keeper's image comes from your registry, as `tenir onboard` sets it up, that tag is what the keeper looks for. So the keeper finds the new release only once the other images are in. The last lines of `tenir copy-images` say how it went. On GKE, with 21 images:
 
 ```text
 21 images: 11 copied, 10 there already, 0 failed.
 ```
 
 It took 131 seconds there.
+
+The keeper checks too. Before the first pull request of a component's move, it looks in your registry for every image the plan pins, with the pull credentials it reads the registry with already. While one is missing, or the registry does not answer for one, the keeper opens nothing. `tenir status` then says `waiting:`, names the missing images, and gives the `tenir copy-images` command that copies them. Once they are all there, the move starts on the next tick.
+
+Tenir's own move does not wait: the keeper found the new release's image in your registry, and the `tenir` pack pins no other. If the copy failed part of the way, Tenir may still move itself; the next component's move then waits for its images. The first build is not held this way: `tenir onboard` copies the images before it installs.
 
 ## How Tenir moves itself
 
@@ -98,7 +102,7 @@ Once the step has merged, the keeper:
 3. runs the step's checks from the pack, such as a Deployment being ready or a Job having completed;
 4. writes each check's result and evidence into the changelog entry, and opens the next step.
 
-When every step has passed, a last pull request, `Move <component> <version>: done`, moves the component's version in `platform.yaml`. When the keeper starts another change in the same tick, such as the next component's move, that change's first pull request moves the version instead, and no pull request only says "done". It does not before an upgrade whose every step undoes by a revert, such as AX's. Until a step renders a file, that file stays as it was committed: an upgrade moves each file at the step that renders it.
+When every step has passed, a last pull request, `Move <component> <version>: done`, moves the component's version in `platform.yaml`. When the keeper starts another change in the same tick, such as the next component's move, that change's first pull request moves the version instead, and no pull request only says "done". It does not before an upgrade whose every step undoes by a revert, which no pack of this release has. Until a step renders a file, that file stays as it was committed: an upgrade moves each file at the step that renders it.
 
 `tenir status` shows a change under way on the component's line, with the step it is at and its changelog entry.
 
@@ -112,9 +116,9 @@ Every step names how it is undone:
 | `restore` | The previous state needs a backup that an earlier step took. |
 | `none` | The step cannot be undone, so Tenir never takes it alone: it goes to ops. |
 
-When a step fails its checks, the keeper opens a pull request titled `Move <component> <version>: the <step> step failed its checks`, with the evidence. It carries a decision for ops, `decisions/<entry>-<step>-check.yaml`, with two options: `retry`, "Try the step again", and `leave`, "Keep the component at its version for now". What else the pull request does depends on the step's undo:
+When a step fails its checks, the keeper opens a pull request titled `Move <component> <version>: the <step> step failed its checks`, with the evidence. It carries a decision for ops, `decisions/<entry>-<step>-check.yaml`, with two options: `retry`, which runs the step again, and `leave`, "Keep the component at its version for now". A later try that fails has a decision of its own, `decisions/<entry>-<step>-check-<n>.yaml` for try `n`, since a decision is answered only once. What else the pull request does depends on the step's undo:
 
-- **A `revert` step in an upgrade whose steps are all `revert`**, as AX's are: the whole upgrade goes back. The cluster's tree under `platform/<cluster>/` returns to the commit where the change began, as it was committed there, and the gate accepts it by comparing it with that commit.
+- **A `revert` step in an upgrade whose steps are all `revert`**, which no pack of this release has: the whole upgrade goes back. The cluster's tree under `platform/<cluster>/` returns to the commit where the change began, as it was committed there, and the gate accepts it by comparing it with that commit.
 - **Tenir's own `image` step**: the `tenir` component goes back to what it was where the move began.
 - **A `restore` step**: Tenir does not restore by itself. The change stays at the failed step and waits for ops.
 
@@ -124,7 +128,12 @@ Until ops answer, Tenir makes no further change to that component, and installs 
 tenir decide upgrade-ax-28c414720e32-prove-check leave
 ```
 
-For a step that runs a Job, `retry` does not run the failed Job again unless ops delete it first ([#181](https://github.com/tenir-dev/tenir/issues/181)). [Known limits](#known-limits) shows how.
+When the change stays at the failed step, as after a failed `restore` step, `retry` runs that step again. Argo CD runs a Job only when it creates it, and a Job whose manifest stays the same is never created again, so the keeper does it in two pull requests:
+
+1. `Move <component> <version>: the <step> step again, its Jobs deleted first` takes the step's Jobs out of the tree. Argo CD deletes them, the failed one included. The decision's `retry` option names these Jobs.
+2. Once Argo CD has applied that, `Move <component> <version>: the <step> step, try <n>` brings them back as they were. Argo CD creates them, they run anew, and the keeper checks the step again, with the same time to apply as the first try.
+
+The gate judges both as the step itself, so ops approve them as they approved the step. A step that runs no Job goes straight to the second, which only starts the step's next try in the changelog entry. If Argo CD does not delete the Jobs, the keeper waits and says so in `tenir status`.
 
 When the change was undone, `leave` keeps the component where it is: Tenir does not plan the move to that version again, and a later release that pins another version plans a new move. Tenir's own move is the exception: once the decision is answered, either way, the keeper tries the move again. To stop it, [pin `tenir`](#pin-a-component).
 
@@ -132,11 +141,12 @@ When the change was undone, `leave` keeps the component where it is: Tenir does 
 
 ### AX
 
-Everything AX stores for Tenir can be made again from the record, so every step of AX's upgrade is undone by a revert, and a failed step reverts the whole upgrade. The schedules stay paused from the first step until the workloads switch.
+Once no run is running, AX's database is backed up before it moves, since a new commit may migrate AX's schema or move PostgreSQL to a new major version. A revert cannot take either back, so the backup step and every step after it are undone by `restore`: a failed step stops the upgrade there and goes to ops. The schedules stay paused from the first step until the workloads switch.
 
 | Step | What happens |
 | --- | --- |
 | `pause` | The workloads' schedules are suspended, and the keeper waits until no run is running or waiting. |
+| `backup-database` | `pg_dump` of AX's database, copied onto the volume `ax-backup` in AX's namespace, `ax-system` by default. Tenir takes the backup, and does not restore from it by itself. The volume is as large as the database's, `databaseSize`, from the same StorageClass. It stays after the move, and Argo CD neither prunes it nor counts it out of sync; ops delete it. Each move adds one dump, `ax-before-<commit>.dump`, to that volume and to the database's own volume; ops delete the old ones. Check: the Job `ax-upgrade-backup` has completed. |
 | `database` | AX's PostgreSQL and the Job that makes its password move, now that no run is running. Checks: the Job has completed, and the database is ready. |
 | `server` | AX's server, its roles and its network policy move to the new commit. Checks: the server is ready, `/healthz` answers, and a canary task runs. |
 | `wrap` | The keeper wraps every placed workload's original image again, with the new commit's runner layer. |
@@ -145,9 +155,9 @@ Everything AX stores for Tenir can be made again from the record, so every step 
 | `switch` | The workloads move to their new images, and the schedules resume. |
 | `clean` | What the old commit left is removed. |
 
-The AX pack takes no backup of its database ([#183](https://github.com/tenir-dev/tenir/issues/183)). What it holds can be made again from the record, and a revert puts the old image back on the same volume. That suits a newer image of the same major version of PostgreSQL. A new major version does not read the data of the one before, so a release must not move AX's database to one until the pack has a step for it.
+The backup is what ops restore when a failed step leaves AX's database changed. A new major version of PostgreSQL does not read the data of the one before, and the `database` step does not convert it: a release that moves AX's database to one fails that step, and ops restore the dump into the new version.
 
-AX's server and its runner have to come from the same commit, so an AX upgrade cannot be tried beside the running one on the same cluster. The workloads' proof comes after the server has moved, and a failed proof rolls the whole upgrade back.
+AX's server and its runner have to come from the same commit, so an AX upgrade cannot be tried beside the running one on the same cluster. The workloads' proof comes after the server has moved, and a failed proof stops the upgrade there, with the schedules paused, until ops decide.
 
 ### Agent Substrate
 
@@ -339,20 +349,11 @@ The whole upgrade took 40 minutes, from the start of the copy to the last merge.
 
 ## Known limits
 
-- **`retry` does not run a failed Job again.** When a step fails, answering `retry` does not run its failed Job again ([#181](https://github.com/tenir-dev/tenir/issues/181)). Delete the Job first, then answer. The upgrade's Jobs are in `tenir-install`, except the backup's, which is in `ate-system`:
-
-  ```bash
-  kubectl -n tenir-install delete job agent-substrate-upgrade-<step>
-  tenir decide upgrade-agent-substrate-v1-0-1-<step>-check retry
-  ```
-
-- **Nothing checks that the images are there** ([#182](https://github.com/tenir-dev/tenir/issues/182)). Run `tenir copy-images` before the upgrade, and approve nothing until it ends. See [before an upgrade](#before-an-upgrade-copy-the-images).
-- **AX's upgrade takes no backup of AX's database** ([#183](https://github.com/tenir-dev/tenir/issues/183)). See [AX](#ax).
 - **Runs pause.** From the `pause` step until the move is done, a run that someone asks for is refused with `409 Conflict`. This is by design.
 
 ## How Tenir tests upgrades
 
-- **AX.** An end-to-end scenario builds the platform with the previous release's AX commit and keeps two sample workloads on it. The keeper then runs with this release's packs and moves AX through all eight steps, and both workloads must end kept and running on the new commit, with every step and its evidence in the changelog entry.
+- **AX.** An end-to-end scenario builds the platform with the previous release's AX commit and keeps two sample workloads on it. The keeper then runs with this release's packs and moves AX through all nine steps, and both workloads must end kept and running on the new commit, with every step and its evidence in the changelog entry.
 - **Agent Substrate.** An end-to-end scenario builds the platform with Agent Substrate `v1.0.0` and its workers, and keeps a sample workload on it. The keeper then runs with this release's packs and moves both to `v1.0.1`. Every step's Job must run, the workers and the API server must move to the new images, the API server only after the database's backup, and the workload must still run. This scenario has not run yet. The same move ran on GKE, outside the suite, as [an upgrade on GKE](#an-upgrade-on-gke) shows.
 - **Several components in one release.** The keeper's tests drive Tenir's own move, then Agent Substrate with its workers, against a local Git host with the gate, with the keeper's judging of `main`, and AX after them. On GKE, Tenir's move and then Agent Substrate's with its workers ran on a cluster. A release that also moves AX has not.
 - **Tenir itself.** Covered by the keeper's tests against a local Git host, and run once on GKE. A new release that does not start has been tried against the local Git host only.

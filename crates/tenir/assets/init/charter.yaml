@@ -47,3 +47,7 @@ notify: {}
 # The image credential provider on the nodes, when your registry asks the nodes
 # to sign in: its config file and its plugins' folder, as paths on the nodes.
 # imageCredentialProvider: { config: /etc/kubelet/credential-providers.yaml, binDir: /usr/libexec/kubelet-plugins }
+# The volume of Agent Substrate's database: its size, 500Gi without one, and
+# its StorageClass, the cluster's default without one. A cloud's disk quota
+# must allow the size. The installer makes the volume once, on a new install.
+# databaseVolume: { size: 100Gi, storageClass: standard-rwo }
