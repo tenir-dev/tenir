@@ -23,7 +23,7 @@ growth/release-notes and growth/triage need a platform, and the cluster has none
 - **agent-substrate:** Its router lets AX's server and the keeper run commands in tasks that have debug on.
 - **ax:** AX's server reads Secrets in every namespace, as upstream's manifests ask.
 - The worker pool holds 4 workers of 1250m CPU and 2304Mi memory each.
-- Measured footprint of the shared components: 1810m CPU and 2626Mi memory requested.
+- Footprint of agent-substrate: 2310m CPU and 1824Mi memory requested.
 
 ## What one approval covers
 

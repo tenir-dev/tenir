@@ -515,17 +515,19 @@ fn summary(
             size.replicas, size.cpu, size.memory
         ));
     }
-    if let Some(room) = components.iter().find_map(|c| {
-        packs.get(c.component.pack.as_str()).and_then(|p| {
+    if let Some((pack, cpu, memory)) = components.iter().find_map(|c| {
+        let name = c.component.pack.as_str();
+        packs.get(name).and_then(|p| {
             p.requires.iter().find_map(|r| match &r.check {
-                tenir_packs::Check::Room { cpu, memory } => Some((cpu.clone(), memory.clone())),
+                tenir_packs::Check::Room { cpu, memory } => {
+                    Some((name, cpu.clone(), memory.clone()))
+                }
                 _ => None,
             })
         })
     }) {
         lines.push(format!(
-            "Measured footprint of the shared components: {} CPU and {} memory requested.",
-            room.0, room.1
+            "Footprint of {pack}: {cpu} CPU and {memory} memory requested."
         ));
     }
     lines

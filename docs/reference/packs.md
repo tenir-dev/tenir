@@ -199,9 +199,9 @@ requires:
     check:
       kernel: { min: "6.7", backports: ["6.6.23"] }
   - id: room
-    source: "Tenir, docs/reference/upstream.md, Resources on one kind node"
+    source: "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it"
     check:
-      room: { cpu: 1810m, memory: 2626Mi }
+      room: { cpu: 2310m, memory: 1824Mi }
 ```
 
 The `source` is a sentence that says where upstream states the requirement: the project and version, the document and its section. It cannot be empty. When Tenir found a requirement by measuring, the source says so and names the section of [How the upstream projects behave](upstream.md) that records it.

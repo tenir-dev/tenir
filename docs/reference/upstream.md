@@ -20,7 +20,33 @@ AX's own kind setup (`make e2e-setup`) brings gVisor, Agent Substrate and AX up 
 
 AX's workers carry no CPU or memory requests in AX's own `WorkerPool`; only `atelet` (50m, 128 MiB), the two PostgreSQL servers and `ax-server` request anything. Agent Substrate's kind setup also installs an observability stack in `otel-system` (Jaeger, the OpenTelemetry collector and Prometheus), which is part of the figures above.
 
-The Agent Substrate pack's `room` requirement asks for the requests above to be free on the cluster.
+Agent Substrate's kind setup trims its PostgreSQL to fit a laptop. Tenir installs Agent Substrate without that setup on every cluster, kind included, so its install requests more, as the next section shows.
+
+## Agent Substrate's requests as Tenir installs it
+
+Tenir's installer runs `ate-setup deploy` without the kind setup on every cluster. It applies Agent Substrate v1.0.1's base manifests with Tenir's patch, the bundled PostgreSQL, the egress gateway and the pod certificate controller. The requests below are read from those manifests, not measured on a cluster.
+
+| Pod | CPU | Memory |
+| --- | --- | --- |
+| `postgres`, the database, with its `tls-reloader` | 2010m | 1056 MiB |
+| `atenet-egress`, the egress gateway | 200m | 512 MiB |
+| `atelet`, on each node: `atelet` and `objectstore-plugin`, 50m and 128 MiB each | 100m | 256 MiB |
+| The API server, the controller, the identity server, the router and the pod certificate controller | none | none |
+| Agent Substrate, on one node | 2310m | 1824 MiB |
+
+Upstream's base gives the database 2 CPUs, since it uses several cores under load; its kind setup shrinks that for a CI runner. The Agent Substrate pack's `room` requirement asks for these requests to be free on the cluster.
+
+The rest of the platform requests:
+
+| Part | CPU | Memory |
+| --- | --- | --- |
+| AX: its PostgreSQL and `ax-server` | 200m | 384 MiB |
+| Tenir: the keeper, and the agent, the console and Slack when they are on | up to 190m | up to 576 MiB |
+| Argo CD | none | none |
+| The worker pool of `tenir onboard`'s charter: three workers of 750m and 768 MiB | 2250m | 2304 MiB |
+| The platform, with Agent Substrate | about 4950m | about 5.0 GiB |
+
+Kubernetes' own pods come on top, and the pods that request nothing still use memory. That is why the [quickstart](../quickstart.md) asks for about 6 CPUs and 8 GiB free.
 
 ## The exit record
 

@@ -49,8 +49,8 @@ expression: report
     {
       "id": "room",
       "pack": "agent-substrate",
-      "reason": "10250m CPU and 5.3 GiB are free, it needs 1810m CPU and 2.6 GiB",
-      "source": "Tenir, docs/reference/upstream.md, Resources on one kind node",
+      "reason": "10250m CPU and 5.3 GiB are free, it needs 2310m CPU and 1.8 GiB",
+      "source": "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it",
       "status": "met"
     },
     {
