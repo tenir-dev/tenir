@@ -9,6 +9,13 @@ for mode in default log exit; do
   template_yaml "${AS}" "term-${mode}" "${SAMPLE}" yes 250 268435456 "[{\"name\":\"TERM_MODE\",\"value\":\"${mode}\"}]" | run kate_in create actor-template -f -
 done
 
+# The same image, started through a shell that ignores SIGTERM before it execs the
+# image's own command: ignored signals stay ignored across exec. This is a
+# template's command, not a change of the image.
+template_yaml "${AS}" term-wrapped "${SAMPLE}" yes 250 268435456 "[]" \
+  | jq '.containers[0].command = ["/bin/sh", "-c", "trap \"\" TERM; exec python3 -u /srv/server.py"]' \
+  | run kate_in create actor-template -f -
+
 worker_of() { kate get actor "$1" -a "${AS}" 2>/dev/null | awk 'NR == 2 {print $5}'; }
 active_workers() { kate get workers 2>/dev/null | grep -c WORKER_STATE_ACTIVE; }
 wait_two_workers() { wait_for 300 "two active workers" bash -c '[[ $(kubectl -n spike exec toolbox -- kate get workers 2>/dev/null | grep -c WORKER_STATE_ACTIVE) -ge 2 ]]'; }
@@ -78,6 +85,7 @@ graceful() { # <actor> <term mode>
 graceful w1 default
 graceful w2 log
 graceful w3 exit
+graceful w5 wrapped
 
 step "C6 killed without warning: the pod is deleted with no grace period"
 prepare w4 term-default

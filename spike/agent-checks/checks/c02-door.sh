@@ -39,7 +39,7 @@ for t in growth support; do kate create atespace "${t}" >/dev/null 2>&1; templat
 pre() { # <team> <agent> <caller> <session> <note>
   local name; name="$2--$(hash_of "$3" "$4")"
   kate create actor "${name}" --template=sample -a "$1" >/dev/null 2>&1
-  via "$1/${name}" "/note?name=who" -X PUT --data "$5" | tail -n 1 | tee -a "${CHECK_LOG}"
+  via "$1/${name}" "/note?name=who" -X PUT --data "$5" 2>&1 | tail -n 1 >>"${CHECK_LOG}"
   echo "${name}"
 }
 mine=$(pre growth release-helper pod:spike/toolbox s1 intended)
@@ -103,7 +103,7 @@ kubectl -n tenir-door create configmap door-config \
 for i in $(seq 1 90); do
   r1=$(as_toolbox -H 'Tenir-Session: s1' "${DOOR}/growth/second-agent/note?name=who")
   code=$(tail -n 1 <<<"${r1}" | awk '{print $1}')
-  [[ "${code}" == 200 ]] && break
+  [[ "${code}" != 404 ]] && break
   sleep 2
 done
 result "C2 the new route answered ${code} after $(secs "${t0}" "$(now_ms)")s (a ConfigMap volume reaches the pod after up to a minute): $(head -n 1 <<<"${r1}")"
