@@ -106,6 +106,8 @@ template_yaml() {
 fetch_any() {
   local ref=$1 path=$2 extra=$3 host out
   shift 3
+  # A new actor's first request outlasts the router's wait (503 "still resuming"): start it first.
+  until_200 "${ref}" /healthz >/dev/null 2>&1
   for host in "$@"; do
     out=$(MAXTIME=90 via "${ref}" "/fetch?url=https://${host}${path}&header=Authorization&value=Bearer%20placeholder&h=User-Agent:Mozilla/5.0${extra}" | head -n 1)
     log "  fetch https://${host}${path}: ${out:0:260}" >&2
