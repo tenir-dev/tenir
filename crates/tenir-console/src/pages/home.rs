@@ -298,7 +298,7 @@ pub async fn page(
             others: for_others(&others),
             teams,
             empty,
-            tenir: Some(sentence(&status.last)),
+            tenir: Some(sentence(&status.last, &status.closed)),
         },
     )
 }

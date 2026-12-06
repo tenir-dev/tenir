@@ -388,7 +388,7 @@ pub async fn page(
             shell,
             read: true,
             held: status.last["status"] == "held" || charter.is_some_and(Charter::is_held),
-            tenir: Some(sentence(&status.last)),
+            tenir: Some(sentence(&status.last, &status.closed)),
             for_ops,
             on_its_way,
             components,
