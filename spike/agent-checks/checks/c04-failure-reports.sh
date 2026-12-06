@@ -14,11 +14,16 @@ worker_of() { kate get actor "$1" -a "${AS}" 2>/dev/null | awk 'NR == 2 {print $
 # through the router every 10 seconds, each with its time since the trigger.
 observe() {
   local actor=$1 secs=$2 t0 i st w out
+  seen_crash=""
   t0=$(now_ms)
   for ((i = 0; i * 2 < secs; i++)); do
     st=$(actor_state "${AS}" "${actor}")
     w=$(worker_of "${actor}")
     log "t+$(secs "${t0}" "$(now_ms)")s ${actor}: state=${st:-?} worker=${w}"
+    if [[ "${st}" == ACTOR_STATE_CRASHED && -z "${seen_crash:-}" ]]; then
+      seen_crash=1
+      result "C4 ${actor}: first seen ACTOR_STATE_CRASHED $(secs "${t0}" "$(now_ms)") s after the trigger (polled every 2-3 s)"
+    fi
     if ((i % 5 == 2)); then
       out=$(MAXTIME=10 via "${AS}/${actor}" /healthz 2>&1 | tr '\n' ' ')
       log "t+$(secs "${t0}" "$(now_ms)")s ${actor}: request via the router: ${out:0:200}"

@@ -103,8 +103,8 @@ yq e '.bindings += [{"role":"viewer","members":["user:system:serviceaccount:spik
 run kate get access-policy --global -o yaml
 
 step "C7: what the owner puts in each atespace first"
-template_yaml "${A}" t1 "${SAMPLE}" no | run kate_in create actor-template -f -
-template_yaml "${B}" t1 "${SAMPLE}" no | run kate_in create actor-template -f -
+template_yaml "${A}" t1 "${SAMPLE}" yes | run kate_in create actor-template -f -
+template_yaml "${B}" t1 "${SAMPLE}" yes | run kate_in create actor-template -f -
 run kate create actor bx --template=t1 -a "${B}"
 printf 'rules:\n- https:\n    hostnames: [echo.spike.svc]\n' >"${OUT}/policy-basic.yaml"
 run kate_in create egress-policy bx -a "${B}" -f - <"${OUT}/policy-basic.yaml"
@@ -114,7 +114,7 @@ DB=/tmp/driver-b.token
 VW=/tmp/viewer.token
 step "C7: team-a's editor (the session driver) in its own atespace"
 mine=()
-mine+=("$(template_yaml "${A}" t2 "${SAMPLE}" no | try_in "${DA}" "a: create template" create actor-template -f -)")
+mine+=("$(template_yaml "${A}" t2 "${SAMPLE}" yes | try_in "${DA}" "a: create template" create actor-template -f -)")
 mine+=("$(try "${DA}" "a: create actor" create actor s1 --template=t1 -a "${A}")")
 mine+=("$(try "${DA}" "a: create actor, 2nd template" create actor s2 --template=t2 -a "${A}")")
 mine+=("$(try "${DA}" "a: get actor" get actor s1 -a "${A}")")
