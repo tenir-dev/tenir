@@ -12,7 +12,7 @@ mayRun:
   - { type: agent, sandbox: gvisor }
 allocations:
   growth: { cpu: "8", memory: 16Gi, atOnce: 24, sessions: 300 }
-  claims: { cpu: "2", memory: 4Gi, atOnce: 1 }
+  claims: { cpu: "4", memory: 8Gi, atOnce: 8 }
   draft: { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h }
 callers:
   growth:

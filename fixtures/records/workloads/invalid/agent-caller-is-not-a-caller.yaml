@@ -1,0 +1,7 @@
+# expect: serve.callers[0] | is not a caller
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/release-helper:1.0
+serve: { callers: [helpdesk] }

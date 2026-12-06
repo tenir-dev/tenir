@@ -9,7 +9,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `allocations` | object | no | Each team's share of the cluster, and the `draft` allocation. |
 | `authority` | map of `Authority` | yes | For every class of change, whether Tenir may make it alone, must ask the owning crew, or must never make it. |
 | `bot` | `Login` | yes | The login that Tenir's pull requests come from. |
-| `callers` | object | no | Who may be named as a caller of each team's agents. A caller outside it is a change of the class `reach`, which goes to ops. |
+| `callers` | object | no | Who may be named as a caller of each team's agents, besides the team's own tasks and agents. A caller outside it is a change of the class `reach`, which goes to ops. |
 | `cluster` | `Name` | yes | The cluster this charter governs. It names the file: `charter/<cluster>.yaml`. |
 | `console` | `Console` | no | Tenir's console, in this cluster. Without it, no console runs. |
 | `credentials` | object | no | What each credential named under `reach` is, by name. |
@@ -49,7 +49,7 @@ One of: string.
 
 ### `Callers`
 
-Who may be named as a caller of one team's agents.
+Who may be named as a caller of one team's agents, besides the team's own tasks and agents, which need no entry.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -271,7 +271,7 @@ One of: `task` or `agent`.
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `allocation` | `WorkloadAllocation` | no | What one run of a task, or one running session of an agent, may use, out of the team's allocation. |
-| `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. |
+| `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. Without it, a task asks about its image, model, tools, hosts and repositories, and an agent about those and its agents and callers. |
 | `image` | `ImageRef` | yes | The image. A declaration may name a tag; an accepted workload is pinned by digest. |
 | `keep` | `Keep` | no | What each session of an agent keeps. Only an agent has it. |
 | `kind` | `WorkloadKind` | yes |  |

@@ -15,7 +15,7 @@
       ]
     },
     "askFirst": {
-      "description": "What Tenir must ask the owner before changing.",
+      "description": "What Tenir must ask the owner before changing. Without it, a task\nasks about its image, model, tools, hosts and repositories, and an\nagent about those and its agents and callers.",
       "type": "array",
       "default": [
         "image",
