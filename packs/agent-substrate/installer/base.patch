@@ -14,6 +14,13 @@
 # The base leaves out the router's PodMonitoring, a kind of GKE's managed
 # Prometheus that other clusters do not define: its apply failed the install
 # on kind.
+# The egress gateway validates the servers it calls against the public roots
+# alone, so a call to an in-cluster Service whose certificate the servicedns
+# signer issued, Tenir's door among them, fails with
+# CERTIFICATE_VERIFY_FAILED. An init container writes the public roots and
+# the servicedns trust bundle into one file, which the gateway's Envoy
+# mounts over its own list of roots. It goes when Agent Substrate's own
+# setting for it, --egress-upstream-ca-bundle-configmap, is in a release.
 --- a/manifests/ate-install/ate-api-server.yaml
 +++ b/manifests/ate-install/ate-api-server.yaml
 @@ -78,6 +78,7 @@ spec:
@@ -195,3 +202,58 @@
 +  # fails the install there.
    - ../ate-otel-config.yaml
    - ../ate-system-networkpolicies.yaml
+--- a/manifests/ate-install/atenet-egress.yaml
++++ b/manifests/ate-install/atenet-egress.yaml
+@@ -1320,6 +1320,30 @@ spec:
+         - name: ca-state
+           mountPath: /run/ca-state
+           readOnly: true
++      # Tenir: the gateway validates the servers it calls against the public
++      # roots alone, so an in-cluster Service whose certificate the servicedns
++      # signer issued, such as Tenir's door, fails with
++      # CERTIFICATE_VERIFY_FAILED. This writes the public roots and the
++      # servicedns trust bundle into one file, which the envoy container
++      # mounts over its own list of roots. It runs when the pod starts, so the
++      # pod rolls when the servicedns CA does.
++      - name: merge-upstream-ca
++        image: ${ENVOY_DATAPLANE_IMAGE}
++        command:
++        - sh
++        - -c
++        - "{ cat /etc/ssl/certs/ca-certificates.crt; echo; cat /run/servicedns.podcert.ate.dev/trust-bundle.pem; } > /merged/ca-certificates.crt"
++        securityContext:
++          allowPrivilegeEscalation: false
++          capabilities:
++            drop:
++            - ALL
++        volumeMounts:
++        - name: upstream-ca
++          mountPath: /merged
++        - name: servicedns
++          mountPath: /run/servicedns.podcert.ate.dev
++          readOnly: true
+       containers:
+       - name: envoy
+         # ENVOY_DATAPLANE_IMAGE is substituted for the image URI in renderAtenetEgressManifest
+@@ -1380,6 +1404,11 @@ spec:
+         - name: config
+           mountPath: /etc/envoy
+           readOnly: true
++        # Tenir: the merged list of roots, over the image's own.
++        - name: upstream-ca
++          mountPath: /etc/ssl/certs/ca-certificates.crt
++          subPath: ca-certificates.crt
++          readOnly: true
+         - name: servicedns
+           mountPath: /run/servicedns.podcert.ate.dev
+           readOnly: true
+@@ -1496,6 +1525,9 @@ spec:
+           name: atenet-egress
+       - name: drain-signal
+         emptyDir: {}
++      # Tenir: where merge-upstream-ca writes the merged roots.
++      - name: upstream-ca
++        emptyDir: {}
+       - name: sdsmint-sock
+         emptyDir: {}
+       - name: servicedns

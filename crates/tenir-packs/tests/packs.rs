@@ -69,6 +69,114 @@ fn agent_substrate_without_a_bucket() {
     insta::assert_snapshot!(rendered("agent-substrate/without-a-bucket").to_text());
 }
 
+/// The access Job's policy files as a ConfigMap holds them, and its script.
+fn access(tree: &Generated) -> Vec<Value> {
+    objects(
+        tree,
+        "platform/lab/system/agent-substrate/access-policy.yaml",
+    )
+}
+
+#[test]
+fn a_platform_without_agents_has_one_policy_and_its_one_command() {
+    let tree = rendered("agent-substrate/s3");
+    let documents = access(&tree);
+    let data = documents[0]["data"].as_object().unwrap();
+    assert_eq!(data.keys().collect::<Vec<_>>(), ["global.yaml"]);
+    let policy: Value = serde_saphyr::from_str(data["global.yaml"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        policy["bindings"],
+        serde_json::json!([
+            { "role": "owner", "members": ["user:system:serviceaccount:ax-system:ax-server"] },
+        ]),
+        "no viewer and no team"
+    );
+    let container = &documents[1]["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(
+        container["command"],
+        serde_json::json!(["tenir-access-policy", "/policy/global.yaml", "--global"])
+    );
+    assert!(container.get("args").is_none(), "{container}");
+}
+
+#[test]
+fn a_team_with_an_agent_gets_an_atespace_and_its_session_driver_as_editor() {
+    let tree = rendered("agent-substrate/agents");
+    let documents = access(&tree);
+    let data = documents[0]["data"].as_object().unwrap();
+    assert_eq!(
+        data.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["global.yaml", "team-claims.yaml", "team-growth.yaml"]
+    );
+    let policy =
+        |file: &str| -> Value { serde_saphyr::from_str(data[file].as_str().unwrap()).unwrap() };
+    assert_eq!(
+        policy("global.yaml")["bindings"],
+        serde_json::json!([
+            { "role": "owner", "members": ["user:system:serviceaccount:ax-system:ax-server"] },
+            { "role": "viewer", "members": ["user:system:serviceaccount:tenir-system:tenir-keeper"] },
+        ]),
+        "the keeper reads all of Agent Substrate's state, and writes none"
+    );
+    for team in ["claims", "growth"] {
+        assert_eq!(
+            policy(&format!("team-{team}.yaml")),
+            serde_json::json!({
+                "metadata": { "name": "default" },
+                "bindings": [{
+                    "role": "editor",
+                    "members": [format!("user:system:serviceaccount:tenir-runs-{team}:session-driver")],
+                }],
+            }),
+            "the session driver is the one editor of {team}'s atespace"
+        );
+    }
+    let job = &documents[1];
+    let container = &job["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(container["command"], serde_json::json!(["sh", "-ec"]));
+    let script = container["args"][0].as_str().unwrap();
+    assert!(
+        script.starts_with("tenir-access-policy /policy/global.yaml --global\n"),
+        "{script}"
+    );
+    assert!(
+        script.contains("for team in claims growth; do\n"),
+        "{script}"
+    );
+    // An atespace that exists is not made again, so a second run changes nothing.
+    assert!(
+        script.contains(
+            "ate get atespace \"${team}\" > /dev/null 2>&1 || ate create atespace \"${team}\""
+        ),
+        "{script}"
+    );
+    assert!(
+        script.contains("tenir-access-policy \"/policy/team-${team}.yaml\" -a \"${team}\""),
+        "{script}"
+    );
+    // What the Job runs changes with what it writes, so a new team runs it again.
+    let plain = access(&rendered("agent-substrate/s3"));
+    assert_ne!(
+        job["spec"]["template"]["metadata"]["annotations"]["tenir.dev/policy-sha256"],
+        plain[1]["spec"]["template"]["metadata"]["annotations"]["tenir.dev/policy-sha256"]
+    );
+}
+
+#[test]
+fn a_platform_with_agents_only_has_no_owner_binding_to_write() {
+    let tree = rendered("agent-substrate/agents-only");
+    let documents = access(&tree);
+    let data = documents[0]["data"].as_object().unwrap();
+    let policy: Value = serde_saphyr::from_str(data["global.yaml"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        policy["bindings"],
+        serde_json::json!([
+            { "role": "viewer", "members": ["user:system:serviceaccount:tenir-system:tenir-keeper"] },
+        ]),
+        "AX's server is not an owner of a platform that has no AX"
+    );
+}
+
 #[test]
 fn agent_substrate_with_s3_snapshots() {
     let tree = rendered("agent-substrate/s3");
