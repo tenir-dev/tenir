@@ -47,13 +47,6 @@ expression: report
       "status": "met"
     },
     {
-      "id": "room",
-      "pack": "agent-substrate",
-      "reason": "10250m CPU and 5.3 GiB are free, it needs 1810m CPU and 2.6 GiB",
-      "source": "Tenir, docs/reference/upstream.md, Resources on one kind node",
-      "status": "met"
-    },
-    {
       "id": "snapshot-storage",
       "pack": "agent-substrate",
       "reason": "no bucket is named for snapshots: give an S3-compatible bucket's endpoint, name, region and keys file (--snapshot-endpoint, --snapshot-bucket, --snapshot-region and --snapshot-keys)",
@@ -87,6 +80,13 @@ expression: report
       "reason": "the API does not show whether the nodes' kernels count memory pressure (PSI): check that /proc/pressure/memory exists on each node. Without it, Tenir does not learn that a run was killed for memory",
       "source": "Agent Substrate v1.0.1, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records",
       "status": "unknown"
+    },
+    {
+      "id": "room",
+      "pack": "platform",
+      "reason": "10250m CPU and 5.3 GiB are free, the platform needs 3200m CPU and 3.2 GiB: 2310m CPU and 1.8 GiB for agent-substrate, 200m CPU and 384 MiB for ax, 190m CPU and 576 MiB for tenir, and 500m CPU and 512 MiB for the worker pool at its least, one worker for AX's canary. The charter's allocations add a worker for each run they allow at once: give the charter with --charter to count them",
+      "source": "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it",
+      "status": "met"
     }
   ],
   "gitops": {
