@@ -1,7 +1,7 @@
 kind: Platform
 version: v1alpha1
 cluster: lab
-release: 0.8.0
+release: 0.8.1
 build:
   entry: build-lab-0-6-2
   from: '0000000000000000000000000000000000000000'
@@ -18,7 +18,7 @@ components:
   - growth/triage
 - name: tenir
   pack: tenir
-  version: v0.8.0
+  version: v0.8.1
   parameters:
     recordRepository: https://github.com/acme/record.git
   reason: Ops set the keeper up to carry it.
@@ -41,7 +41,7 @@ components:
   version: 28c414720e32
   parameters:
     storageClass: standard
-    tenirImage: ghcr.io/tenir-dev/tenir:0.8.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    tenirImage: ghcr.io/tenir-dev/tenir:0.8.1@sha256:1111111111111111111111111111111111111111111111111111111111111111
   reason: Tasks are AX tasks.
   workloads:
   - growth/release-notes
