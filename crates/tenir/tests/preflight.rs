@@ -117,9 +117,10 @@ fn flux_without_argo_cd_gives_the_options() {
 }
 
 /// With a charter, the room the platform needs counts the worker pool that
-/// its allocations make room for: the lab's six workers of 1250m and 2304Mi
+/// its allocations make room for: the lab's six workers of 1250m and 3328Mi
 /// do not fit in the recorded cluster's 5.3 GiB, which has room for the
-/// pool's least.
+/// pool's least. Agent Substrate and AX run there already, so their rooms
+/// are left out.
 #[test]
 fn a_charter_s_allocations_size_the_worker_pool() {
     let charter = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -131,17 +132,41 @@ fn a_charter_s_allocations_size_the_worker_pool() {
     assert_eq!(output.status.code(), Some(1));
     let text = stdout(&output);
     for words in [
-        "not met  platform/room: only 10250m CPU and 5.3 GiB are free, the platform needs 10200m CPU and 16.2 GiB: ",
-        ", and 7500m CPU and 13.5 GiB for the worker pool, 6 workers of 1250m CPU and ",
-        ", as the charter's allocations size it. Source: ",
+        "not met  platform/room: only 10250m CPU and 5.3 GiB are free, the platform needs 7690m CPU and 20.1 GiB besides agent-substrate and ax, which are there already: ",
+        ", and 7500m CPU and 19.5 GiB for the worker pool, 6 workers of 1250m CPU and 3.25 GiB, as the charter's allocations size it. Source: ",
     ] {
         assert!(text.contains(words), "{words:?} is not in {text}");
     }
 
     let without = stdout(&preflight(&recorded(), false));
     assert!(
-        without.contains("met      platform/room: 10250m CPU and 5.3 GiB are free, the platform needs 3200m CPU and 3.2 GiB: "),
+        without.contains("met      platform/room: 10250m CPU and 5.3 GiB are free, the platform needs 690m CPU and 1.1 GiB besides agent-substrate and ax, which are there already: 190m CPU and 576 MiB for tenir, and 500m CPU and 512 MiB for the worker pool at its least"),
         "{without}"
+    );
+}
+
+/// The parts of the platform that a cluster runs already are counted once,
+/// among the pods' requests: without them, the recorded cluster's 10250m
+/// would be short of the lab's pool and every pack's room.
+#[test]
+fn the_parts_already_there_are_counted_once() {
+    let mut observations = recorded();
+    let charter = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records/trees/lab/charter/lab.yaml");
+    let args = [std::ffi::OsStr::new("--charter"), charter.as_os_str()];
+    let there = stdout(&preflight_with(&observations, &args));
+    assert!(there.contains("needs 7690m CPU"), "{there}");
+    for fact in observations["collection"]["installed"]
+        .as_array_mut()
+        .expect("installed")
+    {
+        fact["value"]["workloads"] = serde_json::json!([]);
+    }
+    let empty = stdout(&preflight_with(&observations, &args));
+    assert!(empty.contains("Platform already there: none"), "{empty}");
+    assert!(
+        empty.contains("the platform needs 10200m CPU and 22.2 GiB: 2310m CPU and 1.8 GiB for agent-substrate, "),
+        "{empty}"
     );
 }
 

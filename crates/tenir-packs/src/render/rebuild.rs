@@ -382,7 +382,7 @@ fn room(components: &[(u32, usize, &Component, &Pack)]) -> Option<String> {
     );
     let parts = match parts.as_slice() {
         [] | [_] => String::new(),
-        several => format!(": {}", crate::requirements::listed(several)),
+        several => format!(": {}", crate::requirements::listed_parts(several)),
     };
     Some(format!(
         "- {total}{parts}. ({}: {})\n",

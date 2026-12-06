@@ -511,13 +511,13 @@ mod tests {
     const WORKFLOW: &str = include_str!("../../../assets/init/tenir-verify.yml");
 
     /// One worker for AX's canary, one for the team's run and one for the
-    /// draft's, each a draft's run with room for its sandbox.
+    /// draft's, each a run as Tenir drafts it, with room for its sandbox.
     #[test]
     fn the_charter_s_shares_make_room_for_three_workers() {
         let pool = worker_pool();
         assert_eq!(
             (pool.replicas, pool.cpu.as_str(), pool.memory.as_str()),
-            (3, "750m", "768Mi")
+            (3, "750m", "1Gi")
         );
     }
 
