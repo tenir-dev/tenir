@@ -1,14 +1,16 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The plan's images in the charter's registry. A charter that names a
-//! registry has the cluster pull every pack image from there, so a release's
-//! images go there before its changes do, with `tenir copy-images`. The
-//! keeper opens no change of a component until the registry holds every
-//! image the plan pins, and until then it says which are missing and how to
-//! copy them. It looks with the registry's pull credentials, which it reads
-//! the registry with already. An image it cannot look for counts as missing:
-//! it waits, and says why.
+//! The plan's images in the charter's mirror. A charter that names a mirror
+//! has the cluster pull every pack image from there, so a release's images
+//! go there before its changes do: the user copies them, with `tenir
+//! copy-images` if they like. The keeper opens no change of a component
+//! until the mirror holds every image the plan pins, and until then it says
+//! which are missing and how to copy them. It looks with the registry's read
+//! credentials, which it reads the registry with already. An image it cannot
+//! look for counts as missing: it waits, and says why. Without a mirror,
+//! the cluster pulls each image from where the release pins it, and the
+//! keeper waits for nothing.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -137,7 +139,7 @@ pub fn waiting(
 
 impl<H, S, G, C> Keeper<H, S, G, C> {
     /// What the keeper says, instead of opening `planned`, while the
-    /// charter's registry does not hold every image of `copies`, the plan's.
+    /// charter's mirror does not hold every image of `copies`, the plan's.
     /// It looks at them in order and stops at the first it cannot look for:
     /// a registry it cannot reach takes as long for each.
     pub(crate) async fn awaiting_images(
@@ -147,12 +149,8 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
         copies: &[Copy],
     ) -> Option<Status> {
         let images = self.images.as_ref()?;
-        let registry = record
-            .charters
-            .get(&self.cluster)?
-            .must_reuse
-            .registry
-            .as_ref()?;
+        let registry = record.charters.get(&self.cluster)?.registry()?;
+        let registry = registry.mirror()?;
         let mut looked = Vec::new();
         let mut unlooked = Vec::new();
         let mut stopped = false;

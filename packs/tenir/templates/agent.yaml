@@ -9,6 +9,11 @@
 # when they exist. Each pair of processes has its own.
 apiVersion: v1
 kind: ServiceAccount
+{%- if registry.pullSecret %}
+# The pull secret the charter names under registry, for kubelet's pulls.
+imagePullSecrets:
+  - name: {{ registry.pullSecret }}
+{%- endif %}
 metadata:
   name: tenir-chat-tokens
   namespace: {{ params.namespace }}
@@ -88,6 +93,11 @@ spec:
 # Its account has no rights on the cluster.
 apiVersion: v1
 kind: ServiceAccount
+{%- if registry.pullSecret %}
+# The pull secret the charter names under registry, for kubelet's pulls.
+imagePullSecrets:
+  - name: {{ registry.pullSecret }}
+{%- endif %}
 metadata:
   name: tenir-agent
   namespace: {{ params.namespace }}

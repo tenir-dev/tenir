@@ -1,0 +1,26 @@
+# The registry as the user set it up: wrapped images go to one registry,
+# pack images come from a mirror, and the user's Secrets are named.
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [alice]
+  teams: { growth: [bob] }
+mayRun: [{ type: task, sandbox: gvisor }]
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+registry:
+  wraps: ghcr.io/acme/agents
+  mirror: registry.acme.internal/mirror
+  pushSecret: acme-registry-push
+  readSecret: acme-registry-read
+  pullSecret: acme-registry-pull
