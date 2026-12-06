@@ -202,7 +202,10 @@ fn a_setting_passed_on_writes_no_yaml() {
             )])),
         );
     });
-    assert!(why.contains("parameters.snapshotPlugin.AWS_REGION: holds a line break"), "{why}");
+    assert!(
+        why.contains("parameters.snapshotPlugin.AWS_REGION: holds a line break"),
+        "{why}"
+    );
     let why = refused(&|p| {
         p.insert(
             "snapshotSettings".into(),
@@ -219,11 +222,17 @@ fn a_setting_passed_on_writes_no_yaml() {
             Parameter::Map(BTreeMap::from([("a".into(), "b".into())])),
         );
     });
-    assert!(why.contains("parameters.rolloutTimeout: is not a map"), "{why}");
+    assert!(
+        why.contains("parameters.rolloutTimeout: is not a map"),
+        "{why}"
+    );
     let why = refused(&|p| {
         p.insert("snapshotSettings".into(), Parameter::Text("s3://a/".into()));
     });
-    assert!(why.contains("parameters.snapshotSettings: is a map of text by name"), "{why}");
+    assert!(
+        why.contains("parameters.snapshotSettings: is a map of text by name"),
+        "{why}"
+    );
 }
 
 /// A new install's Job is tried again. A platform that was installed without
@@ -714,7 +723,10 @@ fn the_install_job_changes_when_its_settings_do() {
     // Another Secret alone moves the Job too, so that its pods read it.
     let (_, named) = settings(&rendered("agent-substrate/settings"));
     let (_, other) = settings(&rendered_with("agent-substrate/settings", |p| {
-        p.insert("snapshotSecret".into(), Parameter::Text("other-keys".into()));
+        p.insert(
+            "snapshotSecret".into(),
+            Parameter::Text("other-keys".into()),
+        );
     }));
     assert_ne!(named, other);
 }

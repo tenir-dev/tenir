@@ -1056,25 +1056,40 @@ mod tests {
             )
         );
         assert_eq!(
-            status(Check::SnapshotStorage, &with(Some("s3://acme/"), Some(Ok(true)))),
+            status(
+                Check::SnapshotStorage,
+                &with(Some("s3://acme/"), Some(Ok(true)))
+            ),
             (
                 Status::Met,
                 "snapshots go under s3://acme/, and the Secret acme-snapshot-keys is in ate-system"
                     .to_owned()
             )
         );
-        let (missing, why) = status(Check::SnapshotStorage, &with(Some("s3://acme/"), Some(Ok(false))));
+        let (missing, why) = status(
+            Check::SnapshotStorage,
+            &with(Some("s3://acme/"), Some(Ok(false))),
+        );
         assert_eq!(missing, Status::NotMet);
-        assert!(why.starts_with("the Secret acme-snapshot-keys is not in ate-system"), "{why}");
+        assert!(
+            why.starts_with("the Secret acme-snapshot-keys is not in ate-system"),
+            "{why}"
+        );
         let (unknown, why) = status(
             Check::SnapshotStorage,
-            &with(Some("s3://acme/"), Some(Err("secrets is forbidden".to_owned()))),
+            &with(
+                Some("s3://acme/"),
+                Some(Err("secrets is forbidden".to_owned())),
+            ),
         );
         assert_eq!(unknown, Status::Unknown);
         assert!(why.ends_with("secrets is forbidden"), "{why}");
         let (no_location, why) = status(Check::SnapshotStorage, &with(None, None));
         assert_eq!(no_location, Status::NotMet);
-        assert!(why.starts_with("storage.snapshotLocation is not given"), "{why}");
+        assert!(
+            why.starts_with("storage.snapshotLocation is not given"),
+            "{why}"
+        );
         let (unnamed, why) = status(Check::SnapshotStorage, &Observations::default());
         assert_eq!(unnamed, Status::Unknown);
         assert!(why.contains("--snapshot-setting"), "{why}");

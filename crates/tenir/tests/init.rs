@@ -502,7 +502,10 @@ fn init_passes_the_snapshot_settings_on_when_asked() {
         .snapshot_storage
         .clone()
         .unwrap();
-    assert_eq!(storage.location().as_deref(), Some("s3://acme-ate-snapshots/"));
+    assert_eq!(
+        storage.location().as_deref(),
+        Some("s3://acme-ate-snapshots/")
+    );
     assert_eq!(storage.secret(), Some("acme-snapshot-keys"));
 
     for (args, why) in [

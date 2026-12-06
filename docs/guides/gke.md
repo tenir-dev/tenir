@@ -315,16 +315,65 @@ met      agent-substrate/default-storage-class: A volume of 100Gi will be claime
 
 ## 2. Choose a bucket for snapshots
 
-Agent Substrate saves sandbox snapshots in an S3-compatible bucket. Tenir needs its endpoint, its name, its region and a file of its keys.
+Agent Substrate saves sandbox snapshots in a bucket, through its object-store plugin, which speaks GCS and S3. Tenir passes Agent Substrate's own settings on, under their own names, and the credential stays yours: an identity that Agent Substrate's pods run as, or a Secret you make in `ate-system`. Two examples follow. Any bucket that the plugin speaks to works the same way, with its own settings.
 
-**Google Cloud Storage does not work today.** Its S3 interface refuses Agent Substrate's uploads with `403 SignatureDoesNotMatch`. The cause is Agent Substrate's object-store plugin: its signature covers the `Accept-Encoding` header, and Google does not accept that. It is not something Tenir can change ([#184](https://github.com/tenir-dev/tenir/issues/184)).
+### Snapshots on GCS
 
-So use one of these:
+On GCS, Agent Substrate runs each snapshot transfer on a token scoped to one actor, so no node holds a key to the bucket. Its API server's credential exchange makes that token as a transfer service account, which you make, with the rights upstream's [operator guide](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/guides/operator-install.md#snapshot-storage) names: object admin and bucket viewer on the bucket. The API server's own account, `ate-api-server` in `ate-system`, needs the right to make tokens as it. The cluster above has Workload Identity, so that account is a principal of its own:
 
-- **A bucket of another provider** that speaks S3, such as AWS S3, Cloudflare R2 or Hetzner Object Storage. None has been tested with Tenir yet.
-- **A store you run in the cluster**, such as RustFS or MinIO. This is what the test did: RustFS 1.0.7 in its own namespace, over plain HTTP, at `http://<service>.<namespace>.svc.cluster.local:9000`. Agent Substrate wrote its snapshots there and deleted them when the tasks ended. The test's store had no volume, so it kept nothing across a restart. That is fine for a test, and not for keeping snapshots.
+```bash
+gcloud storage buckets create gs://<bucket> --project <project> --location <region>
+gcloud iam service-accounts create ate-snapshot-transfer --project <project>
+for role in roles/storage.objectAdmin roles/storage.bucketViewer; do
+  gcloud storage buckets add-iam-policy-binding gs://<bucket> --role "$role" \
+    --member serviceAccount:ate-snapshot-transfer@<project>.iam.gserviceaccount.com
+done
+gcloud iam service-accounts add-iam-policy-binding ate-snapshot-transfer@<project>.iam.gserviceaccount.com \
+  --project <project> --role roles/iam.serviceAccountTokenCreator \
+  --member principal://iam.googleapis.com/projects/<project number>/locations/global/workloadIdentityPools/<project>.svc.id.goog/subject/ns/ate-system/sa/ate-api-server
+```
 
-`tenir preflight` sends the bucket one signed `HEAD` request from your machine, and tries no upload. When your machine cannot reach the store, preflight sends the same request from the cluster, in a short-lived pod of Tenir's own image from your registry, and the cluster's answer decides, so a store that only the cluster can reach passes. The test ran before preflight asked from the cluster, and got past the check with a port-forward to the store and a proxy on the machine.
+substrate-gke's `tools/setup-gcp create bucket` and `create iam` make the same for you. Then give Agent Substrate's four settings, and no plugin variable and no Secret: without them the plugin's backend is GCS, with the pods' own identity.
+
+```text
+--snapshot-setting storage.snapshotLocation=gs://<bucket>/
+--snapshot-setting storage.bucketName=<bucket>
+--snapshot-setting storage.transferGSAName=ate-snapshot-transfer
+--snapshot-setting gcp.projectID=<project>
+```
+
+This path has not been tried with Tenir yet. GCS through its S3 interface does not work: Google refuses Agent Substrate's uploads with `403 SignatureDoesNotMatch`, because the plugin's signature covers the `Accept-Encoding` header. That is for upstream to fix ([#184](https://github.com/tenir-dev/tenir/issues/184)).
+
+### Snapshots in an S3 bucket
+
+Any bucket that speaks S3 and that the cluster reaches. The test ran its own store in the cluster: RustFS 1.0.7 in its own namespace, over plain HTTP, at `http://<service>.<namespace>.svc.cluster.local:9000`. Agent Substrate wrote its snapshots there and deleted them when the tasks ended. The test's store had no volume, so it kept nothing across a restart. That is fine for a test, and not for keeping snapshots.
+
+S3 has no token for each actor: the plugin on every node reads the same key, so give it a key to this bucket alone. Write it to a file of two lines, readable by you alone, and make a Secret of it in `ate-system`:
+
+```text
+AWS_ACCESS_KEY_ID=<key id>
+AWS_SECRET_ACCESS_KEY=<secret key>
+```
+
+```bash
+kubectl --kubeconfig kubeconfig --context gke_<project>_<zone>_<cluster> create namespace ate-system
+kubectl --kubeconfig kubeconfig --context gke_<project>_<zone>_<cluster> \
+  -n ate-system create secret generic snapshot-keys --from-env-file=snapshot-keys.env
+```
+
+Agent Substrate's installer keeps a namespace you made first. Then give its settings, its plugin's variables and the Secret:
+
+```text
+--snapshot-setting storage.snapshotLocation=s3://<bucket>/
+--snapshot-setting storage.bucketName=<bucket>
+--snapshot-plugin-env ATE_STORAGE_BACKEND=s3
+--snapshot-plugin-env AWS_ENDPOINT_URL=<url>
+--snapshot-plugin-env AWS_REGION=<region>
+--snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true
+--snapshot-secret snapshot-keys
+```
+
+`tenir preflight` checks that the settings say where snapshots go, and that the Secret is in `ate-system`, from its metadata alone. It asks the bucket nothing: the first snapshot that Agent Substrate writes shows that the store works.
 
 ## 3. Write the files Tenir reads
 
@@ -342,13 +391,6 @@ The OpenTofu file above makes both:
 tofu output -json docker_config | jq -er .push > registry-push.json
 tofu output -json docker_config | jq -er .read > registry-read.json
 chmod 600 registry-push.json registry-read.json
-```
-
-**The bucket's keys.** A file of two lines:
-
-```text
-AWS_ACCESS_KEY_ID=<key id>
-AWS_SECRET_ACCESS_KEY=<secret key>
 ```
 
 **The kubeconfig and its context.** The test wrote a kubeconfig whose user runs `gke-gcloud-auth-plugin` with your Google sign-in from step 1, both named by their full paths:
@@ -380,12 +422,15 @@ tenir onboard \
   --kubeconfig kubeconfig --context gke_<project>_<zone>_<cluster> \
   --registry <region>-docker.pkg.dev/<project>/<repository> \
   --registry-auth registry-push.json --registry-read-auth registry-read.json \
-  --snapshot-endpoint <url> --snapshot-bucket <bucket> --snapshot-region <region> \
-  --snapshot-keys snapshot-keys.env \
+  --snapshot-setting storage.snapshotLocation=s3://<bucket>/ --snapshot-setting storage.bucketName=<bucket> \
+  --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=<url> \
+  --snapshot-plugin-env AWS_REGION=<region> --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true \
+  --snapshot-secret snapshot-keys \
   --image-credential-provider-config /etc/srv/kubernetes/cri_auth_config.yaml \
   --image-credential-provider-bin-dir /home/kubernetes/bin
 ```
 
+- The `--snapshot-*` flags are the S3 bucket's from step 2. For a GCS bucket, give its four `--snapshot-setting` flags in their place.
 - The two `--image-credential-provider-*` paths are where a GKE node keeps its image sign-in settings and the program that signs in. Without them, `atelet` pulls the tasks' images without signing in, which a private repository refuses.
 - To give Agent Substrate's database a smaller disk, or one of another StorageClass, add `--database-volume-size` or `--database-storage-class`, as [a database disk the quota allows](#a-database-disk-the-quota-allows) says. The test did not.
 - Tenir copies its own images from `ghcr.io/tenir-dev` into the Artifact Registry repository itself, with no sign-in. On a machine that cannot reach `ghcr.io`, add `--images-from <folder>`, a folder that holds the images as files, as [Releasing](../contributing/releasing.md#tenirs-images-as-files) says. The tested runs read them from such a folder.
@@ -486,7 +531,7 @@ If a step fails, answering `retry` runs the step again: Tenir deletes its Jobs, 
 - An upgrade that changes the database, as a minor release would. The tested upgrade was a patch release, so the schema stayed the same.
 - An undo or a restore. No step failed in the tested upgrade ([#193](https://github.com/tenir-dev/tenir/issues/193)).
 - A bucket of a real provider, over TLS. The tested store ran in the cluster over plain HTTP.
-- Google Cloud Storage for snapshots. It refuses them today, as step 2 says.
+- Google Cloud Storage for snapshots, through Agent Substrate's GCS backend, as step 2 shows. Through Google's S3 interface it refuses them.
 - A Kubernetes other than GKE, on Google or anywhere else, apart from kind.
 
 ## Remove Tenir

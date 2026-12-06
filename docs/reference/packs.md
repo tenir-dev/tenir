@@ -217,7 +217,7 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `defaultStorageClass` | A StorageClass is marked as the default, or, when the volume claimed names a StorageClass, the cluster has that class. |
 | `room: { cpu, memory }` | The nodes have this much allocatable CPU and memory left over. Neither may be zero. |
 | `registry` | The workers can pull from the charter's registry. |
-| `snapshotStorage` | The installer has somewhere to keep snapshots. |
+| `snapshotStorage` | The settings say where snapshots go (`storage.snapshotLocation`), and the Secret they name, if any, is in `ate-system`, as its metadata shows. Tenir never reads the Secret, and it judges no store by its kind: the first snapshot that Agent Substrate writes proves the store works. Unknown when nothing is given. |
 
 `tenir preflight` reads a cluster and judges it against the requirements of every pack in the release, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
 
@@ -250,6 +250,7 @@ parameters:
 | `change` | Yes | The class and the undo kind of changing the value. The gate judges a change of each parameter by its own class, so a pack with a parameter that has no `change` does not load. In the shipped packs, a parameter that decides what the cluster applies or runs, such as an image or Argo CD's `revision`, is a `platform-upgrade` or a `platform-swap`, which asks ops by default. |
 | `from` | No | Where the value comes from, such as `keeper.image` or `workloads.atOnce`. It documents the source for readers; Tenir does not read it. |
 | `default` | No | The value when nothing else gives one. |
+| `map` | No | `true` when the value is a map of text by name, such as settings that the charter passes on, which a template writes key by key with `{% for key, value in params.<name> \| items %}`. A map parameter is empty by default and takes no `default`. Any other parameter's value is text, a number or a flag, and a map given to one fails the render. |
 
 [How parameters get their values](#how-parameters-get-their-values) says what fills each one.
 
@@ -647,7 +648,8 @@ Every parameter of the shipped packs, with what fills it:
 | Pack | Parameter | `from` | Default | Change | The planner fills it with |
 | --- | --- | --- | --- | --- | --- |
 | `agent-substrate` | `namespace` | | `ate-system` | `platform-upgrade`, `restore` | |
-| | `snapshotEndpoint`, `snapshotBucket`, `snapshotRegion` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the charter's `snapshotStorage`, with the region `us-east-1` when it names none. Every cluster, kind's too, needs one: the installer has no store of its own |
+| | `snapshotSettings`, `snapshotPlugin` (maps), `snapshotSecret` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the charter's `snapshotStorage`, unchanged: Agent Substrate's storage settings, which go into the installer's settings under their own names; the object-store plugin's environment, which goes into the ConfigMap `ate-snapshot-store`; and the Secret in `ate-system` that both sidecars read. Every cluster, kind's too, needs a store: the installer has none of its own |
+| | `snapshotEndpoint`, `snapshotBucket`, `snapshotRegion` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the bucket that a charter of Tenir 0.8.0 names, with the region `us-east-1` when it names none, rendered as 0.8.0 rendered it, with the Secret `ate-snapshot-store-keys` |
 | | `imageCredentialProviderConfig`, `imageCredentialProviderBinDir` | | empty | `platform-upgrade`, `revert` | the charter's `imageCredentialProvider`. Without it, an upgrade keeps what ops set in `platform.yaml`. They are two paths on the nodes: the image credential provider's config file and the folder of its plugins. Needed when the registry asks the nodes to sign in. Set both or neither. On GKE, for example, they are `/etc/srv/kubernetes/cri_auth_config.yaml` and `/home/kubernetes/bin` |
 | | `databaseVolumeSize`, `databaseStorageClass` | `charter.databaseVolume` | `500Gi`, empty | `platform-upgrade`, `revert` | the charter's `databaseVolume`, on a new install: the size of the volume that Agent Substrate's PostgreSQL claims, and the StorageClass it is made from, the cluster's default when empty. A cloud's disk quota must allow the size. The installer makes the volume once, so an upgrade keeps the values the platform was installed with, whatever the charter says by then. Kubernetes refuses a change to a StatefulSet's volume claim: a new value in `platform.yaml` on an installed platform fails the install's Job, and the change is undone |
 | | `routerIdentities` | `platform.routerIdentities` | | `reach`, `revert` | AX's server and the keeper, as SPIFFE IDs |
@@ -789,7 +791,7 @@ The tests in `crates/tenir-packs/tests/` render the shipped packs against fixtur
 
 | Test file | What it shows |
 | --- | --- |
-| `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind and with S3 snapshots, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
+| `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind, with the settings a charter passes on, on GCS with settings alone, and with a charter of 0.8.0's bucket, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
 | `classes.rs` | Every parameter of every shipped pack has a `change`, and removing one stops the packs from loading. |
 | `render.rs` | The renderer's rules: an install renders its steps so far, a removal keeps the install's files and adds its own, an upgrade renders at the target, the same input gives the same bytes, every error names its file, and a patch names one object. |
 | `upgrade_together.rs` | In a release that moves several components, one whose turn has not come keeps its files, every step renders and passes the gate, an undo brings back what was there, and no version comes in that neither the release pins nor the record runs. |

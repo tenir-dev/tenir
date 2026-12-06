@@ -22,7 +22,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `pins` | list of `Pin` | no | Components that must stay where they are. |
 | `reach` | object | no | What each team's workloads may reach. |
 | `slack` | `Slack` | no | Tenir in Slack. Without it, Tenir is in no channel. |
-| `snapshotStorage` | `SnapshotStorage` | no | The S3-compatible bucket where Agent Substrate keeps sandbox snapshots. Its keys are not in the record: `tenir install --snapshot-keys` puts them on the cluster. |
+| `snapshotStorage` | `SnapshotStorage` | no | Where Agent Substrate keeps sandbox snapshots: its own storage settings and its object-store plugin's environment, which Tenir passes on unchanged. Its keys are not in the record: ops make them where the plugin reads them. |
 | `state` | `CharterState` | no | `held` stops every change from Tenir until ops sets `active` again. |
 | `version` | `Version` | yes |  |
 
@@ -215,15 +215,31 @@ A Slack channel's id such as C0123456789.
 
 One of: string.
 
-### `SnapshotStorage`
+### `SnapshotBucket`
 
-Where Agent Substrate keeps sandbox snapshots: a bucket in any S3-compatible object store. The cluster's object-store sidecars reach it at the endpoint, with the keys of the Secret `ate-snapshot-store-keys`.
+A bucket in an S3-compatible object store, the form Tenir 0.8.0 wrote. The cluster's object-store sidecars reach it at the endpoint, with the keys of the Secret `ate-snapshot-store-keys`. Tenir passes it on as the settings `storage.bucketName` and `storage.snapshotLocation`, and the plugin's environment `ATE_STORAGE_BACKEND=s3`, `AWS_ENDPOINT_URL`, `AWS_REGION` and `AWS_S3_USE_PATH_STYLE=true`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `bucket` | `BucketName` | yes | The bucket, which must exist. |
 | `endpoint` | `StorageEndpoint` | yes | Where the object store answers, such as `https://fsn1.your-objectstorage.com`. |
 | `region` | `StorageRegion` | no | The store's region. Without it, `us-east-1`, which stores with no regions of their own accept. |
+
+### `SnapshotSettings`
+
+Agent Substrate's storage settings and the environment of its object-store plugin, under their own names, which Tenir passes on unchanged and keeps no list of. The plugin speaks S3 and GCS.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `plugin` | map of string | no | The environment of both object-store plugin sidecars, such as `ATE_STORAGE_BACKEND: s3` and the `AWS_*` variables its S3 backend reads. Without it, the plugin's default backend, GCS, with the credentials of the pods' identity. |
+| `secret` | `Name` | no | A Secret that ops made in `ate-system`, whose keys become the plugin's environment too, such as an S3 store's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Tenir checks that it is there and never reads it. |
+| `settings` | map of string | yes | The installer's storage settings: `storage.snapshotLocation`, which is needed, such as `s3://acme-snapshots/` or `gs://acme-snapshots/`, and the others of the `storage.` group, such as `storage.bucketName` and `storage.transferGSAName`, and `gcp.projectID`. |
+
+### `SnapshotStorage`
+
+Where Agent Substrate keeps sandbox snapshots, in one of two forms: Agent Substrate's own settings, passed on unchanged, or the bucket of an S3-compatible store that Tenir 0.8.0 wrote.
+
+One of: `SnapshotSettings` or `SnapshotBucket`.
 
 ### `StorageClassName`
 
@@ -685,9 +701,9 @@ One of: string.
 
 ### `Parameter`
 
-A parameter's value: text, a whole number or a flag.
+A parameter's value: text, a whole number, a flag, or a map of text by name, for a parameter that the pack takes as a map, such as settings passed on from the charter.
 
-One of: boolean or integer or string.
+One of: boolean or integer or string or map of string.
 
 ### `Phase`
 

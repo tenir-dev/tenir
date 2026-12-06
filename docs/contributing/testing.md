@@ -80,7 +80,7 @@ AWS_ENDPOINT_URL=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=tenir-test AWS_SECRET_A
 
 `suite/onboard.sh` does what a new person does, with nobody at the keyboard, on a cluster, a registry and a bucket the person brings. On this machine, made fresh for the run, the install line installs a release, then `tenir onboard --yes --approve build,placement`, given the cluster, the registry and the bucket, runs until Tenir keeps the sample task. Fresh means that the run has its own install folder and Tenir's folder, and a PATH that holds `gh` and the system's own folders alone. So `tenir onboard` finds none of this machine's Docker, kind, kubectl, crane or Go. A run on a cluster, a registry and a bucket given needs no Docker; `--stand-ins` and `--stand-in-cluster` do. Nothing reads a credential store: `DOCKER_CONFIG` is an empty folder of the run's own, and every credential is a file that `tenir onboard` reads. `gh` is signed in as it is on the machine.
 
-The cluster, the registry and the bucket are files and names, which the run passes on to `tenir onboard`:
+The cluster, the registry and the bucket are files and names, which the run passes on to `tenir onboard`. The bucket is an S3 bucket: the run makes the Secret `tenir-snapshot-keys` in `ate-system` from its keys file with `kubectl`, as a person does, then gives `tenir onboard` Agent Substrate's settings for it and that Secret's name:
 
 ```bash
 TENIR_ONBOARD_SEED=~/onboard-seed suite/onboard.sh --reset <owner>/<name> \

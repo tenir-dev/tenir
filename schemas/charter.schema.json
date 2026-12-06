@@ -123,7 +123,7 @@
       ]
     },
     "snapshotStorage": {
-      "description": "The S3-compatible bucket where Agent Substrate keeps sandbox\nsnapshots. Its keys are not in the record: `tenir install\n--snapshot-keys` puts them on the cluster.",
+      "description": "Where Agent Substrate keeps sandbox snapshots: its own storage\nsettings and its object-store plugin's environment, which Tenir\npasses on unchanged. Its keys are not in the record: ops make them\nwhere the plugin reads them.",
       "anyOf": [
         {
           "$ref": "#/$defs/SnapshotStorage"
@@ -578,8 +578,8 @@
       "type": "string",
       "pattern": "^[CG][A-Z0-9]{8,20}$"
     },
-    "SnapshotStorage": {
-      "description": "Where Agent Substrate keeps sandbox snapshots: a bucket in any\nS3-compatible object store. The cluster's object-store sidecars reach it\nat the endpoint, with the keys of the Secret `ate-snapshot-store-keys`.",
+    "SnapshotBucket": {
+      "description": "A bucket in an S3-compatible object store, the form Tenir 0.8.0 wrote.\nThe cluster's object-store sidecars reach it at the endpoint, with the\nkeys of the Secret `ate-snapshot-store-keys`. Tenir passes it on as the\nsettings `storage.bucketName` and `storage.snapshotLocation`, and the\nplugin's environment `ATE_STORAGE_BACKEND=s3`, `AWS_ENDPOINT_URL`,\n`AWS_REGION` and `AWS_S3_USE_PATH_STYLE=true`.",
       "type": "object",
       "properties": {
         "bucket": {
@@ -606,6 +606,58 @@
       "required": [
         "endpoint",
         "bucket"
+      ]
+    },
+    "SnapshotSettings": {
+      "description": "Agent Substrate's storage settings and the environment of its\nobject-store plugin, under their own names, which Tenir passes on\nunchanged and keeps no list of. The plugin speaks S3 and GCS.",
+      "type": "object",
+      "properties": {
+        "plugin": {
+          "description": "The environment of both object-store plugin sidecars, such as\n`ATE_STORAGE_BACKEND: s3` and the `AWS_*` variables its S3 backend\nreads. Without it, the plugin's default backend, GCS, with the\ncredentials of the pods' identity.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "propertyNames": {
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          }
+        },
+        "secret": {
+          "description": "A Secret that ops made in `ate-system`, whose keys become the\nplugin's environment too, such as an S3 store's\n`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Tenir checks that it\nis there and never reads it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settings": {
+          "description": "The installer's storage settings: `storage.snapshotLocation`, which\nis needed, such as `s3://acme-snapshots/` or `gs://acme-snapshots/`,\nand the others of the `storage.` group, such as `storage.bucketName`\nand `storage.transferGSAName`, and `gcp.projectID`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "propertyNames": {
+            "pattern": "^(storage\\.[A-Za-z][A-Za-z0-9]*|gcp\\.projectID)$"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "settings"
+      ]
+    },
+    "SnapshotStorage": {
+      "description": "Where Agent Substrate keeps sandbox snapshots, in one of two forms:\nAgent Substrate's own settings, passed on unchanged, or the bucket of an\nS3-compatible store that Tenir 0.8.0 wrote.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SnapshotSettings"
+        },
+        {
+          "$ref": "#/$defs/SnapshotBucket"
+        }
       ]
     },
     "StorageClassName": {

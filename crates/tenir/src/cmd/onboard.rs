@@ -50,7 +50,6 @@ use finding::{Finding, FixBy, Probe, Status};
 use plan::{By, Chosen, Plan, StepId};
 use state::{State, Store};
 
-
 #[derive(Debug, clap::Args)]
 pub struct Onboard {
     #[command(subcommand)]

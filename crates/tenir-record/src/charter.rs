@@ -473,7 +473,8 @@ impl SnapshotSettings {
     }
 }
 
-const PLAIN: &str = "holds a line break or a character YAML reads as its own, which a value passed on may not";
+const PLAIN: &str =
+    "holds a line break or a character YAML reads as its own, which a value passed on may not";
 
 /// Whether `key` is one of the installer's settings that a charter may
 /// pass on: one of the `storage.` group, or `gcp.projectID`, which the
@@ -490,9 +491,7 @@ fn is_environment_name(name: &str) -> bool {
     name.bytes()
         .next()
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// A bucket in an S3-compatible object store, the form Tenir 0.8.0 wrote.

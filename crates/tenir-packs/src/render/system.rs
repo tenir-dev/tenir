@@ -779,11 +779,15 @@ fn context(
         // A map stands only where the pack takes one, and a template writes
         // it key by key: anywhere else it would write a YAML mapping.
         match (declared.map, value) {
-            (true, Parameter::Map(_)) | (false, Parameter::Flag(_) | Parameter::Number(_) | Parameter::Text(_)) => {}
+            (true, Parameter::Map(_))
+            | (false, Parameter::Flag(_) | Parameter::Number(_) | Parameter::Text(_)) => {}
             (true, _) => {
                 errors.push(RenderError::new(
                     "",
-                    format!("parameters.{name}: is a map of text by name in the {} pack", pack.name),
+                    format!(
+                        "parameters.{name}: is a map of text by name in the {} pack",
+                        pack.name
+                    ),
                 ));
                 continue;
             }

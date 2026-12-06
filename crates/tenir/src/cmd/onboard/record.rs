@@ -22,9 +22,9 @@ use tenir_record::charter::{DatabaseVolume, ImageCredentialProvider};
 
 use super::gh::GitHub;
 use super::plan;
-use tenir_record::charter::SnapshotSettings;
 use crate::cmd::init::{self, Init};
 use crate::cmd::preflight;
+use tenir_record::charter::SnapshotSettings;
 
 /// The quickstart's share for the first team, and for a draft.
 const TEAM_SHARE: &str = "{ cpu: \"1\", memory: 1Gi, atOnce: 1 }";
@@ -546,7 +546,9 @@ mod tests {
             tenir_record::parse::from_yaml(&named).expect("a valid charter");
         assert_eq!(
             parsed.snapshot_storage,
-            Some(tenir_record::charter::SnapshotStorage::Settings(storage.clone()))
+            Some(tenir_record::charter::SnapshotStorage::Settings(
+                storage.clone()
+            ))
         );
         assert!(!charter(None).contains("\nsnapshotStorage:"));
     }

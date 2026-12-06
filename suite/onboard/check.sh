@@ -896,7 +896,7 @@ case_incluster() {
   check "the nodes sign in with the push credentials, at GKE's paths" says_line "${c}/stand-ins.log" \
     "argv: cluster ${made} --registry registry.test/agents --registry-auth ${c}/where/registry-auth.json --image-credential-provider-config /etc/srv/kubernetes/cri_auth_config.yaml --image-credential-provider-bin-dir /home/kubernetes/bin"
   check "tenir onboard is given the cluster and the paths" says_line "${c}/tenir.log" \
-    "argv: onboard --yes --approve build,placement --kubeconfig ${made}/kubeconfig --context kind-tenir-any-test ${rest} --image-credential-provider-config /etc/srv/kubernetes/cri_auth_config.yaml --image-credential-provider-bin-dir /home/kubernetes/bin"
+    "argv: onboard --yes --approve build,placement --kubeconfig ${made}/kubeconfig --context kind-tenir-any-test $(as_typed "${rest}") --image-credential-provider-config /etc/srv/kubernetes/cri_auth_config.yaml --image-credential-provider-bin-dir /home/kubernetes/bin"
   check "it takes the cluster down" says_line "${c}/stand-ins.log" "argv: down ${made}"
 }
 

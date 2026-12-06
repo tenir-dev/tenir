@@ -70,6 +70,10 @@ data:
     size is not written: a platform installed before the parameter keeps its
     settings, and so its Job, byte for byte. #}
 {%- set size = params.databaseVolumeSize if params.databaseVolumeSize != "500Gi" else "" -%}
+{#- The Secret that tenir-manifests points both sidecars at: the one the
+    charter names, or none when it names none. A charter of 0.8.0 gives no
+    such setting, and the sidecars read ate-snapshot-store-keys. #}
+{%- set secret = params.snapshotSecret if params.snapshotSettings else "" -%}
 apiVersion: v1
 kind: ConfigMap
 metadata:

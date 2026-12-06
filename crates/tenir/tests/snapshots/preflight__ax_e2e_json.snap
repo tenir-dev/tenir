@@ -56,7 +56,7 @@ expression: report
     {
       "id": "snapshot-storage",
       "pack": "agent-substrate",
-      "reason": "no bucket is named for snapshots: give an S3-compatible bucket's endpoint, name, region and keys file (--snapshot-endpoint, --snapshot-bucket, --snapshot-region and --snapshot-keys)",
+      "reason": "nothing is given for snapshots: give Agent Substrate's storage settings, storage.snapshotLocation at least (--snapshot-setting), and the Secret its object-store plugin reads, if any (--snapshot-secret)",
       "source": "Agent Substrate v1.0.1, docs/guides/operator-install.md, Settings: storage.*. Tenir, docs/reference/upstream.md, Snapshot storage",
       "status": "unknown"
     },

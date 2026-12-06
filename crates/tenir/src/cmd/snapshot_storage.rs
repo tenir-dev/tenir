@@ -189,25 +189,53 @@ mod tests {
                 .expect_err("refused")
                 .to_string()
         };
+        assert!(refused(&[], &["ATE_STORAGE_BACKEND=s3"], None).contains("--snapshot-setting"),);
         assert!(
-            refused(&[], &["ATE_STORAGE_BACKEND=s3"], None).contains("--snapshot-setting"),
+            refused(&["storage.bucketName=acme"], &[], None)
+                .contains("storage.snapshotLocation is missing")
         );
-        assert!(refused(&["storage.bucketName=acme"], &[], None).contains("storage.snapshotLocation is missing"));
-        assert!(refused(&["namespace=acme", "storage.snapshotLocation=s3://a/"], &[], None)
-            .starts_with("--snapshot-setting namespace: is not one of Agent Substrate's storage settings"));
-        assert!(refused(&["storage.snapshotLocation=s3://a/\nkind: Secret"], &[], None)
-            .contains("a line break"));
-        assert!(refused(&["storage.snapshotLocation=s3://a/"], &["1BAD=x"], None)
-            .starts_with("--snapshot-plugin-env 1BAD:"));
-        assert!(refused(&["storage.snapshotLocation=s3://a/"], &[], Some("Not_A_Name"))
-            .starts_with("--snapshot-secret"));
+        assert!(
+            refused(
+                &["namespace=acme", "storage.snapshotLocation=s3://a/"],
+                &[],
+                None
+            )
+            .starts_with(
+                "--snapshot-setting namespace: is not one of Agent Substrate's storage settings"
+            )
+        );
+        assert!(
+            refused(
+                &["storage.snapshotLocation=s3://a/\nkind: Secret"],
+                &[],
+                None
+            )
+            .contains("a line break")
+        );
+        assert!(
+            refused(&["storage.snapshotLocation=s3://a/"], &["1BAD=x"], None)
+                .starts_with("--snapshot-plugin-env 1BAD:")
+        );
+        assert!(
+            refused(
+                &["storage.snapshotLocation=s3://a/"],
+                &[],
+                Some("Not_A_Name")
+            )
+            .starts_with("--snapshot-secret")
+        );
         assert!(refused(&["storage.snapshotLocation"], &[], None).contains("KEY=VALUE"));
-        assert!(refused(
-            &["storage.snapshotLocation=s3://a/", "storage.snapshotLocation=s3://b/"],
-            &[],
-            None
-        )
-        .contains("given twice"));
+        assert!(
+            refused(
+                &[
+                    "storage.snapshotLocation=s3://a/",
+                    "storage.snapshotLocation=s3://b/"
+                ],
+                &[],
+                None
+            )
+            .contains("given twice")
+        );
     }
 
     #[test]

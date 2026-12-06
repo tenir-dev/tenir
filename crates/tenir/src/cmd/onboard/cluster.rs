@@ -222,7 +222,10 @@ pub async fn architectures(
 }
 
 /// A client of the context that can only read.
-pub(crate) async fn reader(kubeconfig: Option<&Path>, context: &str) -> Result<Reader, tenir_cluster::Error> {
+pub(crate) async fn reader(
+    kubeconfig: Option<&Path>,
+    context: &str,
+) -> Result<Reader, tenir_cluster::Error> {
     match kubeconfig {
         Some(path) => Reader::from_kubeconfig(path, Some(context)).await,
         None => Reader::from_default_kubeconfig(Some(context)).await,
@@ -252,15 +255,9 @@ pub async fn read_preflight(
             .apiserver_version()
             .await
             .map_err(|e| format!("it does not answer: {e}"))?;
-        let observed = preflight::collect(
-            &reader,
-            registry,
-            credentials,
-            false,
-            storage,
-        )
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+        let observed = preflight::collect(&reader, registry, credentials, false, storage)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
         preflight::judge(observed, volume).map_err(|e| format!("{e:#}"))
     };
     match tokio::time::timeout(limit, read).await {
