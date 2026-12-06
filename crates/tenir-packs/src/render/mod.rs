@@ -187,7 +187,8 @@ pub fn render_with(
         .map(|((_, file), patch)| (file, patch))
         .collect();
     let charter = record.charters.get(cluster);
-    let registry = charter.and_then(|charter| charter.must_reuse.registry.as_ref());
+    let registry = charter.and_then(|charter| charter.registry());
+    let mirror = registry.and_then(|registry| registry.mirror());
     let webhooks: Vec<String> = charter
         .map(|c| {
             c.notify
@@ -204,11 +205,12 @@ pub fn render_with(
         webhooks,
         slack: charter.is_some_and(|c| c.slack.is_some()),
         console: charter.and_then(|c| c.console.clone()),
+        registry: charter.and_then(|c| c.registry.clone()),
     };
     let kept = |path: &RecordPath| committed.files.get(&path.to_string()).cloned();
     let waiting = waiting::waiting(record, committed, cluster, packs)?;
     let system = system::render(
-        cluster, platform, &patches, registry, &charted, packs, marks, &kept, &waiting,
+        cluster, platform, &patches, mirror, &charted, packs, marks, &kept, &waiting,
     );
     let workloads = workload::render(cluster, platform, charter, packs, marks);
     let mut tree = match (system, workloads) {

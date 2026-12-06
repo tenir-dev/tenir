@@ -83,7 +83,7 @@ The gate is `tenir verify`, run by the workflow `.github/workflows/tenir-verify.
 
 ### Who checks the images
 
-The check on GitHub reads the record and no registry. The keeper alone checks the images, inside the cluster, with the Secret `tenir-registry-read`. For each placement that a commit on `main` adds or changes, it checks that the wrapped image is the original plus exactly AX's runner layer, and that the command is the image's own.
+The check on GitHub reads the record and no registry. The keeper alone checks the images, inside the cluster, with the read Secret the charter names under `registry`. For each placement that a commit on `main` adds or changes, it checks that the wrapped image is the original plus exactly AX's runner layer, and that the command is the image's own.
 
 - **A wrong image is not applied.** The keeper refuses the commit, whoever brought it and even when `tenir/verify` passed on its pull request, a pull request of Tenir's own included. It opens a decision that names the image and what is wrong with it, and the cluster stays on the last commit that passed.
 - **An image the keeper cannot read is not applied either.** The keeper refuses the commit in the same way, and its log and `tenir status` say why. It tries again every five minutes, and applies the commit once the image is read and passes.
@@ -161,9 +161,9 @@ No secret value belongs in the record. `tenir install` prints placeholders for t
 | --- | --- | --- | --- |
 | `tenir-github-app`: Tenir's app ID, installation ID and private key, and the `tenir-verify` app's ID | `tenir-system` | Ops | Mounted into the keeper's pod |
 | The engine's model, in the Secret that `tenir keeper --engine-model-secret` names: its `key`, its `url`, the `model`, and optionally the `provider`, `openai` or `anthropic` | `tenir-system`; optional, and read only when the keeper is started with that flag, which no manifest Tenir ships sets | Ops | Mounted into engine pods |
-| `tenir-registry-push`: a push credential for the charter's registry | `tenir-system` | Ops, or `tenir onboard` from the file of `--registry-auth` | Mounted into wrap Jobs |
-| `tenir-registry-read`: a pull credential for the charter's registry | `tenir-system`; optional | Ops, or `tenir onboard` from the file of `--registry-read-auth`, else `--registry-auth` | Mounted into the keeper's pod, which checks the images that a commit on `main` places, the declared images and, when Tenir's image is in that registry, the releases' tags with it |
-| `tenir-registry-pull`: the same pull credential, for kubelet | Each namespace `tenir install` applies; only with `tenir onboard --pull-secret` | `tenir onboard` | Named on every service account there; Agent Substrate's `atelet` never reads it |
+| The registry's push credential, of type `kubernetes.io/dockerconfigjson`, in the Secret the charter's `registry.pushSecret` names | `tenir-system` | Ops | Mounted into wrap Jobs, which push to `registry.wraps`, and into the keeper's pod when the charter names no `registry.readSecret` |
+| The registry's read credential, in the Secret `registry.readSecret` names; without it, the keeper reads with the push Secret | `tenir-system`; optional | Ops | Mounted into the keeper's pod, which checks the images that a commit on `main` places, the declared images and, when Tenir's image is in that registry, the releases' tags with it |
+| A pull secret for kubelet, in the Secret `registry.pullSecret` names | `tenir-system`; optional | Ops | Named on every service account of the `tenir` pack and on the wrap Jobs; Agent Substrate's `atelet` never reads it |
 | Each crew's webhook, named in the charter's `notify`, with its `url` | `tenir-system` | Ops | Read by the keeper, by name |
 | Each team's credentials, named in the charter, labelled `ax.io/credential: "true"` | `tenir-runs-<team>` | Ops | AX, and Agent Substrate's credential provider, which lets each team's atespace resolve the labelled Secrets of its own runs namespace and no other |
 | `tenir-record-repository`: Argo CD's read access to the record | `argocd` | Ops | Argo CD |
@@ -180,7 +180,9 @@ No secret value belongs in the record. `tenir install` prints placeholders for t
 | A person's sign-in from Slack | The Slack process's memory | The device flow, from Slack | The Slack process |
 | A person's session in the console, and with `actForPeople` their GitHub sign-in | The console's memory | "Sign in with GitHub", in the console | The console |
 
-The keeper's account reads no Secret but the webhooks the charter names. It never holds the model key or the push credential: only the Jobs that need them mount them. The keeper hands its GitHub token to `git` through the environment, never as an argument, and an error names only the `git` subcommand.
+Tenir reads no registry credential file and writes no registry credential Secret: ops make each one with the rights they choose, and the charter names it. A charter with the older `mustReuse.registry` uses the Secrets `tenir-registry-push` and `tenir-registry-read` that onboarding wrote up to 0.8; Tenir leaves them, and a `tenir-registry-pull` it wrote, where they are.
+
+The keeper's account reads no Secret but the webhooks the charter names. It never holds the model key: only the Jobs that need it mount it. It holds the push credential only when the charter names no `registry.readSecret`, since it then reads the registry with `registry.pushSecret`; name a read-only Secret there to keep the push credential in the wrap Jobs alone. The keeper hands its GitHub token to `git` through the environment, never as an argument, and an error names only the `git` subcommand.
 
 **The secret filter** removes known secret shapes, using gitleaks' rules and Stakpak's. Text passes through it before it reaches an engine job, before `/status` serves it, before the end of a trial's log goes onto a card, before a notification is posted, and before the agent's model sees what the agent read.
 

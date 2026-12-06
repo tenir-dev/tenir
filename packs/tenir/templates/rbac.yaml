@@ -2,6 +2,11 @@
     SPDX-License-Identifier: Apache-2.0 -#}
 apiVersion: v1
 kind: ServiceAccount
+{%- if registry.pullSecret %}
+# The pull secret the charter names under registry, for kubelet's pulls.
+imagePullSecrets:
+  - name: {{ registry.pullSecret }}
+{%- endif %}
 metadata:
   name: tenir-keeper
   namespace: {{ params.namespace }}
@@ -118,6 +123,11 @@ subjects:
 # onto its own Job. The worker-pool pack lets it read the pool's logs.
 apiVersion: v1
 kind: ServiceAccount
+{%- if registry.pullSecret %}
+# The pull secret the charter names under registry, for kubelet's pulls.
+imagePullSecrets:
+  - name: {{ registry.pullSecret }}
+{%- endif %}
 metadata:
   name: tenir-trial
   namespace: {{ params.namespace }}
