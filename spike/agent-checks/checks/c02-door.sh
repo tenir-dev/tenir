@@ -39,6 +39,7 @@ for t in growth support; do kate create atespace "${t}" >/dev/null 2>&1; templat
 pre() { # <team> <agent> <caller> <session> <note>
   local name; name="$2--$(hash_of "$3" "$4")"
   kate create actor "${name}" --template=sample -a "$1" >/dev/null 2>&1
+  until_200 "$1/${name}" /healthz >>"${CHECK_LOG}" 2>&1
   via "$1/${name}" "/note?name=who" -X PUT --data "$5" 2>&1 | tail -n 1 >>"${CHECK_LOG}"
   echo "${name}"
 }
