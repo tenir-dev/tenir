@@ -461,7 +461,7 @@ fn init_refuses_bad_names_and_bot_ops() {
 }
 
 #[test]
-fn init_names_the_snapshot_bucket_when_asked() {
+fn init_passes_the_snapshot_settings_on_when_asked() {
     let repo = tempfile::tempdir().unwrap();
     let out = init(
         repo.path(),
@@ -470,12 +470,16 @@ fn init_names_the_snapshot_bucket_when_asked() {
             "lab",
             "--ops",
             "avery",
-            "--snapshot-endpoint",
-            "https://fsn1.your-objectstorage.com",
-            "--snapshot-bucket",
-            "acme-ate-snapshots",
-            "--snapshot-region",
-            "fsn1",
+            "--snapshot-setting",
+            "storage.snapshotLocation=s3://acme-ate-snapshots/",
+            "--snapshot-setting",
+            "storage.bucketName=acme-ate-snapshots",
+            "--snapshot-plugin-env",
+            "ATE_STORAGE_BACKEND=s3",
+            "--snapshot-plugin-env",
+            "AWS_S3_USE_PATH_STYLE=true",
+            "--snapshot-secret",
+            "acme-snapshot-keys",
         ],
     );
     assert!(
@@ -485,7 +489,7 @@ fn init_names_the_snapshot_bucket_when_asked() {
     );
     let charter = std::fs::read_to_string(repo.path().join("charter/lab.yaml")).unwrap();
     assert!(
-        charter.contains("\nsnapshotStorage: { endpoint: \"https://fsn1.your-objectstorage.com\", bucket: acme-ate-snapshots, region: fsn1 }\n"),
+        charter.contains("\nsnapshotStorage:\n  settings:\n    storage.bucketName: \"acme-ate-snapshots\"\n    storage.snapshotLocation: \"s3://acme-ate-snapshots/\"\n  plugin:\n    \"ATE_STORAGE_BACKEND\": \"s3\"\n    \"AWS_S3_USE_PATH_STYLE\": \"true\"\n  secret: acme-snapshot-keys\n"),
         "{charter}"
     );
     let (snapshot, errors) = Snapshot::from_dir(repo.path()).unwrap();
@@ -498,31 +502,38 @@ fn init_names_the_snapshot_bucket_when_asked() {
         .snapshot_storage
         .clone()
         .unwrap();
-    assert_eq!(storage.bucket.as_str(), "acme-ate-snapshots");
-    assert_eq!(storage.region(), "fsn1");
+    assert_eq!(
+        storage.location().as_deref(),
+        Some("s3://acme-ate-snapshots/")
+    );
+    assert_eq!(storage.secret(), Some("acme-snapshot-keys"));
 
     for (args, why) in [
         (
-            &["--snapshot-endpoint", "https://objects.example.com"][..],
-            "--snapshot-bucket",
+            &["--snapshot-plugin-env", "ATE_STORAGE_BACKEND=s3"][..],
+            "give --snapshot-setting storage.snapshotLocation",
+        ),
+        (
+            &["--snapshot-setting", "storage.bucketName=acme"][..],
+            "storage.snapshotLocation is missing",
         ),
         (
             &[
-                "--snapshot-endpoint",
-                "https://objects.example.com",
-                "--snapshot-bucket",
-                "Acme_Snapshots",
+                "--snapshot-setting",
+                "storage.snapshotLocation=s3://acme/",
+                "--snapshot-setting",
+                "ateapi.logLevel=debug",
             ][..],
-            "not a bucket's name",
+            "--snapshot-setting ateapi.logLevel: is not one of Agent Substrate's storage settings",
         ),
         (
             &[
-                "--snapshot-endpoint",
-                "objects.example.com",
-                "--snapshot-bucket",
-                "acme",
+                "--snapshot-setting",
+                "storage.snapshotLocation=s3://acme/",
+                "--snapshot-plugin-env",
+                "AWS_ENDPOINT_URL=https://x.example.com/{bucket}",
             ][..],
-            "neither https:// nor http://",
+            "a character YAML reads as its own",
         ),
     ] {
         let repo = tempfile::tempdir().unwrap();

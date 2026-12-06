@@ -23,9 +23,9 @@ use tenir_record::charter::{Allocation, DatabaseVolume, ImageCredentialProvider}
 
 use super::gh::GitHub;
 use super::plan;
-use crate::cmd::bucket::Bucket;
 use crate::cmd::init::{self, Init};
 use crate::cmd::preflight;
+use tenir_record::charter::SnapshotSettings;
 
 /// The quickstart's share for the first team, and for a draft.
 const TEAM_SHARE: &str = "{ cpu: \"1\", memory: 1Gi, atOnce: 1 }";
@@ -69,8 +69,9 @@ pub struct Inputs<'a> {
     pub registry: &'a str,
     /// What preflight reads the registry with: the read credentials' file.
     pub credentials: CredentialSource,
-    /// The bucket for snapshots, which preflight asks and the charter names.
-    pub snapshot: Option<&'a Bucket>,
+    /// Agent Substrate's storage settings for snapshots, which preflight
+    /// judges and the charter passes on.
+    pub snapshot: Option<&'a SnapshotSettings>,
     /// The nodes' image credential provider, which the charter names.
     pub image_credential_provider: Option<&'a ImageCredentialProvider>,
     /// The volume of Agent Substrate's database, which preflight judges
@@ -118,18 +119,18 @@ fn block(text: &str, start: &str, end: &str) -> anyhow::Result<String> {
     Ok(text[from..to].to_owned())
 }
 
-/// What the charter names besides its people: the bucket for snapshots, the
-/// nodes' image credential provider and Agent Substrate's database volume.
+/// What the charter names besides its people: the settings for snapshots,
+/// the nodes' image credential provider and Agent Substrate's database volume.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Named<'a> {
-    pub snapshot: Option<&'a Bucket>,
+    pub snapshot: Option<&'a SnapshotSettings>,
     pub provider: Option<&'a ImageCredentialProvider>,
     pub volume: Option<&'a DatabaseVolume>,
 }
 
 /// The record's files: `tenir init`'s from preflight's report, with the
-/// charter as the quickstart's step 4 changes it, the bucket for snapshots
-/// in its `snapshotStorage`, the nodes' image credential provider in its
+/// charter as the quickstart's step 4 changes it, the settings for
+/// snapshots in its `snapshotStorage`, the nodes' image credential provider in its
 /// `imageCredentialProvider`, and the database volume in its
 /// `databaseVolume`.
 pub fn files(
@@ -145,11 +146,6 @@ pub fn files(
         provider,
         volume,
     } = named;
-    let storage = init::SnapshotStorageArgs {
-        snapshot_endpoint: snapshot.map(|b| b.endpoint.clone()),
-        snapshot_bucket: snapshot.map(|b| b.bucket.clone()),
-        snapshot_region: snapshot.map(|b| b.region.clone()),
-    };
     let args = Init {
         repo: ".".into(),
         cluster: cluster.to_owned(),
@@ -162,7 +158,7 @@ pub fn files(
     for (path, content) in &mut files {
         if path.starts_with("charter/") {
             let charter = charter_for(content, login, team)?;
-            let charter = init::charter_with_storage(&charter, &storage)?;
+            let charter = init::charter_with_storage(&charter, snapshot)?;
             let charter = init::charter_with_provider(&charter, provider)?;
             *content = init::charter_with_database_volume(&charter, volume)?;
         }
@@ -342,21 +338,16 @@ pub async fn make(
         None => Reader::from_default_kubeconfig(Some(inputs.context)).await,
     }
     .map_err(|e| anyhow::anyhow!("reading {}: {e}", inputs.context))?;
+    let storage = inputs
+        .snapshot
+        .cloned()
+        .map(tenir_record::charter::SnapshotStorage::Settings);
     let observed = preflight::collect(
         &reader,
         Some(inputs.registry),
         inputs.credentials.clone(),
         false,
-        // The step `preflight` asked the bucket from the cluster; this report
-        // only reads.
-        inputs.snapshot.map(|bucket| {
-            (
-                bucket,
-                crate::cmd::bucket::Cluster::Skip(
-                    "the step preflight asked it from the cluster".to_owned(),
-                ),
-            )
-        }),
+        storage.as_ref(),
     )
     .await?;
     let report = preflight::report_json(
@@ -538,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn the_charter_names_the_bucket_and_never_its_keys() {
+    fn the_charter_passes_the_settings_on_and_names_the_secret() {
         let observed = serde_json::from_str(include_str!(
             "../../../tests/fixtures/preflight/ax-e2e.json"
         ))
@@ -546,13 +537,19 @@ mod tests {
         let report =
             preflight::report_json(observed, preflight::Judging::default()).expect("report");
         let report = report.as_str();
-        let bucket = Bucket {
-            endpoint: "https://fsn1.your-objectstorage.com".to_owned(),
-            bucket: "acme-snapshots".to_owned(),
-            region: "fsn1".to_owned(),
-            keys: "/home/alice/snapshot-keys.env".into(),
+        let storage = SnapshotSettings {
+            settings: [
+                ("storage.snapshotLocation", "s3://acme-snapshots/"),
+                ("storage.bucketName", "acme-snapshots"),
+            ]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .into(),
+            plugin: [("ATE_STORAGE_BACKEND", "s3")]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into(),
+            secret: Some(tenir_record::Name::new("acme-snapshot-keys").expect("a name")),
         };
-        let charter = |snapshot: Option<&Bucket>| {
+        let charter = |snapshot: Option<&SnapshotSettings>| {
             files(
                 "lab",
                 "alice",
@@ -570,14 +567,21 @@ mod tests {
             .expect("the charter")
             .1
         };
-        let named = charter(Some(&bucket));
+        let named = charter(Some(&storage));
         assert!(
             named.contains(
-                "\nsnapshotStorage: { endpoint: \"https://fsn1.your-objectstorage.com\", bucket: acme-snapshots, region: fsn1 }\n"
+                "\nsnapshotStorage:\n  settings:\n    storage.bucketName: \"acme-snapshots\"\n    storage.snapshotLocation: \"s3://acme-snapshots/\"\n  plugin:\n    \"ATE_STORAGE_BACKEND\": \"s3\"\n  secret: acme-snapshot-keys\n"
             ),
             "{named}"
         );
-        assert!(!named.contains("/home/alice/snapshot-keys.env"), "{named}");
+        let parsed: tenir_record::charter::Charter =
+            tenir_record::parse::from_yaml(&named).expect("a valid charter");
+        assert_eq!(
+            parsed.snapshot_storage,
+            Some(tenir_record::charter::SnapshotStorage::Settings(
+                storage.clone()
+            ))
+        );
         assert!(!charter(None).contains("\nsnapshotStorage:"));
     }
 

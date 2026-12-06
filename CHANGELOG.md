@@ -4,6 +4,27 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+**The snapshot store is yours: the charter passes Agent Substrate's own settings on, and Tenir holds none of its keys** ([#214](https://github.com/tenir-dev/tenir/issues/214), [decision record 0015](https://github.com/tenir-dev/tenir/pull/215)). The charter's `snapshotStorage` takes Agent Substrate's storage settings, under the installer's own names, the environment of its object-store plugin, and the name of a Secret that you make in `ate-system`:
+
+```yaml
+snapshotStorage:
+  settings:
+    storage.snapshotLocation: s3://acme-snapshots/
+    storage.bucketName: acme-snapshots
+  plugin:
+    ATE_STORAGE_BACKEND: s3
+    AWS_ENDPOINT_URL: https://fsn1.your-objectstorage.com
+  secret: acme-snapshot-keys
+```
+
+The plugin speaks S3 and GCS. On GKE, the settings alone (`storage.snapshotLocation: gs://<bucket>/`, `storage.bucketName`, `storage.transferGSAName` and `gcp.projectID`) take Agent Substrate's own GCS path again, where each snapshot transfer runs on a token scoped to its actor and no node holds a key. That path has not run with Tenir yet. A charter that 0.8.0 or 0.8.1 wrote, with `snapshotStorage: { endpoint, bucket, region }`, reads and renders as before, with the Secret `ate-snapshot-store-keys` that their onboarding wrote; it stays on the cluster. To move to the new form, write its settings and name that Secret, or another one.
+
+### Changed
+
+- **Breaking: Tenir reads no key file for the snapshot store and writes no Secret for it.** `tenir install --snapshot-keys` is gone, and so are `--snapshot-endpoint`, `--snapshot-bucket`, `--snapshot-region` and `--snapshot-keys` of `tenir onboard`, `tenir init` and `tenir preflight`. They take `--snapshot-setting KEY=VALUE` and `--snapshot-plugin-env NAME=VALUE`, each repeated, and `--snapshot-secret NAME`. When the Secret named is not in `ate-system`, `tenir onboard`'s step `preflight` prints the two `kubectl` commands that make it and waits until it is there. A state of 0.8.0 or 0.8.1's `tenir onboard` that kept a bucket and its keys' file stops, before the record, with the commands that make the Secret from that file and the new flags to give; once the record's charter names that bucket, the step `install` waits until `ate-snapshot-store-keys` is there.
+- **Preflight confirms the snapshot settings and never chooses a store.** Its `snapshot-storage` requirement is met when `storage.snapshotLocation` is given and the Secret the plugin reads, if any, is in Agent Substrate's namespace, read from its metadata alone: the one named, or `ate-snapshot-store-keys` for a bucket in the form of 0.8.0 and 0.8.1. It is not met when that Secret is missing, and unknown when nothing is given. Its signed `HEAD` on an S3 bucket is gone, and with it 0.8.1's check from the cluster ([#185](https://github.com/tenir-dev/tenir/issues/185)): its pod in `default`, `tenir check-bucket` and `tenir preflight --image-repository`. They judged one kind of store. `tenir preflight --charter` judges the charter's `snapshotStorage`, in either form, in place of the `--snapshot-*` flags. The first snapshot that Agent Substrate writes proves the store works.
+- Agent Substrate's pack takes `snapshotSettings` and `snapshotPlugin`, maps that a template writes key by key, and `snapshotSecret`. A pack's parameter may now declare a `shape`: `storage-settings` and `environment`, maps whose keys must be the `storage.` settings and `gcp.projectID`, or environment variable names, and `name`. The renderer holds each shape, so a change to `platform.yaml` can name no other installer setting and no Secret that is not a name. A map's values still write no YAML; since they are written as JSON strings, they may hold `&`, `%`, `#` and `'`. A plugin variable whose name looks like a credential, such as `AWS_SECRET_ACCESS_KEY`, is refused, since the charter holds it in the clear, and so is an `LD_` variable. Tenir's installer image is rebuilt: it points both object-store sidecars at the Secret the charter names, which they need to start, and in a pod, as the installer's Jobs run, Agent Substrate's installer no longer asks `gcloud` for GKE credentials when `gcp.projectID` is set. The installer's Jobs name a new digest.
+
 ### Fixed
 
 - **Preflight's `room` check asks for what Tenir's install of Agent Substrate requests: 2310m CPU and 1824 MiB.** It asked for 1810m and 2626 MiB, measured with Agent Substrate's kind setup, which trims its PostgreSQL. Tenir installs Agent Substrate without the kind setup, where the database alone requests 2 CPUs, so a cluster could pass preflight and then leave the database or the workers Pending. The keeper's build pull request now says "Footprint of agent-substrate" for that figure, which it called the measured footprint of the shared components. The docs list the requests of the whole platform, about 5 CPUs and 5 GiB, and the end-to-end suite's Docker needs 6 CPUs as well as 8 GiB. The quickstart's 6 CPUs and 8 GiB free stay as they were.

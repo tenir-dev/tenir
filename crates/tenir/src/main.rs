@@ -99,10 +99,6 @@ enum Command {
     /// Run one engine job, in its pod: the keeper starts it.
     #[command(hide = true)]
     EngineJob(cmd::engine_job::EngineJob),
-    /// Ask the snapshot bucket for a signed HEAD, with the keys from the
-    /// environment; run by preflight's pod in the cluster.
-    #[command(hide = true)]
-    CheckBucket(cmd::bucket::CheckBucket),
 }
 
 /// The exit status of a command line that does not parse.
@@ -160,7 +156,6 @@ fn main() -> ExitCode {
         Some(Command::RunDriver(args)) => cmd::run_driver::run(&args),
         Some(Command::RestartDeployment(args)) => cmd::restart::run(&args),
         Some(Command::EngineJob(args)) => cmd::engine_job::run(&args),
-        Some(Command::CheckBucket(args)) => cmd::bucket::check(&args),
     };
     match result {
         Ok(code) => code,

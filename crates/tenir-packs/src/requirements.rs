@@ -36,8 +36,9 @@ pub struct Observations {
     pub capacity: Option<Capacity>,
     /// The registry probe's result for the charter's registry.
     pub registry: Option<RegistryAccess>,
-    /// The snapshot bucket probe's result. `None` when no bucket is named.
-    pub bucket: Option<BucketAccess>,
+    /// What is given for snapshots, and whether the Secret it names is on
+    /// the cluster. `None` when nothing is given.
+    pub snapshot_storage: Option<SnapshotStorageSeen>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,26 +124,26 @@ pub struct RegistryAccess {
     pub signed_pull: Option<Result<(), String>>,
 }
 
-/// What the S3-compatible bucket named for snapshots answered.
-#[derive(Debug, Clone)]
-pub struct BucketAccess {
-    /// The bucket, as `<endpoint>/<bucket>`.
-    pub bucket: String,
-    pub answer: BucketAnswer,
+/// What is given for snapshots, as preflight judges it without knowing the
+/// store: where Agent Substrate keeps them, and the Secret its plugin reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotStorageSeen {
+    /// `storage.snapshotLocation`, when it is given.
+    pub location: Option<String>,
+    /// The Secret the plugin reads its keys from, by name, and whether it
+    /// is there.
+    pub object: Option<NamedObject>,
 }
 
-/// What the bucket answered, as preflight judges it: from the cluster when
-/// the cluster was asked, else from the machine preflight runs on.
+/// A Kubernetes object named for the object-store plugin, a Secret, in the
+/// namespace where the plugin runs, and whether it is there: `Ok` with the
+/// answer, read from its metadata alone, or why that is not known. It holds
+/// the object's name, never what the object holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BucketAnswer {
-    /// It answered a request signed with the keys given. `from` says from
-    /// where, such as `from the cluster`, and what else was seen; empty
-    /// when there is nothing to add.
-    Answered { from: String },
-    /// It did not answer where it has to, and why.
-    Refused(String),
-    /// Whether the cluster reaches it is not known, and why.
-    Unknown(String),
+pub struct NamedObject {
+    pub name: String,
+    pub namespace: String,
+    pub found: Result<bool, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -641,26 +642,50 @@ fn registry(observed: &Observations) -> (Status, String) {
 }
 
 fn snapshot_storage(observed: &Observations) -> (Status, String) {
-    match &observed.bucket {
-        None => (
+    let Some(seen) = &observed.snapshot_storage else {
+        return (
             Status::Unknown,
-            "no bucket is named for snapshots: give an S3-compatible bucket's endpoint, name, \
-             region and keys file (--snapshot-endpoint, --snapshot-bucket, --snapshot-region and \
-             --snapshot-keys)"
+            "nothing is given for snapshots: give Agent Substrate's storage settings, \
+             storage.snapshotLocation at least (--snapshot-setting), and the Secret its \
+             object-store plugin reads, if any (--snapshot-secret)"
                 .to_owned(),
+        );
+    };
+    let Some(location) = &seen.location else {
+        return (
+            Status::NotMet,
+            "storage.snapshotLocation is not given: Agent Substrate keeps snapshots under it, \
+             such as s3://<bucket>/ or gs://<bucket>/"
+                .to_owned(),
+        );
+    };
+    let Some(NamedObject {
+        name,
+        namespace,
+        found,
+    }) = &seen.object
+    else {
+        return (
+            Status::Met,
+            format!("snapshots go under {location}, with no Secret named"),
+        );
+    };
+    match found {
+        Ok(true) => (
+            Status::Met,
+            format!("snapshots go under {location}, and the Secret {name} is in {namespace}"),
         ),
-        Some(BucketAccess { bucket, answer }) => match answer {
-            BucketAnswer::Answered { from } if from.is_empty() => (
-                Status::Met,
-                format!("{bucket} answers a request signed with the keys given"),
+        Ok(false) => (
+            Status::NotMet,
+            format!(
+                "the Secret {name} is not in {namespace}: make it there with the keys the \
+                 object-store plugin reads"
             ),
-            BucketAnswer::Answered { from } => (
-                Status::Met,
-                format!("{bucket} answers a request signed with the keys given, {from}"),
-            ),
-            BucketAnswer::Refused(why) => (Status::NotMet, format!("{bucket} {why}")),
-            BucketAnswer::Unknown(why) => (Status::Unknown, format!("{bucket} {why}")),
-        },
+        ),
+        Err(why) => (
+            Status::Unknown,
+            format!("whether the Secret {name} is in {namespace} is not known: {why}"),
+        ),
     }
 }
 
@@ -1320,64 +1345,62 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_storage_answered_refused_unknown_and_unnamed() {
-        let with = |answer: BucketAnswer| Observations {
-            bucket: Some(BucketAccess {
-                bucket: "https://s3.example.net/snapshots".to_owned(),
-                answer,
+    fn snapshot_storage_given_missing_unknown_and_unnamed() {
+        let with = |location: Option<&str>, found: Option<Result<bool, String>>| Observations {
+            snapshot_storage: Some(SnapshotStorageSeen {
+                location: location.map(str::to_owned),
+                object: found.map(|found| NamedObject {
+                    name: "acme-snapshot-keys".to_owned(),
+                    namespace: "ate-system".to_owned(),
+                    found,
+                }),
             }),
             ..Observations::default()
         };
         assert_eq!(
+            status(Check::SnapshotStorage, &with(Some("gs://acme/"), None)),
+            (
+                Status::Met,
+                "snapshots go under gs://acme/, with no Secret named".to_owned()
+            )
+        );
+        assert_eq!(
             status(
                 Check::SnapshotStorage,
-                &with(BucketAnswer::Answered {
-                    from: String::new()
-                })
+                &with(Some("s3://acme/"), Some(Ok(true)))
             ),
             (
                 Status::Met,
-                "https://s3.example.net/snapshots answers a request signed with the keys given"
+                "snapshots go under s3://acme/, and the Secret acme-snapshot-keys is in ate-system"
                     .to_owned()
             )
         );
-        assert_eq!(
-            status(
-                Check::SnapshotStorage,
-                &with(BucketAnswer::Answered {
-                    from: "from the cluster".to_owned()
-                })
-            ),
-            (
-                Status::Met,
-                "https://s3.example.net/snapshots answers a request signed with the keys given, from the cluster"
-                    .to_owned()
-            )
+        let (missing, why) = status(
+            Check::SnapshotStorage,
+            &with(Some("s3://acme/"), Some(Ok(false))),
         );
-        assert_eq!(
-            status(
-                Check::SnapshotStorage,
-                &with(BucketAnswer::Unknown("could not be reached".to_owned()))
-            ),
-            (
-                Status::Unknown,
-                "https://s3.example.net/snapshots could not be reached".to_owned()
-            )
+        assert_eq!(missing, Status::NotMet);
+        assert!(
+            why.starts_with("the Secret acme-snapshot-keys is not in ate-system"),
+            "{why}"
         );
-        assert_eq!(
-            status(
-                Check::SnapshotStorage,
-                &with(BucketAnswer::Refused(
-                    "refused the keys given (HTTP 403)".to_owned()
-                ))
+        let (unknown, why) = status(
+            Check::SnapshotStorage,
+            &with(
+                Some("s3://acme/"),
+                Some(Err("secrets is forbidden".to_owned())),
             ),
-            (
-                Status::NotMet,
-                "https://s3.example.net/snapshots refused the keys given (HTTP 403)".to_owned()
-            )
+        );
+        assert_eq!(unknown, Status::Unknown);
+        assert!(why.ends_with("secrets is forbidden"), "{why}");
+        let (no_location, why) = status(Check::SnapshotStorage, &with(None, None));
+        assert_eq!(no_location, Status::NotMet);
+        assert!(
+            why.starts_with("storage.snapshotLocation is not given"),
+            "{why}"
         );
         let (unnamed, why) = status(Check::SnapshotStorage, &Observations::default());
         assert_eq!(unnamed, Status::Unknown);
-        assert!(why.contains("--snapshot-bucket"), "{why}");
+        assert!(why.contains("--snapshot-setting"), "{why}");
     }
 }

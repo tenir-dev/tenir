@@ -66,6 +66,75 @@ macro_rules! string_schema {
     };
 }
 
+/// Whether a value can stand in YAML as it is, as a value and nothing more:
+/// no line break, no quote, no comment, no flow collection's brackets, no
+/// anchor, alias, tag or block indicator, and no ": " that would start a
+/// mapping. A comma stays allowed, as a list's separator. No value that a
+/// pack's templates write, or that the charter passes on, writes YAML.
+pub fn is_plain(text: &str) -> bool {
+    !text.contains(": ")
+        && !text.ends_with(':')
+        && !text.contains([
+            '\n', '\r', '"', '\'', '#', '{', '}', '[', ']', '&', '*', '!', '|', '>', '%', '`',
+        ])
+}
+
+/// Whether a value that a template writes as a JSON string, with
+/// `tojson`, can stand there as itself: [`is_plain`]'s rule, but `&`, `%`,
+/// `#` and `'` are allowed, since a JSON string holds them as they are. So an
+/// endpoint with a query string passes.
+pub fn is_plain_quoted(text: &str) -> bool {
+    is_plain(&text.replace(['&', '%', '#', '\''], ""))
+}
+
+/// Whether `key` is one of Agent Substrate's installer settings that a
+/// charter may pass on: one of the `storage.` group, such as
+/// `storage.snapshotLocation`, or `gcp.projectID`, which the email of the
+/// transfer account on GCS is built in. No other setting: the rest decide
+/// what the installer runs and who may reach it.
+pub fn is_storage_setting(key: &str) -> bool {
+    key == "gcp.projectID"
+        || key.strip_prefix("storage.").is_some_and(|name| {
+            name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                && name.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+/// Whether `name` is an environment variable's name: letters, digits and
+/// `_`, not starting with a digit.
+pub fn is_environment_name(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Why a variable of the object-store plugin's environment may not have
+/// this name, which the charter and a ConfigMap hold in the clear: one that
+/// looks like a credential belongs in the Secret the charter names, and one
+/// that changes how programs load is no store's setting.
+pub fn plugin_variable_problem(name: &str) -> Option<&'static str> {
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("LD_") || upper.starts_with("DYLD_") {
+        return Some("changes how the plugin's programs load, which no store's setting does");
+    }
+    let credential = [
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "SESSION_TOKEN",
+    ]
+    .iter()
+    .any(|word| upper.contains(word))
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_KEY");
+    credential.then_some(
+        "looks like a credential, which goes in the Secret that secret names, never in the record",
+    )
+}
+
 /// A Kubernetes resource quantity such as `4`, `500m`, `1.5` or `8Gi`.
 ///
 /// Two quantities are equal when they denote the same amount, so `1` equals

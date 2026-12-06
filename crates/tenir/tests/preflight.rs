@@ -145,6 +145,31 @@ fn a_charter_s_allocations_size_the_worker_pool() {
     );
 }
 
+/// The charter gives the snapshot storage, as it gives the database volume:
+/// with `--charter`, no `--snapshot-*` flag.
+#[test]
+fn a_charter_takes_the_place_of_the_snapshot_flags() {
+    let charter = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records/trees/lab/charter/lab.yaml");
+    for flag in [
+        "--snapshot-setting",
+        "--snapshot-plugin-env",
+        "--snapshot-secret",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tenir"))
+            .arg("preflight")
+            .arg("--charter")
+            .arg(&charter)
+            .args([flag, "storage.snapshotLocation=s3://a/"])
+            .output()
+            .expect("tenir runs");
+        // Tenir refuses a command line with 64, as sysexits names it.
+        assert_eq!(output.status.code(), Some(64), "{flag}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot be used with"), "{flag}: {stderr}");
+    }
+}
+
 #[test]
 fn something_not_met_exits_with_1() {
     let mut observations = recorded();
@@ -167,90 +192,64 @@ fn something_not_met_exits_with_1() {
 }
 
 #[test]
-fn the_snapshot_bucket_is_judged_by_its_answer_alone() {
+fn the_snapshot_settings_are_confirmed_and_no_store_is_judged() {
     let mut observations = recorded();
-    let output = preflight(&observations, false);
-    let text = stdout(&output);
+    let text = stdout(&preflight(&observations, false));
     assert!(
-        text.contains(
-            "unknown  agent-substrate/snapshot-storage: no bucket is named for snapshots"
-        ),
+        text.contains("unknown  agent-substrate/snapshot-storage: nothing is given for snapshots"),
         "{text}"
     );
+    // A bucket asked by an earlier release is no longer judged.
     observations["bucket"] = json!({
         "bucket": "https://s3.example.net/snapshots",
         "region": "fsn1",
         "answer": { "result": "refused", "status": 403 }
     });
-    let output = preflight(&observations, false);
-    assert_eq!(output.status.code(), Some(1));
-    let text = stdout(&output);
-    assert!(
-        text.contains(
-            "not met  agent-substrate/snapshot-storage: https://s3.example.net/snapshots refused the keys given (HTTP 403)."
-        ),
-        "{text}"
-    );
-    observations["bucket"]["answer"] = json!({ "result": "answered" });
     let text = stdout(&preflight(&observations, false));
     assert!(
-        text.contains(
-            "met      agent-substrate/snapshot-storage: https://s3.example.net/snapshots answers a request signed with the keys given."
-        ),
+        text.contains("unknown  agent-substrate/snapshot-storage: nothing is given for snapshots"),
         "{text}"
     );
-}
-
-#[test]
-fn the_cluster_s_answer_decides_the_snapshot_bucket() {
-    let mut observations = recorded();
-    observations["bucket"] = json!({
-        "bucket": "http://rustfs.rustfs.svc:9000/snapshots",
-        "region": "us-east-1",
-        "answer": { "result": "unreachable", "reason": "dns error" },
-        "fromCluster": { "check": "asked", "answer": { "result": "answered" } }
+    observations["snapshotStorage"] = json!({
+        "location": "gs://acme-snapshots/"
     });
     let text = stdout(&preflight(&observations, false));
     assert!(
         text.contains(
-            "met      agent-substrate/snapshot-storage: http://rustfs.rustfs.svc:9000/snapshots answers a request signed with the keys given, from the cluster, where Agent Substrate asks it; it could not be reached from this machine: dns error."
+            "met      agent-substrate/snapshot-storage: snapshots go under gs://acme-snapshots/, with no Secret named."
         ),
         "{text}"
     );
-    observations["bucket"]["fromCluster"] = json!({
-        "check": "asked",
-        "answer": { "result": "unreachable", "reason": "connection refused" }
+    observations["snapshotStorage"] = json!({
+        "location": "s3://acme-snapshots/",
+        "secret": { "name": "acme-snapshot-keys", "found": true }
     });
+    let text = stdout(&preflight(&observations, false));
+    assert!(
+        text.contains(
+            "met      agent-substrate/snapshot-storage: snapshots go under s3://acme-snapshots/, and the Secret acme-snapshot-keys is in ate-system."
+        ),
+        "{text}"
+    );
+    observations["snapshotStorage"]["secret"] =
+        json!({ "name": "acme-snapshot-keys", "found": false });
     let output = preflight(&observations, false);
     assert_eq!(output.status.code(), Some(1));
     assert!(
         stdout(&output).contains(
-            "not met  agent-substrate/snapshot-storage: http://rustfs.rustfs.svc:9000/snapshots could not be reached from the cluster: connection refused; and it could not be reached from this machine: dns error."
+            "not met  agent-substrate/snapshot-storage: the Secret acme-snapshot-keys is not in ate-system: make it there with the keys the object-store plugin reads."
         ),
         "{}",
         stdout(&output)
     );
-    observations["bucket"]["fromCluster"] = json!({
-        "check": "failed",
-        "reason": "the nodes could not pull registry.example/acme/tenir:0.8.0: ErrImagePull: not found"
+    observations["snapshotStorage"]["secret"] = json!({
+        "name": "acme-snapshot-keys",
+        "unknown": "secrets \"acme-snapshot-keys\" is forbidden"
     });
-    let output = preflight(&observations, false);
-    assert!(
-        stdout(&output).contains(
-            "not met  agent-substrate/snapshot-storage: http://rustfs.rustfs.svc:9000/snapshots could not be reached from this machine: dns error; and the check from the cluster could not run: the nodes could not pull registry.example/acme/tenir:0.8.0: ErrImagePull: not found."
-        ),
-        "{}",
-        stdout(&output)
-    );
-    observations["bucket"]["fromCluster"] = json!({
-        "check": "skipped",
-        "reason": "the step preflight asks it from the cluster"
-    });
-    let output = preflight(&observations, false);
-    let text = stdout(&output);
+    let text = stdout(&preflight(&observations, false));
     assert!(
         text.contains(
-            "unknown  agent-substrate/snapshot-storage: http://rustfs.rustfs.svc:9000/snapshots could not be reached from this machine: dns error; whether the cluster reaches it was not checked: the step preflight asks it from the cluster."
+            "unknown  agent-substrate/snapshot-storage: whether the Secret acme-snapshot-keys is in ate-system is not known: secrets \"acme-snapshot-keys\" is forbidden."
         ),
         "{text}"
     );

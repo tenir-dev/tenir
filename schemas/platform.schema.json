@@ -224,7 +224,7 @@
       "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
     },
     "Parameter": {
-      "description": "A parameter's value: text, a whole number or a flag.",
+      "description": "A parameter's value: text, a whole number, a flag, or a map of text by\nname, for a parameter that the pack takes as a map, such as settings\npassed on from the charter.",
       "anyOf": [
         {
           "type": "boolean"
@@ -235,6 +235,12 @@
         },
         {
           "type": "string"
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       ]
     },

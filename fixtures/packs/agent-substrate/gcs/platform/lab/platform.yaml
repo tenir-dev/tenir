@@ -1,0 +1,18 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.8.1
+components:
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.1
+    parameters:
+      snapshotSettings:
+        storage.snapshotLocation: gs://acme-snapshots/
+        storage.bucketName: acme-snapshots
+        storage.transferGSAName: ate-snapshot-transfer
+        gcp.projectID: acme-ai
+      routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
+      globalOwners: system:serviceaccount:ax-system:ax-server
+    reason: growth/release-notes runs as a task in a gVisor sandbox.
+    workloads: [growth/release-notes]

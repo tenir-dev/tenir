@@ -9,9 +9,10 @@
 #   suite/cluster/s3.sh up <network> <dir>   starts it on <network>, with the
 #                                            bucket tenir-suite-snapshots,
 #                                            and writes its keys to
-#                                            <dir>/snapshot-keys, the file
-#                                            `tenir install --snapshot-keys`
-#                                            reads, of mode 600
+#                                            <dir>/snapshot-keys, of mode
+#                                            600, NAME=VALUE lines that
+#                                            kubectl makes the bucket's
+#                                            Secret from
 #   suite/cluster/s3.sh down <dir>           removes it, when <dir> holds the
 #                                            keys of the one it made
 #

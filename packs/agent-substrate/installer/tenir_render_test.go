@@ -10,12 +10,14 @@ package kustomize
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"go.ate.dev/substrate/cmd/ate-setup/internal/config"
 	"sigs.k8s.io/yaml"
 )
 
@@ -187,6 +189,89 @@ func TestTenirBaseReadsTheSnapshotStore(t *testing.T) {
 		if get(o, "metadata", "name") == "ate-snapshot-store" {
 			t.Error("the base holds an ate-snapshot-store with no setting")
 		}
+	}
+}
+
+// secretRefs are the Secrets a sidecar reads its environment from, each
+// with whether it may be missing.
+func secretRefs(c object) map[string]bool {
+	out := map[string]bool{}
+	list, _ := c["envFrom"].([]any)
+	for _, item := range list {
+		if n, ok := get(item, "secretRef", "name").(string); ok {
+			optional, _ := get(item, "secretRef", "optional").(bool)
+			out[n] = optional
+		}
+	}
+	return out
+}
+
+// A charter of Tenir 0.8.0 gives no Secret: the sidecars read
+// ate-snapshot-store-keys when it is there.
+func TestTenirSnapshotSecretOf080IsOptional(t *testing.T) {
+	dir := manifests(t)
+	tenirManifests(t, dir, nil)
+	for _, c := range sidecars(t, render(t, dir, "base")) {
+		secrets := secretRefs(c)
+		if optional, ok := secrets["ate-snapshot-store-keys"]; !ok || !optional || len(secrets) != 1 {
+			t.Errorf("a sidecar does not read ate-snapshot-store-keys alone, as optional: %v", secrets)
+		}
+	}
+}
+
+// The Secret the charter names is the one both sidecars read, and they do
+// not start without it.
+func TestTenirSnapshotSecretIsTheChartersOwn(t *testing.T) {
+	dir := manifests(t)
+	tenirManifests(t, dir, map[string]string{"snapshot-store-secret": "acme-snapshot-keys"})
+	for _, c := range sidecars(t, render(t, dir, "base")) {
+		secrets := secretRefs(c)
+		if optional, ok := secrets["acme-snapshot-keys"]; !ok || optional || len(secrets) != 1 {
+			t.Errorf("a sidecar does not read acme-snapshot-keys alone, as needed: %v", secrets)
+		}
+		if !contains(refs(c), "configMapRef/ate-snapshot-store") {
+			t.Errorf("a sidecar no longer reads the ConfigMap: %v", refs(c))
+		}
+	}
+}
+
+// A charter that names no Secret: the sidecars read none, so that a store
+// reached with the pods' own identity takes no key from an earlier one.
+func TestTenirNoSnapshotSecret(t *testing.T) {
+	dir := manifests(t)
+	tenirManifests(t, dir, map[string]string{"snapshot-store-secret": ""})
+	for _, c := range sidecars(t, render(t, dir, "base")) {
+		if secrets := secretRefs(c); len(secrets) != 0 {
+			t.Errorf("a sidecar reads a Secret no charter names: %v", secrets)
+		}
+	}
+}
+
+func TestTenirSnapshotSecretMustBeAName(t *testing.T) {
+	for _, name := range []string{"Acme", "a b", "acme\n        - configMapRef:", "../acme", "-acme", "acme_keys"} {
+		dir := manifests(t)
+		folder := t.TempDir()
+		if err := os.WriteFile(filepath.Join(folder, "snapshot-store-secret"), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("sh", os.Getenv("TENIR_MANIFESTS"), folder, dir).CombinedOutput(); err == nil {
+			t.Errorf("the name %q was taken: %s", name, out)
+		}
+	}
+}
+
+// An install on GCS names gcp.projectID, which the transfer account's email
+// is built in. In a pod, as Tenir's installer runs, ate-setup reaches the
+// cluster through the pod's account and asks gcloud for nothing.
+func TestTenirInstallerInAPodAsksNoCredentials(t *testing.T) {
+	c := &config.Config{ProjectID: "acme"}
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	if err := c.EnsureClusterCredentials(context.Background()); err == nil {
+		t.Fatal("outside a pod, a project with no cluster named was taken")
+	}
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+	if err := c.EnsureClusterCredentials(context.Background()); err != nil {
+		t.Errorf("in a pod, gcp.projectID made ate-setup ask for credentials: %v", err)
 	}
 }
 
