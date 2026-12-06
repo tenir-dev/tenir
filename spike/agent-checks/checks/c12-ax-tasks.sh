@@ -56,8 +56,15 @@ runone() { # <task name> <gateway>
   result "C12 task ${name}: actor $(kate get actor "${name}" -a "${AS}" 2>&1 | awk 'NR == 2 {print $1 "/" $2}')"
   log "its egress policy:"
   kate get egress-policy "${name}" -a "${AS}" -o yaml 2>&1 | tee -a "${CHECK_LOG}"
-  log "its log:"
-  kate logs actor "${name}" -a "${AS}" 2>&1 | tee "${OUT}/c12-${name}.log" | tail -n 20 | cut -c1-600 | tee -a "${CHECK_LOG}" >/dev/null
+  log "its log, once the task's command has ended:"
+  local i
+  for i in $(seq 1 45); do
+    kate logs actor "${name}" -a "${AS}" >"${OUT}/c12-${name}.log" 2>&1
+    grep -q 'task command \(completed\|exited\)' "${OUT}/c12-${name}.log" && break
+    sleep 2
+  done
+  log "the command ended after about $((i * 2)) s of waiting"
+  tail -n 20 "${OUT}/c12-${name}.log" | cut -c1-600 | tee -a "${CHECK_LOG}" >/dev/null
 }
 t1=echo-20261206t030000-7f3a
 runone "${t1}" gw

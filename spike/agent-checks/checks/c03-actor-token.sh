@@ -84,4 +84,26 @@ run kate create actor wrongaud--c3 --template=sample -a "${AS}"
 policy https://other.example.com 900 agents.tenir-door.svc agents.tenir-door.svc.cluster.local | kate_in create egress-policy wrongaud--c3 -a "${AS}" -f - | tail -n 1
 out=$(fetch_any "${AS}/wrongaud--c3" "/growth/release-helper/whoami" "&h=Tenir-Session:${sess}" agents.tenir-door.svc agents.tenir-door.svc.cluster.local)
 result "C3 actor token with another audience at the door: $(jq -c '{status, body: (.body | .[0:120]), error}' <<<"${out}")"
+
+step "C3: a mitigation: the egress gateway's upstream trust gets the servicedns CA beside the system roots (an init container merges the files; nothing else changes)"
+kubectl -n ate-system get deployment atenet-egress -o json >"${OUT}/egress-before.json"
+jq 'del(.status)
+ | (.spec.template.spec.containers[] | select(.image | contains("envoy-dataplane"))) as $env
+ | .spec.template.spec.volumes += [{"name":"upstream-ca","emptyDir":{}}]
+ | .spec.template.spec.initContainers = ((.spec.template.spec.initContainers // []) + [{
+     "name":"merge-ca","image":$env.image,
+     "command":["/bin/sh","-c","cat /etc/ssl/certs/ca-certificates.crt /run/servicedns.podcert.ate.dev/trust-bundle.pem > /merged/ca-certificates.crt"],
+     "volumeMounts":[{"name":"upstream-ca","mountPath":"/merged"},{"name":"servicedns","mountPath":"/run/servicedns.podcert.ate.dev","readOnly":true}]}])
+ | (.spec.template.spec.containers[] | select(.image | contains("envoy-dataplane")) | .volumeMounts) += [{"name":"upstream-ca","mountPath":"/etc/ssl/certs/ca-certificates.crt","subPath":"ca-certificates.crt","readOnly":true}]' \
+  "${OUT}/egress-before.json" >"${OUT}/egress-after.json"
+kubectl replace -f "${OUT}/egress-after.json" 2>&1 | tee -a "${CHECK_LOG}"
+kubectl -n ate-system rollout status deployment/atenet-egress --timeout=5m 2>&1 | tee -a "${CHECK_LOG}"
+sleep 5
+out=$(fetch_any "${AS}/nightly-triage--c1" /who "" echo.spike.svc echo.spike.svc.cluster.local)
+result "C3 patched egress, in-cluster echo server: $(jq -c '{status, body: (.body | .[0:200])}' <<<"${out}")"
+out=$(fetch_any "${AS}/nightly-triage--c1" "/growth/release-helper/note%3Fname%3Dwho" "&h=Tenir-Session:${sess}" agents.tenir-door.svc agents.tenir-door.svc.cluster.local)
+result "C3 patched egress, actor token at the door: $(jq -c '{status, body: (.body | .[0:160]), error}' <<<"${out}")"
+kubectl -n tenir-door logs deploy/door -c stub 2>&1 | grep '"kind":"authz"' | tail -n 3 | tee -a "${CHECK_LOG}"
+out=$(fetch_any "${AS}/wrongaud--c3" "/growth/release-helper/whoami" "&h=Tenir-Session:${sess}" agents.tenir-door.svc agents.tenir-door.svc.cluster.local)
+result "C3 patched egress, a token with another audience at the door: $(jq -c '{status, body: (.body | .[0:120])}' <<<"${out}")"
 snapshot_cluster c03
