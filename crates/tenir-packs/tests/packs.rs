@@ -1699,7 +1699,23 @@ fn with_registry(case: &str, registry: &str) -> Generated {
                 .find(|l| l.trim_start().starts_with("registry:"))
                 .map(|l| format!("{l}\n"))
                 .unwrap_or_default();
-            bytes = format!("{}{registry}", text.replace(&older, "")).into_bytes();
+            // A `mustReuse` left with nothing under it is an empty map.
+            let kept: Vec<String> = text.replace(&older, "").lines().map(str::to_owned).collect();
+            let lines: Vec<String> = kept
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let empty = kept
+                        .get(i + 1)
+                        .is_none_or(|next| !next.starts_with(' '));
+                    if line == "mustReuse:" && empty {
+                        "mustReuse: {}".to_owned()
+                    } else {
+                        line.clone()
+                    }
+                })
+                .collect();
+            bytes = format!("{}\n{registry}", lines.join("\n")).into_bytes();
         }
         files.insert(path, bytes);
     }
@@ -1808,16 +1824,12 @@ fn the_keeper_and_its_accounts_use_the_secrets_the_charter_names() {
             .cloned()
             .unwrap()
     };
-    let pull_secrets = |tree: &Generated| -> Vec<(String, Value)> {
+    // What each service account names for kubelet's pulls.
+    let pull_secrets = |tree: &Generated| -> Vec<Value> {
         all(tree)
             .into_iter()
             .filter(|o| o["kind"] == "ServiceAccount")
-            .map(|o| {
-                (
-                    o["metadata"]["name"].as_str().unwrap().to_owned(),
-                    o["imagePullSecrets"].clone(),
-                )
-            })
+            .map(|o| o["imagePullSecrets"].clone())
             .collect()
     };
 
@@ -1831,15 +1843,17 @@ fn the_keeper_and_its_accounts_use_the_secrets_the_charter_names() {
     );
     assert_eq!(read_volume(&named)["secret"]["secretName"], "acme-registry-read");
     assert_eq!(read_volume(&named)["secret"]["optional"], true);
-    let accounts = pull_secrets(&named);
-    assert!(accounts.len() >= 2, "{accounts:?}");
-    for (account, pull) in &accounts {
-        assert_eq!(
-            pull,
-            &serde_json::json!([{ "name": "acme-registry-pull" }]),
-            "{account}"
-        );
-    }
+    let named_on = pull_secrets(&named);
+    assert!(
+        named_on.len() >= 2,
+        "the keeper's, the trial's and the engine's service accounts"
+    );
+    assert!(
+        named_on
+            .iter()
+            .all(|p| p == &serde_json::json!([{ "name": "acme-registry-pull" }])),
+        "every service account names the charter's pull secret"
+    );
     assert!(
         all(&named).iter().all(|o| o["kind"] != "Secret"),
         "no Secret is rendered"
@@ -1857,7 +1871,7 @@ fn the_keeper_and_its_accounts_use_the_secrets_the_charter_names() {
         config(&push_only)["TENIR_REGISTRY_READ_SECRET"],
         "acme-registry-push"
     );
-    assert!(pull_secrets(&push_only).iter().all(|(_, p)| p.is_null()));
+    assert!(pull_secrets(&push_only).iter().all(Value::is_null));
 
     // The older form, and no registry at all, render what they always did.
     for charter in [older, without] {
@@ -1865,6 +1879,6 @@ fn the_keeper_and_its_accounts_use_the_secrets_the_charter_names() {
         assert!(config(&tree).get("TENIR_REGISTRY_READ").is_none());
         assert!(config(&tree).get("TENIR_REGISTRY_READ_SECRET").is_none());
         assert_eq!(read_volume(&tree)["secret"]["secretName"], "tenir-registry-read");
-        assert!(pull_secrets(&tree).iter().all(|(_, p)| p.is_null()));
+        assert!(pull_secrets(&tree).iter().all(Value::is_null));
     }
 }
