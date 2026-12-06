@@ -1,0 +1,221 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use tenir_record::Name;
+use tenir_substrate::control::Control;
+use tenir_substrate::fake::Fake;
+use tonic::Code;
+
+use super::*;
+use crate::config::Loaded;
+use crate::driver::Made;
+use crate::driver::tests::{control_config, driver_of, rig};
+use crate::leader::Timing;
+use crate::leader::memory::{Memory, MemoryLease};
+use crate::testing::config;
+
+/// Agents that are given, as a ConfigMap read would give them.
+struct Fixed(Mutex<Loaded>);
+
+impl Fixed {
+    fn of(agents: &[&str]) -> Self {
+        Self(Mutex::new(Loaded {
+            agents: agents
+                .iter()
+                .map(|a| config(a, &[("v1", &["/data"])], "v1", 10))
+                .collect(),
+            refused: Vec::new(),
+        }))
+    }
+}
+
+impl AgentSource for Fixed {
+    async fn agents(&self) -> Result<Loaded, Error> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+fn service(driver: Driver<MemoryLease>, source: Fixed) -> Service<Fixed, MemoryLease> {
+    Service::new(Arc::new(driver), source)
+}
+
+#[tokio::test]
+async fn a_replica_without_the_lease_does_nothing() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let service = service(standby, Fixed::of(&["notes"]));
+    let tick = service.tick().await.unwrap();
+    assert!(!tick.leading && tick.agents.is_empty());
+    assert!(r.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_pass_creates_the_templates_and_the_next_one_changes_nothing() {
+    let r = rig().await;
+    let service = service(r.driver, Fixed::of(&["notes", "todos"]));
+    let first = service.tick().await.unwrap();
+    assert!(first.leading);
+    let made = |t: &Tick| -> Vec<(String, Vec<Made>)> {
+        t.agents
+            .iter()
+            .map(|a| {
+                (
+                    a.agent.as_str().to_owned(),
+                    a.templates
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|o| o.made)
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        made(&first),
+        [
+            ("notes".to_owned(), vec![Made::Created]),
+            ("todos".to_owned(), vec![Made::Created]),
+        ]
+    );
+    assert_eq!(r.fake.templates("growth").len(), 2);
+
+    let second = service.tick().await.unwrap();
+    assert_eq!(
+        made(&second),
+        [
+            ("notes".to_owned(), vec![Made::Existed]),
+            ("todos".to_owned(), vec![Made::Existed]),
+        ]
+    );
+    assert_eq!(r.fake.count("CreateActorTemplate"), 2);
+}
+
+#[tokio::test]
+async fn an_agent_that_cannot_be_served_does_not_stop_the_others() {
+    let r = rig().await;
+    r.fake.fail(
+        "CreateActorTemplate",
+        Code::PermissionDenied,
+        "lacks can_create_actor_template",
+        1,
+    );
+    let service = service(r.driver, Fixed::of(&["notes", "todos"]));
+    let tick = service.tick().await.unwrap();
+    assert!(tick.leading);
+    assert!(tick.agents[0].templates.is_err());
+    assert_eq!(
+        tick.agents[1].templates.as_ref().unwrap()[0].made,
+        Made::Created
+    );
+    // The next pass makes the one that failed.
+    let again = service.tick().await.unwrap();
+    assert_eq!(
+        again.agents[0].templates.as_ref().unwrap()[0].made,
+        Made::Created
+    );
+}
+
+#[tokio::test]
+async fn a_config_map_that_could_not_be_used_is_reported_and_the_rest_served() {
+    let r = rig().await;
+    let source = Fixed::of(&["notes"]);
+    source.0.lock().unwrap().refused.push(Refused {
+        config_map: "broken".into(),
+        reason: "it has no agent.yaml".into(),
+    });
+    let tick = service(r.driver, source).tick().await.unwrap();
+    assert_eq!(tick.refused.len(), 1);
+    assert_eq!(tick.refused[0].config_map, "broken");
+    assert_eq!(tick.agents.len(), 1);
+}
+
+#[tokio::test]
+async fn a_pass_stops_when_the_lease_runs_out_in_the_middle() {
+    let fake = Fake::new();
+    let serving = fake.serve().await;
+    let control = Control::connect(&control_config(&serving.uri))
+        .await
+        .unwrap();
+    // A lease that lasts 150 ms, acted on for 100, and a call that takes 120.
+    let timing = Timing {
+        duration: Duration::from_millis(150),
+        renew_every: Duration::from_millis(50),
+        margin: Duration::from_millis(50),
+    };
+    let lease = Memory::new();
+    let leadership = Arc::new(Leadership::new(
+        lease.holder("driver-a", timing.duration),
+        timing,
+    ));
+    leadership.renew().await.unwrap();
+    let driver = Driver::new(control, &Name::new("growth").unwrap(), leadership);
+    fake.delay("CreateActorTemplate", Duration::from_millis(120));
+    let tick = service(driver, Fixed::of(&["notes", "todos"]))
+        .tick()
+        .await
+        .unwrap();
+    assert!(
+        !tick.leading,
+        "it stopped when the lease was no longer its own"
+    );
+    assert_eq!(
+        tick.agents.len(),
+        1,
+        "todos was left for the replica that holds the lease"
+    );
+    assert_eq!(fake.templates("growth").len(), 1);
+}
+
+#[tokio::test]
+async fn the_loop_makes_the_templates_and_gives_the_lease_back_when_stopped() {
+    let r = rig().await;
+    let lease = r.lease.clone();
+    let fake = r.fake.clone();
+    let service = service(r.driver, Fixed::of(&["notes"]));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let passes = Arc::new(Mutex::new(Vec::new()));
+    let seen = passes.clone();
+    let running = tokio::spawn(async move {
+        service
+            .run(
+                Duration::from_millis(20),
+                async {
+                    let _ = stopped.await;
+                },
+                move |tick| seen.lock().unwrap().push(tick.unwrap()),
+                |e| panic!("the lease: {e}"),
+            )
+            .await;
+    });
+    // Wait for a few passes.
+    for _ in 0..200 {
+        if passes.lock().unwrap().len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(lease.holder_now().as_deref(), Some("driver-a"));
+    stop.send(()).unwrap();
+    running.await.unwrap();
+    let passes = passes.lock().unwrap();
+    assert!(passes.len() >= 3);
+    assert!(passes.iter().all(|t| t.leading));
+    assert_eq!(
+        passes[0].agents[0].templates.as_ref().unwrap()[0].made,
+        Made::Created
+    );
+    assert_eq!(
+        passes[1].agents[0].templates.as_ref().unwrap()[0].made,
+        Made::Existed
+    );
+    assert_eq!(fake.count("CreateActorTemplate"), 1);
+    assert_eq!(
+        lease.holder_now(),
+        None,
+        "the lease went back with the stop"
+    );
+}
