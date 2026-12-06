@@ -366,6 +366,9 @@ impl Shared {
                 crate::declare::PickedUp::Refused {
                     change, workload, ..
                 } => format!("#{} {workload}: refused", change.number),
+                crate::declare::PickedUp::NotDrafted {
+                    change, workload, ..
+                } => format!("#{} {workload}: an agent, not drafted yet", change.number),
             })
             .collect();
     }
@@ -498,6 +501,8 @@ pub struct OpenWorkload {
     pub waits: Option<String>,
     /// The rows of that card, as Tenir posted them.
     pub card: Vec<CardLine>,
+    /// Whether it declares an agent, which Tenir does not draft yet.
+    pub agent: bool,
 }
 
 fn text<T: Serialize>(value: &T) -> String {
@@ -537,18 +542,51 @@ pub fn card(
         line("wrapped", placed.image.to_string());
         line("command", placed.command.join(" "));
     }
-    let when = workload
-        .run
-        .schedule
-        .as_ref()
-        .map_or("on demand".to_owned(), |s| format!("on {}", text(s)));
-    let within = workload
-        .run
-        .finish_within
-        .as_ref()
-        .map(|d| format!(", within {}", text(d)))
-        .unwrap_or_default();
-    line("runs", format!("{when}{within}"));
+    if let Some(serve) = workload.serve.as_ref().filter(|_| workload.is_agent()) {
+        let per = text(&serve.per);
+        let within = |what: &str, d: &Option<tenir_record::values::Duration>| {
+            d.as_ref()
+                .map(|d| format!("{what} {}", text(d)))
+                .unwrap_or_default()
+        };
+        let targets = [
+            within("resumes within", &serve.resume_within),
+            within("answers within", &serve.answer_within),
+        ]
+        .iter()
+        .filter(|t| !t.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+        line(
+            "serves",
+            format!(
+                "an agent, one copy per {per}{}",
+                if targets.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {targets}")
+                }
+            ),
+        );
+        line("callers", joined(&serve.callers));
+        line("keeps", joined(workload.kept_files()));
+    } else if workload.is_agent() {
+        line("serves", "an agent, one copy per session".to_owned());
+    } else {
+        let when = workload
+            .run
+            .schedule
+            .as_ref()
+            .map_or("on demand".to_owned(), |s| format!("on {}", text(s)));
+        let within = workload
+            .run
+            .finish_within
+            .as_ref()
+            .map(|d| format!(", within {}", text(d)))
+            .unwrap_or_default();
+        line("runs", format!("{when}{within}"));
+    }
     if let Some(model) = &workload.reach.model {
         line("model", model.to_string());
     }
@@ -557,12 +595,21 @@ pub fn card(
     if let Some(a) = &workload.allocation {
         line(
             "allocation",
-            format!(
-                "{} CPU, {} memory, {} at once",
-                a.cpu.as_str(),
-                a.memory.as_str(),
-                a.at_once
-            ),
+            if workload.is_agent() {
+                format!(
+                    "{} CPU, {} memory per session, {} running at once",
+                    a.cpu.as_str(),
+                    a.memory.as_str(),
+                    a.at_once
+                )
+            } else {
+                format!(
+                    "{} CPU, {} memory, {} at once",
+                    a.cpu.as_str(),
+                    a.memory.as_str(),
+                    a.at_once
+                )
+            },
         );
     }
     line(
@@ -649,9 +696,17 @@ pub fn workload_views(
                     dir.workload.missing(dir.scenarios.len()).join(", ")
                 ),
             ),
+            Completeness::Draft if dir.workload.is_agent() => (
+                WorkloadState::Draft,
+                format!("accepted without scenarios; Tenir does not place agents yet, so it serves nowhere on {cluster}"),
+            ),
             Completeness::Draft => (
                 WorkloadState::Draft,
                 "accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios".to_owned(),
+            ),
+            Completeness::Complete if dir.workload.is_agent() => (
+                WorkloadState::Unmet,
+                format!("accepted; Tenir does not place agents yet, so it serves nowhere on {cluster}"),
             ),
             Completeness::Complete => match on {
                 Some(p) if crate::materialise::placed_as_accepted(p, &dir.workload) => {
@@ -745,7 +800,12 @@ pub fn workload_views(
             WorkloadView {
                 workload: o.workload.to_string(),
                 state: WorkloadState::Proposed,
-                because: if let Some(why) = &o.waits {
+                because: if o.agent {
+                    format!(
+                        "it is an agent, and Tenir does not draft agents yet: #{} waits as it is",
+                        o.change
+                    )
+                } else if let Some(why) = &o.waits {
                     format!(
                         "Tenir has not drafted it yet in #{}, and tries again: {why}",
                         o.change

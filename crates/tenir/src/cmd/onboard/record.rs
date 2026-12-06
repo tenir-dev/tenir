@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tenir_cluster::Reader;
 use tenir_oci::registry::CredentialSource;
-use tenir_record::charter::{DatabaseVolume, ImageCredentialProvider};
+use tenir_packs::sizing::{self, PoolSize};
+use tenir_record::charter::{Allocation, DatabaseVolume, ImageCredentialProvider};
 
 use super::gh::GitHub;
 use super::plan;
@@ -29,6 +30,15 @@ use crate::cmd::preflight;
 /// The quickstart's share for the first team, and for a draft.
 const TEAM_SHARE: &str = "{ cpu: \"1\", memory: 1Gi, atOnce: 1 }";
 const DRAFT_SHARE: &str = "{ cpu: 500m, memory: 512Mi, atOnce: 1, expiresAfter: 72h }";
+
+/// The worker pool that the charter's shares make room for, which
+/// preflight counts in the room the platform needs.
+pub fn worker_pool() -> PoolSize {
+    let share = |text: &str| -> Allocation {
+        serde_saphyr::from_str(text).unwrap_or_else(|e| unreachable!("{text}: {e}"))
+    };
+    sizing::charter_pool([&share(TEAM_SHARE)], Some(&share(DRAFT_SHARE)))
+}
 
 /// Why a repository that holds anything else is refused.
 pub const NO_OTHER_FILES: &str =
@@ -349,7 +359,13 @@ pub async fn make(
         }),
     )
     .await?;
-    let report = preflight::report_json(observed, inputs.database_volume)?;
+    let report = preflight::report_json(
+        observed,
+        preflight::Judging {
+            volume: inputs.database_volume,
+            pool: Some(&worker_pool()),
+        },
+    )?;
     // The keys' folder: the apps' keys go there next.
     super::state::private_dir(inputs.keep)?;
     std::fs::write(inputs.keep.join("preflight.json"), &report)?;
@@ -494,6 +510,17 @@ mod tests {
     const TEMPLATE: &str = include_str!("../../../assets/init/charter.yaml");
     const WORKFLOW: &str = include_str!("../../../assets/init/tenir-verify.yml");
 
+    /// One worker for AX's canary, one for the team's run and one for the
+    /// draft's, each a draft's run with room for its sandbox.
+    #[test]
+    fn the_charter_s_shares_make_room_for_three_workers() {
+        let pool = worker_pool();
+        assert_eq!(
+            (pool.replicas, pool.cpu.as_str(), pool.memory.as_str()),
+            (3, "750m", "768Mi")
+        );
+    }
+
     #[test]
     fn the_charter_reads_as_the_quickstart_has_it_written() {
         let charter = charter_for(TEMPLATE, "alice", "growth").expect("charter");
@@ -516,7 +543,8 @@ mod tests {
             "../../../tests/fixtures/preflight/ax-e2e.json"
         ))
         .expect("recorded observations");
-        let report = preflight::report_json(observed, None).expect("report");
+        let report =
+            preflight::report_json(observed, preflight::Judging::default()).expect("report");
         let report = report.as_str();
         let bucket = Bucket {
             endpoint: "https://fsn1.your-objectstorage.com".to_owned(),
@@ -559,7 +587,8 @@ mod tests {
             "../../../tests/fixtures/preflight/ax-e2e.json"
         ))
         .expect("recorded observations");
-        let report = preflight::report_json(observed, None).expect("report");
+        let report =
+            preflight::report_json(observed, preflight::Judging::default()).expect("report");
         let provider =
             init::image_credential_provider(Some("/etc/kubelet/providers.yaml"), Some("/opt/bin"))
                 .expect("two paths");
@@ -597,7 +626,8 @@ mod tests {
             "../../../tests/fixtures/preflight/ax-e2e.json"
         ))
         .expect("recorded observations");
-        let report = preflight::report_json(observed, None).expect("report");
+        let report =
+            preflight::report_json(observed, preflight::Judging::default()).expect("report");
         let charter = |volume: Option<&DatabaseVolume>| {
             files(
                 "lab",

@@ -12,15 +12,19 @@ use std::fmt::Write as _;
 
 use tenir_record::charter::Charter;
 use tenir_record::platform::{Component, Parameter, Phase, Platform};
+use tenir_record::values::Quantity;
 use tenir_record::{Name, RecordPath};
 
 use super::RenderError;
 use super::system::{checks, level};
 use crate::Index;
 use crate::model::{Check, Claim, Pack, PlatformCheckKind, WorkloadKind};
+use crate::sizing::{MIB_MILLIS, cores, mebibytes};
 
 /// Tenir's own pack: a rebuild without Tenir leaves the keeper out.
 const TENIR: &str = "tenir";
+/// The worker pool's pack, whose workers' requests its parameters size.
+const WORKER_POOL: &str = "worker-pool";
 
 /// `before` gives the notes the record has already, for a component that waits
 /// for its turn: what they say of it stays.
@@ -59,8 +63,17 @@ pub(super) fn rebuild<'b>(
 
     let mut needs = BTreeSet::new();
     let mut needed = String::new();
+    // The packs' rooms are one line, where the first of them is, with the
+    // worker pool's.
+    let mut room = room(&components);
     for (_, _, component, pack) in &components {
         for requirement in &pack.requires {
+            if matches!(requirement.check, Check::Room { .. }) {
+                if let Some(line) = room.take() {
+                    needed.push_str(&line);
+                }
+                continue;
+            }
             if needs.insert(requirement.id.clone()) {
                 let claim = requirement
                     .claims
@@ -304,6 +317,78 @@ fn wait(check: &PlatformCheckKind) -> Option<String> {
         | PlatformCheckKind::PoolsRolled { .. }
         | PlatformCheckKind::CanaryTask => None,
     }
+}
+
+/// The line of what the cluster needs for the components' room, together:
+/// each pack's `room`, and each worker pool's workers as its parameters
+/// size them. `None` when no pack has a room.
+fn room(components: &[(u32, usize, &Component, &Pack)]) -> Option<String> {
+    let mut cpu_millis = 0;
+    let mut memory_millis = 0;
+    let mut parts = Vec::new();
+    let mut ids: Vec<&str> = Vec::new();
+    let mut sources: Vec<&str> = Vec::new();
+    let shown = |cpu: u128, memory: u128| {
+        format!(
+            "{} CPU and {}",
+            cores(cpu).as_str(),
+            mebibytes(memory.div_ceil(MIB_MILLIS)).as_str()
+        )
+    };
+    for (_, _, component, pack) in components {
+        for requirement in &pack.requires {
+            if let Check::Room { cpu, memory } = &requirement.check {
+                cpu_millis += cpu.millis();
+                memory_millis += memory.millis();
+                parts.push(format!(
+                    "{} for {}",
+                    shown(cpu.millis(), memory.millis()),
+                    component.name
+                ));
+                if !ids.contains(&requirement.id.as_str()) {
+                    ids.push(requirement.id.as_str());
+                }
+                if !sources.contains(&requirement.source.as_str()) {
+                    sources.push(&requirement.source);
+                }
+            }
+        }
+        if pack.name.as_str() == WORKER_POOL {
+            let value = |name| parameter(component, pack, name);
+            let workers = value("size").and_then(|s| s.parse::<u128>().ok());
+            let quantity = |name| value(name).and_then(|q| Quantity::parse(&q).ok());
+            if let (Some(workers), Some(cpu), Some(memory)) =
+                (workers, quantity("workerCpu"), quantity("workerMemory"))
+            {
+                let (cpu, memory) = (workers * cpu.millis(), workers * memory.millis());
+                cpu_millis += cpu;
+                memory_millis += memory;
+                parts.push(format!(
+                    "{} for {workers} worker{} of {}",
+                    shown(cpu, memory),
+                    if workers == 1 { "" } else { "s" },
+                    component.name
+                ));
+            }
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    let total = format!(
+        "The nodes have {} of CPU and {} of memory to spare",
+        cores(cpu_millis).as_str(),
+        mebibytes(memory_millis.div_ceil(MIB_MILLIS)).as_str()
+    );
+    let parts = match parts.as_slice() {
+        [] | [_] => String::new(),
+        several => format!(": {}", crate::requirements::listed(several)),
+    };
+    Some(format!(
+        "- {total}{parts}. ({}: {})\n",
+        ids.join(", "),
+        sources.join(". ")
+    ))
 }
 
 /// A requirement in a sentence.

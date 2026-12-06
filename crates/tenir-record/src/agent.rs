@@ -179,14 +179,20 @@ impl Caller {
     }
 }
 
+/// A service account's name, as Kubernetes takes it: a DNS subdomain of at
+/// most 253 characters, whose dot-separated labels are lowercase letters,
+/// digits and `-`, each starting and ending with a letter or a digit.
 fn is_account(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 253
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
-        && text.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && text.ends_with(|c: char| c.is_ascii_alphanumeric())
+        && text.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && label.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && label.ends_with(|c: char| c.is_ascii_alphanumeric())
+        })
 }
 
 impl fmt::Display for Caller {
@@ -566,6 +572,13 @@ mod tests {
             "pod:Support/web",
             "pod:support/",
             "pod:support/-web",
+            "pod:support/web-",
+            "pod:support/a..b",
+            "pod:support/.web",
+            "pod:support/web.",
+            "pod:support/a.-b",
+            "pod:support/a-.b",
+            "pod:support/Web",
             "a/b/c",
             "Support/x",
             "",
