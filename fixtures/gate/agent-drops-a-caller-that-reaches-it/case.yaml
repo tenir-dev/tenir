@@ -1,7 +1,7 @@
-# release-helper stops listing claims/escalations, whose file still names it in reach.agents.
+# release-helper stops listing claims/escalations, whose file still names it in reach.agents. The agent's team may drop a caller on its own: the dangling entry is refused when escalations next changes.
 base: agents
 author: alice
 approvals: []
-passes: false
+passes: true
 expect:
-  - { change: "workload growth/release-helper changed: serve", outcome: refused, why: "claims/escalations, which reaches it, and it does not list claims/escalations among its callers" }
+  - { change: "workload growth/release-helper changed: serve", outcome: allowed, why: "team growth: alice is the author" }

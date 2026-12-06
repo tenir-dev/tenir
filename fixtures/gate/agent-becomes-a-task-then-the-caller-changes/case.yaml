@@ -1,0 +1,10 @@
+# The same, and escalations changes: its entry names a task, and it is refused.
+base: agents
+remove:
+  - workloads/growth/release-helper/scenarios/remember/scenario.yaml
+author: alice
+approvals: [carol]
+passes: false
+expect:
+  - { change: "workload growth/release-helper changed: allocation, askFirst, image, keep, run.finishWithin, scenarios, serve, type", outcome: allowed, why: "team growth: alice is the author" }
+  - { change: "workload claims/escalations changed: allocation", outcome: refused, why: "which is not an agent: remove it from reach.agents" }

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use tenir_record::agent::{ANSWER_LIMIT_SECONDS, Caller, RESUME_LIMIT_SECONDS};
+use tenir_record::agent::{AGENT_NAME_MAX, ANSWER_LIMIT_SECONDS, Caller, RESUME_LIMIT_SECONDS};
 use tenir_record::charter::{Authority, Charter, Sandbox};
 use tenir_record::decision::Crew;
 use tenir_record::snapshot::{RecordError, Snapshot};
@@ -289,9 +289,6 @@ impl Judge<'_> {
             if self.tenirs() && self.draft_ended(charter, w) {
                 return allowed("its draft period ended, so Tenir retires it");
             }
-            if let Some(why) = self.reached_by(w, None) {
-                return refused(why);
-            }
             return self.decide(
                 vec![self.need(team, charter, "only its team retires a workload")],
                 "",
@@ -312,6 +309,12 @@ impl Judge<'_> {
         if workload.is_agent() && w.name.as_str().contains("--") {
             return refused(format!(
                 "an agent's name may not contain \"--\": its actors are named after it, as <agent>--<hash> ({w})"
+            ));
+        }
+        if workload.is_agent() && w.name.as_str().len() > AGENT_NAME_MAX {
+            return refused(format!(
+                "an agent's name is at most {AGENT_NAME_MAX} characters, so that its template and actors, named <agent>-<hash> and <agent>--<hash>, stay within the 63 that a Kubernetes name allows ({w} has {})",
+                w.name.as_str().len()
             ));
         }
         let missing = workload.missing(dir.scenarios.len());
@@ -362,7 +365,7 @@ impl Judge<'_> {
             })
             .map(|(_, dir)| &dir.workload)
             .collect();
-        for (class, why) in beyond_charter(charter, &w.team, workload, &others) {
+        for (class, why) in beyond_charter(charter, w, workload, &others) {
             let before = needs.len();
             if let Some(Outcome::Refused { why: rule }) =
                 self.authority_need(charter, class, UndoKind::Revert, None, &mut needs)
@@ -379,9 +382,11 @@ impl Judge<'_> {
 
     /// What is wrong with the workload that no one's approval mends, as the
     /// rules of an agent and of what it names say: the scenarios that suit
-    /// its type, the agents it reaches, the workloads that reach it, its
-    /// service targets, its tenants and what "move everyone" asks of its
-    /// files.
+    /// its type, the agents it reaches, its service targets, its tenants and
+    /// what "move everyone" asks of its files. An agent's team may drop a
+    /// caller or retire the agent on its own: an entry in another workload's
+    /// `reach.agents` that this leaves dangling is refused when that workload
+    /// next changes.
     fn misplaced(
         &self,
         w: &WorkloadRef,
@@ -397,9 +402,6 @@ impl Judge<'_> {
             }
         }
         if let Some(why) = self.agent_reach(w, workload) {
-            return Some(why);
-        }
-        if let Some(why) = self.reached_by(w, Some(workload)) {
             return Some(why);
         }
         let serve = workload.serve.as_ref()?;
@@ -447,15 +449,17 @@ impl Judge<'_> {
         for named in &workload.reach.agents {
             let Some(agent) = self.head.workloads.get(named) else {
                 return Some(format!(
-                    "it may reach agent {named}, which the record does not hold"
+                    "it may reach agent {named}, which the record does not hold: remove it from reach.agents"
                 ));
             };
             if !agent.workload.is_agent() {
-                return Some(format!("it may reach {named}, which is not an agent"));
+                return Some(format!(
+                    "it may reach {named}, which is not an agent: remove it from reach.agents"
+                ));
             }
             if agent.workload.completeness(agent.scenarios.len()) == Completeness::Declared {
                 return Some(format!(
-                    "it may reach agent {named}, which is only declared: it is not accepted yet, and its callers are not settled"
+                    "it may reach agent {named}, which is only declared: it is not accepted yet, and its callers are not settled; remove it from reach.agents until it is"
                 ));
             }
             let lists = agent
@@ -465,38 +469,7 @@ impl Judge<'_> {
                 .is_some_and(|serve| serve.callers.contains(&me));
             if !lists {
                 return Some(format!(
-                    "it may reach agent {named}, which does not list {w} among its callers"
-                ));
-            }
-        }
-        None
-    }
-
-    /// The workloads that reach `w` as an agent, each of which `w` must
-    /// still list among its callers: `now` is `w` as it is in the head, and
-    /// `None` when the change retires it. A workload that is only declared
-    /// has settled nothing yet, and is not asked.
-    fn reached_by(&self, w: &WorkloadRef, now: Option<&Workload>) -> Option<String> {
-        let serve = now.filter(|n| n.is_agent()).and_then(|n| n.serve.as_ref());
-        for (other, dir) in &self.head.workloads {
-            let reaches = other != w && dir.workload.reach.agents.contains(w);
-            if !reaches || dir.workload.completeness(dir.scenarios.len()) == Completeness::Declared
-            {
-                continue;
-            }
-            if now.is_none() {
-                return Some(format!(
-                    "{other}, which still reaches it, names it in reach.agents: retire or change {other} first"
-                ));
-            }
-            let Some(serve) = serve else {
-                return Some(format!(
-                    "{other}, which reaches it, names it as an agent, and it is not one"
-                ));
-            };
-            if !serve.callers.contains(&Caller::Workload(other.clone())) {
-                return Some(format!(
-                    "{other}, which reaches it, and it does not list {other} among its callers"
+                    "it may reach agent {named}, which does not list {w} among its callers: remove it from reach.agents, or ask its team to list {w} again"
                 ));
             }
         }
@@ -761,10 +734,11 @@ impl Judge<'_> {
 /// What a workload asks for beyond its team's part of the charter, by class.
 fn beyond_charter(
     charter: &Charter,
-    team: &Name,
+    me: &WorkloadRef,
     workload: &Workload,
     others: &[&Workload],
 ) -> Vec<(ChangeClass, String)> {
+    let team = &me.team;
     let mut out = Vec::new();
     if !charter.people.teams.contains_key(team) {
         out.push((
@@ -812,6 +786,26 @@ fn beyond_charter(
             ));
         }
     }
+    // The charter from the caller's side too: an agent that lists this
+    // workload as a caller was approved on its own team's terms, and the
+    // charter may name fewer callers now.
+    let caller = Caller::Workload(me.clone());
+    let uncalled: Vec<String> = workload
+        .reach
+        .agents
+        .iter()
+        .filter(|agent| !charter.lets_call(&agent.team, &caller))
+        .map(ToString::to_string)
+        .collect();
+    if !uncalled.is_empty() {
+        out.push((
+            ChangeClass::Reach,
+            format!(
+                "reaches agents that the charter does not let it call: {}",
+                uncalled.join(", ")
+            ),
+        ));
+    }
     if let Some(a) = &workload.allocation {
         match charter.team_allocation(team) {
             None => out.push((ChangeClass::Allocation, format!("{team} has no allocation"))),
@@ -839,15 +833,17 @@ fn beyond_charter(
                     };
                     let cpu = held(|o| o.cpu.millis()) + a.cpu.millis() * runs;
                     let memory = held(|o| o.memory.millis()) + a.memory.millis() * runs;
-                    let at_once: u32 = others
+                    // Summed in 64 bits: each is a u32, and a team may hold
+                    // many that are large.
+                    let at_once: u64 = others
                         .iter()
                         .filter_map(|o| o.allocation.as_ref())
-                        .map(|o| o.at_once)
-                        .sum::<u32>()
-                        + a.at_once;
+                        .map(|o| u64::from(o.at_once))
+                        .sum::<u64>()
+                        + u64::from(a.at_once);
                     if cpu > share.cpu.millis()
                         || memory > share.memory.millis()
-                        || at_once > share.at_once
+                        || at_once > u64::from(share.at_once)
                     {
                         let mib = |m: u128| m / 1000 / (1 << 20);
                         out.push((

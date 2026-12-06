@@ -50,6 +50,11 @@ pub const RESUME_LIMIT_SECONDS: u64 = 8;
 /// a request.
 pub const ANSWER_LIMIT_SECONDS: u64 = 5 * 60;
 
+/// The longest an agent's name may be, in characters, so that `<agent>-<hash>`
+/// and `<agent>--<hash>`, a template's name and an actor's, stay within the 63
+/// that a Kubernetes name allows.
+pub const AGENT_NAME_MAX: usize = 40;
+
 /// How many sessions of an agent may exist when its workload says nothing.
 pub const SESSIONS_MAX_DEFAULT: u32 = 100;
 

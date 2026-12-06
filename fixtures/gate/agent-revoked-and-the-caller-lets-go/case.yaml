@@ -1,0 +1,8 @@
+# release-helper drops claims/escalations, and escalations removes the entry in the same change.
+base: agents
+author: alice
+approvals: [carol]
+passes: true
+expect:
+  - { change: "workload claims/escalations changed: reach.agents", outcome: allowed, why: "team claims: approved by carol" }
+  - { change: "workload growth/release-helper changed: serve", outcome: allowed, why: "team growth: alice is the author" }
