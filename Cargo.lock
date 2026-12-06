@@ -4004,7 +4004,7 @@ dependencies = [
 
 [[package]]
 name = "tenir-sessions"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "k8s-openapi",
  "kube",
