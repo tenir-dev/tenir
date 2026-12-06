@@ -24,6 +24,8 @@ growth/release-notes and growth/triage need a platform, and the cluster has none
 - **ax:** AX's server reads Secrets in every namespace, as upstream's manifests ask.
 - The worker pool holds 4 workers of 1250m CPU and 2304Mi memory each.
 - Footprint of agent-substrate: 2310m CPU and 1824Mi memory requested.
+- Footprint of tenir: 190m CPU and 576Mi memory requested.
+- Footprint of ax: 200m CPU and 384Mi memory requested.
 
 ## What one approval covers
 

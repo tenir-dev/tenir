@@ -515,20 +515,17 @@ fn summary(
             size.replicas, size.cpu, size.memory
         ));
     }
-    if let Some((pack, cpu, memory)) = components.iter().find_map(|c| {
+    // Each pack's own pods, as its `room` says.
+    for c in components {
         let name = c.component.pack.as_str();
-        packs.get(name).and_then(|p| {
-            p.requires.iter().find_map(|r| match &r.check {
-                tenir_packs::Check::Room { cpu, memory } => {
-                    Some((name, cpu.clone(), memory.clone()))
-                }
-                _ => None,
-            })
-        })
-    }) {
-        lines.push(format!(
-            "Footprint of {pack}: {cpu} CPU and {memory} memory requested."
-        ));
+        let rooms = packs.get(name).into_iter().flat_map(|p| &p.requires);
+        for r in rooms {
+            if let tenir_packs::Check::Room { cpu, memory } = &r.check {
+                lines.push(format!(
+                    "Footprint of {name}: {cpu} CPU and {memory} memory requested."
+                ));
+            }
+        }
     }
     lines
 }
