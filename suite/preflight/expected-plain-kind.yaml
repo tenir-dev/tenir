@@ -13,11 +13,12 @@ requirements:
   agent-substrate/node-architecture: met
   agent-substrate/kernel: met
   agent-substrate/default-storage-class: met
-  agent-substrate/room: met
-  agent-substrate/snapshot-storage: met
+  agent-substrate/snapshot-storage: unknown
   ax/default-storage-class: met
   ax/registry: unknown
   ax/node-architecture: met
+  worker-pool/memory-pressure: unknown
+  platform/room: met
 gitops: none
 platform: []
 unread: []

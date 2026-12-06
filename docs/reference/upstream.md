@@ -34,19 +34,19 @@ Tenir's installer runs `ate-setup deploy` without the kind setup on every cluste
 | The API server, the controller, the identity server, the router and the pod certificate controller | none | none |
 | Agent Substrate, on one node | 2310m | 1824 MiB |
 
-Upstream's base gives the database 2 CPUs, since it uses several cores under load; its kind setup shrinks that for a CI runner. The Agent Substrate pack's `room` requirement asks for these requests to be free on the cluster.
+Upstream's base gives the database 2 CPUs, since it uses several cores under load; its kind setup shrinks that for a CI runner. The Agent Substrate pack's `room` requirement is these requests.
 
 The rest of the platform requests:
 
 | Part | CPU | Memory |
 | --- | --- | --- |
-| AX: its PostgreSQL and `ax-server` | 200m | 384 MiB |
-| Tenir: the keeper, and the agent, the console and Slack when they are on | up to 190m | up to 576 MiB |
+| AX: its PostgreSQL and `ax-server`, the AX pack's `room` | 200m | 384 MiB |
+| Tenir: the keeper, and the agent, the console and Slack when they are on, the Tenir pack's `room` | up to 190m | up to 576 MiB |
 | Argo CD | none | none |
 | The worker pool of `tenir onboard`'s charter: three workers of 750m and 768 MiB | 2250m | 2304 MiB |
-| The platform, with Agent Substrate | about 4950m | about 5.0 GiB |
+| The platform, with Agent Substrate | 4950m | about 5.0 GiB |
 
-Kubernetes' own pods come on top, and the pods that request nothing still use memory. That is why the [quickstart](../quickstart.md) asks for about 6 CPUs and 8 GiB free.
+`tenir preflight` adds these up and reports them as one requirement, `platform/room`, with the worker pool that the charter's allocations make room for, or, without a charter, the pool's one worker for AX's canary. [Packs](packs.md#room-for-the-whole-platform) says how it sizes the pool. Kubernetes' own pods come on top, and the pods that request nothing still use memory. That is why the [quickstart](../quickstart.md) asks for about 6 CPUs and 8 GiB free.
 
 ## The exit record
 
