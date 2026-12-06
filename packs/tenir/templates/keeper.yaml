@@ -16,6 +16,11 @@ data:
 {%- endif %}
 {%- if params.registryRead %}
   TENIR_REGISTRY_READ: {{ params.registryRead | tojson }}
+{%- elif registry.named %}
+  TENIR_REGISTRY_READ: "required"
+{%- endif %}
+{%- if registry.named %}
+  TENIR_REGISTRY_READ_SECRET: {{ registry.readSecret | tojson }}
 {%- endif %}
 ---
 apiVersion: apps/v1
@@ -59,8 +64,8 @@ spec:
           env:
             - name: TENIR_GITHUB_APP_DIR
               value: /var/run/secrets/tenir/github-app
-            # The pull credentials of the charter's registry, which the
-            # keeper reads the wraps and the declared images with.
+            # The registry's read credentials, which the keeper reads the
+            # wraps, the declared images and Tenir's releases with.
             - name: TENIR_REGISTRY_AUTH
               value: /var/run/secrets/tenir/registry-read/.dockerconfigjson
             - name: TENIR_WORKDIR
@@ -112,8 +117,8 @@ spec:
             - { name: agent-token, mountPath: /var/run/secrets/tenir/agent, readOnly: true }
             - { name: slack-token, mountPath: /var/run/secrets/tenir/slack-keeper, readOnly: true }
             - { name: console-token, mountPath: /var/run/secrets/tenir/console-keeper, readOnly: true }
-            # The registry's pull credentials, which `tenir onboard` writes
-            # from the person's read file.
+            # The registry's read credentials: the Secret the charter names
+            # under registry, which the user makes.
             - { name: registry-read, mountPath: /var/run/secrets/tenir/registry-read, readOnly: true }
       volumes:
         - name: work
@@ -136,7 +141,7 @@ spec:
             optional: true
         - name: registry-read
           secret:
-            secretName: tenir-registry-read
+            secretName: {{ registry.readSecret }}
             optional: true
         - name: ate-token
           projected:

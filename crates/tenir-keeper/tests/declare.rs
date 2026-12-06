@@ -523,13 +523,14 @@ async fn the_keeper_waits_for_a_secret_that_comes_after_its_pod() {
     let (mut keeper, reads) = reading(host, &file);
     keeper.sign_in = Some(SignIn {
         file: file.clone(),
+        secret: "acme-registry-read".into(),
         until: Instant::now() + Duration::from_secs(180),
     });
     let Status::AwaitingSignIn { why } = keeper.tick().await else {
         panic!("the keeper did not wait");
     };
     assert!(
-        why.contains("read.json") && why.contains("tenir-registry-read"),
+        why.contains("read.json") && why.contains("the Secret acme-registry-read"),
         "{why}"
     );
     assert_eq!(*reads.asked.lock().unwrap(), 0, "nothing was read");

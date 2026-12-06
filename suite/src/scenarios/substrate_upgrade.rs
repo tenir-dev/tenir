@@ -150,8 +150,10 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         .version()
         .to_owned();
     let copies = |packs: &tenir_packs::Index, record: &tenir_record::Snapshot| {
-        let registry = record.charters[&lab()].must_reuse.registry.as_ref();
-        let registry = registry.context("the charter's registry")?;
+        let registry = record.charters[&lab()].registry();
+        let registry = registry
+            .and_then(|registry| registry.mirror())
+            .context("the charter's mirror")?;
         crate::images::copy_all(&tenir_packs::mirror::release_copies(packs, registry))
     };
     copies(&setup.keeper.packs, &setup.head()?)?;

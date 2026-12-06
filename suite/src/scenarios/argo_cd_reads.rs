@@ -53,9 +53,8 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     let (record, errors) = Snapshot::from_files(sources);
     ensure!(errors.is_empty(), "the suite's record: {errors:?}");
     let registry = record.charters[&lab]
-        .must_reuse
-        .registry
-        .clone()
+        .registry()
+        .and_then(|registry| registry.mirror().cloned())
         .context("the suite's charter names the kind registry")?;
     images::copy(&packs, &record.platforms[&lab], &registry)?;
     let tree = render(&record, &lab, &packs, &ArgoCd).map_err(|e| anyhow::anyhow!("{e:?}"))?;

@@ -9,6 +9,11 @@
 # theirs is rendered here, so a sync never overwrites one.
 apiVersion: v1
 kind: ServiceAccount
+{%- if registry.pullSecret %}
+# The pull secret the charter names under registry, for kubelet's pulls.
+imagePullSecrets:
+  - name: {{ registry.pullSecret }}
+{%- endif %}
 metadata:
   name: tenir-slack
   namespace: {{ params.namespace }}

@@ -148,7 +148,9 @@ pub(super) fn rebuild<'b>(
         let ax_namespace = ax_component
             .and_then(|(_, _, component, pack)| parameter(component, pack, "namespace"))
             .unwrap_or_else(|| "ax-system".into());
-        let registry = charter.and_then(|charter| charter.must_reuse.registry.as_ref());
+        let registry = charter
+            .and_then(|charter| charter.registry())
+            .and_then(|registry| registry.mirror());
         // While AX waits for its turn, the CLI stays the one of the AX there.
         let ax_cli = ax_component
             .and_then(|(_, _, component, _)| cli(before(&component.name)?))

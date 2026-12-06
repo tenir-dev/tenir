@@ -17,7 +17,7 @@ use serde::Serialize;
 use tenir_packs::mirror::{self, Copy};
 use tenir_packs::sizing::worker_pool;
 use tenir_packs::{Index, Pack};
-use tenir_record::charter::{Charter, Pin, WorkloadType};
+use tenir_record::charter::{Charter, Pin, RegistryUse, WorkloadType};
 use tenir_record::platform::{Component, Parameter, Phase};
 use tenir_record::workload::{Completeness, WorkloadAllocation};
 use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
@@ -54,8 +54,8 @@ pub struct Inputs {
     /// Where the keeper and its Jobs reach a registry other than by its own
     /// name, as `<registry>=http://<host>` or `<registry>=https://<host>`.
     pub registry_endpoints: Vec<String>,
-    /// Whether the keeper reads the registry with the Secret
-    /// tenir-registry-read and never without it.
+    /// Whether the keeper reads the registry with its read Secret and never
+    /// without it.
     pub registry_read: bool,
 }
 
@@ -80,7 +80,7 @@ pub struct Planned {
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
-    /// Images to copy into the charter's registry before any step.
+    /// Images to copy into the charter's mirror before any step.
     #[serde(skip)]
     pub copies: Vec<Copy>,
     pub components: Vec<Planned>,
@@ -211,7 +211,10 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
                     text(&inputs.registry_endpoints.join(",")),
                 );
             }
-            if inputs.registry_read {
+            // A charter that names its Secrets under `registry` has the
+            // keeper read with them already.
+            let named = matches!(charter.registry(), Some(RegistryUse::Named(_)));
+            if inputs.registry_read && !named {
                 tenir.insert("registryRead".into(), text("required"));
             }
             tenir
@@ -330,9 +333,8 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     }
     order(&mut components, packs);
     let copies = charter
-        .must_reuse
-        .registry
-        .as_ref()
+        .registry()
+        .and_then(|registry| registry.mirror())
         .map(|registry| {
             let mut target = platform
                 .cloned()

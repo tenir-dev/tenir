@@ -6,7 +6,7 @@ This guide explains how Tenir moves itself, and the components it keeps, to newe
 
 - A Tenir release carries one set of pins: the version of every component it can install, and the digest of every image. The packs that hold them are built into the `tenir` binary and the keeper's image.
 - To get newer components, a cluster moves to a newer Tenir release. The keeper finds the new release, moves itself to it, and the new keeper then moves each component to the version it pins.
-- Before that, ops copy the new release's images into the cluster's registry with `tenir copy-images`. The keeper starts no move of a component until the registry holds every image its plan pins.
+- Where the charter names a mirror, ops copy the new release's images into it first, with `tenir copy-images` or their own tool. The keeper starts no move of a component until the mirror holds every image its plan pins.
 - Every move is a series of pull requests to the record, one per step. Each step is applied by Argo CD, checked, and recorded with its evidence in the changelog before the next one opens. A step that fails its checks is undone where its pack says a revert undoes it, and goes to ops as a decision.
 - With the charter that `tenir init` writes, ops approve every upgrade step.
 - `tenir pin` keeps a component where it is. `tenir hold` stops every change Tenir makes.
@@ -27,15 +27,15 @@ The keeper knows only the pins of the release it runs, and moves a component onl
 
 ## Before an upgrade: copy the images
 
-The cluster pulls every image from your registry, by digest. The keeper copies no image, so copy them first, with the new release's `tenir`:
+Without a mirror, the cluster pulls each image from where the release publishes it, and there is nothing to copy. Where the charter names one, in `registry.mirror` or the older `mustReuse.registry`, the cluster pulls every image from there, by digest. The keeper copies no image, so copy them first, with the new release's `tenir` or any tool that copies by digest:
 
 ```bash
-tenir copy-images --to <registry> --registry-config <push file>
+tenir copy-images --to <mirror> --registry-config <push file>
 ```
 
 It reads Tenir's own images from `ghcr.io/tenir-dev` with no sign-in. On a machine that cannot reach `ghcr.io`, add `--from-layouts` with the images as files, as [the reference](../reference/cli.md#tenir-copy-images) says.
 
-`tenir copy-images` copies the images the packs pin first, and Tenir's own image last, tagged with the release's version. When the keeper's image comes from your registry, as `tenir onboard` sets it up, that tag is what the keeper looks for. So the keeper finds the new release only once the other images are in. The last lines of `tenir copy-images` say how it went. On GKE, with 21 images:
+`tenir copy-images` copies the images the packs pin first, and Tenir's own image last, tagged with the release's version. When the keeper's image comes from your mirror, that tag is what the keeper looks for. So the keeper finds the new release only once the other images are in. The last lines of `tenir copy-images` say how it went. On GKE, with 21 images:
 
 ```text
 21 images: 11 copied, 10 there already, 0 failed.
@@ -43,9 +43,9 @@ It reads Tenir's own images from `ghcr.io/tenir-dev` with no sign-in. On a machi
 
 It took 131 seconds there.
 
-The keeper checks too. Before the first pull request of a component's move, it looks in your registry for every image the plan pins, with the pull credentials it reads the registry with already. While one is missing, or the registry does not answer for one, the keeper opens nothing. `tenir status` then says `waiting:`, names the missing images, and gives the `tenir copy-images` command that copies them. Once they are all there, the move starts on the next tick.
+The keeper checks too. Before the first pull request of a component's move, it looks in your mirror for every image the plan pins, with the read credentials it reads the registry with already. While one is missing, or the registry does not answer for one, the keeper opens nothing. `tenir status` then says `waiting:`, names the missing images, and gives the `tenir copy-images` command that copies them. Once they are all there, the move starts on the next tick.
 
-Tenir's own move does not wait: the keeper found the new release's image in your registry, and the `tenir` pack pins no other. If the copy failed part of the way, Tenir may still move itself; the next component's move then waits for its images. The first build is not held this way: `tenir onboard` copies the images before it installs.
+Tenir's own move does not wait: the keeper found the new release's image in your mirror, and the `tenir` pack pins no other. If the copy failed part of the way, Tenir may still move itself; the next component's move then waits for its images. The first build is not held this way: `tenir onboard` copies the images before it installs.
 
 ## How Tenir moves itself
 

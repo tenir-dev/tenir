@@ -12,6 +12,11 @@
 # through their own ingress or a port-forward: no Ingress is rendered.
 apiVersion: v1
 kind: ServiceAccount
+{%- if registry.pullSecret %}
+# The pull secret the charter names under registry, for kubelet's pulls.
+imagePullSecrets:
+  - name: {{ registry.pullSecret }}
+{%- endif %}
 metadata:
   name: tenir-console
   namespace: {{ params.namespace }}
