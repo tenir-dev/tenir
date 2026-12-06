@@ -100,10 +100,17 @@ pub struct Workload {
     /// asks about its image, model, tools, hosts and repositories, and an
     /// agent about those and its agents and callers.
     #[serde(default = "AskFirst::defaults")]
+    #[schemars(transform = without_default)]
     pub ask_first: Vec<AskFirst>,
     /// What runs while a decision about the workload is open.
     #[serde(default)]
     pub while_open: WhileOpen,
+}
+
+/// A schema without a `default`: what `askFirst` is when the file does not
+/// say depends on the workload's type, which no one value can state.
+fn without_default(schema: &mut Schema) {
+    schema.remove("default");
 }
 
 /// A workload file as it is read: `askFirst` is what its type asks about

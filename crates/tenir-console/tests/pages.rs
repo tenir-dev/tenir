@@ -469,15 +469,35 @@ async fn an_agent_has_a_page_and_the_workload_list_names_it() {
         read.contains("ghcr.io/acme/agents/release-helper"),
         "{read}"
     );
-    // What an agent asks first is in the words the card has for a task's.
+    // An agent is not described as a task: one copy per session, who may call
+    // it, what it promises and what each session keeps, and no run, finish
+    // time or schedule.
+    for row in [
+        "Runs | ghcr.io/acme/agents/release-helper as an agent, one copy per session",
+        "Called by | claims/nightly-triage · claims/escalations · pod:helpdesk/web",
+        "Keeps true | a suspended session answers again within 5s · each answer within 2m · its 1 scenario pass, 4 of 5 runs: remember",
+        "Each session keeps | files under /data, across suspends, new versions and upgrades, saved at least every 1h · not memory",
+        "May reach | its model through growth-openai · api.github.com · nothing else",
+        "May use | 500m CPU, 1Gi per running session, 10 running at once, from the growth allocation",
+        "Asks you first | a new image, model, tool, host, agent or caller",
+        "While a decision is open | keep the last accepted version serving new sessions",
+    ] {
+        assert!(read.contains(row), "{row}\n{read}");
+    }
     assert!(
-        read.contains("Asks you first | a new image, model, tool, host, agents or callers"),
+        read.contains("No session has been served: Tenir does not place agents yet."),
         "{read}"
     );
-    assert!(
-        read.contains("its 1 scenario pass, 4 of 5 runs: remember"),
-        "{read}"
-    );
+    for task_word in [
+        "as a task",
+        "finish time",
+        "per run,",
+        "on demand",
+        "when someone asks",
+        "starts with the second run",
+    ] {
+        assert!(!read.contains(task_word), "{task_word}\n{read}");
+    }
     let (status, _, read) = page(&world, "alice", "/").await;
     assert_eq!(status, StatusCode::OK, "{read}");
     assert!(read.contains("release-helper"), "{read}");

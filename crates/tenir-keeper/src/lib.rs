@@ -1968,24 +1968,24 @@ where
                 continue;
             };
             // Tenir's card on the pull request, once it has drafted it.
-            let card = match record.charters.get(&self.cluster) {
+            let (card, agent) = match record.charters.get(&self.cluster) {
                 Some(charter) => {
-                    self.host
-                        .comments(&status.change)
-                        .await
-                        .ok()
-                        .and_then(|comments| {
-                            comments
-                                .iter()
-                                .rev()
-                                .find(|c| {
-                                    charter.bot.matches(&c.author)
-                                        && c.body.contains(draft::DRAFTED)
-                                })
-                                .map(|c| draft::card_lines(&c.body))
-                        })
+                    let comments = self.host.comments(&status.change).await.ok();
+                    let card = comments.as_ref().and_then(|comments| {
+                        comments
+                            .iter()
+                            .rev()
+                            .find(|c| {
+                                charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED)
+                            })
+                            .map(|c| draft::card_lines(&c.body))
+                    });
+                    let agent = comments
+                        .as_ref()
+                        .is_some_and(|c| declare::marked(c, charter, declare::AGENT));
+                    (card, agent)
                 }
-                None => None,
+                None => (None, false),
             };
             open.push(state::OpenWorkload {
                 workload,
@@ -1998,6 +1998,7 @@ where
                 }),
                 drafted: card.is_some(),
                 card: card.unwrap_or_default(),
+                agent,
             });
         }
         let mut runs = match (&self.run_checks, record.platforms.get(&self.cluster)) {

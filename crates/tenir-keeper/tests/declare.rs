@@ -363,6 +363,27 @@ async fn a_declared_agent_is_not_drafted_as_a_task() {
         !said.iter().any(|b| tenir_githost::drafted::is_card(b)),
         "no card for an agent: {said:#?}"
     );
+    // One comment, in plain words, and none that says Tenir is drafting it
+    // or marks it for the draft.
+    assert_eq!(said.len(), 1, "said once: {said:#?}");
+    assert!(
+        said[0].contains("`growth/helper` is an agent, and Tenir does not draft agents yet")
+            && said[0].contains("This pull request stays as it is")
+            && said[0].contains(tenir_keeper::declare::AGENT),
+        "{}",
+        said[0]
+    );
+    assert!(
+        !said[0].contains("is drafting") && !said[0].contains(DRAFTING),
+        "{}",
+        said[0]
+    );
+    let tasks_said = self::said(&keeper, &notes).await;
+    assert!(
+        tasks_said[0].contains("Tenir is drafting `growth/notes`")
+            && tasks_said[0].contains(DRAFTING),
+        "a task is as it was: {tasks_said:#?}"
+    );
 }
 
 /// A trial that reads the image when `file` is there, and says otherwise
