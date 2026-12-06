@@ -11,6 +11,11 @@
 #     object-store sidecars read. It goes first in atelet.yaml, which every
 #     run that applies atelet applies, before the pods that read it, and its
 #     digest goes on both pod templates, so that a change rolls them.
+#   snapshot-store-secret  The Secret, in the install's namespace, whose
+#     keys both sidecars read too: the one the charter names, which ops make
+#     and the sidecars cannot start without. Empty, they read none. Without
+#     the file, as for a charter of Tenir 0.8.0, they read
+#     ate-snapshot-store-keys when it is there.
 #   image-credential-provider-config, image-credential-provider-bin-dir
 #     Host paths of the kubelet's credential provider config and plugins on
 #     the nodes. With both, atelet gets the flags, mounts and volumes that
@@ -33,6 +38,36 @@ if [ -s "${store}" ]; then
   done
   { cat "${store}"; printf '\n---\n'; cat "${atelet}"; } > "${atelet}.tenir"
   mv "${atelet}.tenir" "${atelet}"
+fi
+
+# The Secret goes below its marker in both sidecars' envFrom.
+secret=ate-snapshot-store-keys
+optional=true
+if [ -e "${settings}/snapshot-store-secret" ]; then
+  secret=$(cat "${settings}/snapshot-store-secret")
+  optional=false
+  case "${secret}" in
+    *[!a-z0-9-]*) secret=-bad ;;
+  esac
+  if [ -n "${secret}" ] && ! printf '%s\n' "${secret}" | grep -Eqx '[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?'; then
+    echo "tenir-manifests: snapshot-store-secret must be a Secret's name, such as acme-snapshot-keys" >&2
+    exit 1
+  fi
+fi
+if [ -n "${secret}" ]; then
+  work=$(mktemp -d)
+  printf '        - secretRef:\n            name: %s\n' "${secret}" > "${work}/secret"
+  if [ "${optional}" = true ]; then
+    printf '            optional: true\n' >> "${work}/secret"
+  fi
+  for f in "${atelet}" "${api}"; do
+    if ! grep -q '^ *# tenir:snapshot-store-secret$' "${f}"; then
+      echo "tenir-manifests: ${f} has no marker tenir:snapshot-store-secret" >&2
+      exit 1
+    fi
+    sed -i "/^ *# tenir:snapshot-store-secret\$/r ${work}/secret" "${f}"
+  done
+  rm -rf "${work}"
 fi
 
 read_path() {

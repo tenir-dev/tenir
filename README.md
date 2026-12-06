@@ -20,15 +20,18 @@ An open source agent that builds, runs and keeps the platform your AI agents nee
 
 ### Try Tenir
 
-You need a Kubernetes cluster of your own, a registry of your own and an S3-compatible bucket. The cluster can be any provider's, or kind, k3d or minikube on a laptop. You need no paid GitHub plan and no runner: the gate runs on GitHub's own runners, and the keeper enforces it on every account. On a free plan, give a read-only file for the registry with `--registry-read-auth`: the record's writers can read the gate's credentials. The cluster's nodes must read the registry themselves, because Agent Substrate's `atelet` pulls sandbox images through the node's credentials or anonymously, never through a pull secret.
+You need a Kubernetes cluster of your own, a registry of your own and a bucket for snapshots, which Agent Substrate reaches through S3 or GCS. The cluster can be any provider's, or kind, k3d or minikube on a laptop. You need no paid GitHub plan and no runner: the gate runs on GitHub's own runners, and the keeper enforces it on every account. On a free plan, give a read-only file for the registry with `--registry-read-auth`: the record's writers can read the gate's credentials. The cluster's nodes must read the registry themselves, because Agent Substrate's `atelet` pulls sandbox images through the node's credentials or anonymously, never through a pull secret.
 
 ```bash
 curl -fsSL https://dl.tenir.dev/install.sh | bash    # installs tenir, checked against the release's sums
+kubectl create namespace ate-system                    # the bucket's keys, in a Secret you make
+kubectl -n ate-system create secret generic snapshot-keys --from-env-file=<keys file>
 tenir onboard --context <yours> --registry <yours> --registry-auth <push file> \
-  --snapshot-endpoint <url> --snapshot-bucket <name> --snapshot-keys <keys file>
+  --snapshot-setting storage.snapshotLocation=s3://<bucket>/ --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 \
+  --snapshot-plugin-env AWS_ENDPOINT_URL=<url> --snapshot-secret snapshot-keys
 ```
 
-That takes your cluster, a record behind the gate and an agent kept. `tenir preflight` checks each requirement first.
+That takes your cluster, a record behind the gate and an agent kept. Tenir passes the bucket's settings on to Agent Substrate unchanged and never reads the Secret of its keys. `tenir preflight` checks each requirement first.
 
 With a coding agent, such as Claude Code, give it this and answer what it asks:
 
@@ -154,7 +157,7 @@ Tenir is **alpha**. What is proven, and where:
 - **A refused commit, on that cluster:** a commit that turns a task's sandbox off was pushed straight to the record's `main`, with the ruleset off for three seconds. The keeper refused it, opened a decision, and the cluster stayed on the last commit that passed.
 - **The keeper inside the cluster, on kind:** as `tenir install` deploys it, it has built the platform and kept a task, its record on GitHub behind the gate. It did so with release 0.6.0, the way [onboarding by hand](docs/guides/onboarding-by-hand.md) still describes, and in test builds with the whole build in one pull request (`suite/gate/build.sh`) and through `tenir onboard`. That `tenir onboard` made its own kind cluster and needed Docker. The one in this release takes the cluster you give it, needs no Docker, and has been seen on GKE only. The suite's scenarios run the keeper in the suite's own process.
 - **The gate on GitHub:** every case of the gate's fixtures ran as a pull request on a record repository with the ruleset, the protected environment and both apps, with release 0.6.0 (`suite/gate/run.sh`). All but two were judged as expected. One fails closed, because the images it places are made up and the gate reads each one from the registry. The other needs three people. GitHub or the gate refused each of the seven ways around it that were tried.
-- **Not yet:** a production cluster, more than one node, a Kubernetes other than GKE and kind, an upgrade that changes the database (a minor release), an undo or a restore on GKE, a bucket of a real provider over TLS, snapshots on Google Cloud Storage (it refuses the signature that Agent Substrate's upload carries, [#184](https://github.com/tenir-dev/tenir/issues/184)), long-running agents as services, and drafting against real models (the suite uses a stand-in).
+- **Not yet:** a production cluster, more than one node, a Kubernetes other than GKE and kind, an upgrade that changes the database (a minor release), an undo or a restore on GKE, a bucket of a real provider over TLS, snapshots on Google Cloud Storage through Agent Substrate's own GCS backend (through Google's S3 interface, Google refuses the signature that Agent Substrate's upload carries, [#184](https://github.com/tenir-dev/tenir/issues/184)), long-running agents as services, and drafting against real models (the suite uses a stand-in).
 
 The [roadmap](ROADMAP.md) says what comes next, and the [security model](docs/security-model.md) lists every known limit.
 

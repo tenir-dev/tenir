@@ -11,7 +11,7 @@ This page does by hand, one step after another, what `tenir onboard` does in the
 | A Kubernetes cluster | One you may install on, as a context of your kubeconfig, with about 6 CPUs and 8 GiB of memory free; any provider's, or kind, k3d or minikube on a laptop | Tenir and the platform it builds run there. |
 | A registry, and a file of credentials that push to it | A path, such as `ghcr.io/acme/agents`, that the cluster's nodes can read themselves: public images, GKE with Artifact Registry, or an image credential provider on each k3s node. The file is a Docker configuration whose `auths` hold the credentials, or one line `<user>:<token>`. | The cluster pulls every image it runs from it, and the keeper checks the images in it. Agent Substrate's `atelet` pulls the sandboxes' images through the node's own credentials or anonymously, never through a pull secret. |
 | A read-only file for the same registry | The same forms. Optional on a paid plan; on a free one, give it. | The keeper reads the registry with it, and the gate's workflow pulls Tenir's own image with it, and nothing else. Without it the push file serves, and the record's writers can read that. |
-| An S3-compatible bucket, and a file of its keys | The file has two lines, `AWS_ACCESS_KEY_ID=...` and `AWS_SECRET_ACCESS_KEY=...` | Agent Substrate keeps its snapshots there |
+| A bucket for snapshots, and its credentials | A bucket that Agent Substrate's object-store plugin reaches, through S3 or GCS. Its keys go in a Secret you make in `ate-system`. On GKE, Agent Substrate's GCS backend would use the pods' identity instead, with no key; that path has not run with Tenir yet. | Agent Substrate keeps its snapshots there |
 | A tool that builds a Dockerfile, such as Podman | Any recent release | Builds the sample agent. `tenir onboard` needs none: it makes the image itself. |
 | A Linux kernel on the cluster's nodes | 6.7 or newer, or 6.6.23 or newer in the 6.6 series | Agent Substrate's image cache needs overlayfs's `lowerdir+` option. `uname -r` on a node shows it; on a laptop, `docker run --rm alpine uname -r` does. |
 | A default StorageClass | One that can make a 10 GiB volume for AX's PostgreSQL and one for Agent Substrate's, both ReadWriteOnce. Agent Substrate's is 500 GiB unless the charter's `databaseVolume` names another size or StorageClass. | A cloud's disk quota must allow them, or the volume is never made and the install fails: give `tenir preflight` and `tenir init` a smaller `--database-volume-size` or another `--database-storage-class`, make a StorageClass of a cheaper kind the default, or ask for a higher quota. Agent Substrate makes its volume once, on the platform's first build, so choose before then. `tenir preflight` names the class and its provisioner. |
@@ -31,7 +31,7 @@ The examples use these names; replace them with yours:
 | `acme/record` | Your record repository on GitHub |
 | `lab` | The cluster's name in the record; its kubectl context is `lab-context` |
 | `registry.example.com/acme` | Your registry path. Its files are `~/registry-push.json` and `~/registry-read.json`. |
-| `acme-snapshots` | Your bucket, at `https://fsn1.your-objectstorage.com` in the region `fsn1`; its keys are in `~/snapshot-keys.env` |
+| `acme-snapshots` | Your bucket, in an S3-compatible store at `https://fsn1.your-objectstorage.com` in the region `fsn1`; its keys are in `~/snapshot-keys.env`, and go in the Secret `acme-snapshot-keys` |
 | `avery` | Your GitHub login, as ops |
 | `alice`, `bob` | The GitHub logins of team `growth`. One person may be both ops and in a team: to follow this page alone, use your own login for `avery` and write `growth: [<your login>]`. |
 
@@ -53,7 +53,7 @@ Or install a release with the [quickstart](../quickstart.md#1-install-tenir)'s l
 
 ## 2. Have a cluster, a registry and a bucket
 
-> `tenir onboard` creates none of the three: it takes a context of your kubeconfig with `--context`, the registry with `--registry` and `--registry-auth`, and the bucket with `--snapshot-endpoint`, `--snapshot-bucket`, `--snapshot-region` and `--snapshot-keys`.
+> `tenir onboard` creates none of the three: it takes a context of your kubeconfig with `--context`, the registry with `--registry` and `--registry-auth`, and the bucket as Agent Substrate's settings with `--snapshot-setting`, `--snapshot-plugin-env` and `--snapshot-secret`. The Secret of the bucket's keys is yours to make, as below; onboarding waits until it is there.
 
 Check that you hold each, and that `kubectl` reaches the cluster through the context:
 
@@ -76,6 +76,15 @@ AWS_SECRET_ACCESS_KEY=<secret key>
 
 Keep both files readable by you alone: `chmod 600 ~/registry-*.json ~/snapshot-keys.env`.
 
+Put the bucket's keys in a Secret in `ate-system`, where Agent Substrate's object-store plugin reads them. `kubectl` reads the file as plain `NAME=value` lines: it keeps quotes in a value and refuses a line that starts with `export`, so write it with neither. Its installer makes the namespace too, and keeps one you made first. Tenir never reads this Secret: the charter names it, and preflight checks that it is there.
+
+```bash
+kubectl --context lab-context create namespace ate-system
+kubectl --context lab-context -n ate-system create secret generic acme-snapshot-keys --from-env-file=$HOME/snapshot-keys.env
+```
+
+The key needs no more rights than you choose to give it: one that may read and write that bucket alone is enough. On GKE, Agent Substrate's GCS backend uses the pods' identity and needs no Secret, though that path has not run with Tenir yet: [Tenir on GKE](gke.md#snapshots-on-gcs) shows how it is set up.
+
 The cluster's nodes pull the images of sandboxes themselves: Agent Substrate's `atelet` uses the node's own credentials, or none, and never a pull secret. So the nodes must be able to read the registry: it holds public images, or the cluster is GKE with Artifact Registry, or each k3s node runs an image credential provider plugin. When the registry asks the nodes to sign in, give `tenir init` the provider's two paths on the nodes in step 4: `--image-credential-provider-config` is its config file and `--image-credential-provider-bin-dir` its plugins' folder. On GKE, for example, they are `/etc/srv/kubernetes/cri_auth_config.yaml` and `/home/kubernetes/bin`.
 
 If you have no cluster and you are on a laptop, kind is one way to have one. Agent Substrate's script for the release that Tenir pins, `hack/create-kind-cluster.sh` in [agent-substrate/substrate](https://github.com/agent-substrate/substrate) at `v1.0.1`, turns on the features it needs, which a plain `kind create cluster` leaves off. It also needs Go 1.27, and still leaves you the registry and the bucket.
@@ -84,12 +93,11 @@ If you have no cluster and you are on a laptop, kind is one way to have one. Age
 
 > `tenir onboard discover` reports the same preflight among its findings, and `tenir onboard`'s step `preflight` stops on a requirement that is not met.
 
-`tenir preflight` reads what the cluster offers and judges it against what every pack in this release needs. It only reads, except for one check of the bucket. `--registry` names the registry path that will hold the images Tenir runs, read with `--registry-auth`; the snapshot flags name the bucket, which preflight asks for a signed `HEAD` with the keys. When this machine cannot reach the bucket, as with MinIO or RustFS in the cluster, preflight asks it from the cluster, in a short-lived pod of Tenir's own image from your registry, which it removes after; the cluster's answer then decides. Tenir's image reaches your registry in [step 5](#5-copy-the-images): until then the pod cannot pull it, and the check is not met, saying so. For such a bucket, run `tenir preflight` again after step 5.
+`tenir preflight` reads what the cluster offers and judges it against what every pack in this release needs. It only reads. `--registry` names the registry path that will hold the images Tenir runs, read with `--registry-auth`. The snapshot flags give the bucket as Agent Substrate names it: preflight checks that `storage.snapshotLocation` is given and that the Secret is in `ate-system`, from its metadata alone. It asks the bucket nothing: the first snapshot that Agent Substrate writes shows that the store works.
 
 ```bash
 FLAGS="--context lab-context --registry registry.example.com/acme --registry-auth $HOME/registry-push.json
-  --snapshot-endpoint https://fsn1.your-objectstorage.com --snapshot-bucket acme-snapshots
-  --snapshot-region fsn1 --snapshot-keys $HOME/snapshot-keys.env"
+  --snapshot-setting storage.snapshotLocation=s3://acme-snapshots/ --snapshot-secret acme-snapshot-keys"
 tenir preflight $FLAGS
 tenir preflight $FLAGS --json > preflight.json
 ```
@@ -108,10 +116,13 @@ The record is a Git repository that holds everything Tenir knows and everything 
 gh repo create acme/record --private --clone
 cd record
 tenir init --cluster lab --ops avery --from-preflight ../preflight.json \
-  --snapshot-endpoint https://fsn1.your-objectstorage.com --snapshot-bucket acme-snapshots --snapshot-region fsn1
+  --snapshot-setting storage.snapshotLocation=s3://acme-snapshots/ --snapshot-setting storage.bucketName=acme-snapshots \
+  --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=https://fsn1.your-objectstorage.com \
+  --snapshot-plugin-env AWS_REGION=fsn1 --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true \
+  --snapshot-secret acme-snapshot-keys
 ```
 
-`tenir init` writes the charter `charter/lab.yaml`, the gate's workflow, `CODEOWNERS` and a `README.md`. From the preflight report, the charter's `mustReuse` names the registry: `mustReuse: { registry: registry.example.com/acme }`. With the snapshot flags, its `snapshotStorage` names the bucket and its region; the keys go in no file of the record. With the two flags of the nodes' image credential provider, `imageCredentialProvider` names its paths. With `--database-volume-size` or `--database-storage-class`, `databaseVolume` names the volume of Agent Substrate's database, which its installer makes on the platform's first build: a cloud's disk quota must allow its size, 500Gi by default.
+`tenir init` writes the charter `charter/lab.yaml`, the gate's workflow, `CODEOWNERS` and a `README.md`. From the preflight report, the charter's `mustReuse` names the registry: `mustReuse: { registry: registry.example.com/acme }`. With the snapshot flags, its `snapshotStorage` holds Agent Substrate's storage settings, its object-store plugin's environment and the name of the Secret, which Tenir passes on unchanged; the keys go in no file of the record. With the two flags of the nodes' image credential provider, `imageCredentialProvider` names its paths. With `--database-volume-size` or `--database-storage-class`, `databaseVolume` names the volume of Agent Substrate's database, which its installer makes on the platform's first build: a cloud's disk quota must allow its size, 500Gi by default.
 
 The charter says what may run on the cluster, each team's share, and what Tenir may do alone, must ask about, or must never do. Read it, then give it a team and the team a share. Edit `charter/lab.yaml` so that `people` and `allocations` read:
 
@@ -181,11 +192,11 @@ On a free plan, whoever can change the record's workflow can read that secret, s
 
 `tenir install` makes the bootstrap manifests: Argo CD, because the cluster has no GitOps engine, the keeper, and placeholders for the Secrets it expects. They are the only objects you apply by hand, and with `--apply` Tenir applies them for you, with your kubeconfig's credentials for the context you name: server-side, as Argo CD's manifests need, namespaces and Argo CD's resource definitions first, and the rest once the definitions are established. Without `--apply`, it prints them instead.
 
-`--image` gives the keeper its own image from your registry, and `--snapshot-keys` writes the keys of the bucket that the charter's `snapshotStorage` names. Where pods reach the registry at another address than this machine does, `--registry-endpoint <registry>=<url>` names it.
+`--image` gives the keeper its own image from your registry. Where pods reach the registry at another address than this machine does, `--registry-endpoint <registry>=<url>` names it. The bucket's Secret is the one you made in step 2: Tenir writes none.
 
 ```bash
 tenir install --cluster lab --repository https://github.com/acme/record.git \
-  --image "$TENIR_IMAGE" --snapshot-keys ~/snapshot-keys.env --apply --context lab-context
+  --image "$TENIR_IMAGE" --apply --context lab-context
 ```
 
 Now replace the two placeholder Secrets on the cluster with the real ones. The keeper signs in to GitHub as the `tenir` app; Argo CD reads the record through the same app. Never put these values in the record repository.

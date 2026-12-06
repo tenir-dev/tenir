@@ -2,15 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Tenir's patch of Agent Substrate v1.0.1's manifests, applied when the
 # installer image is built. Both object-store sidecars read the storage
-# backend, endpoint, region and keys from the ConfigMap ate-snapshot-store
-# and the Secret ate-snapshot-store-keys, in place of the literal
+# backend and the variables it reads from the ConfigMap ate-snapshot-store,
+# and the keys from the Secret the charter names, in place of the literal
 # ATE_STORAGE_BACKEND=gcs; atelet's image credential provider flags, mounts
 # and GKE host paths go, so that atelet starts on any node. The markers it
-# leaves are where tenir-manifests puts what the install's settings name,
-# the size of the bundled PostgreSQL's volume among them.
+# leaves are where tenir-manifests puts what the install's settings name:
+# the Secret, the credential provider and the size of the bundled
+# PostgreSQL's volume.
 # ate-setup asks for a GCS transfer service account on every install but
 # kind's; an install whose snapshot location is s3:// needs none, so that an
 # S3-compatible bucket serves any cluster, kind among them.
+# ate-setup fetches GKE credentials with gcloud when gcp.projectID is set
+# and no context is; in a pod, as Tenir's installer runs, it uses the pod's
+# account, so that an install on GCS, which names gcp.projectID, runs there.
 # The base leaves out the router's PodMonitoring, a kind of GKE's managed
 # Prometheus that other clusters do not define: its apply failed the install
 # on kind.
@@ -42,16 +46,16 @@
          - configMapRef:
              name: ate-otel-config
 +        # Tenir: the object storage settings, ATE_STORAGE_BACKEND and the
-+        # AWS_* variables, come from the ConfigMap ate-snapshot-store, and
-+        # the keys from the Secret ate-snapshot-store-keys, both written by
-+        # Tenir. Without them ATE_STORAGE_BACKEND is unset, which selects GCS
-+        # with ambient credentials, as the literal "gcs" this replaces did.
++        # variables its backend reads, come from the ConfigMap
++        # ate-snapshot-store that Tenir writes from the charter, and the keys
++        # from the Secret the charter names, which ops make and Tenir's
++        # installer adds below the marker. Without them ATE_STORAGE_BACKEND
++        # is unset, which selects GCS with ambient credentials, as the
++        # literal "gcs" this replaces did.
 +        - configMapRef:
 +            name: ate-snapshot-store
 +            optional: true
-+        - secretRef:
-+            name: ate-snapshot-store-keys
-+            optional: true
++        # tenir:snapshot-store-secret
          volumeMounts:
          - name: objectstore-plugin
            mountPath: /run/objectstore-plugin
@@ -87,16 +91,16 @@
          - configMapRef:
              name: ate-otel-config
 +        # Tenir: the object storage settings, ATE_STORAGE_BACKEND and the
-+        # AWS_* variables, come from the ConfigMap ate-snapshot-store, and
-+        # the keys from the Secret ate-snapshot-store-keys, both written by
-+        # Tenir. Without them ATE_STORAGE_BACKEND is unset, which selects GCS
-+        # with ambient credentials, as the literal "gcs" this replaces did.
++        # variables its backend reads, come from the ConfigMap
++        # ate-snapshot-store that Tenir writes from the charter, and the keys
++        # from the Secret the charter names, which ops make and Tenir's
++        # installer adds below the marker. Without them ATE_STORAGE_BACKEND
++        # is unset, which selects GCS with ambient credentials, as the
++        # literal "gcs" this replaces did.
 +        - configMapRef:
 +            name: ate-snapshot-store
 +            optional: true
-+        - secretRef:
-+            name: ate-snapshot-store-keys
-+            optional: true
++        # tenir:snapshot-store-secret
          volumeMounts:
          # HostToContainer so we also see mounts made under /var/lib/ate after
          # the pod starts, e.g. a snapshots disk or CSI volumes.
@@ -183,6 +187,21 @@
  		return nil
  	}
  	if c.TransferGSAName == "" {
+--- a/cmd/ate-setup/internal/config/credentials.go
++++ b/cmd/ate-setup/internal/config/credentials.go
+@@ -31,8 +31,11 @@
+ // .ate-dev-env.sh sets PROJECT_ID gets their kubeconfig populated before
+ // anything talks to the cluster. Setting a context (or KUBECTL_CONTEXT) is
+ // taken as "I already have credentials" and skips the call, as it did there.
++// Tenir: so is running in a pod, as Tenir's installer Job does. It reaches
++// the cluster through the pod's account and has no gcloud, and an install on
++// GCS names gcp.projectID, which the transfer account's email is built in.
+ func (c *Config) EnsureClusterCredentials(ctx context.Context) error {
+-	if c.Kind || c.Context != "" || c.ProjectID == "" {
++	if c.Kind || c.Context != "" || c.ProjectID == "" || os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
+ 		return nil
+ 	}
+ 	if c.ClusterName == "" || c.ClusterLocation == "" {
 --- a/manifests/ate-install/base/kustomization.yaml
 +++ b/manifests/ate-install/base/kustomization.yaml
 @@ -32,6 +32,8 @@ resources:

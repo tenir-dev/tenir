@@ -40,10 +40,11 @@ notify: {}
 # ingress, or http://127.0.0.1:8070 through a port-forward. With
 # actForPeople, a person who is signed in acts there in their own name.
 # console: { address: https://tenir.example.com, actForPeople: false }
-# Where Agent Substrate keeps sandbox snapshots: a bucket in any S3-compatible
-# object store. Its keys never go here: tenir install --snapshot-keys puts
-# them on the cluster.
-# snapshotStorage: { endpoint: https://objects.example.com, bucket: acme-ate-snapshots, region: us-east-1 }
+# Where Agent Substrate keeps sandbox snapshots: its storage settings and its
+# object-store plugin's environment, under their own names, which Tenir passes
+# on unchanged. The plugin speaks S3 and GCS. The store's keys never go here:
+# make a Secret in ate-system and name it.
+# snapshotStorage: { settings: { storage.snapshotLocation: "s3://acme-snapshots/" }, plugin: { ATE_STORAGE_BACKEND: s3 }, secret: acme-snapshot-keys }
 # The image credential provider on the nodes, when your registry asks the nodes
 # to sign in: its config file and its plugins' folder, as paths on the nodes.
 # imageCredentialProvider: { config: /etc/kubelet/credential-providers.yaml, binDir: /usr/libexec/kubelet-plugins }

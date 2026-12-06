@@ -24,7 +24,7 @@
 //! notify: { ops: tenir-notify-ops, teams: { growth: tenir-notify-growth } }
 //! slack: { channels: [C0123456789], actForPeople: false }
 //! console: { address: https://tenir.example.com, actForPeople: false }
-//! snapshotStorage: { endpoint: https://fsn1.your-objectstorage.com, bucket: acme-ate-snapshots, region: fsn1 }
+//! snapshotStorage: { settings: { storage.snapshotLocation: "s3://acme-snapshots/" }, plugin: { ATE_STORAGE_BACKEND: s3 }, secret: acme-snapshot-keys }
 //! imageCredentialProvider: { config: /etc/kubelet/credential-providers.yaml, binDir: /usr/libexec/kubelet-plugins }
 //! databaseVolume: { size: 100Gi, storageClass: standard-rwo }
 //! ```
@@ -90,9 +90,10 @@ pub struct Charter {
     /// Tenir's console, in this cluster. Without it, no console runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console: Option<Console>,
-    /// The S3-compatible bucket where Agent Substrate keeps sandbox
-    /// snapshots. Its keys are not in the record: `tenir install
-    /// --snapshot-keys` puts them on the cluster.
+    /// Where Agent Substrate keeps sandbox snapshots: its own storage
+    /// settings and its object-store plugin's environment, which Tenir
+    /// passes on unchanged. Its keys are not in the record: ops make them
+    /// where the plugin reads them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_storage: Option<SnapshotStorage>,
     /// The nodes' image credential provider, for a registry that asks the
@@ -383,12 +384,109 @@ pub struct Console {
     pub act_for_people: bool,
 }
 
-/// Where Agent Substrate keeps sandbox snapshots: a bucket in any
-/// S3-compatible object store. The cluster's object-store sidecars reach it
-/// at the endpoint, with the keys of the Secret `ate-snapshot-store-keys`.
+/// Where Agent Substrate keeps sandbox snapshots, in one of two forms:
+/// Agent Substrate's own settings, passed on unchanged, or the bucket of an
+/// S3-compatible store that Tenir 0.8.0 and 0.8.1 write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SnapshotStorage {
+    Settings(SnapshotSettings),
+    Bucket(SnapshotBucket),
+}
+
+/// Agent Substrate's storage settings and the environment of its
+/// object-store plugin, under their own names, which Tenir passes on
+/// unchanged and keeps no list of. The plugin speaks S3 and GCS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct SnapshotStorage {
+pub struct SnapshotSettings {
+    /// The installer's storage settings: `storage.snapshotLocation`, which
+    /// is needed, such as `s3://acme-snapshots/` or `gs://acme-snapshots/`,
+    /// and the others of the `storage.` group, such as `storage.bucketName`
+    /// and `storage.transferGSAName`, and `gcp.projectID`.
+    #[schemars(extend("propertyNames" = { "pattern": "^(storage\\.[A-Za-z][A-Za-z0-9]*|gcp\\.projectID)$" }))]
+    pub settings: BTreeMap<String, String>,
+    /// The environment of both object-store plugin sidecars, such as
+    /// `ATE_STORAGE_BACKEND: s3` and the `AWS_*` variables its S3 backend
+    /// reads. Without it, the plugin's default backend, GCS, with the
+    /// credentials of the pods' identity.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("propertyNames" = { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }))]
+    pub plugin: BTreeMap<String, String>,
+    /// A Secret that ops made in `ate-system`, whose keys become the
+    /// plugin's environment too, such as an S3 store's
+    /// `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Tenir checks that it
+    /// is there and never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<Name>,
+}
+
+/// The setting that says where Agent Substrate keeps snapshots, and which
+/// every [`SnapshotSettings`] gives.
+pub const SNAPSHOT_LOCATION: &str = "storage.snapshotLocation";
+
+impl SnapshotSettings {
+    /// What is wrong with these settings, each as the path of its field
+    /// under `snapshotStorage` and why.
+    pub fn problems(&self) -> Vec<(String, String)> {
+        let mut problems = Vec::new();
+        if self
+            .settings
+            .get(SNAPSHOT_LOCATION)
+            .is_none_or(|location| location.is_empty())
+        {
+            problems.push((
+                "settings".to_owned(),
+                format!(
+                    "{SNAPSHOT_LOCATION} is missing: Agent Substrate keeps snapshots under it, such as s3://<bucket>/ or gs://<bucket>/"
+                ),
+            ));
+        }
+        for (key, value) in &self.settings {
+            if !crate::values::is_storage_setting(key) {
+                problems.push((
+                    format!("settings.{key}"),
+                    "is not one of Agent Substrate's storage settings: storage.<name> or gcp.projectID".to_owned(),
+                ));
+            }
+            if !crate::values::is_plain_quoted(value) {
+                problems.push((format!("settings.{key}"), PLAIN.to_owned()));
+            }
+        }
+        for (name, value) in &self.plugin {
+            if !crate::values::is_environment_name(name) {
+                problems.push((
+                    format!("plugin.{name}"),
+                    "is not an environment variable's name: letters, digits and _, not starting with a digit".to_owned(),
+                ));
+            } else if let Some(problem) = crate::values::plugin_variable_problem(name) {
+                problems.push((format!("plugin.{name}"), problem.to_owned()));
+            }
+            if !crate::values::is_plain_quoted(value) {
+                problems.push((format!("plugin.{name}"), PLAIN.to_owned()));
+            }
+        }
+        problems
+    }
+
+    /// Where Agent Substrate keeps snapshots, `storage.snapshotLocation`.
+    pub fn location(&self) -> Option<&str> {
+        self.settings.get(SNAPSHOT_LOCATION).map(String::as_str)
+    }
+}
+
+const PLAIN: &str =
+    "holds a line break or a character YAML reads as its own, which a value passed on may not";
+
+/// A bucket in an S3-compatible object store, the form that Tenir 0.8.0 and 0.8.1 write.
+/// The cluster's object-store sidecars reach it at the endpoint, with the
+/// keys of the Secret `ate-snapshot-store-keys`. Tenir passes it on as the
+/// settings `storage.bucketName` and `storage.snapshotLocation`, and the
+/// plugin's environment `ATE_STORAGE_BACKEND=s3`, `AWS_ENDPOINT_URL`,
+/// `AWS_REGION` and `AWS_S3_USE_PATH_STYLE=true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SnapshotBucket {
     /// Where the object store answers, such as
     /// `https://fsn1.your-objectstorage.com`.
     pub endpoint: StorageEndpoint,
@@ -400,12 +498,85 @@ pub struct SnapshotStorage {
     pub region: Option<StorageRegion>,
 }
 
-impl SnapshotStorage {
+impl SnapshotBucket {
+    /// The Secret whose keys the sidecars read beside the bucket.
+    pub const SECRET: &'static str = "ate-snapshot-store-keys";
+
     /// The region the store is asked in.
     pub fn region(&self) -> &str {
         self.region
             .as_ref()
             .map_or("us-east-1", StorageRegion::as_str)
+    }
+}
+
+impl SnapshotStorage {
+    /// The Secret in `ate-system` whose keys the plugin reads, if any.
+    pub fn secret(&self) -> Option<&str> {
+        match self {
+            Self::Settings(settings) => settings.secret.as_ref().map(Name::as_str),
+            Self::Bucket(_) => Some(SnapshotBucket::SECRET),
+        }
+    }
+
+    /// Where Agent Substrate keeps snapshots, as `storage.snapshotLocation`.
+    pub fn location(&self) -> Option<String> {
+        match self {
+            Self::Settings(settings) => settings.location().map(str::to_owned),
+            Self::Bucket(bucket) => Some(format!("s3://{}/", bucket.bucket)),
+        }
+    }
+}
+
+/// Either form, as written: `settings` with `plugin` and `secret`, or
+/// `endpoint` and `bucket` with `region`, never fields of both.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct EitherForm {
+    #[serde(default)]
+    settings: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    plugin: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    secret: Option<Name>,
+    #[serde(default)]
+    endpoint: Option<StorageEndpoint>,
+    #[serde(default)]
+    bucket: Option<BucketName>,
+    #[serde(default)]
+    region: Option<StorageRegion>,
+}
+
+impl<'de> Deserialize<'de> for SnapshotStorage {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let form = EitherForm::deserialize(d)?;
+        let passed = form.settings.is_some() || form.plugin.is_some() || form.secret.is_some();
+        let bucket = form.endpoint.is_some() || form.bucket.is_some() || form.region.is_some();
+        match (passed, bucket) {
+            (true, true) => Err(D::Error::custom(
+                "give Agent Substrate's settings (settings, plugin, secret) or a bucket (endpoint, bucket, region), not both",
+            )),
+            (true, false) => Ok(Self::Settings(SnapshotSettings {
+                settings: form.settings.ok_or_else(|| {
+                    D::Error::custom(format!(
+                        "settings is missing: give Agent Substrate's storage settings, {SNAPSHOT_LOCATION} at least"
+                    ))
+                })?,
+                plugin: form.plugin.unwrap_or_default(),
+                secret: form.secret,
+            })),
+            (false, _) => match (form.endpoint, form.bucket) {
+                (Some(endpoint), Some(bucket)) => Ok(Self::Bucket(SnapshotBucket {
+                    endpoint,
+                    bucket,
+                    region: form.region,
+                })),
+                _ => Err(D::Error::custom(format!(
+                    "give Agent Substrate's storage settings, {SNAPSHOT_LOCATION} at least, under settings"
+                ))),
+            },
+        }
     }
 }
 
@@ -657,6 +828,12 @@ impl Validate for Charter {
                 errors.push("slack.channels", "at least one channel must be named");
             }
             duplicates(&mut errors, "slack.channels", &slack.channels);
+        }
+
+        if let Some(SnapshotStorage::Settings(settings)) = &self.snapshot_storage {
+            for (field, problem) in settings.problems() {
+                errors.push(format!("snapshotStorage.{field}"), problem);
+            }
         }
 
         if let Some(size) = self.database_volume.as_ref().and_then(|v| v.size.as_ref())

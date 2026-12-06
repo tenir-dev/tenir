@@ -73,9 +73,31 @@ parameters:
   - name: namespace
     default: ate-system
     change: { class: platform-upgrade, undo: restore }
-  # The S3-compatible bucket where both object-store sidecars keep snapshots,
-  # from the charter's snapshotStorage; its keys are the Secret
-  # ate-snapshot-store-keys that `tenir install --snapshot-keys` writes.
+  # Where Agent Substrate keeps snapshots, from the charter's
+  # snapshotStorage: its storage settings, which go into the installer's
+  # settings as the charter names them, such as storage.snapshotLocation; the
+  # environment of both object-store plugin sidecars, which goes into the
+  # ConfigMap ate-snapshot-store; and the Secret ops made in ate-system, whose
+  # keys the sidecars read too. Tenir passes them on and keeps no list of
+  # stores. Each shape holds at the gate too: the settings are the storage.
+  # group and gcp.projectID alone, never a setting that decides what the
+  # installer runs or who may reach it.
+  - name: snapshotSettings
+    from: charter.snapshotStorage
+    shape: storage-settings
+    change: { class: platform-upgrade, undo: restore }
+  - name: snapshotPlugin
+    from: charter.snapshotStorage
+    shape: environment
+    change: { class: platform-upgrade, undo: restore }
+  - name: snapshotSecret
+    from: charter.snapshotStorage
+    shape: name
+    default: ""
+    change: { class: platform-upgrade, undo: restore }
+  # The bucket of an S3-compatible store that a charter of Tenir 0.8.0 or 0.8.1 or 0.8.1 names
+  # in its snapshotStorage, with the keys of the Secret
+  # ate-snapshot-store-keys, rendered as they render it.
   - name: snapshotEndpoint
     from: charter.snapshotStorage
     default: ""

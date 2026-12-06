@@ -30,9 +30,15 @@
 #                                              own name
 #   --snapshot-endpoint <url> --snapshot-bucket <name>
 #   --snapshot-region <region> --snapshot-keys <file>
-#                                              the bucket of Agent
+#                                              the S3 bucket of Agent
 #                                              Substrate's snapshots, all
-#                                              four or none
+#                                              four or none: the test makes
+#                                              the Secret tenir-snapshot-keys
+#                                              in ate-system from the keys
+#                                              file with kubectl, as the
+#                                              person does, and gives tenir
+#                                              onboard Agent Substrate's
+#                                              settings and that Secret's name
 #   [--image-credential-provider-config <path>
 #    --image-credential-provider-bin-dir <path>]
 #                                              the nodes' image credential
@@ -87,8 +93,9 @@
 # file that tenir onboard reads itself. gh is signed in as it is here.
 #
 # It needs gh signed in as an administrator of the record, curl, python3,
-# and cargo unless TENIR_SUITE_BIN is set. It runs no docker, no kind and no
-# crane when WHERE names the cluster, the registry and the bucket. Two modes
+# kubectl when WHERE names the bucket, and cargo unless TENIR_SUITE_BIN is
+# set. It runs no docker, no kind and no crane when WHERE names the cluster,
+# the registry and the bucket. Two modes
 # need Docker, and kind from v0.33.0 on (KIND names one): --stand-ins, which
 # also needs kubectl and openssl, and --stand-in-cluster. In the environment:
 #   TENIR_ONBOARD_SEED         the seed: Tenir's folder, as above
@@ -132,6 +139,9 @@ mode="" reset="" until="" stand_ins="" stand_in_cluster=""
 kubeconfig="" context="" registry="" registry_auth="" registry_read_auth="" registry_endpoint=""
 snapshot_endpoint="" snapshot_bucket="" snapshot_region="" snapshot_keys=""
 image_credential_provider_config="" image_credential_provider_bin_dir=""
+# The Secret of the bucket's keys that the test makes, as the person makes
+# it, and that the charter names.
+snapshot_secret=tenir-snapshot-keys
 bad() {
   echo "$1" >&2
   echo "${usage}" >&2
@@ -584,10 +594,30 @@ where_args() {
   where=(--kubeconfig "${kubeconfig}" --context "${context}" --registry "${registry}" --registry-auth "${registry_auth}")
   [[ -z ${registry_read_auth} ]] || where+=(--registry-read-auth "${registry_read_auth}")
   [[ -z ${registry_endpoint} ]] || where+=(--registry-endpoint "${registry_endpoint}")
-  [[ -z ${snapshot_endpoint} ]] || where+=(--snapshot-endpoint "${snapshot_endpoint}" --snapshot-bucket "${snapshot_bucket}" \
-    --snapshot-region "${snapshot_region}" --snapshot-keys "${snapshot_keys}")
+  [[ -z ${snapshot_endpoint} ]] || where+=(--snapshot-setting "storage.snapshotLocation=s3://${snapshot_bucket}/" \
+    --snapshot-setting "storage.bucketName=${snapshot_bucket}" --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 \
+    --snapshot-plugin-env "AWS_ENDPOINT_URL=${snapshot_endpoint}" --snapshot-plugin-env "AWS_REGION=${snapshot_region}" \
+    --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true --snapshot-secret "${snapshot_secret}")
   [[ -z ${image_credential_provider_config} ]] || where+=(--image-credential-provider-config "${image_credential_provider_config}" \
     --image-credential-provider-bin-dir "${image_credential_provider_bin_dir}")
+}
+
+# The bucket's keys, in the Secret that the settings name, made in
+# ate-system with kubectl before tenir onboard, as the person makes it: Tenir
+# reads no key file. Applied, so that a run again finds it as it left it.
+snapshot_secret_up() {
+  [[ -n ${snapshot_keys} ]] || return 0
+  local -a k=(kubectl --kubeconfig "${kubeconfig}" --context "${context}")
+  local made
+  if made=$("${k[@]}" create namespace ate-system --dry-run=client -o yaml) &&
+    "${k[@]}" apply -f - <<<"${made}" >/dev/null &&
+    made=$("${k[@]}" -n ate-system create secret generic "${snapshot_secret}" --from-env-file="${snapshot_keys}" --dry-run=client -o yaml) &&
+    "${k[@]}" apply -f - <<<"${made}" >/dev/null; then
+    pass "the bucket's keys are in the Secret ${snapshot_secret} in ate-system, made with kubectl"
+  else
+    fail "making the Secret ${snapshot_secret} in ate-system with kubectl"
+    return 1
+  fi
 }
 
 # tenir onboard as the person types it, until it ends or the limit is up.
@@ -848,6 +878,7 @@ if [[ ${mode} == seed ]]; then
   fresh_path "${run}/bin" "${run}/tools"
   person_env "${seed}" "${kubeconfig}"
   line "${run}/bin" || exit 1
+  snapshot_secret_up || exit 1
   where_args
   say "tenir onboard, until the gate is set up: answer what it asks, and click through GitHub's pages"
   "${person[@]}" "${run}/bin/tenir" onboard --cluster "${cluster}" --owner "${record%%/*}" \
@@ -938,7 +969,7 @@ person_env "${run}/home" "${kubeconfig}"
 ((status != 0)) || reset_record
 if ((status == 0)); then
   read -r start start_iso < <(date -u '+%s %Y-%m-%dT%H:%M:%SZ')
-  if line "${run}/bin"; then
+  if line "${run}/bin" && snapshot_secret_up; then
     onboard
     measure
     down

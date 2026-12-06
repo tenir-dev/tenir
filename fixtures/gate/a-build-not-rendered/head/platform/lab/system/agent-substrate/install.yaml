@@ -47,7 +47,7 @@ spec:
         - ate-system
         - --config
         - /settings/substrate-install.yaml
-        image: ghcr.io/acme/agents/substrate-installer:v1.0.1@sha256:56ebbd04f49c81be48e098f723b6acf657e8ce5711acc6095aaa79f5ef25fe96
+        image: ghcr.io/acme/agents/substrate-installer:v1.0.1@sha256:971d5382b48cbfdb739e9c0c9acc6dc990c82dd48a1b6f5599cb6e7361de2f67
         name: ate-setup
         volumeMounts:
         - mountPath: /settings

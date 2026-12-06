@@ -19,18 +19,38 @@ ateapi:
     storageClass: {{ params.databaseStorageClass | tojson }}
 {%- endif %}
 ingressAllowedSPIFFEIDs: {{ params.routerIdentities }}
-{%- if params.snapshotBucket %}
+{%- if params.snapshotSettings %}
+{%- for key, value in params.snapshotSettings | items %}
+{{ key }}: {{ value | tojson }}
+{%- endfor %}
+{%- elif params.snapshotBucket %}
 storage:
   bucketName: {{ params.snapshotBucket }}
   snapshotLocation: s3://{{ params.snapshotBucket }}/
 {%- endif %}
 rolloutTimeout: {{ params.rolloutTimeout }}
 {% endset -%}
-{#- The settings both object-store sidecars read, beside the keys Secret
-    ate-snapshot-store-keys. The installer applies it with atelet, in its own
-    namespace, which exists only once the installer runs (tenir-manifests). #}
+{#- The environment both object-store sidecars read, beside the keys of the
+    Secret the charter names, or of ate-snapshot-store-keys for a charter of
+    0.8.0 or 0.8.1. The installer applies it with atelet, in its own namespace, which
+    exists only once the installer runs (tenir-manifests). With settings and
+    no environment it is empty, so that the plugin's default backend, GCS,
+    serves and no environment of an earlier store stays. #}
 {%- set store -%}
-{%- if params.snapshotBucket -%}
+{%- if params.snapshotSettings -%}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ate-snapshot-store
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+data:
+{%- for name, value in params.snapshotPlugin | items %}
+  {{ name | tojson }}: {{ value | tojson }}
+{%- else %} {}
+{%- endfor %}
+{% elif params.snapshotBucket -%}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -59,6 +79,12 @@ data:
   substrate-install.yaml: {{ settings | tojson }}
 {%- if store %}
   snapshot-store.yaml: {{ store | tojson }}
+{%- endif %}
+{#- The Secret that tenir-manifests points both sidecars at: the one the
+    charter names, or none when it names none. A charter of 0.8.0 or 0.8.1
+    gives no such setting, and the sidecars read ate-snapshot-store-keys. #}
+{%- if params.snapshotSettings %}
+  snapshot-store-secret: {{ params.snapshotSecret | tojson }}
 {%- endif %}
 {%- if params.imageCredentialProviderConfig %}
   image-credential-provider-config: {{ params.imageCredentialProviderConfig | tojson }}

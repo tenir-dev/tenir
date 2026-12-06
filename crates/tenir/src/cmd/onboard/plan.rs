@@ -195,9 +195,10 @@ pub struct Chosen {
     /// The files of the registry's credentials, by their paths.
     #[serde(skip_serializing_if = "super::credentials::Files::is_empty")]
     pub registry_auth: super::credentials::Files,
-    /// The bucket for snapshots, and its keys' file by its path.
+    /// Agent Substrate's storage settings for snapshots, which the charter
+    /// passes on.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<crate::cmd::bucket::Bucket>,
+    pub snapshot_storage: Option<tenir_record::charter::SnapshotSettings>,
     /// The nodes' image credential provider, which the charter names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_credential_provider: Option<tenir_record::charter::ImageCredentialProvider>,
@@ -511,7 +512,7 @@ pub(crate) mod tests {
             kubeconfig: None,
             registry: Some("registry.example.com/acme".into()),
             registry_auth: Default::default(),
-            snapshot: None,
+            snapshot_storage: None,
             image_credential_provider: None,
             database_volume: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),

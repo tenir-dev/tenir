@@ -23,7 +23,6 @@ use super::state::App;
 use crate::cmd::apply;
 use crate::cmd::install::{self as bootstrap, Gitops, Install};
 use crate::cmd::login::{Keeper, KeeperService};
-use crate::cmd::snapshot_keys;
 
 /// The keeper's Deployment and Service, as `tenir install` names them.
 const KEEPER: &str = "tenir-keeper";
@@ -52,9 +51,6 @@ pub struct Inputs<'a> {
     /// Where the keeper and its Jobs reach the registry when not at its
     /// own name.
     pub registry_endpoint: Option<&'a tenir_oci::wrap::Endpoint>,
-    /// The snapshot bucket's keys, written to the Secret the object-store
-    /// sidecars read.
-    pub snapshot_keys: Option<&'a snapshot_keys::Keys>,
     pub say: &'a dyn Fn(&str),
 }
 
@@ -128,11 +124,6 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
     // person may have given other files since. They are there before the
     // keeper is.
     let applied = apply::apply_objects(&client, objects, &secrets, apply::WAIT).await?;
-    // The bucket's keys replace what a run before wrote, as the registry's do.
-    if let Some(keys) = inputs.snapshot_keys {
-        let namespace = crate::cmd::install::namespace(&crate::cmd::packs()?, "agent-substrate");
-        (inputs.say)(&snapshot_keys::write(&client, &namespace, keys).await?);
-    }
     (inputs.say)("waiting for the keeper to be ready");
     ready(&client, &keeper, READY).await?;
     let note = format!(
