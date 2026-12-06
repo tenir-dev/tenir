@@ -53,13 +53,13 @@ steps:
     - id: pool
       class: platform-install
       undo: revert
-      renders: [namespace.yaml, workerpool.yaml, trial-access.yaml, drain-hook.yaml]
+      renders: [namespace.yaml, workerpool.yaml, trial-access.yaml]
       checks: [workers]
   upgrade:
     - id: pool
       class: platform-upgrade
       undo: restore
-      renders: [workerpool.yaml, drain-hook.yaml]
+      renders: [workerpool.yaml]
       checks: [workers]
   remove:
     - id: pool
