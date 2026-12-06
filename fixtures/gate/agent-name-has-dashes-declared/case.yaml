@@ -1,0 +1,7 @@
+# An agent whose name holds two hyphens is refused for its name before it is drafted, not for what it still needs.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest--bot declared, outcome: refused, why: "may not contain" }

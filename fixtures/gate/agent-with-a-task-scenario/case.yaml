@@ -1,0 +1,7 @@
+# An agent whose scenario judges an output, as a task's does.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "scenario notes does not suit an agent growth/digest-bot" }

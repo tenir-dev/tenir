@@ -1,0 +1,7 @@
+# Six sessions at 500m and 1Gi beside escalations' one run of 1 CPU and 2Gi: all of claims' 4 CPU and 8Gi.
+base: agents
+author: carol
+approvals: []
+passes: true
+expect:
+  - { change: "workload claims/triage-helper declared", outcome: allowed, why: "team claims: carol is the author" }

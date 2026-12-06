@@ -1,0 +1,11 @@
+# Ten sessions at 500m and 1Gi fit growth's share alone, but not beside release-helper and
+# release-notes: the agent goes to ops.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - change: workload growth/digest-bot declared
+    outcome: needs
+    from: [ops]
+    why: "with growth's other workloads it takes 11000m CPU, 22528Mi and 21 runs at once, beyond growth's allocation of 8 CPU, 16Gi and 24 runs at once"
