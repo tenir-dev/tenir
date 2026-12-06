@@ -24,6 +24,16 @@
       "description": "The login that Tenir's pull requests come from.",
       "$ref": "#/$defs/Login"
     },
+    "callers": {
+      "description": "Who may be named as a caller of each team's agents. A caller outside\nit is a change of the class `reach`, which goes to ops.",
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$": {
+          "$ref": "#/$defs/Callers"
+        }
+      }
+    },
     "cluster": {
       "description": "The cluster this charter governs. It names the file:\n`charter/<cluster>.yaml`.",
       "$ref": "#/$defs/Name"
@@ -178,6 +188,15 @@
         },
         "memory": {
           "$ref": "#/$defs/Quantity"
+        },
+        "sessions": {
+          "description": "The most sessions that the team's agents may have at once, running or\nsuspended, all together. Without it, the charter sets no cap. Only a\nteam's allocation has it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         }
       },
       "additionalProperties": false,
@@ -210,6 +229,29 @@
       "description": "An S3 bucket's name.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    },
+    "Callers": {
+      "description": "Who may be named as a caller of one team's agents.",
+      "type": "object",
+      "properties": {
+        "namespaces": {
+          "description": "Pods in these namespaces, whatever service account they run as.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Name"
+          }
+        },
+        "teams": {
+          "description": "Tenir tasks and agents of these teams.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Name"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "CharterKind": {
       "type": "string",
@@ -631,10 +673,18 @@
       ]
     },
     "WorkloadType": {
-      "description": "The kinds of workload. This release runs tasks only.",
-      "type": "string",
-      "enum": [
-        "task"
+      "description": "The kinds of workload: a task runs to its end, and an agent serves HTTP\nuntil it is retired.",
+      "oneOf": [
+        {
+          "description": "An image that runs to its end, on a schedule or on demand.",
+          "type": "string",
+          "const": "task"
+        },
+        {
+          "description": "An image that serves HTTP, run as one actor for each session or\ntenant.",
+          "type": "string",
+          "const": "agent"
+        }
       ]
     }
   }

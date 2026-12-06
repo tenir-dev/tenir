@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use common::standin::{self, idle, runs, secrets, views};
 use common::{World, get, reading, sign_in, world_at};
 use regex::Regex;
-use tenir_keeper::state::Views;
+use tenir_keeper::state::{Views, WorkloadState, WorkloadView};
 
 /// What changes with the clock, out of a page's reading.
 fn steady(text: &str) -> String {
@@ -438,6 +438,49 @@ async fn an_empty_changelog_and_no_decision_ever() {
         read.contains("No decision has been needed on this cluster."),
         "{read}"
     );
+}
+
+#[tokio::test]
+async fn an_agent_has_a_page_and_the_workload_list_names_it() {
+    let agent = WorkloadView {
+        workload: "growth/release-helper".into(),
+        state: WorkloadState::Kept,
+        because: "its scenarios passed: remember: 4 of 5 runs passed, 4 needed".into(),
+        card: Vec::new(),
+        change: None,
+        decisions: Vec::new(),
+    };
+    let keeper = standin::serve_record(
+        runs(),
+        Views {
+            matters: Vec::new(),
+            decisions: Vec::new(),
+            workloads: vec![agent],
+            ..views()
+        },
+        "fixtures/records/trees/agents",
+    )
+    .await;
+    let world = world_at(&keeper, false).await;
+    let (status, _, read) = page(&world, "alice", "/workloads/growth/release-helper").await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert!(read.contains("release-helper"), "{read}");
+    assert!(
+        read.contains("ghcr.io/acme/agents/release-helper"),
+        "{read}"
+    );
+    // What an agent asks first is in the words the card has for a task's.
+    assert!(
+        read.contains("Asks you first | a new image, model, tool, host, agents or callers"),
+        "{read}"
+    );
+    assert!(
+        read.contains("its 1 scenario pass, 4 of 5 runs: remember"),
+        "{read}"
+    );
+    let (status, _, read) = page(&world, "alice", "/").await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert!(read.contains("release-helper"), "{read}");
 }
 
 #[tokio::test]

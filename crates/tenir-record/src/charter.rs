@@ -12,10 +12,14 @@
 //! people:
 //!   ops: [avery]
 //!   teams: { growth: [alice, bob] }
-//! mayRun: [{ type: task, sandbox: gvisor }]
+//! mayRun: [{ type: task, sandbox: gvisor }, { type: agent, sandbox: gvisor }]
 //! allocations:
-//!   growth: { cpu: "4", memory: 8Gi, atOnce: 3 }
+//!   growth: { cpu: "4", memory: 8Gi, atOnce: 3, sessions: 1000 }
 //!   draft:  { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h }
+//! callers:
+//!   growth:                       # who may be named as a caller of growth's agents
+//!     teams: [support]            # Tenir tasks and agents of these teams
+//!     namespaces: [helpdesk]      # pods in these namespaces
 //! reach:
 //!   growth: { credentials: [growth-openai], hosts: [api.github.com] }
 //! mustReuse: { gitops: argo-cd, registry: ghcr.io/acme/agents }
@@ -36,6 +40,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Version;
+use crate::agent::Caller;
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{
@@ -66,6 +71,10 @@ pub struct Charter {
     /// Each team's share of the cluster, and the `draft` allocation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allocations: BTreeMap<Name, Allocation>,
+    /// Who may be named as a caller of each team's agents. A caller outside
+    /// it is a change of the class `reach`, which goes to ops.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub callers: BTreeMap<Name, Callers>,
     /// What each team's workloads may reach.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reach: BTreeMap<Name, Reach>,
@@ -138,13 +147,34 @@ pub struct MayRun {
     pub sandbox: Sandbox,
 }
 
-/// The kinds of workload. This release runs tasks only.
+/// The kinds of workload: a task runs to its end, and an agent serves HTTP
+/// until it is retired.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum WorkloadType {
+    /// An image that runs to its end, on a schedule or on demand.
     Task,
+    /// An image that serves HTTP, run as one actor for each session or
+    /// tenant.
+    Agent,
+}
+
+impl WorkloadType {
+    /// The type as it is written, and as a message names it: `task`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkloadType::Task => "task",
+            WorkloadType::Agent => "agent",
+        }
+    }
+}
+
+impl fmt::Display for WorkloadType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// The sandboxes a workload may run in. This release uses gVisor only.
@@ -166,6 +196,34 @@ pub struct Allocation {
     /// How long a draft workload lives. Only the `draft` allocation has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_after: Option<Duration>,
+    /// The most sessions that the team's agents may have at once, running or
+    /// suspended, all together. Without it, the charter sets no cap. Only a
+    /// team's allocation has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<u32>,
+}
+
+/// Who may be named as a caller of one team's agents.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Callers {
+    /// Tenir tasks and agents of these teams.
+    #[serde(default)]
+    pub teams: Vec<Name>,
+    /// Pods in these namespaces, whatever service account they run as.
+    #[serde(default)]
+    pub namespaces: Vec<Name>,
+}
+
+impl Callers {
+    /// Whether `caller` is one of the teams' workloads or one of the
+    /// namespaces' pods.
+    pub fn allow(&self, caller: &Caller) -> bool {
+        match caller {
+            Caller::Workload(w) => self.teams.contains(&w.team),
+            Caller::Pod { namespace, .. } => self.namespaces.contains(namespace),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -502,6 +560,12 @@ impl Charter {
             .iter()
             .any(|m| m.kind == kind && m.sandbox == sandbox)
     }
+
+    /// Whether the charter lets `caller` be named as a caller of `team`'s
+    /// agents.
+    pub fn lets_call(&self, team: &Name, caller: &Caller) -> bool {
+        self.callers.get(team).is_some_and(|c| c.allow(caller))
+    }
 }
 
 impl Validate for Charter {
@@ -574,6 +638,35 @@ impl Validate for Charter {
                 }
                 _ => {}
             }
+            match allocation.sessions {
+                Some(_) if draft => errors.push(
+                    format!("{field}.sessions"),
+                    "only a team's allocation caps sessions",
+                ),
+                Some(0) => errors.push(format!("{field}.sessions"), "must be at least 1"),
+                _ => {}
+            }
+        }
+
+        for (team, callers) in &self.callers {
+            let field = format!("callers.{team}");
+            if !is_team(team) {
+                errors.push(&field, format!("{team} is not a team under people.teams"));
+            }
+            for (i, other) in callers.teams.iter().enumerate() {
+                if !is_team(other) {
+                    errors.push(
+                        format!("{field}.teams[{i}]"),
+                        format!("{other} is not a team under people.teams"),
+                    );
+                }
+            }
+            duplicates(&mut errors, &format!("{field}.teams"), &callers.teams);
+            duplicates(
+                &mut errors,
+                &format!("{field}.namespaces"),
+                &callers.namespaces,
+            );
         }
 
         for (team, reach) in &self.reach {
