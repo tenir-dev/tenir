@@ -112,6 +112,120 @@ fn agent_substrate_with_s3_snapshots() {
     insta::assert_snapshot!(tree.to_text());
 }
 
+/// Agent Substrate's own settings and its plugin's environment, passed on
+/// as the charter gives them, and the Secret the charter names.
+#[test]
+fn agent_substrate_passes_the_settings_on() {
+    let tree = rendered("agent-substrate/settings");
+    let (settings, _) = settings(&tree);
+    assert_eq!(
+        settings.get("storage.snapshotLocation").as_deref(),
+        Some("s3://acme-snapshots/")
+    );
+    assert_eq!(
+        settings.get("storage.bucketName").as_deref(),
+        Some("acme-snapshots")
+    );
+    let install = objects(&tree, "platform/lab/system/agent-substrate/install.yaml");
+    let data = &install[0]["data"];
+    let store: Value =
+        serde_saphyr::from_str(data["snapshot-store.yaml"].as_str().unwrap()).unwrap();
+    assert_eq!(store["metadata"]["name"], "ate-snapshot-store");
+    assert_eq!(
+        store["data"],
+        serde_json::json!({
+            "ATE_STORAGE_BACKEND": "s3",
+            "AWS_ENDPOINT_URL": "https://fsn1.your-objectstorage.com",
+            "AWS_REGION": "fsn1",
+            "AWS_S3_USE_PATH_STYLE": "true",
+        })
+    );
+    assert_eq!(data["snapshot-store-secret"], "acme-snapshot-keys");
+    insta::assert_snapshot!(tree.to_text());
+}
+
+/// On GCS, the settings alone: the plugin's environment is empty, so that
+/// its default backend serves and none of an earlier store's stays, and no
+/// Secret is read.
+#[test]
+fn agent_substrate_on_gcs_takes_the_settings_alone() {
+    let tree = rendered("agent-substrate/gcs");
+    let (settings, _) = settings(&tree);
+    for (key, value) in [
+        ("storage.snapshotLocation", "gs://acme-snapshots/"),
+        ("storage.bucketName", "acme-snapshots"),
+        ("storage.transferGSAName", "ate-snapshot-transfer"),
+        ("gcp.projectID", "acme-ai"),
+    ] {
+        assert_eq!(settings.get(key).as_deref(), Some(value), "{key}");
+    }
+    let install = objects(&tree, "platform/lab/system/agent-substrate/install.yaml");
+    let data = &install[0]["data"];
+    let store: Value =
+        serde_saphyr::from_str(data["snapshot-store.yaml"].as_str().unwrap()).unwrap();
+    assert_eq!(store["data"], serde_json::json!({}));
+    assert_eq!(data["snapshot-store-secret"], "");
+}
+
+/// A value passed on writes no YAML, and a map stands only where the pack
+/// takes one.
+#[test]
+fn a_setting_passed_on_writes_no_yaml() {
+    let refused = |change: &dyn Fn(&mut BTreeMap<String, Parameter>)| {
+        let (mut record, errors) =
+            Snapshot::from_dir(&fixtures().join("agent-substrate/settings")).expect("readable");
+        assert!(errors.is_empty(), "{errors:#?}");
+        let lab = Name::new("lab").unwrap();
+        let component = record
+            .platforms
+            .get_mut(&lab)
+            .unwrap()
+            .components
+            .iter_mut()
+            .find(|c| c.name.as_str() == "agent-substrate")
+            .unwrap();
+        change(&mut component.parameters);
+        let packs = Index::builtin().unwrap();
+        render(&record, &lab, &packs, &ArgoCd)
+            .expect_err("refused")
+            .iter()
+            .map(|e| e.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let why = refused(&|p| {
+        p.insert(
+            "snapshotPlugin".into(),
+            Parameter::Map(BTreeMap::from([(
+                "AWS_REGION".into(),
+                "fsn1\nkind: Secret".into(),
+            )])),
+        );
+    });
+    assert!(why.contains("parameters.snapshotPlugin.AWS_REGION: holds a line break"), "{why}");
+    let why = refused(&|p| {
+        p.insert(
+            "snapshotSettings".into(),
+            Parameter::Map(BTreeMap::from([(
+                "storage.snapshotLocation: x\nkind".into(),
+                "s3://a/".into(),
+            )])),
+        );
+    });
+    assert!(why.contains("holds a line break"), "{why}");
+    let why = refused(&|p| {
+        p.insert(
+            "rolloutTimeout".into(),
+            Parameter::Map(BTreeMap::from([("a".into(), "b".into())])),
+        );
+    });
+    assert!(why.contains("parameters.rolloutTimeout: is not a map"), "{why}");
+    let why = refused(&|p| {
+        p.insert("snapshotSettings".into(), Parameter::Text("s3://a/".into()));
+    });
+    assert!(why.contains("parameters.snapshotSettings: is a map of text by name"), "{why}");
+}
+
 /// A new install's Job is tried again. A platform that was installed without
 /// the parameter keeps its Job byte for byte, since a changed Job runs again.
 #[test]
@@ -597,6 +711,12 @@ fn the_install_job_changes_when_its_settings_do() {
     let (s3, s3_hash) = settings(&rendered("agent-substrate/s3"));
     assert_ne!(none, s3);
     assert_ne!(none_hash, s3_hash);
+    // Another Secret alone moves the Job too, so that its pods read it.
+    let (_, named) = settings(&rendered("agent-substrate/settings"));
+    let (_, other) = settings(&rendered_with("agent-substrate/settings", |p| {
+        p.insert("snapshotSecret".into(), Parameter::Text("other-keys".into()));
+    }));
+    assert_ne!(named, other);
 }
 
 #[test]

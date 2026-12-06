@@ -4,10 +4,8 @@
 //! The cluster: a context of the person's kubeconfig, which Tenir creates
 //! nothing for, and what `tenir preflight` reports through it. Any cluster
 //! the person may install on is one: a cloud's, k3s, or kind on a laptop.
-//! The cluster is read through a client that can only read. Only the step
-//! `preflight` asks the snapshot bucket from the cluster, with a
-//! short-lived pod, when this machine cannot reach it: the probes leave it
-//! to that step.
+//! The cluster is read through a client that can only read: of the
+//! Secret named for the snapshot store, its metadata alone.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -21,14 +19,12 @@ use tenir_cluster::Reader;
 use tenir_oci::registry::CredentialSource;
 use tenir_record::charter::DatabaseVolume;
 
+use tenir_record::charter::SnapshotSettings;
+
 use super::finding::{Choice, Finding, Probe};
-use crate::cmd::bucket::{Bucket, Cluster};
 use crate::cmd::preflight::{self, Judged};
 
 const PREFLIGHT_LIMIT: Duration = Duration::from_secs(45);
-/// What the bucket's check from the cluster may add: copying Tenir's image
-/// into the registry, then the pod's own limit.
-const FROM_CLUSTER_LIMIT: Duration = Duration::from_secs(480);
 
 pub struct Inputs<'a> {
     /// The context named with `--context` or kept in the state.
@@ -40,8 +36,9 @@ pub struct Inputs<'a> {
     /// The file of the registry's read credentials, which preflight signs
     /// its pull with.
     pub registry_auth: Option<&'a Path>,
-    /// The bucket for snapshots, which preflight asks with its keys.
-    pub bucket: Option<&'a Bucket>,
+    /// Agent Substrate's storage settings for snapshots, which preflight
+    /// judges.
+    pub storage: Option<&'a SnapshotSettings>,
     /// The volume of Agent Substrate's database, which preflight judges.
     pub database_volume: Option<&'a DatabaseVolume>,
 }
@@ -80,8 +77,7 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
             &context,
             inputs.registry,
             credentials,
-            inputs.bucket,
-            Cluster::Skip("the step preflight asks it from the cluster".to_owned()),
+            inputs.storage,
             inputs.database_volume,
         )
         .await;
@@ -226,7 +222,7 @@ pub async fn architectures(
 }
 
 /// A client of the context that can only read.
-async fn reader(kubeconfig: Option<&Path>, context: &str) -> Result<Reader, tenir_cluster::Error> {
+pub(crate) async fn reader(kubeconfig: Option<&Path>, context: &str) -> Result<Reader, tenir_cluster::Error> {
     match kubeconfig {
         Some(path) => Reader::from_kubeconfig(path, Some(context)).await,
         None => Reader::from_default_kubeconfig(Some(context)).await,
@@ -235,20 +231,16 @@ async fn reader(kubeconfig: Option<&Path>, context: &str) -> Result<Reader, teni
 
 /// What preflight reports on a context, read through a client that can only
 /// read: the kubeconfig at `kubeconfig`, or the one `kubectl` would use.
-/// The bucket is asked from the cluster as `cluster` says.
+/// `storage` is judged with the cluster: whether the Secret it names is there.
 pub async fn read_preflight(
     kubeconfig: Option<&Path>,
     context: &str,
     registry: Option<&str>,
     credentials: CredentialSource,
-    bucket: Option<&Bucket>,
-    cluster: Cluster<'_>,
+    storage: Option<&SnapshotSettings>,
     volume: Option<&DatabaseVolume>,
 ) -> Result<Judged, String> {
-    let limit = match (&cluster, bucket) {
-        (Cluster::Ask(_), Some(_)) => PREFLIGHT_LIMIT + FROM_CLUSTER_LIMIT,
-        _ => PREFLIGHT_LIMIT,
-    };
+    let limit = PREFLIGHT_LIMIT;
     let read = async {
         let reader = reader(kubeconfig, context)
             .await
@@ -265,7 +257,7 @@ pub async fn read_preflight(
             registry,
             credentials,
             false,
-            bucket.map(|bucket| (bucket, cluster)),
+            storage,
         )
         .await
         .map_err(|e| format!("{e:#}"))?;
@@ -329,7 +321,7 @@ mod tests {
             kubeconfig: None,
             registry: None,
             registry_auth: None,
-            bucket: None,
+            storage: None,
             database_volume: None,
         }
     }

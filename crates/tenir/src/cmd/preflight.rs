@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `tenir preflight`: what the cluster offers, against what every pack needs.
-//! It reads the cluster through a client that can only read, the registry
-//! with a pull, or a push of a probe image when asked, and the snapshot
-//! bucket with a signed `HEAD`. When this machine cannot reach the bucket,
-//! preflight asks it from the cluster: the one thing it makes there, a
-//! short-lived pod of Tenir's own image from the registry, and its Secret,
-//! both removed after.
+//! It reads the cluster through a client that can only read, and the
+//! registry with a pull, or a push of a probe image when asked. Of the store
+//! for snapshots it checks what it can judge without knowing the store: that
+//! the settings say where snapshots go, and that the Secret they name is in
+//! `ate-system`, from its metadata alone. The first snapshot that Agent
+//! Substrate writes proves the store works.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -20,13 +20,12 @@ use tenir_cluster::collect::{Collection, Installed};
 use tenir_cluster::{Ask, Collector, Reader};
 use tenir_oci::registry::{CredentialSource, Probe, ProbeReport};
 use tenir_packs::requirements::{
-    BucketAccess, Capacity, HeldBack, Node, RegistryAccess, ServerVersion, StorageClass,
+    Capacity, HeldBack, Node, RegistryAccess, ServerVersion, SnapshotStorageSeen, StorageClass,
 };
-use tenir_packs::{Finding, Index, Observations, Status, evaluate, mirror};
-use tenir_record::charter::DatabaseVolume;
-use tenir_record::values::RegistryPath;
+use tenir_packs::{Finding, Index, Observations, Status, evaluate};
+use tenir_record::charter::{DatabaseVolume, SnapshotSettings};
 
-use super::bucket::{Bucket, BucketProbe, Cluster, pod};
+use super::snapshot_storage::SnapshotStorageArgs;
 
 #[derive(Debug, clap::Args)]
 pub struct Preflight {
@@ -49,40 +48,13 @@ pub struct Preflight {
     /// as anyone.
     #[arg(long, value_name = "FILE", requires = "registry")]
     pub registry_auth: Option<PathBuf>,
-    /// The S3-compatible endpoint of the bucket for snapshots, such as
-    /// `https://fsn1.your-objectstorage.com`.
-    #[arg(long, value_name = "URL", requires = "snapshot_bucket")]
-    pub snapshot_endpoint: Option<String>,
-    /// The bucket for snapshots. Preflight asks it for a HEAD signed with
-    /// the keys file, from this machine; when this machine cannot reach it,
-    /// with --registry, from the cluster, in a short-lived pod of Tenir's
-    /// own image from that registry, which it removes after.
-    #[arg(long, value_name = "NAME", requires_all = ["snapshot_endpoint", "snapshot_keys"])]
-    pub snapshot_bucket: Option<String>,
-    /// The bucket's region, such as fsn1, as the charter's
-    /// snapshotStorage.region names it.
-    #[arg(
-        long,
-        value_name = "REGION",
-        requires = "snapshot_bucket",
-        default_value = "us-east-1"
-    )]
-    pub snapshot_region: String,
-    /// The file of the bucket's keys, as tenir install --snapshot-keys reads
-    /// it: two lines, AWS_ACCESS_KEY_ID=... and AWS_SECRET_ACCESS_KEY=....
-    /// Never printed.
-    #[arg(long, value_name = "FILE", requires = "snapshot_bucket")]
-    pub snapshot_keys: Option<PathBuf>,
-    /// The repository Tenir's own image was copied from into --registry,
-    /// as tenir copy-images names it: the pod that asks the bucket from the
-    /// cluster runs that image from the registry.
-    #[arg(
-        long,
-        env = "TENIR_IMAGE_REPOSITORY",
-        default_value = mirror::TENIR_REPOSITORY,
-        value_name = "REPOSITORY"
-    )]
-    pub image_repository: String,
+    /// Agent Substrate's storage settings, its object-store plugin's
+    /// environment and the Secret it reads, as the charter's
+    /// snapshotStorage names them. Preflight checks that
+    /// storage.snapshotLocation is given and that the Secret is in
+    /// ate-system, and nothing more.
+    #[command(flatten)]
+    pub snapshot_storage: SnapshotStorageArgs,
     /// The size of Agent Substrate's database volume, such as 100Gi, as the
     /// charter's databaseVolume names it. Preflight tells it, since a
     /// cloud's disk quota must allow it. Without it, 500Gi.
@@ -94,15 +66,15 @@ pub struct Preflight {
     #[arg(long, value_name = "CLASS")]
     pub database_storage_class: Option<String>,
     /// Judge observations saved from an earlier run instead of reading the cluster.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["kubeconfig", "context", "registry", "snapshot_bucket"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["kubeconfig", "context", "registry", "snapshot_setting", "snapshot_secret"])]
     pub observations: Option<PathBuf>,
     /// Print the report as JSON.
     #[arg(long)]
     pub json: bool,
 }
 
-/// What preflight read: the cluster's facts, and the registry's and the
-/// snapshot bucket's answers.
+/// What preflight read: the cluster's facts, the registry's answers, and
+/// what is given for snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Observed {
@@ -110,7 +82,33 @@ pub struct Observed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<ProbeReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bucket: Option<BucketProbe>,
+    pub snapshot_storage: Option<StorageSeen>,
+}
+
+/// What is given for snapshots: where they go, and the Secret named, with
+/// whether it is in `ate-system`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageSeen {
+    /// `storage.snapshotLocation`, when it is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<SecretSeen>,
+}
+
+/// A Secret named for the object-store plugin, and whether it is there, as
+/// its metadata says; never what it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretSeen {
+    pub name: String,
+    /// Whether it is there; `None` when that could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<bool>,
+    /// Why whether it is there is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -198,71 +196,27 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
         },
         _ => CredentialSource::None,
     };
-    let bucket = match (
-        &args.snapshot_endpoint,
-        &args.snapshot_bucket,
-        &args.snapshot_keys,
-    ) {
-        (Some(endpoint), Some(name), Some(keys)) => Some(Bucket {
-            endpoint: endpoint.clone(),
-            bucket: name.clone(),
-            region: args.snapshot_region.clone(),
-            keys: keys.clone(),
-        }),
-        _ => None,
-    };
-    let cluster = match (&bucket, &args.registry) {
-        (None, _) => None,
-        (Some(_), None) => Some(Cluster::Skip(
-            "no registry is named for the cluster to pull Tenir's image from: give --registry"
-                .to_owned(),
-        )),
-        (Some(_), Some(registry)) => Some(Cluster::Ask(Box::pin(async move {
-            let image = tenir_image_in(registry, &args.image_repository)?;
-            let client = pod::client(args.kubeconfig.as_deref(), args.context.as_deref())
-                .await
-                .map_err(|e| format!("{e:#}"))?;
-            Ok(pod::InCluster {
-                client,
-                image,
-                pull: None,
-            })
-        }))),
-    };
+    let storage = args.snapshot_storage.storage()?;
     collect(
         &reader,
         args.registry.as_deref(),
         credentials,
         args.push,
-        bucket.as_ref().zip(cluster),
+        storage.as_ref(),
     )
     .await
 }
 
-/// Tenir's own image in `registry`, where `tenir copy-images` copies it
-/// from `repository`, under the release's tag.
-fn tenir_image_in(registry: &str, repository: &str) -> Result<String, String> {
-    let path = RegistryPath::parse(registry.trim_end_matches('/'))
-        .map_err(|e| format!("--registry: {e}"))?;
-    mirror::tenir_copy(
-        &super::packs().map_err(|e| format!("{e:#}"))?,
-        &path,
-        repository,
-    )
-    .map(|copy| copy.to)
-    .ok_or_else(|| "this build's packs name no image of Tenir's own".to_owned())
-}
-
 /// What a cluster offers, read through `reader`, the registry path's
 /// answers when one is given, with the credentials of `credentials`, and
-/// the snapshot bucket's when one is named, from the cluster as its
-/// [`Cluster`] says.
+/// what `storage` gives for snapshots, with whether the Secret it names is
+/// in `ate-system`.
 pub(crate) async fn collect(
     reader: &Reader,
     registry: Option<&str>,
     credentials: CredentialSource,
     push: bool,
-    bucket: Option<(&Bucket, Cluster<'_>)>,
+    storage: Option<&SnapshotSettings>,
 ) -> anyhow::Result<Observed> {
     let index = super::packs()?;
     let mut ask = Ask::default();
@@ -288,14 +242,27 @@ pub(crate) async fn collect(
         ),
         None => None,
     };
-    let bucket = match bucket {
-        Some((bucket, cluster)) => Some(super::bucket::probe(bucket, cluster).await),
+    let snapshot_storage = match storage {
+        Some(storage) => Some(StorageSeen {
+            location: storage.location().map(str::to_owned),
+            secret: match &storage.secret {
+                Some(name) => {
+                    let found = super::snapshot_storage::secret_there(reader, name.as_str()).await;
+                    Some(SecretSeen {
+                        name: name.to_string(),
+                        found: found.as_ref().ok().copied(),
+                        unknown: found.err(),
+                    })
+                }
+                None => None,
+            },
+        }),
         None => None,
     };
     Ok(Observed {
         collection,
         registry,
-        bucket,
+        snapshot_storage,
     })
 }
 
@@ -472,10 +439,23 @@ fn observations(observed: &Observed) -> Observations {
             anonymous_pull: probe.anonymous_pull_allowed(),
             signed_pull: signed_pull(probe),
         }),
-        bucket: observed.bucket.as_ref().map(|probe| BucketAccess {
-            bucket: probe.bucket.clone(),
-            answer: probe.verdict(),
-        }),
+        snapshot_storage: observed
+            .snapshot_storage
+            .as_ref()
+            .map(|seen| SnapshotStorageSeen {
+                location: seen.location.clone(),
+                secret: seen.secret.as_ref().map(|secret| {
+                    (
+                        secret.name.clone(),
+                        secret.found.ok_or_else(|| {
+                            secret
+                                .unknown
+                                .clone()
+                                .unwrap_or_else(|| "it was not read".to_owned())
+                        }),
+                    )
+                }),
+            }),
     }
 }
 

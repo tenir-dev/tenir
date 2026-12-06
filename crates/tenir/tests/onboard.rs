@@ -787,59 +787,45 @@ async fn another_registry_is_refused_once_the_record_names_one() {
     );
 }
 
-const SNAPSHOT_ACCESS: &str = "TENIRSTANDINACCESS";
-const SNAPSHOT_SECRET: &str = "tenir-stand-in-secret";
+/// The Secret the settings for snapshots name, which the person makes.
+const SNAPSHOT_SECRET: &str = "snapshot-keys";
+const SNAPSHOT_SECRET_PATH: &str = "/api/v1/namespaces/ate-system/secrets/snapshot-keys";
 
-/// A stand-in S3 store: a HEAD on the bucket `snapshots` answers when it is
-/// signed with the stand-in's access key, and is refused otherwise.
-async fn bucket_stand_in(answers: bool) -> MockServer {
-    let server = MockServer::start().await;
-    let signed = |request: &wiremock::Request| {
-        request
-            .headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.starts_with(&format!("AWS4-HMAC-SHA256 Credential={SNAPSHOT_ACCESS}/"))
-                    && v.contains("/fsn1/s3/aws4_request")
-            })
-    };
-    Mock::given(method("HEAD"))
-        .and(path("/snapshots"))
-        .and(signed)
-        .respond_with(ResponseTemplate::new(if answers { 200 } else { 403 }))
-        .mount(&server)
+/// The flags of Agent Substrate's settings for snapshots, an S3 store's,
+/// and the Secret they name.
+fn storage_flags(location: &str) -> Vec<String> {
+    [
+        "--snapshot-setting",
+        &format!("storage.snapshotLocation={location}"),
+        "--snapshot-plugin-env",
+        "ATE_STORAGE_BACKEND=s3",
+        "--snapshot-plugin-env",
+        "AWS_ENDPOINT_URL=https://fsn1.your-objectstorage.com",
+        "--snapshot-secret",
+        SNAPSHOT_SECRET,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// The cluster answers that the Secret is there, with its metadata alone.
+async fn secret_there(cluster: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path(SNAPSHOT_SECRET_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "meta.k8s.io/v1",
+            "kind": "PartialObjectMetadata",
+            "metadata": { "name": SNAPSHOT_SECRET, "namespace": "ate-system" },
+        })))
+        .mount(cluster)
         .await;
-    server
-}
-
-impl Own {
-    /// The bucket's flags, with a keys file of `keys` on the machine.
-    fn bucket_flags(&self, store: &MockServer, keys: &str) -> Vec<String> {
-        let file = self.host.machine.path("snapshot-keys.env");
-        std::fs::write(&file, keys).expect("the keys file");
-        vec![
-            "--snapshot-endpoint".into(),
-            store.uri(),
-            "--snapshot-bucket".into(),
-            "snapshots".into(),
-            "--snapshot-region".into(),
-            "fsn1".into(),
-            "--snapshot-keys".into(),
-            file.display().to_string(),
-        ]
-    }
-}
-
-fn snapshot_keys() -> String {
-    format!("AWS_ACCESS_KEY_ID={SNAPSHOT_ACCESS}\nAWS_SECRET_ACCESS_KEY={SNAPSHOT_SECRET}\n")
 }
 
 #[tokio::test]
-async fn the_bucket_named_is_asked_by_preflight_and_kept_by_its_keys_path_alone() {
+async fn the_settings_for_snapshots_are_judged_and_kept_and_the_secret_read_by_its_metadata() {
     let own = Own::new().await;
-    let store = bucket_stand_in(true).await;
-    let flags = own.bucket_flags(&store, &snapshot_keys());
+    secret_there(&own.cluster).await;
+    let flags = storage_flags("s3://snapshots/");
     let mut args = vec!["--context", CONTEXT, "--registry", own.registry.as_str()];
     args.extend(flags.iter().map(String::as_str));
     let output = own.run(&args);
@@ -847,46 +833,52 @@ async fn the_bucket_named_is_asked_by_preflight_and_kept_by_its_keys_path_alone(
     assert_eq!(
         ids(&ran["done"]).last().map(String::as_str),
         Some("preflight"),
-        "{ran:#}"
-    );
-    // Discovery and the step preflight asked the bucket, signed, from
-    // this machine.
-    let asked = store.received_requests().await.unwrap_or_default();
-    assert!(!asked.is_empty());
-    assert!(
-        asked
-            .iter()
-            .all(|r| r.method.as_str() == "HEAD" && r.headers.contains_key("authorization")),
-        "{asked:?}"
+        "{ran:#}\n{}",
+        both(&output)
     );
     let state = own.host.state();
     assert_eq!(
-        state["chosen"]["snapshot"],
+        state["chosen"]["snapshotStorage"],
         json!({
-            "endpoint": store.uri(),
-            "bucket": "snapshots",
-            "region": "fsn1",
-            "keys": own.host.machine.path("snapshot-keys.env").display().to_string(),
+            "settings": { "storage.snapshotLocation": "s3://snapshots/" },
+            "plugin": {
+                "ATE_STORAGE_BACKEND": "s3",
+                "AWS_ENDPOINT_URL": "https://fsn1.your-objectstorage.com",
+            },
+            "secret": SNAPSHOT_SECRET,
         }),
         "{state:#}"
     );
-    // Neither key is in the state or in anything said.
-    let said = format!("{state} {}", both(&output));
-    for key in [SNAPSHOT_ACCESS, SNAPSHOT_SECRET] {
-        assert!(!said.contains(key), "{said}");
+    // The Secret was asked for its metadata alone, never its data.
+    let asked: Vec<_> = own
+        .cluster
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.url.path() == SNAPSHOT_SECRET_PATH)
+        .collect();
+    assert!(!asked.is_empty());
+    for request in &asked {
+        let accept = request
+            .headers
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(accept.contains("as=PartialObjectMetadata"), "{accept}");
     }
-    // Once the record's charter names the bucket, another is refused.
+    only_reads(&own.cluster, "the cluster").await;
+    // Once the record's charter names the storage, other settings are refused.
     let path = own.host.machine.path("tenir/onboard/tenir.json");
     let mut state = own.host.state();
     state["done"]["record"] = json!({ "at": "2026-11-28T00:00:00Z" });
     std::fs::write(&path, state.to_string()).expect("state");
-    let mut other: Vec<String> = flags.clone();
-    other[3] = "other-snapshots".into();
+    let other = storage_flags("s3://other-snapshots/");
     let output = own.run(&other.iter().map(String::as_str).collect::<Vec<_>>());
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
         both(&output).contains(
-            "--snapshot-bucket other-snapshots: the record's charter of tenir names the snapshot storage"
+            "--snapshot-setting: the record's charter of tenir names the snapshot storage"
         ),
         "{}",
         both(&output)
@@ -894,31 +886,45 @@ async fn the_bucket_named_is_asked_by_preflight_and_kept_by_its_keys_path_alone(
 }
 
 #[tokio::test]
-async fn a_bucket_that_refuses_the_keys_stops_preflight_and_a_bad_keys_file_stops_all() {
+async fn a_secret_not_there_waits_with_the_commands_that_make_it_and_wrong_settings_stop_all() {
     let own = Own::new().await;
-    let store = bucket_stand_in(false).await;
-    let flags = own.bucket_flags(&store, &snapshot_keys());
+    let flags = storage_flags("s3://snapshots/");
     let mut args = vec!["--context", CONTEXT, "--registry", own.registry.as_str()];
     args.extend(flags.iter().map(String::as_str));
     let output = own.run(&args);
-    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
-    let said = both(&output);
-    assert!(said.contains("refused the keys given (HTTP 403)"), "{said}");
-    for key in [SNAPSHOT_ACCESS, SNAPSHOT_SECRET] {
-        assert!(!said.contains(key), "{said}");
-    }
-    assert!(own.host.state()["chosen"].get("snapshot").is_none());
-
-    // A keys file without its secret is refused before any step, by its line.
-    let flags = own.bucket_flags(&store, &format!("AWS_ACCESS_KEY_ID={SNAPSHOT_ACCESS}\n"));
-    let output = own.run(&flags.iter().map(String::as_str).collect::<Vec<_>>());
-    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
-    let said = both(&output);
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(2), "{ran:#}\n{}", both(&output));
+    assert_eq!(ran["stopped"]["step"], "preflight", "{ran:#}");
+    assert_eq!(ran["stopped"]["reason"], "waits", "{ran:#}");
+    let why = ran["stopped"]["why"].as_str().unwrap_or_default();
     assert!(
-        said.contains("--snapshot-keys: ") && said.contains("it has no AWS_SECRET_ACCESS_KEY"),
-        "{said}"
+        why.starts_with("the Secret snapshot-keys that the settings for snapshots name is not in ate-system yet")
+            && why.contains(&format!(
+                "kubectl --context {CONTEXT} -n ate-system create secret generic snapshot-keys --from-env-file=<your file>"
+            )),
+        "{why}"
     );
-    assert!(!said.contains(SNAPSHOT_ACCESS), "{said}");
+    assert!(own.host.state()["chosen"].get("snapshotStorage").is_none());
+    only_reads(&own.cluster, "the cluster").await;
+
+    // Once it is there, the run goes on.
+    secret_there(&own.cluster).await;
+    let output = own.run(&args);
+    let ran = parsed(&output);
+    assert_eq!(
+        ids(&ran["done"]).last().map(String::as_str),
+        Some("preflight"),
+        "{ran:#}"
+    );
+
+    // Settings without where snapshots go are refused before any step.
+    let output = own.run(&["--snapshot-setting", "storage.bucketName=snapshots"]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains("--snapshot-setting: storage.snapshotLocation is missing"),
+        "{}",
+        both(&output)
+    );
 }
 
 #[tokio::test]

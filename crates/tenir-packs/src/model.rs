@@ -167,6 +167,12 @@ pub struct Parameter {
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
+    /// Whether its value is a map of text by name, such as settings passed
+    /// on from the charter, which a template writes key by key. Empty by
+    /// default; it has no `default` of its own. Any other parameter's value
+    /// is text, a number or a flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub map: bool,
     /// The class of changing it, and how a change is undone. Every parameter
     /// has one: a pack without it does not load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,6 +663,12 @@ impl Validate for Pack {
                 errors.push(
                     format!("parameters[{i}].name"),
                     format!("{} is listed twice", parameter.name),
+                );
+            }
+            if parameter.map && parameter.default.is_some() {
+                errors.push(
+                    format!("parameters[{i}].default"),
+                    "a map parameter is empty by default and has no default of its own",
                 );
             }
             if parameter.change.is_none() {

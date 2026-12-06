@@ -66,6 +66,19 @@ macro_rules! string_schema {
     };
 }
 
+/// Whether a value can stand in YAML as it is, as a value and nothing more:
+/// no line break, no quote, no comment, no flow collection's brackets, no
+/// anchor, alias, tag or block indicator, and no ": " that would start a
+/// mapping. A comma stays allowed, as a list's separator. No value that a
+/// pack's templates write, or that the charter passes on, writes YAML.
+pub fn is_plain(text: &str) -> bool {
+    !text.contains(": ")
+        && !text.ends_with(':')
+        && !text.contains([
+            '\n', '\r', '"', '\'', '#', '{', '}', '[', ']', '&', '*', '!', '|', '>', '%', '`',
+        ])
+}
+
 /// A Kubernetes resource quantity such as `4`, `500m`, `1.5` or `8Gi`.
 ///
 /// Two quantities are equal when they denote the same amount, so `1` equals

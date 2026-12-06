@@ -6,12 +6,9 @@
 //! killed after any step goes on from there. A step that waits on the
 //! person, or that this release cannot run, stops the run and says why.
 
-use tenir_record::values::RegistryPath;
-
 use super::plan::{Plan, Step, StepId};
 use super::state::{State, Store};
-use crate::cmd::bucket::{Bucket, Cluster, pod};
-use crate::cmd::copy_images;
+use crate::cmd::snapshot_storage;
 
 /// How a step ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -467,7 +464,7 @@ impl Release<'_> {
             anyhow::bail!("preflight has not read the cluster {} yet", chosen.cluster);
         };
         let kubeconfig = state.chosen.kubeconfig.clone();
-        let snapshot = state.chosen.snapshot.clone();
+        let snapshot = state.chosen.snapshot_storage.clone();
         let provider = state.chosen.image_credential_provider.clone();
         let volume = state.chosen.database_volume.clone();
         let full = format!("{owner}/{}", chosen.repository);
@@ -647,12 +644,6 @@ impl Release<'_> {
             anyhow::bail!("no registry is named yet");
         };
         let prepared = self.credentials(state, &registry)?;
-        let snapshot_keys = state
-            .chosen
-            .snapshot
-            .as_ref()
-            .map(|bucket| crate::cmd::snapshot_keys::Keys::read(&bucket.keys))
-            .transpose()?;
         (self.env.tell)(&super::credentials::pulls_line(
             &registry,
             &state.chosen.registry_auth,
@@ -676,7 +667,6 @@ impl Release<'_> {
                 pull_secret: state.chosen.registry_auth.pull_secret,
             },
             registry_endpoint: self.plan.chosen.registry_endpoint.as_ref(),
-            snapshot_keys: snapshot_keys.as_ref(),
             say: self.env.say,
         };
         let (note, keeper) = super::install::make(&inputs).await?;
@@ -790,11 +780,10 @@ impl Release<'_> {
 
     /// The person's cluster, read through their context with preflight,
     /// and the registry it pulls from: kept among the choices once
-    /// preflight finds every requirement met. A bucket chosen that this
-    /// machine cannot reach is asked from the cluster, in a short-lived pod
-    /// of Tenir's own image, which it copies into the registry first, as the
-    /// step `images` would. It leaves nothing on the cluster, so it asks
-    /// nothing.
+    /// preflight finds every requirement met. When the settings for
+    /// snapshots name a Secret that is not in ate-system yet, it says how to
+    /// make it and waits until it is there. It leaves nothing on the
+    /// cluster, so it asks nothing.
     async fn preflight(&self, state: &mut State) -> anyhow::Result<Outcome> {
         let chosen = &self.plan.chosen;
         let Some(context) = chosen.context.clone() else {
@@ -808,11 +797,28 @@ impl Release<'_> {
             ));
         };
         let prepared = self.credentials(state, &registry)?;
-        let kept = state.images.as_ref().map(|made| made.tenir_image.clone());
-        let cluster = match &chosen.snapshot {
-            Some(bucket) => self.bucket_from_cluster(kept, &registry, &prepared, &context, bucket),
-            None => Cluster::Skip("no bucket is named".to_owned()),
-        };
+        if let Some(secret) = chosen
+            .snapshot_storage
+            .as_ref()
+            .and_then(|storage| storage.secret.as_ref())
+        {
+            let reader = super::cluster::reader(chosen.kubeconfig.as_deref(), &context)
+                .await
+                .map_err(|e| anyhow::anyhow!("reading {context}: {e}"))?;
+            // Whether it is there could not be read: preflight says why.
+            if let Ok(false) = snapshot_storage::secret_there(&reader, secret.as_str()).await {
+                let kubeconfig = chosen.kubeconfig.as_ref().map(|p| p.display().to_string());
+                return Ok(Outcome::Waits(format!(
+                    "the Secret {secret} that the settings for snapshots name is not in {} yet. Make it there with the keys of your store, as NAME=VALUE lines in a file, then run tenir onboard again:\n{}",
+                    snapshot_storage::NAMESPACE,
+                    snapshot_storage::secret_commands(
+                        secret.as_str(),
+                        Some(&context),
+                        kubeconfig.as_deref()
+                    )
+                )));
+            }
+        }
         (self.env.say)(&format!(
             "Reading the cluster {} through the context {context} with tenir preflight.",
             chosen.cluster
@@ -822,8 +828,7 @@ impl Release<'_> {
             &context,
             Some(&registry),
             prepared.read_source(),
-            chosen.snapshot.as_ref(),
-            cluster,
+            chosen.snapshot_storage.as_ref(),
             chosen.database_volume.as_ref(),
         )
         .await
@@ -839,7 +844,10 @@ impl Release<'_> {
         state.chosen.context = Some(context.clone());
         state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
         state.chosen.registry = Some(registry);
-        state.chosen.snapshot.clone_from(&chosen.snapshot);
+        state
+            .chosen
+            .snapshot_storage
+            .clone_from(&chosen.snapshot_storage);
         state
             .chosen
             .image_credential_provider
@@ -852,80 +860,6 @@ impl Release<'_> {
             "tenir preflight on {context}: {} met, 0 not met, {} unknown",
             judged.met, judged.unknown
         ))))
-    }
-
-    /// How preflight asks the bucket from the cluster, when this machine
-    /// cannot reach it: with Tenir's own image in the registry, `kept` by
-    /// the step `images`, or else copied there alone then, and the
-    /// registry's read credentials for the pod's pull when the nodes pull
-    /// with a pull secret.
-    fn bucket_from_cluster<'a>(
-        &'a self,
-        kept: Option<String>,
-        registry: &'a str,
-        prepared: &'a super::credentials::Prepared,
-        context: &'a str,
-        bucket: &'a Bucket,
-    ) -> Cluster<'a> {
-        Cluster::Ask(Box::pin(async move {
-            let chosen = &self.plan.chosen;
-            let image = match kept {
-                Some(image) => image,
-                None => {
-                    (self.env.say)(&format!(
-                        "{} does not answer this machine: copying Tenir's own image into {registry}, for the cluster to ask it.",
-                        bucket.bucket
-                    ));
-                    self.copy_tenir_image(registry, prepared)
-                        .await
-                        .map_err(|e| {
-                            format!("Tenir's image could not be copied into {registry}: {e:#}")
-                        })?
-                }
-            };
-            let pull = if chosen.registry_auth.pull_secret {
-                Some(prepared.read_json().map_err(|e| format!("{e:#}"))?)
-            } else {
-                None
-            };
-            let client = pod::client(chosen.kubeconfig.as_deref(), Some(context))
-                .await
-                .map_err(|e| format!("{e:#}"))?;
-            (self.env.say)(&format!(
-                "Asking {} from the cluster, with {image} in a pod in {} that preflight removes after.",
-                bucket.bucket,
-                pod::NAMESPACE
-            ));
-            Ok(pod::InCluster {
-                client,
-                image,
-                pull,
-            })
-        }))
-    }
-
-    /// Tenir's own image alone, copied into the registry as the step
-    /// `images` copies it, from `--images-from` when given.
-    async fn copy_tenir_image(
-        &self,
-        registry: &str,
-        prepared: &super::credentials::Prepared,
-    ) -> anyhow::Result<String> {
-        let chosen = &self.plan.chosen;
-        let path = RegistryPath::parse(registry)
-            .map_err(|e| anyhow::anyhow!("the cluster's registry: {e}"))?;
-        let layouts = chosen
-            .images_from
-            .as_deref()
-            .map(copy_images::open_layouts)
-            .transpose()?;
-        copy_images::copy_tenir_own(
-            &path,
-            &chosen.image_repository,
-            &prepared.copy_source(),
-            layouts.as_ref(),
-        )
-        .await
     }
 }
 
@@ -948,7 +882,7 @@ mod tests {
             kubeconfig: None,
             registry: None,
             registry_auth: Default::default(),
-            snapshot: None,
+            snapshot_storage: None,
             image_credential_provider: None,
             database_volume: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),

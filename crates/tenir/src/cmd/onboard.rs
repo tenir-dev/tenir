@@ -42,7 +42,7 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use serde::Serialize;
 use tenir_packs::mirror;
-use tenir_record::charter::{DatabaseVolume, ImageCredentialProvider};
+use tenir_record::charter::{DatabaseVolume, ImageCredentialProvider, SnapshotSettings};
 use tenir_record::name::Name;
 use tenir_record::values::{ImageRef, Login, RegistryPath};
 
@@ -50,8 +50,6 @@ use finding::{Finding, FixBy, Probe, Status};
 use plan::{By, Chosen, Plan, StepId};
 use state::{State, Store};
 
-use super::bucket::Bucket;
-use super::snapshot_keys;
 
 #[derive(Debug, clap::Args)]
 pub struct Onboard {
@@ -140,31 +138,26 @@ pub struct Options {
     /// `<host>:<port>` is reached over https. Given for this run alone.
     #[arg(long, global = true, value_name = "URL")]
     pub registry_endpoint: Option<String>,
-    /// The S3-compatible endpoint of the bucket Agent Substrate keeps
-    /// sandbox snapshots in, such as `https://fsn1.your-objectstorage.com`.
-    /// Default: the one chosen before.
-    #[arg(long, global = true, value_name = "URL", requires = "snapshot_bucket")]
-    pub snapshot_endpoint: Option<String>,
-    /// The bucket for snapshots: preflight asks it for a request signed
-    /// with the keys, the charter names it in `snapshotStorage`, and the
-    /// step `install` writes the keys beside the sidecars that read it.
-    /// Default: the one chosen before.
-    #[arg(long, global = true, value_name = "NAME", requires_all = ["snapshot_endpoint", "snapshot_keys"])]
-    pub snapshot_bucket: Option<String>,
-    /// The bucket's region. Default: the one chosen before, or `us-east-1`.
-    #[arg(
-        long,
-        global = true,
-        value_name = "REGION",
-        requires = "snapshot_bucket"
-    )]
-    pub snapshot_region: Option<String>,
-    /// The file of the bucket's keys, two lines, `AWS_ACCESS_KEY_ID=...`
-    /// and `AWS_SECRET_ACCESS_KEY=...`, as `tenir install --snapshot-keys`
-    /// reads it. Tenir reads the file alone and never prints it. Default:
-    /// the one given before.
-    #[arg(long, global = true, value_name = "FILE", requires = "snapshot_bucket")]
-    pub snapshot_keys: Option<PathBuf>,
+    /// One of Agent Substrate's storage settings, KEY=VALUE, under the
+    /// installer's own name: `storage.snapshotLocation`, which is needed,
+    /// such as `s3://acme-snapshots/` or `gs://acme-snapshots/`, the other
+    /// `storage.*` settings, and `gcp.projectID`. The charter passes them on
+    /// in `snapshotStorage`. Repeat it for each. Default: the ones chosen
+    /// before.
+    #[arg(long = "snapshot-setting", global = true, value_name = "KEY=VALUE")]
+    pub snapshot_setting: Vec<String>,
+    /// One variable of the object-store plugin's environment, NAME=VALUE,
+    /// such as `ATE_STORAGE_BACKEND=s3`. The plugin speaks S3 and GCS;
+    /// without any, GCS. Repeat it for each. Default: the ones chosen before.
+    #[arg(long = "snapshot-plugin-env", global = true, value_name = "NAME=VALUE")]
+    pub snapshot_plugin_env: Vec<String>,
+    /// A Secret you make in ate-system, whose keys become the plugin's
+    /// environment too, such as an S3 store's `AWS_ACCESS_KEY_ID` and
+    /// `AWS_SECRET_ACCESS_KEY`. The step `preflight` says how to make it and
+    /// waits until it is there; Tenir never reads it. Default: the one
+    /// chosen before.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub snapshot_secret: Option<String>,
     /// The config file of the image credential provider on the cluster's
     /// nodes, as an absolute path there. Needed when the nodes must sign in
     /// to your registry to pull from it: Agent Substrate pulls sandbox
@@ -323,8 +316,8 @@ struct Resolved {
     registry: Option<String>,
     /// The registry's credentials' files: given, or kept.
     registry_auth: credentials::Files,
-    /// The bucket for snapshots and its keys' file: given, or kept.
-    snapshot: Option<Bucket>,
+    /// Agent Substrate's storage settings for snapshots: given, or kept.
+    snapshot: Option<SnapshotSettings>,
     /// The nodes' image credential provider: given, or kept.
     image_credential_provider: Option<ImageCredentialProvider>,
     /// The volume of Agent Substrate's database: given, or kept.
@@ -355,25 +348,13 @@ fn registry_endpoint(registry: &str, given: &str) -> anyhow::Result<tenir_oci::w
         })
 }
 
-/// The bucket for snapshots that the flags name, with its keys' file as a
-/// whole path, so that a run from another folder finds it.
-fn given_bucket(options: &Options) -> Option<Bucket> {
-    let (Some(endpoint), Some(bucket), Some(keys)) = (
-        &options.snapshot_endpoint,
-        &options.snapshot_bucket,
-        &options.snapshot_keys,
-    ) else {
-        return None;
-    };
-    Some(Bucket {
-        endpoint: endpoint.trim_end_matches('/').to_owned(),
-        bucket: bucket.clone(),
-        region: options
-            .snapshot_region
-            .clone()
-            .unwrap_or_else(|| DEFAULT_SNAPSHOT_REGION.to_owned()),
-        keys: std::path::absolute(keys).unwrap_or_else(|_| keys.clone()),
-    })
+/// Agent Substrate's storage settings for snapshots that the flags give.
+fn given_storage(options: &Options) -> anyhow::Result<Option<SnapshotSettings>> {
+    super::snapshot_storage::storage(
+        &options.snapshot_setting,
+        &options.snapshot_plugin_env,
+        options.snapshot_secret.as_deref(),
+    )
 }
 
 /// The nodes' image credential provider that the flags name.
@@ -402,9 +383,6 @@ fn given_volume(
         (given, _) => given,
     })
 }
-
-/// The region of a bucket named without one, as the charter's default.
-const DEFAULT_SNAPSHOT_REGION: &str = "us-east-1";
 
 /// A repository of Tenir's image, as `--image-repository` takes it: the
 /// repository alone, without a tag or a digest.
@@ -487,16 +465,10 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .or(kept.registry_auth.read.clone()),
         pull_secret: options.pull_secret || kept.registry_auth.pull_secret,
     };
-    let snapshot = given_bucket(options).or(kept.snapshot);
+    let snapshot = given_storage(options)?.or(kept.snapshot_storage);
     let image_credential_provider = given_provider(options)?.or(kept.image_credential_provider);
     let database_volume =
         given_volume(options, kept.database_volume.as_ref())?.or(kept.database_volume);
-    // A keys file that cannot be used is refused before any step, by its
-    // path and line alone.
-    if let Some(bucket) = &snapshot {
-        snapshot_keys::Keys::read(&bucket.keys)
-            .map_err(|e| anyhow::anyhow!("--snapshot-keys: {e:#}"))?;
-    }
     // What the files hold is hidden from here on, and a file that holds
     // no credentials of the registry's own is refused before any step.
     credentials::hold(&registry_auth);
@@ -661,26 +633,18 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
         }
         state.undo(StepId::Preflight);
     }
-    // Another bucket is checked again by preflight, until the record's
-    // charter names it; other keys are written again by the step install.
-    if let Some(given) = given_bucket(options)
-        && state.chosen.snapshot.as_ref() != Some(&given)
+    // Other settings for snapshots are judged again by preflight, until the
+    // record's charter names them.
+    if let Some(given) = given_storage(options)?
+        && state.chosen.snapshot_storage.as_ref() != Some(&given)
     {
-        let same_bucket = state.chosen.snapshot.as_ref().is_some_and(|kept| {
-            (&kept.endpoint, &kept.bucket, &kept.region)
-                == (&given.endpoint, &given.bucket, &given.region)
-        });
-        if !same_bucket {
-            if state.is_done(StepId::Record) {
-                bail!(
-                    "--snapshot-bucket {}: the record's charter of {} names the snapshot storage, which changes in a pull request to the charter",
-                    given.bucket,
-                    state.cluster
-                );
-            }
-            state.undo(StepId::Preflight);
+        if state.is_done(StepId::Record) {
+            bail!(
+                "--snapshot-setting: the record's charter of {} names the snapshot storage, which changes in a pull request to the charter",
+                state.cluster
+            );
         }
-        state.undo(StepId::Install);
+        state.undo(StepId::Preflight);
     }
     // The charter names the nodes' image credential provider from the step
     // record on. Until then preflight keeps another one.
@@ -777,7 +741,7 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         kubeconfig: resolved.kubeconfig.as_deref(),
         registry: resolved.registry.as_deref(),
         registry_auth: resolved.registry_auth.reader(),
-        bucket: resolved.snapshot.as_ref(),
+        storage: resolved.snapshot.as_ref(),
         database_volume: resolved.database_volume.as_ref(),
     };
     let registry = registry::Inputs {
@@ -835,7 +799,7 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
         kubeconfig: resolved.kubeconfig.clone(),
         registry: resolved.registry.clone(),
         registry_auth: resolved.registry_auth.clone(),
-        snapshot: resolved.snapshot.clone(),
+        snapshot_storage: resolved.snapshot.clone(),
         image_credential_provider: resolved.image_credential_provider.clone(),
         database_volume: resolved.database_volume.clone(),
         image_repository: resolved.image_repository.clone(),

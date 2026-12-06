@@ -70,6 +70,35 @@ bake() {
   chmod +x "${to}"
 }
 
+# What tenir onboard is given for the words of WHERE, $1: the bucket's
+# four flags become Agent Substrate's settings, its plugin's environment and
+# the Secret that the test makes, as suite/onboard.sh gives them.
+as_typed() {
+  local -a words out=()
+  local i=0 endpoint="" bucket="" region=""
+  read -r -a words <<<"$1"
+  while ((i < ${#words[@]})); do
+    case "${words[i]}" in
+    --snapshot-endpoint) endpoint=${words[i + 1]} ;;
+    --snapshot-bucket) bucket=${words[i + 1]} ;;
+    --snapshot-region) region=${words[i + 1]} ;;
+    --snapshot-keys)
+      out+=(--snapshot-setting "storage.snapshotLocation=s3://${bucket}/" --snapshot-setting "storage.bucketName=${bucket}"
+        --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env "AWS_ENDPOINT_URL=${endpoint}"
+        --snapshot-plugin-env "AWS_REGION=${region}" --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true
+        --snapshot-secret tenir-snapshot-keys)
+      ;;
+    *)
+      out+=("${words[i]}")
+      i=$((i + 1))
+      continue
+      ;;
+    esac
+    i=$((i + 2))
+  done
+  printf '%s' "${out[*]}"
+}
+
 # What the seed holds, file by file, to tell later whether it changed.
 fingerprint() {
   (cd "$1" && find . -type f ! -path './onboard-test.lock*' | sort | while IFS= read -r f; do sums "${f}"; done)
@@ -83,7 +112,7 @@ setup() {
   c=${work}/$1
   local made=${3:-${work}/$1/seed} keys s file
   mkdir -p "${c}/bin" "${c}/gh/pulls" "${c}/release" "${c}/home"
-  for s in gh docker kind tenir-suite stand-ins; do bake "${here}/standins/${s}.sh" "${c}/bin/${s}"; done
+  for s in gh docker kind kubectl tenir-suite stand-ins; do bake "${here}/standins/${s}.sh" "${c}/bin/${s}"; done
   bake "${here}/standins/tenir.sh" "${c}/tenir" "behaviour=$2"
   tar -C "${c}" -czf "${c}/release/tenir-${version}-$(platform).tar.gz" tenir
   (cd "${c}/release" && sums "tenir-${version}-$(platform).tar.gz" >SHA256SUMS)
@@ -238,6 +267,7 @@ untouched() { [[ "$(cat "${c}/gh/main")" == "${later}" && "$(cat "${c}/gh/enforc
 ruleset_on() { [[ "$(cat "${c}/gh/enforcement")" == active ]]; }
 seed_unchanged() { fingerprint "${c}/seed" | cmp -s - "${c}/seed.before"; }
 unlocked() { [[ ! -e "${c}/seed/onboard-test.lock" ]]; }
+no_kubectl() { [[ ! -s "${c}/kubectl.log" ]]; }
 copy_gone() { ! compgen -G "${c}/work/*/home" >/dev/null; }
 copy_kept() { compgen -G "${c}/work/*/home" >/dev/null; }
 summary() { cat "${c}"/work/*/logs/summary.txt 2>/dev/null; }
@@ -275,7 +305,7 @@ case_kept() {
   check "the record's main is put back at the base, the ruleset lifted meanwhile" reset_only
   check "the record ends at the base, its ruleset active" at_base
   check "the install line installs the release" says "${c}/out" "PASS the install line installed tenir ${version}"
-  check "tenir onboard is typed as the person types it, given the cluster, the registry and the bucket" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement ${WHERE}"
+  check "tenir onboard is typed as the person types it, given the cluster, the registry and the bucket" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement $(as_typed "${WHERE}")"
   check "it runs in Tenir's folder of the run" says_match "${c}/tenir.log" "^TENIR_HOME=${run_dir}/home\$"
   check "it runs with the fresh PATH" says_match "${c}/tenir.log" "^PATH=${run_dir}/bin:${run_dir}/tools:${system}\$"
   check "it runs with the kubeconfig given" says_line "${c}/tenir.log" "KUBECONFIG=${c}/where/kubeconfig"
@@ -292,8 +322,11 @@ case_kept() {
   check "Tenir's first pull request is the run's, not an earlier run's" summary_says "Tenir's first pull request: #7 \"Build the platform on onboard-test: 9 steps of 4 components\","
   check "two commands are typed" summary_says "commands typed: 2"
   check "the line is counted as typed" summary_says "| TENIR_DOWNLOAD_URL=http://127.0.0.1:"
-  check "tenir onboard is counted as typed" summary_says "  tenir onboard --yes --approve build,placement ${WHERE}"
+  check "tenir onboard is counted as typed" summary_says "  tenir onboard --yes --approve build,placement $(as_typed "${WHERE}")"
   check "the summary names the cluster, the registry and the bucket" summary_says "the cluster, the registry and the bucket: lab in ${c}/where/kubeconfig, registry.test/agents, snapshots at https://s3.test"
+  check "the test makes the namespace of the bucket's Secret with kubectl" says_line "${c}/kubectl.log" "argv: --kubeconfig ${c}/where/kubeconfig --context lab create namespace ate-system --dry-run=client -o yaml"
+  check "and the Secret, from the keys file, before tenir onboard" says_line "${c}/kubectl.log" "argv: --kubeconfig ${c}/where/kubeconfig --context lab -n ate-system create secret generic tenir-snapshot-keys --from-env-file=${c}/where/snapshot-keys --dry-run=client -o yaml"
+  check "it applies both" says_line "${c}/kubectl.log" "argv: --kubeconfig ${c}/where/kubeconfig --context lab apply -f -"
   check "kept is timed" summary_says_match "^kept: [0-9]+s after the start\$"
   check "the summary names the tools of this machine that the fresh PATH holds" summary_says "$(others)"
   check "the result is kept" summary_says "result: kept"
@@ -707,7 +740,7 @@ case_images() {
   WHERE="${WHERE/registry-auth.json/token}"
   run TENIR_ONBOARD_IMAGES="${c}/layouts/" TENIR_IMAGE_REPOSITORY=
   check "it ends with 0" status_is 0
-  check "tenir onboard is given the layouts" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement ${WHERE} --images-from ${c}/layouts"
+  check "tenir onboard is given the layouts" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement $(as_typed "${WHERE}") --images-from ${c}/layouts"
   check "Tenir's own image comes from the registry" says_line "${c}/tenir.log" "TENIR_IMAGE_REPOSITORY=registry.test/agents/tenir"
   check "it pushes nothing itself" [ ! -e "${c}/docker.log" ]
 }
@@ -735,7 +768,7 @@ case_seed() {
   ARGS=seed
   run TENIR_ONBOARD_SEED="${c}/made" TENIR_ONBOARD_RECORD=alice/onboard-test
   check "it ends with 0" status_is 0
-  check "tenir onboard runs until the gate, for the record and cluster asked" says_line "${c}/tenir.log" "argv: onboard --cluster onboard-test --owner alice --repository onboard-test --until gate ${WHERE}"
+  check "tenir onboard runs until the gate, for the record and cluster asked" says_line "${c}/tenir.log" "argv: onboard --cluster onboard-test --owner alice --repository onboard-test --until gate $(as_typed "${WHERE}")"
   check "in the seed's folder, as Tenir's" says_line "${c}/tenir.log" "TENIR_HOME=${c}/made"
   check "then takes Tenir off the cluster" down_ran
   check "it says what the seed holds" says "${c}/out" "PASS the seed is in ${c}/made: alice/onboard-test with its gate, from its first commit 1111111, and Tenir taken off the cluster"
@@ -757,7 +790,7 @@ case_until() {
   ARGS="${record_reset} --until context"
   run
   check "it ends with 0" status_is 0
-  check "tenir onboard runs until the step, with no approval" says_line "${c}/tenir.log" "argv: onboard --yes --until context ${WHERE}"
+  check "tenir onboard runs until the step, with no approval" says_line "${c}/tenir.log" "argv: onboard --yes --until context $(as_typed "${WHERE}")"
   check "it passes once the step is done" says "${c}/out" "PASS tenir onboard did the step context, and was given no approval"
   check "the result is the step" summary_says "result: context done"
   check "it takes Tenir off the cluster after" down_ran
@@ -780,7 +813,8 @@ case_standins() {
   local where_dir="${c}/work/[0-9TZ]*/where"
   check "it ends with 0" status_is 0
   check "the test makes the stand-ins, into the run's folder" says_match "${c}/stand-ins.log" "^argv: up ${where_dir}\$"
-  check "tenir onboard is given the stand-ins" says_match "${c}/tenir.log" "^argv: onboard --yes --until install --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test --registry localhost:5021/tenir --registry-auth ${where_dir}/registry-auth.json --registry-endpoint http://tenir-any-registry:5000 --snapshot-endpoint http://tenir-any-s3:9000 --snapshot-bucket tenir-any-snapshots --snapshot-region us-east-1 --snapshot-keys ${where_dir}/snapshot-keys\$"
+  check "tenir onboard is given the stand-ins" says_match "${c}/tenir.log" "^argv: onboard --yes --until install --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test --registry localhost:5021/tenir --registry-auth ${where_dir}/registry-auth.json --registry-endpoint http://tenir-any-registry:5000 --snapshot-setting storage.snapshotLocation=s3://tenir-any-snapshots/ --snapshot-setting storage.bucketName=tenir-any-snapshots --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=http://tenir-any-s3:9000 --snapshot-plugin-env AWS_REGION=us-east-1 --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true --snapshot-secret tenir-snapshot-keys\$"
+  check "the test makes the bucket's Secret with kubectl, from the stand-ins' keys" says_match "${c}/kubectl.log" "^argv: --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test -n ate-system create secret generic tenir-snapshot-keys --from-env-file=${where_dir}/snapshot-keys --dry-run=client -o yaml\$"
   check "it takes Tenir off the stand-in cluster" says_match "${c}/tenir.log" "^argv: onboard down --yes --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test\$"
   check "then takes the stand-ins down" says_match "${c}/stand-ins.log" "^argv: down ${where_dir}\$"
   check "the summary says the run was on stand-ins" summary_says "the cluster, the registry and the bucket: the stand-ins, kind-tenir-any-test"
@@ -847,7 +881,7 @@ case_provider() {
   WHERE="${WHERE} --image-credential-provider-config /etc/providers.yaml --image-credential-provider-bin-dir /opt/bin"
   run
   check "it ends with 0" status_is 0
-  check "tenir onboard is given both paths" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement ${WHERE}"
+  check "tenir onboard is given both paths" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement $(as_typed "${WHERE}")"
   check "it makes no cluster" [ ! -e "${c}/stand-ins.log" ]
   check "it touches no node" silent "${c}/docker.log" "argv: exec"
 }
@@ -1024,7 +1058,17 @@ case_nobucket() {
   WHERE="${WHERE% --snapshot-endpoint *}"
   run
   check "it ends with 0" status_is 0
-  check "tenir onboard is given no bucket" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement ${WHERE}"
+  check "tenir onboard is given no bucket" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement $(as_typed "${WHERE}")"
+  check "and the test makes no Secret" no_kubectl
+}
+
+case_nosecret() {
+  setup nosecret kept
+  : >"${c}/kubectl-down"
+  run
+  check "it ends with 1" status_is 1
+  check "it says the Secret could not be made" says "${c}/out" "FAIL making the Secret tenir-snapshot-keys in ate-system with kubectl"
+  check "tenir onboard is not typed" silent "${c}/tenir.log" "argv: onboard --yes --approve build,placement"
 }
 
 case_readauth() {
@@ -1033,7 +1077,7 @@ case_readauth() {
   WHERE="${WHERE/ --snapshot-endpoint/ --registry-read-auth ${c}/where/read-token --snapshot-endpoint}"
   run
   check "it ends with 0" status_is 0
-  check "tenir onboard is given the read credentials" says "${c}/tenir.log" "--registry-read-auth ${c}/where/read-token --snapshot-endpoint"
+  check "tenir onboard is given the read credentials" says "${c}/tenir.log" "--registry-read-auth ${c}/where/read-token --snapshot-setting"
 }
 
 case_nokubeconfig() {
@@ -1060,7 +1104,7 @@ if ((${#cases[@]} == 0)); then
   cases=(kept renewed moved pastgate leftopen lifted failed waits nokept nopull tampered secret slow keep downfails
     nomove norestore stopped liftlost noonboard liftrefused url urlwrongpin pinned wrongpin usage noreset wrongreset noseed
     notseed nogate version twoclusters signedout notadmin diverged nodocker nodockerstandins images noimages locked seed seedthere until untilnot standins
-    standinskept standinsfail standinsandwhere nowhere noregistry halfbucket nobucket provider halfprovider readauth nokubeconfig credstore
+    standinskept standinsfail standinsandwhere nowhere noregistry halfbucket nobucket nosecret provider halfprovider readauth nokubeconfig credstore
     incluster inclusterread inclusterandcontext nodes nodestoken nodesplain nodesnone nodeshalf)
 fi
 echo "suite/onboard.sh with ${shell}: $("${shell}" --version | head -n 1)"

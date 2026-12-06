@@ -379,6 +379,7 @@ fn parameter(component: &Component, pack: &Pack, name: &str) -> Option<String> {
         Some(Parameter::Text(text)) => Some(text.clone()),
         Some(Parameter::Number(number)) => Some(number.to_string()),
         Some(Parameter::Flag(flag)) => Some(flag.to_string()),
+        Some(Parameter::Map(_)) => None,
         None => pack
             .parameters
             .iter()

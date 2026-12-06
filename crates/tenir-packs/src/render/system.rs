@@ -758,13 +758,15 @@ fn context(
 ) -> Result<Value, Vec<RenderError>> {
     let mut params = Map::new();
     for parameter in &pack.parameters {
-        if let Some(default) = &parameter.default {
+        if parameter.map {
+            params.insert(parameter.name.clone(), Value::Object(Map::new()));
+        } else if let Some(default) = &parameter.default {
             params.insert(parameter.name.clone(), Value::String(default.clone()));
         }
     }
     let mut errors = Vec::new();
     for (name, value) in &component.parameters {
-        if !pack.parameters.iter().any(|p| &p.name == name) {
+        let Some(declared) = pack.parameters.iter().find(|p| &p.name == name) else {
             errors.push(RenderError::new(
                 "",
                 format!(
@@ -773,8 +775,49 @@ fn context(
                 ),
             ));
             continue;
+        };
+        // A map stands only where the pack takes one, and a template writes
+        // it key by key: anywhere else it would write a YAML mapping.
+        match (declared.map, value) {
+            (true, Parameter::Map(_)) | (false, Parameter::Flag(_) | Parameter::Number(_) | Parameter::Text(_)) => {}
+            (true, _) => {
+                errors.push(RenderError::new(
+                    "",
+                    format!("parameters.{name}: is a map of text by name in the {} pack", pack.name),
+                ));
+                continue;
+            }
+            (false, Parameter::Map(_)) => {
+                errors.push(RenderError::new(
+                    "",
+                    format!("parameters.{name}: is not a map in the {} pack", pack.name),
+                ));
+                continue;
+            }
         }
         let value = match value {
+            Parameter::Map(entries) => {
+                let mut map = Map::new();
+                for (key, text) in entries {
+                    // A key names a setting or a variable; neither it nor
+                    // its value writes YAML.
+                    let key_plain = !key.is_empty()
+                        && key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+                    if !key_plain || !plain(text) {
+                        errors.push(RenderError::new(
+                            "",
+                            format!(
+                                "parameters.{name}.{key}: holds a line break or a character YAML reads as its own, which a parameter may not"
+                            ),
+                        ));
+                        continue;
+                    }
+                    map.insert(key.clone(), Value::String(text.clone()));
+                }
+                Value::Object(map)
+            }
             Parameter::Flag(flag) => json!(flag),
             Parameter::Number(number) => json!(number),
             // No value writes YAML: a line break would let it write lines of
@@ -915,15 +958,9 @@ fn environment() -> Environment<'static> {
 }
 
 /// Whether a parameter's value can stand in YAML as it is, as a value and
-/// nothing more: no line break, no quote, no comment, no flow collection's
-/// brackets, no anchor, alias, tag or block indicator, and no ": " that
-/// would start a mapping. A comma stays allowed, as a list's separator.
+/// nothing more: see [`tenir_record::values::is_plain`].
 fn plain(text: &str) -> bool {
-    !text.contains(": ")
-        && !text.ends_with(':')
-        && !text.contains([
-            '\n', '\r', '"', '\'', '#', '{', '}', '[', ']', '&', '*', '!', '|', '>', '%', '`',
-        ])
+    tenir_record::values::is_plain(text)
 }
 
 fn name_of(object: &Map<String, Value>) -> Option<&str> {

@@ -99,10 +99,12 @@ pub struct Choices {
     /// whether Tenir writes a pull secret.
     #[serde(default, skip_serializing_if = "super::credentials::Files::is_empty")]
     pub registry_auth: super::credentials::Files,
-    /// The bucket for snapshots and its keys' file, by its path, once the
-    /// step `preflight` found it answering.
+    /// Agent Substrate's storage settings for snapshots, for the record's
+    /// charter, once the step `preflight` judged them. A state of 0.8.0
+    /// kept a bucket and its keys' file under `snapshot`, which this
+    /// release reads no more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<crate::cmd::bucket::Bucket>,
+    pub snapshot_storage: Option<tenir_record::charter::SnapshotSettings>,
     /// The nodes' image credential provider, for the record's charter, once
     /// the step `preflight` read the cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]

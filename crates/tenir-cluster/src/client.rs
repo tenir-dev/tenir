@@ -217,6 +217,24 @@ impl Reader {
             .await?)
     }
 
+    /// The metadata of an object in a namespace, never its body, or `None`
+    /// when it does not exist: whether a Secret is there, without its data.
+    pub async fn get_metadata_in<K>(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<PartialObjectMeta<K>>, Error>
+    where
+        K: Resource<Scope = NamespaceResourceScope, DynamicType = ()>
+            + Clone
+            + DeserializeOwned
+            + Debug,
+    {
+        Ok(Api::<K>::namespaced(self.client.clone(), namespace)
+            .get_metadata_opt(name)
+            .await?)
+    }
+
     /// The objects of a kind: all of a cluster-scoped kind, or those in every namespace.
     pub async fn list<K>(&self, params: &ListParams) -> Result<ObjectList<K>, Error>
     where

@@ -523,6 +523,50 @@ fn the_charter_s_snapshot_storage_fills_agent_substrate_s_parameters() {
         text("us-east-1"),
         "the region stores without regions accept"
     );
+    assert!(!parameters.contains_key("snapshotSettings"));
+
+    // Agent Substrate's own settings pass on as they are written, with the
+    // plugin's environment and the Secret ops made.
+    let mut with = with_platform(record(), Vec::new());
+    let charter = with.charters.get_mut(&lab()).unwrap();
+    charter.snapshot_storage = Some(
+        serde_saphyr::from_str(
+            "{ settings: { storage.snapshotLocation: 's3://acme/', storage.bucketName: acme }, plugin: { ATE_STORAGE_BACKEND: s3 }, secret: acme-keys }",
+        )
+        .unwrap(),
+    );
+    let parameters = substrate(&with);
+    let map = |pairs: &[(&str, &str)]| {
+        Parameter::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        )
+    };
+    assert_eq!(
+        parameters["snapshotSettings"],
+        map(&[
+            ("storage.bucketName", "acme"),
+            ("storage.snapshotLocation", "s3://acme/")
+        ])
+    );
+    assert_eq!(
+        parameters["snapshotPlugin"],
+        map(&[("ATE_STORAGE_BACKEND", "s3")])
+    );
+    assert_eq!(parameters["snapshotSecret"], text("acme-keys"));
+    assert!(!parameters.contains_key("snapshotBucket"));
+
+    // On GCS, the settings alone: no environment and no Secret.
+    let charter = with.charters.get_mut(&lab()).unwrap();
+    charter.snapshot_storage = Some(
+        serde_saphyr::from_str("{ settings: { storage.snapshotLocation: 'gs://acme/' } }").unwrap(),
+    );
+    let parameters = substrate(&with);
+    assert!(parameters.contains_key("snapshotSettings"));
+    assert!(!parameters.contains_key("snapshotPlugin"));
+    assert!(!parameters.contains_key("snapshotSecret"));
 }
 
 #[test]

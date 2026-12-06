@@ -216,8 +216,8 @@ async fn rebuild_and_check(
         context: format!("kind-{REBUILT}"),
     };
     println!("  an empty cluster: {}", rebuilt.context);
-    // The bucket's keys are never in the record: ops write them again, as
-    // `tenir install --snapshot-keys` does.
+    // The bucket's keys are never in the record: ops make their Secret
+    // again, with kubectl.
     super::common::put_snapshot_keys(&rebuilt)?;
 
     // REBUILD.md's commands, with kubectl alone pointed at it.
