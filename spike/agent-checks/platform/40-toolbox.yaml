@@ -54,6 +54,11 @@ spec:
               audience: api.ate-system.svc
               expirationSeconds: 7200
               path: token
+          # For the door of C2: a pod's token for the door's audience.
+          - serviceAccountToken:
+              audience: https://agents.tenir-door.svc
+              expirationSeconds: 7200
+              path: door-token
           - podCertificate:
               signerName: podidentity.podcert.ate.dev/identity
               keyType: ECDSAP256

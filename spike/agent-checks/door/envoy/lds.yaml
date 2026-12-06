@@ -1,0 +1,94 @@
+resources:
+  - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
+    name: door
+    address: { socket_address: { address: 0.0.0.0, port_value: 8443 } }
+    filter_chains:
+      - transport_socket:
+          name: envoy.transport_sockets.tls
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+            common_tls_context:
+              tls_certificate_sds_secret_configs:
+                - name: serving
+                  sds_config:
+                    resource_api_version: V3
+                    path_config_source: { path: /etc/door/sds-serving.yaml, watched_directory: { path: /etc/door } }
+        filters:
+          - name: envoy.filters.network.http_connection_manager
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+              stat_prefix: door
+              codec_type: AUTO
+              stream_idle_timeout: 300s
+              normalize_path: true
+              rds:
+                route_config_name: door_routes
+                config_source:
+                  resource_api_version: V3
+                  path_config_source: { path: /etc/door/rds.yaml, watched_directory: { path: /etc/door } }
+              access_log:
+                - name: envoy.access_loggers.http_grpc
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig
+                    common_config:
+                      log_name: door
+                      transport_api_version: V3
+                      grpc_service: { envoy_grpc: { cluster_name: access_log } }
+                    additional_request_headers_to_log: [tenir-session, ate-target-actor]
+              http_filters:
+                # Whatever the caller sent as its target is dropped first.
+                - name: strip_target
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+                    mutations:
+                      request_mutations:
+                        - remove: ate-target-actor
+                # Two issuers: the Kubernetes API server's service account tokens
+                # (keys handed over by the session driver) and Substrate's actor tokens.
+                - name: envoy.filters.http.jwt_authn
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+                    providers:
+                      kubernetes:
+                        issuer: https://kubernetes.default.svc.cluster.local
+                        audiences: [https://agents.tenir-door.svc]
+                        payload_in_metadata: jwt_payload
+                        remote_jwks:
+                          http_uri: { uri: http://127.0.0.1:9003/k8s/jwks, cluster: jwks_relay, timeout: 5s }
+                          cache_duration: 300s
+                      actor:
+                        issuer: https://idp.ate-system.svc
+                        audiences: [https://agents.tenir-door.svc]
+                        payload_in_metadata: jwt_payload
+                        remote_jwks:
+                          http_uri: { uri: https://idp.ate-system.svc/openid/v1/jwks, cluster: idp, timeout: 5s }
+                          cache_duration: 300s
+                    rules:
+                      - match: { prefix: / }
+                        requires:
+                          requires_any:
+                            requirements:
+                              - provider_name: kubernetes
+                              - provider_name: actor
+                # One external authorisation filter per team, off unless a route turns it on.
+                - name: ext_authz_growth
+                  disabled: true
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                    transport_api_version: V3
+                    grpc_service: { envoy_grpc: { cluster_name: authz_growth }, timeout: 3s }
+                    failure_mode_allow: false
+                    metadata_context_namespaces: [envoy.filters.http.jwt_authn]
+                    status_on_error: { code: ServiceUnavailable }
+                - name: ext_authz_support
+                  disabled: true
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                    transport_api_version: V3
+                    grpc_service: { envoy_grpc: { cluster_name: authz_support }, timeout: 3s }
+                    failure_mode_allow: false
+                    metadata_context_namespaces: [envoy.filters.http.jwt_authn]
+                    status_on_error: { code: ServiceUnavailable }
+                - name: envoy.filters.http.router
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

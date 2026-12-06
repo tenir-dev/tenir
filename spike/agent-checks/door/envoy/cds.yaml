@@ -1,0 +1,95 @@
+resources:
+  # Substrate's router, over mTLS with this pod's certificate.
+  - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+    name: router
+    type: STRICT_DNS
+    connect_timeout: 5s
+    load_assignment:
+      cluster_name: router
+      endpoints:
+        - lb_endpoints:
+            - endpoint: { address: { socket_address: { address: atenet-router.ate-system.svc, port_value: 443 } } }
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: { http_protocol_options: {} }
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: atenet-router.ate-system.svc
+        common_tls_context:
+          tls_certificate_sds_secret_configs:
+            - name: client
+              sds_config:
+                resource_api_version: V3
+                path_config_source: { path: /etc/door/sds-client.yaml, watched_directory: { path: /etc/door } }
+          validation_context:
+            trusted_ca: { filename: /run/door/servicedns-ca/trust-bundle.pem }
+            match_typed_subject_alt_names:
+              - san_type: DNS
+                matcher: { exact: atenet-router.ate-system.svc }
+  # One external authorisation server per team: the team's session driver.
+  - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+    name: authz_growth
+    type: STATIC
+    connect_timeout: 2s
+    load_assignment:
+      cluster_name: authz_growth
+      endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9011 } } } }] }]
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: { http2_protocol_options: {} }
+  - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+    name: authz_support
+    type: STATIC
+    connect_timeout: 2s
+    load_assignment:
+      cluster_name: authz_support
+      endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9012 } } } }] }]
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: { http2_protocol_options: {} }
+  # The access log service.
+  - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+    name: access_log
+    type: STATIC
+    connect_timeout: 2s
+    load_assignment:
+      cluster_name: access_log
+      endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9002 } } } }] }]
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: { http2_protocol_options: {} }
+  # The relay of the API server's signing keys.
+  - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+    name: jwks_relay
+    type: STATIC
+    connect_timeout: 2s
+    load_assignment:
+      cluster_name: jwks_relay
+      endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9003 } } } }] }]
+  # Substrate's issuer of actor tokens publishes its keys itself.
+  - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+    name: idp
+    type: STRICT_DNS
+    connect_timeout: 5s
+    load_assignment:
+      cluster_name: idp
+      endpoints:
+        - lb_endpoints:
+            - endpoint: { address: { socket_address: { address: idp.ate-system.svc, port_value: 443 } } }
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: idp.ate-system.svc
+        common_tls_context:
+          validation_context:
+            trusted_ca: { filename: /run/door/servicedns-ca/trust-bundle.pem }
+            match_typed_subject_alt_names:
+              - san_type: DNS
+                matcher: { exact: idp.ate-system.svc }

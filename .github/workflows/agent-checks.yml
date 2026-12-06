@@ -50,6 +50,25 @@ jobs:
           PY
           cat "$GITHUB_OUTPUT"
 
+  # Envoy loads the door's files, without a cluster: the quick look at whether
+  # the configuration is accepted.
+  envoy-config:
+    needs: plan
+    if: ${{ contains(needs.plan.outputs.matrix, 'group') && contains(needs.plan.outputs.matrix, '"d"') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Envoy loads the door's files
+        run: spike/agent-checks/door/envoy-smoke.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: envoy-config
+          path: spike/agent-checks/out-envoy
+          retention-days: 30
+          if-no-files-found: warn
+
   checks:
     needs: plan
     runs-on: ubuntu-latest

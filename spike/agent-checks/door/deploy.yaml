@@ -1,0 +1,81 @@
+# The door of spec section 6 in this spike: Agent Substrate's pinned Envoy
+# and, beside it in the same pod, a stub that plays the session driver.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tenir-door
+  labels:
+    app.kubernetes.io/managed-by: tenir
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: door, namespace: tenir-door }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: door, namespace: tenir-door }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: door } }
+  template:
+    metadata: { labels: { app: door } }
+    spec:
+      serviceAccountName: door
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: envoy
+          image: ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.1@sha256:6f59332e4e45da4b1600cf1f0c2104c595d875b661be86b4b8c5b16603ad8191
+          command: [/usr/local/bin/envoy, -c, /etc/door/bootstrap.yaml, --log-level, info, --component-log-level, "config:debug,jwt:debug,ext_authz:debug,upstream:info"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities: { drop: [ALL] }
+          ports: [{ name: https, containerPort: 8443 }]
+          readinessProbe:
+            tcpSocket: { port: 8443 }
+            periodSeconds: 2
+          volumeMounts:
+            - { name: config, mountPath: /etc/door, readOnly: true }
+            - { name: serving, mountPath: /run/door/serving, readOnly: true }
+            - { name: client, mountPath: /run/door/client, readOnly: true }
+            - { name: servicedns-ca, mountPath: /run/door/servicedns-ca, readOnly: true }
+        - name: stub
+          image: "@TOOLBOX@"
+          imagePullPolicy: IfNotPresent
+          command: [/usr/local/bin/door-stub]
+          env:
+            - { name: ALLOW_GROWTH, value: "support/nightly-triage,pod:spike/toolbox" }
+            - { name: ALLOW_SUPPORT, value: "pod:spike/toolbox" }
+      volumes:
+        - name: config
+          configMap: { name: door-config }
+        - name: serving
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+        - name: client
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+        - name: servicedns-ca
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector: { matchLabels: { podcert.ate.dev/canarying: live } }
+                  path: trust-bundle.pem
+---
+apiVersion: v1
+kind: Service
+metadata: { name: agents, namespace: tenir-door }
+spec:
+  selector: { app: door }
+  ports:
+    - { name: https, port: 443, targetPort: 8443 }

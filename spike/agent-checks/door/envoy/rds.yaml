@@ -1,0 +1,25 @@
+resources:
+  - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
+    name: door_routes
+    virtual_hosts:
+      - name: agents
+        domains: ["*"]
+        routes:
+          - match: { prefix: /growth/release-helper/ }
+            route: { cluster: router, prefix_rewrite: /, timeout: 120s }
+            typed_per_filter_config:
+              ext_authz_growth:
+                "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+                config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                  check_settings: {}
+          - match: { prefix: /support/helpdesk-agent/ }
+            route: { cluster: router, prefix_rewrite: /, timeout: 120s }
+            typed_per_filter_config:
+              ext_authz_support:
+                "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+                config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                  check_settings: {}
+          - match: { prefix: / }
+            direct_response: { status: 404, body: { inline_string: "no such agent\n" } }

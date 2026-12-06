@@ -76,7 +76,8 @@ class Handler(BaseHTTPRequestHandler):
         global HITS
         HITS += 1
         url = urlparse(self.path)
-        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        multi = parse_qs(url.query)
+        q = {k: v[0] for k, v in multi.items()}
         p = url.path
         if p == "/healthz":
             return self.reply(200, "ok", "text/plain")
@@ -150,7 +151,11 @@ class Handler(BaseHTTPRequestHandler):
             url = q.get("url", "")
             header, value = q.get("header", "Authorization"), q.get("value", "placeholder")
             ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or None)
-            req = urllib.request.Request(url, headers={header: value})
+            headers = {header: value}
+            for extra in multi.get("h", []):
+                name, _, val = extra.partition(":")
+                headers[name.strip()] = val.strip()
+            req = urllib.request.Request(url, headers=headers)
             try:
                 with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
                     return self.reply(200, {"status": r.status, "body": r.read(8192).decode("utf-8", "replace")})

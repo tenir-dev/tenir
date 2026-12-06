@@ -1,0 +1,9 @@
+# The door's client certificate towards the router: this pod's podidentity
+# certificate, spiffe://cluster.local/ns/tenir-door/sa/door.
+resources:
+  - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+    name: client
+    tls_certificate:
+      certificate_chain: { filename: /run/door/client/credential-bundle.pem }
+      private_key: { filename: /run/door/client/credential-bundle.pem }
+      watched_directory: { path: /run/door/client }

@@ -1,0 +1,13 @@
+# The door of spec section 6: Agent Substrate's pinned Envoy, configured from
+# files. Listeners, clusters and routes are file-based resources, so that a
+# change of the files reloads them without a restart.
+node: { id: door, cluster: tenir-door }
+admin:
+  address: { socket_address: { address: 127.0.0.1, port_value: 9901 } }
+dynamic_resources:
+  lds_config:
+    resource_api_version: V3
+    path_config_source: { path: /etc/door/lds.yaml, watched_directory: { path: /etc/door } }
+  cds_config:
+    resource_api_version: V3
+    path_config_source: { path: /etc/door/cds.yaml, watched_directory: { path: /etc/door } }
