@@ -27,3 +27,28 @@ spec:
       requests: { cpu: 100m, memory: 512Mi }
       limits: { cpu: "2", memory: 3Gi }
   workerImage: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.1@sha256:fd0c6a46d6c69d485856171e632906e774594bea9d00011a4d7038be3e084a2a
+---
+# kubectl ate logs reads the worker pods' logs with the caller's Kubernetes
+# rights (run 3: "cannot get resource pods/log"), as Tenir's own tenir-trial
+# Role grants its accounts (packs/worker-pool/templates/trial-access.yaml).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: spike-logs
+  namespace: tenir-workers
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, get]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: spike-logs
+  namespace: tenir-workers
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: spike-logs }
+subjects:
+  - { kind: ServiceAccount, name: toolbox, namespace: spike }
