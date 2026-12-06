@@ -9,7 +9,7 @@ pin:
 # worker pool's WorkerPool, is in the same sync as the Job that defines it.
 defines: [ate.dev/WorkerPool, ate.dev/SandboxConfig, ate.dev/CSIDriverConfig]
 images:
-  installer: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:56ebbd04f49c81be48e098f723b6acf657e8ce5711acc6095aaa79f5ef25fe96
+  installer: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:bcade1ea85bfb30314b6107cf7c73cdd32364d398e02da4042033c8958df91a3
   # What the installer runs, as Agent Substrate v1.0.1's manifests pin it.
   # The keeper's platform check compares the running workloads with these.
   apiServer: ghcr.io/agent-substrate/substrate/ateapi:v1.0.1@sha256:5d9f6da2e1446766a48908764891cc3c66cc6ff657279415c0d3839d5e9476ee
@@ -115,6 +115,22 @@ parameters:
   # Comma-separated principals, such as AX's server account.
   - name: globalOwners
     from: platform.globalOwners
+    change: { class: reach, undo: revert }
+  # Comma-separated principals that may read all of Agent Substrate's state
+  # and write none, such as the keeper's account. Empty until the platform
+  # has an agent, since only agents' atespaces and the keeper's checks of
+  # them need it.
+  - name: globalViewers
+    from: platform.globalViewers
+    default: ""
+    change: { class: reach, undo: revert }
+  # Comma-separated names of the teams that have an agent. Each gets an
+  # atespace of its own, named after it, and an access policy that makes its
+  # session driver, system:serviceaccount:tenir-runs-<team>:session-driver,
+  # the one editor. Empty until the platform has an agent.
+  - name: agentTeams
+    from: workloads.agentTeams
+    default: ""
     change: { class: reach, undo: revert }
   # How long the installer waits for each rollout.
   - name: rolloutTimeout

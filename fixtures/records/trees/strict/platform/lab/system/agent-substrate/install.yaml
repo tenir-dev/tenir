@@ -47,7 +47,7 @@ spec:
         - ate-system
         - --config
         - /settings/substrate-install.yaml
-        image: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:56ebbd04f49c81be48e098f723b6acf657e8ce5711acc6095aaa79f5ef25fe96
+        image: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:bcade1ea85bfb30314b6107cf7c73cdd32364d398e02da4042033c8958df91a3
         name: ate-setup
         volumeMounts:
         - mountPath: /settings
