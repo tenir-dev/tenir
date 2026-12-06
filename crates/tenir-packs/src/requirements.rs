@@ -484,6 +484,7 @@ fn default_storage_class(claim: Option<&Claim>, observed: &Observations) -> (Sta
     if let Some(Claim {
         size,
         storage_class: Some(name),
+        ..
     }) = claim
     {
         let Some(class) = classes.iter().find(|c| &c.name == name) else {
@@ -499,7 +500,13 @@ fn default_storage_class(claim: Option<&Claim>, observed: &Observations) -> (Sta
             format!(
                 "A volume of {size} will be claimed from {name} (provisioner {}): {}",
                 class.provisioner,
-                quota(size, "name a StorageClass of a cheaper kind")
+                quota(
+                    size,
+                    &[
+                        SMALLER,
+                        "name a StorageClass of a cheaper kind with --database-storage-class",
+                    ]
+                )
             ),
         );
     }
@@ -515,7 +522,12 @@ fn default_storage_class(claim: Option<&Claim>, observed: &Observations) -> (Sta
         .map(|c| c.name.as_str())
         .collect::<Vec<_>>()
         .join(" and ");
-    let Some(Claim { size, .. }) = claim else {
+    let Some(Claim {
+        size,
+        from_parameters,
+        ..
+    }) = claim
+    else {
         return (Status::Met, format!("{names} is the default StorageClass"));
     };
     // Only a default class is read: whether the cloud's disk quota allows the
@@ -525,21 +537,38 @@ fn default_storage_class(claim: Option<&Claim>, observed: &Observations) -> (Sta
         .map(|c| format!("{} (provisioner {})", c.name, c.provisioner))
         .collect::<Vec<_>>()
         .join(" and ");
+    let cheaper_default = "make a StorageClass of a cheaper kind the default";
+    // A fixed size, such as AX's, has no smaller volume to claim.
+    let ways: &[&str] = if *from_parameters {
+        &[
+            SMALLER,
+            "claim it from a StorageClass of a cheaper kind with --database-storage-class",
+            cheaper_default,
+        ]
+    } else {
+        &[cheaper_default]
+    };
     (
         Status::Met,
         format!(
             "{names} is the default StorageClass. A volume of {size} will be claimed from {from}: {}",
-            quota(size, "make a StorageClass of a cheaper kind the default")
+            quota(size, ways)
         ),
     )
 }
 
-/// What a cloud's disk quota must allow, and what to do when it does not.
-fn quota(size: &str, cheaper: &str) -> String {
+/// The way to claim a smaller volume. Only Agent Substrate's database volume
+/// is claimed through parameters, and the charter's `databaseVolume`, which
+/// these flags write, sets them.
+const SMALLER: &str = "claim a smaller volume with --database-volume-size";
+
+/// What a cloud's disk quota must allow, and the `ways` to do without a
+/// higher quota when it does not.
+fn quota(size: &str, ways: &[&str]) -> String {
     format!(
         "on a cloud, its disk quota must allow {size}, or the volume is never made and the \
-         install fails. If it does not, claim a smaller volume, {cheaper}, or ask for a \
-         higher quota"
+         install fails. If it does not, {}, or ask for a higher quota",
+        ways.join(", ")
     )
 }
 
@@ -694,10 +723,21 @@ mod tests {
         judge(&check, None, observed)
     }
 
+    /// A volume that the pack's parameters set, as Agent Substrate's.
     fn claim(size: &str, storage_class: Option<&str>) -> Claim {
         Claim {
             size: size.to_owned(),
             storage_class: storage_class.map(str::to_owned),
+            from_parameters: true,
+        }
+    }
+
+    /// A volume of a fixed size, as AX's.
+    fn fixed(size: &str) -> Claim {
+        Claim {
+            size: size.to_owned(),
+            storage_class: None,
+            from_parameters: false,
         }
     }
 
@@ -947,13 +987,28 @@ mod tests {
             "premium-rwo is the default StorageClass",
             "A volume of 500Gi will be claimed from premium-rwo (provisioner pd.csi.storage.gke.io)",
             "disk quota must allow 500Gi",
-            "claim a smaller volume",
-            "a StorageClass of a cheaper kind the default",
+            "claim a smaller volume with --database-volume-size",
+            "claim it from a StorageClass of a cheaper kind with --database-storage-class",
+            "make a StorageClass of a cheaper kind the default",
             "a higher quota",
         ] {
             assert!(why.contains(words), "{words:?} is not in {why:?}");
         }
         assert!(!why.contains("budget-ssd"), "{why}");
+        // A fixed size has no smaller volume to claim, and no flag sets it.
+        let (status, why_fixed) =
+            judge(&Check::DefaultStorageClass, Some(&fixed("10Gi")), &observed);
+        assert_eq!(status, Status::Met);
+        assert!(
+            why_fixed.ends_with(
+                "disk quota must allow 10Gi, or the volume is never made and the install fails. \
+                 If it does not, make a StorageClass of a cheaper kind the default, or ask for a \
+                 higher quota"
+            ),
+            "{why_fixed}"
+        );
+        assert!(!why_fixed.contains("smaller"), "{why_fixed}");
+        assert!(!why_fixed.contains("--database"), "{why_fixed}");
         // Without a size, the words are the short ones.
         let (_, short) = judge(&Check::DefaultStorageClass, None, &observed);
         assert_eq!(short, "premium-rwo is the default StorageClass");
@@ -994,7 +1049,8 @@ mod tests {
         for words in [
             "A volume of 100Gi will be claimed from budget-ssd (provisioner pd.csi.storage.gke.io)",
             "disk quota must allow 100Gi",
-            "name a StorageClass of a cheaper kind",
+            "claim a smaller volume with --database-volume-size",
+            "name a StorageClass of a cheaper kind with --database-storage-class",
         ] {
             assert!(why.contains(words), "{words:?} is not in {why:?}");
         }

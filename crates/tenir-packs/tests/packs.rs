@@ -1668,6 +1668,7 @@ fn the_packs_name_the_volumes_they_claim_from_the_default_storage_class() {
         Some(Claim {
             size: size.to_owned(),
             storage_class: storage_class.map(str::to_owned),
+            from_parameters: true,
         })
     };
     assert_eq!(claimed("agent-substrate", &[]), claim("500Gi", None));
@@ -1681,5 +1682,13 @@ fn the_packs_name_the_volumes_they_claim_from_the_default_storage_class() {
         ),
         claim("100Gi", Some("standard-rwo"))
     );
-    assert_eq!(claimed("ax", &[]), claim("10Gi", None));
+    // AX's size is fixed: no parameter of the charter sets it.
+    assert_eq!(
+        claimed("ax", &[]),
+        Some(Claim {
+            size: "10Gi".to_owned(),
+            storage_class: None,
+            from_parameters: false,
+        })
+    );
 }
