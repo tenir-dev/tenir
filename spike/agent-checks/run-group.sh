@@ -20,4 +20,9 @@ for c in ${list}; do
   timeout "${CHECK_TIMEOUT:-3000}" bash "${script}"
   status=$?
   printf '%s %s exit=%s seconds=%s\n' "$(date -u +%H:%M:%S)" "${c}" "${status}" "$(($(date +%s) - start))" | tee -a "${OUT}/checks-status.txt"
+  # What a check leaves running takes room from the next: its actors go.
+  kate get actors -A 2>/dev/null | awk 'NR > 1 && $1 ~ /^(c[0-9]+|team-[a-z]|growth|support)$/ {print $1, $2}' | while read -r as name; do
+    kate delete actor "${name}" -a "${as}" >/dev/null 2>&1
+  done
+  sleep 3
 done

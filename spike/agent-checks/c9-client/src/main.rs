@@ -226,7 +226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     say("DeleteActorTemplate", t, &r);
     let t = Instant::now();
     let r = owner
-        .delete_atespace(DeleteAtespaceRequest { atespace: actor_ref(atespace, atespace), options: None })
+        .delete_atespace(DeleteAtespaceRequest { atespace: actor_ref("", atespace), options: None })
         .await;
     say("DeleteAtespace", t, &r);
     Ok(())

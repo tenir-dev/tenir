@@ -29,6 +29,12 @@ SAMPLE="$(push sample)"
 docker build --quiet --build-arg "BASE=${SAMPLE}" -f "${spike}/images/sample/Dockerfile.slow" \
   -t "${reg}/spike/sample-slow:spike" "${spike}/images/sample" >/dev/null
 SAMPLE_SLOW="$(push sample-slow)"
+echo "== the sample's start on the runner itself, outside any sandbox"
+for i in 1 2 3; do
+  TIMEFORMAT="docker run, python3 with the sample's imports: %R s wall"
+  time docker run --rm --entrypoint python3 "${SAMPLE}" \
+    -c "import time; t=time.time(); import hashlib, json, os, signal, ssl, threading, urllib.request, urllib.error, http.server; print('imports took', round(time.time()-t, 3), 's')" 2>&1
+done
 echo "sample ${SAMPLE}"
 echo "sample-slow ${SAMPLE_SLOW}"
 docker image inspect --format 'base python image: {{.Id}} {{.Size}} bytes' "${reg}/spike/sample:spike"

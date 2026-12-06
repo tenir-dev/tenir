@@ -77,6 +77,17 @@ run kate get actor s1 -a "${AS}"
 out=$(via "${AS}/s1" /healthz)
 result "C1 slow image after waiting 15 s: $(tail -n 1 <<<"${out}")"
 
+step "C1: the control: the same image's busybox httpd, a static server, as the template's command"
+template_yaml "${AS}" httpd-ctl "${SAMPLE}" yes \
+  | jq '.containers[0].command = ["/bin/sh", "-c", "mkdir -p /www && echo ok > /www/healthz && exec busybox httpd -f -p 80 -h /www"]' \
+  | run kate_in create actor-template -f -
+run kate create actor h1 --template=httpd-ctl -a "${AS}"
+out=$(MAXTIME=60 via "${AS}/h1" /healthz); result "C1 control httpd, first start: $(tail -n 1 <<<"${out}")"
+for i in 1 2 3; do
+  kate suspend actor h1 -a "${AS}" --mode=sync >/dev/null 2>&1
+  out=$(MAXTIME=60 via "${AS}/h1" /healthz); result "C1 control httpd, resume ${i}: $(tail -n 1 <<<"${out}")"
+done
+
 step "C1: an agent that keeps no files: a template with the trust bundle volume only, at VOLUMES and at ROOTFS fidelity, and the same with an empty durable directory"
 for variant in volumes-only rootfs-only volumes-empty-dir; do
   case "${variant}" in

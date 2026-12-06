@@ -2,6 +2,11 @@
 # The sample agent of the cluster checks (docs/aegis/specs, section 15): an
 # HTTP server on port 80 with /healthz that keeps files under /data. With
 # START_DELAY=12 it sleeps 12 seconds before it listens.
+import time as _t
+
+_ENTERED = _t.time()
+print(_t.strftime("%H:%M:%S"), "python entered the script", flush=True)
+
 import hashlib
 import json
 import os
@@ -35,7 +40,8 @@ if TERM_MODE == "log":
     signal.signal(signal.SIGTERM, lambda *_: log("SIGTERM received; going on"))
 elif TERM_MODE == "exit":
     signal.signal(signal.SIGTERM, lambda *_: (log("SIGTERM received; exiting"), os._exit(0)))
-log("sample agent starting, pid", os.getpid(), "delay", DELAY, "on SIGTERM:", TERM_MODE)
+log("sample agent starting, pid", os.getpid(), "delay", DELAY, "on SIGTERM:", TERM_MODE,
+    "imports took", round(time.time() - _ENTERED, 3), "s")
 time.sleep(DELAY)
 os.makedirs(DATA, exist_ok=True)
 with open(os.path.join(DATA, "boots.log"), "a") as f:
