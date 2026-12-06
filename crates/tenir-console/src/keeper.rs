@@ -61,6 +61,20 @@ pub struct Status {
     pub changes: Vec<Change>,
     pub changelog: Vec<ChangelogLine>,
     pub matters: Vec<Matter>,
+    /// Tenir's changes that a person closed without a merge, and that it
+    /// would go on with.
+    pub closed: Vec<Closed>,
+}
+
+/// A change of Tenir's that a person closed without a merge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Closed {
+    /// Its pull request, when the keeper knows it.
+    pub number: Option<u64>,
+    pub title: String,
+    /// What a person does to let Tenir go on, in the keeper's words.
+    pub way_back: String,
 }
 
 /// A workload, with its state and why.
