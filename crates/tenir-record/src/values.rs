@@ -79,6 +79,36 @@ pub fn is_plain(text: &str) -> bool {
         ])
 }
 
+/// Whether a value that a template writes as a JSON string, with
+/// `tojson`, can stand there as itself: [`is_plain`]'s rule, but `&`, `%`,
+/// `#` and `'` are allowed, since a JSON string holds them as they are. So an
+/// endpoint with a query string passes.
+pub fn is_plain_quoted(text: &str) -> bool {
+    is_plain(&text.replace(['&', '%', '#', '\''], ""))
+}
+
+/// Whether `key` is one of Agent Substrate's installer settings that a
+/// charter may pass on: one of the `storage.` group, such as
+/// `storage.snapshotLocation`, or `gcp.projectID`, which the email of the
+/// transfer account on GCS is built in. No other setting: the rest decide
+/// what the installer runs and who may reach it.
+pub fn is_storage_setting(key: &str) -> bool {
+    key == "gcp.projectID"
+        || key.strip_prefix("storage.").is_some_and(|name| {
+            name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                && name.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+/// Whether `name` is an environment variable's name: letters, digits and
+/// `_`, not starting with a digit.
+pub fn is_environment_name(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// A Kubernetes resource quantity such as `4`, `500m`, `1.5` or `8Gi`.
 ///
 /// Two quantities are equal when they denote the same amount, so `1` equals

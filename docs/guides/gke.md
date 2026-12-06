@@ -315,7 +315,7 @@ met      agent-substrate/default-storage-class: A volume of 100Gi will be claime
 
 ## 2. Choose a bucket for snapshots
 
-Agent Substrate saves sandbox snapshots in a bucket, through its object-store plugin, which speaks GCS and S3. Tenir passes Agent Substrate's own settings on, under their own names, and the credential stays yours: an identity that Agent Substrate's pods run as, or a Secret you make in `ate-system`. Two examples follow. Any bucket that the plugin speaks to works the same way, with its own settings.
+Agent Substrate saves sandbox snapshots in a bucket, through its object-store plugin, which speaks GCS and S3. Tenir passes Agent Substrate's own settings on, under their own names, and the credential stays yours: an identity that Agent Substrate's pods run as, or a Secret you make in `ate-system`. Two examples follow. Only the second has run with Tenir, with a store in the cluster over plain HTTP; the GCS one has not run yet.
 
 ### Snapshots on GCS
 

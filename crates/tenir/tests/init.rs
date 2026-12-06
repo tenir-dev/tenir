@@ -531,7 +531,7 @@ fn init_passes_the_snapshot_settings_on_when_asked() {
                 "--snapshot-setting",
                 "storage.snapshotLocation=s3://acme/",
                 "--snapshot-plugin-env",
-                "AWS_ENDPOINT_URL=https://x.example.com/#frag",
+                "AWS_ENDPOINT_URL=https://x.example.com/{bucket}",
             ][..],
             "a character YAML reads as its own",
         ),

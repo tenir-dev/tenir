@@ -19,7 +19,7 @@ use tenir_cluster::Reader;
 use tenir_oci::registry::CredentialSource;
 use tenir_record::charter::DatabaseVolume;
 
-use tenir_record::charter::SnapshotSettings;
+use tenir_record::charter::SnapshotStorage;
 
 use super::finding::{Choice, Finding, Probe};
 use crate::cmd::preflight::{self, Judged};
@@ -36,9 +36,9 @@ pub struct Inputs<'a> {
     /// The file of the registry's read credentials, which preflight signs
     /// its pull with.
     pub registry_auth: Option<&'a Path>,
-    /// Agent Substrate's storage settings for snapshots, which preflight
-    /// judges.
-    pub storage: Option<&'a SnapshotSettings>,
+    /// Where snapshots go, in either of the charter's forms, which
+    /// preflight judges.
+    pub storage: Option<&'a SnapshotStorage>,
     /// The volume of Agent Substrate's database, which preflight judges.
     pub database_volume: Option<&'a DatabaseVolume>,
 }
@@ -240,7 +240,7 @@ pub async fn read_preflight(
     context: &str,
     registry: Option<&str>,
     credentials: CredentialSource,
-    storage: Option<&SnapshotSettings>,
+    storage: Option<&SnapshotStorage>,
     volume: Option<&DatabaseVolume>,
 ) -> Result<Judged, String> {
     let limit = PREFLIGHT_LIMIT;

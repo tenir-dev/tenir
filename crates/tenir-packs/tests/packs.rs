@@ -215,7 +215,51 @@ fn a_setting_passed_on_writes_no_yaml() {
             )])),
         );
     });
-    assert!(why.contains("holds a line break"), "{why}");
+    assert!(
+        why.contains("is not one of Agent Substrate's storage settings"),
+        "{why}"
+    );
+    // A platform change cannot name an installer setting that decides what
+    // runs or who may reach it: the settings are the storage group alone.
+    for key in [
+        "images.repo",
+        "ateapi.authz.bootstrapOwners",
+        "ateapi.postgres.readWrite.connectionString",
+        "storage",
+    ] {
+        let why = refused(&|p| {
+            p.insert(
+                "snapshotSettings".into(),
+                Parameter::Map(BTreeMap::from([
+                    ("storage.snapshotLocation".into(), "s3://a/".into()),
+                    (key.into(), "evil.example/x".into()),
+                ])),
+            );
+        });
+        assert!(
+            why.contains(&format!(
+                "parameters.snapshotSettings.{key}: is not one of Agent Substrate's storage settings"
+            )),
+            "{key}: {why}"
+        );
+    }
+    let why = refused(&|p| {
+        p.insert(
+            "snapshotPlugin".into(),
+            Parameter::Map(BTreeMap::from([("AWS-REGION".into(), "fsn1".into())])),
+        );
+    });
+    assert!(
+        why.contains("parameters.snapshotPlugin.AWS-REGION: is not an environment variable's name"),
+        "{why}"
+    );
+    let why = refused(&|p| {
+        p.insert("snapshotSecret".into(), Parameter::Text("Acme_Keys".into()));
+    });
+    assert!(
+        why.contains("parameters.snapshotSecret: \"Acme_Keys\" is not a name"),
+        "{why}"
+    );
     let why = refused(&|p| {
         p.insert(
             "rolloutTimeout".into(),
@@ -230,9 +274,30 @@ fn a_setting_passed_on_writes_no_yaml() {
         p.insert("snapshotSettings".into(), Parameter::Text("s3://a/".into()));
     });
     assert!(
-        why.contains("parameters.snapshotSettings: is a map of text by name"),
+        why.contains("parameters.snapshotSettings: is a map in the agent-substrate pack"),
         "{why}"
     );
+}
+
+/// A map's values are written as JSON strings, so an endpoint with a query
+/// string passes as it is.
+#[test]
+fn a_query_string_passes_in_a_map_value() {
+    let endpoint = "https://s3.example.com/acme?x-id=1&sig=a%2Fb#frag's";
+    let tree = rendered_with("agent-substrate/settings", |p| {
+        p.insert(
+            "snapshotPlugin".into(),
+            Parameter::Map(BTreeMap::from([(
+                "AWS_ENDPOINT_URL".into(),
+                endpoint.into(),
+            )])),
+        );
+    });
+    let install = objects(&tree, "platform/lab/system/agent-substrate/install.yaml");
+    let store: Value =
+        serde_saphyr::from_str(install[0]["data"]["snapshot-store.yaml"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(store["data"]["AWS_ENDPOINT_URL"], endpoint);
 }
 
 /// A new install's Job is tried again. A platform that was installed without

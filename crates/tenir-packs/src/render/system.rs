@@ -20,7 +20,7 @@ use tenir_record::values::RegistryPath;
 
 use super::waiting::Waiting;
 use super::{Generated, Marks, RenderError, patch, yaml};
-use crate::model::{Action, Pack, PlatformCheck, Step};
+use crate::model::{Action, Pack, PlatformCheck, Shape, Step};
 use crate::{Index, mirror};
 
 /// The waves of one level of needs: a pack's needs apply before it.
@@ -758,7 +758,7 @@ fn context(
 ) -> Result<Value, Vec<RenderError>> {
     let mut params = Map::new();
     for parameter in &pack.parameters {
-        if parameter.map {
+        if parameter.shape.is_some_and(Shape::is_map) {
             params.insert(parameter.name.clone(), Value::Object(Map::new()));
         } else if let Some(default) = &parameter.default {
             params.insert(parameter.name.clone(), Value::String(default.clone()));
@@ -777,66 +777,73 @@ fn context(
             continue;
         };
         // A map stands only where the pack takes one, and a template writes
-        // it key by key: anywhere else it would write a YAML mapping.
-        match (declared.map, value) {
-            (true, Parameter::Map(_))
-            | (false, Parameter::Flag(_) | Parameter::Number(_) | Parameter::Text(_)) => {}
-            (true, _) => {
-                errors.push(RenderError::new(
-                    "",
-                    format!(
-                        "parameters.{name}: is a map of text by name in the {} pack",
-                        pack.name
-                    ),
-                ));
-                continue;
-            }
-            (false, Parameter::Map(_)) => {
-                errors.push(RenderError::new(
-                    "",
-                    format!("parameters.{name}: is not a map in the {} pack", pack.name),
-                ));
-                continue;
-            }
-        }
-        let value = match value {
-            Parameter::Map(entries) => {
+        // it key by key: anywhere else it would write a YAML mapping. Each
+        // shape's own rule holds too, so that no parameter names an
+        // installer setting or a Secret that the pack does not mean.
+        let shape = declared.shape;
+        let refuse = |why: String| RenderError::new("", format!("parameters.{name}{why}"));
+        let value = match (shape, value) {
+            (Some(shape), Parameter::Map(entries)) if shape.is_map() => {
                 let mut map = Map::new();
+                let mut wrong = false;
                 for (key, text) in entries {
-                    // A key names a setting or a variable; neither it nor
-                    // its value writes YAML.
-                    let key_plain = !key.is_empty()
-                        && key
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-                    if !key_plain || !plain(text) {
-                        errors.push(RenderError::new(
-                            "",
-                            format!(
-                                "parameters.{name}.{key}: holds a line break or a character YAML reads as its own, which a parameter may not"
-                            ),
-                        ));
-                        continue;
+                    let key_ok = match shape {
+                        Shape::StorageSettings => tenir_record::values::is_storage_setting(key),
+                        _ => tenir_record::values::is_environment_name(key),
+                    };
+                    if !key_ok {
+                        errors.push(refuse(format!(
+                            ".{key}: is not {}",
+                            match shape {
+                                Shape::StorageSettings => "one of Agent Substrate's storage settings, storage.<name> or gcp.projectID",
+                                _ => "an environment variable's name",
+                            }
+                        )));
+                        wrong = true;
+                    } else if !tenir_record::values::is_plain_quoted(text) {
+                        errors.push(refuse(format!(
+                            ".{key}: holds a line break or a character YAML reads as its own, which a parameter may not"
+                        )));
+                        wrong = true;
                     }
                     map.insert(key.clone(), Value::String(text.clone()));
                 }
+                if wrong {
+                    continue;
+                }
                 Value::Object(map)
             }
-            Parameter::Flag(flag) => json!(flag),
-            Parameter::Number(number) => json!(number),
+            (Some(shape), _) if shape.is_map() => {
+                errors.push(refuse(format!(": is a map in the {} pack", pack.name)));
+                continue;
+            }
+            (_, Parameter::Map(_)) => {
+                errors.push(refuse(format!(": is not a map in the {} pack", pack.name)));
+                continue;
+            }
+            (Some(Shape::Name), Parameter::Text(text))
+                if !text.is_empty() && tenir_record::Name::new(text.as_str()).is_err() =>
+            {
+                errors.push(refuse(format!(": {text:?} is not a name")));
+                continue;
+            }
+            (Some(Shape::Name), Parameter::Flag(_) | Parameter::Number(_)) => {
+                errors.push(refuse(": is not a name".to_owned()));
+                continue;
+            }
+            (_, Parameter::Flag(flag)) => json!(flag),
+            (_, Parameter::Number(number)) => json!(number),
             // No value writes YAML: a line break would let it write lines of
             // its own, and YAML's own characters would let it be more than
             // the value a template writes it as.
-            Parameter::Text(text) if !plain(text) => {
-                errors.push(RenderError::new(
-                    "",
-                    format!(
-                        "parameters.{name}: holds a line break or a character YAML reads as its own, which a parameter may not"
-                    ),
+            (_, Parameter::Text(text)) if !plain(text) => {
+                errors.push(refuse(
+                    ": holds a line break or a character YAML reads as its own, which a parameter may not"
+                        .to_owned(),
                 ));
                 continue;
             }
-            Parameter::Text(text) => json!(text),
+            (_, Parameter::Text(text)) => json!(text),
         };
         params.insert(name.clone(), value);
     }

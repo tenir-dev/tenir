@@ -121,9 +121,20 @@ pub struct RegistryAccess {
 pub struct SnapshotStorageSeen {
     /// `storage.snapshotLocation`, when it is given.
     pub location: Option<String>,
-    /// The Secret named in `ate-system`, and whether it is there: `Ok` with
-    /// the answer, read from its metadata alone, or why that is not known.
-    pub secret: Option<(String, Result<bool, String>)>,
+    /// The Secret the plugin reads its keys from, by name, and whether it
+    /// is there.
+    pub object: Option<NamedObject>,
+}
+
+/// A Kubernetes object named for the object-store plugin, a Secret, in the
+/// namespace where the plugin runs, and whether it is there: `Ok` with the
+/// answer, read from its metadata alone, or why that is not known. It holds
+/// the object's name, never what the object holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedObject {
+    pub name: String,
+    pub namespace: String,
+    pub found: Result<bool, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -537,25 +548,32 @@ fn snapshot_storage(observed: &Observations) -> (Status, String) {
                 .to_owned(),
         );
     };
-    match &seen.secret {
-        None => (
+    let Some(NamedObject {
+        name,
+        namespace,
+        found,
+    }) = &seen.object
+    else {
+        return (
             Status::Met,
             format!("snapshots go under {location}, with no Secret named"),
-        ),
-        Some((name, Ok(true))) => (
+        );
+    };
+    match found {
+        Ok(true) => (
             Status::Met,
-            format!("snapshots go under {location}, and the Secret {name} is in ate-system"),
+            format!("snapshots go under {location}, and the Secret {name} is in {namespace}"),
         ),
-        Some((name, Ok(false))) => (
+        Ok(false) => (
             Status::NotMet,
             format!(
-                "the Secret {name} is not in ate-system: make it there with the keys the \
+                "the Secret {name} is not in {namespace}: make it there with the keys the \
                  object-store plugin reads"
             ),
         ),
-        Some((name, Err(why))) => (
+        Err(why) => (
             Status::Unknown,
-            format!("whether the Secret {name} is in ate-system is not known: {why}"),
+            format!("whether the Secret {name} is in {namespace} is not known: {why}"),
         ),
     }
 }
@@ -1041,10 +1059,14 @@ mod tests {
 
     #[test]
     fn snapshot_storage_given_missing_unknown_and_unnamed() {
-        let with = |location: Option<&str>, secret: Option<Result<bool, String>>| Observations {
+        let with = |location: Option<&str>, found: Option<Result<bool, String>>| Observations {
             snapshot_storage: Some(SnapshotStorageSeen {
                 location: location.map(str::to_owned),
-                secret: secret.map(|found| ("acme-snapshot-keys".to_owned(), found)),
+                object: found.map(|found| NamedObject {
+                    name: "acme-snapshot-keys".to_owned(),
+                    namespace: "ate-system".to_owned(),
+                    found,
+                }),
             }),
             ..Observations::default()
         };

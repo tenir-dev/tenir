@@ -20,10 +20,11 @@ use tenir_cluster::collect::{Collection, Installed};
 use tenir_cluster::{Ask, Collector, Reader};
 use tenir_oci::registry::{CredentialSource, Probe, ProbeReport};
 use tenir_packs::requirements::{
-    Capacity, HeldBack, Node, RegistryAccess, ServerVersion, SnapshotStorageSeen, StorageClass,
+    Capacity, HeldBack, NamedObject, Node, RegistryAccess, ServerVersion, SnapshotStorageSeen,
+    StorageClass,
 };
 use tenir_packs::{Finding, Index, Observations, Status, evaluate};
-use tenir_record::charter::{DatabaseVolume, SnapshotSettings};
+use tenir_record::charter::{DatabaseVolume, SnapshotStorage};
 
 use super::snapshot_storage::SnapshotStorageArgs;
 
@@ -103,6 +104,9 @@ pub struct StorageSeen {
 #[serde(rename_all = "camelCase")]
 pub struct SecretSeen {
     pub name: String,
+    /// Agent Substrate's namespace, where the plugin reads it.
+    #[serde(default = "default_namespace")]
+    pub namespace: String,
     /// Whether it is there; `None` when that could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub found: Option<bool>,
@@ -196,7 +200,10 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
         },
         _ => CredentialSource::None,
     };
-    let storage = args.snapshot_storage.storage()?;
+    let storage = args
+        .snapshot_storage
+        .storage()?
+        .map(SnapshotStorage::Settings);
     collect(
         &reader,
         args.registry.as_deref(),
@@ -209,14 +216,16 @@ async fn observe(args: &Preflight) -> anyhow::Result<Observed> {
 
 /// What a cluster offers, read through `reader`, the registry path's
 /// answers when one is given, with the credentials of `credentials`, and
-/// what `storage` gives for snapshots, with whether the Secret it names is
-/// in `ate-system`.
+/// what `storage` gives for snapshots, in either of the charter's forms,
+/// with whether the Secret its plugin reads is in Agent Substrate's
+/// namespace: the one it names, or `ate-snapshot-store-keys` for 0.8.0's
+/// bucket.
 pub(crate) async fn collect(
     reader: &Reader,
     registry: Option<&str>,
     credentials: CredentialSource,
     push: bool,
-    storage: Option<&SnapshotSettings>,
+    storage: Option<&SnapshotStorage>,
 ) -> anyhow::Result<Observed> {
     let index = super::packs()?;
     let mut ask = Ask::default();
@@ -244,12 +253,13 @@ pub(crate) async fn collect(
     };
     let snapshot_storage = match storage {
         Some(storage) => Some(StorageSeen {
-            location: storage.location().map(str::to_owned),
-            secret: match &storage.secret {
+            location: storage.location(),
+            secret: match storage.secret() {
                 Some(name) => {
-                    let found = super::snapshot_storage::secret_there(reader, name.as_str()).await;
+                    let found = super::snapshot_storage::secret_there(reader, name).await;
                     Some(SecretSeen {
-                        name: name.to_string(),
+                        name: name.to_owned(),
+                        namespace: super::snapshot_storage::namespace(),
                         found: found.as_ref().ok().copied(),
                         unknown: found.err(),
                     })
@@ -264,6 +274,10 @@ pub(crate) async fn collect(
         registry,
         snapshot_storage,
     })
+}
+
+fn default_namespace() -> String {
+    "ate-system".to_owned()
 }
 
 /// What preflight judged, in short, for a command that reports it.
@@ -444,16 +458,15 @@ fn observations(observed: &Observed) -> Observations {
             .as_ref()
             .map(|seen| SnapshotStorageSeen {
                 location: seen.location.clone(),
-                secret: seen.secret.as_ref().map(|secret| {
-                    (
-                        secret.name.clone(),
-                        secret.found.ok_or_else(|| {
-                            secret
-                                .unknown
-                                .clone()
-                                .unwrap_or_else(|| "it was not read".to_owned())
-                        }),
-                    )
+                object: seen.secret.as_ref().map(|named| NamedObject {
+                    name: named.name.clone(),
+                    namespace: named.namespace.clone(),
+                    found: named.found.ok_or_else(|| {
+                        named
+                            .unknown
+                            .clone()
+                            .unwrap_or_else(|| "it was not read".to_owned())
+                    }),
                 }),
             }),
     }

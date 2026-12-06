@@ -79,17 +79,20 @@ parameters:
   # environment of both object-store plugin sidecars, which goes into the
   # ConfigMap ate-snapshot-store; and the Secret ops made in ate-system, whose
   # keys the sidecars read too. Tenir passes them on and keeps no list of
-  # stores.
+  # stores. Each shape holds at the gate too: the settings are the storage.
+  # group and gcp.projectID alone, never a setting that decides what the
+  # installer runs or who may reach it.
   - name: snapshotSettings
     from: charter.snapshotStorage
-    map: true
+    shape: storage-settings
     change: { class: platform-upgrade, undo: restore }
   - name: snapshotPlugin
     from: charter.snapshotStorage
-    map: true
+    shape: environment
     change: { class: platform-upgrade, undo: restore }
   - name: snapshotSecret
     from: charter.snapshotStorage
+    shape: name
     default: ""
     change: { class: platform-upgrade, undo: restore }
   # The bucket of an S3-compatible store that a charter of Tenir 0.8.0 names

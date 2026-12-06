@@ -16,9 +16,16 @@ use tenir_cluster::Reader;
 use tenir_record::Name;
 use tenir_record::charter::{SNAPSHOT_LOCATION, SnapshotSettings};
 
-/// Where the object-store plugin sidecars run, and so where the Secret
-/// they read must be.
-pub const NAMESPACE: &str = "ate-system";
+/// Where the object-store plugin sidecars run, and so where the Secret they
+/// read must be: Agent Substrate's namespace, as its pack names it by
+/// default. A new install takes it; `platform.yaml` may set another later.
+pub fn namespace() -> String {
+    super::packs()
+        .map(|packs| super::install::namespace(&packs, "agent-substrate"))
+        .ok()
+        .filter(|namespace| !namespace.is_empty())
+        .unwrap_or_else(|| "ate-system".to_owned())
+}
 
 /// The flags of the charter's `snapshotStorage`.
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -122,9 +129,15 @@ pub fn charter_lines(storage: &SnapshotSettings) -> String {
     out
 }
 
-/// The commands that make the Secret `name` in `ate-system`, through the
-/// context and kubeconfig given, from a file of `NAME=VALUE` lines.
-pub fn secret_commands(name: &str, context: Option<&str>, kubeconfig: Option<&str>) -> String {
+/// The commands that make the Secret `name` in Agent Substrate's
+/// namespace, through the context and kubeconfig given, from a file of
+/// `NAME=VALUE` lines: `file`, or the person's own.
+pub fn secret_commands(
+    name: &str,
+    context: Option<&str>,
+    kubeconfig: Option<&str>,
+    file: Option<&std::path::Path>,
+) -> String {
     let mut kubectl = String::from("kubectl");
     if let Some(kubeconfig) = kubeconfig {
         kubectl.push_str(&format!(" --kubeconfig {kubeconfig}"));
@@ -132,16 +145,18 @@ pub fn secret_commands(name: &str, context: Option<&str>, kubeconfig: Option<&st
     if let Some(context) = context {
         kubectl.push_str(&format!(" --context {context}"));
     }
+    let namespace = namespace();
+    let file = file.map_or_else(|| "<your file>".to_owned(), |f| f.display().to_string());
     format!(
-        "{kubectl} create namespace {NAMESPACE}\n{kubectl} -n {NAMESPACE} create secret generic {name} --from-env-file=<your file>"
+        "{kubectl} create namespace {namespace}\n{kubectl} -n {namespace} create secret generic {name} --from-env-file={file}"
     )
 }
 
-/// Whether the Secret `name` is in `ate-system`, read from its metadata
-/// alone: its data never leaves the cluster.
+/// Whether the Secret `name` is in Agent Substrate's namespace, read from
+/// its metadata alone: its data never leaves the cluster.
 pub async fn secret_there(reader: &Reader, name: &str) -> Result<bool, String> {
     reader
-        .get_metadata_in::<Secret>(NAMESPACE, name)
+        .get_metadata_in::<Secret>(&namespace(), name)
         .await
         .map(|found| found.is_some())
         .map_err(|e| e.to_string())
@@ -216,6 +231,15 @@ mod tests {
             refused(&["storage.snapshotLocation=s3://a/"], &["1BAD=x"], None)
                 .starts_with("--snapshot-plugin-env 1BAD:")
         );
+        // A value is written as a JSON string, so a query string passes.
+        assert!(
+            storage(
+                &strings(&["storage.snapshotLocation=s3://a/"]),
+                &strings(&["AWS_ENDPOINT_URL=https://s3.example.com/?x=1&y=%20#z"]),
+                None
+            )
+            .is_ok()
+        );
         assert!(
             refused(
                 &["storage.snapshotLocation=s3://a/"],
@@ -241,7 +265,7 @@ mod tests {
     #[test]
     fn the_commands_name_the_context_and_the_secret() {
         assert_eq!(
-            secret_commands("acme-snapshot-keys", Some("lab"), None),
+            secret_commands("acme-snapshot-keys", Some("lab"), None, None),
             "kubectl --context lab create namespace ate-system\nkubectl --context lab -n ate-system create secret generic acme-snapshot-keys --from-env-file=<your file>"
         );
     }

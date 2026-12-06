@@ -927,6 +927,88 @@ async fn a_secret_not_there_waits_with_the_commands_that_make_it_and_wrong_setti
     );
 }
 
+/// The state that 0.8.0's `tenir onboard` left after its step preflight,
+/// with a bucket and its keys' file, and the step record done or not.
+fn as_0_8_0_left_it(own: &Own, recorded: bool) {
+    let path = own.host.machine.path("tenir/onboard/tenir.json");
+    let mut state = own.host.state();
+    state["chosen"]["snapshot"] = json!({
+        "endpoint": "https://fsn1.your-objectstorage.com",
+        "bucket": "acme-snapshots",
+        "region": "fsn1",
+        "keys": "/home/alice/snapshot-keys.env",
+    });
+    if recorded {
+        state["done"]["record"] = json!({ "at": "2026-11-28T00:00:00Z" });
+    }
+    std::fs::write(&path, state.to_string()).expect("state");
+}
+
+#[tokio::test]
+async fn a_bucket_kept_by_0_8_0_stops_onboarding_with_what_to_give_instead() {
+    let own = Own::new().await;
+    own.read();
+    as_0_8_0_left_it(&own, false);
+    let output = own.run(&[]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    let said = both(&output);
+    for line in [
+        "keeps the bucket acme-snapshots at https://fsn1.your-objectstorage.com and its keys' file /home/alice/snapshot-keys.env, which this release no longer reads",
+        &format!(
+            "kubectl --context {CONTEXT} -n ate-system create secret generic snapshot-keys --from-env-file=/home/alice/snapshot-keys.env"
+        ),
+        "tenir onboard --snapshot-setting storage.snapshotLocation=s3://acme-snapshots/ --snapshot-setting storage.bucketName=acme-snapshots --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=https://fsn1.your-objectstorage.com --snapshot-plugin-env AWS_REGION=fsn1 --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true --snapshot-secret snapshot-keys",
+    ] {
+        assert!(said.contains(line), "{line}\n{said}");
+    }
+    // Given the settings, it goes on, and the bucket of 0.8.0 is gone.
+    secret_there(&own.cluster).await;
+    let flags = storage_flags("s3://acme-snapshots/");
+    let output = own.run(&flags.iter().map(String::as_str).collect::<Vec<_>>());
+    let ran = parsed(&output);
+    assert_eq!(
+        ids(&ran["done"]).last().map(String::as_str),
+        Some("preflight"),
+        "{ran:#}\n{}",
+        both(&output)
+    );
+    let state = own.host.state();
+    assert!(state["chosen"].get("snapshot").is_none(), "{state:#}");
+    assert!(
+        state["chosen"].get("snapshotStorage").is_some(),
+        "{state:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_bucket_that_a_charter_of_0_8_0_names_is_checked_for_its_secret() {
+    let own = Own::new().await;
+    own.read();
+    as_0_8_0_left_it(&own, true);
+    let output = own.run(&[]);
+    let said = both(&output);
+    assert!(!said.contains("no longer reads"), "{said}");
+    // Preflight asked for 0.8.0's Secret, by its metadata alone.
+    let asked: Vec<_> = own
+        .cluster
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.url.path() == "/api/v1/namespaces/ate-system/secrets/ate-snapshot-store-keys")
+        .collect();
+    assert!(!asked.is_empty(), "{said}");
+    for request in &asked {
+        let accept = request
+            .headers
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(accept.contains("as=PartialObjectMetadata"), "{accept}");
+    }
+    only_reads(&own.cluster, "the cluster").await;
+}
+
 #[tokio::test]
 async fn the_nodes_image_credential_provider_is_kept_and_takes_both_paths_or_neither() {
     const CONFIG: &str = "--image-credential-provider-config";

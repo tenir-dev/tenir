@@ -328,12 +328,16 @@ pub async fn make(
         None => Reader::from_default_kubeconfig(Some(inputs.context)).await,
     }
     .map_err(|e| anyhow::anyhow!("reading {}: {e}", inputs.context))?;
+    let storage = inputs
+        .snapshot
+        .cloned()
+        .map(tenir_record::charter::SnapshotStorage::Settings);
     let observed = preflight::collect(
         &reader,
         Some(inputs.registry),
         inputs.credentials.clone(),
         false,
-        inputs.snapshot,
+        storage.as_ref(),
     )
     .await?;
     let report = preflight::report_json(observed, inputs.database_volume)?;

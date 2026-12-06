@@ -8,6 +8,8 @@
 
 use super::plan::{Plan, Step, StepId};
 use super::state::{State, Store};
+use tenir_record::charter::SnapshotStorage;
+
 use crate::cmd::snapshot_storage;
 
 /// How a step ended.
@@ -633,6 +635,29 @@ impl Release<'_> {
                 "the cluster's context, the record repository, the release's images and the two apps are not there yet"
             );
         };
+        // The build that follows installs Agent Substrate: the Secret its
+        // object-store plugin reads is there first, the named one, or the
+        // one of a bucket that a charter of 0.8.0 names.
+        let (storage, file) = match (&state.chosen.snapshot_storage, &state.chosen.snapshot) {
+            (Some(settings), _) => (Some(SnapshotStorage::Settings(settings.clone())), None),
+            (None, Some(old)) => (
+                old.charter_form().map(SnapshotStorage::Bucket),
+                Some(old.keys.clone()),
+            ),
+            (None, None) => (None, None),
+        };
+        if let Some(storage) = &storage
+            && let Some(why) = self
+                .secret_waits(
+                    storage,
+                    &context,
+                    state.chosen.kubeconfig.as_deref(),
+                    file.as_deref(),
+                )
+                .await?
+        {
+            return Ok(Outcome::Waits(why));
+        }
         let question = format!(
             "Apply Tenir's bootstrap manifests to the cluster {}?",
             chosen.cluster
@@ -797,27 +822,16 @@ impl Release<'_> {
             ));
         };
         let prepared = self.credentials(state, &registry)?;
-        if let Some(secret) = chosen
+        let storage = chosen
             .snapshot_storage
-            .as_ref()
-            .and_then(|storage| storage.secret.as_ref())
+            .clone()
+            .map(SnapshotStorage::Settings);
+        if let Some(storage) = &storage
+            && let Some(why) = self
+                .secret_waits(storage, &context, chosen.kubeconfig.as_deref(), None)
+                .await?
         {
-            let reader = super::cluster::reader(chosen.kubeconfig.as_deref(), &context)
-                .await
-                .map_err(|e| anyhow::anyhow!("reading {context}: {e}"))?;
-            // Whether it is there could not be read: preflight says why.
-            if let Ok(false) = snapshot_storage::secret_there(&reader, secret.as_str()).await {
-                let kubeconfig = chosen.kubeconfig.as_ref().map(|p| p.display().to_string());
-                return Ok(Outcome::Waits(format!(
-                    "the Secret {secret} that the settings for snapshots name is not in {} yet. Make it there with the keys of your store, as NAME=VALUE lines in a file, then run tenir onboard again:\n{}",
-                    snapshot_storage::NAMESPACE,
-                    snapshot_storage::secret_commands(
-                        secret.as_str(),
-                        Some(&context),
-                        kubeconfig.as_deref()
-                    )
-                )));
-            }
+            return Ok(Outcome::Waits(why));
         }
         (self.env.say)(&format!(
             "Reading the cluster {} through the context {context} with tenir preflight.",
@@ -828,7 +842,7 @@ impl Release<'_> {
             &context,
             Some(&registry),
             prepared.read_source(),
-            chosen.snapshot_storage.as_ref(),
+            storage.as_ref(),
             chosen.database_volume.as_ref(),
         )
         .await
@@ -848,6 +862,10 @@ impl Release<'_> {
             .chosen
             .snapshot_storage
             .clone_from(&chosen.snapshot_storage);
+        // The settings replace the bucket that a state of 0.8.0 kept.
+        if state.chosen.snapshot_storage.is_some() {
+            state.chosen.snapshot = None;
+        }
         state
             .chosen
             .image_credential_provider
@@ -860,6 +878,44 @@ impl Release<'_> {
             "tenir preflight on {context}: {} met, 0 not met, {} unknown",
             judged.met, judged.unknown
         ))))
+    }
+
+    /// Why the run waits for the Secret that `storage` has the object-store
+    /// plugin read, when it is not in Agent Substrate's namespace yet, with
+    /// the commands that make it, from `file` when the keys' file is known.
+    /// `None` when it is there, or when whether it is could not be read:
+    /// preflight then says why.
+    async fn secret_waits(
+        &self,
+        storage: &SnapshotStorage,
+        context: &str,
+        kubeconfig: Option<&std::path::Path>,
+        file: Option<&std::path::Path>,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(secret) = storage.secret() else {
+            return Ok(None);
+        };
+        let reader = super::cluster::reader(kubeconfig, context)
+            .await
+            .map_err(|e| anyhow::anyhow!("reading {context}: {e}"))?;
+        if !matches!(
+            snapshot_storage::secret_there(&reader, secret).await,
+            Ok(false)
+        ) {
+            return Ok(None);
+        }
+        let kubeconfig = kubeconfig.map(|p| p.display().to_string());
+        let whose = match storage {
+            SnapshotStorage::Settings(_) => "that the settings for snapshots name",
+            SnapshotStorage::Bucket(_) => {
+                "of the bucket that the record's charter names in 0.8.0's form"
+            }
+        };
+        Ok(Some(format!(
+            "the Secret {secret} {whose} is not in {} yet. Make it there with the keys of your store, as NAME=VALUE lines in a file, then run tenir onboard again:\n{}",
+            snapshot_storage::namespace(),
+            snapshot_storage::secret_commands(secret, Some(context), kubeconfig.as_deref(), file)
+        )))
     }
 }
 

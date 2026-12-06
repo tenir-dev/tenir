@@ -443,24 +443,24 @@ impl SnapshotSettings {
             ));
         }
         for (key, value) in &self.settings {
-            if !is_setting(key) {
+            if !crate::values::is_storage_setting(key) {
                 problems.push((
                     format!("settings.{key}"),
                     "is not one of Agent Substrate's storage settings: storage.<name> or gcp.projectID".to_owned(),
                 ));
             }
-            if !crate::values::is_plain(value) {
+            if !crate::values::is_plain_quoted(value) {
                 problems.push((format!("settings.{key}"), PLAIN.to_owned()));
             }
         }
         for (name, value) in &self.plugin {
-            if !is_environment_name(name) {
+            if !crate::values::is_environment_name(name) {
                 problems.push((
                     format!("plugin.{name}"),
                     "is not an environment variable's name: letters, digits and _, not starting with a digit".to_owned(),
                 ));
             }
-            if !crate::values::is_plain(value) {
+            if !crate::values::is_plain_quoted(value) {
                 problems.push((format!("plugin.{name}"), PLAIN.to_owned()));
             }
         }
@@ -475,24 +475,6 @@ impl SnapshotSettings {
 
 const PLAIN: &str =
     "holds a line break or a character YAML reads as its own, which a value passed on may not";
-
-/// Whether `key` is one of the installer's settings that a charter may
-/// pass on: one of the `storage.` group, or `gcp.projectID`, which the
-/// email of the transfer account on GCS is built in.
-fn is_setting(key: &str) -> bool {
-    key == "gcp.projectID"
-        || key.strip_prefix("storage.").is_some_and(|name| {
-            name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
-                && name.bytes().all(|b| b.is_ascii_alphanumeric())
-        })
-}
-
-fn is_environment_name(name: &str) -> bool {
-    name.bytes()
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
 
 /// A bucket in an S3-compatible object store, the form Tenir 0.8.0 wrote.
 /// The cluster's object-store sidecars reach it at the endpoint, with the

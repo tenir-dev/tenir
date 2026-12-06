@@ -36,13 +36,15 @@ mod shown;
 mod state;
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use serde::Serialize;
 use tenir_packs::mirror;
-use tenir_record::charter::{DatabaseVolume, ImageCredentialProvider, SnapshotSettings};
+use tenir_record::charter::{
+    DatabaseVolume, ImageCredentialProvider, SnapshotSettings, SnapshotStorage,
+};
 use tenir_record::name::Name;
 use tenir_record::values::{ImageRef, Login, RegistryPath};
 
@@ -356,6 +358,29 @@ fn given_storage(options: &Options) -> anyhow::Result<Option<SnapshotSettings>> 
     )
 }
 
+/// What to do instead of the bucket and keys' file that a state of 0.8.0
+/// kept: make the Secret of the keys, then give Agent Substrate's settings.
+fn legacy_bucket_message(
+    old: &state::LegacyBucket,
+    context: Option<&str>,
+    kubeconfig: Option<&Path>,
+) -> String {
+    let kubeconfig = kubeconfig.map(|p| p.display().to_string());
+    format!(
+        "the state of an earlier tenir onboard keeps the bucket {bucket} at {endpoint} and its keys' file {keys}, which this release no longer reads: Tenir writes no Secret for the snapshot store. Make the Secret of its keys yourself, then give Agent Substrate's settings for it, with the new flags:\n{commands}\ntenir onboard --snapshot-setting storage.snapshotLocation=s3://{bucket}/ --snapshot-setting storage.bucketName={bucket} --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL={endpoint} --snapshot-plugin-env AWS_REGION={region} --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true --snapshot-secret snapshot-keys",
+        bucket = old.bucket,
+        endpoint = old.endpoint,
+        region = old.region,
+        keys = old.keys.display(),
+        commands = super::snapshot_storage::secret_commands(
+            "snapshot-keys",
+            context,
+            kubeconfig.as_deref(),
+            Some(&old.keys),
+        ),
+    )
+}
+
 /// The nodes' image credential provider that the flags name.
 fn given_provider(options: &Options) -> anyhow::Result<Option<ImageCredentialProvider>> {
     super::init::image_credential_provider(
@@ -464,7 +489,23 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .or(kept.registry_auth.read.clone()),
         pull_secret: options.pull_secret || kept.registry_auth.pull_secret,
     };
-    let snapshot = given_storage(options)?.or(kept.snapshot_storage);
+    let snapshot = given_storage(options)?.or(kept.snapshot_storage.clone());
+    // A state of 0.8.0 kept a bucket and its keys' file, which this release
+    // no longer reads. Before the record, the settings replace it; after,
+    // the charter names that bucket, and the step install checks its Secret.
+    if let Some(old) = &kept.snapshot
+        && snapshot.is_none()
+        && !state.as_ref().is_some_and(|s| s.is_done(StepId::Record))
+    {
+        bail!(
+            "{}",
+            legacy_bucket_message(
+                old,
+                options.context.as_deref().or(kept.context.as_deref()),
+                options.kubeconfig.as_deref().or(kept.kubeconfig.as_deref())
+            )
+        );
+    }
     let image_credential_provider = given_provider(options)?.or(kept.image_credential_provider);
     let database_volume =
         given_volume(options, kept.database_volume.as_ref())?.or(kept.database_volume);
@@ -735,12 +776,25 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         apps_kept,
         made: resolved.state.as_ref().and_then(|s| s.record.as_ref()),
     };
+    // Either the settings, or the bucket that a charter of 0.8.0 names.
+    let storage = resolved
+        .snapshot
+        .clone()
+        .map(SnapshotStorage::Settings)
+        .or_else(|| {
+            resolved
+                .state
+                .as_ref()
+                .and_then(|s| s.chosen.snapshot.as_ref())
+                .and_then(state::LegacyBucket::charter_form)
+                .map(SnapshotStorage::Bucket)
+        });
     let cluster = cluster::Inputs {
         context: resolved.context.as_deref(),
         kubeconfig: resolved.kubeconfig.as_deref(),
         registry: resolved.registry.as_deref(),
         registry_auth: resolved.registry_auth.reader(),
-        storage: resolved.snapshot.as_ref(),
+        storage: storage.as_ref(),
         database_volume: resolved.database_volume.as_ref(),
     };
     let registry = registry::Inputs {
