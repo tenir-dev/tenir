@@ -675,6 +675,12 @@ where
             if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared {
                 continue;
             }
+            // The draft is a task's: it sizes a finish time, which an agent
+            // does not have. A declared agent waits, with its pull request
+            // open, until the draft of agents exists.
+            if dir.workload.is_agent() {
+                continue;
+            }
             // Nothing is drafted over what a person changed since the card.
             if let Some(before) = &again
                 && !self.unchanged_since(before, &head, &workload).await?

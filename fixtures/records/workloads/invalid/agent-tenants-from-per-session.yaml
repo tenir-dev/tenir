@@ -1,0 +1,7 @@
+# expect: serve.tenantsFrom | only an agent that serves per tenant has it
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/release-helper:1.0
+serve: { per: session, callers: [support/nightly-triage], tenantsFrom: [support/nightly-triage] }
