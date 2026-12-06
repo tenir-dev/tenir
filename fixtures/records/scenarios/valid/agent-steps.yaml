@@ -1,0 +1,11 @@
+# An agent's scenario that suspends its session between two requests.
+kind: Scenario
+version: v1alpha1
+goal: Summarise the open pull requests of acme/app, then recall them
+runs: 5
+steps:
+  - request: { method: POST, path: /v1/summaries, body: '{"repository":"acme/app"}' }
+    check: { answer: { status: 200, body: "pull request" } }
+  - suspend: true
+  - request: { method: GET, path: /v1/summaries/latest }
+    check: { answer: { status: 200, body: "acme/app" } }

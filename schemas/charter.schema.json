@@ -25,7 +25,7 @@
       "$ref": "#/$defs/Login"
     },
     "callers": {
-      "description": "Who may be named as a caller of each team's agents. A caller outside\nit is a change of the class `reach`, which goes to ops.",
+      "description": "Who may be named as a caller of each team's agents, besides the team's\nown tasks and agents. A caller outside it is a change of the class\n`reach`, which goes to ops.",
       "type": "object",
       "additionalProperties": false,
       "patternProperties": {
@@ -231,7 +231,7 @@
       "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
     },
     "Callers": {
-      "description": "Who may be named as a caller of one team's agents.",
+      "description": "Who may be named as a caller of one team's agents, besides the team's own\ntasks and agents, which need no entry.",
       "type": "object",
       "properties": {
         "namespaces": {

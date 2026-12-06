@@ -17,8 +17,8 @@
 //!   growth: { cpu: "4", memory: 8Gi, atOnce: 3, sessions: 1000 }
 //!   draft:  { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h }
 //! callers:
-//!   growth:                       # who may be named as a caller of growth's agents
-//!     teams: [support]            # Tenir tasks and agents of these teams
+//!   growth:                       # who may be named as a caller of growth's agents,
+//!     teams: [support]            # besides growth's own tasks and agents: tasks and agents of these teams
 //!     namespaces: [helpdesk]      # pods in these namespaces
 //! reach:
 //!   growth: { credentials: [growth-openai], hosts: [api.github.com] }
@@ -71,8 +71,9 @@ pub struct Charter {
     /// Each team's share of the cluster, and the `draft` allocation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allocations: BTreeMap<Name, Allocation>,
-    /// Who may be named as a caller of each team's agents. A caller outside
-    /// it is a change of the class `reach`, which goes to ops.
+    /// Who may be named as a caller of each team's agents, besides the team's
+    /// own tasks and agents. A caller outside it is a change of the class
+    /// `reach`, which goes to ops.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub callers: BTreeMap<Name, Callers>,
     /// What each team's workloads may reach.
@@ -203,7 +204,8 @@ pub struct Allocation {
     pub sessions: Option<u32>,
 }
 
-/// Who may be named as a caller of one team's agents.
+/// Who may be named as a caller of one team's agents, besides the team's own
+/// tasks and agents, which need no entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Callers {
@@ -562,9 +564,10 @@ impl Charter {
     }
 
     /// Whether the charter lets `caller` be named as a caller of `team`'s
-    /// agents.
+    /// agents: a Tenir task or agent of the team itself, with no entry in
+    /// `callers`; otherwise one the team's entry names.
     pub fn lets_call(&self, team: &Name, caller: &Caller) -> bool {
-        self.callers.get(team).is_some_and(|c| c.allow(caller))
+        caller.team() == Some(team) || self.callers.get(team).is_some_and(|c| c.allow(caller))
     }
 }
 

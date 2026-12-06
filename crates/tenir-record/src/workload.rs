@@ -64,7 +64,7 @@ use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{Duration, GitUrl, Host, ImageRef, Quantity, WorkloadRef};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Workload {
     pub kind: WorkloadKind,
@@ -96,12 +96,66 @@ pub struct Workload {
     /// out of the team's allocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocation: Option<WorkloadAllocation>,
-    /// What Tenir must ask the owner before changing.
+    /// What Tenir must ask the owner before changing. Without it, a task
+    /// asks about its image, model, tools, hosts and repositories, and an
+    /// agent about those and its agents and callers.
     #[serde(default = "AskFirst::defaults")]
     pub ask_first: Vec<AskFirst>,
     /// What runs while a decision about the workload is open.
     #[serde(default)]
     pub while_open: WhileOpen,
+}
+
+/// A workload file as it is read: `askFirst` is what its type asks about
+/// when the file does not say, which only the type can tell.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct WorkloadFile {
+    kind: WorkloadKind,
+    version: Version,
+    #[serde(rename = "type")]
+    workload_type: WorkloadType,
+    team: Name,
+    image: ImageRef,
+    #[serde(default)]
+    run: Run,
+    #[serde(default)]
+    serve: Option<Serve>,
+    #[serde(default)]
+    keep: Option<Keep>,
+    #[serde(default)]
+    reach: WorkloadReach,
+    #[serde(default)]
+    pass: Option<PassRule>,
+    #[serde(default)]
+    allocation: Option<WorkloadAllocation>,
+    #[serde(default)]
+    ask_first: Option<Vec<AskFirst>>,
+    #[serde(default)]
+    while_open: WhileOpen,
+}
+
+impl<'de> Deserialize<'de> for Workload {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let file = WorkloadFile::deserialize(d)?;
+        Ok(Workload {
+            kind: file.kind,
+            version: file.version,
+            ask_first: file
+                .ask_first
+                .unwrap_or_else(|| AskFirst::defaults_for(file.workload_type)),
+            workload_type: file.workload_type,
+            team: file.team,
+            image: file.image,
+            run: file.run,
+            serve: file.serve,
+            keep: file.keep,
+            reach: file.reach,
+            pass: file.pass,
+            allocation: file.allocation,
+            while_open: file.while_open,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -261,8 +315,7 @@ pub enum AskFirst {
 }
 
 impl AskFirst {
-    /// Anything that can change what a task does. An agent that lists
-    /// `agents` and `callers` too asks about them as well: its draft does.
+    /// Anything that can change what a task does.
     pub fn defaults() -> Vec<AskFirst> {
         vec![
             AskFirst::Image,
@@ -271,6 +324,16 @@ impl AskFirst {
             AskFirst::Hosts,
             AskFirst::Repositories,
         ]
+    }
+
+    /// What a workload of this type asks about when its file does not say:
+    /// a task's, and for an agent the agents it may call and its callers too.
+    pub fn defaults_for(kind: WorkloadType) -> Vec<AskFirst> {
+        let mut asks = Self::defaults();
+        if kind == WorkloadType::Agent {
+            asks.extend([AskFirst::Agents, AskFirst::Callers]);
+        }
+        asks
     }
 }
 
@@ -500,6 +563,15 @@ impl Workload {
                     .is_none_or(|serve| serve.resume_within.is_none())
                 {
                     missing.push("a resume time");
+                }
+                // An agent that nobody may call serves nobody, and its
+                // session settings are refused.
+                if self
+                    .serve
+                    .as_ref()
+                    .is_none_or(|serve| serve.callers.is_empty())
+                {
+                    missing.push("a caller");
                 }
             }
         }
@@ -747,9 +819,9 @@ mod tests {
     #[test]
     fn an_agent_is_complete_with_a_resume_time_and_an_allocation_and_needs_no_finish_time() {
         let pinned = format!("ghcr.io/acme/agent@{DIGEST}");
-        let serves = "serve: { resumeWithin: 5s }\n";
+        let serves = "serve: { callers: [support/triage], resumeWithin: 5s }\n";
         let allocation = "allocation: { cpu: 500m, memory: 1Gi, atOnce: 10 }\n";
-        let cases: [(&str, String, usize, Completeness); 5] = [
+        let cases: [(&str, String, usize, Completeness); 6] = [
             (
                 "a tag",
                 "ghcr.io/acme/agent:1.0".into(),
@@ -759,6 +831,12 @@ mod tests {
             (
                 "no resume time",
                 format!("{allocation}pass: 4 of 5\n"),
+                0,
+                Completeness::Declared,
+            ),
+            (
+                "no callers",
+                format!("serve: {{ resumeWithin: 5s }}\n{allocation}"),
                 0,
                 Completeness::Declared,
             ),
@@ -794,9 +872,11 @@ mod tests {
         let bare = agent("", &pinned);
         assert_eq!(
             bare.missing(0),
-            vec!["an allocation", "a resume time"],
+            vec!["an allocation", "a resume time", "a caller"],
             "a finish time is a task's"
         );
+        let nobody = agent("serve: { callers: [], resumeWithin: 5s }\n", &pinned);
+        assert_eq!(nobody.missing(0), vec!["an allocation", "a caller"]);
         let task = workload("", &pinned);
         assert_eq!(task.missing(0), vec!["an allocation", "a finish time"]);
     }
@@ -875,6 +955,37 @@ mod tests {
         assert!(json.get("run").is_none(), "an agent writes no empty run");
         let back: Workload = serde_json::from_value(json).unwrap();
         assert_eq!(back, w);
+    }
+
+    #[test]
+    fn an_agent_asks_first_about_its_agents_and_callers_unless_its_file_says_otherwise() {
+        let tag = "ghcr.io/acme/agent:1.0";
+        let w = agent("", tag);
+        assert_eq!(
+            w.ask_first,
+            [
+                AskFirst::Image,
+                AskFirst::Model,
+                AskFirst::Tools,
+                AskFirst::Hosts,
+                AskFirst::Repositories,
+                AskFirst::Agents,
+                AskFirst::Callers,
+            ]
+        );
+        assert_eq!(w.ask_first, AskFirst::defaults_for(WorkloadType::Agent));
+        // Said in the file, it is what the file says, even nothing.
+        assert_eq!(
+            agent("askFirst: [image]\n", tag).ask_first,
+            [AskFirst::Image]
+        );
+        assert!(agent("askFirst: []\n", tag).ask_first.is_empty());
+        // A task's default is as it was.
+        assert_eq!(workload("", tag).ask_first, AskFirst::defaults());
+        assert_eq!(
+            AskFirst::defaults_for(WorkloadType::Task),
+            AskFirst::defaults()
+        );
     }
 
     #[test]
