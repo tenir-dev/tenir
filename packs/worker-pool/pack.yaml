@@ -11,6 +11,9 @@ pin:
 rollsWith: agent-substrate
 images:
   worker: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.1@sha256:fd0c6a46d6c69d485856171e632906e774594bea9d00011a4d7038be3e084a2a
+  # What applies the drain hook: kubectl, the image Agent Substrate's backup
+  # step runs.
+  kubectl: registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf
 requires:
   - id: memory-pressure
     source: "Agent Substrate v1.0.1, cmd/ateworker-gvisor/main.go: on a kernel without cgroup memory pressure (PSI) a sandbox keeps memory.max, and one the kernel kills at its limit is reported as exited, not as killed for memory. Tenir, docs/reference/upstream.md, Usage records"
@@ -33,6 +36,15 @@ parameters:
   - name: workerMemory
     from: workloads.largestLimit
     change: { class: allocation, undo: revert }
+  # How long a worker holds SIGTERM back when its pod ends, in seconds, so
+  # that the session drivers suspend its sessions first (cluster check C6b).
+  # Empty without agents: the Deployment then keeps no hook, and a worker ends
+  # as soon as its processes do. Every worker takes this long longer to end,
+  # and a roll of the pool takes it once more for each worker.
+  - name: preStopSeconds
+    from: workloads.agents
+    default: ""
+    change: { class: platform-patch, undo: revert }
 moves:
   patch: { class: platform-patch, undo: revert }
   other: { class: platform-upgrade, undo: restore }
@@ -41,13 +53,13 @@ steps:
     - id: pool
       class: platform-install
       undo: revert
-      renders: [namespace.yaml, workerpool.yaml, trial-access.yaml]
+      renders: [namespace.yaml, workerpool.yaml, trial-access.yaml, drain-hook.yaml]
       checks: [workers]
   upgrade:
     - id: pool
       class: platform-upgrade
       undo: restore
-      renders: [workerpool.yaml]
+      renders: [workerpool.yaml, drain-hook.yaml]
       checks: [workers]
   remove:
     - id: pool
@@ -58,3 +70,12 @@ checks:
   - id: workers
     check:
       ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: "{{ component.name }}" }
+  # The platform check of the hook, which no step names: it looks at the
+  # Deployment at every pass, and asks nothing when `preStopSeconds` is empty.
+  - id: drain-hook
+    check:
+      preStopSleep:
+        namespace: "{{ params.namespace }}"
+        deployment: "{{ component.name }}"
+        container: worker
+        seconds: "{{ params.preStopSeconds }}"

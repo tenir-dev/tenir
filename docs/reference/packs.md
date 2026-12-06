@@ -21,7 +21,7 @@ Packs ship inside the Tenir release: the `tenir` binary carries them, and one re
 | Pack | Pins | Installs |
 | --- | --- | --- |
 | `agent-substrate` | release `v1.0.1` | [Agent Substrate](https://github.com/agent-substrate/substrate), through upstream's installer run as a Kubernetes Job. The installer runs as cluster-admin, and only this pack's Jobs run under that account. |
-| `worker-pool` | release `v1.0.1` | A pool of gVisor sandbox workers, sized by the planner from the accepted workloads. |
+| `worker-pool` | release `v1.0.1` | A pool of gVisor sandbox workers, sized by the planner from the accepted workloads, tasks and agents. |
 | `ax` | commit `28c414720e32` | [AX](https://github.com/google/ax)'s server and its PostgreSQL. Its images are built by Tenir's pipeline at the pinned commit. |
 | `argo-cd` | release `v3.6.1` | Argo CD, for a cluster that has no GitOps engine. Upstream's manifest as it is, with its images pinned. |
 | `tenir` | release `v0.8.1`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
@@ -414,6 +414,7 @@ checks:
 | `http: { namespace, service, port, path }` | A service answers 200 on a path. |
 | `jobComplete: { namespace, name }` | A Job has completed. It is unknown, and the keeper waits, while the Job's tries have time left: its `activeDeadlineSeconds` and two minutes for Kubernetes to end it, or 30 minutes from its start when it has no limit. It fails once Kubernetes says that the Job failed, or when that time is up, and says how many tries failed and what the last one said. |
 | `poolsRolled: { to }` | Every worker pool that [`rollsWith`](#rollswith) marks for the pack in `to`, such as `agent-substrate v1.0.1`, runs its new workers. Its template and its Deployment's name `to`, the Deployment has the pool's image and size, and Kubernetes has seen that template. All its workers are updated, ready and available, and no old one is left or still ending. It is unknown, and the keeper waits, for 2 hours from the last change of the pool or its Deployment. It fails after that, or once Kubernetes says that the roll passed its progress deadline. |
+| `preStopSleep: { namespace, deployment, container, seconds }` | A container of a Deployment holds SIGTERM back with a native `preStop` sleep of at least `seconds`. An empty `seconds` asks for no hook: the platform row leaves the check out. |
 | `canaryTask` | A canary task runs a command in a sandbox, through AX. |
 
 A check's text fields are filled in as templates are, so `namespace: "{{ params.namespace }}"` follows the parameter.
@@ -659,6 +660,7 @@ Every parameter of the shipped packs, with what fills it:
 | `worker-pool` | `namespace` | | `tenir-workers` | `platform-upgrade`, `restore` | |
 | | `size` | `workloads.atOnce` | | `allocation`, `revert` | one worker for each run that may exist at once, trials included, plus one |
 | | `workerCpu`, `workerMemory` | `workloads.largestLimit` | | `allocation`, `revert` | the largest run's allocation, plus room for the sandbox |
+| | `preStopSeconds` | `workloads.agents` | empty | `platform-patch`, `revert` | `30` once the record has an accepted agent. A Job applies a native `preStop` sleep of this many seconds to the `worker` container of atecontroller's Deployment, server-side as the field manager `tenir`, because the WorkerPool has no field for it. The workers then hold SIGTERM back while the session drivers suspend their sessions, and every worker takes this long longer to end. Empty, the pack renders no hook |
 | `ax` | `namespace` | | `ax-system` | `platform-upgrade`, `restore` | |
 | | `storageClass` | `cluster.defaultStorageClass` | empty | `platform-upgrade`, `restore` | the cluster's default StorageClass, when it has one |
 | | `databaseSize` | | `10Gi` | `platform-upgrade`, `restore` | |

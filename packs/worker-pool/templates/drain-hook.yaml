@@ -1,0 +1,109 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- A worker holds SIGTERM back for a few seconds when its pod ends, so that
+    the team's session drivers can suspend its sessions first: a plain image's
+    process dies of the signal Agent Substrate forwards, and the suspend that
+    follows then fails (cluster checks C6 and C6b). The WorkerPool has no
+    field for the hook, so a Job applies it to atecontroller's Deployment of
+    the pool, which Argo CD does not own, server-side under Tenir's own field
+    manager. atecontroller applies its own fields and leaves this one. Without
+    agents the parameter is empty and nothing is rendered. -#}
+{%- if params.preStopSeconds %}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tenir-workers-hook
+  namespace: {{ params.namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tenir-workers-hook
+  namespace: {{ params.namespace }}
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [{{ component.name }}]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tenir-workers-hook
+  namespace: {{ params.namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tenir-workers-hook
+subjects:
+  - kind: ServiceAccount
+    name: tenir-workers-hook
+    namespace: {{ params.namespace }}
+---
+{%- set hook %}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ component.name }}
+  namespace: {{ params.namespace }}
+spec:
+  template:
+    spec:
+      containers:
+        - name: worker
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ params.preStopSeconds }}
+{% endset %}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tenir-workers-hook
+  namespace: {{ params.namespace }}
+data:
+  deployment.yaml: {{ hook | tojson }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tenir-workers-hook
+  namespace: {{ params.namespace }}
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      annotations:
+        tenir.dev/hook-sha256: {{ hook | sha256 }}
+    spec:
+      serviceAccountName: tenir-workers-hook
+      restartPolicy: Never
+      initContainers:
+        # atecontroller makes the Deployment once the pool exists.
+        - name: wait
+          image: {{ images.kubectl }}
+          args:
+            - wait
+            - --namespace={{ params.namespace }}
+            - --for=create
+            - --timeout=10m
+            - deployment/{{ component.name }}
+      containers:
+        - name: apply
+          image: {{ images.kubectl }}
+          args:
+            - apply
+            - --server-side
+            - --field-manager=tenir
+            - --force-conflicts
+            - --filename=/hook/deployment.yaml
+          volumeMounts:
+            - { name: hook, mountPath: /hook, readOnly: true }
+      volumes:
+        - name: hook
+          configMap:
+            name: tenir-workers-hook
+{%- endif %}
