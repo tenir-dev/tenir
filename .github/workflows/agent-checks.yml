@@ -1,0 +1,109 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: agent-checks
+
+# A spike, never merged: the cluster checks C1 to C12 of the agent spec on kind
+# in GitHub's runners. Each group of checks gets a cluster of its own, with
+# Agent Substrate installed the way Tenir's pack installs it. Its logs are
+# the artifacts checks-<group>. It runs on a push to spike/agent-checks, or
+# started by hand with the checks named.
+on:
+  push:
+    branches: [spike/agent-checks]
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "The checks to run, separated by spaces, such as c01 c11. Empty: spike/agent-checks/ONLY, or all."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: matrix
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          groups = json.load(open("spike/agent-checks/groups.json"))
+          only = os.environ.get("ONLY", "").split()
+          if not only and os.path.exists("spike/agent-checks/ONLY"):
+              only = open("spike/agent-checks/ONLY").read().split()
+          include = []
+          for group, checks in groups.items():
+              chosen = [c for c in checks if not only or c in only]
+              if chosen:
+                  include.append({"group": group, "only": " ".join(chosen)})
+          print("matrix=" + json.dumps({"include": include}))
+          PY
+          cat "$GITHUB_OUTPUT"
+
+  checks:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      GOTOOLCHAIN: auto
+      SPIKE_ONLY: ${{ matrix.only }}
+    steps:
+      - name: The runner
+        run: |
+          echo "kernel $(uname -r), $(nproc) CPUs"
+          free -h
+          df -h / /mnt
+          docker version --format 'docker {{.Server.Version}}'
+          if [[ -r /proc/pressure/memory ]]; then echo "PSI on"; cat /proc/pressure/memory; else echo "no PSI"; fi
+      - name: Room on the disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The commit
+        run: git log -1 --format='%H %s'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.group == 'a' && hashFiles('spike/agent-checks/c9-client/Cargo.toml') != ''
+        with:
+          workspaces: spike/agent-checks/c9-client
+      - name: The Rust client of C9
+        if: matrix.group == 'a' && hashFiles('spike/agent-checks/c9-client/Cargo.toml') != ''
+        working-directory: spike/agent-checks/c9-client
+        run: cargo build --release --locked 2>&1 | tail -n 40
+      - name: The door's stub
+        if: matrix.group == 'd' && hashFiles('spike/agent-checks/door/stub/go.mod') != ''
+        working-directory: spike/agent-checks/door/stub
+        run: CGO_ENABLED=0 go build -o stub . 2>&1 | tail -n 40
+      - name: The platform
+        run: spike/agent-checks/platform/install.sh "${{ matrix.group }}"
+      - name: The checks
+        run: spike/agent-checks/run-group.sh "${{ matrix.group }}"
+      - name: What the components logged
+        if: always()
+        run: spike/agent-checks/platform/collect.sh
+      - name: The runner at the end
+        if: always()
+        run: |
+          df -h / || true
+          free -h || true
+          docker ps -a || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: checks-${{ matrix.group }}
+          path: spike/agent-checks/out
+          retention-days: 30
+          if-no-files-found: warn

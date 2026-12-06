@@ -1,0 +1,10 @@
+#!/bin/sh
+# viarouter <atespace/actor> <path> [curl args...]: one request through the
+# router, with this pod's certificate. Prints the body, then a line
+# "<status> <total seconds> <seconds to the first byte>".
+actor=$1; path=$2; shift 2
+exec curl -sS --max-time "${MAXTIME:-60}" \
+  --cacert /var/run/ate/ca.crt --cert /var/run/ate/credential-bundle.pem --key /var/run/ate/credential-bundle.pem \
+  -H "ate-target-actor: ${actor}" \
+  -w '\n%{http_code} %{time_total} %{time_starttransfer}\n' \
+  "https://atenet-router.ate-system.svc:443${path}" "$@"

@@ -1,0 +1,60 @@
+# The spike's namespace, accounts and toolbox pod. The toolbox holds a pod
+# certificate for the router, the API's trust bundle and a service account
+# token for the API.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: spike
+  labels:
+    ate.dev/api-access: "true"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: toolbox, namespace: spike }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: driver-a, namespace: spike }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: driver-b, namespace: spike }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: viewer, namespace: spike }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: toolbox
+  namespace: spike
+  labels: { app: toolbox }
+spec:
+  serviceAccountName: toolbox
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: tb
+      image: "@TOOLBOX@"
+      imagePullPolicy: IfNotPresent
+      command: [sleep, infinity]
+      volumeMounts:
+        - { name: ate, mountPath: /var/run/ate, readOnly: true }
+  volumes:
+    - name: ate
+      projected:
+        sources:
+          - clusterTrustBundle:
+              signerName: servicedns.podcert.ate.dev/identity
+              labelSelector:
+                matchLabels:
+                  podcert.ate.dev/canarying: live
+              path: ca.crt
+          - serviceAccountToken:
+              audience: api.ate-system.svc
+              expirationSeconds: 7200
+              path: token
+          - podCertificate:
+              signerName: podidentity.podcert.ate.dev/identity
+              keyType: ECDSAP256
+              credentialBundlePath: credential-bundle.pem

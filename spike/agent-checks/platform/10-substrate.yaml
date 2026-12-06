@@ -1,0 +1,96 @@
+# Agent Substrate v1.0.1 as Tenir's agent-substrate pack renders it for a kind
+# cluster with an S3 store (packs/agent-substrate/templates/install.yaml and
+# installer-access.yaml, parameters as fixtures/records/build/charter/lab.yaml
+# gives them). Only the router's allowed identities differ: they name this
+# spike's pods. No Argo CD annotations.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tenir-install
+  labels:
+    app.kubernetes.io/managed-by: tenir
+    ate.dev/api-access: "true"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-substrate-installer
+  namespace: tenir-install
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: tenir-agent-substrate-installer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: agent-substrate-installer
+    namespace: tenir-install
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-substrate-settings
+  namespace: tenir-install
+data:
+  substrate-install.yaml: |
+    apiVersion: install.ate.dev/v1alpha1
+    kind: SubstrateInstall
+    namespace: ate-system
+    images:
+      repo: ghcr.io/agent-substrate/substrate
+      tag: v1.0.1
+    sandboxClasses: gvisor
+    atenet:
+      egress:
+        credentialProvider: '{"name":"k8s.io"}'
+    ateapi:
+      authz:
+        bootstrapOwners: system:serviceaccount:tenir-install:agent-substrate-installer
+    ingressAllowedSPIFFEIDs: @ROUTER_IDS@
+    storage:
+      bucketName: tenir-suite-snapshots
+      snapshotLocation: s3://tenir-suite-snapshots/
+    rolloutTimeout: 5m
+  snapshot-store.yaml: |
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: ate-snapshot-store
+      namespace: ate-system
+      labels:
+        app.kubernetes.io/managed-by: tenir
+    data:
+      ATE_STORAGE_BACKEND: s3
+      AWS_ENDPOINT_URL: "http://tenir-any-s3:9000"
+      AWS_REGION: "us-east-1"
+      AWS_S3_USE_PATH_STYLE: "true"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: agent-substrate-install
+  namespace: tenir-install
+spec:
+  # As the pack's tryAgain: three tries in all, inside 25 minutes.
+  backoffLimit: 2
+  activeDeadlineSeconds: 1500
+  podReplacementPolicy: Failed
+  template:
+    spec:
+      serviceAccountName: agent-substrate-installer
+      restartPolicy: Never
+      containers:
+        - name: ate-setup
+          image: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:56ebbd04f49c81be48e098f723b6acf657e8ce5711acc6095aaa79f5ef25fe96
+          args: [--no-dev-env, deploy, ate-system, --config, /settings/substrate-install.yaml]
+          terminationMessagePolicy: FallbackToLogsOnError
+          volumeMounts:
+            - { name: settings, mountPath: /settings, readOnly: true }
+      volumes:
+        - name: settings
+          configMap:
+            name: agent-substrate-settings

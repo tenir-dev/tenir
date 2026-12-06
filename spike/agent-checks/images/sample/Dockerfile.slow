@@ -1,0 +1,4 @@
+# The same agent, which sleeps 12 seconds before it listens.
+ARG BASE
+FROM ${BASE}
+ENV START_DELAY=12

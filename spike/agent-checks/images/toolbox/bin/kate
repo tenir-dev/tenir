@@ -1,0 +1,3 @@
+#!/bin/sh
+# kubectl ate against the API, with this pod's service account token.
+exec kubectl-ate --endpoint=api.ate-system.svc:443 --token-file="${ATE_TOKEN_FILE:-/var/run/ate/token}" "$@"

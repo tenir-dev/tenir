@@ -1,0 +1,49 @@
+# The global access policy, as packs/agent-substrate/templates/access-policy.yaml
+# renders it, with this spike's toolbox account as a second global owner.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-substrate-access-policy
+  namespace: tenir-install
+data:
+  global.yaml: |
+    metadata:
+      name: default
+    bindings:
+    - role: owner
+      members:
+      - user:system:serviceaccount:ax-system:ax-server
+      - user:system:serviceaccount:spike:toolbox
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: agent-substrate-access-policy
+  namespace: tenir-install
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      serviceAccountName: agent-substrate-installer
+      restartPolicy: Never
+      containers:
+        - name: access-policy
+          image: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:56ebbd04f49c81be48e098f723b6acf657e8ce5711acc6095aaa79f5ef25fe96
+          command: [tenir-access-policy, /policy/global.yaml, --global]
+          env:
+            - name: ATE_API_ENDPOINT
+              value: api.ate-system.svc:443
+          volumeMounts:
+            - { name: policy, mountPath: /policy, readOnly: true }
+            - { name: ateapi-token, mountPath: /var/run/secrets/ateapi, readOnly: true }
+      volumes:
+        - name: policy
+          configMap:
+            name: agent-substrate-access-policy
+        - name: ateapi-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: api.ate-system.svc
+                  expirationSeconds: 3600
+                  path: token
