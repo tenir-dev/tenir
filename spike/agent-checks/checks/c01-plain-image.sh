@@ -16,9 +16,12 @@ step "C1: the first request resumes the new actor through the router (a first st
 state0=$(actor_state "${AS}" a1)
 log "state before: ${state0}"
 out=$(via "${AS}/a1" /healthz)
-log "answer: ${out}"
+log "the first request alone: ${out}"
 first=$(tail -n 1 <<<"${out}")
-result "C1 first start through the router: status/total/first-byte = ${first}"
+result "C1 first request through the router: status/total/first-byte = ${first}"
+r=$(until_200 "${AS}/a1" /healthz)
+log "until 200 (ms, requests, last): ${r}"
+result "C1 first start, time from the first request to a 200: ${r}"
 run kate get actor a1 -a "${AS}"
 log "the sandbox's own view"
 run via "${AS}/a1" /whoami
@@ -34,17 +37,17 @@ for i in 1 2 3 4 5; do
   t1=$(now_ms)
   state=$(actor_state "${AS}" a1)
   out=$(via "${AS}/a1" /healthz)
-  t2=$(now_ms)
   line=$(tail -n 1 <<<"${out}")
+  r=$(until_200 "${AS}/a1" /healthz)
+  t2=$(now_ms)
   note=$(via "${AS}/a1" "/note?name=hello" | head -n 1)
   who=$(via "${AS}/a1" /whoami | head -n 1)
   log "resume ${i}: suspend ${t0}..${t1} ($(secs "${t0}" "${t1}")s, state ${state}); request ${line}; note=[${note}] whoami=${who}"
-  resumes+=("$(awk '{print $2}' <<<"${line}")")
-  result "C1 resume ${i}: suspend(sync) $(secs "${t0}" "${t1}")s, state after ${state}, request ${line}, note=[${note}]"
+  resumes+=("$(awk '{print $1}' <<<"${r}")")
+  result "C1 resume ${i}: suspend(sync) $(secs "${t0}" "${t1}")s, state after ${state}; first request ${line}; time to 200 (ms, requests, last) ${r}; note=[${note}]"
 done
-log "resume times: ${resumes[*]}"
-sorted=$(printf '%s\n' "${resumes[@]}" | sort -n)
-result "C1 resume seconds, sorted: $(tr '\n' ' ' <<<"${sorted}")"
+log "resume times to 200, ms: ${resumes[*]}"
+result "C1 resume to 200, ms, sorted: $(printf '%s\n' "${resumes[@]}" | sort -n | tr '\n' ' ')"
 
 step "C1: an image that sleeps 12 s before it listens"
 template_yaml "${AS}" slow-v1 "${SAMPLE_SLOW}" yes | run kate_in create actor-template -f -
@@ -82,10 +85,21 @@ template_yaml "${AS}" httpd-ctl "${SAMPLE}" yes \
   | jq '.containers[0].command = ["/bin/sh", "-c", "mkdir -p /www && echo ok > /www/healthz && exec busybox httpd -f -p 80 -h /www"]' \
   | run kate_in create actor-template -f -
 run kate create actor h1 --template=httpd-ctl -a "${AS}"
-out=$(MAXTIME=60 via "${AS}/h1" /healthz); result "C1 control httpd, first start: $(tail -n 1 <<<"${out}")"
+result "C1 control httpd, first start, time to 200 (ms, requests, last): $(until_200 "${AS}/h1" /healthz)"
 for i in 1 2 3; do
   kate suspend actor h1 -a "${AS}" --mode=sync >/dev/null 2>&1
-  out=$(MAXTIME=60 via "${AS}/h1" /healthz); result "C1 control httpd, resume ${i}: $(tail -n 1 <<<"${out}")"
+  result "C1 control httpd, resume ${i}, time to 200: $(until_200 "${AS}/h1" /healthz)"
+done
+
+step "C1: resume time against the session's CPU limit (the sample, 250 m to 2 CPUs)"
+for cpu in 250 500 1000 2000; do
+  template_yaml "${AS}" "cpu-${cpu}" "${SAMPLE}" yes "${cpu}" 536870912 | run kate_in create actor-template -f -
+  run kate create actor "cpu${cpu}" --template="cpu-${cpu}" -a "${AS}"
+  result "C1 ${cpu} m: first start, time to 200: $(until_200 "${AS}/cpu${cpu}" /healthz)"
+  for i in 1 2; do
+    kate suspend actor "cpu${cpu}" -a "${AS}" --mode=sync >/dev/null 2>&1
+    result "C1 ${cpu} m: resume ${i}, time to 200: $(until_200 "${AS}/cpu${cpu}" /healthz)"
+  done
 done
 
 step "C1: an agent that keeps no files: a template with the trust bundle volume only, at VOLUMES and at ROOTFS fidelity, and the same with an empty durable directory"
@@ -97,10 +111,10 @@ for variant in volumes-only rootfs-only volumes-empty-dir; do
   esac
   printf '%s' "${tpl}" | run kate_in create actor-template -f -
   run kate create actor "nk-${variant}" --template="nk-${variant}" -a "${AS}"
-  out=$(via "${AS}/nk-${variant}" /healthz | tail -n 1)
+  out=$(until_200 "${AS}/nk-${variant}" /healthz)
   sus=$(kate suspend actor "nk-${variant}" -a "${AS}" --mode=sync 2>&1 | tr '\n' ' ' | cut -c1-300)
   state=$(actor_state "${AS}" "nk-${variant}")
-  out2=$(via "${AS}/nk-${variant}" /healthz | tail -n 1)
-  result "C1 ${variant}: first start ${out}; sync suspend: [${sus}]; state ${state}; request after: ${out2}"
+  out2=$(until_200 "${AS}/nk-${variant}" /healthz)
+  result "C1 ${variant}: first start (ms, requests, last) ${out}; sync suspend: [${sus}]; state ${state}; after: ${out2}"
 done
 snapshot_cluster c01

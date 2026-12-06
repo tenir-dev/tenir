@@ -1,0 +1,14 @@
+#!/bin/sh
+# until200 <atespace/actor> [path]: requests through the router until one is
+# answered 200 (a resume that outlasts the router's wait is answered 503 "still
+# resuming" and goes on). Prints "<ms until 200> <requests> <last status line>".
+actor=$1; path=${2:-/healthz}
+s=$(date +%s%3N); n=0; line=""
+while [ "$n" -lt "${MAXTRIES:-10}" ]; do
+  n=$((n + 1))
+  line=$(MAXTIME=30 viarouter "$actor" "$path" 2>&1 | tail -n 1)
+  code=${line%% *}
+  [ "$code" = 200 ] && break
+  sleep 0.2
+done
+echo "$(( $(date +%s%3N) - s )) $n $line"

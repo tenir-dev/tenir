@@ -25,15 +25,17 @@ run kate get workers
 # A session with a saved file and a later one.
 prepare() { # <actor> <template>
   kate create actor "$1" --template="$2" -a "${AS}" >/dev/null 2>&1
-  via "${AS}/$1" /healthz | tail -n 1 | tee -a "${CHECK_LOG}"
+  until_200 "${AS}/$1" /healthz | tee -a "${CHECK_LOG}"
   via "${AS}/$1" "/note?name=saved" -X PUT --data 'saved' >/dev/null
   via "${AS}/$1" "/fill?mb=20&name=blob" -X POST | head -n 1 | tee -a "${CHECK_LOG}"
   kate suspend actor "$1" -a "${AS}" --mode=sync >/dev/null 2>&1
-  via "${AS}/$1" /whoami | head -n 1 | tee -a "${CHECK_LOG}"
+  until_200 "${AS}/$1" /healthz | tee -a "${CHECK_LOG}"
   via "${AS}/$1" "/note?name=unsaved" -X PUT --data 'unsaved' >/dev/null
 }
 verify() { # <actor>
-  local actor=$1 out
+  local actor=$1 out r
+  r=$(until_200 "${AS}/${actor}" /healthz)
+  result "C6 ${actor}: after the worker's end, time to 200 (ms, requests, last): ${r}"
   out=$(MAXTIME=60 via "${AS}/${actor}" /whoami | tr '\n' ' ')
   log "${actor} after: ${out} worker=$(worker_of "${actor}")"
   log "  saved=[$(via "${AS}/${actor}" "/note?name=saved" | head -n 1)] unsaved=[$(via "${AS}/${actor}" "/note?name=unsaved" | head -n 1)] file=$(via "${AS}/${actor}" "/sum?name=blob" | head -n 1)"

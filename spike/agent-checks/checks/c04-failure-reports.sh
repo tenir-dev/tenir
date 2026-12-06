@@ -32,10 +32,10 @@ run_case() {
   local actor=$1 how=$2 tmpl=$3 t0 st
   step "C4 case: ${how}"
   run kate create actor "${actor}" --template="${tmpl}" -a "${AS}"
-  via "${AS}/${actor}" /healthz | tail -n 1 | tee -a "${CHECK_LOG}"
+  until_200 "${AS}/${actor}" /healthz | tee -a "${CHECK_LOG}"
   via "${AS}/${actor}" "/note?name=saved" -X PUT --data 'saved before the last suspend' >/dev/null
   run kate suspend actor "${actor}" -a "${AS}" --mode=sync
-  via "${AS}/${actor}" /whoami | head -n 1 | tee -a "${CHECK_LOG}"
+  until_200 "${AS}/${actor}" /healthz | tee -a "${CHECK_LOG}"
   via "${AS}/${actor}" "/note?name=unsaved" -X PUT --data 'written after the last durable snapshot' >/dev/null
   log "worker before: $(worker_of "${actor}")"
   kate get actor "${actor}" -a "${AS}" -o yaml >"${OUT}/c04-${actor}-before.yaml" 2>&1
@@ -61,8 +61,8 @@ run_case() {
   t0=$(now_ms)
   run kate revert actor "${actor}" -a "${AS}"
   result "C4 ${how}: revert took $(secs "${t0}" "$(now_ms)")s, state now $(actor_state "${AS}" "${actor}")"
-  out=$(MAXTIME=60 via "${AS}/${actor}" /healthz | tr '\n' ' ')
-  result "C4 ${how}: request after revert: ${out}"
+  out=$(until_200 "${AS}/${actor}" /healthz)
+  result "C4 ${how}: after revert, time to 200 (ms, requests, last): ${out}"
   saved=$(via "${AS}/${actor}" "/note?name=saved" | head -n 1)
   unsaved=$(via "${AS}/${actor}" "/note?name=unsaved" | head -n 1)
   result "C4 ${how}: after revert saved=[${saved}] unsaved=[${unsaved}]"

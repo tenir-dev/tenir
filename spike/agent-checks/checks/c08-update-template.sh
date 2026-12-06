@@ -17,7 +17,7 @@ template_yaml "${AS}" nokeep "${SAMPLE}" no 250 268435456 "${env2}" | run kate_i
 template_yaml "${AS}" v5 "${SAMPLE}" yes 250 268435456 "${env2}" | jq '.metadata.name="v5" | (.containers[0].volumeMounts[] | select(.name=="keep-0") | .mountPath) = "/data2"' | run kate_in create actor-template -f -
 
 run kate create actor m1 --template=v1 -a "${AS}"
-out=$(via "${AS}/m1" /whoami | head -n 1); log "v1 first start: ${out}"
+until_200 "${AS}/m1" /healthz >/dev/null; out=$(via "${AS}/m1" /whoami | head -n 1); log "v1 first start: ${out}"
 run via "${AS}/m1" "/note?name=kept" -X PUT --data 'written under v1'
 fill=$(via "${AS}/m1" "/fill?mb=20&name=blob" -X POST | head -n 1); sha=$(jq -r .sha256 <<<"${fill}"); log "fill: ${fill}"
 
@@ -29,7 +29,7 @@ step "C8: suspend, point at v2 (same volumes, other env), resume"
 run kate suspend actor m1 -a "${AS}" --mode=sync
 run kate update actor m1 --template=v2 -a "${AS}"
 run kate get actor m1 -a "${AS}"
-out=$(via "${AS}/m1" /whoami); log "v2: ${out}"
+r=$(until_200 "${AS}/m1" /healthz); log "v2 resume: ${r}"; out=$(via "${AS}/m1" /whoami); log "v2: ${out}"
 result "C8 after pointing at v2: whoami=$(head -n 1 <<<"${out}")"
 note=$(via "${AS}/m1" "/note?name=kept" | head -n 1)
 sum=$(via "${AS}/m1" "/sum?name=blob" | head -n 1)
@@ -39,7 +39,7 @@ step "C8: a new image (v3, other digest) and new limits (v4)"
 for v in v3 v4; do
   run kate suspend actor m1 -a "${AS}" --mode=sync
   run kate update actor m1 --template="${v}" -a "${AS}"
-  out=$(MAXTIME=90 via "${AS}/m1" /whoami); log "${v}: ${out}"
+  r=$(until_200 "${AS}/m1" /healthz); log "${v} resume: ${r}"; out=$(via "${AS}/m1" /whoami); log "${v}: ${out}"
   note=$(via "${AS}/m1" "/note?name=kept" | head -n 1)
   sum=$(via "${AS}/m1" "/sum?name=blob" | head -n 1)
   result "C8 ${v}: whoami=$(head -n 1 <<<"${out}") note=[${note}] file=${sum}"
@@ -55,7 +55,7 @@ run kate get actor m1 -a "${AS}" -o yaml
 
 step "C8: a revert (to the last durable snapshot), then back to v1"
 run kate update actor m1 --template=v1 -a "${AS}"
-out=$(via "${AS}/m1" /whoami); result "C8 back on v1: $(head -n 1 <<<"${out}")"
+until_200 "${AS}/m1" /healthz >/dev/null; out=$(via "${AS}/m1" /whoami); result "C8 back on v1: $(head -n 1 <<<"${out}")"
 note=$(via "${AS}/m1" "/note?name=kept" | head -n 1)
 result "C8 back on v1 the note reads [${note}]"
 snapshot_cluster c08

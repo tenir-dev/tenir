@@ -48,6 +48,9 @@ ms_in_pod() { tb sh -c "s=\$(date +%s%3N); $1 >/tmp/last.out 2>&1; rc=\$?; e=\$(
 # The last line of its output is "<status> <total seconds> <first byte seconds>".
 via() { tb viarouter "$@"; }
 
+# until_200 <atespace/actor> [path]: "<ms until 200> <requests> <last status line>", in the toolbox.
+until_200() { tb until200 "$@"; }
+
 # The seconds between two millisecond stamps, to the millisecond.
 secs() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.3f", (b - a) / 1000 }'; }
 
