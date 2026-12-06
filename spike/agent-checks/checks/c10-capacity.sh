@@ -3,9 +3,6 @@
 # hold a request for 5 seconds and then answer 503?
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 AS=c10
-step "C10: room for a third worker on the runner: the default pool goes down to one"
-kubectl -n tenir-workers patch workerpool tenir-workers --type merge -p '{"spec":{"replicas":1}}' 2>&1 | tee -a "${CHECK_LOG}"
-sleep 15
 step "C10: a pool of its own: one worker of 1 CPU and 1 GiB, labelled workload=cap"
 kubectl apply -f - <<'YAML' 2>&1 | tee -a "${CHECK_LOG}"
 apiVersion: ate.dev/v1
@@ -21,7 +18,7 @@ spec:
       configRef: { name: gvisor-default }
   template:
     resources:
-      requests: { cpu: "1", memory: 1Gi }
+      requests: { cpu: 100m, memory: 256Mi }
       limits: { cpu: "1", memory: 1Gi }
   workerImage: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.1@sha256:fd0c6a46d6c69d485856171e632906e774594bea9d00011a4d7038be3e084a2a
 YAML

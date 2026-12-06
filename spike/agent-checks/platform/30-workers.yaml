@@ -1,5 +1,9 @@
-# The worker pool as packs/worker-pool renders it: two workers of 1 CPU and
-# 2 GiB each, the suite's size.
+# The worker pool as packs/worker-pool renders it, but sized for a runner of
+# 4 CPUs: Agent Substrate asks for 1810m, kind's own pods for about 1000m, so
+# two workers that each request 1 CPU (what the pack renders for the suite's
+# charter) do not fit (run 2, "Insufficient cpu"). A worker's capacity for
+# actors is its limits, its scheduling is its requests: the limits here are
+# 2 CPUs and 3 GiB, the requests small.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -20,6 +24,6 @@ spec:
         name: gvisor-default
   template:
     resources:
-      requests: { cpu: "1", memory: 2Gi }
-      limits: { cpu: "1", memory: 2Gi }
+      requests: { cpu: 100m, memory: 512Mi }
+      limits: { cpu: "2", memory: 3Gi }
   workerImage: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.0.1@sha256:fd0c6a46d6c69d485856171e632906e774594bea9d00011a4d7038be3e084a2a
