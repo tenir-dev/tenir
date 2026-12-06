@@ -2,8 +2,10 @@
 # The sample agent of the cluster checks (docs/aegis/specs, section 15): an
 # HTTP server on port 80 with /healthz that keeps files under /data. With
 # START_DELAY=12 it sleeps 12 seconds before it listens.
+import hashlib
 import json
 import os
+import signal
 import ssl
 import sys
 import threading
@@ -25,7 +27,15 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-log("sample agent starting, pid", os.getpid(), "delay", DELAY)
+# What the process does on SIGTERM, which a worker forwards to it when its pod
+# goes away: nothing is installed (a plain image), or it logs and goes on, or
+# it exits.
+TERM_MODE = os.environ.get("TERM_MODE", "default")
+if TERM_MODE == "log":
+    signal.signal(signal.SIGTERM, lambda *_: log("SIGTERM received; going on"))
+elif TERM_MODE == "exit":
+    signal.signal(signal.SIGTERM, lambda *_: (log("SIGTERM received; exiting"), os._exit(0)))
+log("sample agent starting, pid", os.getpid(), "delay", DELAY, "on SIGTERM:", TERM_MODE)
 time.sleep(DELAY)
 os.makedirs(DATA, exist_ok=True)
 with open(os.path.join(DATA, "boots.log"), "a") as f:
@@ -72,7 +82,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, "ok", "text/plain")
         if p == "/whoami":
             return self.reply(200, {"pid": os.getpid(), "uptime": round(time.time() - STARTED, 3),
-                                    "hits": HITS, "boots": len(boots())})
+                                    "hits": HITS, "boots": len(boots()),
+                                    "version": os.environ.get("VERSION", ""), "hostname": os.uname().nodename})
         if p == "/headers":
             return self.reply(200, {k: v for k, v in self.headers.items()})
         if p == "/note":
@@ -97,12 +108,27 @@ class Handler(BaseHTTPRequestHandler):
             mb = int(q.get("mb", "1"))
             name = q.get("name", "blob")
             t0 = time.time()
+            h = hashlib.sha256()
             with open(os.path.join(DATA, name), "wb") as f:
                 for _ in range(mb):
-                    f.write(os.urandom(1024 * 1024))
+                    block = os.urandom(1024 * 1024)
+                    h.update(block)
+                    f.write(block)
                 f.flush()
                 os.fsync(f.fileno())
-            return self.reply(200, {"mb": mb, "seconds": round(time.time() - t0, 3)})
+            return self.reply(200, {"mb": mb, "seconds": round(time.time() - t0, 3), "sha256": h.hexdigest()})
+        if p == "/sum":
+            path = os.path.join(DATA, q.get("name", "blob"))
+            if not os.path.exists(path):
+                return self.reply(404, {"error": "no such file"})
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                while True:
+                    block = f.read(1024 * 1024)
+                    if not block:
+                        break
+                    h.update(block)
+            return self.reply(200, {"bytes": os.path.getsize(path), "sha256": h.hexdigest()})
         if p == "/sleep":
             time.sleep(float(q.get("s", "1")))
             return self.reply(200, {"slept": q.get("s", "1")})

@@ -56,6 +56,7 @@ wait_for() {
   local limit=$1 what=$2 start now
   shift 2
   start=$(date +%s)
+  now=${start}
   while ! "$@" >/dev/null 2>&1; do
     now=$(date +%s)
     if ((now - start >= limit)); then

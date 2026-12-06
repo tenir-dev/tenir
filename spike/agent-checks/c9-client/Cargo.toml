@@ -1,0 +1,19 @@
+[package]
+name = "c9-client"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Not part of Tenir's workspace.
+[workspace]
+
+[dependencies]
+prost = "0.14.6"
+prost-types = "0.14.6"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+tonic = { version = "0.14.9", default-features = false, features = ["channel", "codegen", "tls-ring"] }
+tonic-prost = "0.14.9"
+
+[build-dependencies]
+protox = "0.10.0"
+tonic-prost-build = "0.14.9"

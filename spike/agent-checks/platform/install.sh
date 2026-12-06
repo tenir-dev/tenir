@@ -71,6 +71,8 @@ step "the toolbox"
 sed "s|@TOOLBOX@|${TOOLBOX}|" "${here}/40-toolbox.yaml" | kubectl apply -f - 2>&1 | tee -a "${CHECK_LOG}"
 kubectl -n spike wait --for=condition=Ready pod/toolbox --timeout=5m 2>&1 | tee -a "${CHECK_LOG}"
 [[ ${PIPESTATUS[0]} == 0 ]] || { kubectl -n spike describe pod toolbox 2>&1 | tee -a "${CHECK_LOG}"; fail "toolbox"; }
+sed "s|@TOOLBOX@|${TOOLBOX}|" "${here}/50-echo.yaml" | kubectl apply -f - 2>&1 | tee -a "${CHECK_LOG}"
+kubectl -n spike wait --for=condition=Ready pod/echo --timeout=5m 2>&1 | tee -a "${CHECK_LOG}"
 run tb ls -l /var/run/ate/
 run kate --version
 run kate get atespaces || fail "kate cannot read the API"

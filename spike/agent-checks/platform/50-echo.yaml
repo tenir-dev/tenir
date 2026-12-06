@@ -1,0 +1,42 @@
+# An HTTPS echo server in the cluster with a servicedns certificate: what
+# the egress gateway's credential injection and actor tokens are shown to.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: echo, namespace: spike }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: echo
+  namespace: spike
+  labels: { app: echo }
+spec:
+  serviceAccountName: echo
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: echo
+      image: "@TOOLBOX@"
+      imagePullPolicy: IfNotPresent
+      command: [python3, -u, /opt/spike/echo_https.py]
+      ports: [{ containerPort: 8443, name: https }]
+      readinessProbe:
+        tcpSocket: { port: 8443 }
+        periodSeconds: 2
+      volumeMounts:
+        - { name: servicedns, mountPath: /run/servicedns.podcert.ate.dev, readOnly: true }
+  volumes:
+    - name: servicedns
+      projected:
+        sources:
+          - podCertificate:
+              signerName: servicedns.podcert.ate.dev/identity
+              keyType: ECDSAP256
+              credentialBundlePath: credential-bundle.pem
+---
+apiVersion: v1
+kind: Service
+metadata: { name: echo, namespace: spike }
+spec:
+  selector: { app: echo }
+  ports:
+    - { name: https, port: 443, targetPort: 8443 }
