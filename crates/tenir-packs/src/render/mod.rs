@@ -4,7 +4,9 @@
 //! The renderer: one pure function from the record's sources and the packs to
 //! the generated tree. The same record and packs give the same bytes.
 
+pub mod agent;
 pub mod argo;
+pub mod door;
 mod patch;
 mod rebuild;
 mod system;
@@ -204,6 +206,7 @@ pub fn render_with(
         webhooks,
         slack: charter.is_some_and(|c| c.slack.is_some()),
         console: charter.and_then(|c| c.console.clone()),
+        door: door::config_of(record, platform, packs),
     };
     let kept = |path: &RecordPath| committed.files.get(&path.to_string()).cloned();
     let waiting = waiting::waiting(record, committed, cluster, packs)?;
