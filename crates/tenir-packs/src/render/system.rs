@@ -49,6 +49,8 @@ pub(super) struct Charted {
     pub slack: bool,
     /// The charter's console entry, so that the console and its agent run.
     pub console: Option<tenir_record::charter::Console>,
+    /// The door's files and callers, from the accepted agents.
+    pub door: super::door::Config,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,15 +601,26 @@ fn rolled_for(platform: &Platform, packs: &Index, other: &str) -> Option<String>
 }
 
 /// Puts the release on a pod template's annotations, so that a new one
-/// rolls the pods.
+/// rolls the pods. A WorkerPool's template holds its annotations itself, and
+/// a Deployment's pod template holds them in its metadata.
 fn mark_rolled(object: &mut Map<String, Value>, release: &str) {
+    let pool = kind_of(object) == Some("WorkerPool");
     let Some(Value::Object(spec)) = object.get_mut("spec") else {
         return;
     };
     let Some(Value::Object(template)) = spec.get_mut("template") else {
         return;
     };
-    if let Value::Object(annotations) = template.entry("annotations").or_insert_with(|| json!({})) {
+    let holder = if pool {
+        template
+    } else {
+        let Value::Object(metadata) = template.entry("metadata").or_insert_with(|| json!({}))
+        else {
+            return;
+        };
+        metadata
+    };
+    if let Value::Object(annotations) = holder.entry("annotations").or_insert_with(|| json!({})) {
         annotations.insert("tenir.dev/rolled-for".into(), json!(release));
     }
 }
@@ -829,6 +842,10 @@ fn context(
             "address": c.address.origin(),
             "actForPeople": c.act_for_people,
         })),
+        "door": {
+            "files": charted.door.files,
+            "callers": charted.door.callers,
+        },
     }))
 }
 

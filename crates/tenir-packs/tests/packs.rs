@@ -177,6 +177,215 @@ fn a_platform_with_agents_only_has_no_owner_binding_to_write() {
     );
 }
 
+/// The Deployment of the door in a tree.
+fn door_pods(tree: &Generated) -> Value {
+    objects(tree, "platform/lab/system/door/door.yaml")
+        .into_iter()
+        .find(|o| o["kind"] == "Deployment")
+        .expect("the door's Deployment")
+}
+
+#[test]
+fn the_door_runs_agent_substrate_s_envoy_and_rolls_with_it() {
+    let packs = Index::builtin().unwrap();
+    let door = packs.get("door").unwrap();
+    let substrate = packs.get("agent-substrate").unwrap();
+    assert_eq!(
+        door.images["envoy"], substrate.images["envoyDataplane"],
+        "the door adds no pin of its own: it runs the image Agent Substrate's router and egress gateway run"
+    );
+    assert_eq!(door.pin.version(), substrate.pin.version());
+    assert_eq!(door.rolls_with.as_deref(), Some("agent-substrate"));
+    let tree = rendered("door");
+    let deployment = door_pods(&tree);
+    assert_eq!(deployment["spec"]["replicas"], 2);
+    let pod = &deployment["spec"]["template"];
+    assert_eq!(
+        pod["metadata"]["annotations"]["tenir.dev/rolled-for"], "agent-substrate v1.0.1",
+        "a Deployment's pod template carries the release in its metadata"
+    );
+    assert!(
+        pod.get("annotations").is_none(),
+        "not beside the pod's spec, where a Deployment has no such field"
+    );
+    assert_eq!(pod["spec"]["serviceAccountName"], "door");
+    let container = &pod["spec"]["containers"][0];
+    assert_eq!(
+        container["image"].as_str().unwrap(),
+        substrate.images["envoyDataplane"].as_str()
+    );
+    assert_eq!(
+        container["command"],
+        serde_json::json!([
+            "/usr/local/bin/envoy",
+            "-c",
+            "/etc/door/bootstrap.yaml",
+            "--log-level",
+            "info"
+        ])
+    );
+    let signers: Vec<&str> = pod["spec"]["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|v| v["projected"]["sources"].as_array().into_iter().flatten())
+        .filter_map(|s| {
+            s["podCertificate"]["signerName"]
+                .as_str()
+                .or_else(|| s["clusterTrustBundle"]["signerName"].as_str())
+        })
+        .collect();
+    assert_eq!(
+        signers,
+        [
+            "servicedns.podcert.ate.dev/identity",
+            "podidentity.podcert.ate.dev/identity",
+            "servicedns.podcert.ate.dev/identity"
+        ],
+        "a serving certificate, an identity towards the router, and the trust bundle"
+    );
+    let service = objects(&tree, "platform/lab/system/door/door.yaml")
+        .into_iter()
+        .find(|o| o["kind"] == "Service")
+        .unwrap();
+    assert_eq!(service["metadata"]["name"], "agents");
+    assert_eq!(service["metadata"]["namespace"], "tenir-door");
+    assert_eq!(service["spec"]["ports"][0]["port"], 443);
+    assert_eq!(service["spec"]["ports"][0]["targetPort"], 8443);
+    let account = objects(&tree, "platform/lab/system/door/door.yaml")
+        .into_iter()
+        .find(|o| o["kind"] == "ServiceAccount")
+        .unwrap();
+    assert_eq!(account["metadata"]["name"], "door");
+}
+
+#[test]
+fn the_door_s_files_hold_a_route_for_each_agent() {
+    let tree = rendered("door");
+    let config = objects(&tree, "platform/lab/system/door/config.yaml");
+    assert_eq!(config[0]["metadata"]["name"], "door-config");
+    let data = config[0]["data"].as_object().unwrap();
+    assert_eq!(
+        data.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "bootstrap.yaml",
+            "cds.yaml",
+            "lds.yaml",
+            "rds.yaml",
+            "sds-client.yaml",
+            "sds-serving.yaml"
+        ]
+    );
+    let routes: Value = serde_saphyr::from_str(data["rds.yaml"].as_str().unwrap()).unwrap();
+    let list = routes["resources"][0]["virtual_hosts"][0]["routes"]
+        .as_array()
+        .unwrap();
+    let prefixes: Vec<&str> = list
+        .iter()
+        .map(|r| r["match"]["prefix"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        prefixes,
+        ["/claims/triage-helper/", "/growth/release-helper/", "/"]
+    );
+    assert_eq!(list[0]["route"]["timeout"], "30s");
+    assert_eq!(list[1]["route"]["timeout"], "120s");
+    // Who may reach the door: Agent Substrate's namespace, the teams' runs and
+    // the pods that agents name.
+    let policy = objects(&tree, "platform/lab/system/door/network-policy.yaml");
+    let namespaces: Vec<&str> = policy[0]["spec"]["ingress"][0]["from"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            f["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        namespaces,
+        [
+            "ate-system",
+            "helpdesk",
+            "tenir-runs-claims",
+            "tenir-runs-growth"
+        ]
+    );
+    assert_eq!(
+        policy[0]["spec"]["policyTypes"],
+        serde_json::json!(["Ingress"])
+    );
+}
+
+#[test]
+fn a_door_with_no_agent_admits_nobody_and_answers_404_to_every_path() {
+    let tree = rendered("door-without-agents");
+    let policy = objects(&tree, "platform/lab/system/door/network-policy.yaml");
+    assert_eq!(
+        policy[0]["spec"].get("ingress"),
+        None,
+        "a policy with no ingress rule denies every pod, where an empty `from` would admit all"
+    );
+    let config = objects(&tree, "platform/lab/system/door/config.yaml");
+    let routes: Value =
+        serde_saphyr::from_str(config[0]["data"]["rds.yaml"].as_str().unwrap()).unwrap();
+    let list = routes["resources"][0]["virtual_hosts"][0]["routes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["direct_response"]["status"], 404);
+    // The parameter names the API server's issuer.
+    let listeners: Value =
+        serde_saphyr::from_str(config[0]["data"]["lds.yaml"].as_str().unwrap()).unwrap();
+    let jwt =
+        listeners["resources"][0]["filter_chains"][0]["filters"][0]["typed_config"]["http_filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "envoy.filters.http.jwt_authn")
+            .unwrap();
+    assert_eq!(
+        jwt["typed_config"]["providers"]["kubernetes"]["issuer"],
+        "https://container.googleapis.com/v1/projects/acme/locations/europe-west1/clusters/lab"
+    );
+}
+
+#[test]
+fn the_door_s_tree_is_the_same_every_time() {
+    let door = |case: &str| -> Vec<(String, Vec<u8>)> {
+        rendered(case)
+            .files
+            .into_iter()
+            .filter(|(path, _)| path.to_string().contains("/system/door/"))
+            .map(|(path, bytes)| (path.to_string(), bytes))
+            .collect()
+    };
+    assert_eq!(door("door"), door("door"));
+    let paths: Vec<String> = door("door").into_iter().map(|(p, _)| p).collect();
+    assert_eq!(
+        paths,
+        [
+            "platform/lab/system/door/config.yaml",
+            "platform/lab/system/door/door.yaml",
+            "platform/lab/system/door/namespace.yaml",
+            "platform/lab/system/door/network-policy.yaml"
+        ]
+    );
+}
+
+#[test]
+fn the_door_with_two_agents() {
+    let tree = rendered("door");
+    let text: String = tree
+        .files
+        .iter()
+        .filter(|(path, _)| path.to_string().contains("/system/door/"))
+        .map(|(path, bytes)| format!("=== {path}\n{}", String::from_utf8_lossy(bytes)))
+        .collect();
+    insta::assert_snapshot!(text);
+}
+
 #[test]
 fn agent_substrate_with_s3_snapshots() {
     let tree = rendered("agent-substrate/s3");

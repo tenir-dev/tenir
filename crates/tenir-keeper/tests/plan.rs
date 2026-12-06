@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use tenir_keeper::plan::{Inputs, plan};
 use tenir_packs::Index;
+use tenir_record::charter::WorkloadType;
 use tenir_record::platform::{Parameter, Phase, Platform};
 use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
 
@@ -275,6 +276,201 @@ fn a_task_only_record_plans_exactly_the_components_and_pins_it_always_did() {
         ]
     );
     assert!(plan.blocked.is_empty());
+}
+
+/// The `agents` tree without its tasks.
+fn agents_only() -> Snapshot {
+    let mut record = with_platform(agents_record(), Vec::new());
+    record
+        .workloads
+        .retain(|_, dir| dir.workload.workload_type == WorkloadType::Agent);
+    assert_eq!(record.workloads.len(), 1);
+    record
+}
+
+/// The components a plan installs, with their steps.
+fn installs(plan: &tenir_keeper::plan::Plan) -> Vec<(String, Phase, Vec<String>)> {
+    plan.components
+        .iter()
+        .map(|c| {
+            (
+                c.component.name.to_string(),
+                c.phase,
+                c.steps.iter().map(|s| s.id.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+fn owned(names: &[&str]) -> Vec<String> {
+    names.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn an_agents_only_record_plans_no_ax() {
+    let packs = Index::builtin().unwrap();
+    let plan = plan(&agents_only(), &lab(), &packs, &inputs(true));
+    assert_eq!(
+        installs(&plan),
+        [
+            (
+                "agent-substrate".to_owned(),
+                Phase::Install,
+                owned(&["installer-access", "install", "access-policy"])
+            ),
+            ("tenir-workers".to_owned(), Phase::Install, owned(&["pool"])),
+            ("door".to_owned(), Phase::Install, owned(&["door"])),
+        ],
+        "Agent Substrate, the worker pool and the door, and no AX"
+    );
+    let substrate = &plan.components[0].component.parameters;
+    assert_eq!(
+        substrate["routerIdentities"],
+        text(
+            "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper,spiffe://cluster.local/ns/tenir-door/sa/door"
+        ),
+        "AX's server is not on the router's list of a platform with no AX"
+    );
+    assert_eq!(
+        substrate["globalOwners"],
+        text(""),
+        "and owns nothing there"
+    );
+    assert_eq!(substrate["agentTeams"], text("growth"));
+    assert_eq!(pool(&plan)["preStopSeconds"], text("30"));
+    assert!(
+        plan.components
+            .iter()
+            .all(|c| c.component.pack.as_str() != "ax"),
+        "{:#?}",
+        plan.components
+    );
+    assert_eq!(
+        plan.components[2].component.reason,
+        "Agents are served through the door."
+    );
+    assert!(
+        plan.summary.iter().all(|l| !l.contains("AX's server")),
+        "{:#?}",
+        plan.summary
+    );
+}
+
+#[test]
+fn a_record_with_both_installs_all_four_in_the_order_of_their_needs() {
+    let packs = Index::builtin().unwrap();
+    let plan = plan(
+        &with_platform(agents_record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let names: Vec<String> = installs(&plan).into_iter().map(|(n, ..)| n).collect();
+    assert_eq!(names, ["agent-substrate", "tenir-workers", "ax", "door"]);
+}
+
+#[test]
+fn the_door_comes_with_the_first_agent_and_ax_with_the_first_task() {
+    let packs = Index::builtin().unwrap();
+    // A platform of tasks, which then gets an agent: the door is the one
+    // component to install.
+    let built = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let components: Vec<_> = built
+        .components
+        .iter()
+        .map(|c| c.component.clone())
+        .collect();
+    let mut with_agent = with_platform(agents_record(), components.clone());
+    let wanted = plan(&with_agent, &lab(), &packs, &inputs(true));
+    assert_eq!(
+        installs(&wanted),
+        [("door".to_owned(), Phase::Install, owned(&["door"]))]
+    );
+    // A platform of agents, which then gets a task: AX is the one.
+    let agents = plan(&agents_only(), &lab(), &packs, &inputs(true));
+    let components: Vec<_> = agents
+        .components
+        .iter()
+        .map(|c| c.component.clone())
+        .collect();
+    with_agent = with_platform(agents_record(), components);
+    let wanted = plan(&with_agent, &lab(), &packs, &inputs(true));
+    assert_eq!(
+        installs(&wanted),
+        [(
+            "ax".to_owned(),
+            Phase::Install,
+            owned(&["database", "server"])
+        )]
+    );
+}
+
+#[test]
+fn the_last_agent_takes_the_door_with_it_and_the_last_task_takes_ax() {
+    let packs = Index::builtin().unwrap();
+    let all = plan(
+        &with_platform(agents_record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let components: Vec<_> = all.components.iter().map(|c| c.component.clone()).collect();
+    // The agent retires: the door goes, and the rest stays.
+    let mut tasks = with_platform(agents_record(), components.clone());
+    tasks
+        .workloads
+        .retain(|_, dir| dir.workload.workload_type == WorkloadType::Task);
+    let plan_tasks = plan(&tasks, &lab(), &packs, &inputs(true));
+    assert_eq!(
+        installs(&plan_tasks),
+        [("door".to_owned(), Phase::Remove, owned(&["door"]))]
+    );
+    // The tasks retire: AX goes, and the door stays.
+    let mut agents = with_platform(agents_record(), components.clone());
+    agents
+        .workloads
+        .retain(|_, dir| dir.workload.workload_type == WorkloadType::Agent);
+    let plan_agents = plan(&agents, &lab(), &packs, &inputs(true));
+    assert_eq!(
+        installs(&plan_agents),
+        [("ax".to_owned(), Phase::Remove, owned(&["remove"]))]
+    );
+    // Neither: all four go, in the reverse of their install.
+    let mut none = with_platform(agents_record(), components);
+    none.workloads.clear();
+    let plan_none = plan(&none, &lab(), &packs, &inputs(true));
+    let order: Vec<String> = installs(&plan_none).into_iter().map(|(n, ..)| n).collect();
+    assert_eq!(order, ["ax", "door", "tenir-workers", "agent-substrate"]);
+    assert!(
+        plan_none
+            .components
+            .iter()
+            .all(|c| c.phase == Phase::Remove)
+    );
+}
+
+#[test]
+fn a_platform_that_has_what_its_workloads_need_gives_an_empty_plan_with_agents_too() {
+    let packs = Index::builtin().unwrap();
+    for record in [agents_only(), with_platform(agents_record(), Vec::new())] {
+        let full = plan(&record, &lab(), &packs, &inputs(true));
+        let components: Vec<_> = full
+            .components
+            .iter()
+            .map(|c| c.component.clone())
+            .collect();
+        let mut fits = record.clone();
+        let mut platform: Platform = fits.platforms[&lab()].clone();
+        platform.components = components;
+        fits.platforms.insert(lab(), platform);
+        let again = plan(&fits, &lab(), &packs, &inputs(true));
+        assert!(again.is_empty(), "{:#?}", again.components);
+    }
 }
 
 #[test]

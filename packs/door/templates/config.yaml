@@ -1,0 +1,17 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- The door's Envoy files, from the record's accepted agents. The pod mounts
+    the ConfigMap, and Envoy reloads the files when a new agent changes them:
+    no Deployment holds a digest of them, so the pods do not roll. -#}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: door-config
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/name: door
+    app.kubernetes.io/managed-by: tenir
+data:
+{%- for name, text in door.files | items %}
+  {{ name }}: {{ text | tojson }}
+{%- endfor %}

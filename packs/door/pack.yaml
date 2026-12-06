@@ -1,0 +1,59 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+kind: Pack
+name: door
+pin:
+  release: v1.0.1
+  needs:
+    agent-substrate: v1.0.x
+# The door is Agent Substrate's own Envoy, the `envoyDataplane` image that its
+# router and egress gateway run, so it moves with Agent Substrate and adds no
+# pin of its own: the image below is that pack's digest, and a test keeps the
+# two equal. Agent Substrate's upgrade rolls it at the step that rolls pools.
+rollsWith: agent-substrate
+images:
+  envoy: ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.1@sha256:6f59332e4e45da4b1600cf1f0c2104c595d875b661be86b4b8c5b16603ad8191
+# What the door needs is what Agent Substrate needs already: the pod
+# certificate signers it publishes (the door's serving certificate and its
+# identity towards the router) and the cluster trust bundle of the servicedns
+# signer. The pack needs Agent Substrate, so it comes after it.
+#
+# The door's files, its routes and what asks which team's session driver,
+# come from the record's accepted agents, by crates/tenir-packs/src/render/door.rs;
+# the pack's templates hold the rest.
+parameters:
+  - name: namespace
+    default: tenir-door
+    change: { class: platform-upgrade, undo: restore }
+  # The issuer of the API server's service account tokens, which pods send
+  # to the door. Kubernetes' own default is the one below; a managed cluster
+  # may name another, which its discovery document shows at
+  # /.well-known/openid-configuration. The door trusts tokens of this issuer
+  # and of Agent Substrate's, so a change decides who may reach the door.
+  - name: serviceAccountIssuer
+    default: https://kubernetes.default.svc.cluster.local
+    change: { class: reach, undo: revert }
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: restore }
+steps:
+  install:
+    - id: door
+      class: platform-install
+      undo: revert
+      renders: [namespace.yaml, door.yaml, config.yaml, network-policy.yaml]
+      checks: [ready]
+  upgrade:
+    - id: door
+      class: platform-upgrade
+      undo: restore
+      renders: [door.yaml]
+      checks: [ready]
+  remove:
+    - id: door
+      class: platform-remove
+      undo: none
+checks:
+  - id: ready
+    check:
+      ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: door }
