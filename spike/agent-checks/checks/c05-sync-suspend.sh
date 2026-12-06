@@ -29,10 +29,11 @@ t0=$(now_ms)
 run kate suspend actor big -a "${AS}"
 t1=$(now_ms)
 result "C5 suspend(async) of 100 MB returned after $(secs "${t0}" "${t1}")s"
-for i in $(seq 1 40); do
+for _ in $(seq 1 75); do
   st=$(kate get actor big -a "${AS}" -o json | jq -c '[.status.snapshots[]? | {gen: .generation, state: .durableSnapshot.state}]')
+  last=$(jq -r '.[-1].state // empty' <<<"${st}")
   log "t+$(secs "${t0}" "$(now_ms)")s snapshots: ${st}"
-  [[ "${st}" == *COMPLETED* ]] && break
+  [[ "${last}" == SNAPSHOT_STORAGE_STATE_COMPLETED ]] && break
   sleep 5
 done
 result "C5 async snapshot durable state after $(secs "${t0}" "$(now_ms)")s: ${st}"

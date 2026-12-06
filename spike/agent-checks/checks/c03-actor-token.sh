@@ -25,7 +25,7 @@ run kate get egress-policy nightly-triage--c1 -a "${AS}" -o yaml
 
 step "C3: the first call: the actor sends a placeholder, the echo server receives a token"
 t0=$(now_ms)
-out=$(fetch_any "${AS}/nightly-triage--c1" /who "" echo.spike.svc echo.spike.svc.cluster.local)
+out=$(fetch_any "${AS}/nightly-triage--c1" /who "" echo.spike.svc)
 t1=$(now_ms)
 log "answer: ${out}"
 result "C3 first call through egress to the echo server (includes the actor's first start): $(secs "${t0}" "${t1}")s, status $(jq -r '.status // .error' <<<"${out}")"
@@ -60,29 +60,30 @@ else
 fi
 
 step "C3: the second call, a cached token?"
-out2=$(fetch_any "${AS}/nightly-triage--c1" /who "" echo.spike.svc echo.spike.svc.cluster.local)
+out2=$(fetch_any "${AS}/nightly-triage--c1" /who "" echo.spike.svc)
 auth2=$(jq -r '.body | fromjson | .headers.Authorization // empty' <<<"${out2}" 2>/dev/null)
 [[ "${auth2}" == "${auth}" ]] && result "C3 second call: the same token (cached by the gateway)" || result "C3 second call: another token"
 
 step "C3: without the effect the placeholder passes through"
 run kate create actor plain--c2 --template=sample -a "${AS}"
 printf 'rules:\n- https:\n    hostnames: [echo.spike.svc, echo.spike.svc.cluster.local]\n' | run kate_in create egress-policy plain--c2 -a "${AS}" -f -
-out=$(fetch_any "${AS}/plain--c2" /who "" echo.spike.svc echo.spike.svc.cluster.local)
+out=$(fetch_any "${AS}/plain--c2" /who "" echo.spike.svc)
 result "C3 no actorJwt effect: the echo server saw [$(jq -r '.body | fromjson | .headers.Authorization // empty' <<<"${out}" 2>/dev/null)]"
 
 step "C3: the same actor calls the door: its token is accepted, and the stub maps it to a caller"
 sess=s9
 target="release-helper--$(printf '%s' "support/nightly-triage|${sess}" | sha256sum | cut -c1-8)"
 kate create actor "${target}" --template=sample -a growth >/dev/null 2>&1
+until_200 "growth/${target}" /healthz | tee -a "${CHECK_LOG}"
 via "growth/${target}" "/note?name=who" -X PUT --data "answered for the actor token" | tail -n 1 | tee -a "${CHECK_LOG}"
-out=$(fetch_any "${AS}/nightly-triage--c1" "/growth/release-helper/note%3Fname%3Dwho" "&h=Tenir-Session:${sess}" agents.tenir-door.svc agents.tenir-door.svc.cluster.local)
+out=$(fetch_any "${AS}/nightly-triage--c1" "/growth/release-helper/healthz" "&h=Tenir-Session:${sess}" agents.tenir-door.svc)
 log "answer: ${out}"
 result "C3 actor token at the door: $(jq -c '{status, body: (.body | .[0:120]), error}' <<<"${out}")"
 kubectl -n tenir-door logs deploy/door -c stub 2>&1 | grep '"kind":"authz"' | tail -n 4 | tee -a "${CHECK_LOG}"
 step "C3: a token for an audience the door does not accept"
 run kate create actor wrongaud--c3 --template=sample -a "${AS}"
 policy https://other.example.com 900 agents.tenir-door.svc agents.tenir-door.svc.cluster.local | kate_in create egress-policy wrongaud--c3 -a "${AS}" -f - | tail -n 1
-out=$(fetch_any "${AS}/wrongaud--c3" "/growth/release-helper/whoami" "&h=Tenir-Session:${sess}" agents.tenir-door.svc agents.tenir-door.svc.cluster.local)
+out=$(fetch_any "${AS}/wrongaud--c3" "/growth/release-helper/healthz" "&h=Tenir-Session:${sess}" agents.tenir-door.svc)
 result "C3 actor token with another audience at the door: $(jq -c '{status, body: (.body | .[0:120]), error}' <<<"${out}")"
 
 step "C3: a mitigation: the egress gateway's upstream trust gets the servicedns CA beside the system roots (an init container merges the files; nothing else changes)"
@@ -109,11 +110,11 @@ run kate create actor nightly-triage--c4 --template=sample -a "${AS}"
 policy https://agents.tenir-door.svc 900 echo.spike.svc echo.spike.svc.cluster.local agents.tenir-door.svc agents.tenir-door.svc.cluster.local | kate_in create egress-policy nightly-triage--c4 -a "${AS}" -f - | tail -n 1
 run kate create actor wrongaud--c5 --template=sample -a "${AS}"
 policy https://other.example.com 900 agents.tenir-door.svc agents.tenir-door.svc.cluster.local | kate_in create egress-policy wrongaud--c5 -a "${AS}" -f - | tail -n 1
-out=$(fetch_any "${AS}/nightly-triage--c4" /who "" echo.spike.svc echo.spike.svc.cluster.local)
+out=$(fetch_any "${AS}/nightly-triage--c4" /who "" echo.spike.svc)
 result "C3 patched egress, in-cluster echo server: $(jq -c '{status, body: (.body | .[0:200])}' <<<"${out}")"
-out=$(fetch_any "${AS}/nightly-triage--c4" "/growth/release-helper/note%3Fname%3Dwho" "&h=Tenir-Session:${sess}" agents.tenir-door.svc agents.tenir-door.svc.cluster.local)
+out=$(fetch_any "${AS}/nightly-triage--c4" "/growth/release-helper/healthz" "&h=Tenir-Session:${sess}" agents.tenir-door.svc)
 result "C3 patched egress, actor token at the door: $(jq -c '{status, body: (.body | .[0:160]), error}' <<<"${out}")"
 kubectl -n tenir-door logs deploy/door -c stub 2>&1 | grep '"kind":"authz"' | tail -n 3 | tee -a "${CHECK_LOG}"
-out=$(fetch_any "${AS}/wrongaud--c5" "/growth/release-helper/whoami" "&h=Tenir-Session:${sess}" agents.tenir-door.svc agents.tenir-door.svc.cluster.local)
+out=$(fetch_any "${AS}/wrongaud--c5" "/growth/release-helper/healthz" "&h=Tenir-Session:${sess}" agents.tenir-door.svc)
 result "C3 patched egress, a token with another audience at the door: $(jq -c '{status, body: (.body | .[0:120])}' <<<"${out}")"
 snapshot_cluster c03

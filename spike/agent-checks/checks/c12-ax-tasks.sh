@@ -78,10 +78,12 @@ runone() { # <task name> <gateway>
 }
 t1=echo-20261206t030000-7f3a
 runone "${t1}" gw
-grep -h 'TRY \|ECHO ' "${OUT}/c12-${t1}.log" | cut -c1-400 | tee -a "${CHECK_LOG}"
-echo_line=$(grep -h 'ECHO ' "${OUT}/c12-${t1}.log" | head -n 1)
+# The log is lines of JSON; the task's own lines are their "message".
+jq -rR 'fromjson? | .message // empty' "${OUT}/c12-${t1}.log" | grep -a '^\(TRY\|ECHO\) ' >"${OUT}/c12-${t1}.task-lines" || true
+cut -c1-400 "${OUT}/c12-${t1}.task-lines" | tee -a "${CHECK_LOG}"
+echo_line=$(grep -a '^ECHO ' "${OUT}/c12-${t1}.task-lines" | head -n 1)
 log "echo line: ${echo_line:0:300}"
-result "C12 which host names a task's call reaches: $(grep -h 'TRY \|ECHO ' "${OUT}/c12-${t1}.log" | sed 's/.*\(TRY\|ECHO\) \([^ ]*\) \(.\{0,60\}\).*/\1 \2 \3/' | tr '\n' ';')"
+result "C12 what a task's calls reached: $(cut -c1-90 "${OUT}/c12-${t1}.task-lines" | tr '\n' ';')"
 auth=$(sed 's/^[^{]*//' <<<"${echo_line}" | jq -r '.headers | (.Authorization // .authorization // empty)' 2>/dev/null)
 token=${auth#Bearer }
 if [[ -n "${token}" && "${token}" != placeholder ]]; then
