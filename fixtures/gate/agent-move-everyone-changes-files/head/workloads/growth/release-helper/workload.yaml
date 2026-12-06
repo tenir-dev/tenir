@@ -1,0 +1,21 @@
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/release-helper@sha256:6363636363636363636363636363636363636363636363636363636363636363
+serve:
+  per: session
+  ready: /healthz
+  callers: [claims/nightly-triage, "pod:helpdesk/web"]
+  resumeWithin: 5s
+  answerWithin: 2m
+  suspendAfter: 10m
+  sessions: { max: 100, expireAfter: 7d }
+  moveEveryone: true
+keep: { files: [/data, /cache], saveEvery: 1h }
+reach:
+  model: growth-openai
+  hosts: [api.github.com]
+pass: 4 of 5
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 10 }
+askFirst: [image, model, tools, hosts, agents, callers]

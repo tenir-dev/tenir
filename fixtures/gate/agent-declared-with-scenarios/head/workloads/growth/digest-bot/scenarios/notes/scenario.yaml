@@ -1,0 +1,10 @@
+kind: Scenario
+version: v1alpha1
+goal: Keep a note, then read it back after a suspend
+runs: 4
+steps:
+  - request: { method: PUT, path: /notes/today, body: remember the milk }
+    check: { answer: { status: 200 } }
+  - suspend: true
+  - request: { method: GET, path: /notes/today }
+    check: { answer: { status: 200, body: milk } }

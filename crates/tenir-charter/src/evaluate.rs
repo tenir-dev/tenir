@@ -6,7 +6,8 @@
 
 use std::collections::BTreeSet;
 
-use tenir_record::charter::{Authority, Charter, Sandbox, WorkloadType};
+use tenir_record::agent::{ANSWER_LIMIT_SECONDS, Caller, RESUME_LIMIT_SECONDS};
+use tenir_record::charter::{Authority, Charter, Sandbox};
 use tenir_record::decision::Crew;
 use tenir_record::snapshot::{RecordError, Snapshot};
 use tenir_record::values::{Login, WorkloadRef};
@@ -297,9 +298,10 @@ impl Judge<'_> {
             return refused("the workload is not in the head revision");
         };
         let workload = &dir.workload;
-        if !charter.allows(WorkloadType::Task, Sandbox::Gvisor) {
+        let kind = workload.workload_type;
+        if !charter.allows(kind, Sandbox::Gvisor) {
             return refused(format!(
-                "the charter of {} does not allow tasks in gVisor sandboxes",
+                "the charter of {} does not allow {kind}s in gVisor sandboxes",
                 charter.cluster
             ));
         }
@@ -309,6 +311,9 @@ impl Judge<'_> {
                 "not ready to accept: it still needs {}",
                 missing.join(", ")
             ));
+        }
+        if let Some(why) = self.misplaced(w, dir) {
+            return refused(why);
         }
         if matches!(c.change, Change::WorkloadDeclared { .. }) && charter.is_held() {
             return refused(format!(
@@ -361,6 +366,97 @@ impl Judge<'_> {
         }
         let alone = format!("the charter lets Tenir resize {w} inside its allocation alone");
         self.decide(needs, &alone)
+    }
+
+    /// What is wrong with the workload that no one's approval mends, as the
+    /// rules of an agent and of what it names say: its name, its service
+    /// targets, its callers, the scenarios that suit its type, the agents it
+    /// reaches and what "move everyone" asks of its files.
+    fn misplaced(
+        &self,
+        w: &WorkloadRef,
+        dir: &tenir_record::snapshot::WorkloadDir,
+    ) -> Option<String> {
+        let workload = &dir.workload;
+        for (name, scenario) in &dir.scenarios {
+            if let Some(why) = scenario.misfit(workload.workload_type) {
+                return Some(format!(
+                    "scenario {name} does not suit {} {w}: {why}",
+                    article(workload.workload_type.as_str())
+                ));
+            }
+        }
+        if let Some(why) = self.agent_reach(w, workload) {
+            return Some(why);
+        }
+        let serve = workload.serve.as_ref()?;
+        if w.name.as_str().contains("--") {
+            return Some(format!(
+                "an agent's name may not contain \"--\": its actors are named after it, as <agent>--<hash> ({w})"
+            ));
+        }
+        if let Some(resume) = &serve.resume_within
+            && resume.seconds() > RESUME_LIMIT_SECONDS
+        {
+            return Some(format!(
+                "resumeWithin is {resume}, and a suspended session answers again within {RESUME_LIMIT_SECONDS}s at the longest"
+            ));
+        }
+        if let Some(answer) = &serve.answer_within
+            && answer.seconds() > ANSWER_LIMIT_SECONDS
+        {
+            return Some(format!(
+                "answerWithin is {answer}, and an answer takes 5m at the longest"
+            ));
+        }
+        if let Some(outside) = serve
+            .tenants_from
+            .iter()
+            .find(|t| !serve.callers.contains(t))
+        {
+            return Some(format!(
+                "tenantsFrom names {outside}, which is not among the callers: only a caller can be trusted to name the tenant"
+            ));
+        }
+        if serve.move_everyone
+            && let Some(before) = self.base.workloads.get(w).map(|b| &b.workload)
+            && before.is_agent()
+            && !same_files(before.kept_files(), workload.kept_files())
+        {
+            return Some(format!(
+                "it is marked move everyone, but keeps {} where the version it replaces keeps {}: a session moves only to a version that keeps the same files",
+                listed(workload.kept_files()),
+                listed(before.kept_files())
+            ));
+        }
+        None
+    }
+
+    /// The agents the workload reaches: each of them is an agent in the
+    /// record that lists this workload among its callers.
+    fn agent_reach(&self, w: &WorkloadRef, workload: &Workload) -> Option<String> {
+        let me = Caller::Workload(w.clone());
+        for named in &workload.reach.agents {
+            let Some(agent) = self.head.workloads.get(named) else {
+                return Some(format!(
+                    "it may reach agent {named}, which the record does not hold"
+                ));
+            };
+            let Some(serve) = agent
+                .workload
+                .serve
+                .as_ref()
+                .filter(|_| agent.workload.is_agent())
+            else {
+                return Some(format!("it may reach {named}, which is not an agent"));
+            };
+            if !serve.callers.contains(&me) {
+                return Some(format!(
+                    "it may reach agent {named}, which does not list {w} among its callers"
+                ));
+            }
+        }
+        None
     }
 
     fn decision(&self, c: &Classified, id: &Id) -> Outcome {
@@ -655,6 +751,23 @@ fn beyond_charter(
             format!("beyond {team}'s reach: {}", beyond.join(", ")),
         ));
     }
+    if let Some(serve) = &workload.serve {
+        let outside: Vec<String> = serve
+            .callers
+            .iter()
+            .filter(|c| !charter.lets_call(team, c))
+            .map(Caller::to_string)
+            .collect();
+        if !outside.is_empty() {
+            out.push((
+                ChangeClass::Reach,
+                format!(
+                    "callers beyond what the charter lets call {team}'s agents: {}",
+                    outside.join(", ")
+                ),
+            ));
+        }
+    }
     if let Some(a) = &workload.allocation {
         match charter.team_allocation(team) {
             None => out.push((ChangeClass::Allocation, format!("{team} has no allocation"))),
@@ -709,7 +822,52 @@ fn beyond_charter(
             }
         }
     }
+    if let Some(serve) = &workload.serve
+        && let Some(cap) = charter.team_allocation(team).and_then(|a| a.sessions)
+    {
+        let alone = serve.sessions_max();
+        let beside: u64 = others
+            .iter()
+            .filter_map(|o| o.serve.as_ref())
+            .map(|s| u64::from(s.sessions_max()))
+            .sum();
+        if u64::from(alone) > u64::from(cap) {
+            out.push((
+                ChangeClass::Allocation,
+                format!("sessions.max {alone} is beyond {team}'s cap of {cap} sessions"),
+            ));
+        } else if u64::from(alone) + beside > u64::from(cap) {
+            out.push((
+                ChangeClass::Allocation,
+                format!(
+                    "with {team}'s other agents it allows {} sessions, beyond {team}'s cap of {cap}",
+                    u64::from(alone) + beside
+                ),
+            ));
+        }
+    }
     out
+}
+
+fn article(kind: &str) -> String {
+    let an = kind.starts_with(['a', 'e', 'i', 'o', 'u']);
+    format!("{} {kind}", if an { "an" } else { "a" })
+}
+
+fn same_files(a: &[tenir_record::agent::KeptDir], b: &[tenir_record::agent::KeptDir]) -> bool {
+    a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>()
+}
+
+fn listed(files: &[tenir_record::agent::KeptDir]) -> String {
+    if files.is_empty() {
+        "no files".to_owned()
+    } else {
+        files
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 fn allowed(why: impl Into<String>) -> Outcome {

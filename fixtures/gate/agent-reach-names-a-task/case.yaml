@@ -1,0 +1,7 @@
+# A task reaches growth/release-notes, which is a task.
+base: agents
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: workload claims/nightly-triage declared, outcome: refused, why: "growth/release-notes, which is not an agent" }

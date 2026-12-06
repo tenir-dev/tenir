@@ -1,0 +1,7 @@
+# A task whose scenario makes requests, as an agent's does.
+base: agents
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: workload claims/nightly-triage declared, outcome: refused, why: "scenario notes does not suit a task claims/nightly-triage" }

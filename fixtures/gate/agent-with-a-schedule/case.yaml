@@ -1,0 +1,7 @@
+# An agent with a schedule and a finish time: they are a task's, and an agent has serve.
+base: agents
+author: alice
+approvals: []
+passes: false
+errors: ["an agent has no schedule and no finish time"]
+expect: []

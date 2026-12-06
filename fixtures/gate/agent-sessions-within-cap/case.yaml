@@ -1,0 +1,7 @@
+# release-helper allows 100 sessions and the charter caps growth at 300: 200 more fit.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/digest-bot declared", outcome: allowed, why: "team growth: alice is the author" }
