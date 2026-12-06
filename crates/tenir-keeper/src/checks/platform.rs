@@ -36,6 +36,9 @@ pub struct Workload {
     pub wanted: i64,
     pub ready: i64,
     pub images: Vec<String>,
+    /// For each container, the seconds of its native `preStop` sleep. A
+    /// container without one is not listed.
+    pub pre_stop_sleeps: std::collections::BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,6 +396,56 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 },
                 Vec::new(),
             ),
+            PlatformCheckKind::PreStopSleep {
+                namespace,
+                deployment,
+                container,
+                seconds,
+            } => {
+                let what = format!("Deployment {namespace}/{deployment}, container {container}");
+                let Ok(wanted) = seconds.parse::<i64>() else {
+                    return (
+                        record(
+                            name,
+                            Failed,
+                            format!("{what}: {seconds:?} is not a number of seconds"),
+                        ),
+                        Vec::new(),
+                    );
+                };
+                (
+                    match self
+                        .probe
+                        .workload(WorkloadKind::Deployment, namespace, deployment)
+                        .await
+                    {
+                        Ok(Some(w)) => match w.pre_stop_sleeps.get(container) {
+                            Some(held) if *held >= wanted => record(
+                                name,
+                                Passed,
+                                format!("{what} holds SIGTERM back for {held} s"),
+                            ),
+                            Some(held) => record(
+                                name,
+                                Failed,
+                                format!(
+                                    "{what} holds SIGTERM back for {held} s, and {wanted} s are asked for"
+                                ),
+                            ),
+                            None => record(
+                                name,
+                                Failed,
+                                format!(
+                                    "{what} has no preStop sleep: a worker's process gets SIGTERM before its sessions are suspended"
+                                ),
+                            ),
+                        },
+                        Ok(None) => record(name, Failed, format!("{what} does not exist")),
+                        Err(e) => record(name, Unknown, e),
+                    },
+                    Vec::new(),
+                )
+            }
             PlatformCheckKind::CanaryTask => (
                 match self.probe.canary().await {
                     Ok(Ok(evidence)) => record(name, Passed, evidence),
@@ -454,6 +507,10 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                     | PlatformCheckKind::PoolsRolled { .. } => continue,
                     PlatformCheckKind::CanaryTask => {
                         canary.get_or_insert_with(|| check.clone());
+                        continue;
+                    }
+                    // A hook that nothing asks for is not looked for.
+                    PlatformCheckKind::PreStopSleep { ref seconds, .. } if seconds.is_empty() => {
                         continue;
                     }
                     _ => {}

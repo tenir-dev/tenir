@@ -302,6 +302,7 @@ fn wait(check: &PlatformCheckKind) -> Option<String> {
         )),
         PlatformCheckKind::Http { .. }
         | PlatformCheckKind::PoolsRolled { .. }
+        | PlatformCheckKind::PreStopSleep { .. }
         | PlatformCheckKind::CanaryTask => None,
     }
 }
