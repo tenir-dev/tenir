@@ -20,7 +20,7 @@ policy() { # <audience> <seconds> <hosts...>
   printf 'rules:\n- https:\n    hostnames: [%s]\n    effects:\n      replaceHeaders:\n      - header: Authorization\n        prefix: "Bearer "\n        actorJwt:\n          audiences: ["%s"]\n          expirationSeconds: %s\n' "$(IFS=,; echo "$*")" "${aud}" "${secs}"
 }
 run kate create actor nightly-triage--c1 --template=sample -a "${AS}"
-policy https://agents.tenir-door.svc 900 echo.spike.svc echo.spike.svc.cluster.local agents.tenir-door.svc agents.tenir-door.svc.cluster.local | tee -a "${CHECK_LOG}" | kate_in create egress-policy nightly-triage--c1 -a "${AS}" -f -
+policy https://agents.tenir-door.svc 900 echo.spike.svc echo.spike.svc.cluster.local agents.tenir-door.svc agents.tenir-door.svc.cluster.local httpbin.org postman-echo.com | tee -a "${CHECK_LOG}" | kate_in create egress-policy nightly-triage--c1 -a "${AS}" -f -
 run kate get egress-policy nightly-triage--c1 -a "${AS}" -o yaml
 
 step "C3: the first call: the actor sends a placeholder, the echo server receives a token"
@@ -39,6 +39,24 @@ else
   printf '%s' "${token}" | put /dev/stdin /tmp/actor.jwt
   run tb python3 /opt/spike/jwtcheck.py "$(tb cat /tmp/actor.jwt)" https://idp.ate-system.svc https://agents.tenir-door.svc "${CAFILE}"
   result "C3 token claims: $(tb sh -c "cut -d. -f2 /tmp/actor.jwt | tr '_-' '/+' | base64 -d 2>/dev/null | jq -c '{iss,sub,aud,actor: .[\"actor.ate.dev\"], life: (.exp - .iat)}'")"
+fi
+
+step "C3: the in-cluster echo server and the door are refused by the egress gateway's upstream TLS check (the log of the egress gateway names the reason); a public echo shows what the gateway injects"
+kubectl -n ate-system logs deployment/atenet-egress --all-containers --tail=300 2>&1 | grep -a 'CERTIFICATE_VERIFY_FAILED' | tail -n 2 | cut -c1-700 | tee -a "${CHECK_LOG}"
+pub=$(fetch_any "${AS}/nightly-triage--c1" /headers "" httpbin.org postman-echo.com)
+log "public echo: ${pub:0:300}"
+pauth=$(jq -r '.body | fromjson | .headers | (.Authorization // .authorization // empty)' <<<"${pub}" 2>/dev/null)
+ptoken=${pauth#Bearer }
+if [[ -n "${ptoken}" && "${ptoken}" != placeholder ]]; then
+  result "C3 a public echo server received a token of ${#ptoken} characters in place of the placeholder (the gateway re-originated TLS to a host with a public certificate)"
+  printf '%s' "${ptoken}" | put /dev/stdin /tmp/actor-public.jwt
+  run tb python3 /opt/spike/jwtcheck.py "$(tb cat /tmp/actor-public.jwt)" https://idp.ate-system.svc https://agents.tenir-door.svc "${CAFILE}"
+  result "C3 token claims: $(tb sh -c "cut -d. -f2 /tmp/actor-public.jwt | tr '_-' '/+' | base64 -d 2>/dev/null | jq -c '{iss,sub,aud,actor: .[\"actor.ate.dev\"], life: (.exp - .iat)}'")"
+  pub2=$(fetch_any "${AS}/nightly-triage--c1" /headers "" httpbin.org postman-echo.com)
+  pauth2=$(jq -r '.body | fromjson | .headers | (.Authorization // .authorization // empty)' <<<"${pub2}" 2>/dev/null)
+  [[ "${pauth2}" == "${pauth}" ]] && result "C3 second call: the same token (cached by the gateway)" || result "C3 second call: another token"
+else
+  result "C3 the public echo server saw [${pauth:0:50}] (answer: ${pub:0:200})"
 fi
 
 step "C3: the second call, a cached token?"

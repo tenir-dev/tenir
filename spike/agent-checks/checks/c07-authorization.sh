@@ -197,13 +197,13 @@ sleep 5
 template_yaml "${A}" fetch "${SAMPLE}" no | run kate_in create actor-template -f -
 template_yaml "${B}" fetch "${SAMPLE}" no | run kate_in create actor-template -f -
 policy_for() { # <secret namespace> <secret name>
-  printf 'rules:\n- https:\n    hostnames: [echo.spike.svc, echo.spike.svc.cluster.local]\n    effects:\n      replaceHeaders:\n      - header: Authorization\n        prefix: "Bearer "\n        credentialUri: ate-secret://k8s.io/default/%s/%s/token\n' "$1" "$2"
+  printf 'rules:\n- https:\n    hostnames: [httpbin.org, postman-echo.com]\n    effects:\n      replaceHeaders:\n      - header: Authorization\n        prefix: "Bearer "\n        credentialUri: ate-secret://k8s.io/default/%s/%s/token\n' "$1" "$2"
 }
 case_fetch() { # <label> <atespace> <driver token> <actor> <secret ns> <secret>
   local label=$1 as=$2 tok=$3 actor=$4 ns=$5 sec=$6 out
   policy_for "${ns}" "${sec}" | kubectl -n spike exec -i toolbox -- env ATE_TOKEN_FILE="${tok}" kate create actor "${actor}" --template=fetch -a "${as}" >/dev/null 2>&1
   policy_for "${ns}" "${sec}" | kubectl -n spike exec -i toolbox -- env ATE_TOKEN_FILE="${tok}" kate create egress-policy "${actor}" -a "${as}" -f - 2>&1 | tee -a "${CHECK_LOG}"
-  out=$(fetch_any "${as}/${actor}" /who "" echo.spike.svc echo.spike.svc.cluster.local)
+  out=$(fetch_any "${as}/${actor}" /headers "" httpbin.org postman-echo.com)
   log "${label}: ${out}"
   result "C7 credentials ${label}: $(cut -c1-300 <<<"${out}")"
 }

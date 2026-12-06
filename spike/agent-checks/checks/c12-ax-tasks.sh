@@ -24,7 +24,7 @@ metadata:
 spec:
   egress:
     - https:
-        hostnames: [echo.spike.svc, echo.spike.svc.cluster.local]
+        hostnames: [echo.spike.svc, echo.spike.svc.cluster.local, httpbin.org, postman-echo.com]
         effects:
           replaceHeaders:
             - header: Authorization
@@ -37,7 +37,7 @@ run ax apply -a "${AS}" -f - <"${OUT}/c12-gateway.yaml"
 run ax get gateways -a "${AS}"
 
 # Tenir's run driver names a task <workload>-<run id>, run_id = 20261120t070003-7f3a
-SCRIPT='import urllib.request, ssl\nctx = ssl.create_default_context(cafile="/run/ate/egress-trust-bundle/trust-bundle.pem")\nfor host in ["echo.spike.svc", "echo.spike.svc.cluster.local"]:\n    try:\n        r = urllib.request.Request("https://" + host + "/who", headers={"Authorization": "Bearer placeholder"})\n        print("ECHO", host, urllib.request.urlopen(r, context=ctx, timeout=30).read().decode(), flush=True)\n    except Exception as e:\n        print("TRY", host, repr(e), flush=True)'
+SCRIPT='import urllib.request, ssl\nctx = ssl.create_default_context(cafile="/run/ate/egress-trust-bundle/trust-bundle.pem")\nfor host in ["echo.spike.svc", "httpbin.org", "postman-echo.com"]:\n    try:\n        r = urllib.request.Request("https://" + host + ("/who" if host.startswith("echo") else "/headers"), headers={"Authorization": "Bearer placeholder"})\n        print("ECHO", host, urllib.request.urlopen(r, context=ctx, timeout=30).read().decode(), flush=True)\n    except Exception as e:\n        print("TRY", host, repr(e), flush=True)'
 task_yaml() { # <name> <gateway or empty>
   jq -n --arg n "$1" --arg s "${SCRIPT}" --arg g "$2" '
     "apiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: \($n)\n  atespace: growth\nspec:\n  commands: [\"python3\", \"-c\", \($s | @json)]\n" + (if $g != "" then "  gateway: {name: \($g)}\n" else "" end)' -r
@@ -65,7 +65,7 @@ grep -h 'TRY \|ECHO ' "${OUT}/c12-${t1}.log" | cut -c1-400 | tee -a "${CHECK_LOG
 echo_line=$(grep -h 'ECHO ' "${OUT}/c12-${t1}.log" | head -n 1)
 log "echo line: ${echo_line:0:300}"
 result "C12 which host names a task's call reaches: $(grep -h 'TRY \|ECHO ' "${OUT}/c12-${t1}.log" | sed 's/.*\(TRY\|ECHO\) \([^ ]*\) \(.\{0,60\}\).*/\1 \2 \3/' | tr '\n' ';')"
-auth=$(sed 's/^[^{]*//' <<<"${echo_line}" | jq -r '.headers.Authorization // .headers.authorization // empty' 2>/dev/null)
+auth=$(sed 's/^[^{]*//' <<<"${echo_line}" | jq -r '.headers | (.Authorization // .authorization // empty)' 2>/dev/null)
 token=${auth#Bearer }
 if [[ -n "${token}" && "${token}" != placeholder ]]; then
   result "C3 (AX half): the echo server received a token of ${#token} characters from the task's call"
