@@ -117,6 +117,7 @@ fn parameter(component: &Component, pack: Option<&crate::Pack>, name: &str) -> O
         Some(Parameter::Text(text)) => Some(text.clone()),
         Some(Parameter::Number(n)) => Some(n.to_string()),
         Some(Parameter::Flag(b)) => Some(b.to_string()),
+        Some(Parameter::Map(_)) => None,
         None => pack
             .and_then(|p| p.parameters.iter().find(|x| x.name == name))
             .and_then(|x| x.default.clone()),

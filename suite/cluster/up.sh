@@ -20,8 +20,8 @@
 # snapshots in, as a person brings their own bucket: RustFS in the container
 # tenir-any-s3, on the cluster's network, which pods reach by that name, as
 # the build record's charter names it in snapshotStorage. Its keys go to
-# <work>/snapshot-keys, the file `tenir install --snapshot-keys` reads
-# (suite/cluster/s3.sh).
+# <work>/snapshot-keys, which the scenarios make the bucket's Secret from
+# with kubectl, as ops do (suite/cluster/s3.sh).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -10,7 +10,7 @@ This page lists what Tenir has to work within: what it builds on, what a cluster
 | AX has no releases and publishes no images | The AX pack pins a commit, and Tenir's own workflow builds AX's images at that commit. | [Releasing](../contributing/releasing.md#the-packs-images) |
 | AX's API checks no caller | A network policy that admits only Tenir's labelled clients is AX's only guard, and Tenir's code keeps teams apart. | [Security model](../security-model.md#ax-and-agent-substrate) |
 | Agent Substrate publishes no installer image, and its installer needs cluster-admin | Tenir builds the installer's image, and runs it as Jobs in `tenir-install` under a cluster-admin account that only those Jobs use. | [Pack format](../reference/packs.md#the-packs-tenir-ships) |
-| Agent Substrate chooses its snapshot storage in its base manifests, with no setting | Tenir's installer image patches them, so that snapshots go to the S3-compatible bucket the charter names. | [Snapshot storage](../reference/upstream.md#snapshot-storage) |
+| Agent Substrate chooses its snapshot storage in its base manifests, with no setting | Tenir's installer image patches them, so that the settings and plugin environment that the charter passes on, and the Secret it names, reach both object-store sidecars. Tenir keeps no list of stores: the plugin speaks S3 and GCS, and a store it cannot speak is upstream's to add. | [Snapshot storage](../reference/upstream.md#snapshot-storage), [decision record 0015](https://github.com/tenir-dev/tenir/pull/215) |
 
 ## What a cluster must offer
 

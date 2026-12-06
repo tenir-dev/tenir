@@ -10,11 +10,8 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use tenir_record::Name;
-use tenir_record::charter::{DatabaseVolume, ImageCredentialProvider};
-use tenir_record::values::{
-    BucketName, Login, NodePath, Quantity, RegistryPath, StorageClassName, StorageEndpoint,
-    StorageRegion,
-};
+use tenir_record::charter::{DatabaseVolume, ImageCredentialProvider, SnapshotSettings};
+use tenir_record::values::{Login, NodePath, Quantity, RegistryPath, StorageClassName};
 
 #[derive(Debug, clap::Args)]
 pub struct Init {
@@ -43,7 +40,7 @@ pub struct InitCommand {
     #[command(flatten)]
     pub init: Init,
     #[command(flatten)]
-    pub snapshot_storage: SnapshotStorageArgs,
+    pub snapshot_storage: super::snapshot_storage::SnapshotStorageArgs,
     #[command(flatten)]
     pub image_credential_provider: ImageCredentialProviderArgs,
     #[command(flatten)]
@@ -142,30 +139,14 @@ pub fn image_credential_provider(
     }))
 }
 
-/// The S3-compatible bucket where Agent Substrate keeps sandbox snapshots,
-/// for the charter's `snapshotStorage`. Its keys never go in the record.
-#[derive(Debug, Default, clap::Args)]
-pub struct SnapshotStorageArgs {
-    /// The S3-compatible object store's endpoint, its https:// or http://
-    /// address, for the charter's snapshotStorage.
-    #[arg(long, value_name = "URL", requires = "snapshot_bucket")]
-    pub snapshot_endpoint: Option<String>,
-    /// The bucket where Agent Substrate keeps sandbox snapshots.
-    #[arg(long, value_name = "BUCKET", requires = "snapshot_endpoint")]
-    pub snapshot_bucket: Option<String>,
-    /// The object store's region. Without it, us-east-1.
-    #[arg(long, value_name = "REGION", requires = "snapshot_endpoint")]
-    pub snapshot_region: Option<String>,
-}
-
 const CHARTER: &str = include_str!("../../assets/init/charter.yaml");
 const WORKFLOW: &str = include_str!("../../assets/init/tenir-verify.yml");
 const CODEOWNERS: &str = include_str!("../../assets/init/CODEOWNERS");
 const README: &str = include_str!("../../assets/init/README.md");
 
-/// The commented line of the charter template that `--snapshot-endpoint`
-/// and `--snapshot-bucket` replace.
-const STORAGE_LINE: &str = "# snapshotStorage: { endpoint: https://objects.example.com, bucket: acme-ate-snapshots, region: us-east-1 }\n";
+/// The commented line of the charter template that the `--snapshot-*`
+/// flags replace.
+const STORAGE_LINE: &str = "# snapshotStorage: { settings: { storage.snapshotLocation: \"s3://acme-snapshots/\" }, plugin: { ATE_STORAGE_BACKEND: s3 }, secret: acme-snapshot-keys }\n";
 
 /// The commented line of the charter template that the two flags of the
 /// image credential provider replace.
@@ -175,39 +156,12 @@ const PROVIDER_LINE: &str = "# imageCredentialProvider: { config: /etc/kubelet/c
 /// database volume replace.
 const VOLUME_LINE: &str = "# databaseVolume: { size: 100Gi, storageClass: standard-rwo }\n";
 
-/// The charter's `snapshotStorage` line for these flags, checked as the
-/// charter checks it; none without them.
-fn storage_line(args: &SnapshotStorageArgs) -> anyhow::Result<Option<String>> {
-    let (Some(endpoint), Some(bucket)) = (&args.snapshot_endpoint, &args.snapshot_bucket) else {
-        return Ok(None);
-    };
-    let endpoint = StorageEndpoint::parse(endpoint)
-        .map_err(anyhow::Error::msg)
-        .context("--snapshot-endpoint")?;
-    let bucket = BucketName::parse(bucket)
-        .map_err(anyhow::Error::msg)
-        .context("--snapshot-bucket")?;
-    let region = match &args.snapshot_region {
-        Some(region) => format!(
-            ", region: {}",
-            StorageRegion::parse(region)
-                .map_err(anyhow::Error::msg)
-                .context("--snapshot-region")?
-        ),
-        None => String::new(),
-    };
-    Ok(Some(format!(
-        "snapshotStorage: {{ endpoint: \"{endpoint}\", bucket: {bucket}{region} }}\n"
-    )))
-}
-
 /// The files `init` writes, by path, filled in for these arguments, the
 /// charter's snapshot bucket, the nodes' image credential provider and the
 /// database volume.
 fn files_for(command: &InitCommand) -> anyhow::Result<Vec<(String, String)>> {
-    let storage = &command.snapshot_storage;
+    let storage = command.snapshot_storage.storage()?;
     let provider = &command.image_credential_provider;
-    storage_line(storage)?;
     let provider = image_credential_provider(
         provider.image_credential_provider_config.as_deref(),
         provider.image_credential_provider_bin_dir.as_deref(),
@@ -218,7 +172,7 @@ fn files_for(command: &InitCommand) -> anyhow::Result<Vec<(String, String)>> {
     )?;
     let mut files = files_from(&command.init)?;
     let (_, charter) = &mut files[0];
-    *charter = charter_with_storage(charter, storage)?;
+    *charter = charter_with_storage(charter, storage.as_ref())?;
     *charter = charter_with_provider(charter, provider.as_ref())?;
     *charter = charter_with_database_volume(charter, volume.as_ref())?;
     Ok(files)
@@ -268,19 +222,23 @@ pub fn charter_with_provider(
     Ok(charter.replacen(PROVIDER_LINE, &line, 1))
 }
 
-/// The charter `init` writes, with its `snapshotStorage` line for the
-/// bucket `storage` names, or as it is without one.
+/// The charter `init` writes, with its `snapshotStorage` for `storage`, or
+/// as it is without one.
 pub fn charter_with_storage(
     charter: &str,
-    storage: &SnapshotStorageArgs,
+    storage: Option<&SnapshotSettings>,
 ) -> anyhow::Result<String> {
-    let Some(line) = storage_line(storage)? else {
+    let Some(storage) = storage else {
         return Ok(charter.to_owned());
     };
     if !charter.contains(STORAGE_LINE) {
-        bail!("the charter template no longer has the line --snapshot-endpoint fills");
+        bail!("the charter template no longer has the line --snapshot-setting fills");
     }
-    Ok(charter.replacen(STORAGE_LINE, &line, 1))
+    Ok(charter.replacen(
+        STORAGE_LINE,
+        &super::snapshot_storage::charter_lines(storage),
+        1,
+    ))
 }
 
 fn files_from(args: &Init) -> anyhow::Result<Vec<(String, String)>> {

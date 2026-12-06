@@ -142,13 +142,16 @@ pub struct Component {
     pub change: Option<InChange>,
 }
 
-/// A parameter's value: text, a whole number or a flag.
+/// A parameter's value: text, a whole number, a flag, or a map of text by
+/// name, for a parameter that the pack takes as a map, such as settings
+/// passed on from the charter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Parameter {
     Flag(bool),
     Number(i64),
     Text(String),
+    Map(BTreeMap<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
