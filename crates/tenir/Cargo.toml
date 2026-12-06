@@ -41,7 +41,9 @@ tenir-oci.workspace = true
 tenir-packs.workspace = true
 tenir-record.workspace = true
 tenir-secrets.workspace = true
+tenir-sessions.workspace = true
 tenir-slack.workspace = true
+tenir-substrate.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "signal", "time"] }
 

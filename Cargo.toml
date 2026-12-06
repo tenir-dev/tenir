@@ -70,6 +70,7 @@ tenir-oci = { path = "crates/tenir-oci" }
 tenir-packs = { path = "crates/tenir-packs" }
 tenir-record = { path = "crates/tenir-record" }
 tenir-secrets = { path = "crates/tenir-secrets" }
+tenir-sessions = { path = "crates/tenir-sessions" }
 tenir-slack = { path = "crates/tenir-slack" }
 tenir-substrate = { path = "crates/tenir-substrate" }
 

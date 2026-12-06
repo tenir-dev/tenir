@@ -102,7 +102,7 @@ The diagram and the list below it are generated from the workspace's manifests, 
 ```mermaid
 flowchart TB
   accTitle: The crates
-  accDescr: Generated from the workspace's manifests. tenir depends on tenir-console, tenir-keeper and tenir-slack. tenir-api depends on tenir-githost. tenir-charter depends on tenir-record. tenir-cluster depends on tenir-record. tenir-console depends on tenir-api and tenir-chat. tenir-engine depends on tenir-chat and tenir-secrets. tenir-githost depends on tenir-record. tenir-keeper depends on tenir-api, tenir-ax, tenir-cluster, tenir-engine, tenir-oci, tenir-packs and tenir-substrate. tenir-packs depends on tenir-charter. tenir-slack depends on tenir-api and tenir-chat. tenir-suite depends on tenir-keeper.
+  accDescr: Generated from the workspace's manifests. tenir depends on tenir-console, tenir-keeper, tenir-sessions and tenir-slack. tenir-api depends on tenir-githost. tenir-charter depends on tenir-record. tenir-cluster depends on tenir-record. tenir-console depends on tenir-api and tenir-chat. tenir-engine depends on tenir-chat and tenir-secrets. tenir-githost depends on tenir-record. tenir-keeper depends on tenir-api, tenir-ax, tenir-cluster, tenir-engine, tenir-oci, tenir-packs and tenir-substrate. tenir-packs depends on tenir-charter. tenir-sessions depends on tenir-cluster and tenir-substrate. tenir-slack depends on tenir-api and tenir-chat. tenir-suite depends on tenir-keeper.
 
   tenir[[tenir]]
   tenir_api[tenir-api]
@@ -118,12 +118,14 @@ flowchart TB
   tenir_packs[tenir-packs]
   tenir_record[tenir-record]
   tenir_secrets[tenir-secrets]
+  tenir_sessions[tenir-sessions]
   tenir_slack[tenir-slack]
   tenir_substrate[tenir-substrate]
   tenir_suite[[tenir-suite]]
 
   tenir --> tenir_console
   tenir --> tenir_keeper
+  tenir --> tenir_sessions
   tenir --> tenir_slack
   tenir_api --> tenir_githost
   tenir_charter --> tenir_record
@@ -141,6 +143,8 @@ flowchart TB
   tenir_keeper --> tenir_packs
   tenir_keeper --> tenir_substrate
   tenir_packs --> tenir_charter
+  tenir_sessions --> tenir_cluster
+  tenir_sessions --> tenir_substrate
   tenir_slack --> tenir_api
   tenir_slack --> tenir_chat
   tenir_suite --> tenir_keeper
@@ -150,7 +154,7 @@ Every direct dependency between the workspace's crates, the ones the diagram lea
 
 | Crate | Depends on |
 | --- | --- |
-| `tenir` | `tenir-api`, `tenir-ax`, `tenir-charter`, `tenir-chat`, `tenir-cluster`, `tenir-console`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-oci`, `tenir-packs`, `tenir-record`, `tenir-secrets`, `tenir-slack` |
+| `tenir` | `tenir-api`, `tenir-ax`, `tenir-charter`, `tenir-chat`, `tenir-cluster`, `tenir-console`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-oci`, `tenir-packs`, `tenir-record`, `tenir-secrets`, `tenir-sessions`, `tenir-slack`, `tenir-substrate` |
 | `tenir-api` | `tenir-githost`, `tenir-record` |
 | `tenir-ax` | No other crate of the workspace |
 | `tenir-charter` | `tenir-record` |
@@ -164,6 +168,7 @@ Every direct dependency between the workspace's crates, the ones the diagram lea
 | `tenir-packs` | `tenir-charter`, `tenir-record` |
 | `tenir-record` | No other crate of the workspace |
 | `tenir-secrets` | No other crate of the workspace |
+| `tenir-sessions` | `tenir-cluster`, `tenir-record`, `tenir-substrate` |
 | `tenir-slack` | `tenir-api`, `tenir-chat`, `tenir-githost`, `tenir-record` |
 | `tenir-substrate` | No other crate of the workspace |
 | `tenir-suite` | `tenir-ax`, `tenir-charter`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-packs`, `tenir-record`, `tenir-secrets` |
@@ -174,7 +179,7 @@ What each crate holds:
 
 | Crate | What it holds |
 | --- | --- |
-| `tenir` | The `tenir` binary: every command, including the entry points of the keeper, the run driver, the engine job, the Slack process and the agent, which run inside the cluster, and of the Jobs that create a Secret and restart a Deployment. |
+| `tenir` | The `tenir` binary: every command, including the entry points of the keeper, the run driver, the session driver, the engine job, the Slack process and the agent, which run inside the cluster, and of the Jobs that create a Secret and restart a Deployment. |
 | `tenir-keeper` | The keeper: the tick, the planner, the step executor, adoption, trials, drafts, placement, proofs, run checks, diagnosis, repairs, decisions, notifications, the matters a channel shows, what Slack asks it to prepare, its own moves, and its endpoints, the agent's read-only ones among them. The run driver's logic lives here too. |
 | `tenir-charter` | Decides what the charter allows a change: the changes between two revisions, their classes and the verdict, what a placement must match, and the commit a change began from. The gate calls it, and so does the keeper when a card says what the gate would ask. The keeper reads a few rules from the charter itself: who is on a team, the pins, and whether the charter is held. |
 | `tenir-record` | The shape of every record file, its validation, reading a record from Git, and the JSON schemas generated from it. |
@@ -182,7 +187,8 @@ What each crate holds:
 | `tenir-api` | What a person may do, carried out in their name. Before any pull request opens, it checks that the person is in the crew the charter names for the action; the gate judges the rest. |
 | `tenir-githost` | The Git host adapter: GitHub, and a local host for tests and the suite. Pull requests, the gate's check, approvals and merges, in Tenir's name or a person's, and `git` itself. |
 | `tenir-cluster` | Access to Kubernetes: reading, the narrow writer, which writes only Jobs and the lease and only in `tenir-system` and `tenir-runs-*`, preflight's collectors, and the GitOps adapter for Argo CD. Also the two small writes that Jobs make under their own accounts: a Secret created when missing, and a Deployment restarted. |
-| `tenir-substrate` | The Agent Substrate adapter: the installer's settings, worker pools, actors' log lines and exit records, usage records, and commands run inside a task through the router. |
+| `tenir-substrate` | The Agent Substrate adapter: the installer's settings, worker pools, actors' log lines and exit records, usage records, commands run inside a task through the router, and a client of its control API (templates, actors, egress policies, suspend, resume, revert) with a fake server for tests. |
+| `tenir-sessions` | The session driver's core: the names of actors and templates, the template of each version of an agent, the agents' ConfigMaps, the lease that lets one of two replicas act, and creating, suspending, reverting and moving a team's sessions in Substrate. It keeps nothing of its own. |
 | `tenir-ax` | The AX adapter: gateways, workspaces and tasks over AX's gRPC API. |
 | `tenir-oci` | Registries and images: the registry probe, image inspection, the wrap and its check, and finding newer releases. |
 | `tenir-engine` | The engine's four jobs: typed evidence in, a validated document out. Also the agent's answer to a question from Slack, with tools that only read. |
