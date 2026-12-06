@@ -17,7 +17,7 @@ use serde::Serialize;
 use tenir_packs::mirror::{self, Copy};
 use tenir_packs::sizing::worker_pool;
 use tenir_packs::{Index, Pack};
-use tenir_record::charter::{Charter, Pin, WorkloadType};
+use tenir_record::charter::{Charter, Pin, SnapshotStorage, WorkloadType};
 use tenir_record::platform::{Component, Parameter, Phase};
 use tenir_record::workload::{Completeness, WorkloadAllocation};
 use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
@@ -148,10 +148,31 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             text("system:serviceaccount:ax-system:ax-server"),
         ),
     ]);
-    if let Some(storage) = &charter.snapshot_storage {
-        substrate.insert("snapshotEndpoint".into(), text(storage.endpoint.as_str()));
-        substrate.insert("snapshotBucket".into(), text(storage.bucket.as_str()));
-        substrate.insert("snapshotRegion".into(), text(storage.region()));
+    match &charter.snapshot_storage {
+        // Agent Substrate's own settings and its plugin's environment, as
+        // the charter gives them, and the Secret ops made.
+        Some(SnapshotStorage::Settings(storage)) => {
+            substrate.insert(
+                "snapshotSettings".into(),
+                Parameter::Map(storage.settings.clone()),
+            );
+            if !storage.plugin.is_empty() {
+                substrate.insert(
+                    "snapshotPlugin".into(),
+                    Parameter::Map(storage.plugin.clone()),
+                );
+            }
+            if let Some(secret) = &storage.secret {
+                substrate.insert("snapshotSecret".into(), text(secret.as_str()));
+            }
+        }
+        // The bucket a charter of 0.8.0 or 0.8.1 or 0.8.1 names, rendered as they did.
+        Some(SnapshotStorage::Bucket(storage)) => {
+            substrate.insert("snapshotEndpoint".into(), text(storage.endpoint.as_str()));
+            substrate.insert("snapshotBucket".into(), text(storage.bucket.as_str()));
+            substrate.insert("snapshotRegion".into(), text(storage.region()));
+        }
+        None => {}
     }
     if let Some(provider) = &charter.image_credential_provider {
         substrate.insert(

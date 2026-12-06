@@ -99,10 +99,16 @@ pub struct Choices {
     /// whether Tenir writes a pull secret.
     #[serde(default, skip_serializing_if = "super::credentials::Files::is_empty")]
     pub registry_auth: super::credentials::Files,
-    /// The bucket for snapshots and its keys' file, by its path, once the
-    /// step `preflight` found it answering.
+    /// Agent Substrate's storage settings for snapshots, for the record's
+    /// charter, once the step `preflight` judged them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<crate::cmd::bucket::Bucket>,
+    pub snapshot_storage: Option<tenir_record::charter::SnapshotSettings>,
+    /// The bucket and keys' file that a state of 0.8.0 or 0.8.1 kept. This release
+    /// reads no key file: before the record, onboarding stops on it and
+    /// says what to give instead; once the record's charter names that
+    /// bucket, the step `install` waits for its Secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<LegacyBucket>,
     /// The nodes' image credential provider, for the record's charter, once
     /// the step `preflight` read the cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +121,29 @@ pub struct Choices {
     /// `images` used it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_repository: Option<String>,
+}
+
+/// The bucket for snapshots as a state of 0.8.0 or 0.8.1 kept it, with its keys'
+/// file by its path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyBucket {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub keys: PathBuf,
+}
+
+impl LegacyBucket {
+    /// The bucket as a charter of 0.8.0 or 0.8.1 names it, if it reads as one.
+    pub fn charter_form(&self) -> Option<tenir_record::charter::SnapshotBucket> {
+        use tenir_record::values::{BucketName, StorageEndpoint, StorageRegion};
+        Some(tenir_record::charter::SnapshotBucket {
+            endpoint: StorageEndpoint::parse(&self.endpoint).ok()?,
+            bucket: BucketName::parse(&self.bucket).ok()?,
+            region: StorageRegion::parse(&self.region).ok(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

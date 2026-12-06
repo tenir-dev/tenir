@@ -6,12 +6,11 @@
 //! killed after any step goes on from there. A step that waits on the
 //! person, or that this release cannot run, stops the run and says why.
 
-use tenir_record::values::RegistryPath;
-
 use super::plan::{Plan, Step, StepId};
 use super::state::{State, Store};
-use crate::cmd::bucket::{Bucket, Cluster, pod};
-use crate::cmd::copy_images;
+use tenir_record::charter::SnapshotStorage;
+
+use crate::cmd::snapshot_storage;
 
 /// How a step ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -467,7 +466,7 @@ impl Release<'_> {
             anyhow::bail!("preflight has not read the cluster {} yet", chosen.cluster);
         };
         let kubeconfig = state.chosen.kubeconfig.clone();
-        let snapshot = state.chosen.snapshot.clone();
+        let snapshot = state.chosen.snapshot_storage.clone();
         let provider = state.chosen.image_credential_provider.clone();
         let volume = state.chosen.database_volume.clone();
         let full = format!("{owner}/{}", chosen.repository);
@@ -636,6 +635,22 @@ impl Release<'_> {
                 "the cluster's context, the record repository, the release's images and the two apps are not there yet"
             );
         };
+        // The build that follows installs Agent Substrate: the Secret its
+        // object-store plugin reads is there first, the named one, or the
+        // one of a bucket that a charter of 0.8.0 or 0.8.1 or 0.8.1 names.
+        let (storage, file) = install_storage(&state.chosen);
+        if let Some(storage) = &storage
+            && let Some(why) = self
+                .secret_waits(
+                    storage,
+                    &context,
+                    state.chosen.kubeconfig.as_deref(),
+                    file.as_deref(),
+                )
+                .await?
+        {
+            return Ok(Outcome::Waits(why));
+        }
         let question = format!(
             "Apply Tenir's bootstrap manifests to the cluster {}?",
             chosen.cluster
@@ -647,12 +662,6 @@ impl Release<'_> {
             anyhow::bail!("no registry is named yet");
         };
         let prepared = self.credentials(state, &registry)?;
-        let snapshot_keys = state
-            .chosen
-            .snapshot
-            .as_ref()
-            .map(|bucket| crate::cmd::snapshot_keys::Keys::read(&bucket.keys))
-            .transpose()?;
         (self.env.tell)(&super::credentials::pulls_line(
             &registry,
             &state.chosen.registry_auth,
@@ -676,7 +685,6 @@ impl Release<'_> {
                 pull_secret: state.chosen.registry_auth.pull_secret,
             },
             registry_endpoint: self.plan.chosen.registry_endpoint.as_ref(),
-            snapshot_keys: snapshot_keys.as_ref(),
             say: self.env.say,
         };
         let (note, keeper) = super::install::make(&inputs).await?;
@@ -790,11 +798,10 @@ impl Release<'_> {
 
     /// The person's cluster, read through their context with preflight,
     /// and the registry it pulls from: kept among the choices once
-    /// preflight finds every requirement met. A bucket chosen that this
-    /// machine cannot reach is asked from the cluster, in a short-lived pod
-    /// of Tenir's own image, which it copies into the registry first, as the
-    /// step `images` would. It leaves nothing on the cluster, so it asks
-    /// nothing.
+    /// preflight finds every requirement met. When the settings for
+    /// snapshots name a Secret that is not in ate-system yet, it says how to
+    /// make it and waits until it is there. It leaves nothing on the
+    /// cluster, so it asks nothing.
     async fn preflight(&self, state: &mut State) -> anyhow::Result<Outcome> {
         let chosen = &self.plan.chosen;
         let Some(context) = chosen.context.clone() else {
@@ -808,11 +815,28 @@ impl Release<'_> {
             ));
         };
         let prepared = self.credentials(state, &registry)?;
-        let kept = state.images.as_ref().map(|made| made.tenir_image.clone());
-        let cluster = match &chosen.snapshot {
-            Some(bucket) => self.bucket_from_cluster(kept, &registry, &prepared, &context, bucket),
-            None => Cluster::Skip("no bucket is named".to_owned()),
-        };
+        let storage = chosen
+            .snapshot_storage
+            .clone()
+            .map(SnapshotStorage::Settings);
+        if let Some(storage) = &storage
+            && let Some(why) = self
+                .secret_waits(storage, &context, chosen.kubeconfig.as_deref(), None)
+                .await?
+        {
+            // What was given is kept, so that the run again that the wait
+            // asks for, with no flags, takes the same cluster and settings.
+            state.chosen.context = Some(context.clone());
+            state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
+            state.chosen.registry = Some(registry.clone());
+            state
+                .chosen
+                .snapshot_storage
+                .clone_from(&chosen.snapshot_storage);
+            state.chosen.snapshot = None;
+            self.env.store.save(state)?;
+            return Ok(Outcome::Waits(why));
+        }
         (self.env.say)(&format!(
             "Reading the cluster {} through the context {context} with tenir preflight.",
             chosen.cluster
@@ -822,8 +846,7 @@ impl Release<'_> {
             &context,
             Some(&registry),
             prepared.read_source(),
-            chosen.snapshot.as_ref(),
-            cluster,
+            storage.as_ref(),
             chosen.database_volume.as_ref(),
         )
         .await
@@ -839,7 +862,14 @@ impl Release<'_> {
         state.chosen.context = Some(context.clone());
         state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
         state.chosen.registry = Some(registry);
-        state.chosen.snapshot.clone_from(&chosen.snapshot);
+        state
+            .chosen
+            .snapshot_storage
+            .clone_from(&chosen.snapshot_storage);
+        // The settings replace the bucket that a state of 0.8.0 or 0.8.1 kept.
+        if state.chosen.snapshot_storage.is_some() {
+            state.chosen.snapshot = None;
+        }
         state
             .chosen
             .image_credential_provider
@@ -854,78 +884,58 @@ impl Release<'_> {
         ))))
     }
 
-    /// How preflight asks the bucket from the cluster, when this machine
-    /// cannot reach it: with Tenir's own image in the registry, `kept` by
-    /// the step `images`, or else copied there alone then, and the
-    /// registry's read credentials for the pod's pull when the nodes pull
-    /// with a pull secret.
-    fn bucket_from_cluster<'a>(
-        &'a self,
-        kept: Option<String>,
-        registry: &'a str,
-        prepared: &'a super::credentials::Prepared,
-        context: &'a str,
-        bucket: &'a Bucket,
-    ) -> Cluster<'a> {
-        Cluster::Ask(Box::pin(async move {
-            let chosen = &self.plan.chosen;
-            let image = match kept {
-                Some(image) => image,
-                None => {
-                    (self.env.say)(&format!(
-                        "{} does not answer this machine: copying Tenir's own image into {registry}, for the cluster to ask it.",
-                        bucket.bucket
-                    ));
-                    self.copy_tenir_image(registry, prepared)
-                        .await
-                        .map_err(|e| {
-                            format!("Tenir's image could not be copied into {registry}: {e:#}")
-                        })?
-                }
-            };
-            let pull = if chosen.registry_auth.pull_secret {
-                Some(prepared.read_json().map_err(|e| format!("{e:#}"))?)
-            } else {
-                None
-            };
-            let client = pod::client(chosen.kubeconfig.as_deref(), Some(context))
-                .await
-                .map_err(|e| format!("{e:#}"))?;
-            (self.env.say)(&format!(
-                "Asking {} from the cluster, with {image} in a pod in {} that preflight removes after.",
-                bucket.bucket,
-                pod::NAMESPACE
-            ));
-            Ok(pod::InCluster {
-                client,
-                image,
-                pull,
-            })
-        }))
-    }
-
-    /// Tenir's own image alone, copied into the registry as the step
-    /// `images` copies it, from `--images-from` when given.
-    async fn copy_tenir_image(
+    /// Why the run waits for the Secret that `storage` has the object-store
+    /// plugin read, when it is not in Agent Substrate's namespace yet, with
+    /// the commands that make it, from `file` when the keys' file is known.
+    /// `None` when it is there, or when whether it is could not be read:
+    /// preflight then says why.
+    async fn secret_waits(
         &self,
-        registry: &str,
-        prepared: &super::credentials::Prepared,
-    ) -> anyhow::Result<String> {
-        let chosen = &self.plan.chosen;
-        let path = RegistryPath::parse(registry)
-            .map_err(|e| anyhow::anyhow!("the cluster's registry: {e}"))?;
-        let layouts = chosen
-            .images_from
-            .as_deref()
-            .map(copy_images::open_layouts)
-            .transpose()?;
-        copy_images::copy_tenir_own(
-            &path,
-            &chosen.image_repository,
-            &prepared.copy_source(),
-            layouts.as_ref(),
-        )
-        .await
+        storage: &SnapshotStorage,
+        context: &str,
+        kubeconfig: Option<&std::path::Path>,
+        file: Option<&std::path::Path>,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(secret) = storage.secret() else {
+            return Ok(None);
+        };
+        let reader = super::cluster::reader(kubeconfig, context)
+            .await
+            .map_err(|e| anyhow::anyhow!("reading {context}: {e}"))?;
+        if !matches!(
+            snapshot_storage::secret_there(&reader, secret).await,
+            Ok(false)
+        ) {
+            return Ok(None);
+        }
+        let kubeconfig = kubeconfig.map(|p| p.display().to_string());
+        let whose = match storage {
+            SnapshotStorage::Settings(_) => "that the settings for snapshots name",
+            SnapshotStorage::Bucket(_) => {
+                "of the bucket that the record's charter names in the form of 0.8.0 and 0.8.1"
+            }
+        };
+        Ok(Some(format!(
+            "the Secret {secret} {whose} is not in {} yet. Make it there with the keys of your store, from a file of plain NAME=value lines, with no quotes and no export, which kubectl would keep or refuse, then run tenir onboard again:\n{}",
+            snapshot_storage::namespace(),
+            snapshot_storage::secret_commands(secret, Some(context), kubeconfig.as_deref(), file)
+        )))
+    }
+}
+
+/// Where snapshots go, as the step install checks it before the build: the
+/// settings chosen, or the bucket that a state of 0.8.0 or 0.8.1 kept and
+/// the record's charter names, with its keys' file, for the commands.
+fn install_storage(
+    chosen: &super::state::Choices,
+) -> (Option<SnapshotStorage>, Option<std::path::PathBuf>) {
+    match (&chosen.snapshot_storage, &chosen.snapshot) {
+        (Some(settings), _) => (Some(SnapshotStorage::Settings(settings.clone())), None),
+        (None, Some(old)) => (
+            old.charter_form().map(SnapshotStorage::Bucket),
+            Some(old.keys.clone()),
+        ),
+        (None, None) => (None, None),
     }
 }
 
@@ -948,7 +958,7 @@ mod tests {
             kubeconfig: None,
             registry: None,
             registry_auth: Default::default(),
-            snapshot: None,
+            snapshot_storage: None,
             image_credential_provider: None,
             database_volume: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
@@ -1270,5 +1280,43 @@ mod tests {
         assert_eq!(state.chosen.team.as_deref(), Some("growth"));
         assert!(state.agreed.cluster.is_none(), "nothing was agreed");
         assert!(state.chosen.context.is_none(), "no context was read");
+    }
+
+    #[test]
+    fn the_step_install_checks_the_secret_of_the_bucket_a_state_of_0_8_0_kept() {
+        let mut chosen = state::Choices {
+            snapshot: Some(state::LegacyBucket {
+                endpoint: "https://fsn1.your-objectstorage.com".into(),
+                bucket: "acme-snapshots".into(),
+                region: "fsn1".into(),
+                keys: "/home/alice/snapshot-keys.env".into(),
+            }),
+            ..state::Choices::default()
+        };
+        let (storage, file) = install_storage(&chosen);
+        let storage = storage.expect("the bucket");
+        assert_eq!(storage.secret(), Some("ate-snapshot-store-keys"));
+        assert_eq!(storage.location().as_deref(), Some("s3://acme-snapshots/"));
+        assert_eq!(
+            file.as_deref(),
+            Some(std::path::Path::new("/home/alice/snapshot-keys.env"))
+        );
+        // The settings, once given, take its place.
+        chosen.snapshot_storage = Some(tenir_record::charter::SnapshotSettings {
+            settings: [(
+                "storage.snapshotLocation".to_owned(),
+                "gs://acme/".to_owned(),
+            )]
+            .into(),
+            plugin: Default::default(),
+            secret: None,
+        });
+        let (storage, file) = install_storage(&chosen);
+        assert_eq!(
+            storage.and_then(|s| s.location()).as_deref(),
+            Some("gs://acme/")
+        );
+        assert_eq!(file, None);
+        assert_eq!(install_storage(&state::Choices::default()).0, None);
     }
 }

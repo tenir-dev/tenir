@@ -289,32 +289,6 @@ async fn copy_one(
     }
 }
 
-/// Tenir's own image alone, copied into `registry` from `repository` as
-/// [`copy_release`] copies it, under the release's tag: its name there,
-/// pinned by its digest. One there already is left alone.
-pub async fn copy_tenir_own(
-    registry: &RegistryPath,
-    repository: &str,
-    credentials: &CredentialSource,
-    layouts: Option<&Layouts>,
-) -> anyhow::Result<String> {
-    let packs = super::packs()?;
-    let Some(wanted) = mirror::tenir_copy(&packs, registry, repository) else {
-        anyhow::bail!("this build's packs name no image of Tenir's own");
-    };
-    let tag = tag_of(&wanted, Some(&wanted.from));
-    let copied = copy_one(
-        &wanted,
-        tag.as_deref(),
-        credentials,
-        &[],
-        copy::JOBS,
-        layouts,
-    )
-    .await?;
-    Ok(copied.to)
-}
-
 /// The images of the layouts in `dir`.
 pub fn open_layouts(dir: &Path) -> anyhow::Result<Layouts> {
     Layouts::open(dir).with_context(|| format!("reading the image layouts in {}", dir.display()))
