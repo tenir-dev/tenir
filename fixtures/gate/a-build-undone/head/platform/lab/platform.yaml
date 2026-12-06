@@ -1,7 +1,7 @@
 kind: Platform
 version: v1alpha1
 cluster: lab
-release: 0.8.0
+release: 0.8.1
 components:
 - name: argo-cd
   pack: argo-cd
@@ -14,7 +14,7 @@ components:
   - growth/triage
 - name: tenir
   pack: tenir
-  version: v0.8.0
+  version: v0.8.1
   parameters:
     recordRepository: https://github.com/acme/record.git
   reason: Ops set the keeper up to carry it.
