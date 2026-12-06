@@ -102,14 +102,14 @@ template_yaml() {
 # fetch_any <actor ref> <path after the host, with its query encoded> <extra query> <host...>:
 # the sample agent calls https://<host><path> for each host in turn, through the
 # egress gateway, until one answers. Logs each try; prints the JSON of the first
-# answer that has a status, or of the last try.
+# answer with status 200, or of the last try.
 fetch_any() {
   local ref=$1 path=$2 extra=$3 host out
   shift 3
   for host in "$@"; do
-    out=$(MAXTIME=90 via "${ref}" "/fetch?url=https://${host}${path}&header=Authorization&value=Bearer%20placeholder${extra}" | head -n 1)
+    out=$(MAXTIME=90 via "${ref}" "/fetch?url=https://${host}${path}&header=Authorization&value=Bearer%20placeholder&h=User-Agent:Mozilla/5.0${extra}" | head -n 1)
     log "  fetch https://${host}${path}: ${out:0:260}" >&2
-    if jq -e '.status' <<<"${out}" >/dev/null 2>&1; then printf '%s\n' "${out}"; return 0; fi
+    if [[ "$(jq -r '.status // empty' <<<"${out}" 2>/dev/null)" == 200 ]]; then printf '%s\n' "${out}"; return 0; fi
   done
   printf '%s\n' "${out}"
 }

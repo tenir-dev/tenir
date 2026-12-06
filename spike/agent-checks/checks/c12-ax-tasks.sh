@@ -37,7 +37,17 @@ run ax apply -a "${AS}" -f - <"${OUT}/c12-gateway.yaml"
 run ax get gateways -a "${AS}"
 
 # Tenir's run driver names a task <workload>-<run id>, run_id = 20261120t070003-7f3a
-SCRIPT='import urllib.request, ssl\nctx = ssl.create_default_context(cafile="/run/ate/egress-trust-bundle/trust-bundle.pem")\nfor host in ["echo.spike.svc", "httpbin.org", "postman-echo.com"]:\n    try:\n        r = urllib.request.Request("https://" + host + ("/who" if host.startswith("echo") else "/headers"), headers={"Authorization": "Bearer placeholder"})\n        print("ECHO", host, urllib.request.urlopen(r, context=ctx, timeout=30).read().decode(), flush=True)\n    except Exception as e:\n        print("TRY", host, repr(e), flush=True)'
+read -r -d '' SCRIPT <<'PY'
+import urllib.request, ssl
+ctx = ssl.create_default_context(cafile="/run/ate/egress-trust-bundle/trust-bundle.pem")
+for host in ["echo.spike.svc", "httpbin.org", "postman-echo.com"]:
+    try:
+        path = "/who" if host.startswith("echo") else "/headers"
+        r = urllib.request.Request("https://" + host + path, headers={"Authorization": "Bearer placeholder", "User-Agent": "Mozilla/5.0"})
+        print("ECHO", host, urllib.request.urlopen(r, context=ctx, timeout=30).read().decode().replace("\n", " "), flush=True)
+    except Exception as e:
+        print("TRY", host, repr(e), flush=True)
+PY
 task_yaml() { # <name> <gateway or empty>
   jq -n --arg n "$1" --arg s "${SCRIPT}" --arg g "$2" '
     "apiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: \($n)\n  atespace: growth\nspec:\n  commands: [\"python3\", \"-c\", \($s | @json)]\n" + (if $g != "" then "  gateway: {name: \($g)}\n" else "" end)' -r

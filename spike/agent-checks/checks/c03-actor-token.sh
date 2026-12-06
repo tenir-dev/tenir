@@ -98,12 +98,22 @@ jq 'del(.status)
   "${OUT}/egress-before.json" >"${OUT}/egress-after.json"
 kubectl replace -f "${OUT}/egress-after.json" 2>&1 | tee -a "${CHECK_LOG}"
 kubectl -n ate-system rollout status deployment/atenet-egress --timeout=5m 2>&1 | tee -a "${CHECK_LOG}"
+# The old pod serves the connections it has until it ends (run 10: its log took the calls); new actors use the new pod.
+for _ in $(seq 1 60); do
+  [[ "$(kubectl -n ate-system get pods -l app=atenet-egress --no-headers 2>/dev/null | wc -l)" == 1 ]] && break
+  sleep 3
+done
+kubectl -n ate-system get pods -l app=atenet-egress 2>&1 | tee -a "${CHECK_LOG}"
 sleep 5
-out=$(fetch_any "${AS}/nightly-triage--c1" /who "" echo.spike.svc echo.spike.svc.cluster.local)
+run kate create actor nightly-triage--c4 --template=sample -a "${AS}"
+policy https://agents.tenir-door.svc 900 echo.spike.svc echo.spike.svc.cluster.local agents.tenir-door.svc agents.tenir-door.svc.cluster.local | kate_in create egress-policy nightly-triage--c4 -a "${AS}" -f - | tail -n 1
+run kate create actor wrongaud--c5 --template=sample -a "${AS}"
+policy https://other.example.com 900 agents.tenir-door.svc agents.tenir-door.svc.cluster.local | kate_in create egress-policy wrongaud--c5 -a "${AS}" -f - | tail -n 1
+out=$(fetch_any "${AS}/nightly-triage--c4" /who "" echo.spike.svc echo.spike.svc.cluster.local)
 result "C3 patched egress, in-cluster echo server: $(jq -c '{status, body: (.body | .[0:200])}' <<<"${out}")"
-out=$(fetch_any "${AS}/nightly-triage--c1" "/growth/release-helper/note%3Fname%3Dwho" "&h=Tenir-Session:${sess}" agents.tenir-door.svc agents.tenir-door.svc.cluster.local)
+out=$(fetch_any "${AS}/nightly-triage--c4" "/growth/release-helper/note%3Fname%3Dwho" "&h=Tenir-Session:${sess}" agents.tenir-door.svc agents.tenir-door.svc.cluster.local)
 result "C3 patched egress, actor token at the door: $(jq -c '{status, body: (.body | .[0:160]), error}' <<<"${out}")"
 kubectl -n tenir-door logs deploy/door -c stub 2>&1 | grep '"kind":"authz"' | tail -n 3 | tee -a "${CHECK_LOG}"
-out=$(fetch_any "${AS}/wrongaud--c3" "/growth/release-helper/whoami" "&h=Tenir-Session:${sess}" agents.tenir-door.svc agents.tenir-door.svc.cluster.local)
+out=$(fetch_any "${AS}/wrongaud--c5" "/growth/release-helper/whoami" "&h=Tenir-Session:${sess}" agents.tenir-door.svc agents.tenir-door.svc.cluster.local)
 result "C3 patched egress, a token with another audience at the door: $(jq -c '{status, body: (.body | .[0:120])}' <<<"${out}")"
 snapshot_cluster c03

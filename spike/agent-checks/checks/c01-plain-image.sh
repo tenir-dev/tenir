@@ -82,15 +82,20 @@ result "C1 slow image after waiting 15 s: $(tail -n 1 <<<"${out}")"
 
 step "C1: the control: the same image's busybox httpd, a static server, as the template's command"
 template_yaml "${AS}" httpd-ctl "${SAMPLE}" yes \
-  | jq '.containers[0].command = ["/bin/sh", "-c", "mkdir -p /www && echo ok > /www/healthz && exec busybox httpd -f -p 80 -h /www"]' \
+  | jq '.containers[0].command = ["/bin/sh", "-c", "mkdir -p /www && echo ok > /www/healthz && exec busybox httpd -f -vv -p 80 -h /www"]' \
   | run kate_in create actor-template -f -
 run kate create actor h1 --template=httpd-ctl -a "${AS}"
+# (its log says why, when it does not come up)
 result "C1 control httpd, first start, time to 200 (ms, requests, last): $(until_200 "${AS}/h1" /healthz)"
+kate logs actor h1 -a "${AS}" 2>&1 | grep -a -v 'I1206\|gVisor' | tail -n 8 | cut -c1-300 | tee -a "${CHECK_LOG}"
+kate get actor h1 -a "${AS}" | tee -a "${CHECK_LOG}"
 for i in 1 2 3; do
   kate suspend actor h1 -a "${AS}" --mode=sync >/dev/null 2>&1
   result "C1 control httpd, resume ${i}, time to 200: $(until_200 "${AS}/h1" /healthz)"
 done
 
+suspend_all() { kate get actors -a "${AS}" | awk 'NR > 1 && $4 == "ACTOR_STATE_RUNNING" {print $2}' | while read -r a; do kate suspend actor "${a}" -a "${AS}" >/dev/null 2>&1; done; }
+suspend_all
 step "C1: resume time against the session's CPU limit (the sample, 250 m to 2 CPUs)"
 for cpu in 250 500 1000 2000; do
   template_yaml "${AS}" "cpu-${cpu}" "${SAMPLE}" yes "${cpu}" 536870912 | run kate_in create actor-template -f -
@@ -100,6 +105,20 @@ for cpu in 250 500 1000 2000; do
     kate suspend actor "cpu${cpu}" -a "${AS}" --mode=sync >/dev/null 2>&1
     result "C1 ${cpu} m: resume ${i}, time to 200: $(until_200 "${AS}/cpu${cpu}" /healthz)"
   done
+  kate suspend actor "cpu${cpu}" -a "${AS}" --mode=sync >/dev/null 2>&1
+done
+
+step "C1: resume time at 250 m for the other snapshot fidelities (root filesystem; memory), with a kept directory"
+for fid in ROOTFS MEMORY; do
+  template_yaml "${AS}" "fid-${fid,,}" "${SAMPLE}" yes 250 536870912 \
+    | jq --arg f "SNAPSHOT_FIDELITY_${fid}" '.snapshotConfig.preferredFidelity = $f' | run kate_in create actor-template -f -
+  run kate create actor "fid-${fid,,}" --template="fid-${fid,,}" -a "${AS}"
+  result "C1 ${fid}: first start, time to 200: $(until_200 "${AS}/fid-${fid,,}" /healthz)"
+  for i in 1 2 3 4; do
+    ms=$(ms_in_pod "kate suspend actor fid-${fid,,} -a ${AS} --mode=sync")
+    result "C1 ${fid}: resume ${i} (suspend ${ms} ms rc), time to 200: $(until_200 "${AS}/fid-${fid,,}" /healthz); whoami $(via "${AS}/fid-${fid,,}" /whoami | head -n 1 | cut -c1-120)"
+  done
+  kate suspend actor "fid-${fid,,}" -a "${AS}" --mode=sync >/dev/null 2>&1
 done
 
 step "C1: an agent that keeps no files: a template with the trust bundle volume only, at VOLUMES and at ROOTFS fidelity, and the same with an empty durable directory"
