@@ -1,0 +1,7 @@
+# release-helper stops listing claims/escalations, whose file still names it in reach.agents.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/release-helper changed: serve", outcome: refused, why: "claims/escalations, which reaches it, and it does not list claims/escalations among its callers" }

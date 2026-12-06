@@ -289,6 +289,9 @@ impl Judge<'_> {
             if self.tenirs() && self.draft_ended(charter, w) {
                 return allowed("its draft period ended, so Tenir retires it");
             }
+            if let Some(why) = self.reached_by(w, None) {
+                return refused(why);
+            }
             return self.decide(
                 vec![self.need(team, charter, "only its team retires a workload")],
                 "",
@@ -303,6 +306,12 @@ impl Judge<'_> {
             return refused(format!(
                 "the charter of {} does not allow {kind}s in gVisor sandboxes",
                 charter.cluster
+            ));
+        }
+        // Before what it still needs: a name that no draft mends.
+        if workload.is_agent() && w.name.as_str().contains("--") {
+            return refused(format!(
+                "an agent's name may not contain \"--\": its actors are named after it, as <agent>--<hash> ({w})"
             ));
         }
         let missing = workload.missing(dir.scenarios.len());
@@ -369,9 +378,10 @@ impl Judge<'_> {
     }
 
     /// What is wrong with the workload that no one's approval mends, as the
-    /// rules of an agent and of what it names say: its name, its service
-    /// targets, its callers, the scenarios that suit its type, the agents it
-    /// reaches and what "move everyone" asks of its files.
+    /// rules of an agent and of what it names say: the scenarios that suit
+    /// its type, the agents it reaches, the workloads that reach it, its
+    /// service targets, its tenants and what "move everyone" asks of its
+    /// files.
     fn misplaced(
         &self,
         w: &WorkloadRef,
@@ -389,12 +399,10 @@ impl Judge<'_> {
         if let Some(why) = self.agent_reach(w, workload) {
             return Some(why);
         }
-        let serve = workload.serve.as_ref()?;
-        if w.name.as_str().contains("--") {
-            return Some(format!(
-                "an agent's name may not contain \"--\": its actors are named after it, as <agent>--<hash> ({w})"
-            ));
+        if let Some(why) = self.reached_by(w, Some(workload)) {
+            return Some(why);
         }
+        let serve = workload.serve.as_ref()?;
         if let Some(resume) = &serve.resume_within
             && resume.seconds() > RESUME_LIMIT_SECONDS
         {
@@ -442,17 +450,53 @@ impl Judge<'_> {
                     "it may reach agent {named}, which the record does not hold"
                 ));
             };
-            let Some(serve) = agent
+            if !agent.workload.is_agent() {
+                return Some(format!("it may reach {named}, which is not an agent"));
+            }
+            if agent.workload.completeness(agent.scenarios.len()) == Completeness::Declared {
+                return Some(format!(
+                    "it may reach agent {named}, which is only declared: it is not accepted yet, and its callers are not settled"
+                ));
+            }
+            let lists = agent
                 .workload
                 .serve
                 .as_ref()
-                .filter(|_| agent.workload.is_agent())
-            else {
-                return Some(format!("it may reach {named}, which is not an agent"));
-            };
-            if !serve.callers.contains(&me) {
+                .is_some_and(|serve| serve.callers.contains(&me));
+            if !lists {
                 return Some(format!(
                     "it may reach agent {named}, which does not list {w} among its callers"
+                ));
+            }
+        }
+        None
+    }
+
+    /// The workloads that reach `w` as an agent, each of which `w` must
+    /// still list among its callers: `now` is `w` as it is in the head, and
+    /// `None` when the change retires it. A workload that is only declared
+    /// has settled nothing yet, and is not asked.
+    fn reached_by(&self, w: &WorkloadRef, now: Option<&Workload>) -> Option<String> {
+        let serve = now.filter(|n| n.is_agent()).and_then(|n| n.serve.as_ref());
+        for (other, dir) in &self.head.workloads {
+            let reaches = other != w && dir.workload.reach.agents.contains(w);
+            if !reaches || dir.workload.completeness(dir.scenarios.len()) == Completeness::Declared
+            {
+                continue;
+            }
+            if now.is_none() {
+                return Some(format!(
+                    "{other}, which still reaches it, names it in reach.agents: retire or change {other} first"
+                ));
+            }
+            let Some(serve) = serve else {
+                return Some(format!(
+                    "{other}, which reaches it, names it as an agent, and it is not one"
+                ));
+            };
+            if !serve.callers.contains(&Caller::Workload(other.clone())) {
+                return Some(format!(
+                    "{other}, which reaches it, and it does not list {other} among its callers"
                 ));
             }
         }
