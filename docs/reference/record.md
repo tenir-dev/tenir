@@ -222,18 +222,18 @@ A bucket in an S3-compatible object store, the form that Tenir 0.8.0 and 0.8.1 w
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `bucket` | `BucketName` | yes | The bucket, which must exist. |
-| `endpoint` | `StorageEndpoint` | yes | Where the object store answers, such as `https://fsn1.your-objectstorage.com`. |
+| `endpoint` | `StorageEndpoint` | yes | Where the object store answers, such as `https://objects.example.com`. |
 | `region` | `StorageRegion` | no | The store's region. Without it, `us-east-1`, which stores with no regions of their own accept. |
 
 ### `SnapshotSettings`
 
-Agent Substrate's storage settings and the environment of its object-store plugin, under their own names, which Tenir passes on unchanged and keeps no list of. The plugin speaks S3 and GCS.
+Agent Substrate's storage settings and the environment of its object-store plugin, under their own names, which Tenir passes on unchanged and keeps no list of: which stores the plugin speaks is upstream's to say.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `plugin` | map of string | no | The environment of both object-store plugin sidecars, such as `ATE_STORAGE_BACKEND: s3` and the `AWS_*` variables its S3 backend reads. Without it, the plugin's default backend, GCS, with the credentials of the pods' identity. |
+| `plugin` | map of string | no | The environment of both object-store plugin sidecars, such as `ATE_STORAGE_BACKEND` and the variables its backend reads. Without it, the plugin's default backend, with the pods' own identity. |
 | `secret` | `Name` | no | A Secret that ops made in `ate-system`, whose keys become the plugin's environment too, such as an S3 store's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Tenir checks that it is there and never reads it. |
-| `settings` | map of string | yes | The installer's storage settings: `storage.snapshotLocation`, which is needed, such as `s3://acme-snapshots/` or `gs://acme-snapshots/`, and the others of the `storage.` group, such as `storage.bucketName` and `storage.transferGSAName`, and `gcp.projectID`. |
+| `settings` | map of string | yes | The installer's storage settings: `storage.snapshotLocation`, which is needed, such as `s3://acme-snapshots/`, and the others of the `storage.` group, such as `storage.bucketName` and `storage.transferGSAName`, and `gcp.projectID`. |
 
 ### `SnapshotStorage`
 
