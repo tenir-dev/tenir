@@ -92,8 +92,9 @@ pub fn run(args: &RunDriver) -> anyhow::Result<ExitCode> {
         .enable_all()
         .build()
         .context("starting the async runtime")?;
-    let (result, checked, check) = runtime.block_on(async {
+    let (result, published, checked, check) = runtime.block_on(async {
         let (result, checked, check) = outcome(args).await;
+        let published = tenir_keeper::matters::filtered(serde_json::to_value(&result)?);
         // The result goes onto the Job on every way out, so that the keeper
         // judges a run that could not start as a failed run.
         if let (Some(job), Some(namespace)) = (&args.job, &args.job_namespace) {
@@ -101,24 +102,29 @@ pub fn run(args: &RunDriver) -> anyhow::Result<ExitCode> {
                 .await
                 .context("the cluster")?;
             writer
-                .write_result(namespace, job, &serde_json::to_value(&result)?)
+                .write_result(namespace, job, &published)
                 .await
                 .with_context(|| format!("writing the result onto Job {namespace}/{job}"))?;
         }
-        anyhow::Ok((result, checked, check))
+        anyhow::Ok((result, published, checked, check))
     })?;
-    println!("{}", serde_json::to_string(&result)?);
+    println!("{published}");
     let checked_ok = match &checked {
         None => check.is_none(),
         Some(Ok(ran)) => {
             println!(
                 "{}",
-                serde_json::json!({ "check": { "exitCode": ran.exit_code, "stdout": ran.stdout, "stderr": ran.stderr } })
+                tenir_keeper::matters::filtered(
+                    serde_json::json!({ "check": { "exitCode": ran.exit_code, "stdout": ran.stdout, "stderr": ran.stderr } })
+                )
             );
             ran.exit_code == 0
         }
         Some(Err(e)) => {
-            println!("{}", serde_json::json!({ "check": { "error": e } }));
+            println!(
+                "{}",
+                tenir_keeper::matters::filtered(serde_json::json!({ "check": { "error": e } }))
+            );
             false
         }
     };

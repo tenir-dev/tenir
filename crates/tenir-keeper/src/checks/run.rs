@@ -124,7 +124,12 @@ pub fn used_mebibytes(result: &RunResult, placed: &Placed) -> u64 {
 /// What one finished run did against its workload's promise.
 pub fn judge(result: &RunResult, placed: &Placed) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let mut found = |cause, evidence: String| findings.push(Finding { cause, evidence });
+    let mut found = |cause, evidence: String| {
+        findings.push(Finding {
+            cause,
+            evidence: tenir_secrets::filter(&evidence).text,
+        })
+    };
     let limit = placed.finish_within.seconds();
     match (result.outcome, result.ran_for_seconds) {
         (Outcome::Deadline, _) => found(
@@ -140,17 +145,8 @@ pub fn judge(result: &RunResult, placed: &Placed) -> Vec<Finding> {
     match (result.outcome, result.exit_code) {
         (Outcome::Exited, Some(0)) | (Outcome::Deadline, _) => {}
         (Outcome::Exited, Some(code)) => found(Cause::Failed, format!("it exited with {code}")),
-        (outcome, _) => found(
-            Cause::Failed,
-            format!(
-                "it did not finish ({outcome:?}){}",
-                result
-                    .detail
-                    .as_ref()
-                    .map(|d| format!(": {d}"))
-                    .unwrap_or_default()
-            ),
-        ),
+        (Outcome::NoResult, _) => found(Cause::Failed, "its Job finished without a result".into()),
+        (outcome, _) => found(Cause::Failed, format!("it did not finish ({outcome:?})")),
     }
     let memory = limit_bytes(result, placed);
     // The usage records can stop short of the limit that killed the run.
@@ -305,8 +301,8 @@ pub fn last_of(jobs: &[Job], placed: &Placed) -> Option<RunCheck> {
                 .and_then(|r| serde_json::from_value::<RunResult>(r).ok())
                 .unwrap_or_else(|| {
                     let ended = match &found.state {
-                        JobState::Failed { reason, message } => {
-                            format!("it failed ({reason}: {message})")
+                        JobState::Failed { reason, .. } => {
+                            format!("it failed ({reason})")
                         }
                         _ => "it succeeded".to_owned(),
                     };

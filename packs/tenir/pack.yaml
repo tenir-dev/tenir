@@ -81,7 +81,7 @@ steps:
     - id: keeper
       class: platform-install
       undo: revert
-      renders: [namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml, slack.yaml, agent.yaml, console.yaml]
+      renders: [namespace.yaml, rbac.yaml, keeper.yaml, keeper-ingress.yaml, engine.yaml, slack.yaml, agent.yaml, console.yaml]
       checks: [keeper]
   # Tenir moves itself in two steps. The release it runs renders the first,
   # which changes only the keeper's image; the keeper restarts on the new
@@ -97,7 +97,7 @@ steps:
     - id: keeper
       class: platform-upgrade
       undo: restore
-      renders: [namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml, slack.yaml, agent.yaml, console.yaml]
+      renders: [namespace.yaml, rbac.yaml, keeper.yaml, keeper-ingress.yaml, engine.yaml, slack.yaml, agent.yaml, console.yaml]
       checks: [keeper]
   remove:
     - id: keeper

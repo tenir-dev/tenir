@@ -78,7 +78,10 @@ pub fn judge(
                 .build()
                 .is_ok_and(|re| re.is_match(&result.output));
             let verb = if matched { "matched" } else { "did not match" };
-            (matched, format!("the agent's output {verb} {pattern:?}"))
+            (
+                matched,
+                cut(&format!("the agent's output {verb} {pattern:?}")),
+            )
         }
         Check::Command(argv) => match command {
             Some(Ok(ran)) => {
@@ -119,6 +122,7 @@ fn at(t: jiff::Timestamp) -> Timestamp {
 
 /// Evidence stays short and on one line.
 fn cut(text: &str) -> String {
+    let text = tenir_secrets::filter(text).text;
     let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(300) {
         Some((at, _)) => format!("{}…", &line[..at]),

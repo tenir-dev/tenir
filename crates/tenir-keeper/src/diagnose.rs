@@ -166,6 +166,22 @@ fn cut(line: &str) -> String {
 
 /// Where the run's failure started.
 pub fn diagnose(clues: &Clues<'_>) -> Diagnosis {
+    let mut diagnosis = classify(clues);
+    // Classify the original data. Only the reading and its evidence leave here.
+    for text in diagnosis
+        .evidence
+        .iter_mut()
+        .chain([&mut diagnosis.because])
+    {
+        *text = tenir_secrets::filter(text).text;
+    }
+    if let Origin::Reach { host } | Origin::Outside { host } = &mut diagnosis.origin {
+        *host = tenir_secrets::filter(host).text;
+    }
+    diagnosis
+}
+
+fn classify(clues: &Clues<'_>) -> Diagnosis {
     let run = clues.run;
     let tail = run.result.log_tail.as_str();
     let mut evidence: Vec<String> = run
@@ -225,7 +241,8 @@ pub fn diagnose(clues: &Clues<'_>) -> Diagnosis {
         let may_reach = reach.hosts.iter().any(|h| h.as_str() == host)
             || reach.repositories.iter().any(|r| r.host() == host)
             || clues.model_host == Some(host.as_str());
-        let line = tail
+        let text = tenir_secrets::filter(tail).text;
+        let line = text
             .lines()
             .rev()
             .find(|l| l.contains(&host))
@@ -272,7 +289,10 @@ pub fn diagnose(clues: &Clues<'_>) -> Diagnosis {
             .or_else(|| tail.lines().rev().find_map(url_host))
             .or_else(|| clues.model_host.map(str::to_owned))
             .unwrap_or_else(|| "a host outside".into());
-        evidence.push(format!("log: {}", cut(line)));
+        let text = tenir_secrets::filter(tail).text;
+        if let Some(line) = outside_trouble(&text) {
+            evidence.push(format!("log: {}", cut(line)));
+        }
         return Diagnosis {
             because: format!("{host} did not answer as it should"),
             origin: Origin::Outside { host },

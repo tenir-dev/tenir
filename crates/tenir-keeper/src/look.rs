@@ -74,9 +74,8 @@ fn allowed(look: &Look, headers: &HeaderMap) -> bool {
 
 /// An answer, through the secret filter and cut to [`LIMIT`].
 fn answer(value: &Value) -> Response {
-    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
-    let filtered = tenir_secrets::filter(&text).text;
-    let mut body = filtered;
+    let value = crate::matters::filtered(value.clone());
+    let mut body = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".into());
     if body.len() > LIMIT {
         let mut end = LIMIT;
         while !body.is_char_boundary(end) {
@@ -94,7 +93,11 @@ fn answer(value: &Value) -> Response {
 }
 
 fn refused(status: StatusCode, why: &str) -> Response {
-    (status, axum::Json(json!({ "error": why }))).into_response()
+    (
+        status,
+        axum::Json(json!({ "error": tenir_secrets::filter(why).text })),
+    )
+        .into_response()
 }
 
 /// `GET /engine/look/state`: the keeper's own report, as the people's

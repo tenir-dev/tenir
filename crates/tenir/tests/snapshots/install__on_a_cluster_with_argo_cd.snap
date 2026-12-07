@@ -377,6 +377,34 @@ spec:
   - Ingress
   - Egress
 ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+  labels:
+    app.kubernetes.io/managed-by: tenir
+  name: tenir-keeper
+  namespace: tenir-system
+spec:
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: tenir-agent
+    - podSelector:
+        matchExpressions:
+        - key: tenir.dev/engine-job
+          operator: Exists
+    ports:
+    - port: 8081
+      protocol: TCP
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tenir-keeper
+  policyTypes:
+  - Ingress
+---
 apiVersion: v1
 data:
   TENIR_CLUSTER: lab
