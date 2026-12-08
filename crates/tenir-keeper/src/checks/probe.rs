@@ -78,6 +78,20 @@ fn images(spec: Option<&PodSpec>) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// The seconds of each container's native `preStop` sleep.
+fn pre_stop_sleeps(spec: Option<&PodSpec>) -> std::collections::BTreeMap<String, i64> {
+    spec.map(|spec| {
+        spec.containers
+            .iter()
+            .filter_map(|c| {
+                let sleep = c.lifecycle.as_ref()?.pre_stop.as_ref()?.sleep.as_ref()?;
+                Some((c.name.clone(), sleep.seconds))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 fn worker_pools() -> ApiResource {
     ApiResource::from_gvk_with_plural(
         &GroupVersionKind::gvk("ate.dev", "v1", "WorkerPool"),
@@ -362,6 +376,9 @@ impl Probe for KubeProbe {
                         .unwrap_or(0)
                         .into(),
                     images: images(d.spec.as_ref().and_then(|s| s.template.spec.as_ref())),
+                    pre_stop_sleeps: pre_stop_sleeps(
+                        d.spec.as_ref().and_then(|s| s.template.spec.as_ref()),
+                    ),
                 }),
             WorkloadKind::StatefulSet => self
                 .reader
@@ -377,6 +394,9 @@ impl Probe for KubeProbe {
                         .unwrap_or(0)
                         .into(),
                     images: images(s.spec.as_ref().and_then(|s| s.template.spec.as_ref())),
+                    pre_stop_sleeps: pre_stop_sleeps(
+                        s.spec.as_ref().and_then(|s| s.template.spec.as_ref()),
+                    ),
                 }),
             WorkloadKind::DaemonSet => self
                 .reader
@@ -397,6 +417,9 @@ impl Probe for KubeProbe {
                         .unwrap_or(0)
                         .into(),
                     images: images(d.spec.as_ref().and_then(|s| s.template.spec.as_ref())),
+                    pre_stop_sleeps: pre_stop_sleeps(
+                        d.spec.as_ref().and_then(|s| s.template.spec.as_ref()),
+                    ),
                 }),
         })
     }

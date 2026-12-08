@@ -25,6 +25,12 @@ use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
 /// The pack parameter that has a failed install Job tried again.
 const TRY_AGAIN: &str = "tryAgain";
 
+/// How long a worker holds SIGTERM back when its pod ends, once the record
+/// has an agent: long enough for the session drivers to see the worker drain
+/// and suspend its sessions (cluster check C6b measured 0.3 s to see it and
+/// 0.5 to 1.6 s for a synchronous suspend).
+const DRAIN_SECONDS: u32 = 30;
+
 /// The door's identity for Agent Substrate's router: the account `door` in
 /// `tenir-door`. The router lists it once the record has an agent.
 const DOOR_IDENTITY: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
@@ -108,10 +114,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     let allocations: Vec<WorkloadAllocation> = record
         .workloads
         .values()
-        .filter(|dir| {
-            dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
-                && dir.workload.workload_type == WorkloadType::Task
-        })
+        .filter(|dir| dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared)
         .filter_map(|dir| dir.workload.allocation.clone())
         .collect();
     let tasks = record.workloads.values().any(|dir| {
@@ -216,17 +219,23 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         "Tasks run in gVisor sandboxes on Agent Substrate.",
         substrate,
     ));
+    let mut pool = BTreeMap::from([
+        (
+            "size".to_owned(),
+            Parameter::Number(i64::from(size.replicas)),
+        ),
+        ("workerCpu".to_owned(), text(size.cpu.as_str())),
+        ("workerMemory".to_owned(), text(size.memory.as_str())),
+    ]);
+    // Workers that host sessions hold SIGTERM back, so that sessions are
+    // suspended before a worker ends.
+    if !agent_teams.is_empty() {
+        pool.insert("preStopSeconds".into(), text(&DRAIN_SECONDS.to_string()));
+    }
     wanted.push((
         "worker-pool",
         "The accepted workloads' runs, and AX's canary task.",
-        BTreeMap::from([
-            (
-                "size".to_owned(),
-                Parameter::Number(i64::from(size.replicas)),
-            ),
-            ("workerCpu".to_owned(), text(size.cpu.as_str())),
-            ("workerMemory".to_owned(), text(size.memory.as_str())),
-        ]),
+        pool,
     ));
     let mut ax = BTreeMap::from([("tenirImage".to_owned(), text(&inputs.keeper_image))]);
     if let Some(class) = &inputs.default_storage_class {

@@ -25,9 +25,17 @@ fn lab() -> Name {
 /// The lab record after the build: Agent Substrate, the worker pool and AX,
 /// with their generated tree.
 fn built(packs: &Index) -> Snapshot {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/lab");
+    built_from(packs, "lab")
+}
+
+/// The same for another record tree, from an empty platform.
+fn built_from(packs: &Index, tree: &str) -> Snapshot {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records/trees")
+        .join(tree);
     let (mut record, errors) = Snapshot::from_dir(&root).unwrap();
     assert!(errors.is_empty(), "{errors:#?}");
+    record.platforms.get_mut(&lab()).unwrap().components.clear();
     let inputs = Inputs {
         keeper_image: "ghcr.io/tenir-dev/tenir:0.3.0".into(),
         keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
@@ -63,6 +71,8 @@ struct Fake {
     job: JobState,
     /// The worker pools that roll, and how far each is.
     rolls: Vec<(String, RollState)>,
+    /// The native `preStop` sleeps of a worker's container, by container.
+    sleeps: BTreeMap<String, i64>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -122,6 +132,7 @@ impl Fake {
                 "tenir-workers/tenir-workers".into(),
                 RollState::Done { workers: 2 },
             )],
+            sleeps: BTreeMap::new(),
             asked: Mutex::new(Vec::new()),
         }
     }
@@ -149,6 +160,11 @@ impl Probe for Fake {
             wanted: 1,
             ready: 1,
             images: self.images.get(&key).cloned().unwrap_or_default(),
+            pre_stop_sleeps: if name == "tenir-workers" {
+                self.sleeps.clone()
+            } else {
+                BTreeMap::new()
+            },
         }))
     }
     async fn missing_crds(&self, _: &[String]) -> Result<Vec<String>, String> {
@@ -277,6 +293,71 @@ async fn every_platform_check_passes_after_the_build() {
         !names.iter().any(|n| n.ends_with("/workers-rolled")),
         "a roll proves only its step"
     );
+    assert!(
+        !names.contains(&"tenir-workers/drain-hook"),
+        "a platform with tasks only asks for no hook, and looks for none: {names:?}"
+    );
+}
+
+/// What the drain hook's check says of a worker pool whose record has an agent.
+async fn drain_hook(sleeps: &[(&str, i64)]) -> CheckRecord {
+    let packs = Index::builtin().unwrap();
+    let record = built_from(&packs, "agents");
+    let mut probe = Fake::healthy(&packs);
+    probe.sleeps = sleeps.iter().map(|(c, s)| ((*c).to_owned(), *s)).collect();
+    let row = checks(probe).platform(&record, &lab(), &packs).await;
+    row.into_iter()
+        .find(|r| r.name == "tenir-workers/drain-hook")
+        .unwrap_or_else(|| panic!("no drain-hook check in a record with an agent"))
+}
+
+#[tokio::test]
+async fn a_worker_that_holds_sigterm_back_passes_the_drain_hook_check() {
+    let found = drain_hook(&[("worker", 30)]).await;
+    assert_eq!(found.result, CheckResult::Passed, "{}", found.evidence);
+    assert!(found.evidence.contains("30 s"), "{}", found.evidence);
+    // A longer hold is more than was asked for.
+    assert_eq!(
+        drain_hook(&[("worker", 45)]).await.result,
+        CheckResult::Passed
+    );
+}
+
+#[tokio::test]
+async fn a_worker_with_no_hook_or_a_short_one_fails_the_drain_hook_check() {
+    let none = drain_hook(&[]).await;
+    assert_eq!(none.result, CheckResult::Failed);
+    assert!(
+        none.evidence.contains("has no preStop sleep"),
+        "{}",
+        none.evidence
+    );
+    let short = drain_hook(&[("worker", 10)]).await;
+    assert_eq!(short.result, CheckResult::Failed);
+    assert!(
+        short.evidence.contains("10 s") && short.evidence.contains("30 s are asked for"),
+        "{}",
+        short.evidence
+    );
+    // Another container's hook is not the worker's.
+    assert_eq!(
+        drain_hook(&[("sidecar", 30)]).await.result,
+        CheckResult::Failed
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_cluster_leaves_the_drain_hook_check_unknown() {
+    let packs = Index::builtin().unwrap();
+    let record = built_from(&packs, "agents");
+    let mut probe = Fake::healthy(&packs);
+    probe.unreachable = true;
+    let row = checks(probe).platform(&record, &lab(), &packs).await;
+    let found = row
+        .iter()
+        .find(|r| r.name == "tenir-workers/drain-hook")
+        .unwrap();
+    assert_eq!(found.result, CheckResult::Unknown, "{}", found.evidence);
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use tenir_keeper::plan::{Inputs, plan};
@@ -181,6 +182,99 @@ fn an_agent_adds_the_door_to_the_router_s_list_and_its_team_to_the_access() {
         substrate["globalOwners"],
         text("system:serviceaccount:ax-system:ax-server")
     );
+}
+
+fn pool(plan: &tenir_keeper::plan::Plan) -> BTreeMap<String, Parameter> {
+    plan.components
+        .iter()
+        .find(|c| c.component.name.as_str() == "tenir-workers")
+        .expect("the worker pool is planned")
+        .component
+        .parameters
+        .clone()
+}
+
+#[test]
+fn an_agent_s_sessions_size_the_pool_beside_the_tasks_and_the_workers_drain() {
+    let packs = Index::builtin().unwrap();
+    let with = plan(
+        &with_platform(agents_record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let mut tasks_only = with_platform(agents_record(), Vec::new());
+    tasks_only
+        .workloads
+        .remove(&tenir_record::values::WorkloadRef::parse("growth/release-helper").unwrap());
+    let without = plan(&tasks_only, &lab(), &packs, &inputs(true));
+    let (with, without) = (pool(&with), pool(&without));
+    let size = |p: &BTreeMap<String, Parameter>| match &p["size"] {
+        Parameter::Number(n) => *n,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        size(&with),
+        size(&without) + 10,
+        "the agent's atOnce, 10, adds a worker for each session that may run at once"
+    );
+    assert_eq!(
+        with["workerCpu"], without["workerCpu"],
+        "a session of 500m fits the workers the tasks need"
+    );
+    assert_eq!(with["preStopSeconds"], text("30"));
+    assert!(
+        !without.contains_key("preStopSeconds"),
+        "no agent, no hook: {without:?}"
+    );
+}
+
+#[test]
+fn a_task_only_record_plans_exactly_the_components_and_pins_it_always_did() {
+    let packs = Index::builtin().unwrap();
+    let plan = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let components: Vec<(String, String, Vec<String>, Phase)> = plan
+        .components
+        .iter()
+        .map(|c| {
+            (
+                c.component.name.to_string(),
+                c.component.version.clone(),
+                c.component.parameters.keys().cloned().collect(),
+                c.phase,
+            )
+        })
+        .collect();
+    let owned = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(
+        components,
+        [
+            (
+                "agent-substrate".to_owned(),
+                "v1.0.1".to_owned(),
+                owned(&["globalOwners", "routerIdentities", "tryAgain"]),
+                Phase::Install
+            ),
+            (
+                "tenir-workers".to_owned(),
+                "v1.0.1".to_owned(),
+                owned(&["size", "workerCpu", "workerMemory"]),
+                Phase::Install
+            ),
+            (
+                "ax".to_owned(),
+                packs.get("ax").unwrap().pin.version().to_owned(),
+                owned(&["storageClass", "tenirImage"]),
+                Phase::Install
+            ),
+        ]
+    );
+    assert!(plan.blocked.is_empty());
 }
 
 #[test]

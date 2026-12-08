@@ -304,6 +304,16 @@ pub enum PlatformCheckKind {
         /// writes it: the pack and its release.
         to: String,
     },
+    /// A container of a Deployment holds SIGTERM back with a native `preStop`
+    /// sleep of at least this many seconds, which the workload's own
+    /// controller does not apply and the Deployment's field manager owns. An
+    /// empty `seconds` asks for no hook, and the platform check says nothing.
+    PreStopSleep {
+        namespace: String,
+        deployment: String,
+        container: String,
+        seconds: String,
+    },
     /// A canary task runs a command in a sandbox.
     CanaryTask,
 }
