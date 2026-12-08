@@ -1,0 +1,9 @@
+# release-helper becomes a task, and claims/escalations still names it in reach.agents: the change is its team's own, and the dangling entry waits for escalations' next change.
+base: agents
+remove:
+  - workloads/growth/release-helper/scenarios/remember/scenario.yaml
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: allocation, askFirst, image, keep, run.finishWithin, scenarios, serve, type", outcome: allowed, why: "team growth: alice is the author" }

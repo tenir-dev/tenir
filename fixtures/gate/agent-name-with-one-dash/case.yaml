@@ -1,0 +1,7 @@
+# A name with a single hyphen is as good as any other.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/weekly-digest-bot declared", outcome: allowed, why: "team growth: alice is the author" }

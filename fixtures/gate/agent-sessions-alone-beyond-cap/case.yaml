@@ -1,0 +1,10 @@
+# One agent that allows 400 sessions, when the charter caps growth at 300.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - change: workload growth/digest-bot declared
+    outcome: needs
+    from: [ops]
+    why: "sessions.max 400 is beyond growth's cap of 300 sessions"

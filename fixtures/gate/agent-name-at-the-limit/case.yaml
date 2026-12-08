@@ -1,0 +1,7 @@
+# A name of 40 characters keeps `<agent>--<hash>` under the 63 that a Kubernetes name allows.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx declared", outcome: allowed, why: "team growth: alice is the author" }

@@ -1,0 +1,9 @@
+# A member of growth accepts an agent that fits growth's part of the charter: its callers are
+# ones the charter lets call growth's agents, and its running sessions fit beside the
+# team's other workloads.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/digest-bot declared", outcome: allowed, why: "team growth: alice is the author" }

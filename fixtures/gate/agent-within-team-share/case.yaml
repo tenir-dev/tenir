@@ -1,0 +1,8 @@
+# Four sessions at 500m and 1Gi run beside release-helper's ten and release-notes' one: that is
+# all of growth's 8 CPU and 16Gi, and it fits.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/digest-bot declared", outcome: allowed, why: "team growth: alice is the author" }

@@ -1,0 +1,8 @@
+# release-helper drops claims/escalations, and escalations changes without removing the entry: it is refused, and told to remove it.
+base: agents
+author: alice
+approvals: [carol]
+passes: false
+expect:
+  - { change: "workload growth/release-helper changed: serve", outcome: allowed, why: "team growth: alice is the author" }
+  - { change: "workload claims/escalations changed: allocation", outcome: refused, why: "which does not list claims/escalations among its callers: remove it from reach.agents" }
