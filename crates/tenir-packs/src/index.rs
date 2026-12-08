@@ -321,7 +321,14 @@ mod tests {
         let names: Vec<&str> = index.packs().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
-            ["agent-substrate", "argo-cd", "ax", "tenir", "worker-pool"]
+            [
+                "agent-substrate",
+                "argo-cd",
+                "ax",
+                "door",
+                "tenir",
+                "worker-pool"
+            ]
         );
         let ax = index.get("ax").expect("ax");
         let commit = ax.pin.version();

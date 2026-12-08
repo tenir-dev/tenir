@@ -481,7 +481,7 @@ where
         out.push_str("\n## Privileges and cost\n\n");
         for planned in built {
             if let Some(pack) = self.packs.get(planned.component.pack.as_str()) {
-                for line in plan::privileges(pack) {
+                for line in plan::privileges(pack, &planned.component) {
                     out.push_str(&format!("- **{}:** {line}\n", planned.component.name));
                 }
             }

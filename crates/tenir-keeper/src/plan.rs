@@ -6,10 +6,13 @@
 //! ordered plan of the packs' steps. Pure: the same record, packs and
 //! inputs give the same plan.
 //!
-//! The first accepted workload that runs as a task in a gVisor sandbox needs
-//! Agent Substrate, a worker pool and AX, and Argo CD when the cluster has no
-//! GitOps engine. Components install in the order of their packs' needs and
-//! each pack's steps in its own order.
+//! The components follow the workload types. The first accepted workload that
+//! runs in a gVisor sandbox needs Agent Substrate and a worker pool, and Argo
+//! CD when the cluster has no GitOps engine. The first task also needs AX, and
+//! the first agent the door. A platform whose last task retires proposes to
+//! remove AX, and one whose last agent retires, the door; Agent Substrate and
+//! the worker pool go when no workload needs them. Components install in the
+//! order of their packs' needs and each pack's steps in its own order.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -117,13 +120,23 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         .filter(|dir| dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared)
         .filter_map(|dir| dir.workload.allocation.clone())
         .collect();
-    let tasks = record.workloads.values().any(|dir| {
-        dir.workload.workload_type == WorkloadType::Task
-            && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
-    });
-    let may_run_tasks = charter.may_run.iter().any(|m| m.kind == WorkloadType::Task);
-    if !tasks || !may_run_tasks {
-        return removals(record, cluster, packs);
+    let may_run = |kind: WorkloadType| charter.may_run.iter().any(|m| m.kind == kind);
+    let tasks = may_run(WorkloadType::Task)
+        && record.workloads.values().any(|dir| {
+            dir.workload.workload_type == WorkloadType::Task
+                && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+        });
+    let agent_teams = if may_run(WorkloadType::Agent) {
+        agent_teams(record)
+    } else {
+        BTreeSet::new()
+    };
+    let agents = !agent_teams.is_empty();
+    if !tasks && !agents {
+        return Plan {
+            components: removals(record, cluster, packs, tasks, agents),
+            ..Plan::default()
+        };
     }
     // Trials run under the draft allocation, one at a time each.
     let trials = charter
@@ -136,7 +149,6 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         });
     let size = worker_pool(allocations.iter().chain(trials.as_ref()));
     let ax_identity = "spiffe://cluster.local/ns/ax-system/sa/ax-server";
-    let agent_teams = agent_teams(record);
     let mut wanted: Vec<(&str, &str, BTreeMap<String, Parameter>)> = Vec::new();
     let text = |s: &str| Parameter::Text(s.to_owned());
     if !inputs.gitops_present && charter.must_reuse.gitops.is_none() {
@@ -146,22 +158,31 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             BTreeMap::from([("recordRepository".into(), text(&inputs.record_repository))]),
         ));
     }
-    // The router lists AX's server and the keeper, and the door once the
-    // record has an agent.
-    let mut identities = vec![ax_identity, inputs.keeper_identity.as_str()];
-    if !agent_teams.is_empty() {
+    // The router lists AX's server while there are tasks, the keeper, and the
+    // door once the record has an agent. AX's server owns Agent Substrate
+    // while AX is there.
+    let mut identities = Vec::new();
+    if tasks {
+        identities.push(ax_identity);
+    }
+    identities.push(inputs.keeper_identity.as_str());
+    if agents {
         identities.push(DOOR_IDENTITY);
     }
     let mut substrate = BTreeMap::from([
         ("routerIdentities".to_owned(), text(&identities.join(","))),
         (
             "globalOwners".to_owned(),
-            text("system:serviceaccount:ax-system:ax-server"),
+            text(if tasks {
+                "system:serviceaccount:ax-system:ax-server"
+            } else {
+                ""
+            }),
         ),
     ]);
     // Each team with an agent gets an atespace and its session driver as
     // editor, and the keeper reads all of Agent Substrate's state to check it.
-    if !agent_teams.is_empty() {
+    if agents {
         substrate.insert(
             "agentTeams".into(),
             text(&agent_teams.iter().cloned().collect::<Vec<_>>().join(",")),
@@ -216,7 +237,11 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     }
     wanted.push((
         "agent-substrate",
-        "Tasks run in gVisor sandboxes on Agent Substrate.",
+        match (tasks, agents) {
+            (true, true) => "Tasks and agents run in gVisor sandboxes on Agent Substrate.",
+            (false, true) => "Agents run in gVisor sandboxes on Agent Substrate.",
+            _ => "Tasks run in gVisor sandboxes on Agent Substrate.",
+        },
         substrate,
     ));
     let mut pool = BTreeMap::from([
@@ -229,19 +254,33 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     ]);
     // Workers that host sessions hold SIGTERM back, so that sessions are
     // suspended before a worker ends.
-    if !agent_teams.is_empty() {
+    if agents {
         pool.insert("preStopSeconds".into(), text(&DRAIN_SECONDS.to_string()));
     }
     wanted.push((
         "worker-pool",
-        "The accepted workloads' runs, and AX's canary task.",
+        match (tasks, agents) {
+            (true, true) => "The accepted workloads' runs and sessions, and AX's canary task.",
+            (false, true) => "The agents' sessions.",
+            _ => "The accepted workloads' runs, and AX's canary task.",
+        },
         pool,
     ));
-    let mut ax = BTreeMap::from([("tenirImage".to_owned(), text(&inputs.keeper_image))]);
-    if let Some(class) = &inputs.default_storage_class {
-        ax.insert("storageClass".into(), text(class));
+    // AX comes with the first task, and the door with the first agent.
+    if tasks {
+        let mut ax = BTreeMap::from([("tenirImage".to_owned(), text(&inputs.keeper_image))]);
+        if let Some(class) = &inputs.default_storage_class {
+            ax.insert("storageClass".into(), text(class));
+        }
+        wanted.push(("ax", "Tasks are AX tasks.", ax));
     }
-    wanted.push(("ax", "Tasks are AX tasks.", ax));
+    if agents {
+        wanted.push((
+            "door",
+            "Agents are served through the door.",
+            BTreeMap::new(),
+        ));
+    }
     for name in &inputs.also {
         // Tenir itself runs with the keeper's own image and record.
         let parameters = if name == "tenir" {
@@ -378,6 +417,8 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         });
     }
     order(&mut components, packs);
+    // What no workload needs any more comes out, after what is installed.
+    components.extend(removals(record, cluster, packs, tasks, agents));
     let copies = charter
         .must_reuse
         .registry
@@ -485,15 +526,30 @@ pub fn rolling_with(
     Ok(rolling)
 }
 
-/// When the last workload that needs them is gone: the components that
-/// only workloads need, AX, the worker pool and Agent Substrate, removed in
-/// the reverse of their install. Argo CD stays: it applies the record.
-fn removals(record: &Snapshot, cluster: &Name, packs: &Index) -> Plan {
+/// When the last workload that needs them is gone: AX with the last task,
+/// the door with the last agent, and Agent Substrate and the worker pool
+/// with the last workload of either, removed in the reverse of their
+/// install. Argo CD stays: it applies the record.
+fn removals(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    tasks: bool,
+    agents: bool,
+) -> Vec<Planned> {
     let Some(platform) = record.platforms.get(cluster) else {
-        return Plan::default();
+        return Vec::new();
     };
     let mut components = Vec::new();
-    for name in ["ax", "tenir-workers", "agent-substrate"] {
+    for name in ["ax", "door", "tenir-workers", "agent-substrate"] {
+        let needed = match name {
+            "ax" => tasks,
+            "door" => agents,
+            _ => tasks || agents,
+        };
+        if needed {
+            continue;
+        }
         let Some(found) = platform.component(name).filter(|c| c.change.is_none()) else {
             continue;
         };
@@ -521,10 +577,7 @@ fn removals(record: &Snapshot, cluster: &Name, packs: &Index) -> Plan {
                 .collect(),
         });
     }
-    Plan {
-        components,
-        ..Plan::default()
-    }
+    components
 }
 
 /// The component's name in `platform.yaml`: the worker pool is Tenir's.
@@ -577,7 +630,7 @@ fn summary(
             planned.steps.len()
         ));
         if let Some(pack) = packs.get(planned.component.pack.as_str()) {
-            lines.extend(privileges(pack));
+            lines.extend(privileges(pack, &planned.component));
         }
     }
     if components
@@ -605,17 +658,36 @@ fn summary(
 }
 
 /// The rights a pack's component brings, in words for ops.
-pub(crate) fn privileges(pack: &Pack) -> Vec<String> {
+pub(crate) fn privileges(pack: &Pack, component: &Component) -> Vec<String> {
     match pack.name.as_str() {
-        "agent-substrate" => vec![
-            "Its installer runs as cluster-admin, only in Jobs in tenir-install.".into(),
-            "Its router lets AX's server and the keeper run commands in tasks that have debug on."
+        "agent-substrate" => {
+            // What the router lists is what the component says, so the words
+            // follow the identities: AX's server for tasks, the door for agents.
+            let lists = |who: &str| match component.parameters.get("routerIdentities") {
+                Some(Parameter::Text(text)) => text.contains(who),
+                _ => false,
+            };
+            vec![
+                "Its installer runs as cluster-admin, only in Jobs in tenir-install.".into(),
+                match (lists("/sa/ax-server"), lists("/sa/door")) {
+                    (false, true) => {
+                        "Its router lets the door reach every actor, and the keeper run commands in them."
+                    }
+                    (true, true) => {
+                        "Its router lets AX's server and the keeper run commands in tasks that have debug on, and the door reach every actor."
+                    }
+                    _ => "Its router lets AX's server and the keeper run commands in tasks that have debug on.",
+                }
                 .into(),
-        ],
+            ]
+        }
         "ax" => vec![
             "AX's server reads Secrets in every namespace, as upstream's manifests ask.".into(),
         ],
         "argo-cd" => vec!["Argo CD applies system/ with cluster-wide rights.".into()],
+        "door" => vec![
+            "Its Envoy holds the identity that Agent Substrate's router admits, and sends a request to an actor only as the team's session driver names it.".into(),
+        ],
         _ => Vec::new(),
     }
 }

@@ -1,0 +1,13 @@
+kind: Workload
+version: v1alpha1
+type: agent
+team: claims
+image: ghcr.io/acme/agents/triage-helper@sha256:7a1c3d5e7f9b0d2f4a6c8e0b1d3f5a7c9e1b3d5f7a9c0e2b4d6f8a0c2e4b6d8f
+serve:
+  per: tenant
+  ready: /healthz
+  callers: ["pod:helpdesk/portal"]
+  resumeWithin: 5s
+  answerWithin: 30s
+pass: 4 of 5
+allocation: { cpu: 250m, memory: 512Mi, atOnce: 4 }
