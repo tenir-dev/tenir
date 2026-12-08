@@ -22,6 +22,31 @@
 //! ```
 //!
 //! Its scenarios live next to it, under `scenarios/<name>/scenario.yaml`.
+//!
+//! An agent is a workload of type `agent`: an image that serves HTTP, run as
+//! one actor for each session or tenant. It has `serve` and `keep` where a
+//! task has `run`:
+//!
+//! ```yaml
+//! kind: Workload
+//! version: v1alpha1
+//! type: agent
+//! team: growth
+//! image: ghcr.io/acme/release-helper@sha256:4be1…
+//! serve:
+//!   per: session                # or tenant
+//!   ready: /healthz             # answers 200 when the agent can take requests
+//!   callers: [support/nightly-triage, "pod:support/helpdesk"]
+//!   resumeWithin: 5s
+//!   answerWithin: 2m
+//!   suspendAfter: 10m
+//!   sessions: { max: 200, expireAfter: 7d }
+//! keep: { files: [/data], saveEvery: 1h }
+//! reach: { model: growth-openai, hosts: [api.github.com] }
+//! pass: 4 of 5
+//! allocation: { cpu: "1", memory: 2Gi, atOnce: 20 }   # one running session; atOnce sessions run at once
+//! askFirst: [image, model, tools, hosts, agents, callers]
+//! ```
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -31,12 +56,15 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::Version;
+use crate::agent::{
+    Caller, EXPIRE_AFTER_DEFAULT, KeptDir, Per, SESSIONS_MAX_DEFAULT, SessionLimits, UrlPath,
+};
 use crate::charter::WorkloadType;
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
-use crate::values::{Duration, GitUrl, Host, ImageRef, Quantity};
+use crate::values::{Duration, GitUrl, Host, ImageRef, Quantity, WorkloadRef};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Workload {
     pub kind: WorkloadKind,
@@ -49,22 +77,92 @@ pub struct Workload {
     /// The image. A declaration may name a tag; an accepted workload is
     /// pinned by digest.
     pub image: ImageRef,
-    #[serde(default)]
+    /// How a task runs. An agent has `serve` instead.
+    #[serde(default, skip_serializing_if = "Run::is_empty")]
     pub run: Run,
+    /// How an agent is called, per session or per tenant. Only an agent has
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve: Option<Serve>,
+    /// What each session of an agent keeps. Only an agent has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Keep>,
     #[serde(default)]
     pub reach: WorkloadReach,
     /// How many runs of each scenario must pass, out of how many.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pass: Option<PassRule>,
-    /// What one run may use, out of the team's allocation.
+    /// What one run of a task, or one running session of an agent, may use,
+    /// out of the team's allocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocation: Option<WorkloadAllocation>,
-    /// What Tenir must ask the owner before changing.
+    /// What Tenir must ask the owner before changing. Without it, a task
+    /// asks about its image, model, tools, hosts and repositories, and an
+    /// agent about those and its agents and callers.
     #[serde(default = "AskFirst::defaults")]
+    #[schemars(transform = without_default)]
     pub ask_first: Vec<AskFirst>,
     /// What runs while a decision about the workload is open.
     #[serde(default)]
     pub while_open: WhileOpen,
+}
+
+/// A schema without a `default`: what `askFirst` is when the file does not
+/// say depends on the workload's type, which no one value can state.
+fn without_default(schema: &mut Schema) {
+    schema.remove("default");
+}
+
+/// A workload file as it is read: `askFirst` is what its type asks about
+/// when the file does not say, which only the type can tell.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct WorkloadFile {
+    kind: WorkloadKind,
+    version: Version,
+    #[serde(rename = "type")]
+    workload_type: WorkloadType,
+    team: Name,
+    image: ImageRef,
+    #[serde(default)]
+    run: Run,
+    #[serde(default)]
+    serve: Option<Serve>,
+    #[serde(default)]
+    keep: Option<Keep>,
+    #[serde(default)]
+    reach: WorkloadReach,
+    #[serde(default)]
+    pass: Option<PassRule>,
+    #[serde(default)]
+    allocation: Option<WorkloadAllocation>,
+    #[serde(default)]
+    ask_first: Option<Vec<AskFirst>>,
+    #[serde(default)]
+    while_open: WhileOpen,
+}
+
+impl<'de> Deserialize<'de> for Workload {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let file = WorkloadFile::deserialize(d)?;
+        Ok(Workload {
+            kind: file.kind,
+            version: file.version,
+            ask_first: file
+                .ask_first
+                .unwrap_or_else(|| AskFirst::defaults_for(file.workload_type)),
+            workload_type: file.workload_type,
+            team: file.team,
+            image: file.image,
+            run: file.run,
+            serve: file.serve,
+            keep: file.keep,
+            reach: file.reach,
+            pass: file.pass,
+            allocation: file.allocation,
+            while_open: file.while_open,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -83,6 +181,102 @@ pub struct Run {
     pub finish_within: Option<Duration>,
 }
 
+impl Run {
+    pub fn is_empty(&self) -> bool {
+        self == &Run::default()
+    }
+}
+
+/// How an agent is called and kept running. Without `per`, one actor serves
+/// each session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Serve {
+    /// `session`: one actor for each caller and `Tenir-Session` value.
+    /// `tenant`: one actor for each tenant.
+    #[serde(default)]
+    pub per: Per,
+    /// The path that answers 200 when the agent can take requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<UrlPath>,
+    /// Who may call: `team/name` for a Tenir task or agent, or
+    /// `pod:namespace/account` for a pod's service account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callers: Vec<Caller>,
+    /// For `per: tenant` only: the callers trusted to name the tenant in
+    /// `Tenir-Tenant`. Without it, each caller is its own tenant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tenants_from: Vec<Caller>,
+    /// How soon a suspended session answers again, at most 8 seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_within: Option<Duration>,
+    /// How long one answer may take, at most 5 minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_within: Option<Duration>,
+    /// How long a session goes without a request in flight before it is
+    /// suspended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_after: Option<Duration>,
+    /// How many sessions may exist, and how long an idle one is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Sessions>,
+    /// Marks this version "move everyone": each session moves to it at its
+    /// next suspend, instead of finishing on the version it started on. It
+    /// keeps the same files as the version it replaces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub move_everyone: bool,
+}
+
+/// How many sessions of an agent may exist, and how long an idle one is
+/// kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Sessions {
+    /// The most sessions that may exist, running or suspended. Without it,
+    /// 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+    /// How long a session that gets no request is kept before it is deleted
+    /// with its files. Without it, 7 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_after: Option<Duration>,
+}
+
+impl Serve {
+    /// The session limits, with the defaults filled in.
+    pub fn session_limits(&self) -> SessionLimits {
+        let sessions = self.sessions.clone().unwrap_or_default();
+        SessionLimits {
+            max: sessions.max.unwrap_or(SESSIONS_MAX_DEFAULT),
+            expire_after: sessions
+                .expire_after
+                .unwrap_or_else(|| Duration::parse(EXPIRE_AFTER_DEFAULT).expect("a duration")),
+        }
+    }
+
+    /// The most sessions that may exist.
+    pub fn sessions_max(&self) -> u32 {
+        self.sessions
+            .as_ref()
+            .and_then(|s| s.max)
+            .unwrap_or(SESSIONS_MAX_DEFAULT)
+    }
+}
+
+/// What each session of an agent keeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Keep {
+    /// The directories that survive a suspend, a new version, a replaced
+    /// worker and a Substrate upgrade. Nothing else does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<KeptDir>,
+    /// How often a session that never goes idle is saved: a suspend that
+    /// waits until its files are in storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_every: Option<Duration>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadReach {
@@ -93,6 +287,10 @@ pub struct WorkloadReach {
     pub hosts: Vec<Host>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<GitUrl>,
+    /// Agents this workload may call, as `team/name`. Each of them lists
+    /// this workload among its callers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<WorkloadRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -102,7 +300,8 @@ pub struct WorkloadAllocation {
     pub cpu: Quantity,
     /// Memory for one run.
     pub memory: Quantity,
-    /// How many runs may exist at once.
+    /// How many runs may exist at once: for an agent, how many sessions may
+    /// run at once.
     pub at_once: u32,
 }
 
@@ -116,6 +315,10 @@ pub enum AskFirst {
     Tools,
     Hosts,
     Repositories,
+    /// The agents a workload may call.
+    Agents,
+    /// The callers of an agent. Only an agent has them.
+    Callers,
 }
 
 impl AskFirst {
@@ -128,6 +331,16 @@ impl AskFirst {
             AskFirst::Hosts,
             AskFirst::Repositories,
         ]
+    }
+
+    /// What a workload of this type asks about when its file does not say:
+    /// a task's, and for an agent the agents it may call and its callers too.
+    pub fn defaults_for(kind: WorkloadType) -> Vec<AskFirst> {
+        let mut asks = Self::defaults();
+        if kind == WorkloadType::Agent {
+            asks.extend([AskFirst::Agents, AskFirst::Callers]);
+        }
+        asks
     }
 }
 
@@ -342,8 +555,32 @@ impl Workload {
         if self.allocation.is_none() {
             missing.push("an allocation");
         }
-        if self.run.finish_within.is_none() {
-            missing.push("a finish time");
+        match self.workload_type {
+            WorkloadType::Task => {
+                if self.run.finish_within.is_none() {
+                    missing.push("a finish time");
+                }
+            }
+            // An agent has no finish time: it serves until it is retired.
+            // How soon a suspended session answers again is its promise.
+            WorkloadType::Agent => {
+                if self
+                    .serve
+                    .as_ref()
+                    .is_none_or(|serve| serve.resume_within.is_none())
+                {
+                    missing.push("a resume time");
+                }
+                // An agent that nobody may call serves nobody, and its
+                // session settings are refused.
+                if self
+                    .serve
+                    .as_ref()
+                    .is_none_or(|serve| serve.callers.is_empty())
+                {
+                    missing.push("a caller");
+                }
+            }
         }
         if scenarios > 0 && self.pass.is_none() {
             missing.push("a pass rule for the scenarios");
@@ -363,6 +600,15 @@ impl Workload {
 
     pub fn runs_on_schedule(&self) -> bool {
         self.run.schedule.is_some()
+    }
+
+    pub fn is_agent(&self) -> bool {
+        self.workload_type == WorkloadType::Agent
+    }
+
+    /// The directories the workload keeps, in the order written.
+    pub fn kept_files(&self) -> &[KeptDir] {
+        self.keep.as_ref().map_or(&[], |k| k.files.as_slice())
     }
 }
 
@@ -390,8 +636,83 @@ impl Validate for Workload {
         }
         duplicates(&mut errors, "reach.hosts", &self.reach.hosts);
         duplicates(&mut errors, "reach.repositories", &self.reach.repositories);
+        duplicates(&mut errors, "reach.agents", &self.reach.agents);
         duplicates(&mut errors, "askFirst", &self.ask_first);
+        match self.workload_type {
+            WorkloadType::Task => self.validate_task(&mut errors),
+            WorkloadType::Agent => self.validate_agent(&mut errors),
+        }
         errors.into_vec()
+    }
+}
+
+impl Workload {
+    fn validate_task(&self, errors: &mut Errors) {
+        if self.serve.is_some() {
+            errors.push("serve", "only an agent serves: a task has run");
+        }
+        if self.keep.is_some() {
+            errors.push("keep", "only an agent keeps files: a task has run");
+        }
+        if self.ask_first.contains(&AskFirst::Callers) {
+            errors.push("askFirst", "only an agent has callers to ask about");
+        }
+    }
+
+    fn validate_agent(&self, errors: &mut Errors) {
+        if !self.run.is_empty() {
+            errors.push(
+                "run",
+                "an agent has no schedule and no finish time: it has serve",
+            );
+        }
+        if let Some(serve) = &self.serve {
+            let longer_than_zero = |errors: &mut Errors, field: &str, d: &Option<Duration>| {
+                if d.as_ref().is_some_and(|d| d.seconds() == 0) {
+                    errors.push(field, "must be longer than zero");
+                }
+            };
+            longer_than_zero(errors, "serve.resumeWithin", &serve.resume_within);
+            longer_than_zero(errors, "serve.answerWithin", &serve.answer_within);
+            longer_than_zero(errors, "serve.suspendAfter", &serve.suspend_after);
+            if let Some(sessions) = &serve.sessions {
+                if sessions.max == Some(0) {
+                    errors.push("serve.sessions.max", "must be at least 1");
+                }
+                longer_than_zero(errors, "serve.sessions.expireAfter", &sessions.expire_after);
+            }
+            duplicates(errors, "serve.callers", &serve.callers);
+            duplicates(errors, "serve.tenantsFrom", &serve.tenants_from);
+            if serve.per == Per::Session && !serve.tenants_from.is_empty() {
+                errors.push(
+                    "serve.tenantsFrom",
+                    "only an agent that serves per tenant has it",
+                );
+            }
+        }
+        if let Some(keep) = &self.keep {
+            duplicates(errors, "keep.files", &keep.files);
+            for (i, dir) in keep.files.iter().enumerate() {
+                if let Some(other) = keep.files[..i]
+                    .iter()
+                    .find(|o| o != &dir && o.overlaps(dir))
+                {
+                    errors.push(
+                        format!("keep.files[{i}]"),
+                        format!("{dir} and {other} lie one inside the other"),
+                    );
+                }
+            }
+            match &keep.save_every {
+                Some(d) if d.seconds() == 0 => {
+                    errors.push("keep.saveEvery", "must be longer than zero");
+                }
+                Some(_) if keep.files.is_empty() => {
+                    errors.push("keep.saveEvery", "an agent that keeps no files saves none");
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -486,6 +807,192 @@ mod tests {
                 w.missing(scenarios)
             );
         }
+    }
+
+    fn agent(extra: &str, image: &str) -> Workload {
+        let text = format!(
+            "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: {image}\n{extra}"
+        );
+        from_yaml(&text).unwrap_or_else(|e| panic!("{text}\n{e:?}"))
+    }
+
+    fn agent_errors(extra: &str) -> Vec<FieldError> {
+        let text = format!(
+            "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: ghcr.io/acme/agent:1.0\n{extra}"
+        );
+        from_yaml::<Workload>(&text).unwrap_err()
+    }
+
+    #[test]
+    fn an_agent_is_complete_with_a_resume_time_and_an_allocation_and_needs_no_finish_time() {
+        let pinned = format!("ghcr.io/acme/agent@{DIGEST}");
+        let serves = "serve: { callers: [support/triage], resumeWithin: 5s }\n";
+        let allocation = "allocation: { cpu: 500m, memory: 1Gi, atOnce: 10 }\n";
+        let cases: [(&str, String, usize, Completeness); 6] = [
+            (
+                "a tag",
+                "ghcr.io/acme/agent:1.0".into(),
+                0,
+                Completeness::Declared,
+            ),
+            (
+                "no resume time",
+                format!("{allocation}pass: 4 of 5\n"),
+                0,
+                Completeness::Declared,
+            ),
+            (
+                "no callers",
+                format!("serve: {{ resumeWithin: 5s }}\n{allocation}"),
+                0,
+                Completeness::Declared,
+            ),
+            ("no allocation", serves.into(), 0, Completeness::Declared),
+            (
+                "filled in, no scenarios",
+                format!("{serves}{allocation}"),
+                0,
+                Completeness::Draft,
+            ),
+            (
+                "filled in with scenarios",
+                format!("{serves}{allocation}pass: 4 of 5\n"),
+                2,
+                Completeness::Complete,
+            ),
+        ];
+        for (what, extra, scenarios, expected) in cases {
+            // The first case is the tag: the other cases pin the image.
+            let (image, extra) = if what == "a tag" {
+                (extra, String::new())
+            } else {
+                (pinned.clone(), extra)
+            };
+            let w = agent(&extra, &image);
+            assert_eq!(
+                w.completeness(scenarios),
+                expected,
+                "{what}: missing {:?}",
+                w.missing(scenarios)
+            );
+        }
+        let bare = agent("", &pinned);
+        assert_eq!(
+            bare.missing(0),
+            vec!["an allocation", "a resume time", "a caller"],
+            "a finish time is a task's"
+        );
+        let nobody = agent("serve: { callers: [], resumeWithin: 5s }\n", &pinned);
+        assert_eq!(nobody.missing(0), vec!["an allocation", "a caller"]);
+        let task = workload("", &pinned);
+        assert_eq!(task.missing(0), vec!["an allocation", "a finish time"]);
+    }
+
+    #[test]
+    fn a_session_has_the_spec_s_limits_unless_the_workload_says_otherwise() {
+        let w = agent("serve: { per: tenant }\n", "ghcr.io/acme/agent:1.0");
+        let limits = w.serve.as_ref().unwrap().session_limits();
+        assert_eq!(
+            (limits.max, limits.expire_after.seconds()),
+            (100, 7 * 86_400)
+        );
+        let w = agent(
+            "serve: { sessions: { max: 200, expireAfter: 1d } }\n",
+            "ghcr.io/acme/agent:1.0",
+        );
+        let limits = w.serve.as_ref().unwrap().session_limits();
+        assert_eq!((limits.max, limits.expire_after.seconds()), (200, 86_400));
+        assert_eq!(w.serve.as_ref().unwrap().per, Per::Session);
+    }
+
+    #[test]
+    fn an_agent_and_a_task_each_have_their_own_fields() {
+        let has = |errors: &[FieldError], field: &str, text: &str| {
+            errors
+                .iter()
+                .any(|e| e.field == field && e.message.contains(text))
+        };
+        let e = agent_errors("run: { finishWithin: 10m }\n");
+        assert!(has(&e, "run", "an agent has no schedule"), "{e:?}");
+        let e = agent_errors("serve: { tenantsFrom: [support/triage] }\n");
+        assert!(has(&e, "serve.tenantsFrom", "per tenant"), "{e:?}");
+        let e = agent_errors("serve: { resumeWithin: 0s }\n");
+        assert!(has(&e, "serve.resumeWithin", "longer than zero"), "{e:?}");
+        let e = agent_errors("serve: { sessions: { max: 0 } }\n");
+        assert!(has(&e, "serve.sessions.max", "at least 1"), "{e:?}");
+        let e = agent_errors("serve: { callers: [support/triage, support/triage] }\n");
+        assert!(has(&e, "serve.callers[1]", "more than once"), "{e:?}");
+        let e = agent_errors("keep: { files: [/data, /data/notes] }\n");
+        assert!(has(&e, "keep.files[1]", "one inside the other"), "{e:?}");
+        let e = agent_errors("keep: { saveEvery: 1h }\n");
+        assert!(has(&e, "keep.saveEvery", "keeps no files"), "{e:?}");
+        let e = agent_errors("keep: { files: [data] }\n");
+        assert!(has(&e, "keep.files[0]", "not a directory to keep"), "{e:?}");
+        let e = agent_errors("reach: { agents: [growth/helper, growth/helper] }\n");
+        assert!(has(&e, "reach.agents[1]", "more than once"), "{e:?}");
+
+        let task = |extra: &str| {
+            from_yaml::<Workload>(&format!(
+                "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/agent:1.0\n{extra}"
+            ))
+            .unwrap_err()
+        };
+        assert!(has(&task("serve: {}\n"), "serve", "only an agent serves"));
+        assert!(has(&task("keep: {}\n"), "keep", "only an agent keeps"));
+        assert!(has(
+            &task("askFirst: [callers]\n"),
+            "askFirst",
+            "only an agent"
+        ));
+        // A task may ask first about the agents it reaches, and reach them.
+        let w = workload(
+            "reach: { agents: [growth/helper] }\naskFirst: [image, agents]\n",
+            "ghcr.io/acme/agent:1.0",
+        );
+        assert_eq!(w.reach.agents.len(), 1);
+    }
+
+    #[test]
+    fn an_agent_is_written_back_as_it_was_read() {
+        let text = "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: ghcr.io/acme/agent:1.0\nserve:\n  per: tenant\n  callers:\n  - support/triage\n  - pod:helpdesk/web\n  tenantsFrom:\n  - support/triage\n  resumeWithin: 5s\n  sessions:\n    max: 200\nkeep:\n  files:\n  - /data\n  saveEvery: 1h\nreach:\n  agents:\n  - growth/helper\n";
+        let w: Workload = from_yaml(text).unwrap();
+        let json = serde_json::to_value(&w).unwrap();
+        assert_eq!(json["serve"]["callers"][1], "pod:helpdesk/web");
+        assert_eq!(json["keep"]["files"][0], "/data");
+        assert!(json.get("run").is_none(), "an agent writes no empty run");
+        let back: Workload = serde_json::from_value(json).unwrap();
+        assert_eq!(back, w);
+    }
+
+    #[test]
+    fn an_agent_asks_first_about_its_agents_and_callers_unless_its_file_says_otherwise() {
+        let tag = "ghcr.io/acme/agent:1.0";
+        let w = agent("", tag);
+        assert_eq!(
+            w.ask_first,
+            [
+                AskFirst::Image,
+                AskFirst::Model,
+                AskFirst::Tools,
+                AskFirst::Hosts,
+                AskFirst::Repositories,
+                AskFirst::Agents,
+                AskFirst::Callers,
+            ]
+        );
+        assert_eq!(w.ask_first, AskFirst::defaults_for(WorkloadType::Agent));
+        // Said in the file, it is what the file says, even nothing.
+        assert_eq!(
+            agent("askFirst: [image]\n", tag).ask_first,
+            [AskFirst::Image]
+        );
+        assert!(agent("askFirst: []\n", tag).ask_first.is_empty());
+        // A task's default is as it was.
+        assert_eq!(workload("", tag).ask_first, AskFirst::defaults());
+        assert_eq!(
+            AskFirst::defaults_for(WorkloadType::Task),
+            AskFirst::defaults()
+        );
     }
 
     #[test]

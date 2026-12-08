@@ -136,6 +136,7 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
             drafted: false,
             waits: None,
             card: Vec::new(),
+            agent: false,
         },
         OpenWorkload {
             workload: w("drafted"),
@@ -146,6 +147,7 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
                 label: "Runs on".into(),
                 value: "AX task · Agent Substrate · gVisor".into(),
             }],
+            agent: false,
         },
         // A new version of a kept workload, still open.
         OpenWorkload {
@@ -154,6 +156,7 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
             drafted: true,
             waits: None,
             card: Vec::new(),
+            agent: false,
         },
     ];
     let views = workload_views(&record, &lab, &open, &[]);
@@ -392,5 +395,78 @@ fn the_engine_s_wording_follows_the_card() {
     assert_eq!(
         words,
         "\n**In Tenir's words:** echo prints its goal and exits within a second.\n\nStill open:\n- Should it run on a schedule?\n"
+    );
+}
+
+/// An agent is not a task: what is said of it names no run, no finish time and
+/// no placement, which Tenir does not make for an agent yet.
+#[test]
+fn an_agent_is_not_described_as_a_task() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/agents");
+    let (record, errors) = Snapshot::from_dir(&root).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let lab = Name::new("lab").unwrap();
+    let open = [OpenWorkload {
+        workload: WorkloadRef::parse("growth/helper").unwrap(),
+        change: 10,
+        drafted: false,
+        waits: None,
+        card: Vec::new(),
+        agent: true,
+    }];
+    let views = workload_views(&record, &lab, &open, &[]);
+    let view = |name: &str| {
+        views
+            .iter()
+            .find(|v| v.workload == name)
+            .unwrap_or_else(|| panic!("{name}: {views:#?}"))
+    };
+    // Accepted, with a scenario: it waits for the placement of agents.
+    let accepted = view("growth/release-helper");
+    assert_eq!(accepted.state, WorkloadState::Unmet);
+    assert!(
+        accepted.because.contains("does not place agents yet"),
+        "{}",
+        accepted.because
+    );
+    assert!(
+        !accepted.because.contains("is placing"),
+        "{}",
+        accepted.because
+    );
+    let card: BTreeMap<&str, &str> = accepted
+        .card
+        .iter()
+        .map(|l| (l.label.as_str(), l.value.as_str()))
+        .collect();
+    assert_eq!(
+        card["serves"],
+        "an agent, one copy per session: resumes within 5s, answers within 2m"
+    );
+    assert_eq!(
+        card["callers"],
+        "claims/nightly-triage, claims/escalations, pod:helpdesk/web"
+    );
+    assert_eq!(card["keeps"], "/data");
+    assert_eq!(
+        card["allocation"],
+        "500m CPU, 1Gi memory per session, 10 running at once"
+    );
+    assert!(!card.contains_key("runs"), "{card:?}");
+    // Declared in an open pull request: not drafted.
+    let declared = view("growth/helper");
+    assert_eq!(declared.state, WorkloadState::Proposed);
+    assert!(
+        declared.because.contains("does not draft agents yet"),
+        "{}",
+        declared.because
+    );
+    // A task of the same record is as it was.
+    let task = view("growth/release-notes");
+    assert!(
+        task.card.iter().any(|l| l.label == "runs"),
+        "{:?}",
+        task.card
     );
 }

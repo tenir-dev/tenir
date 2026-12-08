@@ -675,6 +675,12 @@ where
             if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared {
                 continue;
             }
+            // The draft is a task's: it sizes a finish time, which an agent
+            // does not have. A declared agent waits, with its pull request
+            // open, until the draft of agents exists.
+            if dir.workload.is_agent() {
+                continue;
+            }
             // Nothing is drafted over what a person changed since the card.
             if let Some(before) = &again
                 && !self.unchanged_since(before, &head, &workload).await?
@@ -1962,24 +1968,24 @@ where
                 continue;
             };
             // Tenir's card on the pull request, once it has drafted it.
-            let card = match record.charters.get(&self.cluster) {
+            let (card, agent) = match record.charters.get(&self.cluster) {
                 Some(charter) => {
-                    self.host
-                        .comments(&status.change)
-                        .await
-                        .ok()
-                        .and_then(|comments| {
-                            comments
-                                .iter()
-                                .rev()
-                                .find(|c| {
-                                    charter.bot.matches(&c.author)
-                                        && c.body.contains(draft::DRAFTED)
-                                })
-                                .map(|c| draft::card_lines(&c.body))
-                        })
+                    let comments = self.host.comments(&status.change).await.ok();
+                    let card = comments.as_ref().and_then(|comments| {
+                        comments
+                            .iter()
+                            .rev()
+                            .find(|c| {
+                                charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED)
+                            })
+                            .map(|c| draft::card_lines(&c.body))
+                    });
+                    let agent = comments
+                        .as_ref()
+                        .is_some_and(|c| declare::marked(c, charter, declare::AGENT));
+                    (card, agent)
                 }
-                None => None,
+                None => (None, false),
             };
             open.push(state::OpenWorkload {
                 workload,
@@ -1992,6 +1998,7 @@ where
                 }),
                 drafted: card.is_some(),
                 card: card.unwrap_or_default(),
+                agent,
             });
         }
         let mut runs = match (&self.run_checks, record.platforms.get(&self.cluster)) {

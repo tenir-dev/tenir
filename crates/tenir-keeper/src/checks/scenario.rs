@@ -68,6 +68,11 @@ pub fn judge(
     }
     let code = result.exit_code.unwrap_or(-1);
     match check {
+        Check::Answer(_) => (
+            false,
+            "an answer is the check on an agent's request: a task's run is judged by its exit"
+                .to_owned(),
+        ),
         Check::ExitCode(want) => (
             code == i32::from(*want),
             format!("the agent exited with {code}, and the scenario wants {want}"),
@@ -185,7 +190,7 @@ pub fn plans(
         task.name = tag(workload, name);
         task.env.extend(scenario.settings.clone());
         task.goal = Some(scenario.goal.clone());
-        task.debug = matches!(scenario.check, Check::Command(_));
+        task.debug = matches!(scenario.check, Some(Check::Command(_)));
         let prefix = format!(
             "workloads/{}/{}/scenarios/{name}/files/",
             workload.team, workload.name
@@ -227,7 +232,9 @@ pub fn plans(
             scenario: name.clone(),
             template: task,
             workspace,
-            check: scenario.check.clone(),
+            check: scenario.check.clone().ok_or_else(|| {
+                format!("scenario {name} of {workload} has no check, and a task's scenario has one")
+            })?,
             runs,
             required,
             deadline,
@@ -881,7 +888,9 @@ mod tests {
             goal: "Write the notes".into(),
             settings: Default::default(),
             runs,
-            check,
+            request: None,
+            steps: Vec::new(),
+            check: Some(check),
         }
     }
 

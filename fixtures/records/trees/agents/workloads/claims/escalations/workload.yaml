@@ -1,0 +1,9 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: claims
+image: ghcr.io/acme/agents/escalations@sha256:5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c
+run: { schedule: "0 8 * * 1-5", finishWithin: 10m }
+reach:
+  agents: [growth/release-helper]
+allocation: { cpu: "1", memory: 2Gi, atOnce: 1 }

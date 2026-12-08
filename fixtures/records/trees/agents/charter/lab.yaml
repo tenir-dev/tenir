@@ -1,0 +1,38 @@
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams:
+    growth: [alice, bob]
+    claims: [carol]
+mayRun:
+  - { type: task, sandbox: gvisor }
+  - { type: agent, sandbox: gvisor }
+allocations:
+  growth: { cpu: "8", memory: 16Gi, atOnce: 24, sessions: 300 }
+  claims: { cpu: "4", memory: 8Gi, atOnce: 8 }
+  draft: { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h }
+callers:
+  growth:
+    teams: [claims]
+    namespaces: [helpdesk]
+reach:
+  growth:
+    credentials: [growth-openai]
+    hosts: [api.github.com]
+mustReuse:
+  registry: ghcr.io/acme/agents
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+notify:
+  ops: tenir-notify-ops

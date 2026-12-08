@@ -7,6 +7,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod agent;
 pub mod changelog;
 pub mod charter;
 pub mod class;

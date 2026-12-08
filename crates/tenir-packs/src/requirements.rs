@@ -1195,6 +1195,7 @@ mod tests {
             memory: quantity(memory),
             at_once: 1,
             expires_after: None,
+            sessions: None,
         };
         crate::sizing::charter_pool([&share("1", "1Gi")], Some(&share("500m", "512Mi")))
     }

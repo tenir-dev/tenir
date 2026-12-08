@@ -1,0 +1,6 @@
+# What an owner writes to declare an agent.
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/release-helper:1.0
