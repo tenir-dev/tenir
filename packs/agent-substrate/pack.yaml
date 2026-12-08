@@ -138,6 +138,22 @@ parameters:
   - name: globalOwners
     from: platform.globalOwners
     change: { class: reach, undo: revert }
+  # Comma-separated principals that may read all of Agent Substrate's state
+  # and write none, such as the keeper's account. Empty until the platform
+  # has an agent, since only agents' atespaces and the keeper's checks of
+  # them need it.
+  - name: globalViewers
+    from: platform.globalViewers
+    default: ""
+    change: { class: reach, undo: revert }
+  # Comma-separated names of the teams that have an agent. Each gets an
+  # atespace of its own, named after it, and an access policy that makes its
+  # session driver, system:serviceaccount:tenir-runs-<team>:session-driver,
+  # the one editor. Empty until the platform has an agent.
+  - name: agentTeams
+    from: workloads.agentTeams
+    default: ""
+    change: { class: reach, undo: revert }
   # How long the installer waits for each rollout.
   - name: rolloutTimeout
     default: 5m

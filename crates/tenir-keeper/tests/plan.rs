@@ -117,6 +117,100 @@ fn an_empty_platform_with_a_task_workload_gives_the_build() {
     );
 }
 
+fn agents_record() -> Snapshot {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/agents");
+    let (snapshot, errors) = Snapshot::from_dir(&root).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    snapshot
+}
+
+fn text(value: &str) -> Parameter {
+    Parameter::Text(value.to_owned())
+}
+
+#[test]
+fn a_task_only_record_has_no_door_and_no_team_in_agent_substrate() {
+    let packs = Index::builtin().unwrap();
+    let plan = plan(
+        &with_platform(record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let substrate = &plan.components[0].component;
+    assert_eq!(substrate.name.as_str(), "agent-substrate");
+    assert_eq!(
+        substrate.parameters.keys().cloned().collect::<Vec<_>>(),
+        ["globalOwners", "routerIdentities", "tryAgain"],
+        "what a task-only record has always given Agent Substrate"
+    );
+}
+
+#[test]
+fn an_agent_adds_the_door_to_the_router_s_list_and_its_team_to_the_access() {
+    let packs = Index::builtin().unwrap();
+    let plan = plan(
+        &with_platform(agents_record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    let substrate = plan
+        .components
+        .iter()
+        .find(|c| c.component.name.as_str() == "agent-substrate")
+        .expect("Agent Substrate is planned")
+        .component
+        .parameters
+        .clone();
+    assert_eq!(
+        substrate["routerIdentities"],
+        text(
+            "spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper,spiffe://cluster.local/ns/tenir-door/sa/door"
+        ),
+        "AX's server, the keeper, then the door"
+    );
+    assert_eq!(substrate["agentTeams"], text("growth"));
+    assert_eq!(
+        substrate["globalViewers"],
+        text("system:serviceaccount:tenir-system:tenir-keeper"),
+        "the keeper reads all of Agent Substrate's state"
+    );
+    assert_eq!(
+        substrate["globalOwners"],
+        text("system:serviceaccount:ax-system:ax-server")
+    );
+}
+
+#[test]
+fn a_declared_agent_does_not_count() {
+    let packs = Index::builtin().unwrap();
+    let mut record = with_platform(agents_record(), Vec::new());
+    let dir = record
+        .workloads
+        .get_mut(&tenir_record::values::WorkloadRef::parse("growth/release-helper").unwrap())
+        .unwrap();
+    // Declared: no longer more than a declaration.
+    dir.workload.allocation = None;
+    dir.scenarios.clear();
+    let plan = plan(&record, &lab(), &packs, &inputs(true));
+    let substrate = &plan
+        .components
+        .iter()
+        .find(|c| c.component.name.as_str() == "agent-substrate")
+        .unwrap()
+        .component;
+    assert!(!substrate.parameters.contains_key("agentTeams"));
+    assert!(!substrate.parameters.contains_key("globalViewers"));
+    assert_eq!(
+        substrate.parameters["routerIdentities"],
+        text(
+            "spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper"
+        )
+    );
+}
+
 #[test]
 fn without_a_gitops_engine_argo_cd_comes_first() {
     let packs = Index::builtin().unwrap();

@@ -11,7 +11,7 @@
 //! GitOps engine. Components install in the order of their packs' needs and
 //! each pack's steps in its own order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use tenir_packs::mirror::{self, Copy};
@@ -24,6 +24,10 @@ use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
 
 /// The pack parameter that has a failed install Job tried again.
 const TRY_AGAIN: &str = "tryAgain";
+
+/// The door's identity for Agent Substrate's router: the account `door` in
+/// `tenir-door`. The router lists it once the record has an agent.
+const DOOR_IDENTITY: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
 
 /// Agent Substrate's parameters of its database's volume, which its
 /// installer makes once, on a new install: an upgrade keeps them as the
@@ -129,6 +133,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         });
     let size = worker_pool(allocations.iter().chain(trials.as_ref()));
     let ax_identity = "spiffe://cluster.local/ns/ax-system/sa/ax-server";
+    let agent_teams = agent_teams(record);
     let mut wanted: Vec<(&str, &str, BTreeMap<String, Parameter>)> = Vec::new();
     let text = |s: &str| Parameter::Text(s.to_owned());
     if !inputs.gitops_present && charter.must_reuse.gitops.is_none() {
@@ -138,16 +143,30 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             BTreeMap::from([("recordRepository".into(), text(&inputs.record_repository))]),
         ));
     }
+    // The router lists AX's server and the keeper, and the door once the
+    // record has an agent.
+    let mut identities = vec![ax_identity, inputs.keeper_identity.as_str()];
+    if !agent_teams.is_empty() {
+        identities.push(DOOR_IDENTITY);
+    }
     let mut substrate = BTreeMap::from([
-        (
-            "routerIdentities".to_owned(),
-            text(&format!("{ax_identity},{}", inputs.keeper_identity)),
-        ),
+        ("routerIdentities".to_owned(), text(&identities.join(","))),
         (
             "globalOwners".to_owned(),
             text("system:serviceaccount:ax-system:ax-server"),
         ),
     ]);
+    // Each team with an agent gets an atespace and its session driver as
+    // editor, and the keeper reads all of Agent Substrate's state to check it.
+    if !agent_teams.is_empty() {
+        substrate.insert(
+            "agentTeams".into(),
+            text(&agent_teams.iter().cloned().collect::<Vec<_>>().join(",")),
+        );
+        if let Some(keeper) = principal_of(&inputs.keeper_identity) {
+            substrate.insert("globalViewers".into(), text(&keeper));
+        }
+    }
     match &charter.snapshot_storage {
         // Agent Substrate's own settings and its plugin's environment, as
         // the charter gives them, and the Secret ops made.
@@ -369,6 +388,31 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         summary,
         blocked,
     }
+}
+
+/// The teams with an accepted agent, by name: a workload of the type agent
+/// that is more than declared.
+fn agent_teams(record: &Snapshot) -> BTreeSet<String> {
+    record
+        .workloads
+        .iter()
+        .filter(|(_, dir)| {
+            dir.workload.workload_type == WorkloadType::Agent
+                && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+        })
+        .map(|(workload, _)| workload.team.to_string())
+        .collect()
+}
+
+/// The Kubernetes principal of a SPIFFE identity of a service account, as
+/// Agent Substrate's access policies name it: `spiffe://<domain>/ns/<namespace>/sa/<account>`
+/// is `system:serviceaccount:<namespace>:<account>`.
+fn principal_of(spiffe: &str) -> Option<String> {
+    let path = spiffe.strip_prefix("spiffe://")?.split_once('/')?.1;
+    let rest = path.strip_prefix("ns/")?;
+    let (namespace, account) = rest.split_once("/sa/")?;
+    (!namespace.is_empty() && !account.is_empty() && !account.contains('/'))
+        .then(|| format!("system:serviceaccount:{namespace}:{account}"))
 }
 
 /// The charter's pin of a pack's component that holds today.
