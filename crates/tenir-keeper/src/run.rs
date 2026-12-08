@@ -35,11 +35,38 @@ const TAIL_BYTES: usize = 4096;
 
 pub use tenir_packs::render::TaskTemplate;
 
-/// A run's task, from the template: its name is the template's and the run's id.
+/// What a run's id follows in its task's name: two hyphens. AX names the
+/// actor after the task, and the actor token that egress mints for it has the
+/// subject `actor/<team>/<task>`. The door tells the calling workload by the
+/// first `--`, which is why an agent's name may not hold one.
+const SEPARATOR: &str = "--";
+
+/// What runs that started before the door wrote [`SEPARATOR`] have between
+/// the workload's name and the run's id: one hyphen. Their drivers and the
+/// keeper's sweep still know them.
+const LEGACY_SEPARATOR: &str = "-";
+
+/// A run's task name, which AX also gives to its actor: the workload's name,
+/// two hyphens and the run's id.
+pub fn task_name(workload: &str, run: &str) -> String {
+    format!("{workload}{SEPARATOR}{run}")
+}
+
+/// The names a run's task and actor can carry, the current one first: the
+/// legacy one is for a run that started before the double hyphen.
+pub fn task_names(workload: &str, run: &str) -> [String; 2] {
+    [
+        task_name(workload, run),
+        format!("{workload}{LEGACY_SEPARATOR}{run}"),
+    ]
+}
+
+/// A run's task, from the template: its name is the template's, two hyphens
+/// and the run's id.
 pub fn task(template: &TaskTemplate, run: &str) -> Task {
     Task {
         atespace: template.atespace.clone(),
-        name: format!("{}-{run}", template.name),
+        name: task_name(&template.name, run),
         image: template.image.clone(),
         commands: template.command.clone(),
         env: template
@@ -68,14 +95,23 @@ pub const GOAL_ENV: &str = "TENIR_GOAL";
 
 /// Whether `name` is the task of another run from the template.
 fn is_other_run(template: &TaskTemplate, name: &str, run: &str) -> bool {
-    is_run_task(&template.name, name) && !name.ends_with(&format!("-{run}"))
+    run_of(&template.name, name).is_some_and(|id| id != run)
 }
 
-/// Whether `name` is the task of a run from the template named `template`.
+/// Whether `name` is the task of a run from the template named `template`,
+/// under the current name or the legacy one.
 pub fn is_run_task(template: &str, name: &str) -> bool {
-    name.strip_prefix(template)
-        .and_then(|rest| rest.strip_prefix('-'))
-        .is_some_and(is_run_id)
+    run_of(template, name).is_some()
+}
+
+/// The run id that ends `name`, when `name` is the template's name, a
+/// separator and a run id. Neither separator makes the other ambiguous: the
+/// id has a fixed length, and a name does not end in a hyphen.
+fn run_of<'a>(template: &str, name: &'a str) -> Option<&'a str> {
+    let rest = name.strip_prefix(template)?;
+    [SEPARATOR, LEGACY_SEPARATOR]
+        .into_iter()
+        .find_map(|separator| rest.strip_prefix(separator).filter(|id| is_run_id(id)))
 }
 
 /// Whether a name's end is a run's id, so that another template whose name
@@ -909,9 +945,9 @@ mod tests {
             *ax.deleted.lock().unwrap(),
             [
                 "release-notes-1a2b-20261119t070003-0001",
-                "release-notes-1a2b-20261120t070003-7f3a"
+                "release-notes-1a2b--20261120t070003-7f3a"
             ],
-            "the earlier run's task, then this run's; never another workload's"
+            "the earlier run's task, left under the old name, then this run's; never another workload's"
         );
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["exitCode"], 0);
@@ -1138,12 +1174,74 @@ mod tests {
     }
 
     #[test]
+    fn a_task_is_the_workload_two_hyphens_and_the_run_id() {
+        let task = task(&template(), "20261120t070003-7f3a");
+        assert_eq!(task.name, "release-notes-1a2b--20261120t070003-7f3a");
+        assert_eq!(
+            task_name("release-notes", "20261120t070003-7f3a"),
+            "release-notes--20261120t070003-7f3a"
+        );
+        // The door takes the workload from the first `--`, so the name has
+        // exactly one, whatever hyphens the workload's own name holds.
+        assert_eq!(task.name.matches("--").count(), 1);
+        assert_eq!(
+            task.name.split_once("--").map(|(workload, _)| workload),
+            Some("release-notes-1a2b")
+        );
+        assert!(is_run_task("release-notes-1a2b", &task.name));
+    }
+
+    #[test]
+    fn a_run_task_is_known_under_the_new_name_and_the_old() {
+        let new = "release-notes-1a2b--20261120t070003-7f3a";
+        let old = "release-notes-1a2b-20261120t070003-7f3a";
+        assert!(is_run_task("release-notes-1a2b", new));
+        assert!(is_run_task("release-notes-1a2b", old));
+        // Not another run's, whichever way it is written: a scenario's task,
+        // another workload whose name starts the same, a name with no id,
+        // and an id of another shape.
+        for other in [
+            "release-notes-1a2b-s1f2e3d--20261120t070003-7f3a",
+            "release-notes-1a2b-s1f2e3d-20261120t070003-7f3a",
+            "release-notes-1a2b-weekly--20261120t070003-7f3a",
+            "release-notes-1a2b",
+            "release-notes-1a2b--",
+            "release-notes-1a2b---20261120t070003-7f3a",
+            "release-notes-1a2b--20261120t070003",
+            "release-notes-1a2b-20261120t070003-7F3A",
+            "release-notes-1a2bx--20261120t070003-7f3a",
+        ] {
+            assert!(!is_run_task("release-notes-1a2b", other), "{other}");
+        }
+        assert!(!is_run_task("release-notes", new));
+        assert!(!is_run_task("release-notes", old));
+        // The legacy name of a run is the other names' current form.
+        let [current, legacy] = task_names("release-notes-1a2b", "20261120t070003-7f3a");
+        assert_eq!((current.as_str(), legacy.as_str()), (new, old));
+    }
+
+    #[test]
+    fn an_earlier_run_is_found_under_either_name() {
+        let t = template();
+        let this = "20261120t090000-0001";
+        for (name, other) in [
+            ("release-notes-1a2b--20261120t070003-7f3a", true),
+            ("release-notes-1a2b-20261120t070003-7f3a", true),
+            ("release-notes-1a2b--20261120t090000-0001", false),
+            ("release-notes-1a2b-20261120t090000-0001", false),
+            ("release-notes-1a2b-s1f2e3d--20261120t070003-7f3a", false),
+        ] {
+            assert_eq!(is_other_run(&t, name, this), other, "{name}");
+        }
+    }
+
+    #[test]
     fn the_template_reads_as_the_rendering_writes_it() {
         let text = r#"{"atespace":"growth","name":"release-notes-1a2b","image":"ghcr.io/acme/tenir/agent@sha256:3",
             "command":["/agent","--goal","notes"],"env":{"LANG":"C.UTF-8"},"gateway":"release-notes-1a2b","cpu":"1","memory":"1Gi"}"#;
         let template: TaskTemplate = serde_json::from_str(text).unwrap();
         let task = task(&template, "20261120t070003-7f3a");
-        assert_eq!(task.name, "release-notes-1a2b-20261120t070003-7f3a");
+        assert_eq!(task.name, "release-notes-1a2b--20261120t070003-7f3a");
         assert_eq!(task.commands, ["/agent", "--goal", "notes"]);
         assert_eq!(task.env, [("LANG".to_owned(), "C.UTF-8".to_owned())]);
         assert!(
