@@ -609,7 +609,7 @@ fn summary(
             planned.steps.len()
         ));
         if let Some(pack) = packs.get(planned.component.pack.as_str()) {
-            lines.extend(privileges(pack));
+            lines.extend(privileges(pack, &planned.component));
         }
     }
     if components
@@ -638,17 +638,36 @@ fn summary(
 }
 
 /// The rights a pack's component brings, in words for ops.
-pub(crate) fn privileges(pack: &Pack) -> Vec<String> {
+pub(crate) fn privileges(pack: &Pack, component: &Component) -> Vec<String> {
     match pack.name.as_str() {
-        "agent-substrate" => vec![
-            "Its installer runs as cluster-admin, only in Jobs in tenir-install.".into(),
-            "Its router lets AX's server and the keeper run commands in tasks that have debug on."
+        "agent-substrate" => {
+            // What the router lists is what the component says, so the words
+            // follow the identities: AX's server for tasks, the door for agents.
+            let lists = |who: &str| match component.parameters.get("routerIdentities") {
+                Some(Parameter::Text(text)) => text.contains(who),
+                _ => false,
+            };
+            vec![
+                "Its installer runs as cluster-admin, only in Jobs in tenir-install.".into(),
+                match (lists("/sa/ax-server"), lists("/sa/door")) {
+                    (false, true) => {
+                        "Its router lets the door reach every actor, and the keeper run commands in them."
+                    }
+                    (true, true) => {
+                        "Its router lets AX's server and the keeper run commands in tasks that have debug on, and the door reach every actor."
+                    }
+                    _ => "Its router lets AX's server and the keeper run commands in tasks that have debug on.",
+                }
                 .into(),
-        ],
+            ]
+        }
         "ax" => vec![
             "AX's server reads Secrets in every namespace, as upstream's manifests ask.".into(),
         ],
         "argo-cd" => vec!["Argo CD applies system/ with cluster-wide rights.".into()],
+        "door" => vec![
+            "Its Envoy holds the identity that Agent Substrate's router admits, and sends a request to an actor only as the team's session driver names it.".into(),
+        ],
         _ => Vec::new(),
     }
 }

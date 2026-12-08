@@ -351,6 +351,13 @@ fn an_agents_only_record_plans_no_ax() {
     );
     assert!(
         plan.summary.iter().all(|l| !l.contains("AX's server")),
+        "no AX server, in the words for ops either: {:#?}",
+        plan.summary
+    );
+    assert!(
+        plan.summary
+            .iter()
+            .any(|l| l.contains("lets the door reach every actor")),
         "{:#?}",
         plan.summary
     );
