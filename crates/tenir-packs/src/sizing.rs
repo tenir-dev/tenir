@@ -177,6 +177,7 @@ mod tests {
             memory: Quantity::parse(memory).unwrap(),
             at_once,
             expires_after: None,
+            sessions: None,
         }
     }
 
