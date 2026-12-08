@@ -92,6 +92,10 @@ enum Command {
     /// Run a workload's task once; run by the workload's Job.
     #[command(hide = true)]
     RunDriver(cmd::run_driver::RunDriver),
+    /// Run a team's session driver, inside the cluster: it creates the
+    /// templates and sessions of the team's agents in Agent Substrate.
+    #[command(hide = true)]
+    SessionDriver(cmd::session_driver::SessionDriver),
     /// Restart a Deployment for a reason; run by the Job that follows a
     /// change of the credential provider's policy.
     #[command(hide = true)]
@@ -154,6 +158,7 @@ fn main() -> ExitCode {
         Some(Command::CheckWrap(args)) => cmd::wrap::run_check(&args),
         Some(Command::EnsureSecret(args)) => cmd::ensure_secret::run(&args),
         Some(Command::RunDriver(args)) => cmd::run_driver::run(&args),
+        Some(Command::SessionDriver(args)) => cmd::session_driver::run(&args),
         Some(Command::RestartDeployment(args)) => cmd::restart::run(&args),
         Some(Command::EngineJob(args)) => cmd::engine_job::run(&args),
     };

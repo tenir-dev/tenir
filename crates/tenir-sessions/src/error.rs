@@ -1,0 +1,60 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use tenir_substrate::ControlError;
+
+/// What stops the driver from doing what it was asked.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Substrate's own answer, with the call that got it.
+    #[error(transparent)]
+    Substrate(#[from] ControlError),
+    #[error(transparent)]
+    Cluster(#[from] tenir_cluster::Error),
+    /// This replica does not hold the lease, so it does not act.
+    #[error("this session driver does not hold the lease{}", held_by(.holder))]
+    NotLeader { holder: Option<String> },
+    /// An agent's name leaves no room for what an actor's name adds to it.
+    #[error(
+        "{agent:?} is too long for a session driver's names: at most {max} characters, because every session's name adds -- and a hash to it"
+    )]
+    NameTooLong { agent: String, max: usize },
+    /// A session name or tenant that the door would not pass on.
+    #[error(
+        "{0:?} is not a name for a session or tenant: 1 to 64 letters, digits, '.', '_' or '-'"
+    )]
+    BadSubject(String),
+    #[error("{agent}'s settings do not hold the version {version}")]
+    UnknownVersion { agent: String, version: String },
+    /// The actor is not one of this agent's sessions.
+    #[error("actor {actor} is not a session of {agent}")]
+    NotASession { agent: String, actor: String },
+    /// A session moves only while it is suspended.
+    #[error("session {actor} is {state}: it moves to another version only while it is suspended")]
+    NotSuspended { actor: String, state: String },
+    /// Substrate repoints an actor only at a template with the same volumes
+    /// and the same volume mounts (C8).
+    #[error(
+        "session {actor} cannot move to {template}: its volumes or volume mounts differ from the ones it has, and a session moves only between versions that keep the same files"
+    )]
+    OtherFiles { actor: String, template: String },
+    /// A template with this name exists, and it is not what the version
+    /// asks for: a template never changes, so the name's hash was reused or
+    /// another writer made it.
+    #[error("template {template} exists and differs from the version it is named for: {what}")]
+    TemplateDiffers { template: String, what: String },
+    /// The agent already has as many sessions as its settings allow.
+    #[error("{agent} has {max} sessions, which is as many as its settings allow")]
+    SessionsFull { agent: String, max: u32 },
+    /// What a version or an egress rule asks for cannot be made into
+    /// Substrate's objects.
+    #[error("{0}")]
+    Invalid(String),
+}
+
+fn held_by(holder: &Option<String>) -> String {
+    match holder {
+        Some(h) => format!(": {h} does"),
+        None => String::new(),
+    }
+}
