@@ -22,7 +22,7 @@ Packs ship inside the Tenir release: the `tenir` binary carries them, and one re
 | --- | --- | --- |
 | `agent-substrate` | release `v1.0.1` | [Agent Substrate](https://github.com/agent-substrate/substrate), through upstream's installer run as a Kubernetes Job. The installer runs as cluster-admin, and only this pack's Jobs run under that account. |
 | `worker-pool` | release `v1.0.1` | A pool of gVisor sandbox workers, sized by the planner from the accepted workloads, tasks and agents. |
-| `door` | release `v1.0.1` | Tenir's entry point for agents: Agent Substrate's own Envoy (the `envoyDataplane` image its router runs), two pods in `tenir-door` behind the Service `agents`. Its routes and the session drivers it asks come from the record's accepted agents, by the renderer. |
+| `door` | release `v1.0.1` | Tenir's entry point for agents: Agent Substrate's own Envoy (the `envoyDataplane` image its router runs), two pods in `tenir-door` behind the Service `agents`, each with Tenir's key relay beside Envoy. Its routes and the session drivers it asks come from the record's accepted agents, by the renderer. |
 | `ax` | commit `28c414720e32` | [AX](https://github.com/google/ax)'s server and its PostgreSQL. Its images are built by Tenir's pipeline at the pinned commit. |
 | `argo-cd` | release `v3.6.1` | Argo CD, for a cluster that has no GitOps engine. Upstream's manifest as it is, with its images pinned. |
 | `tenir` | release `v0.8.1`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
@@ -688,6 +688,7 @@ Every parameter of the shipped packs, with what fills it:
 | | `tenirImage` | `keeper.image` | | `platform-upgrade`, `revert` | the keeper's image, which AX's password Job runs |
 | `door` | `namespace` | | `tenir-door` | `platform-upgrade`, `restore` | |
 | | `serviceAccountIssuer` | | `https://kubernetes.default.svc.cluster.local` | `reach`, `revert` | the issuer of the API server's service account tokens, which pods send to the door. A managed cluster may name another; its discovery document, at `/.well-known/openid-configuration`, shows it. The door trusts tokens of this issuer and of Agent Substrate's, so a change decides who may reach the door |
+| | `tenirImage` | `keeper.image` | | `platform-upgrade`, `revert` | the keeper's image, which the door's key relay runs: `tenir key-relay` reads the API server's signing keys with the door's own account and serves them to Envoy on the pod's loopback address. The door's pods roll when it changes |
 | `argo-cd` | `namespace` | | `argocd` | `platform-upgrade`, `restore` | |
 | | `recordRepository` | `keeper.recordRepository` | | `reach`, `revert` | the record repository, as Argo CD clones it |
 | | `revision` | | `main` | `platform-upgrade`, `revert` | |
