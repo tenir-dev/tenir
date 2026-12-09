@@ -107,6 +107,8 @@ const USAGE: u8 = 64;
 fn main() -> ExitCode {
     // reqwest is built without a crypto provider of its own; ring is the
     // workspace's only one.
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     // A command line that does not parse exits with 64, as sysexits' EX_USAGE,
     // so that 2 means only that a command waits on a person; help and the

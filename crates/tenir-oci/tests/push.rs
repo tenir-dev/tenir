@@ -29,6 +29,8 @@ fn blob(size: usize) -> Vec<u8> {
 }
 
 async fn pusher(host: &str) -> Pusher {
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = Client::new(ClientConfig {
         protocol: ClientProtocol::HttpsExcept(vec![host.to_owned()]),
