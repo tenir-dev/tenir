@@ -307,7 +307,7 @@ fn last_turn(turns: u32) -> adk_rust::BeforeModelCallback {
 /// text, so that no provider takes the conversation for one that still
 /// uses tools, and the last turn's instruction at its end.
 fn without_tools(mut request: LlmRequest) -> LlmRequest {
-    request.tools.clear();
+    request.tools = Default::default();
     for content in &mut request.contents {
         let parts = std::mem::take(&mut content.parts);
         let mut answered = false;
