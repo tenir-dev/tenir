@@ -2,16 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The settings changes of a platform that has or had an agent, through the
-//! keeper's ticks on a local Git host: what opens first, what a decline
-//! holds and says, how the record moving on lets the plan go on, a change
-//! that main moved past built again, and the worker pool's change that
-//! pauses the schedules and waits for the runs before it reaches the
-//! cluster.
+//! keeper's ticks on a local Git host: what opens first (grants last: the
+//! pool's change, then Agent Substrate's, then the install that needs them;
+//! on a removal the reverse), what a decline holds and says, how the record
+//! moving on lets the plan go on, a change that main moved past built
+//! again, and the worker pool's change that pauses the schedules, waits for
+//! the runs before it reaches the cluster, and ends only once every worker
+//! is the new one; a decline, a failure and a retry of that change.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
@@ -50,31 +53,99 @@ fn inputs() -> Inputs {
     }
 }
 
-/// Argo CD, which has applied whatever is asked.
-struct Applies;
+/// Argo CD, which has applied whatever is asked, but while `stuck` holds.
+#[derive(Clone, Default)]
+struct Applies {
+    stuck: Arc<AtomicBool>,
+}
 
 impl GitOpsEngine for Applies {
     async fn applied(&self, _: &AppRef, revision: &str) -> Result<Applied, tenir_cluster::Error> {
+        let stuck = self.stuck.load(Ordering::SeqCst);
         Ok(Applied {
-            synced: true,
+            synced: !stuck,
             revision: Some(revision.to_owned()),
-            healthy: true,
-            message: None,
+            healthy: !stuck,
+            message: stuck.then(|| "the application does not sync".into()),
         })
     }
 }
 
-/// Every check passes.
-struct Passes;
+/// The workers' roll, as the check `workers-rolled` finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Roll {
+    #[default]
+    Done,
+    /// Under way: old workers are still ready.
+    Rolling,
+    Failed,
+}
 
-impl Checker for Passes {
+/// A step, and the checks it was asked with.
+type Asked = (String, Vec<String>);
+
+/// Every check a step names passes, but `workers-rolled`, which reports the
+/// roll as `roll` holds it. The checks each step asked are kept.
+#[derive(Clone, Default)]
+struct Checks {
+    roll: Arc<Mutex<Roll>>,
+    asked: Arc<Mutex<Vec<Asked>>>,
+}
+
+impl Checks {
+    fn set(&self, roll: Roll) {
+        *self.roll.lock().unwrap() = roll;
+    }
+
+    /// The checks the step `step` was last asked with.
+    fn asked_of(&self, step: &str) -> Vec<String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(s, _)| s == step)
+            .map(|(_, checks)| checks.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Checker for Checks {
     async fn check(&self, _: &Name, _: &Component, _: &Pack, step: &Step) -> Vec<CheckRecord> {
-        vec![CheckRecord {
+        let names: Vec<String> = step.checks.iter().map(ToString::to_string).collect();
+        self.asked
+            .lock()
+            .unwrap()
+            .push((step.id.to_string(), names.clone()));
+        let mut out = vec![CheckRecord {
             name: format!("{}-checks", step.id),
             result: CheckResult::Passed,
             at: now(),
             evidence: "ready".into(),
-        }]
+        }];
+        if names.iter().any(|n| n == "workers-rolled") {
+            let (result, evidence) = match *self.roll.lock().unwrap() {
+                Roll::Done => (
+                    CheckResult::Passed,
+                    "2 of 2 workers run the template for agent-substrate, and no old one is left",
+                ),
+                Roll::Rolling => (
+                    CheckResult::Unknown,
+                    "1 of 2 workers are new, and the roll has 120m from its start",
+                ),
+                Roll::Failed => (
+                    CheckResult::Failed,
+                    "Kubernetes says that its roll failed: ProgressDeadlineExceeded",
+                ),
+            };
+            out.push(CheckRecord {
+                name: "workers-rolled".into(),
+                result,
+                at: now(),
+                evidence: evidence.into(),
+            });
+        }
+        out
     }
 }
 
@@ -121,7 +192,7 @@ reach:
   hosts: [api.github.com]
 "#;
 
-type Keeps = Keeper<LocalHost, GitDir, Applies, Passes>;
+type Keeps = Keeper<LocalHost, GitDir, Applies, Checks>;
 
 fn tree() -> Files {
     fn walk(root: &Path, dir: &Path, out: &mut Files) {
@@ -239,6 +310,24 @@ fn keeper(dir: &TempDir, files: &Files) -> Keeps {
 }
 
 fn keeper_running(dir: &TempDir, files: &Files, runs: Running) -> Keeps {
+    keeper_with(
+        dir,
+        files,
+        Some(runs),
+        Checks::default(),
+        Applies::default(),
+    )
+}
+
+/// A keeper on a local host whose gate passes every change, with `runs`
+/// (none: it cannot list runs), `checks` and `applies` as its stand-ins.
+fn keeper_with(
+    dir: &TempDir,
+    files: &Files,
+    runs: Option<Running>,
+    checks: Checks,
+    applies: Applies,
+) -> Keeps {
     let host = LocalHost::create(
         dir.path(),
         files,
@@ -251,9 +340,12 @@ fn keeper_running(dir: &TempDir, files: &Files, runs: Running) -> Keeps {
     )
     .unwrap();
     let source = GitDir(host.repository().to_owned());
-    Keeper::new(lab(), host, source, Index::builtin().unwrap())
-        .with(Applies, Passes, inputs())
-        .with_runs(Arc::new(runs))
+    let keeper =
+        Keeper::new(lab(), host, source, Index::builtin().unwrap()).with(applies, checks, inputs());
+    match runs {
+        Some(runs) => keeper.with_runs(Arc::new(runs)),
+        None => keeper,
+    }
 }
 
 fn all(_: WorkloadType) -> bool {
@@ -385,14 +477,70 @@ fn holds(status: &Status) -> String {
     }
 }
 
-/// The first agent on a platform of tasks: Agent Substrate's settings come
-/// first. Ops close them, so the record takes the decline, and the door's
-/// install waits, and the status says why. Once the agent retires again,
-/// the plan no longer asks those values, and nothing waits on them.
+/// The pool's settings change, from its pause to its end, with no run in
+/// flight and the workers rolled: the titles it opens, in order.
+async fn through_the_pool(keeper: &Keeps) {
+    for title in [
+        "Change tenir-workers's settings: the pause step",
+        "Change tenir-workers's settings: the pool step",
+        "Change tenir-workers's settings: done",
+    ] {
+        assert_eq!(next_opened(keeper).await, title);
+    }
+}
+
+/// Ticks until ops' decision about the step `step` is open, and answers it
+/// with `option` on main, as ops do.
+async fn answer(keeper: &Keeps, step: &str, option: &str) {
+    let record = head(keeper).await;
+    let (id, _) = record
+        .decisions
+        .iter()
+        .find(|(_, d)| d.is_open() && d.cause.ends_with(&format!("/{step}")))
+        .unwrap_or_else(|| panic!("an open decision about the {step} step"));
+    let path = format!("decisions/{id}.yaml");
+    let text = String::from_utf8(record.files[&path].clone()).unwrap();
+    let answered = format!(
+        "{text}answer: {{ option: {option}, by: avery, at: {} }}\n",
+        now()
+    );
+    person_commits(
+        keeper,
+        BTreeMap::from([(path, Some(answered.into_bytes()))]),
+    )
+    .await;
+}
+
+/// The changelog entry of the pool's settings change, the last one opened.
+fn pool_entry(record: &Snapshot) -> &tenir_record::ChangelogEntry {
+    record
+        .changelog
+        .iter()
+        .filter(|((_, id), _)| id.as_str().starts_with("settings-tenir-workers-"))
+        .max_by_key(|(_, entry)| entry.opened_at.as_jiff())
+        .map(|(_, entry)| entry)
+        .expect("the pool's settings entry")
+}
+
+/// What Agent Substrate grants on the record's head: its router's list,
+/// global viewers and agent teams.
+fn granted(record: &Snapshot) -> String {
+    let substrate = record.platforms[&lab()]
+        .component("agent-substrate")
+        .unwrap();
+    format!("{:?}", substrate.parameters)
+}
+
+/// The first agent on a platform of tasks: grants come last. The pool's
+/// change goes first, then Agent Substrate's, which ops close, so the
+/// record takes the decline, and the door's install waits, and the status
+/// says why. Once the agent retires again, the plan no longer asks those
+/// values, nothing waits on them, and the pool loses the hook it gained.
 #[tokio::test]
 async fn a_declined_settings_change_holds_the_door_s_install_until_the_agent_retires() {
     let dir = TempDir::new().unwrap();
     let keeper = keeper(&dir, &record(all, false, built_for_tasks));
+    through_the_pool(&keeper).await;
     assert_eq!(
         next_opened(&keeper).await,
         "Change agent-substrate's settings on lab"
@@ -402,6 +550,14 @@ async fn a_declined_settings_change_holds_the_door_s_install_until_the_agent_ret
         change.change.branch.contains("settings-agent-substrate-"),
         "{}",
         change.change.branch
+    );
+    // The words for ops say what comes next, and it is true.
+    assert!(
+        body(&dir, &change).contains(
+            "the door's install comes next, and nothing else of the plan opens before it"
+        ),
+        "{}",
+        body(&dir, &change)
     );
     keeper.host.close(&change.change).unwrap();
     // The record takes the decline, as a component's change's.
@@ -442,6 +598,7 @@ async fn a_declined_settings_change_holds_the_door_s_install_until_the_agent_ret
         .iter()
         .find(|l| l.title == "Change agent-substrate's settings on lab")
         .unwrap_or_else(|| panic!("{report:#?}"));
+    assert_eq!(line.number, Some(change.change.number), "{line:#?}");
     for words in [
         "door's install waits on it",
         "the router would not admit the door",
@@ -457,14 +614,19 @@ async fn a_declined_settings_change_holds_the_door_s_install_until_the_agent_ret
         record.platforms[&lab()].component("door").is_none(),
         "the door waits"
     );
-    // The agent retires: the plan asks nothing of the declined change.
+    // The agent retires: the plan asks nothing of the declined change, and
+    // the pool loses its hook.
     person_commits(&keeper, retire_agent(&record)).await;
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings on lab"
+    );
+    let pool = titled(&keeper, "Change tenir-workers's settings on lab").await;
+    let platform = shown(&keeper, &pool.change.branch, "platform/lab/platform.yaml");
+    assert!(!platform.contains("preStopSeconds"), "{platform}");
     for _ in 0..3 {
         let status = keeper.tick().await;
-        assert!(
-            matches!(&status, Status::Idle { .. }),
-            "{status:?}: a task-only record on a task platform"
-        );
+        assert!(!matches!(&status, Status::Opened { .. }), "{status:?}");
     }
     assert!(
         keeper.closed.lines().is_empty(),
@@ -473,9 +635,61 @@ async fn a_declined_settings_change_holds_the_door_s_install_until_the_agent_ret
     );
 }
 
-/// The last agent retires: the door leaves the router's list before the
-/// door goes. Declined, the door's removal waits, so the router never
-/// lists an identity whose component is gone.
+/// The first agent on a platform of tasks, and ops close the pool's change,
+/// which comes first: nothing is granted yet. The router does not list the
+/// door, the keeper is no global viewer, no team has an atespace, and the
+/// door is not installed, while the decline holds the plan.
+#[tokio::test]
+async fn a_declined_pool_change_leaves_nothing_granted() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(&dir, &record(all, false, built_for_tasks));
+    let before = granted(&head(&keeper).await);
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let pause = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    assert!(
+        pause.change.branch.ends_with("-pause"),
+        "{}",
+        pause.change.branch
+    );
+    keeper.host.close(&pause.change).unwrap();
+    let said = holds(&keeper.tick().await);
+    for words in [
+        "door's install waits on it, with every other change of the plan",
+        "the workers would end without holding SIGTERM back for the sessions",
+    ] {
+        assert!(said.contains(words), "{words:?} in {said}");
+    }
+    for _ in 0..4 {
+        let status = keeper.tick().await;
+        assert!(!matches!(&status, Status::Opened { .. }), "{status:?}");
+    }
+    let record = head(&keeper).await;
+    assert_eq!(granted(&record), before, "nothing granted");
+    assert!(!granted(&record).contains("tenir-door"));
+    let platform = &record.platforms[&lab()];
+    assert!(platform.component("door").is_none());
+    assert!(!platform.paused());
+    let workers = platform.component("tenir-workers").unwrap();
+    assert!(workers.change.is_none(), "{workers:#?}");
+    assert!(!workers.parameters.contains_key("preStopSeconds"));
+    let entry = pool_entry(&record);
+    assert_eq!(entry.outcome, Some(Outcome::Declined));
+    let line = keeper
+        .closed
+        .lines()
+        .into_iter()
+        .find(|l| l.title == "Change tenir-workers's settings on lab")
+        .unwrap();
+    assert_eq!(line.number, Some(pause.change.number), "{line:#?}");
+}
+
+/// The last agent retires: the router drops the door, then the door goes,
+/// then the pool loses its hook. Declined, Agent Substrate's change holds
+/// the door's removal, so the router never lists an identity whose
+/// component is gone.
 #[tokio::test]
 async fn the_last_agent_s_settings_come_before_the_door_s_removal_and_a_decline_holds_it() {
     let dir = TempDir::new().unwrap();
@@ -491,8 +705,9 @@ async fn the_last_agent_s_settings_come_before_the_door_s_removal_and_a_decline_
         !open(&keeper)
             .await
             .iter()
-            .any(|c| c.title.starts_with("Remove door")),
-        "the removal waits for the settings"
+            .any(|c| c.title.starts_with("Remove door")
+                || c.title.starts_with("Change tenir-workers")),
+        "the removal and the pool wait for the settings"
     );
     keeper.host.close(&change.change).unwrap();
     let said = holds(&keeper.tick().await);
@@ -513,15 +728,58 @@ async fn the_last_agent_s_settings_come_before_the_door_s_removal_and_a_decline_
     );
 }
 
-/// Agents alone, then the first task: AX's server joins the router's list
-/// and owns Agent Substrate before AX's install opens, and the pool grows
-/// for the runs, without a restart.
+/// The last agent retires, and ops let each change through: the router
+/// drops the door, then the door goes, then the pool loses its hook, which
+/// restarts no worker and pauses nothing.
+#[tokio::test]
+async fn the_last_agent_s_changes_go_router_then_door_then_pool() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(&dir, &record(tasks, false, built_for_all));
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change agent-substrate's settings on lab"
+    );
+    let removal = next_opened(&keeper).await;
+    assert!(removal.starts_with("Remove door"), "{removal}");
+    let pool = loop {
+        let title = next_opened(&keeper).await;
+        if title.starts_with("Change tenir-workers") {
+            break title;
+        }
+        assert!(
+            title.starts_with("Remove door") || title.contains("door"),
+            "{title}: only the door's removal before the pool"
+        );
+    };
+    assert_eq!(pool, "Change tenir-workers's settings on lab");
+    let record = head(&keeper).await;
+    assert!(record.platforms[&lab()].component("door").is_none());
+    assert!(!granted(&record).contains("tenir-door"));
+    let pool = titled(&keeper, &pool).await;
+    assert!(
+        !body(&dir, &pool).contains("Every worker restarts"),
+        "{}",
+        body(&dir, &pool)
+    );
+}
+
+/// Agents alone, then the first task: the pool grows for the runs without
+/// a restart, first; then AX's server joins the router's list and owns
+/// Agent Substrate; then AX's install opens.
 #[tokio::test]
 async fn the_first_task_on_a_platform_of_agents_lists_ax_before_ax_installs() {
     let dir = TempDir::new().unwrap();
     let keeper = keeper(
         &dir,
         &record(all, false, |_, kind| kind == WorkloadType::Agent),
+    );
+    let pool = next_opened(&keeper).await;
+    assert_eq!(pool, "Change tenir-workers's settings on lab");
+    let pool = titled(&keeper, &pool).await;
+    assert!(
+        !body(&dir, &pool).contains("restarts"),
+        "{}",
+        body(&dir, &pool)
     );
     assert_eq!(
         next_opened(&keeper).await,
@@ -539,29 +797,30 @@ async fn the_first_task_on_a_platform_of_agents_lists_ax_before_ax_installs() {
         "the install step's rerun, in words: {}",
         body(&dir, &change)
     );
-    let pool = next_opened(&keeper).await;
-    assert_eq!(pool, "Change tenir-workers's settings on lab");
-    let pool = titled(&keeper, &pool).await;
-    assert!(
-        !body(&dir, &pool).contains("restarts"),
-        "{}",
-        body(&dir, &pool)
-    );
     assert!(next_opened(&keeper).await.starts_with("Install ax "));
 }
 
-/// A second team's first agent: its atespace, and room for its sessions.
+/// A second team's first agent: room for its sessions first, then its
+/// atespace.
 #[tokio::test]
 async fn a_second_team_s_first_agent_gets_its_atespace_first() {
     let dir = TempDir::new().unwrap();
     // Built before claims' agent was accepted.
     let files = record(all, true, |workload, _| workload.team.as_str() != "claims");
     let keeper = keeper(&dir, &files);
-    assert_eq!(
-        next_opened(&keeper).await,
-        "Change agent-substrate's settings on lab"
+    let pool = next_opened(&keeper).await;
+    assert!(
+        pool.starts_with("Change tenir-workers's settings"),
+        "{pool}"
     );
-    let change = titled(&keeper, "Change agent-substrate's settings on lab").await;
+    let substrate = loop {
+        let title = next_opened(&keeper).await;
+        if !title.starts_with("Change tenir-workers's settings") {
+            break title;
+        }
+    };
+    assert_eq!(substrate, "Change agent-substrate's settings on lab");
+    let change = titled(&keeper, &substrate).await;
     let platform = shown(&keeper, &change.change.branch, "platform/lab/platform.yaml");
     assert!(platform.contains("agentTeams: claims,growth"), "{platform}");
     assert!(
@@ -571,26 +830,28 @@ async fn a_second_team_s_first_agent_gets_its_atespace_first() {
         "{}",
         body(&dir, &change)
     );
-    assert_eq!(
-        next_opened(&keeper).await,
-        "Change tenir-workers's settings on lab"
-    );
 }
 
 /// The first agent on a platform of tasks: the pool's new hook restarts
 /// every worker, so its change goes as the pool's upgrade step does for
 /// tasks. The first pull request pauses the schedules and changes nothing
-/// of the pool; the keeper waits for the run in flight; the next brings the
-/// hook; the schedules go on once the change is done; the door installs
-/// after.
+/// of the pool; the keeper waits for the run in flight, and says since
+/// when the schedules are paused; the next brings the hook. While the
+/// workers roll, old ones still ready, the change does not end and the
+/// schedules stay paused; once every worker is the new one, the change
+/// ends and the schedules go on. A record that changed during the wait does
+/// not let the door's install start before Agent Substrate's settings.
 #[tokio::test]
-async fn the_pool_s_change_pauses_the_schedules_and_waits_for_runs_before_it_restarts_workers() {
+async fn the_pool_s_change_pauses_the_schedules_and_waits_for_runs_and_the_roll() {
     let dir = TempDir::new().unwrap();
     let running = Running::default();
-    let keeper = keeper_running(&dir, &record(all, false, built_for_tasks), running.clone());
-    assert_eq!(
-        next_opened(&keeper).await,
-        "Change agent-substrate's settings on lab"
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &record(all, false, built_for_tasks),
+        Some(running.clone()),
+        checks.clone(),
+        Applies::default(),
     );
     assert_eq!(
         next_opened(&keeper).await,
@@ -625,7 +886,7 @@ async fn the_pool_s_change_pauses_the_schedules_and_waits_for_runs_before_it_res
         .map(|(p, _)| p)
         .collect();
     assert!(!cronjobs.is_empty(), "the task's schedule is rendered");
-    for path in cronjobs {
+    for path in &cronjobs {
         let cronjob = shown(&keeper, branch, path);
         assert!(cronjob.contains("suspend: true"), "{path}: {cronjob}");
     }
@@ -650,17 +911,24 @@ async fn the_pool_s_change_pauses_the_schedules_and_waits_for_runs_before_it_res
     )
     .unwrap();
     let text = report.to_text();
+    assert!(report.errors.is_empty(), "{text}");
     assert!(
         text.contains("component lab/tenir-workers at step pool of its upgrade"),
         "{text}"
     );
     assert!(text.contains("authority.platform-upgrade is ask"), "{text}");
-    // Merged: the keeper waits for the run in flight, then brings the hook.
+    // Merged: the keeper waits for the run in flight, and says since when
+    // the schedules are paused. Meanwhile a second team's agent is
+    // accepted.
     let mut waited = false;
     let title = loop {
         match keeper.tick().await {
             Status::Checking { step, why, .. } if step == "pause" => {
                 assert!(why.contains("runs still running"), "{why}");
+                assert!(
+                    why.contains("Every task's schedule is paused since #"),
+                    "{why}"
+                );
                 assert!(
                     !open(&keeper)
                         .await
@@ -668,6 +936,9 @@ async fn the_pool_s_change_pauses_the_schedules_and_waits_for_runs_before_it_res
                         .any(|c| c.title.ends_with("the pool step")),
                     "nothing of the pool before the runs end"
                 );
+                if !waited {
+                    person_commits(&keeper, second_team(&head(&keeper).await)).await;
+                }
                 waited = true;
                 // The run ends.
                 *running.0.lock().unwrap() = false;
@@ -695,28 +966,54 @@ async fn the_pool_s_change_pauses_the_schedules_and_waits_for_runs_before_it_res
         "platform/lab/system/tenir-workers/workerpool.yaml",
     );
     assert!(workers.contains("tenir-workers-hook"), "{workers}");
-    // Done: the schedules go on, and the door installs next, in the same
-    // pull request that ends the change.
-    let next = next_opened(&keeper).await;
-    assert!(next.starts_with("Install door "), "{next}");
-    loop {
+    // Merged, the workers roll: old ones are still ready, so the change
+    // does not end and the schedules stay paused.
+    checks.set(Roll::Rolling);
+    let mut rolling = 0;
+    for _ in 0..6 {
         match keeper.tick().await {
-            Status::Merged { .. } => break,
-            Status::Failed { error } => panic!("{error}"),
-            _ => {}
+            Status::Checking { step, why, .. } if step == "pool" => {
+                assert!(
+                    why.contains("workers-rolled: 1 of 2 workers are new"),
+                    "{why}"
+                );
+                assert!(
+                    why.contains("Every task's schedule is paused since #"),
+                    "{why}"
+                );
+                rolling += 1;
+            }
+            Status::Merged { .. } => {}
+            other => panic!("{other:?} while the workers roll"),
         }
     }
+    assert!(rolling >= 4, "{rolling}");
+    let asked = checks.asked_of("pool");
+    for check in ["workers", "hook-applied", "workers-rolled"] {
+        assert!(asked.iter().any(|c| c == check), "{check} in {asked:?}");
+    }
+    let record = head(&keeper).await;
+    assert!(record.platforms[&lab()].paused(), "paused mid-roll");
+    assert!(open(&keeper).await.is_empty(), "{:#?}", open(&keeper).await);
+    // Every worker is the new one: the change ends alone, and Agent
+    // Substrate's settings come next, with the new team's atespace, before
+    // the door's install.
+    checks.set(Roll::Done);
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: done"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change agent-substrate's settings on lab"
+    );
     let record = head(&keeper).await;
     let workers = record.platforms[&lab()].component("tenir-workers").unwrap();
     assert!(workers.change.is_none(), "{workers:#?}");
     assert!(!record.platforms[&lab()].paused());
-    let entry = record
-        .changelog
-        .iter()
-        .find(|((_, id), _)| id.as_str().starts_with("settings-tenir-workers-"))
-        .map(|(_, entry)| entry)
-        .unwrap();
+    let entry = pool_entry(&record);
     assert_eq!(entry.outcome, Some(Outcome::Done));
+    assert_eq!(entry.undo, tenir_record::UndoKind::Revert);
     let steps: Vec<&str> = entry.steps.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(steps, ["pause", "pool"]);
     assert!(
@@ -727,12 +1024,349 @@ async fn the_pool_s_change_pauses_the_schedules_and_waits_for_runs_before_it_res
         "{:#?}",
         entry.steps[0]
     );
+    assert!(
+        entry.steps[1]
+            .checks
+            .iter()
+            .any(|c| c.name == "workers-rolled" && c.result == CheckResult::Passed),
+        "{:#?}",
+        entry.steps[1]
+    );
+    let substrate = titled(&keeper, "Change agent-substrate's settings on lab").await;
+    let platform = shown(
+        &keeper,
+        &substrate.change.branch,
+        "platform/lab/platform.yaml",
+    );
+    assert!(platform.contains("agentTeams: claims,growth"), "{platform}");
+    assert!(next_opened(&keeper).await.starts_with("Install door "));
 }
 
-/// Main moves under an open settings change: it is built again on main's
-/// head, as a component's change is, and does not wait for a person.
+/// Ops close the pull request that brings the pool's new settings, after
+/// the pause: the pause is lifted, so the schedules go on, the record takes
+/// the decline, the status says the schedules were paused and since when,
+/// and the plan waits on the decline.
 #[tokio::test]
-async fn a_settings_change_whose_base_moved_is_built_again() {
+async fn a_pool_change_declined_after_its_pause_lifts_the_pause() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(&dir, &record(all, false, built_for_tasks));
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pool step"
+    );
+    let pool = titled(&keeper, "Change tenir-workers's settings: the pool step").await;
+    keeper.host.close(&pool.change).unwrap();
+    let status = keeper.tick().await;
+    let said = holds(&status);
+    for words in [
+        "Every task's schedule is paused since #",
+        "The decline's pull request lifts that pause when it merges.",
+    ] {
+        assert!(said.contains(words), "{words:?} in {said}");
+    }
+    let declined = titled(&keeper, "Change tenir-workers's settings: declined").await;
+    let platform = shown(
+        &keeper,
+        &declined.change.branch,
+        "platform/lab/platform.yaml",
+    );
+    assert!(!platform.contains("paused"), "{platform}");
+    // Merged: the schedules go on, and the decline holds the plan.
+    let mut merged = false;
+    for _ in 0..4 {
+        match keeper.tick().await {
+            Status::Merged { .. } => merged = true,
+            Status::Opened { title, .. } => panic!("{title} while the pool's change is declined"),
+            _ => {}
+        }
+    }
+    assert!(merged);
+    let record = head(&keeper).await;
+    let platform = &record.platforms[&lab()];
+    assert!(!platform.paused());
+    let workers = platform.component("tenir-workers").unwrap();
+    assert!(workers.change.is_none(), "{workers:#?}");
+    assert!(!workers.parameters.contains_key("preStopSeconds"));
+    assert!(!granted(&record).contains("tenir-door"));
+    let entry = pool_entry(&record);
+    assert_eq!(entry.outcome, Some(Outcome::Declined));
+    let steps: Vec<(&str, Option<tenir_record::changelog::StepResult>)> = entry
+        .steps
+        .iter()
+        .map(|s| (s.id.as_str(), s.result))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("pause", Some(tenir_record::changelog::StepResult::Passed)),
+            ("pool", Some(tenir_record::changelog::StepResult::Declined)),
+        ]
+    );
+    let line = keeper
+        .closed
+        .lines()
+        .into_iter()
+        .find(|l| l.title == "Change tenir-workers's settings on lab")
+        .unwrap();
+    assert_eq!(line.number, Some(pool.change.number), "{line:#?}");
+    assert!(
+        line.way_back.contains("door's install waits on it"),
+        "{line:#?}"
+    );
+}
+
+/// Ops take a declined pool change back as they take a component's: they
+/// remove the decline's file from main and reopen the pull request. Tenir
+/// builds it again on main's head and goes on with the change.
+#[tokio::test]
+async fn a_declined_pool_change_is_taken_back_by_its_file_and_reopening() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(&dir, &record(all, false, built_for_tasks));
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let pause = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    keeper.host.close(&pause.change).unwrap();
+    holds(&keeper.tick().await);
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    keeper.tick().await;
+    let line = keeper
+        .closed
+        .lines()
+        .into_iter()
+        .find(|l| l.title == "Change tenir-workers's settings on lab")
+        .unwrap();
+    let record = head(&keeper).await;
+    let (_, id) = record
+        .changelog
+        .keys()
+        .find(|(_, id)| id.as_str().starts_with("settings-tenir-workers-"))
+        .unwrap();
+    let file = format!("changelog/lab/{id}.yaml");
+    assert!(line.way_back.contains(&file), "{line:#?}");
+    assert!(
+        line.way_back
+            .contains(&format!("then reopen #{}", pause.change.number)),
+        "{line:#?}"
+    );
+    person_commits(&keeper, BTreeMap::from([(file, None)])).await;
+    keeper.host.reopen(&pause.change).unwrap();
+    let mut merged = false;
+    let next = loop {
+        match keeper.tick().await {
+            Status::Merged { change, .. } if change == pause.change.number => merged = true,
+            Status::Opened { title, .. } => break title,
+            Status::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+    };
+    assert!(merged, "the reopened pause merged");
+    assert_eq!(next, "Change tenir-workers's settings: the pool step");
+}
+
+/// The keeper cannot tell that the runs ended: it has no way to list them.
+/// As an upgrade's pause step, the pause fails, reaches ops and is undone:
+/// the schedules go on, nothing of the pool changed, and the plan waits on
+/// ops' answer. `retry` pauses again.
+#[tokio::test]
+async fn a_pool_change_whose_wait_fails_reaches_ops_and_lifts_the_pause() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper_with(
+        &dir,
+        &record(all, false, built_for_tasks),
+        None,
+        Checks::default(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step failed its checks"
+    );
+    let undo = titled(
+        &keeper,
+        "Change tenir-workers's settings: the pause step failed its checks",
+    )
+    .await;
+    let said = body(&dir, &undo);
+    for words in [
+        "this keeper cannot list runs",
+        "Every task's schedule is paused since #",
+        "This pull request lifts the pause",
+    ] {
+        assert!(said.contains(words), "{words:?} in {said}");
+    }
+    let mut held = false;
+    for _ in 0..4 {
+        match keeper.tick().await {
+            Status::HeldBack { component } => {
+                assert_eq!(component, "tenir-workers");
+                held = true;
+            }
+            Status::Opened { title, .. } => panic!("{title} while ops decide"),
+            _ => {}
+        }
+    }
+    assert!(held);
+    let record = head(&keeper).await;
+    assert!(!record.platforms[&lab()].paused());
+    let entry = pool_entry(&record);
+    assert_eq!(entry.outcome, Some(Outcome::Undone));
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.is_open() && d.cause.starts_with("check/tenir-workers/"))
+        .expect("ops' decision");
+    assert!(
+        decision
+            .question
+            .contains("Every task's schedule is paused since"),
+        "{}",
+        decision.question
+    );
+    // Ops answer `retry`: the pause opens again, as a change of its own.
+    answer(&keeper, "pause", "retry").await;
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let again = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    assert!(
+        again.change.branch.contains("-2-pause"),
+        "{}",
+        again.change.branch
+    );
+}
+
+/// Argo CD does not apply the pause within the time a step has: the pause
+/// fails as an upgrade's step does, rather than wait for ever.
+#[tokio::test]
+async fn a_pause_argo_cd_does_not_apply_in_time_fails() {
+    let dir = TempDir::new().unwrap();
+    let applies = Applies::default();
+    let mut keeper = keeper_with(
+        &dir,
+        &record(all, false, built_for_tasks),
+        Some(Running::default()),
+        Checks::default(),
+        applies.clone(),
+    );
+    keeper.apply_within = std::time::Duration::ZERO;
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    applies.stuck.store(true, Ordering::SeqCst);
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step failed its checks"
+    );
+    let undo = titled(
+        &keeper,
+        "Change tenir-workers's settings: the pause step failed its checks",
+    )
+    .await;
+    assert!(
+        body(&dir, &undo).contains("did not report"),
+        "{}",
+        body(&dir, &undo)
+    );
+}
+
+/// The workers' roll fails: the pool step fails, its decision says the
+/// schedules are paused and since when, and ops' `retry` checks the step
+/// again, which then passes and ends the change.
+#[tokio::test]
+async fn a_pool_step_that_fails_says_the_schedules_are_paused_and_runs_again_on_retry() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &record(all, false, built_for_tasks),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pool step"
+    );
+    checks.set(Roll::Failed);
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pool step failed its checks"
+    );
+    let failed = titled(
+        &keeper,
+        "Change tenir-workers's settings: the pool step failed its checks",
+    )
+    .await;
+    assert!(
+        body(&dir, &failed).contains("Every task's schedule is paused since #"),
+        "{}",
+        body(&dir, &failed)
+    );
+    let mut held = false;
+    for _ in 0..3 {
+        if let Status::HeldBack { component } = keeper.tick().await {
+            assert_eq!(component, "tenir-workers");
+            held = true;
+        }
+    }
+    assert!(held);
+    let record = head(&keeper).await;
+    assert!(record.platforms[&lab()].paused(), "paused while ops decide");
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.is_open() && d.cause.starts_with("check/tenir-workers/"))
+        .expect("ops' decision");
+    assert!(
+        decision
+            .question
+            .contains("Every task's schedule is paused since"),
+        "{}",
+        decision.question
+    );
+    // Ops answer `retry`, and the workers have rolled meanwhile.
+    checks.set(Roll::Done);
+    answer(&keeper, "pool", "retry").await;
+    let done = loop {
+        let title = next_opened(&keeper).await;
+        if title.ends_with(": done") {
+            break title;
+        }
+    };
+    assert_eq!(done, "Change tenir-workers's settings: done");
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    let record = head(&keeper).await;
+    assert!(!record.platforms[&lab()].paused(), "the schedules go on");
+    let entry = pool_entry(&record);
+    assert_eq!(entry.outcome, Some(Outcome::Done));
+    let pools = entry
+        .steps
+        .iter()
+        .filter(|s| s.id.as_str() == "pool")
+        .count();
+    assert_eq!(pools, 2, "{:#?}", entry.steps);
+}
+
+/// Main moves under the pool's open pause: it is built again on main's
+/// head, as a component's change is.
+#[tokio::test]
+async fn a_pause_whose_base_moved_is_built_again() {
     let dir = TempDir::new().unwrap();
     let host = LocalHost::create(
         dir.path(),
@@ -747,16 +1381,30 @@ async fn a_settings_change_whose_base_moved_is_built_again() {
     .unwrap();
     let source = GitDir(host.repository().to_owned());
     let keeper = Keeper::new(lab(), host, source, Index::builtin().unwrap())
-        .with(Applies, Passes, inputs())
+        .with(Applies::default(), Checks::default(), inputs())
         .with_runs(Arc::new(Running::default()));
     let status = keeper.tick().await;
     assert!(
-        matches!(&status, Status::Opened { title, .. } if title == "Change agent-substrate's settings on lab"),
+        matches!(&status, Status::Opened { title, .. } if title == "Change tenir-workers's settings: the pause step"),
+        "{status:?}"
+    );
+    move_main_by_a_note(&keeper).await;
+    let status = keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Rebuilt { title, .. } if title == "Change tenir-workers's settings: the pause step"),
         "{status:?}"
     );
     let open = keeper.host.all_open_changes().await.unwrap();
-    let before = open[0].head.clone();
-    // A person's note on main, which touches no platform file.
+    let rebuilt = open
+        .iter()
+        .find(|c| c.title == "Change tenir-workers's settings: the pause step")
+        .unwrap();
+    assert!(!keeper.host.behind(&rebuilt.head).await.unwrap());
+}
+
+/// A person's note on main, which touches no platform file, moves main
+/// under Tenir's open pull request.
+async fn move_main_by_a_note(keeper: &Keeps) {
     let note = keeper
         .host
         .open_change_as(
@@ -781,16 +1429,144 @@ async fn a_settings_change_whose_base_moved_is_built_again() {
         .find(|c| c.change.number == note.number)
         .unwrap();
     keeper.host.move_main(&noted.head).unwrap();
+}
+
+/// The files that add the agent `claims/helper`, a second team's, to the
+/// record, with what renders from it.
+fn second_team(now: &Snapshot) -> Files {
+    let with = record(all, true, built_for_tasks);
+    let mut files: Files = with
+        .iter()
+        .filter(|(path, _)| path.starts_with("workloads/claims/"))
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect();
+    let mut sources = now.files.clone();
+    for (path, bytes) in &files {
+        sources.insert(path.clone(), bytes.clone().unwrap());
+    }
+    let (next, errors) = Snapshot::from_files(sources.into_iter().collect());
+    assert!(errors.is_empty(), "{errors:#?}");
+    let tree = render(&next, &lab(), &Index::builtin().unwrap(), &ArgoCd).unwrap();
+    for (path, bytes) in &tree.files {
+        let path = path.to_string();
+        if now.files.get(&path) != Some(bytes) {
+            files.insert(path, Some(bytes.clone()));
+        }
+    }
+    files
+}
+
+/// Main moves under an open settings change: it is built again on main's
+/// head, as a component's change is, and does not wait for a person.
+#[tokio::test]
+async fn a_settings_change_whose_base_moved_is_built_again() {
+    let dir = TempDir::new().unwrap();
+    let host = LocalHost::create(
+        dir.path(),
+        &record(all, false, |_, kind| kind == WorkloadType::Agent),
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Pending),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let keeper = Keeper::new(lab(), host, source, Index::builtin().unwrap())
+        .with(Applies::default(), Checks::default(), inputs())
+        .with_runs(Arc::new(Running::default()));
     let status = keeper.tick().await;
     assert!(
-        matches!(&status, Status::Rebuilt { title, .. } if title == "Change agent-substrate's settings on lab"),
+        matches!(&status, Status::Opened { title, .. } if title == "Change tenir-workers's settings on lab"),
+        "{status:?}"
+    );
+    let open = keeper.host.all_open_changes().await.unwrap();
+    let before = open[0].head.clone();
+    move_main_by_a_note(&keeper).await;
+    let status = keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Rebuilt { title, .. } if title == "Change tenir-workers's settings on lab"),
         "{status:?}"
     );
     let open = keeper.host.all_open_changes().await.unwrap();
     let rebuilt = open
         .iter()
-        .find(|c| c.title == "Change agent-substrate's settings on lab")
+        .find(|c| c.title == "Change tenir-workers's settings on lab")
         .unwrap();
     assert_ne!(rebuilt.head, before);
     assert!(!keeper.host.behind(&rebuilt.head).await.unwrap());
+}
+
+/// A decline lapses when Tenir moves to a new release: the pool is no
+/// longer at the release's version, so its settings change leaves the plan
+/// and its upgrade brings the values ops declined. The upgrade's words for
+/// ops say so, and name the decline's entry.
+#[test]
+fn an_upgrade_that_brings_declined_values_says_so() {
+    let files = record(all, false, built_for_tasks);
+    let (mut snapshot, errors) = Snapshot::from_files(
+        files
+            .iter()
+            .filter_map(|(path, bytes)| Some((path.clone(), bytes.clone()?)))
+            .collect(),
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+    let packs = Index::builtin().unwrap();
+    let asked = plan(&snapshot, &lab(), &packs, &inputs());
+    let stem = asked
+        .settings
+        .iter()
+        .find(|s| s.component.name.as_str() == "tenir-workers")
+        .expect("the pool's settings change")
+        .stem();
+    assert!(asked.declined_before.is_empty());
+    let declined: tenir_record::ChangelogEntry = serde_saphyr::from_str(
+        r#"
+kind: ChangelogEntry
+version: v1alpha1
+summary: Change tenir-workers's settings
+reason: The accepted workloads' runs, and AX's canary task.
+class: platform-upgrade
+undo: revert
+rule: { field: authority.platform-upgrade, authority: ask }
+openedAt: 2026-11-21T05:00:00Z
+steps:
+  - { id: pause, summary: The pause step, startedAt: 2026-11-21T05:00:00Z, finishedAt: 2026-11-21T05:00:00Z, result: declined }
+outcome: declined
+"#,
+    )
+    .unwrap();
+    snapshot.changelog.insert(
+        (lab(), tenir_record::Id::new(stem.as_str()).unwrap()),
+        declined,
+    );
+    // As the release before left it.
+    for component in &mut snapshot.platforms.get_mut(&lab()).unwrap().components {
+        if component.name.as_str() == "tenir-workers" {
+            component.version = "v1.0.0".into();
+        }
+    }
+    let moved = plan(&snapshot, &lab(), &packs, &inputs());
+    assert!(
+        moved
+            .components
+            .iter()
+            .any(|p| p.component.name.as_str() == "tenir-workers"
+                && p.phase == tenir_record::platform::Phase::Upgrade),
+        "{:#?}",
+        moved.components
+    );
+    let words = moved
+        .declined_before
+        .get("tenir-workers")
+        .expect("the upgrade's words about the decline");
+    for part in [
+        "Ops declined these values of tenir-workers before",
+        &format!("changelog/lab/{stem}.yaml"),
+        "`preStopSeconds` (none) to 30",
+        "This upgrade brings them all the same",
+    ] {
+        assert!(words.contains(part), "{part:?} in {words}");
+    }
 }

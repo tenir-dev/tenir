@@ -2421,11 +2421,23 @@ where
         let Some(settings) = plan.settings.first() else {
             return Ok(None);
         };
-        // Declined: the plan waits on it, and says so.
-        if execute::declined(record, &self.cluster, &settings.stem()) {
+        // The pool's hook goes after the plan's removals.
+        if !plan::goes_now(settings, &plan) {
             return Ok(None);
         }
-        let branch = settings.branch(&self.branch_prefix);
+        // Declined, left by ops after it failed, or waiting on their
+        // answer: the plan waits on it, and says so (`next_planned`).
+        if self.settings_held(record, settings) {
+            return Ok(None);
+        }
+        // One pull request for each episode: the entry's id, which a
+        // change of the same values once done again does not reuse.
+        let id = execute::entry_id(record, &self.cluster, &settings.stem());
+        let branch = if settings.pauses {
+            self.step_branch(&id, plan::PAUSE_STEP)
+        } else {
+            format!("{}{id}", self.branch_prefix)
+        };
         if let Branch::Closed(found) = self.closed.branch(&self.host, &branch).await? {
             return self
                 .record_settings_declined(record, platform, &plan, settings, found)
@@ -2433,7 +2445,10 @@ where
                 .map(Some);
         }
         if settings.pauses {
-            return self.pause_for(record, platform, settings).await.map(Some);
+            return self
+                .pause_for(record, platform, settings, id, branch)
+                .await
+                .map(Some);
         }
         let mut next = platform.clone();
         for component in next
@@ -2505,6 +2520,8 @@ where
         record: &Snapshot,
         platform: &Platform,
         settings: &plan::Settings,
+        id: Id,
+        branch: String,
     ) -> Result<Status, Error> {
         let name = &settings.component.name;
         let Some(found) = platform.component(name.as_str()) else {
@@ -2523,7 +2540,6 @@ where
                 pack.name
             )));
         };
-        let id = execute::entry_id(record, &self.cluster, &settings.stem());
         let pause = PlannedStep {
             id: plan::PAUSE_STEP.into(),
             class: step.class,
@@ -2549,7 +2565,7 @@ where
         }
         let title = format!("{}: the {} step", entry.summary, plan::PAUSE_STEP);
         let body = format!(
-            "{}\n\nThis pull request pauses every task's schedule and changes nothing else: the change is under way on `{name}`, at its {} step, which the gate judges. Once it is applied, Tenir waits for the runs in flight to end, and opens the pull request that brings the new settings.",
+            "{}\n\nThis pull request pauses every task's schedule and changes nothing else: the change is under way on `{name}`, at its {} step, which the gate judges. Once it is applied, Tenir waits for the runs in flight to end, and opens the pull request that brings the new settings. The schedules go on only once every worker is the new one. If ops close that pull request, Tenir lifts the pause and records the decline; if the wait or the roll fails, the decision for ops says that the schedules are paused, and since when.",
             settings_body(settings),
             step.id
         );
@@ -2560,12 +2576,22 @@ where
                 entry: (id, entry),
                 closes: None,
                 decision: None,
-                branch: settings.branch(&self.branch_prefix),
+                branch,
                 title,
                 body,
             },
         )
         .await
+    }
+
+    /// Whether the plan waits on `settings` rather than open it: ops
+    /// declined it, or a failed pause of it waits on their answer, or they
+    /// answered `leave`.
+    fn settings_held(&self, record: &Snapshot, settings: &plan::Settings) -> bool {
+        let name = settings.component.name.as_str();
+        execute::declined(record, &self.cluster, &settings.stem())
+            || execute::held_back(record, &self.cluster, name)
+            || execute::left(record, &self.cluster, name, &settings.component.version)
     }
 
     /// Records a settings change that a person closed without a merge, as
@@ -2618,13 +2644,21 @@ where
         // A settings change that ops declined, and that the plan still asks,
         // holds every other change of the plan: the components are built on
         // those settings, and a removal waits for the grant it would leave
-        // behind. The status says so (`say_recorded_declines`).
+        // behind. The status says so (`say_recorded_declines`). One that is
+        // still to open, or that waits on ops' answer to its failed pause,
+        // comes first too: no change of a component opens before it, not
+        // even with the end of the change before (`start_after`).
         if plan
             .settings
             .iter()
             .any(|s| execute::declined(record, &self.cluster, &s.stem()))
         {
             return (None, None);
+        }
+        if let Some(first) = plan.settings.iter().find(|s| plan::goes_now(s, &plan)) {
+            let name = first.component.name.as_str();
+            let held = execute::held_back(record, &self.cluster, name);
+            return (None, held.then(|| name.to_owned()));
         }
         let waits = |p: &Planned| {
             execute::held_back(record, &self.cluster, p.component.name.as_str())
@@ -2864,16 +2898,29 @@ where
                     .await;
             }
         }
-        // A declined settings change's pull request is on its stem's branch.
+        // A declined settings change's pull request is on its entry's
+        // branch, or on the branch of the step that ops closed: its pause,
+        // or the one that brings its settings after the pause.
         for settings in &plan.settings {
             let stem = settings.stem();
-            if execute::declined(record, &self.cluster, &stem) {
+            if let Some(id) = execute::declined_as(record, &self.cluster, &stem) {
+                let step = record
+                    .changelog
+                    .get(&(self.cluster.clone(), id.clone()))
+                    .and_then(|e| {
+                        e.steps
+                            .iter()
+                            .rev()
+                            .find(|s| s.result == Some(StepResult::Declined))
+                    })
+                    .map(|s| s.id.to_string())
+                    .filter(|s| s != "settings");
                 let title = format!(
                     "Change {}'s settings on {}",
                     settings.component.name, self.cluster
                 );
                 let holds = plan::held_words(settings, &plan.components);
-                self.recorded_decline(record, &stem, None, &title, Some(&holds))
+                self.recorded_decline(record, &stem, step.as_deref(), &title, Some(&holds))
                     .await;
             }
         }
@@ -3127,7 +3174,7 @@ where
         next.components.push(component);
         let entry = changelog::opened(planned, charter, first, now());
         let title = format!("{}: the {} step", entry.summary, first.id);
-        let body = match &closes {
+        let mut body = match &closes {
             Some((_, done)) => format!(
                 "{} is done: every step passed its checks. This pull request records it, and starts the next change.\n\n{}",
                 done.summary,
@@ -3135,6 +3182,15 @@ where
             ),
             None => plan_body(planned),
         };
+        // Values that ops declined in a settings change before, which this
+        // change brings: it says so.
+        if let Some(words) = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now())
+            .declined_before
+            .get(planned.component.name.as_str())
+        {
+            body.push_str("\n\n");
+            body.push_str(words);
+        }
         self.open(
             record,
             Transition {
@@ -3333,9 +3389,20 @@ where
             Branch::Open(found) => return Ok(self.waiting(found).await),
             Branch::Merged(_) | Branch::Closed(_) => return Ok(Status::declined(title, number)),
         }
-        let at = entry.opened_at;
+        // The declined step ends when it started: no revision carried it.
+        let at = entry
+            .steps
+            .iter()
+            .rev()
+            .find(|s| s.id.as_str() == first)
+            .map_or(entry.opened_at, |s| s.started_at);
         changelog::finish(&mut entry, first, StepResult::Declined, Vec::new(), "", at);
-        if let Some(step) = entry.steps.first_mut() {
+        if let Some(step) = entry
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| s.id.as_str() == first)
+        {
             step.revision = None;
         }
         changelog::close(&mut entry, Outcome::Declined);
@@ -3367,6 +3434,119 @@ where
                 .get(&(self.cluster.clone(), change.entry.clone()))
                 .and_then(|e| e.steps.last())
                 .is_some_and(|s| s.id.as_str() == plan::PAUSE_STEP && s.finished_at.is_none())
+    }
+
+    /// When every task's schedule was paused for the settings change
+    /// `change`, in words: since the merge of its pause pull request, or the
+    /// pause step's start when the host knows of no merge.
+    async fn paused_words(&self, record: &Snapshot, change: &InChange) -> String {
+        let started = record
+            .changelog
+            .get(&(self.cluster.clone(), change.entry.clone()))
+            .and_then(|e| e.steps.iter().find(|s| s.id.as_str() == plan::PAUSE_STEP))
+            .map(|s| s.started_at);
+        let branch = self.step_branch(&change.entry, plan::PAUSE_STEP);
+        let since = match branch::branch(&self.host, &branch).await {
+            Ok(Branch::Merged(ChangeStatus {
+                change: pull,
+                merged_at: Some(at),
+                ..
+            })) => format!("since #{} merged at {at}", pull.number),
+            _ => started.map_or_else(|| "for this change".to_owned(), |at| format!("since {at}")),
+        };
+        format!("Every task's schedule is paused {since}, for this change of the pool.")
+    }
+
+    /// A paused settings change whose pause failed: Argo CD did not apply
+    /// it in time, or the keeper could not tell that the runs in flight had
+    /// ended. As an upgrade's pause step that fails, the step fails and is
+    /// undone by a revert: the marker goes, so the schedules go on, nothing
+    /// of the pool has changed, and a decision asks ops whether to try
+    /// again. Until they answer, the plan waits on it.
+    async fn pause_failed(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        platform: &Platform,
+        component: &Component,
+        change: &InChange,
+        checks: Vec<CheckRecord>,
+    ) -> Result<Status, Error> {
+        let id = &change.entry;
+        let mut entry = record
+            .changelog
+            .get(&(self.cluster.clone(), id.clone()))
+            .cloned()
+            .ok_or_else(|| Error::Change(format!("the changelog entry {id} is missing")))?;
+        let evidence: Vec<String> = checks
+            .iter()
+            .filter(|c| c.result != CheckResult::Passed)
+            .map(|c| format!("{}: {}", c.name, c.evidence))
+            .collect();
+        let evidence = evidence.join("; ");
+        let words = self.paused_words(record, change).await;
+        let at = now();
+        changelog::finish(
+            &mut entry,
+            plan::PAUSE_STEP,
+            StepResult::Failed,
+            checks,
+            &head.0,
+            at,
+        );
+        changelog::close(&mut entry, Outcome::Undone);
+        let mut next = platform.clone();
+        if let Some(slot) = next
+            .components
+            .iter_mut()
+            .find(|c| c.name == component.name)
+        {
+            slot.change = None;
+        }
+        let name = &component.name;
+        let mut decision = execute::failed_decision(
+            &self.cluster,
+            component,
+            Phase::Upgrade,
+            plan::PAUSE_STEP,
+            &[],
+            &evidence,
+            at,
+        );
+        decision.question = format!(
+            "{} {words} This pull request lifts that pause: {name}'s settings stay as they were.",
+            decision.question
+        );
+        if let [retry, leave] = decision.options.as_mut_slice() {
+            retry.summary = "Pause the schedules and wait for the runs again.".into();
+            retry.cost = "The schedules pause again until the runs in flight end.".into();
+            leave.summary = format!("Keep {name}'s settings as they are for now.");
+            leave.cost = "The plan waits: nothing that needs these settings opens.".into();
+        }
+        decision.fallback = format!("{name} keeps its settings, and the plan waits.");
+        let decision_id = Id::new(execute::failed_decision_id(id, plan::PAUSE_STEP, 1))
+            .map_err(|e| Error::Change(e.to_string()))?;
+        let title = format!(
+            "{}: the {} step failed its checks",
+            entry.summary,
+            plan::PAUSE_STEP
+        );
+        self.open(
+            record,
+            Transition {
+                platform: next,
+                entry: (id.clone(), entry),
+                closes: None,
+                decision: Some((decision_id, decision)),
+                branch: format!("{}{id}-undo-{}", self.branch_prefix, plan::PAUSE_STEP),
+                title,
+                body: format!(
+                    "The {} step failed its checks: {evidence}. {words} This pull request lifts the pause, so the schedules go on, and {name}'s settings stay as they were. A decision asks ops whether to try again.",
+                    plan::PAUSE_STEP
+                ),
+            },
+        )
+        .await
     }
 
     /// Brings a paused settings change's new settings, once the runs in
@@ -3412,6 +3592,38 @@ where
             },
             at,
         ));
+        // Ops closed the pull request that brings the new settings: the
+        // pause is lifted, so the schedules go on, and the record takes the
+        // decline as any other, which the plan then waits on.
+        let branch = self.step_branch(id, step.id.as_str());
+        if let Branch::Closed(closed) = self.closed.branch(&self.host, &branch).await? {
+            let mut next = platform.clone();
+            if let Some(slot) = next
+                .components
+                .iter_mut()
+                .find(|c| c.name == component.name)
+            {
+                slot.change = None;
+            }
+            let words = self.paused_words(record, change).await;
+            let status = self
+                .record_decline(record, &next, id.clone(), entry, step.id.as_str(), closed)
+                .await?;
+            return Ok(match status {
+                Status::Declined {
+                    title,
+                    change,
+                    way_back,
+                } => Status::Declined {
+                    title,
+                    change,
+                    way_back: format!(
+                        "{words} The decline's pull request lifts that pause when it merges. {way_back}"
+                    ),
+                },
+                other => other,
+            });
+        }
         let mut next = platform.clone();
         if let Some(wanted) = plan::settings_for(
             record,
@@ -3439,7 +3651,7 @@ where
                 branch: self.step_branch(id, step.id.as_str()),
                 title,
                 body: format!(
-                    "The pause step passed: {evidence}. This pull request brings `{}`'s new settings, and the workers restart. The schedules go on once the workers are ready and the change is done.",
+                    "The pause step passed: {evidence}. This pull request brings `{}`'s new settings, and the workers restart. The schedules go on only once every worker is the new one. If ops close this pull request instead, Tenir lifts the pause and records the decline.",
                     component.name
                 ),
             },
@@ -3472,12 +3684,19 @@ where
     /// no such step. The merge comes after the start, so the host is asked
     /// only once the start is that long ago.
     async fn late(&self, record: &Snapshot, change: &InChange) -> Result<Option<Since>, Error> {
+        // A paused settings change's pause is its step in the changelog,
+        // on its own branch.
+        let step = if self.pausing(record, change) {
+            plan::PAUSE_STEP
+        } else {
+            change.step.as_str()
+        };
         let Some((started, tries)) = record
             .changelog
             .get(&(self.cluster.clone(), change.entry.clone()))
             .and_then(|e| {
-                let latest = e.steps.iter().rev().find(|s| s.id == change.step)?;
-                Some((latest.started_at, execute::tries(e, change.step.as_str())))
+                let latest = e.steps.iter().rev().find(|s| s.id.as_str() == step)?;
+                Some((latest.started_at, execute::tries(e, step)))
             })
         else {
             return Ok(None);
@@ -3486,7 +3705,7 @@ where
         if !past(started, self.apply_within, checked) {
             return Ok(None);
         }
-        let branch = self.try_branch(&change.entry, change.step.as_str(), tries);
+        let branch = self.try_branch(&change.entry, step, tries);
         let since = match branch::branch(&self.host, &branch).await? {
             Branch::Merged(ChangeStatus {
                 change: pull,
@@ -3677,17 +3896,25 @@ where
         component: &Component,
     ) -> Result<Status, Error> {
         let change = component.change.clone().expect("a change under way");
+        // A paused settings change is at its pause step in the changelog,
+        // while its marker names the pack's step it goes through.
+        let pausing = self.pausing(record, &change);
+        let at_step = if pausing {
+            plan::PAUSE_STEP
+        } else {
+            change.step.as_str()
+        };
         let tries = record
             .changelog
             .get(&(self.cluster.clone(), change.entry.clone()))
-            .map_or(1, |e| execute::tries(e, change.step.as_str()));
+            .map_or(1, |e| execute::tries(e, at_step));
         // A step that failed waits for its change to reach ops, before
         // anything else of the change moves.
         let undo = format!(
             "{}{}-undo-{}{}",
             self.branch_prefix,
             change.entry,
-            change.step,
+            at_step,
             execute::try_suffix(tries)
         );
         match self.closed.branch(&self.host, &undo).await? {
@@ -3759,8 +3986,15 @@ where
         let unapplied = checks.iter().any(|c| c.result == CheckResult::Failed);
         // A settings change that paused the schedules waits for the runs in
         // flight, as an upgrade's pause step does, before its new settings
-        // reach the cluster.
-        if !unapplied && self.pausing(record, &change) {
+        // reach the cluster. A pause that Argo CD did not apply in time, or
+        // a wait that fails, fails the step as an upgrade's does, and
+        // reaches ops.
+        if pausing && unapplied {
+            return self
+                .pause_failed(record, head, platform, component, &change, checks)
+                .await;
+        }
+        if pausing {
             let adapters = upgrade::ax::Adapters {
                 trials: self.trials.as_deref(),
                 scenarios: self.scenarios.as_deref(),
@@ -3780,14 +4014,23 @@ where
                     self.bring_settings(record, head, platform, component, &change, step, evidence)
                         .await
                 }
-                // Nothing reached the cluster yet: the schedules stay paused
-                // and the keeper says why it waits.
-                upgrade::Acted::Waiting(why) | upgrade::Acted::Failed(why) => {
-                    Ok(Status::Checking {
-                        component: component.name.to_string(),
-                        step: plan::PAUSE_STEP.into(),
-                        why,
-                    })
+                // Nothing of the pool reached the cluster yet: the schedules
+                // stay paused, and the keeper says why it waits and since
+                // when they are paused.
+                upgrade::Acted::Waiting(why) => Ok(Status::Checking {
+                    component: component.name.to_string(),
+                    step: plan::PAUSE_STEP.into(),
+                    why: format!("{why}. {}", self.paused_words(record, &change).await),
+                }),
+                upgrade::Acted::Failed(why) => {
+                    checks.push(CheckRecord {
+                        name: upgrade::name(Action::PauseRuns).into(),
+                        result: CheckResult::Failed,
+                        at: now(),
+                        evidence: why,
+                    });
+                    self.pause_failed(record, head, platform, component, &change, checks)
+                        .await
                 }
             };
         }
@@ -3819,6 +4062,16 @@ where
                 evidence: result.1,
             });
         }
+        // A paused settings change of the pool ends only once every worker
+        // is the new one, as an upgrade of the pool does: the step's own
+        // check passes while the old workers are still ready.
+        let rolled;
+        let step = if plan::is_settings(change.entry.as_str()) && change.paused {
+            rolled = settings_step(step, component);
+            &rolled
+        } else {
+            step
+        };
         if !unapplied {
             checks.extend(
                 self.checker
@@ -3834,10 +4087,14 @@ where
         }
         let failed = checks.iter().any(|c| c.result == CheckResult::Failed);
         if !failed && let Some(unknown) = checks.iter().find(|c| c.result != CheckResult::Passed) {
+            let mut why = format!("{}: {}", unknown.name, unknown.evidence);
+            if plan::is_settings(change.entry.as_str()) && change.paused {
+                why = format!("{why}. {}", self.paused_words(record, &change).await);
+            }
             return Ok(Status::Checking {
                 component: component.name.to_string(),
                 step: step.id.to_string(),
-                why: format!("{}: {}", unknown.name, unknown.evidence),
+                why,
             });
         }
         let passed = !failed;
@@ -3986,7 +4243,7 @@ where
             at,
         );
         let jobs = execute::step_jobs(record, &self.cluster, &component.name, step);
-        let decision = execute::failed_decision(
+        let mut decision = execute::failed_decision(
             &self.cluster,
             component,
             change.phase,
@@ -3995,6 +4252,15 @@ where
             &evidence,
             at,
         );
+        // A paused settings change keeps the schedules paused while ops
+        // decide: its decision and its pull request say so.
+        let paused = if plan::is_settings(change.entry.as_str()) && change.paused {
+            let words = self.paused_words(record, &change).await;
+            decision.question = format!("{} {words}", decision.question);
+            format!(" {words}")
+        } else {
+            String::new()
+        };
         let decision_id = Id::new(execute::failed_decision_id(id, step.id.as_str(), tries))
             .map_err(|e| Error::Change(e.to_string()))?;
         let undo_branch = format!(
@@ -4089,7 +4355,10 @@ where
                 decision: Some((decision_id, decision)),
                 branch: undo_branch,
                 title,
-                body: format!("The {} step failed its checks: {evidence}", step.id),
+                body: format!(
+                    "The {} step failed its checks: {evidence}.{paused}",
+                    step.id
+                ),
             },
         )
         .await
@@ -4139,6 +4408,30 @@ fn waiting_on(change: ChangeStatus) -> Status {
         title: change.title,
         gate: change.gate,
     }
+}
+
+/// The step a paused settings change of the pool goes through, with the
+/// checks it ends on: the step's own, every worker the new one
+/// (`workers-rolled`, as an upgrade of the pool waits on), and, when the
+/// pool has a drain hook, the hook's Job completed first, since it patches
+/// the workers' Deployment only once Argo CD has applied it.
+fn settings_step(step: &Step, component: &Component) -> Step {
+    let mut step = step.clone();
+    let mut add = |id: &str| {
+        let id = Name::new(id).expect("a check id is a name");
+        if !step.checks.contains(&id) {
+            step.checks.push(id);
+        }
+    };
+    if component
+        .parameters
+        .get("preStopSeconds")
+        .is_some_and(|p| !matches!(p, tenir_record::platform::Parameter::Text(t) if t.is_empty()))
+    {
+        add("hook-applied");
+    }
+    add("workers-rolled");
+    step
 }
 
 /// The body of a settings change's pull request: what changes, with each

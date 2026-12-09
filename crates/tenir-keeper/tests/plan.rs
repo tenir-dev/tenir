@@ -393,9 +393,13 @@ fn components_of(plan: &tenir_keeper::plan::Plan) -> Vec<tenir_record::platform:
 /// theirs.
 type Changed = (String, Option<Parameter>, ChangeClass);
 type Ran = (String, ChangeClass, UndoKind);
+/// The plan's settings changes by component name: the order they open in
+/// is asserted on its own (`grants_come_last_and_the_hook_goes_after_the_door`).
 fn settings(plan: &tenir_keeper::plan::Plan) -> Vec<(String, Vec<Changed>, Vec<Ran>)> {
-    plan.settings
-        .iter()
+    let mut by_name: Vec<&tenir_keeper::plan::Settings> = plan.settings.iter().collect();
+    by_name.sort_by(|a, b| a.component.name.cmp(&b.component.name));
+    by_name
+        .into_iter()
         .map(|s| {
             (
                 s.component.name.to_string(),
@@ -537,7 +541,7 @@ fn a_platform_with_tasks_gets_its_first_agent() {
         }
         assert_eq!(s.component.version, with.component.version);
     }
-    let substrate = &wanted.settings[0].component.parameters;
+    let substrate = &settings_of(&wanted, "agent-substrate").component.parameters;
     assert_eq!(
         substrate["tryAgain"],
         Parameter::Flag(true),
@@ -745,7 +749,7 @@ fn the_last_agent_retires() {
         ],
         "the door leaves the router's list, and the pool loses the hook and keeps its size, as main keeps a task platform's"
     );
-    let hookless = &wanted.settings[1];
+    let hookless = settings_of(&wanted, "tenir-workers");
     assert!(
         !hookless.restarts && !hookless.pauses,
         "a hook taken out of the record stays on the Deployment, so no worker restarts"
@@ -854,7 +858,7 @@ fn a_settings_change_stands_for_its_values_before_and_after() {
     let packs = Index::builtin().unwrap();
     let record = retired();
     let wanted = plan(&record, &lab(), &packs, &inputs(true));
-    let pool = &wanted.settings[1];
+    let pool = settings_of(&wanted, "tenir-workers");
     assert!(
         pool.stem().starts_with("settings-tenir-workers-"),
         "{}",
@@ -877,7 +881,7 @@ fn a_pool_change_that_restarts_workers_pauses_the_schedules_while_there_are_task
     let built = components_of(&plan(&tasks_only(), &lab(), &packs, &inputs(true)));
     let record = with_platform(agents_record(), built);
     let first_agent = plan(&record, &lab(), &packs, &inputs(true));
-    let pool = &first_agent.settings[1];
+    let pool = settings_of(&first_agent, "tenir-workers");
     assert!(pool.restarts && pool.pauses, "{pool:#?}");
     for words in [
         "Every worker restarts: the change is in the workers' pod template",
@@ -904,7 +908,7 @@ fn a_pool_change_that_restarts_workers_pauses_the_schedules_while_there_are_task
         .unwrap()
         .memory = "4Gi".parse().unwrap();
     let bigger = plan(&record, &lab(), &packs, &inputs(true));
-    let pool = &bigger.settings[0];
+    let pool = settings_of(&bigger, "tenir-workers");
     assert!(
         pool.changes.iter().any(|c| c.parameter == "workerMemory"),
         "{pool:#?}"
@@ -1760,4 +1764,56 @@ fn only_a_new_install_is_tried_again() {
             .parameters
             .contains_key("tryAgain")
     );
+}
+
+/// The settings change of `component` in `plan`.
+fn settings_of<'p>(
+    plan: &'p tenir_keeper::plan::Plan,
+    component: &str,
+) -> &'p tenir_keeper::plan::Settings {
+    plan.settings
+        .iter()
+        .find(|s| s.component.name.as_str() == component)
+        .unwrap_or_else(|| panic!("{component}'s settings in {:#?}", plan.settings))
+}
+
+/// Grants come last (design 19.7): on the first agent the pool's change
+/// comes before Agent Substrate's, so a decline of the pool's has granted
+/// nothing; when the last agent retires, Agent Substrate's comes first, and
+/// the pool loses its hook only after the door's removal.
+#[test]
+fn grants_come_last_and_the_hook_goes_after_the_door() {
+    let packs = Index::builtin().unwrap();
+    let names = |plan: &tenir_keeper::plan::Plan| -> Vec<String> {
+        plan.settings
+            .iter()
+            .map(|s| s.component.name.to_string())
+            .collect()
+    };
+    let built = components_of(&plan(&tasks_only(), &lab(), &packs, &inputs(true)));
+    let first_agent = plan(
+        &with_platform(agents_record(), built),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    assert_eq!(names(&first_agent), ["tenir-workers", "agent-substrate"]);
+    assert!(
+        first_agent
+            .settings
+            .iter()
+            .all(|s| tenir_keeper::plan::goes_now(s, &first_agent))
+    );
+    let retired = plan(&retired(), &lab(), &packs, &inputs(true));
+    assert_eq!(names(&retired), ["agent-substrate", "tenir-workers"]);
+    let pool = settings_of(&retired, "tenir-workers");
+    assert!(pool.after_removals);
+    assert!(
+        !tenir_keeper::plan::goes_now(pool, &retired),
+        "the door goes first"
+    );
+    assert!(tenir_keeper::plan::goes_now(
+        settings_of(&retired, "agent-substrate"),
+        &retired
+    ));
 }

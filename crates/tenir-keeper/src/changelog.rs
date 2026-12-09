@@ -80,9 +80,14 @@ pub fn opened(
     }
 }
 
-/// The entry of a settings change, opened at `first`: its class is the
-/// strictest of its parameters', and of the pack's step it goes through
-/// when it pauses the schedules.
+/// The entry of a settings change, opened at `first`. Its class is the
+/// last, in `ChangeClass`'s declaration order, of its parameters' and of the
+/// pack's step it goes through when it pauses the schedules: a label for the
+/// entry, not a judgement of which is stricter, since no order of classes
+/// exists; the gate judges each parameter and the step by its own class.
+/// Its undo is a revert of the parameters, as each parameter's change
+/// says, whatever the pack's upgrade step it goes through undoes by: the
+/// version does not move, and nothing is restored.
 pub fn settings_opened(
     settings: &Settings,
     charter: &Charter,
@@ -90,7 +95,7 @@ pub fn settings_opened(
     now: Timestamp,
 ) -> ChangelogEntry {
     let class = settings.class().max(first.class);
-    let undo = settings.undo().max(first.undo);
+    let undo = settings.undo();
     let authority = class
         .authority_class()
         .and_then(|c| charter.authority.get(&c).copied())

@@ -128,6 +128,11 @@ pub struct Settings {
     /// cluster, and the schedules go on once the workers are ready.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pauses: bool,
+    /// Whether the change waits for the plan's removals: the pool loses its
+    /// drain hook only once the router has dropped the door and the door
+    /// has gone (design 19.7).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub after_removals: bool,
 }
 
 /// How the changelog entry of a settings change begins, and so the branches
@@ -138,6 +143,13 @@ pub const SETTINGS: &str = tenir_record::platform::SETTINGS_ENTRY;
 /// and Tenir waits for the runs in flight, before the new settings reach the
 /// cluster. Its marker stays at the pack's own step, which the gate knows.
 pub const PAUSE_STEP: &str = "pause";
+
+/// Whether `settings` opens before the plan's changes of components: every
+/// settings change does, but the one that takes the pool's hook off, which
+/// waits for the plan's removals.
+pub fn goes_now(settings: &Settings, plan: &Plan) -> bool {
+    !settings.after_removals || !plan.components.iter().any(|p| p.phase == Phase::Remove)
+}
 
 /// Whether a changelog entry's id names a settings change.
 pub fn is_settings(entry: &str) -> bool {
@@ -172,7 +184,10 @@ impl Settings {
         format!("{prefix}{}", self.stem())
     }
 
-    /// The strictest class among its parameters'.
+    /// The last of its parameters' classes in `ChangeClass`'s declaration
+    /// order: a label for its changelog entry, not a judgement of which is
+    /// stricter, since classes have no such order. The gate judges each
+    /// parameter by its own class.
     pub fn class(&self) -> ChangeClass {
         self.changes
             .iter()
@@ -206,6 +221,10 @@ pub struct Plan {
     pub summary: Vec<String>,
     /// What the charter's pins hold back, and why.
     pub blocked: Vec<String>,
+    /// By component, what ops declined before of the values its upgrade
+    /// brings, for the upgrade's words for ops.
+    #[serde(skip)]
+    pub declined_before: BTreeMap<String, String>,
 }
 
 impl Plan {
@@ -425,6 +444,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     let mut components = Vec::new();
     let mut settings = Vec::new();
     let mut blocked = Vec::new();
+    let mut declined_before = BTreeMap::new();
     for (pack_name, reason, mut parameters) in wanted {
         let Some(pack) = packs.get(pack_name) else {
             continue;
@@ -435,6 +455,11 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         let pin = pin_of(charter, pack_name, inputs);
         let (phase, steps): (Phase, Vec<&tenir_packs::model::Step>) = match existing {
             None => {
+                if compare
+                    && let Some(words) = declined_install_words(record, cluster, name.as_str())
+                {
+                    declined_before.insert(name.to_string(), words);
+                }
                 // A new install's Job may be tried again. An upgrade drops
                 // this: the Job then runs at its last step alone, on what has
                 // moved already.
@@ -463,6 +488,26 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             // The release that plans an upgrade is the one it moves to, so the
             // steps that the release moved from renders are not its own.
             Some(found) => {
+                // A settings change that ops declined leaves the plan once the
+                // component is no longer at this release's version, and its
+                // upgrade then brings those values: it says so.
+                if compare
+                    && let Some(change) = settings_of(
+                        record,
+                        packs,
+                        pack,
+                        found,
+                        reason,
+                        &parameters,
+                        Workloads { tasks, agents },
+                    )
+                    && let Some(id) = crate::execute::declined_as(record, cluster, &change.stem())
+                {
+                    declined_before.insert(
+                        name.to_string(),
+                        declined_words(&change, &format!("changelog/{cluster}/{id}.yaml")),
+                    );
+                }
                 // What ops set themselves, a parameter that nothing fills,
                 // moves with the component.
                 for parameter in pack.parameters.iter().filter(|p| p.from.is_none()) {
@@ -555,12 +600,21 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             mirror::copies(packs, &target, registry)
         })
         .unwrap_or_default();
-    // Settings come before what is installed on them, in the order of the
-    // packs' needs.
+    // Settings come before what is installed on them, and grants come last
+    // (design 19.7): the worker pool's change first, then Agent
+    // Substrate's, then the install that needs them, so that ops who decline
+    // the pool's change have granted nothing yet. The pool's change that
+    // takes its drain hook off waits for the plan's removals instead: the
+    // router drops the door, then the door goes, then the pool loses its
+    // hook.
     settings.sort_by_key(|s: &Settings| {
-        packs
-            .get(s.component.pack.as_str())
-            .map_or(0, |p| p.pin.needs.len())
+        (
+            s.after_removals,
+            s.component.pack.as_str() != tenir_packs::index::WORKER_POOL,
+            packs
+                .get(s.component.pack.as_str())
+                .map_or(0, |p| p.pin.needs.len()),
+        )
     });
     let mut summary = settings.iter().flat_map(settings_words).collect::<Vec<_>>();
     summary.extend(self::summary(&components, packs, &size));
@@ -570,6 +624,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         settings,
         summary,
         blocked,
+        declined_before,
     }
 }
 
@@ -749,13 +804,19 @@ fn settings_of(
             })
         })
         .collect();
-    let restarts = pack.name.as_str() == "worker-pool" && restarts(&changes);
+    let pool = pack.name.as_str() == tenir_packs::index::WORKER_POOL;
+    let restarts = pool && restarts(&changes);
+    let after_removals = pool
+        && changes
+            .iter()
+            .any(|c| c.parameter == "preStopSeconds" && c.to.is_none());
     Some(Settings {
         component,
         changes,
         steps,
         restarts,
         pauses: restarts && workloads.tasks,
+        after_removals,
     })
 }
 
@@ -951,7 +1012,7 @@ pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
             "The pool has fewer workers: the Deployment ends the ones Kubernetes picks, once Argo CD has applied the change. A worker that ends passes SIGTERM to the runs and sessions on it.".to_owned()
         });
         lines.push(if settings.pauses {
-            "So the change goes as the pool's upgrade step does for tasks: this pull request pauses every task's schedule, Tenir waits for the runs in flight to end, the next pull request brings the new settings, and the schedules go on once the workers are ready and the change is done.".to_owned()
+            "So the change goes as the pool's upgrade step does for tasks: this pull request pauses every task's schedule, Tenir waits for the runs in flight to end, the next pull request brings the new settings, and the schedules go on only once every worker is the new one. If ops close that next pull request, or the change fails, the pause is lifted again or said in the status, never left without a word.".to_owned()
         } else {
             "The record has no task, so no run is cut and no schedule pauses.".to_owned()
         });
@@ -970,6 +1031,53 @@ pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
         });
     }
     lines
+}
+
+/// The words for ops of an upgrade that brings the values of `change`,
+/// which ops declined in the settings change whose entry is `file`.
+fn declined_words(change: &Settings, file: &str) -> String {
+    let values: Vec<String> = change
+        .changes
+        .iter()
+        .map(|c| {
+            let from = plain(c.from.as_ref());
+            let to = plain(c.to.as_ref());
+            format!(
+                "`{}` {} to {}",
+                c.parameter,
+                if from.is_empty() { "(none)" } else { &from },
+                if to.is_empty() { "(none)" } else { &to }
+            )
+        })
+        .collect();
+    format!(
+        "Ops declined these values of {name} before, and the record holds that decline, in {file}: {}. This upgrade brings them all the same: the decline held the plan only while {name} stayed at the version it was declined at.",
+        values.join("; "),
+        name = change.component.name
+    )
+}
+
+/// The words for ops of an install of `component` when the record holds a
+/// declined settings change of it: the decline's entry does not keep its
+/// values, so the install is not compared with them, and says so.
+fn declined_install_words(record: &Snapshot, cluster: &Name, component: &str) -> Option<String> {
+    let prefix = format!("{SETTINGS}{component}-");
+    let files: Vec<String> = record
+        .changelog
+        .iter()
+        .filter(|((c, id), entry)| {
+            c == cluster
+                && id.as_str().starts_with(&prefix)
+                && entry.outcome == Some(tenir_record::changelog::Outcome::Declined)
+        })
+        .map(|((_, id), _)| format!("changelog/{cluster}/{id}.yaml"))
+        .collect();
+    (!files.is_empty()).then(|| {
+        format!(
+            "Ops declined a settings change of {component} before, and the record holds that decline, in {}. This install brings the parameters the workloads ask now, and Tenir does not compare them with the declined ones.",
+            files.join(", ")
+        )
+    })
 }
 
 /// Why the plan waits on a declined settings change, and what waits: one
