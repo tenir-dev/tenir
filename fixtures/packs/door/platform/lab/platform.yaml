@@ -19,7 +19,5 @@ components:
   - name: door
     pack: door
     version: v1.0.1
-    parameters:
-      tenirImage: ghcr.io/tenir-dev/tenir:0.8.1@sha256:1111111111111111111111111111111111111111111111111111111111111111
     reason: Agents are served through the door.
     workloads: [claims/triage-helper, growth/release-helper]

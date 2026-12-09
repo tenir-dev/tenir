@@ -296,6 +296,19 @@ pub enum PlatformCheckKind {
         port: u16,
         path: String,
     },
+    /// A service holds the version a ConfigMap names: it answers 200 on
+    /// `<path><version>`, where the version is the ConfigMap's `key` as the
+    /// cluster has it, without the whitespace around it. The door's status
+    /// listener answers so only for the routes Envoy holds.
+    RoutesHeld {
+        namespace: String,
+        service: String,
+        port: u16,
+        path: String,
+        #[serde(rename = "configMap")]
+        config_map: String,
+        key: String,
+    },
     /// A Job has completed.
     JobComplete { namespace: String, name: String },
     /// Every worker pool that Tenir rolls runs its new workers, and no old one.

@@ -10,9 +10,9 @@ data:
   bootstrap.yaml: |
     admin:
       address:
-        socket_address:
-          address: "127.0.0.1"
-          port_value: 9901
+        pipe:
+          mode: 384
+          path: /run/door/admin/admin.sock
     dynamic_resources:
       cds_config:
         path_config_source:
@@ -212,11 +212,11 @@ data:
             "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
             access_log:
             - filter:
-                header_filter:
-                  header:
-                    name: tenir-door-route
-                    string_match:
-                      prefix: claims/
+                extension_filter:
+                  name: envoy.access_loggers.extension_filters.cel
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter
+                    expression: xds.route_metadata.filter_metadata['tenir.door']['team'] == 'claims'
               name: envoy.access_loggers.http_grpc
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig
@@ -231,11 +231,11 @@ data:
                   log_name: door-claims
                   transport_api_version: V3
             - filter:
-                header_filter:
-                  header:
-                    name: tenir-door-route
-                    string_match:
-                      prefix: growth/
+                extension_filter:
+                  name: envoy.access_loggers.extension_filters.cel
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter
+                    expression: xds.route_metadata.filter_metadata['tenir.door']['team'] == 'growth'
               name: envoy.access_loggers.http_grpc
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig
@@ -250,17 +250,38 @@ data:
                   log_name: door-growth
                   transport_api_version: V3
             codec_type: AUTO
+            common_http_protocol_options:
+              headers_with_underscores_action: REJECT_REQUEST
+            early_header_mutation_extensions:
+            - name: envoy.http.early_header_mutation.header_mutation
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation
+                mutations:
+                - remove_on_match:
+                    key_matcher:
+                      prefix: ate-
+                - remove_on_match:
+                    key_matcher:
+                      prefix: x-envoy-
+                - remove_on_match:
+                    key_matcher:
+                      prefix: tenir-door-
+            generate_request_id: true
             http_filters:
             - name: strip_caller_headers
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
                 mutations:
                   request_mutations:
-                  - remove: ate-target-actor
-                  - remove: tenir-door-route
+                  - remove_on_match:
+                      key_matcher:
+                        prefix: ate-
                   - remove_on_match:
                       key_matcher:
                         prefix: x-envoy-
+                  - remove_on_match:
+                      key_matcher:
+                        prefix: tenir-door-
             - disabled: true
               name: mark_route
               typed_config:
@@ -304,6 +325,11 @@ data:
               name: ext_authz_claims
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                decoder_header_mutation_rules:
+                  allow_expression:
+                    regex: ate-target-actor
+                  disallow_all: true
+                  disallow_is_error: true
                 failure_mode_allow: false
                 grpc_service:
                   envoy_grpc:
@@ -314,10 +340,16 @@ data:
                 status_on_error:
                   code: ServiceUnavailable
                 transport_api_version: V3
+                validate_mutations: true
             - disabled: true
               name: ext_authz_growth
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                decoder_header_mutation_rules:
+                  allow_expression:
+                    regex: ate-target-actor
+                  disallow_all: true
+                  disallow_is_error: true
                 failure_mode_allow: false
                 grpc_service:
                   envoy_grpc:
@@ -328,6 +360,7 @@ data:
                 status_on_error:
                   code: ServiceUnavailable
                 transport_api_version: V3
+                validate_mutations: true
             - name: hold_to_team
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
@@ -336,9 +369,13 @@ data:
             - name: envoy.filters.http.router
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                suppress_envoy_headers: true
+            internal_address_config:
+              unix_sockets: false
             merge_slashes: true
             normalize_path: true
             path_with_escaped_slashes_action: REJECT_REQUEST
+            preserve_external_request_id: false
             rds:
               config_source:
                 path_config_source:
@@ -349,6 +386,8 @@ data:
               route_config_name: door_routes
             stat_prefix: door
             stream_idle_timeout: 300s
+            use_remote_address: true
+            xff_num_trusted_hops: 0
         transport_socket:
           name: envoy.transport_sockets.tls
           typed_config:
@@ -378,6 +417,7 @@ data:
             - name: envoy.filters.http.router
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                suppress_envoy_headers: true
             route_config:
               name: ready
               virtual_hosts:
@@ -385,25 +425,55 @@ data:
                 - "*"
                 name: ready
                 routes:
-                - match:
-                    path: /ready/pod-keys
-                  route:
-                    cluster: key_relay
-                    prefix_rewrite: /k8s/jwks
-                    timeout: 5s
-                - match:
-                    path: /ready/actor-keys
-                  route:
-                    cluster: idp
-                    host_rewrite_literal: idp.ate-system.svc
-                    prefix_rewrite: /openid/v1/jwks
-                    timeout: 5s
+                - direct_response:
+                    body:
+                      inline_string: |
+                        serving
+                    status: 200
+                  match:
+                    path: /ready
                 - direct_response:
                     status: 404
                   match:
                     prefix: /
             stat_prefix: ready
       name: ready
+    - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
+      address:
+        socket_address:
+          address: "0.0.0.0"
+          port_value: 8090
+      filter_chains:
+      - filters:
+        - name: envoy.filters.network.http_connection_manager
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+            codec_type: AUTO
+            early_header_mutation_extensions:
+            - name: envoy.http.early_header_mutation.header_mutation
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation
+                mutations:
+                - append:
+                    append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                    header:
+                      key: tenir-door-status
+                      value: "on"
+            http_filters:
+            - name: envoy.filters.http.router
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                suppress_envoy_headers: true
+            rds:
+              config_source:
+                path_config_source:
+                  path: /etc/door/rds.yaml
+                  watched_directory:
+                    path: /etc/door
+                resource_api_version: V3
+              route_config_name: door_routes
+            stat_prefix: status
+      name: status
   rds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -416,11 +486,71 @@ data:
         - direct_response:
             body:
               inline_string: |
+                b0fe542b47ce95d08b634599289e334e1d24a5bc79ae100ed782d3873ebbb9a9
+            status: 200
+          match:
+            headers:
+            - name: tenir-door-status
+              string_match:
+                exact: "on"
+            path: /routes/b0fe542b47ce95d08b634599289e334e1d24a5bc79ae100ed782d3873ebbb9a9
+          typed_per_filter_config:
+            hold_to_team:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+        - match:
+            headers:
+            - name: tenir-door-status
+              string_match:
+                exact: "on"
+            path: /keys/pod
+          route:
+            cluster: key_relay
+            prefix_rewrite: /k8s/jwks
+            timeout: 5s
+          typed_per_filter_config:
+            hold_to_team:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+        - match:
+            headers:
+            - name: tenir-door-status
+              string_match:
+                exact: "on"
+            path: /keys/actor
+          route:
+            cluster: idp
+            host_rewrite_literal: idp.ate-system.svc
+            prefix_rewrite: /openid/v1/jwks
+            timeout: 5s
+          typed_per_filter_config:
+            hold_to_team:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+        - direct_response:
+            body:
+              inline_string: |
+                not these routes
+            status: 404
+          match:
+            headers:
+            - name: tenir-door-status
+              string_match:
+                exact: "on"
+            prefix: /
+          typed_per_filter_config:
+            hold_to_team:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+        - direct_response:
+            body:
+              inline_string: |
                 the session driver answers this call itself
             status: 502
           match:
             safe_regex:
-              regex: /claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/(_|%5[Ff])tenir.*
+              regex: /claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/(_|%5[Ff])([tT]|%[75]4)([eE]|%[64]5)([nN]|%[64][Ee])([iI]|%[64]9)([rR]|%[75]2)(/.*)?
+          metadata:
+            filter_metadata:
+              tenir.door:
+                route: candidate
+                team: claims
           typed_per_filter_config:
             ext_authz_claims:
               "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
@@ -456,8 +586,14 @@ data:
         - match:
             safe_regex:
               regex: /claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/.*
+          metadata:
+            filter_metadata:
+              tenir.door:
+                route: candidate
+                team: claims
           route:
             cluster: router
+            host_rewrite_literal: agents.tenir-door.svc
             regex_rewrite:
               pattern:
                 regex: ^/claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/
@@ -513,7 +649,12 @@ data:
             status: 502
           match:
             safe_regex:
-              regex: /claims/triage-helper/(_|%5[Ff])tenir.*
+              regex: /claims/triage-helper/(_|%5[Ff])([tT]|%[75]4)([eE]|%[64]5)([nN]|%[64][Ee])([iI]|%[64]9)([rR]|%[75]2)(/.*)?
+          metadata:
+            filter_metadata:
+              tenir.door:
+                route: serving
+                team: claims
           typed_per_filter_config:
             ext_authz_claims:
               "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
@@ -548,8 +689,14 @@ data:
                         value: claims/triage-helper
         - match:
             prefix: /claims/triage-helper/
+          metadata:
+            filter_metadata:
+              tenir.door:
+                route: serving
+                team: claims
           route:
             cluster: router
+            host_rewrite_literal: agents.tenir-door.svc
             prefix_rewrite: /
             timeout: 30s
           typed_per_filter_config:
@@ -591,7 +738,12 @@ data:
             status: 502
           match:
             safe_regex:
-              regex: /growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/(_|%5[Ff])tenir.*
+              regex: /growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/(_|%5[Ff])([tT]|%[75]4)([eE]|%[64]5)([nN]|%[64][Ee])([iI]|%[64]9)([rR]|%[75]2)(/.*)?
+          metadata:
+            filter_metadata:
+              tenir.door:
+                route: candidate
+                team: growth
           typed_per_filter_config:
             ext_authz_growth:
               "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
@@ -627,8 +779,14 @@ data:
         - match:
             safe_regex:
               regex: /growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/.*
+          metadata:
+            filter_metadata:
+              tenir.door:
+                route: candidate
+                team: growth
           route:
             cluster: router
+            host_rewrite_literal: agents.tenir-door.svc
             regex_rewrite:
               pattern:
                 regex: ^/growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/
@@ -684,7 +842,12 @@ data:
             status: 502
           match:
             safe_regex:
-              regex: /growth/release-helper/(_|%5[Ff])tenir.*
+              regex: /growth/release-helper/(_|%5[Ff])([tT]|%[75]4)([eE]|%[64]5)([nN]|%[64][Ee])([iI]|%[64]9)([rR]|%[75]2)(/.*)?
+          metadata:
+            filter_metadata:
+              tenir.door:
+                route: serving
+                team: growth
           typed_per_filter_config:
             ext_authz_growth:
               "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
@@ -719,8 +882,14 @@ data:
                         value: growth/release-helper
         - match:
             prefix: /growth/release-helper/
+          metadata:
+            filter_metadata:
+              tenir.door:
+                route: serving
+                team: growth
           route:
             cluster: router
+            host_rewrite_literal: agents.tenir-door.svc
             prefix_rewrite: /
             timeout: 120s
           typed_per_filter_config:
@@ -765,6 +934,8 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+  routes-version: |
+    b0fe542b47ce95d08b634599289e334e1d24a5bc79ae100ed782d3873ebbb9a9
   sds-client.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
@@ -848,10 +1019,12 @@ spec:
           name: https
         - containerPort: 8081
           name: ready
+        - containerPort: 8090
+          name: status
         readinessProbe:
           failureThreshold: 3
           httpGet:
-            path: /ready/actor-keys
+            path: /ready
             port: 8081
           periodSeconds: 5
           timeoutSeconds: 5
@@ -881,23 +1054,28 @@ spec:
         - mountPath: /run/door/servicedns-ca
           name: servicedns-ca
           readOnly: true
+        - mountPath: /run/door/admin
+          name: admin
       - args:
         - key-relay
         - --listen
         - 127.0.0.1:9002
+        - --path
+        - /k8s/jwks
         - --jwks-url
         - https://kubernetes.default.svc/openid/v1/jwks
+        - --discovery-url
+        - https://kubernetes.default.svc/.well-known/openid-configuration
+        - --every
+        - 60s
+        - --keep
+        - 600s
+        - --max-bytes
+        - "65536"
         - --issuer
         - https://kubernetes.default.svc.cluster.local
-        image: ghcr.io/tenir-dev/tenir:0.8.1@sha256:1111111111111111111111111111111111111111111111111111111111111111
+        image: ghcr.io/tenir-dev/tenir:0.8.1
         name: key-relay
-        readinessProbe:
-          failureThreshold: 3
-          httpGet:
-            path: /ready/pod-keys
-            port: 8081
-          periodSeconds: 5
-          timeoutSeconds: 5
         resources:
           limits:
             memory: 64Mi
@@ -933,6 +1111,8 @@ spec:
       - configMap:
           name: door-config
         name: config
+      - emptyDir: {}
+        name: admin
       - name: serving
         projected:
           sources:
@@ -995,6 +1175,21 @@ spec:
     targetPort: 8443
   selector:
     app.kubernetes.io/name: door
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "100"
+  name: door-status
+  namespace: tenir-door
+spec:
+  ports:
+  - name: status
+    port: 8090
+    targetPort: 8090
+  selector:
+    app.kubernetes.io/name: door
 === platform/lab/system/door/namespace.yaml
 # Generated by Tenir from the door pack at v1.0.1. Change platform.yaml, or add a patch, instead of this file.
 ---
@@ -1033,6 +1228,13 @@ spec:
           kubernetes.io/metadata.name: tenir-runs-growth
     ports:
     - port: 8443
+      protocol: TCP
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: tenir-system
+    ports:
+    - port: 8090
       protocol: TCP
   podSelector:
     matchLabels:
