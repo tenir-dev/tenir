@@ -1523,67 +1523,74 @@ async fn a_repository_with_anything_but_tenir_s_beginning_is_refused_and_left() 
     let written =
         json!({ "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee" });
     let edited = format!("{INITIAL_README}\nMy own notes");
-    for (what, record, files, commits, readme) in [
-        ("no state", None, &["README.md"][..], 1, INITIAL_README),
-        (
-            "another repository",
-            made("other"),
-            &["README.md"],
-            1,
-            INITIAL_README,
-        ),
-        (
-            "written before",
-            Some(written),
-            &["README.md"],
-            1,
-            INITIAL_README,
-        ),
-        (
-            "a file more",
-            made("tenir-record"),
-            &["README.md", "notes.txt"],
-            1,
-            INITIAL_README,
-        ),
-        (
-            "a commit more",
-            made("tenir-record"),
-            &["README.md"],
-            2,
-            INITIAL_README,
-        ),
-        (
-            "another README",
-            made("tenir-record"),
-            &["README.md"],
-            1,
-            &edited,
-        ),
-    ] {
-        let github = github_taking_the_record().await;
-        let cluster = cluster_stand_in().await;
-        let registry = registry().await;
-        let host = Host::new(&cluster);
-        begin_the_record(&host, registry.address().port(), record);
-        record_begun(&github, files, commits, readme).await;
-        let output = host.tenir(&[
-            "onboard",
-            "--yes",
-            "--until",
-            "record",
-            "--api",
-            &github.uri(),
-        ]);
-        assert_eq!(output.status.code(), Some(2), "{what}: {}", both(&output));
-        for words in [
-            "alice/tenir-record is there and holds no charter of tenir.",
-            "choose another name with --repository: onboarding writes a new record, never into a repository that holds other files",
+    // wiremock's MockServer verifies on drop by blocking on its tokio lock.
+    // Once this task has spent tokio's budget, that lock leaves its wake-up
+    // to the scheduler, which a blocked thread never returns to, and the drop
+    // hangs. Six cases in one task spend it: run them outside the budget.
+    tokio::task::unconstrained(async {
+        for (what, record, files, commits, readme) in [
+            ("no state", None, &["README.md"][..], 1, INITIAL_README),
+            (
+                "another repository",
+                made("other"),
+                &["README.md"],
+                1,
+                INITIAL_README,
+            ),
+            (
+                "written before",
+                Some(written),
+                &["README.md"],
+                1,
+                INITIAL_README,
+            ),
+            (
+                "a file more",
+                made("tenir-record"),
+                &["README.md", "notes.txt"],
+                1,
+                INITIAL_README,
+            ),
+            (
+                "a commit more",
+                made("tenir-record"),
+                &["README.md"],
+                2,
+                INITIAL_README,
+            ),
+            (
+                "another README",
+                made("tenir-record"),
+                &["README.md"],
+                1,
+                &edited,
+            ),
         ] {
-            assert!(both(&output).contains(words), "{what}: {}", both(&output));
+            let github = github_taking_the_record().await;
+            let cluster = cluster_stand_in().await;
+            let registry = registry().await;
+            let host = Host::new(&cluster);
+            begin_the_record(&host, registry.address().port(), record);
+            record_begun(&github, files, commits, readme).await;
+            let output = host.tenir(&[
+                "onboard",
+                "--yes",
+                "--until",
+                "record",
+                "--api",
+                &github.uri(),
+            ]);
+            assert_eq!(output.status.code(), Some(2), "{what}: {}", both(&output));
+            for words in [
+                "alice/tenir-record is there and holds no charter of tenir.",
+                "choose another name with --repository: onboarding writes a new record, never into a repository that holds other files",
+            ] {
+                assert!(both(&output).contains(words), "{what}: {}", both(&output));
+            }
+            only_reads(&github, "GitHub").await;
         }
-        only_reads(&github, "GitHub").await;
-    }
+    })
+    .await;
 }
 
 /// A throwaway RSA key, as GitHub gives an app's: `openssl genrsa`, as the
