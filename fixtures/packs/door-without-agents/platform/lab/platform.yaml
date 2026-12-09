@@ -18,4 +18,5 @@ components:
     version: v1.0.1
     parameters:
       serviceAccountIssuer: https://container.googleapis.com/v1/projects/acme/locations/europe-west1/clusters/lab
+      tenirImage: ghcr.io/tenir-dev/tenir:0.8.1@sha256:1111111111111111111111111111111111111111111111111111111111111111
     reason: Agents are served through the door.

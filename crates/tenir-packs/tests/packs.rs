@@ -302,7 +302,13 @@ fn the_door_s_files_hold_a_route_for_each_agent() {
     let list = routes["resources"][0]["virtual_hosts"][0]["routes"]
         .as_array()
         .unwrap();
-    let prefixes: Vec<&str> = list
+    // Each agent's serving route, and its candidate and reserved routes
+    // before it, which match by pattern.
+    let serving: Vec<&Value> = list
+        .iter()
+        .filter(|r| r["match"]["prefix"].is_string())
+        .collect();
+    let prefixes: Vec<&str> = serving
         .iter()
         .map(|r| r["match"]["prefix"].as_str().unwrap())
         .collect();
@@ -310,8 +316,21 @@ fn the_door_s_files_hold_a_route_for_each_agent() {
         prefixes,
         ["/claims/triage-helper/", "/growth/release-helper/", "/"]
     );
-    assert_eq!(list[0]["route"]["timeout"], "30s");
-    assert_eq!(list[1]["route"]["timeout"], "120s");
+    assert_eq!(serving[0]["route"]["timeout"], "30s");
+    assert_eq!(serving[1]["route"]["timeout"], "120s");
+    assert_eq!(list.len(), 2 * 5 + 1);
+    let candidates: Vec<&str> = list
+        .iter()
+        .filter(|r| r["route"]["regex_rewrite"].is_object())
+        .map(|r| r["match"]["safe_regex"]["regex"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        candidates,
+        [
+            "/claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/.*",
+            "/growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/.*"
+        ]
+    );
     // Who may reach the door: Agent Substrate's namespace, the teams' runs and
     // the pods that agents name.
     let policy = objects(&tree, "platform/lab/system/door/network-policy.yaml");
@@ -370,6 +389,122 @@ fn a_door_with_no_agent_admits_nobody_and_answers_404_to_every_path() {
     assert_eq!(
         jwt["typed_config"]["providers"]["kubernetes"]["issuer"],
         "https://container.googleapis.com/v1/projects/acme/locations/europe-west1/clusters/lab"
+    );
+}
+
+#[test]
+fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity() {
+    use tenir_packs::render::door;
+    let tree = rendered("door");
+    let deployment = door_pods(&tree);
+    let pod = &deployment["spec"]["template"]["spec"];
+    assert_eq!(
+        pod["automountServiceAccountToken"], false,
+        "no container gets the token unless it mounts it"
+    );
+    let containers = pod["containers"].as_array().unwrap();
+    let names: Vec<&str> = containers
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["envoy", "key-relay"]);
+    let mounts = |c: &Value| -> Vec<(String, String)> {
+        c["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                assert_eq!(m["readOnly"], true, "{m}");
+                (
+                    m["name"].as_str().unwrap().to_owned(),
+                    m["mountPath"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let (envoy, relay) = (&containers[0], &containers[1]);
+    let envoy_mounts: Vec<String> = mounts(envoy).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        envoy_mounts,
+        ["config", "serving", "client", "servicedns-ca"],
+        "Envoy has the door's certificates and no token"
+    );
+    assert_eq!(
+        mounts(relay),
+        [(
+            "api-token".to_owned(),
+            "/var/run/secrets/kubernetes.io/serviceaccount".to_owned()
+        )],
+        "the relay has the account's token and nothing else: no client certificate, no serving key"
+    );
+    let volume = pod["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "api-token")
+        .unwrap();
+    let sources = volume["projected"]["sources"].as_array().unwrap();
+    assert_eq!(sources[0]["serviceAccountToken"]["path"], "token");
+    assert!(
+        sources[0]["serviceAccountToken"].get("audience").is_none(),
+        "the API server's own audience"
+    );
+    assert_eq!(sources[1]["configMap"]["name"], "kube-root-ca.crt");
+    assert_eq!(sources.len(), 2);
+    // The relay runs Tenir's image, the pack's parameter, with the render's
+    // arguments.
+    assert_eq!(
+        relay["image"],
+        "ghcr.io/tenir-dev/tenir:0.8.1@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    );
+    assert!(
+        relay.get("command").is_none(),
+        "the image's entrypoint, tenir"
+    );
+    let args: Vec<&str> = relay["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        door::key_relay_args("https://kubernetes.default.svc.cluster.local")
+    );
+    assert!(relay.get("ports").is_none(), "it listens on loopback alone");
+    assert_eq!(relay["securityContext"]["readOnlyRootFilesystem"], true);
+    // Ready means both issuers' keys, fetched through Envoy's readiness
+    // listener.
+    for (container, path) in [
+        (envoy, door::READY_ACTOR_KEYS),
+        (relay, door::READY_POD_KEYS),
+    ] {
+        let probe = &container["readinessProbe"]["httpGet"];
+        assert_eq!(probe["path"], path);
+        assert_eq!(probe["port"], u64::from(door::READY_PORT));
+    }
+    // The pack proves its steps with `ready`, and nothing else claims more.
+    let packs = Index::builtin().unwrap();
+    let pack = packs.get("door").unwrap();
+    let ids: Vec<&str> = pack.checks.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["ready"]);
+    for step in pack.steps.install.iter().chain(&pack.steps.upgrade) {
+        assert_eq!(
+            step.checks.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+            ["ready"]
+        );
+    }
+    // The readiness listener is not on the Service, and the network policy
+    // admits no pod to it.
+    let service = objects(&tree, "platform/lab/system/door/door.yaml")
+        .into_iter()
+        .find(|o| o["kind"] == "Service")
+        .unwrap();
+    assert_eq!(service["spec"]["ports"].as_array().unwrap().len(), 1);
+    let policy = objects(&tree, "platform/lab/system/door/network-policy.yaml");
+    assert_eq!(
+        policy[0]["spec"]["ingress"][0]["ports"],
+        serde_json::json!([{ "protocol": "TCP", "port": 8443 }])
     );
 }
 

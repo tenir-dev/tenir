@@ -10,6 +10,8 @@ pin:
 # router and egress gateway run, so it moves with Agent Substrate and adds no
 # pin of its own: the image below is that pack's digest, and a test keeps the
 # two equal. Agent Substrate's upgrade rolls it at the step that rolls pools.
+# The key relay beside Envoy runs Tenir's own image, the parameter tenirImage,
+# so the pods roll again when that image changes: it is in their template.
 rollsWith: agent-substrate
 images:
   envoy: ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.1@sha256:6f59332e4e45da4b1600cf1f0c2104c595d875b661be86b4b8c5b16603ad8191
@@ -33,6 +35,12 @@ parameters:
   - name: serviceAccountIssuer
     default: https://kubernetes.default.svc.cluster.local
     change: { class: reach, undo: revert }
+  # Tenir's image, which the key relay runs: `tenir key-relay` reads the API
+  # server's signing keys with the door's own account and serves them to
+  # Envoy on the pod's loopback address.
+  - name: tenirImage
+    from: keeper.image
+    change: { class: platform-upgrade, undo: revert }
 moves:
   patch: { class: platform-patch, undo: revert }
   other: { class: platform-upgrade, undo: restore }
@@ -47,9 +55,14 @@ steps:
     - id: door
       class: platform-upgrade
       undo: restore
-      # The routes and who may reach the door move with the door, at the step
-      # that rolls it, and are checked by its readiness: a route that moved
-      # before the door did would point at a door that is not yet the new one.
+      # One step moves the Deployment, the routes and who may reach the
+      # door. `ready` then says that both pods are ready: in each, Envoy runs
+      # its listeners and fetches Agent Substrate's signing keys now, and the
+      # key relay serves the API server's. It does not say that Envoy holds
+      # this commit's routes. The pods do not roll when only the routes
+      # change: Envoy reloads them once the kubelet writes the ConfigMap, and
+      # keeps the routes it had when it rejects a file. That this release's
+      # Envoy takes the files Tenir renders is what CI's job `door` shows.
       renders: [door.yaml, config.yaml, network-policy.yaml]
       checks: [ready]
   remove:
@@ -57,6 +70,10 @@ steps:
       class: platform-remove
       undo: none
 checks:
+  # Every pod ready: Envoy's listeners up, and both issuers' signing keys
+  # fetched now (the readiness probes of templates/door.yaml). A cluster that
+  # took away the role that lets every account read the API server's keys,
+  # system:service-account-issuer-discovery, fails it.
   - id: ready
     check:
       ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: door }
