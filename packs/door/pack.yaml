@@ -47,7 +47,10 @@ steps:
     - id: door
       class: platform-upgrade
       undo: restore
-      renders: [door.yaml]
+      # The routes and who may reach the door move with the door, at the step
+      # that rolls it, and are checked by its readiness: a route that moved
+      # before the door did would point at a door that is not yet the new one.
+      renders: [door.yaml, config.yaml, network-policy.yaml]
       checks: [ready]
   remove:
     - id: door

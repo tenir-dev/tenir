@@ -604,6 +604,11 @@ const AT_THE_FIRST_STEP: &[(&str, &str, &str)] = &[
     ),
     ("ax", "namespace.yaml", "a namespace, which runs nothing"),
     (
+        "door",
+        "namespace.yaml",
+        "a namespace, which runs nothing, and the pack has one step",
+    ),
+    (
         "worker-pool",
         "namespace.yaml",
         "a namespace, which runs nothing, and the pack has one step",
