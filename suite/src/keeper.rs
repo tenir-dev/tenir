@@ -93,6 +93,7 @@ impl Probe for SuiteProbe<'_> {
         let probe = KubeProbe {
             reader: self.kube.reader.clone(),
             canary: Canary::new(format!("http://127.0.0.1:{}", forward.port)),
+            substrate: None,
         };
         probe.canary().await
     }
