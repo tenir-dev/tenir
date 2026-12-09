@@ -19,7 +19,7 @@
 //! reach:
 //!   growth: { credentials: [growth-openai], hosts: [api.github.com] }
 //! mustReuse: { gitops: argo-cd }
-//! registry: { wraps: ghcr.io/acme/agents, pushSecret: acme-registry-push }
+//! registry: { wraps: registry.example.com/acme/agents, pushSecret: acme-registry-push }
 //! authority: { workload-same-version: alone, platform-patch: alone, ... }
 //! pins: [{ component: ax, version: 68877621f9e2, until: 2027-01-31 }]
 //! notify: { ops: tenir-notify-ops, teams: { growth: tenir-notify-growth } }
