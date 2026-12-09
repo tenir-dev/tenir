@@ -98,6 +98,11 @@ pub enum Unusable {
     /// Substrate holds a template under this name with other content. A
     /// template never changes, so the driver does not replace it.
     Differs { what: String },
+    /// The driver cannot write the template as Substrate's message: a value
+    /// Substrate's API cannot hold. The driver's read of the file refuses
+    /// such a template already, so this is a version this driver cannot use,
+    /// not a fault of the request.
+    Unconvertible { why: String },
     /// Substrate refused to create the template (`InvalidArgument` or
     /// `FailedPrecondition`), with its message. The file and Substrate
     /// disagree on what a template may hold; the next pass asks again.
@@ -116,6 +121,12 @@ impl fmt::Display for Unusable {
                 f,
                 "Agent Substrate holds another template under its name ({what}), and a template is never replaced"
             ),
+            Unusable::Unconvertible { why } => {
+                write!(
+                    f,
+                    "its template cannot be written for Agent Substrate: {why}"
+                )
+            }
             Unusable::Refused { message } => {
                 write!(f, "Agent Substrate refused its template: {message}")
             }
@@ -257,9 +268,10 @@ pub enum Suspended {
 pub enum Reverted {
     /// Back at its last durable snapshot, suspended.
     Done(ate::Actor),
-    /// It is suspended already, so there is nothing to revert: a fresh
+    /// It is suspended already, so the driver reverts nothing: a fresh
     /// session, one reverted before (a retry after a lost answer), or one
-    /// suspended since. Substrate refuses a revert of such an actor.
+    /// suspended since. Substrate would refuse such a revert, or, while the
+    /// actor holds a node-local snapshot, throw that work away.
     Nothing(ate::Actor),
     /// The session is between two states (`SUSPENDING`, `RESUMING`,
     /// `REVERTING`): no failure to count, and a later pass looks again.
@@ -494,7 +506,10 @@ impl<L: Lease> Driver<L> {
                 atespace: atespace.clone(),
             }));
         }
-        let want = convert::template(&t.template).map_err(Error::Invalid)?;
+        let want = match convert::template(&t.template) {
+            Ok(want) => want,
+            Err(why) => return Ok(Err(Unusable::Unconvertible { why })),
+        };
         let same = |held: &ate::ActorTemplate| match convert::differs(&want, held) {
             None => Ok(Made::Existed),
             Some(what) => Err(Unusable::Differs { what }),
@@ -1052,16 +1067,21 @@ impl<L: Lease> Driver<L> {
     /// A request in flight is cut, so callers suspend a session only when
     /// none is.
     ///
-    /// The session is read first. A crashed one is reported as a crash, with
-    /// no call; one between two states is left for a later pass. When the
-    /// suspend fails or its answer is a crashed actor, the session is read
-    /// again, and a crash is reported as a crash, not as a suspend.
+    /// The session is read first. A suspended one is done, with no call: the
+    /// proto calls a suspend of a suspended actor a success, which no check
+    /// saw, and the driver does not rely on it. A crashed one is reported as
+    /// a crash, with no call; one between two states is left for a later
+    /// pass. When the suspend fails or its answer is a crashed actor, the
+    /// session is read again: a crash is reported as a crash, not as a
+    /// suspend, and a session left between two states (`SUSPENDING` after a
+    /// suspend on a worker that got `SIGTERM`, C6) as "look again later".
     pub async fn suspend(&self, agent: &DriverFile, actor: &str) -> Result<Suspended, Error> {
         self.leadership.require()?;
         let session = self.session(agent, actor).await?;
         match session.state() {
             ate::ActorState::Crashed => return Ok(crashed(session)),
-            ate::ActorState::Running | ate::ActorState::Suspended => {}
+            ate::ActorState::Suspended => return Ok(Suspended::Done(session)),
+            ate::ActorState::Running => {}
             state => {
                 return Ok(Suspended::Later {
                     state: state_text(state),
@@ -1079,6 +1099,9 @@ impl<L: Lease> Driver<L> {
             Ok(done) => Ok(Suspended::Done(done)),
             Err(e) => match self.control.get_actor(&self.atespace, actor).await {
                 Ok(now) if now.state() == ate::ActorState::Crashed => Ok(crashed(now)),
+                Ok(now) if between(now.state()) => Ok(Suspended::Later {
+                    state: state_text(now.state()),
+                }),
                 _ => Err(e.into()),
             },
         }
@@ -1088,11 +1111,14 @@ impl<L: Lease> Driver<L> {
     /// needs no version, so a session whose template the file no longer
     /// names is reverted too.
     ///
-    /// Substrate checks no state on a revert, so the driver reads the session
-    /// first and decides: a crashed or running one is reverted; a suspended
-    /// one has nothing to revert (a fresh session, a retry after a lost
-    /// answer); one between two states is left for a later pass, and is no
-    /// failure. Any other state is an error that names it.
+    /// The proto reverts a crashed or running actor, and a suspended one
+    /// only while it holds a node-local snapshot, which a revert throws away
+    /// for the last durable one. The driver reads the session first and
+    /// decides: a crashed or running one is reverted; a suspended one is
+    /// never reverted (a fresh session, a retry after a lost answer, or one
+    /// suspended since, whose node-local snapshot is work to keep); one
+    /// between two states is left for a later pass, and is no failure. Any
+    /// other state is an error that names it.
     pub async fn revert(&self, agent: &DriverFile, actor: &str) -> Result<Reverted, Error> {
         self.leadership.require()?;
         let session = self.session(agent, actor).await?;
@@ -1119,18 +1145,9 @@ impl<L: Lease> Driver<L> {
             // The state moved between the read and the revert.
             Err(e) => match self.control.get_actor(&self.atespace, actor).await {
                 Ok(now) if now.state() == ate::ActorState::Suspended => Ok(Reverted::Nothing(now)),
-                Ok(now)
-                    if matches!(
-                        now.state(),
-                        ate::ActorState::Suspending
-                            | ate::ActorState::Resuming
-                            | ate::ActorState::Reverting
-                    ) =>
-                {
-                    Ok(Reverted::Later {
-                        state: state_text(now.state()),
-                    })
-                }
+                Ok(now) if between(now.state()) => Ok(Reverted::Later {
+                    state: state_text(now.state()),
+                }),
                 _ => Err(e.into()),
             },
         }
@@ -1163,7 +1180,11 @@ impl<L: Lease> Driver<L> {
                 state: state_text(state),
             });
         }
-        let want = convert::template(&target.template).map_err(Error::Invalid)?;
+        let want = convert::template(&target.template).map_err(|why| Error::VersionUnusable {
+            agent: agent.agent.as_str().to_owned(),
+            version: version.as_str().to_owned(),
+            why: Unusable::Unconvertible { why },
+        })?;
         let current = self
             .control
             .get_template(&self.atespace, session.template())
@@ -1192,6 +1213,14 @@ fn not_deleting(actor: ate::Actor) -> Result<ate::Actor, Error> {
         });
     }
     Ok(actor)
+}
+
+/// Whether a session is between two states: a later pass looks again.
+fn between(state: ate::ActorState) -> bool {
+    matches!(
+        state,
+        ate::ActorState::Suspending | ate::ActorState::Resuming | ate::ActorState::Reverting
+    )
 }
 
 /// A crashed session's report.

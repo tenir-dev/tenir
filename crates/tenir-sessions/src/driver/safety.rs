@@ -555,6 +555,62 @@ async fn find_session_finds_a_session_only_when_it_is_whole() {
     );
 }
 
+#[tokio::test]
+async fn a_template_the_driver_cannot_write_is_a_version_it_cannot_use() {
+    let r = rig().await;
+    let mut agent = notes();
+    // A memory limit past what Substrate's API holds. The driver's read
+    // refuses one, so it reaches the driver only by a fault of its own.
+    agent.versions[1]
+        .template
+        .as_mut()
+        .unwrap()
+        .template
+        .resources
+        .limits
+        .memory_bytes = u64::MAX;
+    let made = r.driver.ensure_templates(&agent).await.unwrap();
+    assert_eq!(made[0].made, Ok(Made::Created));
+    assert!(
+        matches!(&made[1].made, Err(Unusable::Unconvertible { why }) if why.contains("memory")),
+        "{:?}",
+        made[1]
+    );
+    let error = open(&r, &agent, &session(&scenario(), "s1").on("v2"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.answer(), Answer::VersionUnusable, "{error:?}");
+    assert_eq!(error.answer().status(), 503);
+    // A move to it is refused the same way, and asks nothing.
+    let serving = open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    let error = r
+        .driver
+        .move_to(&agent, serving.actor.name(), &v("v2"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::VersionUnusable {
+                why: Unusable::Unconvertible { .. },
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_suspend_of_a_suspended_session_asks_nothing() {
+    let r = rig().await;
+    let agent = notes();
+    let opened = open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    r.fake.forget_calls();
+    let done = r.driver.suspend(&agent, opened.actor.name()).await.unwrap();
+    assert!(matches!(done, Suspended::Done(_)), "{done:?}");
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+}
+
 // ---- S4: the cap is one step ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1015,11 +1071,14 @@ async fn a_revert_after_a_failed_suspend_on_a_worker_that_got_sigterm_waits_for_
     r.fake.drain_worker("w1");
     r.fake.sigterm_worker("w1");
     // The synchronous suspend fails, once (the client does not repeat it),
-    // and leaves the session SUSPENDING.
-    let error = r.driver.suspend(&agent, &live).await.unwrap_err();
-    assert!(
-        matches!(error, Error::Substrate(ControlError::Unavailable(_))),
-        "{error:?}"
+    // and leaves the session SUSPENDING: the driver reads it after the
+    // failure, and says "look again later", not "unavailable".
+    let later = r.driver.suspend(&agent, &live).await.unwrap();
+    assert_eq!(
+        later,
+        Suspended::Later {
+            state: "suspending".into()
+        }
     );
     assert_eq!(r.fake.count("SuspendActor"), 1);
     assert_eq!(state(&r, &live), ate::ActorState::Suspending);
