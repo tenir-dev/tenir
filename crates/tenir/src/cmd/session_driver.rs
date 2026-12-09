@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `tenir session-driver`: a team's session driver, a Deployment of two in the
-//! team's runs namespace. The replica that holds the Lease creates the
-//! templates of the team's agents in Agent Substrate, as the team's editor;
-//! the other waits. The logic is in `tenir-sessions`; this reads the
+//! team's runs namespace. The replica that holds the Lease creates in Agent
+//! Substrate the templates that the team's agents' files hold, as the team's
+//! editor; the other waits. The logic is in `tenir-sessions`; this reads the
 //! command line, makes the clients and runs the loop until SIGTERM, when it
 //! gives the lease back.
 
@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::Context;
 use tenir_cluster::{Reader, Scope, Writer};
 use tenir_record::Name;
-use tenir_sessions::{ConfigMaps, Driver, KubeLease, Leadership, Service, Tick, Timing};
+use tenir_sessions::{ConfigMaps, Driver, KubeLease, Leadership, Made, Service, Tick, Timing};
 use tenir_substrate::control::{Config, Control};
 
 #[derive(Debug, clap::Args)]
@@ -156,24 +156,57 @@ impl Said {
     }
 }
 
-/// What a pass has to say: the templates it made, and what it could not do.
+/// What a pass has to say: the templates it made, the versions it cannot
+/// use and why, the files it could not read, and what it could not do. The
+/// same line in two passes running is said once, so a verdict is logged when
+/// it changes, not on every pass. Each line is what a later release writes
+/// as an Event.
 fn lines(tick: &Tick) -> impl Iterator<Item = String> + '_ {
-    let refused = tick
-        .refused
-        .iter()
-        .map(|r| format!("ConfigMap {} is not used: {}", r.config_map, r.reason));
-    let agents = tick.agents.iter().flat_map(|a| match &a.templates {
-        Ok(done) => done
+    let refused = tick.refused.iter().map(|r| {
+        let last = tick
+            .agents
             .iter()
-            .filter(|t| t.made == tenir_sessions::Made::Created)
-            .map(|t| {
-                format!(
-                    "created template {} for {} version {}",
-                    t.template, a.agent, t.version
-                )
-            })
-            .collect::<Vec<_>>(),
-        Err(e) => vec![format!("{}: {e}", a.agent)],
+            .find(|a| a.config_map == r.config_map && a.from_last_file);
+        match last {
+            Some(a) => format!(
+                "ConfigMap {} cannot be read: {}. {} is served from the last file read from it",
+                r.config_map, r.reason, a.agent
+            ),
+            None => format!(
+                "ConfigMap {} cannot be read: {}. Its agent is not served until it can be",
+                r.config_map, r.reason
+            ),
+        }
+    });
+    let agents = tick.agents.iter().flat_map(|a| {
+        let mut said = Vec::new();
+        if a.file.retire {
+            said.push(format!(
+                "{} is retiring: it gets no template and no new session",
+                a.agent
+            ));
+        }
+        for stray in &a.file.stray {
+            said.push(format!("{}: {}: {}", a.agent, stray.field, stray.message));
+        }
+        match &a.templates {
+            Ok(done) => said.extend(done.iter().filter_map(|t| {
+                let template = t.template.as_deref().unwrap_or("with no name");
+                match &t.made {
+                    Ok(Made::Created) => Some(format!(
+                        "created template {template} for {} version {}",
+                        a.agent, t.version
+                    )),
+                    Ok(Made::Existed) => None,
+                    Err(why) => Some(format!(
+                        "{} version {} (template {template}) cannot be used: {why}",
+                        a.agent, t.version
+                    )),
+                }
+            })),
+            Err(e) => said.push(format!("{}: {e}", a.agent)),
+        }
+        said
     });
     refused.chain(agents)
 }
@@ -223,26 +256,54 @@ mod tests {
 
     #[test]
     fn a_pass_is_silent_about_what_it_said_before() {
-        use tenir_record::Name;
-        use tenir_sessions::{Made, TemplateOutcome};
-        let tick = |made: Made| Tick {
+        use std::sync::Arc;
+
+        use tenir_record::agent::AgentFile;
+        use tenir_sessions::service::AgentTick;
+        use tenir_sessions::{TemplateOutcome, Unusable};
+
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/agents/files/release-helper.yaml"
+        ))
+        .unwrap();
+        let file = Arc::new(AgentFile::read_for_driver(&text).unwrap());
+        let tick = |made: Result<Made, Unusable>| Tick {
             leading: true,
-            agents: vec![tenir_sessions::service::AgentTick {
-                agent: Name::new("notes").unwrap(),
+            agents: vec![AgentTick {
+                agent: Name::new("release-helper").unwrap(),
+                config_map: "release-helper".into(),
+                file: file.clone(),
+                from_last_file: false,
                 templates: Ok(vec![TemplateOutcome {
                     version: Name::new("v1").unwrap(),
-                    template: "notes-1a2b3c4d".into(),
+                    template: Some("release-helper-1a2b3c4d".into()),
                     made,
                 }]),
             }],
             refused: Vec::new(),
         };
-        assert_eq!(lines(&tick(Made::Created)).count(), 1);
-        assert_eq!(lines(&tick(Made::Existed)).count(), 0);
+        assert_eq!(lines(&tick(Ok(Made::Created))).count(), 1);
+        assert_eq!(lines(&tick(Ok(Made::Existed))).count(), 0);
         let mut said = Said::default();
-        said.tick(&tick(Made::Created));
+        said.tick(&tick(Ok(Made::Created)));
         assert_eq!(said.last.len(), 1);
-        said.tick(&tick(Made::Existed));
+        said.tick(&tick(Ok(Made::Existed)));
         assert!(said.last.is_empty());
+        // A version that cannot be used is said once while it lasts.
+        let other = || {
+            tick(Err(Unusable::OtherAtespace {
+                atespace: "support".into(),
+            }))
+        };
+        let line: Vec<String> = lines(&other()).collect();
+        assert_eq!(line.len(), 1);
+        assert!(
+            line[0].contains("v1") && line[0].contains("release-helper-1a2b3c4d"),
+            "{line:?}"
+        );
+        said.tick(&other());
+        said.tick(&other());
+        assert_eq!(said.last.len(), 1);
     }
 }

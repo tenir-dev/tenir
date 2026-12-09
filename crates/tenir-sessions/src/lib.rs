@@ -7,9 +7,9 @@
 //!
 //! | Module | What it holds |
 //! | --- | --- |
-//! | [`names`] | The names of actors and templates, and who an actor serves |
-//! | [`template`] | The actor template of one version of an agent |
-//! | [`config`] | What the driver reads: the agent's ConfigMap |
+//! | [`names`] | The names of actors, and who an actor serves |
+//! | [`config`] | What the driver reads: the agent's ConfigMap, with the agent's file in it |
+//! | [`convert`] | The agent's file's template and egress rules as Substrate's messages |
 //! | [`leader`] | The lease, so that only one of two replicas acts |
 //! | [`driver`] | Create templates and sessions; suspend, revert and move one |
 //! | [`service`] | A pass over the team's agents, for the `tenir session-driver` mode |
@@ -30,18 +30,18 @@
 //!   in-flight counts that S7 adds.
 
 pub mod config;
+pub mod convert;
 pub mod driver;
 mod error;
 pub mod leader;
 pub mod names;
 pub mod service;
-pub mod template;
 
 #[cfg(test)]
 pub(crate) mod testing;
 
-pub use config::{AgentConfig, AgentSource, ConfigMaps, EgressRule, Loaded, Refused};
-pub use driver::{Driver, EgressOutcome, Made, Opened, TemplateOutcome};
+pub use config::{AgentSource, ConfigMaps, Found, Loaded, Refused};
+pub use driver::{Driver, EgressOutcome, Made, Opened, TemplateOutcome, Unusable};
 pub use error::Error;
 pub use leader::{KubeLease, Leadership, Lease, Role, Timing};
 pub use names::Subject;

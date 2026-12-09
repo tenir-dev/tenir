@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use tenir_record::agent::Caller;
+use tenir_record::agent::{AgentFile, Caller};
 use tenir_substrate::control::{Config, Limits, Retry};
 use tenir_substrate::fake::{Fake, Serving};
 use tonic::Code;
@@ -14,9 +14,7 @@ use tonic::Code;
 use super::*;
 use crate::leader::Timing;
 use crate::leader::memory::{Memory, MemoryLease};
-use crate::testing::config;
-
-const TEAM: &str = "growth";
+use crate::testing::{TEAM, agent_file, file, read, renamed, rendered};
 
 pub(crate) struct Rig {
     pub fake: Fake,
@@ -83,14 +81,40 @@ fn caller(text: &str) -> Caller {
 }
 
 /// `notes`, with versions `v1` and `v2` that both keep `/data`, and `v1`
-/// the one that new sessions get.
-fn notes() -> AgentConfig {
-    config(
+/// the one that new sessions get, as the renderer writes it.
+fn notes_file() -> AgentFile {
+    agent_file(
         "notes",
         &[("v1", &["/data"]), ("v2", &["/data"])],
         "v1",
         200,
     )
+}
+
+/// [`notes_file`], as the driver reads it.
+fn notes() -> DriverFile {
+    read(&notes_file())
+}
+
+fn v(name: &str) -> Name {
+    Name::new(name).unwrap()
+}
+
+/// The name of the template that the file gives `version`.
+fn template_of(agent: &DriverFile, version: &str) -> String {
+    agent.usable(&v(version)).unwrap().name.clone()
+}
+
+/// What became of each version: made, or why not.
+fn verdicts(done: &[TemplateOutcome]) -> Vec<(String, Result<Made, String>)> {
+    done.iter()
+        .map(|t| {
+            (
+                t.version.as_str().to_owned(),
+                t.made.clone().map_err(|why| why.to_string()),
+            )
+        })
+        .collect()
 }
 
 fn open_calls(fake: &Fake) -> Vec<String> {
@@ -106,42 +130,44 @@ async fn the_templates_substrate_lacks_are_created_and_a_second_pass_creates_non
     let agent = notes();
     let first = r.driver.ensure_templates(&agent).await.unwrap();
     assert_eq!(
-        first.iter().map(|t| t.made).collect::<Vec<_>>(),
-        [Made::Created, Made::Created]
+        first.iter().map(|t| t.made.clone()).collect::<Vec<_>>(),
+        [Ok(Made::Created), Ok(Made::Created)]
     );
     assert_eq!(
         first.iter().map(|t| t.version.as_str()).collect::<Vec<_>>(),
         ["v1", "v2"]
     );
+    let mut made: Vec<_> = first.iter().map(|t| t.template.clone().unwrap()).collect();
+    made.sort();
     let mut names = r.fake.templates(TEAM);
     names.sort();
-    let mut made: Vec<_> = first.iter().map(|t| t.template.clone()).collect();
-    made.sort();
     assert_eq!(names, made);
-    let held = r.fake.template(TEAM, &first[0].template).unwrap();
-    assert_eq!(
-        held.containers[0].image,
-        agent.settings.versions[0].image.as_str()
-    );
+    // Substrate holds exactly what the file holds.
+    for t in &first {
+        let held = r.fake.template(TEAM, t.template.as_ref().unwrap()).unwrap();
+        let want = convert::template(&agent.usable(&t.version).unwrap().template).unwrap();
+        assert_eq!(convert::differs(&want, &held), None);
+        assert_eq!(held.containers, want.containers);
+    }
     assert_eq!(r.fake.count("CreateActorTemplate"), 2);
 
     // Idempotent: nothing is made again, whoever asks.
     let again = r.driver.ensure_templates(&agent).await.unwrap();
     assert_eq!(
-        again.iter().map(|t| t.made).collect::<Vec<_>>(),
-        [Made::Existed, Made::Existed]
+        again.iter().map(|t| t.made.clone()).collect::<Vec<_>>(),
+        [Ok(Made::Existed), Ok(Made::Existed)]
     );
     assert_eq!(r.fake.count("CreateActorTemplate"), 2);
     assert_eq!(again, {
         let mut expected = first.clone();
         for t in &mut expected {
-            t.made = Made::Existed;
+            t.made = Ok(Made::Existed);
         }
         expected
     });
 
-    // A version added to the settings is the only one made.
-    let three = config(
+    // A version added to the file is the only one made.
+    let three = file(
         "notes",
         &[("v1", &["/data"]), ("v2", &["/data"]), ("v3", &["/data"])],
         "v1",
@@ -149,29 +175,10 @@ async fn the_templates_substrate_lacks_are_created_and_a_second_pass_creates_non
     );
     let third = r.driver.ensure_templates(&three).await.unwrap();
     assert_eq!(
-        third.iter().map(|t| t.made).collect::<Vec<_>>(),
-        [Made::Existed, Made::Existed, Made::Created]
+        third.iter().map(|t| t.made.clone()).collect::<Vec<_>>(),
+        [Ok(Made::Existed), Ok(Made::Existed), Ok(Made::Created)]
     );
     assert_eq!(r.fake.count("CreateActorTemplate"), 3);
-}
-
-#[tokio::test]
-async fn a_template_with_the_name_but_another_image_is_refused() {
-    let r = rig().await;
-    let agent = notes();
-    let name = template::build(TEAM, &agent.agent, &agent.settings.versions[0])
-        .unwrap()
-        .name;
-    let mut impostor = template::build(TEAM, &agent.agent, &agent.settings.versions[1])
-        .unwrap()
-        .template;
-    impostor.metadata.as_mut().unwrap().name = name.clone();
-    r.control.create_template(&impostor).await.unwrap();
-    let error = r.driver.ensure_templates(&agent).await.unwrap_err();
-    assert!(
-        matches!(&error, Error::TemplateDiffers { template, what } if *template == name && what.contains("image")),
-        "{error:?}"
-    );
 }
 
 #[tokio::test]
@@ -190,21 +197,21 @@ async fn the_first_request_creates_the_actor_suspended_with_its_egress_policy() 
     let expected = actor_name(&agent.agent, &Subject::session(&c, "7f3a").unwrap()).unwrap();
     assert_eq!(opened.actor.name(), expected);
     assert_eq!(opened.actor.state(), ate::ActorState::Suspended);
-    let v1 = template::build(TEAM, &agent.agent, &agent.settings.versions[0]).unwrap();
+    let v1 = template_of(&agent, "v1");
     assert_eq!(
         opened.actor.template(),
-        v1.name,
-        "the version that new sessions get"
+        v1,
+        "the version that new sessions get, by the name the file gives"
     );
     assert!(
-        r.fake.template(TEAM, &v1.name).is_some(),
+        r.fake.template(TEAM, &v1).is_some(),
         "its template was made"
     );
     let held = r.fake.egress(TEAM, &expected).unwrap();
-    assert_eq!(held.rules, agent.egress_rules());
+    assert_eq!(held.rules, convert::egress_rules(&agent.egress));
     assert_eq!(held.rules.len(), 2);
     // Nothing else was made: not the other version's template, no other actor.
-    assert_eq!(r.fake.templates(TEAM), [v1.name]);
+    assert_eq!(r.fake.templates(TEAM), [v1]);
     assert_eq!(r.fake.actors(TEAM).len(), 1);
 }
 
@@ -276,8 +283,9 @@ async fn an_egress_policy_that_changed_or_was_lost_is_brought_back_when_the_sess
     let opened = r.driver.open_session(&agent, &subject).await.unwrap();
     let name = opened.actor.name().to_owned();
 
-    let mut changed = agent.clone();
+    let mut changed = notes_file();
     changed.egress.truncate(1);
+    let changed = read(&changed);
     let again = r.driver.open_session(&changed, &subject).await.unwrap();
     assert_eq!(
         (again.created, again.egress),
@@ -285,7 +293,7 @@ async fn an_egress_policy_that_changed_or_was_lost_is_brought_back_when_the_sess
     );
     assert_eq!(
         r.fake.egress(TEAM, &name).unwrap().rules,
-        changed.egress_rules()
+        convert::egress_rules(&changed.egress)
     );
 
     // A crash between the actor and its policy leaves an actor without one.
@@ -297,15 +305,15 @@ async fn an_egress_policy_that_changed_or_was_lost_is_brought_back_when_the_sess
     );
     assert_eq!(
         r.fake.egress(TEAM, &name).unwrap().rules,
-        agent.egress_rules()
+        convert::egress_rules(&agent.egress)
     );
 }
 
 #[tokio::test]
 async fn a_new_session_is_refused_at_the_agent_s_limit_without_a_call_that_creates() {
     let r = rig().await;
-    let agent = config("notes", &[("v1", &["/data"])], "v1", 2);
-    let other = config("todos", &[("v1", &["/data"])], "v1", 2);
+    let agent = file("notes", &[("v1", &["/data"])], "v1", 2);
+    let other = file("todos", &[("v1", &["/data"])], "v1", 2);
     let c = caller("support/nightly-triage");
     for session in ["a", "b"] {
         r.driver
@@ -348,8 +356,9 @@ async fn new_sessions_get_the_version_that_says_so_and_the_others_stay_on_theirs
         .open_session(&before, &Subject::session(&c, "old").unwrap())
         .await
         .unwrap();
-    let mut after = notes();
-    after.settings.new_sessions = Name::new("v2").unwrap();
+    let mut after = notes_file();
+    after.settings.new_sessions = v("v2");
+    let after = read(&after);
     let new = r
         .driver
         .open_session(&after, &Subject::session(&c, "new").unwrap())
@@ -360,16 +369,11 @@ async fn new_sessions_get_the_version_that_says_so_and_the_others_stay_on_theirs
         .open_session(&after, &Subject::session(&c, "old").unwrap())
         .await
         .unwrap();
-    let v = |i: usize| {
-        template::build(TEAM, &after.agent, &after.settings.versions[i])
-            .unwrap()
-            .name
-    };
-    assert_eq!(old.actor.template(), v(0));
-    assert_eq!(new.actor.template(), v(1));
+    assert_eq!(old.actor.template(), template_of(&after, "v1"));
+    assert_eq!(new.actor.template(), template_of(&after, "v2"));
     assert_eq!(
         again.actor.template(),
-        v(0),
+        template_of(&after, "v1"),
         "a running session stays on its version"
     );
 }
@@ -402,7 +406,7 @@ async fn a_session_is_suspended_synchronously_when_its_version_keeps_files() {
     let r = rig().await;
     let c = caller("support/nightly-triage");
     let keeps = notes();
-    let bare = config("bare", &[("v1", &[])], "v1", 10);
+    let bare = file("bare", &[("v1", &[])], "v1", 10);
     let keeping = r
         .driver
         .open_session(&keeps, &Subject::session(&c, "a").unwrap())
@@ -430,16 +434,34 @@ async fn a_session_is_suspended_synchronously_when_its_version_keeps_files() {
             ate::DurabilityMode::Asynchronous
         ]
     );
-    // A version that the settings no longer hold is suspended synchronously.
+    // A session whose template the file no longer names keeps its version
+    // unknown, is still served, and is suspended synchronously.
     r.control
         .resume_actor(TEAM, keeping.actor.name())
         .await
         .unwrap();
-    let mut gone = notes();
+    let mut gone = notes_file();
     gone.settings.versions.retain(|v| v.name.as_str() == "v2");
-    gone.settings.new_sessions = Name::new("v2").unwrap();
+    gone.templates.retain(|t| t.version.as_str() == "v2");
+    gone.settings.new_sessions = v("v2");
+    let gone = read(&gone);
+    let session = r
+        .control
+        .get_actor(TEAM, keeping.actor.name())
+        .await
+        .unwrap();
+    assert_eq!(version_of(&gone, &session), None);
     r.driver.suspend(&gone, keeping.actor.name()).await.unwrap();
     assert_eq!(r.fake.suspend_modes()[2], ate::DurabilityMode::Synchronous);
+    // And reverted after a crash.
+    r.control
+        .resume_actor(TEAM, keeping.actor.name())
+        .await
+        .unwrap();
+    r.fake
+        .set_state(TEAM, keeping.actor.name(), ate::ActorState::Crashed);
+    let reverted = r.driver.revert(&gone, keeping.actor.name()).await.unwrap();
+    assert_eq!(reverted.state(), ate::ActorState::Suspended);
 }
 
 #[tokio::test]
@@ -447,7 +469,7 @@ async fn the_driver_touches_only_the_sessions_of_the_agent_it_is_told() {
     let r = rig().await;
     let c = caller("support/nightly-triage");
     let notes = notes();
-    let todos = config("todos", &[("v1", &["/data"])], "v1", 10);
+    let todos = file("todos", &[("v1", &["/data"])], "v1", 10);
     let theirs = r
         .driver
         .open_session(&todos, &Subject::session(&c, "a").unwrap())
@@ -516,10 +538,8 @@ async fn a_session_moves_to_another_version_only_while_it_is_suspended() {
         .await
         .unwrap();
     let name = opened.actor.name().to_owned();
-    let v2 = Name::new("v2").unwrap();
-    let v2_template = template::build(TEAM, &agent.agent, &agent.settings.versions[1])
-        .unwrap()
-        .name;
+    let v2 = v("v2");
+    let v2_template = template_of(&agent, "v2");
 
     r.control.resume_actor(TEAM, &name).await.unwrap();
     r.fake.forget_calls();
@@ -557,7 +577,7 @@ async fn a_session_moves_to_another_version_only_while_it_is_suspended() {
 #[tokio::test]
 async fn a_session_does_not_move_to_a_version_that_keeps_other_files() {
     let r = rig().await;
-    let agent = config(
+    let agent = file(
         "notes",
         &[("v1", &["/data"]), ("v2", &["/other"]), ("v3", &[])],
         "v1",
@@ -590,7 +610,7 @@ async fn a_session_does_not_move_to_a_version_that_keeps_other_files() {
 #[tokio::test]
 async fn a_session_moves_between_versions_that_list_the_same_files_in_another_order() {
     let r = rig().await;
-    let agent = config(
+    let agent = file(
         "notes",
         &[("v1", &["/data", "/cache"]), ("v2", &["/cache", "/data"])],
         "v1",
@@ -610,16 +630,11 @@ async fn a_session_moves_between_versions_that_list_the_same_files_in_another_or
         .move_to(&agent, &name, &Name::new("v2").unwrap())
         .await
         .unwrap();
-    assert_eq!(
-        moved.template(),
-        template::build(TEAM, &agent.agent, &agent.settings.versions[1])
-            .unwrap()
-            .name
-    );
+    assert_eq!(moved.template(), template_of(&agent, "v2"));
 }
 
 #[tokio::test]
-async fn a_version_the_settings_do_not_hold_is_refused() {
+async fn a_version_the_file_does_not_hold_is_refused() {
     let r = rig().await;
     let agent = notes();
     let c = caller("support/nightly-triage");
@@ -700,7 +715,7 @@ async fn the_other_replica_finds_the_work_done_after_a_handover() {
 
     r.fake.forget_calls();
     let templates = standby.ensure_templates(&agent).await.unwrap();
-    assert!(templates.iter().all(|t| t.made == Made::Existed));
+    assert!(templates.iter().all(|t| t.made == Ok(Made::Existed)));
     let found = standby.open_session(&agent, &subject).await.unwrap();
     assert!(!found.created);
     assert_eq!(found.actor.name(), opened.actor.name());
@@ -741,4 +756,295 @@ async fn what_substrate_refuses_comes_back_as_its_own_error() {
         r.fake.actors(TEAM).is_empty(),
         "no actor without its template"
     );
+}
+
+// ---- versions the driver cannot use (design 19.1) ----
+
+/// `notes`'s text with `change` made to the JSON of its second template.
+fn with_second_template(f: &AgentFile, change: impl FnOnce(&mut serde_json::Value)) -> DriverFile {
+    let mut value = serde_json::to_value(f).unwrap();
+    change(&mut value["templates"][1]["template"]);
+    let text = value.to_string();
+    crate::config::read(&crate::testing::config_map(
+        "notes",
+        Some("notes"),
+        Some(&text),
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_version_that_cannot_be_used_costs_that_version_alone() {
+    let r = rig().await;
+    let c = caller("support/nightly-triage");
+    // A session on v2 while its template could still be read.
+    let mut on_v2 = notes_file();
+    on_v2.settings.new_sessions = v("v2");
+    let early = r
+        .driver
+        .open_session(&read(&on_v2), &Subject::session(&c, "early").unwrap())
+        .await
+        .unwrap();
+
+    // The next release's renderer writes v2's template with a field this
+    // driver does not know.
+    let agent = with_second_template(&on_v2, |t| t["futureSetting"] = serde_json::json!(true));
+    assert!(agent.usable(&v("v1")).is_some());
+    assert!(agent.usable(&v("v2")).is_none());
+    r.fake.forget_calls();
+    let done = r.driver.ensure_templates(&agent).await.unwrap();
+    let said = verdicts(&done);
+    assert_eq!(said[0], ("v1".to_owned(), Ok(Made::Created)));
+    let why = said[1].1.as_ref().unwrap_err();
+    assert!(
+        why.contains("templates[1]") && why.contains("futureSetting"),
+        "{why}"
+    );
+    // The report names v2's template, though it cannot be used.
+    assert_eq!(
+        done[1].template.as_deref(),
+        Some(on_v2.templates[1].name.as_str())
+    );
+    assert_eq!(
+        r.fake.count("CreateActorTemplate"),
+        1,
+        "v1's, and nothing for v2"
+    );
+    assert_eq!(
+        r.fake.count("GetActorTemplate"),
+        1,
+        "Substrate is not asked about v2"
+    );
+    assert!(r.fake.templates(TEAM).contains(&template_of(&agent, "v1")));
+
+    // No new session on v2, which is the one new sessions get: a clear error,
+    // and nothing made.
+    r.fake.forget_calls();
+    let error = r
+        .driver
+        .open_session(&agent, &Subject::session(&c, "late").unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::VersionUnusable { version, why: Unusable::InFile(_), .. } if version == "v2"),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("v2 cannot be used"), "{error}");
+    assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
+    // The session that exists goes on.
+    let found = r
+        .driver
+        .open_session(&agent, &Subject::session(&c, "early").unwrap())
+        .await
+        .unwrap();
+    assert!(!found.created);
+    assert_eq!(found.actor.name(), early.actor.name());
+    // And a session cannot move to it.
+    let error = r
+        .driver
+        .move_to(&agent, early.actor.name(), &v("v2"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::VersionUnusable { .. }), "{error:?}");
+
+    // With v1 the one new sessions get, new sessions open on v1.
+    let mut on_v1 = on_v2.clone();
+    on_v1.settings.new_sessions = v("v1");
+    let agent = with_second_template(&on_v1, |t| t["futureSetting"] = serde_json::json!(true));
+    let opened = r
+        .driver
+        .open_session(&agent, &Subject::session(&c, "late").unwrap())
+        .await
+        .unwrap();
+    assert!(opened.created);
+    assert_eq!(opened.actor.template(), template_of(&agent, "v1"));
+}
+
+#[tokio::test]
+async fn a_template_under_the_file_s_name_with_other_content_is_not_replaced() {
+    let r = rig().await;
+    let agent = notes();
+    let name = template_of(&agent, "v1");
+    // Substrate holds v2's content under v1's name.
+    let mut impostor = convert::template(&agent.usable(&v("v2")).unwrap().template).unwrap();
+    impostor.metadata.as_mut().unwrap().name = name.clone();
+    r.control.create_template(&impostor).await.unwrap();
+    r.fake.forget_calls();
+
+    let done = r.driver.ensure_templates(&agent).await.unwrap();
+    let said = verdicts(&done);
+    let why = said[0].1.as_ref().unwrap_err();
+    assert!(
+        matches!(&done[0].made, Err(Unusable::Differs { what }) if what.contains("image")),
+        "{why}"
+    );
+    assert!(why.contains("never replaced"), "{why}");
+    assert_eq!(said[1], ("v2".to_owned(), Ok(Made::Created)));
+    assert_eq!(r.fake.count("UpdateActorTemplate"), 0);
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0);
+    let held = r.fake.template(TEAM, &name).unwrap();
+    assert_eq!(
+        held.containers[0].image, impostor.containers[0].image,
+        "left as it was"
+    );
+
+    // v1 is the one new sessions get: no new session.
+    let c = caller("support/nightly-triage");
+    r.fake.forget_calls();
+    let error = r
+        .driver
+        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::VersionUnusable { version, why: Unusable::Differs { .. }, .. } if version == "v1"),
+        "{error:?}"
+    );
+    assert!(r.fake.actors(TEAM).is_empty());
+    assert_eq!(open_calls(&r.fake), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_template_for_another_atespace_is_not_created() {
+    let r = rig().await;
+    let mut f = notes_file();
+    f.templates[1].template.metadata.atespace = "support".into();
+    renamed(&f.agent, &mut f.templates[1]);
+    let agent = read(&f);
+    assert!(agent.usable(&v("v2")).is_some(), "the file's read takes it");
+    r.fake.forget_calls();
+    let done = r.driver.ensure_templates(&agent).await.unwrap();
+    assert_eq!(done[0].made, Ok(Made::Created));
+    assert_eq!(
+        done[1].made,
+        Err(Unusable::OtherAtespace {
+            atespace: "support".into()
+        })
+    );
+    assert!(r.fake.templates("support").is_empty());
+    assert_eq!(r.fake.count("CreateActorTemplate"), 1);
+    assert_eq!(
+        r.fake.count("GetActorTemplate"),
+        1,
+        "Substrate is not asked about the other atespace"
+    );
+
+    let mut f2 = f.clone();
+    f2.settings.new_sessions = v("v2");
+    let c = caller("support/nightly-triage");
+    let error = r
+        .driver
+        .open_session(&read(&f2), &Subject::session(&c, "a").unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::VersionUnusable {
+                why: Unusable::OtherAtespace { .. },
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("support"), "{error}");
+}
+
+#[tokio::test]
+async fn what_a_version_keeps_comes_from_its_template_when_the_file_swapped_versions() {
+    let r = rig().await;
+    // The settings say v1 keeps nothing and v2 keeps /data, and the entries
+    // carry each other's templates. A template's name has no version in it,
+    // so the file's read takes them.
+    let mut f = agent_file("notes", &[("v1", &[]), ("v2", &["/data"])], "v1", 10);
+    let (a, b) = (
+        f.templates[0].version.clone(),
+        f.templates[1].version.clone(),
+    );
+    f.templates[0].version = b;
+    f.templates[1].version = a;
+    let agent = read(&f);
+    let v1 = agent.usable(&v("v1")).unwrap();
+    assert_eq!(v1.template.durable_paths(), ["/data"]);
+
+    let c = caller("support/nightly-triage");
+    let opened = r
+        .driver
+        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        opened.actor.template(),
+        v1.name,
+        "what the file's v1 entry holds"
+    );
+    assert_eq!(
+        version_of(&agent, &opened.actor).map(|t| t.version.as_str()),
+        Some("v1")
+    );
+    // The template keeps /data, so the suspend is synchronous, whatever the
+    // settings say of v1.
+    r.control
+        .resume_actor(TEAM, opened.actor.name())
+        .await
+        .unwrap();
+    r.driver.suspend(&agent, opened.actor.name()).await.unwrap();
+    assert_eq!(r.fake.suspend_modes(), [ate::DurabilityMode::Synchronous]);
+    // And a move compares the templates themselves: v2's keeps nothing.
+    let error = r
+        .driver
+        .move_to(&agent, opened.actor.name(), &v("v2"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::OtherFiles { .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_retiring_agent_opens_no_new_session_and_gets_no_template() {
+    let r = rig().await;
+    let c = caller("support/nightly-triage");
+    let open = notes();
+    let before = r
+        .driver
+        .open_session(&open, &Subject::session(&c, "a").unwrap())
+        .await
+        .unwrap();
+    let mut f = notes_file();
+    f.retire = true;
+    let retiring = read(&f);
+    assert!(retiring.retire);
+    r.fake.forget_calls();
+    let error = r
+        .driver
+        .open_session(&retiring, &Subject::session(&c, "b").unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Retiring { .. }), "{error:?}");
+    assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
+    assert_eq!(r.driver.ensure_templates(&retiring).await.unwrap(), vec![]);
+    assert!(open_calls(&r.fake).is_empty());
+    // A session that exists is still found, and still suspended.
+    let found = r
+        .driver
+        .open_session(&retiring, &Subject::session(&c, "a").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(found.actor.name(), before.actor.name());
+    r.control
+        .resume_actor(TEAM, found.actor.name())
+        .await
+        .unwrap();
+    r.driver
+        .suspend(&retiring, found.actor.name())
+        .await
+        .unwrap();
+}
+
+#[test]
+fn a_template_keeps_files_unless_it_has_only_the_empty_directory() {
+    let agent = v("notes");
+    let none = rendered(TEAM, &agent, &crate::testing::version("v1", &[]));
+    let some = rendered(TEAM, &agent, &crate::testing::version("v1", &["/data"]));
+    assert!(!keeps_files(&none.template));
+    assert!(keeps_files(&some.template));
 }
