@@ -38,6 +38,7 @@ expect:
   - { change: generated platform/lab/system/tenir-workers/trial-access.yaml removed, outcome: allowed }
   - { change: generated platform/lab/system/tenir-workers/workerpool.yaml removed, outcome: allowed }
   - { change: generated platform/lab/system/tenir/engine.yaml changed, outcome: allowed }
+  - { change: generated platform/lab/system/tenir/keeper-ingress.yaml changed, outcome: allowed }
   - { change: generated platform/lab/system/tenir/keeper.yaml changed, outcome: allowed }
   - { change: generated platform/lab/system/tenir/namespace.yaml changed, outcome: allowed }
   - { change: generated platform/lab/system/tenir/rbac.yaml changed, outcome: allowed }

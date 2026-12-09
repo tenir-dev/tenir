@@ -249,7 +249,7 @@ fn failed(e: &RunsError) -> axum::response::Response {
         RunsError::Busy { .. } => StatusCode::CONFLICT,
         RunsError::Cluster(_) => StatusCode::BAD_GATEWAY,
     };
-    (status, axum::Json(json!({ "error": e.to_string() }))).into_response()
+    (status, published(json!({ "error": e.to_string() }))).into_response()
 }
 
 /// Who asked for a run, as a caller that the keeper knows says it: the
@@ -310,6 +310,11 @@ async fn start_run(
     }
 }
 
+/// Filter the published fields, not serialized JSON or the data used by the tick.
+fn published(value: serde_json::Value) -> axum::Json<serde_json::Value> {
+    axum::Json(crate::matters::filtered(value))
+}
+
 async fn list_runs(
     State((runs, _, _)): State<(Arc<dyn Runs>, Callers, Shared)>,
     Path((team, name)): Path<(String, String)>,
@@ -319,7 +324,7 @@ async fn list_runs(
         Err(why) => return not_a_workload(&why),
     };
     match runs.list(&workload).await {
-        Ok(list) => axum::Json(list).into_response(),
+        Ok(list) => published(json!(list)).into_response(),
         Err(e) => failed(&e),
     }
 }
@@ -369,7 +374,7 @@ async fn workload(
             Err(e) => body["runsError"] = json!(e.to_string()),
         }
     }
-    axum::Json(body).into_response()
+    published(body).into_response()
 }
 
 /// Serves the endpoints on `address` until `stop` resolves, with the runs'
@@ -456,10 +461,7 @@ async fn run_log(
             .into_response();
     };
     match runs.log(&workload, &run).await {
-        Ok(Some(log)) => axum::Json(crate::matters::filtered(
-            serde_json::to_value(log).unwrap_or(serde_json::Value::Null),
-        ))
-        .into_response(),
+        Ok(Some(log)) => published(json!(log)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             axum::Json(json!({
@@ -553,15 +555,11 @@ pub async fn serve_router(
 /// The keeper's report, through the secret filter: this endpoint asks for no
 /// sign-in, and a tick's error can quote what a command or a server answered.
 async fn status(State(shared): State<Shared>) -> impl IntoResponse {
-    let text = serde_json::to_string(&shared.report().await).unwrap_or_else(|_| "{}".into());
-    (
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        tenir_secrets::filter(&text).text,
-    )
+    published(json!(shared.report().await))
 }
 
 async fn workloads(State(shared): State<Shared>) -> impl IntoResponse {
-    axum::Json(shared.report().await.workloads)
+    published(json!(shared.report().await.workloads))
 }
 
 async fn platform(State(shared): State<Shared>) -> impl IntoResponse {
@@ -572,15 +570,15 @@ async fn platform(State(shared): State<Shared>) -> impl IntoResponse {
 }
 
 async fn decisions(State(shared): State<Shared>) -> impl IntoResponse {
-    axum::Json(shared.report().await.decisions)
+    published(json!(shared.report().await.decisions))
 }
 
 async fn changelog(State(shared): State<Shared>) -> impl IntoResponse {
-    axum::Json(shared.report().await.changelog)
+    published(json!(shared.report().await.changelog))
 }
 
 async fn changes(State(shared): State<Shared>) -> impl IntoResponse {
-    axum::Json(shared.report().await.changes)
+    published(json!(shared.report().await.changes))
 }
 
 async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {

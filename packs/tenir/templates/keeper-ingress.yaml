@@ -1,0 +1,32 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tenir-keeper
+  namespace: {{ params.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: tenir
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: tenir-keeper }
+  policyTypes: [Ingress]
+  ingress:
+{%- if slack or console %}
+    - from:
+{%- if slack %}
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: tenir-slack }
+{%- endif %}
+{%- if console %}
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: tenir-console }
+{%- endif %}
+      ports: [{ protocol: TCP, port: 8080 }]
+{%- endif %}
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: tenir-agent }
+        - podSelector:
+            matchExpressions: [{ key: tenir.dev/engine-job, operator: Exists }]
+      ports: [{ protocol: TCP, port: 8081 }]

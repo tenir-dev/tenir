@@ -42,6 +42,7 @@ expect:
   - { change: generated platform/lab/system/tenir/agent.yaml added, outcome: allowed }
   - { change: generated platform/lab/system/tenir/console.yaml added, outcome: allowed }
   - { change: generated platform/lab/system/tenir/engine.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/tenir/keeper-ingress.yaml added, outcome: allowed }
   - { change: generated platform/lab/system/tenir/keeper.yaml added, outcome: allowed }
   - { change: generated platform/lab/system/tenir/namespace.yaml added, outcome: allowed }
   - { change: generated platform/lab/system/tenir/rbac.yaml added, outcome: allowed }
