@@ -90,11 +90,20 @@ type Asked = (String, Vec<String>);
 struct Checks {
     roll: Arc<Mutex<Roll>>,
     asked: Arc<Mutex<Vec<Asked>>>,
+    /// Whether the router lists exactly what the record renders, as the
+    /// pack's check `router-identities` finds it. It does, unless a test
+    /// says otherwise.
+    router: Arc<Mutex<Option<CheckResult>>>,
 }
 
 impl Checks {
     fn set(&self, roll: Roll) {
         *self.roll.lock().unwrap() = roll;
+    }
+
+    /// The router's list is not what the record renders: `None` for it is.
+    fn set_router(&self, found: Option<CheckResult>) {
+        *self.router.lock().unwrap() = found;
     }
 
     /// The checks the step `step` was last asked with.
@@ -123,6 +132,18 @@ impl Checker for Checks {
             at: now(),
             evidence: "ready".into(),
         }];
+        if names.iter().any(|n| n == "router-identities") {
+            let found = *self.router.lock().unwrap();
+            out.push(CheckRecord {
+                name: "router-identities".into(),
+                result: found.unwrap_or(CheckResult::Passed),
+                at: now(),
+                evidence: match found {
+                    None => "the router lists the rendered identities".into(),
+                    Some(_) => "--ingress-allowed-spiffe-ids has spiffe://cluster.local/ns/tenir-door/sa/door more than rendered".into(),
+                },
+            });
+        }
         if names.iter().any(|n| n == "workers-rolled") {
             let (result, evidence) = match *self.roll.lock().unwrap() {
                 Roll::Done => (
@@ -1923,4 +1944,151 @@ async fn a_closed_decline_of_a_pool_change_says_the_schedules_stay_paused() {
         "{said}"
     );
     assert!(head(&keeper).await.platforms[&lab()].paused());
+}
+
+/// Ticks while nothing opens, and gives what the tick said each time.
+async fn waits(keeper: &Keeps, ticks: usize) -> Vec<Status> {
+    let mut said = Vec::new();
+    for _ in 0..ticks {
+        let status = keeper.tick().await;
+        assert!(!matches!(&status, Status::Opened { .. }), "{status:?}");
+        said.push(status);
+    }
+    said
+}
+
+/// The last agent retires: Agent Substrate's settings change merges, which
+/// takes the door off the router's list in the record, but the installer's
+/// Job has not changed the router on the cluster, or failed to. The door's
+/// removal does not open while the router still lists it; once it does not,
+/// it opens.
+#[tokio::test]
+async fn the_door_s_removal_waits_until_the_router_no_longer_lists_it() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &record(tasks, false, built_for_all),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change agent-substrate's settings on lab"
+    );
+    checks.set_router(Some(CheckResult::Failed));
+    let said = waits(&keeper, 6).await;
+    let why: Vec<&String> = said
+        .iter()
+        .filter_map(|s| match s {
+            Status::Applying { why, .. } => Some(why),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !why.is_empty(),
+        "the status says what it waits for: {said:?}"
+    );
+    for why in &why {
+        assert!(
+            why.contains(
+                "the door's removal waits until agent-substrate's router no longer lists the door"
+            ) && why.contains("tenir-door/sa/door more than rendered"),
+            "{why}"
+        );
+    }
+    assert!(
+        head(&keeper).await.platforms[&lab()]
+            .component("door")
+            .is_some(),
+        "the door stays while the router lists it"
+    );
+    assert!(
+        !open(&keeper)
+            .await
+            .iter()
+            .any(|c| c.title.starts_with("Remove door")),
+        "{:#?}",
+        open(&keeper).await
+    );
+    // The router is as rendered now, or the check cannot say: unknown holds too.
+    checks.set_router(Some(CheckResult::Unknown));
+    waits(&keeper, 2).await;
+    checks.set_router(None);
+    let removal = next_opened(&keeper).await;
+    assert!(removal.starts_with("Remove door"), "{removal}");
+    // The check that held it is Agent Substrate's `router-identities`.
+    assert!(
+        checks
+            .asked_of("installer-access")
+            .iter()
+            .any(|c| c == "router-identities"),
+        "{:?}",
+        checks.asked_of("installer-access")
+    );
+}
+
+/// The first agent: Agent Substrate's settings change lists the door, and
+/// the door's install waits until the router does.
+#[tokio::test]
+async fn the_door_s_install_waits_until_the_router_lists_it() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &record(all, false, built_for_tasks),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    through_the_pool(&keeper).await;
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change agent-substrate's settings on lab"
+    );
+    checks.set_router(Some(CheckResult::Failed));
+    let said = waits(&keeper, 6).await;
+    assert!(
+        said.iter().any(|s| matches!(s, Status::Applying { why, .. }
+            if why.contains("the door's install waits until agent-substrate's router lists the door"))),
+        "{said:?}"
+    );
+    assert!(
+        head(&keeper).await.platforms[&lab()]
+            .component("door")
+            .is_none()
+    );
+    checks.set_router(None);
+    assert!(next_opened(&keeper).await.starts_with("Install door "));
+}
+
+/// A platform with tasks alone has no door, so its ticks never ask the
+/// router.
+#[tokio::test]
+async fn a_platform_with_tasks_alone_never_asks_the_router() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.set_router(Some(CheckResult::Failed));
+    let keeper = keeper_with(
+        &dir,
+        &record(tasks, false, built_for_tasks),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    for _ in 0..4 {
+        let status = keeper.tick().await;
+        assert!(!matches!(&status, Status::Applying { .. }), "{status:?}");
+    }
+    assert!(
+        checks
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, c)| !c.iter().any(|c| c == "router-identities")),
+        "{:?}",
+        checks.asked.lock().unwrap()
+    );
 }

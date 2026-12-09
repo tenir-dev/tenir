@@ -3133,7 +3133,68 @@ where
                 }
             }
         }
+        if let Some(waiting) = self.router_holds(platform, planned).await? {
+            return Ok(waiting);
+        }
         self.open_first(record, platform, planned, None).await
+    }
+
+    /// Whether the change of the door waits on Agent Substrate's router
+    /// (design 19.7): the door's removal does not open while the router
+    /// still lists the door, and its install not before the router lists it.
+    /// Agent Substrate's settings change counts as done when it merges, and
+    /// Tenir does not wait for the installer's Job, so the router on the
+    /// cluster can still hold what the record no longer asks, for good if
+    /// the Job fails. The pack's check `router-identities` says whether the
+    /// router lists exactly the identities the record renders; a platform
+    /// that asks nothing of it (no agent) never waits.
+    async fn router_holds(
+        &self,
+        platform: &Platform,
+        planned: &Planned,
+    ) -> Result<Option<Status>, Error> {
+        if planned.component.pack.as_str() != "door" || planned.phase == Phase::Upgrade {
+            return Ok(None);
+        }
+        let Some(substrate) = platform
+            .components
+            .iter()
+            .find(|c| c.pack.as_str() == "agent-substrate" && c.change.is_none())
+        else {
+            return Ok(None);
+        };
+        let Some(pack) = self.packs.get(substrate.pack.as_str()) else {
+            return Ok(None);
+        };
+        let Some(mut step) = pack.steps.install.first().cloned() else {
+            return Ok(None);
+        };
+        step.checks = vec![Name::new("router-identities").expect("a check id is a name")];
+        let found = self
+            .checker
+            .check(&self.cluster, substrate, pack, &step)
+            .await;
+        let open: Vec<String> = found
+            .iter()
+            .filter(|c| c.result != CheckResult::Passed)
+            .map(|c| c.evidence.clone())
+            .collect();
+        if open.is_empty() {
+            return Ok(None);
+        }
+        let (what, until) = if planned.phase == Phase::Remove {
+            ("removal", "no longer lists the door")
+        } else {
+            ("install", "lists the door")
+        };
+        Ok(Some(Status::Applying {
+            revision: self.host.head().await?.0,
+            why: format!(
+                "the door's {what} waits until {}'s router {until}: {}",
+                substrate.name,
+                open.join("; ")
+            ),
+        }))
     }
 
     /// Opens the first step of `planned`, on `platform`. With `closes`, the
@@ -3290,6 +3351,10 @@ where
                 Found::Nothing
             )
         {
+            return Ok(None);
+        }
+        // The end goes alone while the door waits on the router.
+        if self.router_holds(platform, &planned).await?.is_some() {
             return Ok(None);
         }
         self.open_first(record, platform, &planned, Some(done.clone()))
