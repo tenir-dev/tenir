@@ -56,7 +56,7 @@ impl std::fmt::Display for ImageMissing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Tenir's image {} is not in your registry yet, so the gate's workflow run {} could not pull it and posted no tenir/verify. Run tenir onboard again: it copies the image first, then tries the gate again",
+            "Tenir's image {} is not there yet, so the gate's workflow run {} could not pull it and posted no tenir/verify. Copy it there, such as with tenir copy-images, then run tenir onboard again: it checks the image first, then tries the gate again",
             self.image, self.run
         )
     }
@@ -156,15 +156,9 @@ pub struct Inputs<'a> {
     pub verify: &'a App,
     /// The repository the gate's workflow pulls Tenir's image from.
     pub image_repository: &'a str,
-    /// The Docker configuration with the registry's read-only credentials
-    /// alone, which goes to the record's secret `TENIR_REGISTRY_AUTH`, for
-    /// the workflow to pull Tenir's own image; `None` when the person gave
-    /// no read file.
-    pub registry_read: Option<std::path::PathBuf>,
-    /// The person's registry, and what it is read with, asked whether it
-    /// holds Tenir's image when the gate's workflow could not pull it.
+    /// The registry Tenir pushes wrapped images to, which the gate reads
+    /// the declared images from.
     pub registry: &'a str,
-    pub registry_credentials: tenir_oci::registry::CredentialSource,
     pub say: &'a dyn Fn(&str),
 }
 
@@ -223,9 +217,12 @@ pub async fn make(
             .await?;
     }
 
-    // The registry's pull credentials, which the workflow signs in with
-    // before tenir verify reads the images it checks.
-    registry_secret(github, inputs, allowed).await?;
+    // The workflow signs in with the record's secret TENIR_REGISTRY_AUTH
+    // before it pulls Tenir's image and reads the images it checks, when a
+    // registry asks for a sign-in: the person sets it, with read rights.
+    if let Some(why) = sign_in_waits(github, inputs, allowed).await? {
+        return Err(SignInMissing(why).into());
+    }
 
     // Step 6: a read-only token that cannot approve.
     github
@@ -269,42 +266,82 @@ pub async fn make(
     ))
 }
 
-/// The record's secret `TENIR_REGISTRY_AUTH`, from the file of the
-/// registry's read-only credentials: the environment's where the plan has
-/// environments, else the repository's, sealed by `gh` from the file.
-async fn registry_secret(
+/// The gate's workflow cannot read a registry that asks for a sign-in
+/// until the person sets the record's secret `TENIR_REGISTRY_AUTH`.
+#[derive(Debug)]
+pub struct SignInMissing(pub String);
+
+impl std::fmt::Display for SignInMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SignInMissing {}
+
+/// Whether `image` asks this machine for a sign-in, read as anyone.
+async fn asks_sign_in(repository: &str, image: Option<String>) -> bool {
+    let probe = tenir_oci::registry::Probe {
+        repository: repository.to_owned(),
+        image,
+        push: false,
+        credentials: tenir_oci::registry::CredentialSource::None,
+    };
+    matches!(
+        tenir_oci::registry::probe(&probe)
+            .await
+            .map(|r| r.anonymous_pull),
+        Ok(tenir_oci::registry::Access::Denied { .. })
+    )
+}
+
+/// Why the gate waits for the record's secret `TENIR_REGISTRY_AUTH`: Tenir's
+/// image for the gate, or the registry of wrapped images, asks for a
+/// sign-in, and the secret is not set, on the environment where the
+/// owner's plan has environments, else on the repository. Tenir reads no
+/// credential file: the person sets it with `gh`, from a Docker
+/// configuration with read rights alone. `None` when it is set or not
+/// needed.
+async fn sign_in_waits(
     github: &GitHub,
     inputs: &Inputs<'_>,
     environments: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     let repository = &inputs.record.repository;
     let name = super::credentials::RECORD_SECRET;
-    let Some(from) = &inputs.registry_read else {
-        return Ok(());
-    };
-    let (change, at) = if environments {
+    let image = format!("{}:{}", inputs.image_repository, env!("CARGO_PKG_VERSION"));
+    let image_home = inputs
+        .image_repository
+        .rsplit_once('/')
+        .map_or(inputs.image_repository, |(home, _)| home);
+    let mut asking = Vec::new();
+    if asks_sign_in(image_home, Some(image.clone())).await {
+        asking.push(format!("Tenir's image {image}"));
+    }
+    if asks_sign_in(inputs.registry, None).await {
+        asking.push(format!("the registry {}", inputs.registry));
+    }
+    if asking.is_empty() {
+        return Ok(None);
+    }
+    let (at, flag) = if environments {
         (
-            Change::EnvironmentSecret {
-                repository: repository.clone(),
-                environment: ENVIRONMENT.to_owned(),
-                name: name.to_owned(),
-                from: from.clone(),
-            },
             format!("/repos/{repository}/environments/{ENVIRONMENT}/secrets/{name}"),
+            format!(" --env {ENVIRONMENT}"),
         )
     } else {
         (
-            Change::RepositorySecret {
-                repository: repository.clone(),
-                name: name.to_owned(),
-                from: from.clone(),
-            },
             format!("/repos/{repository}/actions/secrets/{name}"),
+            String::new(),
         )
     };
-    exec::must(&change, Duration::from_secs(60)).await?;
-    github.expect(Method::GET, &at, None, &[200]).await?;
-    Ok(())
+    if github.get(&at).await.is_ok_and(|r| r.status == 200) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{} asks for a sign-in, and the gate's workflow on GitHub's runners signs in with the record's secret {name}, which is not set. Set it from a Docker configuration whose auths hold read-only credentials for it, then run tenir onboard again:\ngh secret set {name} --repo {repository}{flag} < <your read-only Docker configuration>",
+        asking.join(" and ")
+    )))
 }
 
 /// Step 3: the environment, for the default branch alone, with the key.
@@ -459,7 +496,7 @@ async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
                     return Err(ImageMissing { image, run: url }.into());
                 }
                 anyhow::bail!(
-                    "the gate's workflow run {url} could not pull Tenir's image {image}, so it posted no tenir/verify on pull request {number}: its log says why. When the image is in a private registry, the gate pulls it with the read-only credentials of --registry-read-auth"
+                    "the gate's workflow run {url} could not pull Tenir's image {image}, so it posted no tenir/verify on pull request {number}: its log says why. When the image is in a registry that asks for a sign-in, the gate pulls it with the record's secret TENIR_REGISTRY_AUTH, which you set"
                 );
             }
             anyhow::bail!(
@@ -577,28 +614,25 @@ async fn image_not_pulled(github: &GitHub, repository: &str, run: &Value) -> boo
             })
 }
 
-/// Whether the person's registry says it lacks `image`, read with the
-/// credentials the images are copied with; not for an image elsewhere.
+/// Whether the registry of Tenir's image for the gate says it lacks
+/// `image`, read as anyone.
 async fn image_missing(inputs: &Inputs<'_>, image: &str) -> bool {
-    let registry = inputs.registry.trim_end_matches('/');
-    if !image.starts_with(&format!("{registry}/")) {
-        return false;
-    }
+    let home = inputs
+        .image_repository
+        .rsplit_once('/')
+        .map_or(inputs.image_repository, |(home, _)| home);
     let probe = tenir_oci::registry::Probe {
-        repository: registry.to_owned(),
+        repository: home.to_owned(),
         image: Some(image.to_owned()),
         push: false,
-        credentials: inputs.registry_credentials.clone(),
+        credentials: tenir_oci::registry::CredentialSource::None,
     };
-    match tenir_oci::registry::probe(&probe).await {
-        Ok(report) => {
-            matches!(
-                report.pull.as_ref().unwrap_or(&report.anonymous_pull),
-                tenir_oci::registry::Access::Missing
-            )
-        }
-        Err(_) => false,
-    }
+    matches!(
+        tenir_oci::registry::probe(&probe)
+            .await
+            .map(|r| r.anonymous_pull),
+        Ok(tenir_oci::registry::Access::Missing)
+    )
 }
 
 /// The test pull request, closed.

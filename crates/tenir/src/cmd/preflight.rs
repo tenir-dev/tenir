@@ -4,8 +4,11 @@
 //! `tenir preflight`: what the cluster offers, against what every pack needs,
 //! and against the room the whole platform needs, the worker pool that the
 //! charter's allocations make room for included. It reads the cluster
-//! through a client that can only read, and the registry with a pull, or a
-//! push of a probe image when asked. Of the store for snapshots it checks
+//! through a client that can only read. Of the registry it checks what it
+//! can judge without a credential of its own: that one is named for wrapped
+//! images, that each Secret the charter names for it is in Tenir's
+//! namespace, from its metadata alone, and what a pull as anyone answers,
+//! which never decides. Of the store for snapshots it checks
 //! what it can judge without knowing the store: that the settings say where
 //! snapshots go, and that the Secret its plugin reads is in Agent
 //! Substrate's namespace, from its metadata alone. The first snapshot that
@@ -20,7 +23,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tenir_cluster::collect::{Collection, Installed};
 use tenir_cluster::{Ask, Collector, Reader};
-use tenir_oci::registry::{CredentialSource, Probe, ProbeReport};
+use tenir_oci::registry::{Access, CredentialSource, Probe, ProbeReport};
 use tenir_packs::requirements::{
     Capacity, HeldBack, NamedObject, Node, RegistryAccess, ServerVersion, SnapshotStorageSeen,
     StorageClass,
@@ -39,19 +42,24 @@ pub struct Preflight {
     /// The context in the kubeconfig. Without it, its current context.
     #[arg(long)]
     pub context: Option<String>,
-    /// The charter's registry path to probe, such as ghcr.io/acme/agents.
-    #[arg(long)]
+    /// The registry path Tenir pushes wrapped images to, as the charter's
+    /// registry.wraps names it, such as registry.example.com/acme/agents.
+    /// Preflight asks it for a pull as anyone, which never decides.
+    #[arg(long, value_name = "PATH")]
     pub registry: Option<String>,
-    /// Also push a small probe image to the registry path.
-    #[arg(long, requires = "registry")]
-    pub push: bool,
-    /// The file of credentials the registry is read, and with --push
-    /// pushed, with: a Docker configuration whose "auths" hold them, or a
-    /// token file, one line <user>:<token>. Read as a file alone: an entry
-    /// left to a credential helper is refused. Without it, the probe reads
-    /// as anyone.
-    #[arg(long, value_name = "FILE", requires = "registry")]
-    pub registry_auth: Option<PathBuf>,
+    /// The Secret in Tenir's namespace that the wrap Jobs push with, as the
+    /// charter's registry.pushSecret names it. Preflight checks that it is
+    /// there and never reads it. Default: tenir-registry-push.
+    #[arg(long, value_name = "NAME", requires = "registry")]
+    pub push_secret: Option<String>,
+    /// The Secret the keeper reads the registry with, as registry.readSecret
+    /// names it, checked in the same way.
+    #[arg(long, value_name = "NAME", requires = "registry")]
+    pub read_secret: Option<String>,
+    /// The pull secret that Tenir's service accounts name, as
+    /// registry.pullSecret names it, checked in the same way.
+    #[arg(long, value_name = "NAME", requires = "registry")]
+    pub pull_secret: Option<String>,
     /// Agent Substrate's storage settings, its object-store plugin's
     /// environment and the Secret it reads, as the charter's
     /// snapshotStorage names them. Preflight checks that
@@ -71,8 +79,8 @@ pub struct Preflight {
     pub database_storage_class: Option<String>,
     /// The charter to judge with, such as charter/lab.yaml. Preflight counts
     /// the worker pool that its allocations make room for, in the room the
-    /// platform needs, and judges its databaseVolume and its
-    /// snapshotStorage, in either form. Without it, the pool is counted at
+    /// platform needs, and judges its databaseVolume, its registry and its
+    /// snapshotStorage, each in either form. Without it, the pool is counted at
     /// its least, one worker for AX's canary.
     #[arg(
         long,
@@ -83,6 +91,7 @@ pub struct Preflight {
             "snapshot_setting",
             "snapshot_plugin_env",
             "snapshot_secret",
+            "registry",
         ]
     )]
     pub charter: Option<PathBuf>,
@@ -94,14 +103,14 @@ pub struct Preflight {
     pub json: bool,
 }
 
-/// What preflight read: the cluster's facts, the registry's answers, and
-/// what is given for snapshots.
+/// What preflight read: the cluster's facts, the registry and its Secrets,
+/// and what is given for snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Observed {
     pub collection: Collection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry: Option<ProbeReport>,
+    pub registry: Option<RegistrySeen>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_storage: Option<StorageSeen>,
 }
@@ -118,8 +127,77 @@ pub struct StorageSeen {
     pub secret: Option<SecretSeen>,
 }
 
-/// A Secret named for the object-store plugin, and whether it is there, as
-/// its metadata says; never what it holds.
+/// The registry named for wrapped images: what a pull as anyone answered,
+/// and the Secrets the charter names for it, each with whether it is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrySeen {
+    /// The registry path, the charter's `registry.wraps`.
+    pub wraps: String,
+    /// The charter's `registry.mirror`, which preflight passes on to the
+    /// charter and does not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
+    /// The Secrets as the charter's `registry` names them, by their roles;
+    /// none for the older `mustReuse.registry`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_secret: Option<String>,
+    /// What the pull as anyone answered, when it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeReport>,
+    /// Why the pull as anyone got no answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<SecretSeen>,
+}
+
+/// What preflight asks of the registry: where wrapped images go, and the
+/// Secrets the charter names for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RegistryAsk {
+    pub wraps: String,
+    /// The charter's `registry`, when it names its Secrets.
+    pub named: Option<tenir_record::charter::Registry>,
+}
+
+impl RegistryAsk {
+    /// What the charter's registry asks: the Secrets of its `registry`, and
+    /// none for the older `mustReuse.registry`, whose Secrets were
+    /// onboarding's own.
+    pub fn of(registry: tenir_record::charter::RegistryUse<'_>) -> Self {
+        use tenir_record::charter::RegistryUse;
+        Self {
+            wraps: registry.wraps().to_string(),
+            named: match registry {
+                RegistryUse::Named(named) => Some(named.clone()),
+                RegistryUse::Older(_) => None,
+            },
+        }
+    }
+
+    /// The Secrets to look for, each once: those the charter's `registry`
+    /// names, or for the older `mustReuse.registry` the one the wrap Jobs
+    /// push with, which onboarding wrote then.
+    fn secrets(&self) -> Vec<String> {
+        use tenir_record::charter::RegistryUse;
+        match &self.named {
+            Some(named) => RegistryUse::Named(named)
+                .named_secrets()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            None => vec![RegistryUse::OLDER_PUSH_SECRET.to_owned()],
+        }
+    }
+}
+
+/// A Secret named for the object-store plugin or the registry, and whether
+/// it is there, as its metadata says; never what it holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretSeen {
@@ -193,6 +271,20 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
             .storage()?
             .map(SnapshotStorage::Settings),
     };
+    // The registry named for wrapped images: the charter's, in either
+    // form, or the flags'.
+    let registry = match &charter {
+        Some(charter) => charter.registry().map(RegistryAsk::of),
+        None => super::registry_secrets::registry(
+            args.registry.as_deref(),
+            None,
+            args.push_secret.as_deref(),
+            args.read_secret.as_deref(),
+            args.pull_secret.as_deref(),
+        )?
+        .as_ref()
+        .map(|registry| RegistryAsk::of(tenir_record::charter::RegistryUse::Named(registry))),
+    };
     let judging = Judging {
         volume: volume.as_ref(),
         pool: pool.as_ref(),
@@ -208,7 +300,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
             .enable_all()
             .build()
             .context("starting the async runtime")?
-            .block_on(observe(args, storage.as_ref()))?,
+            .block_on(observe(args, registry.as_ref(), storage.as_ref()))?,
     };
     let index = super::packs()?;
     let report = report(&index, observed, judging);
@@ -225,7 +317,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
 }
 
 /// The charter in `file`, read as the gate reads it.
-fn read_charter(file: &Path) -> anyhow::Result<Charter> {
+pub(crate) fn read_charter(file: &Path) -> anyhow::Result<Charter> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
     tenir_record::parse::from_yaml(&text).map_err(|errors| {
@@ -263,40 +355,28 @@ pub(crate) struct Judging<'a> {
     pub pool: Option<&'a PoolSize>,
 }
 
-async fn observe(args: &Preflight, storage: Option<&SnapshotStorage>) -> anyhow::Result<Observed> {
+async fn observe(
+    args: &Preflight,
+    registry: Option<&RegistryAsk>,
+    storage: Option<&SnapshotStorage>,
+) -> anyhow::Result<Observed> {
     let reader = match (&args.kubeconfig, &args.context) {
         (Some(path), context) => Reader::from_kubeconfig(path, context.as_deref()).await?,
         (None, Some(context)) => Reader::from_default_kubeconfig(Some(context)).await?,
         (None, None) => Reader::infer().await?,
     };
-    let credentials = match (&args.registry_auth, &args.registry) {
-        (Some(path), Some(registry)) => CredentialSource::Registry {
-            path: path.clone(),
-            host: registry.split('/').next().unwrap_or(registry).to_owned(),
-        },
-        _ => CredentialSource::None,
-    };
-    collect(
-        &reader,
-        args.registry.as_deref(),
-        credentials,
-        args.push,
-        storage,
-    )
-    .await
+    collect(&reader, registry, storage).await
 }
 
-/// What a cluster offers, read through `reader`, the registry path's
-/// answers when one is given, with the credentials of `credentials`, and
-/// what `storage` gives for snapshots, in either of the charter's forms,
-/// with whether the Secret its plugin reads is in Agent Substrate's
-/// namespace: the one it names, or `ate-snapshot-store-keys` for the
-/// bucket of 0.8.0 and 0.8.1.
+/// What a cluster offers, read through `reader`; the registry named for
+/// wrapped images, when one is, as a pull as anyone answers, with whether
+/// each Secret named for it is in Tenir's namespace; and what `storage`
+/// gives for snapshots, in either of the charter's forms, with whether the
+/// Secret its plugin reads is in Agent Substrate's namespace: the one it
+/// names, or `ate-snapshot-store-keys` for the bucket of 0.8.0 and 0.8.1.
 pub(crate) async fn collect(
     reader: &Reader,
-    registry: Option<&str>,
-    credentials: CredentialSource,
-    push: bool,
+    registry: Option<&RegistryAsk>,
     storage: Option<&SnapshotStorage>,
 ) -> anyhow::Result<Observed> {
     let index = super::packs()?;
@@ -312,15 +392,36 @@ pub(crate) async fn collect(
     }
     let collection = Collector::new(reader).collect(&ask).await;
     let registry = match registry {
-        Some(repository) => Some(
-            tenir_oci::probe(&Probe {
-                repository: repository.to_owned(),
+        Some(ask) => {
+            let probe = tenir_oci::probe(&Probe {
+                repository: ask.wraps.clone(),
                 image: None,
-                push,
-                credentials,
+                push: false,
+                credentials: CredentialSource::None,
             })
-            .await?,
-        ),
+            .await;
+            let mut secrets = Vec::new();
+            for name in &ask.secrets() {
+                let found = super::registry_secrets::secret_there(reader, name).await;
+                secrets.push(SecretSeen {
+                    name: name.clone(),
+                    namespace: super::registry_secrets::namespace(),
+                    found: found.as_ref().ok().copied(),
+                    unknown: found.err(),
+                });
+            }
+            let named = ask.named.as_ref();
+            Some(RegistrySeen {
+                wraps: ask.wraps.clone(),
+                mirror: named.and_then(|n| n.mirror.as_ref().map(ToString::to_string)),
+                push_secret: named.map(|n| n.push_secret.to_string()),
+                read_secret: named.and_then(|n| n.read_secret.as_ref().map(ToString::to_string)),
+                pull_secret: named.and_then(|n| n.pull_secret.as_ref().map(ToString::to_string)),
+                unanswered: probe.as_ref().err().map(|e| format!("{e:#}")),
+                probe: probe.ok(),
+                secrets,
+            })
+        }
         None => None,
     };
     let snapshot_storage = match storage {
@@ -519,45 +620,46 @@ fn observations(observed: &Observed) -> Observations {
                 .collect()
         }),
         capacity,
-        registry: observed.registry.as_ref().map(|probe| RegistryAccess {
-            registry: probe.repository.clone(),
-            anonymous_pull: probe.anonymous_pull_allowed(),
-            signed_pull: signed_pull(probe),
+        registry: observed.registry.as_ref().map(|seen| RegistryAccess {
+            registry: seen.wraps.clone(),
+            anonymous_pull: match (&seen.probe, &seen.unanswered) {
+                (Some(probe), _) => Some(anonymous_pull(probe)),
+                (None, Some(why)) => Some(Err(why.clone())),
+                (None, None) => None,
+            },
+            secrets: seen.secrets.iter().map(named_object).collect(),
         }),
         snapshot_storage: observed
             .snapshot_storage
             .as_ref()
             .map(|seen| SnapshotStorageSeen {
                 location: seen.location.clone(),
-                object: seen.secret.as_ref().map(|named| NamedObject {
-                    name: named.name.clone(),
-                    namespace: named.namespace.clone(),
-                    found: named.found.ok_or_else(|| {
-                        named
-                            .unknown
-                            .clone()
-                            .unwrap_or_else(|| "it was not read".to_owned())
-                    }),
-                }),
+                object: seen.secret.as_ref().map(named_object),
             }),
     }
 }
 
-/// What the pull signed with the credentials given answered, if any were.
-fn signed_pull(probe: &ProbeReport) -> Option<Result<(), String>> {
-    use tenir_oci::registry::{Access, Credentials};
-    match (&probe.credentials, &probe.pull) {
-        (Credentials::Unusable { reason }, _) => Some(Err(reason.clone())),
-        (_, Some(Access::Allowed { .. } | Access::Missing)) => Some(Ok(())),
-        (
-            _,
-            Some(
-                Access::Denied { reason }
-                | Access::Unreachable { reason }
-                | Access::Failed { reason },
-            ),
-        ) => Some(Err(reason.clone())),
-        (_, None) => None,
+/// A Secret as preflight saw it, as the requirements judge it.
+fn named_object(named: &SecretSeen) -> NamedObject {
+    NamedObject {
+        name: named.name.clone(),
+        namespace: named.namespace.clone(),
+        found: named.found.ok_or_else(|| {
+            named
+                .unknown
+                .clone()
+                .unwrap_or_else(|| "it was not read".to_owned())
+        }),
+    }
+}
+
+/// What the pull as anyone answered: served, or a sign-in asked for, or why
+/// there was no answer.
+fn anonymous_pull(probe: &ProbeReport) -> Result<bool, String> {
+    match &probe.anonymous_pull {
+        Access::Allowed { .. } | Access::Missing => Ok(true),
+        Access::Denied { .. } => Ok(false),
+        Access::Unreachable { reason } | Access::Failed { reason } => Err(reason.clone()),
     }
 }
 

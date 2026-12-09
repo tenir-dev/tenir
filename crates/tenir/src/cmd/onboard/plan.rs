@@ -190,11 +190,12 @@ pub struct Chosen {
     /// The kubeconfig that holds it, when it is not the one `kubectl` uses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kubeconfig: Option<std::path::PathBuf>,
+    /// The registry Tenir pushes wrapped images to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
-    /// The files of the registry's credentials, by their paths.
-    #[serde(skip_serializing_if = "super::credentials::Files::is_empty")]
-    pub registry_auth: super::credentials::Files,
+    /// The mirror and the Secrets that go with it, by their names.
+    #[serde(skip_serializing_if = "super::state::RegistryNames::is_empty")]
+    pub registry_names: super::state::RegistryNames,
     /// Agent Substrate's storage settings for snapshots, which the charter
     /// passes on.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,10 +208,6 @@ pub struct Chosen {
     pub database_volume: Option<tenir_record::charter::DatabaseVolume>,
     /// The repository Tenir's own image is pulled from.
     pub image_repository: String,
-    /// The OCI image layouts the step `images` reads from, given for this
-    /// run alone.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub images_from: Option<std::path::PathBuf>,
     /// Where the cluster's pods reach the registry when not at its own
     /// name, given for this run alone: the step `install` tells the keeper.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -409,7 +406,7 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
         ),
         StepId::Preflight => (
             format!(
-                "Read the cluster {cluster} through its context, and judge what it offers against what this release's packs need, with the registry {}.",
+                "Read the cluster {cluster} through its context, and judge what it offers against what this release's packs need, with the registry {} and the Secrets you made for it.",
                 chosen.registry.as_deref().unwrap_or("you name with --registry")
             ),
             "Tenir builds the platform on it, and onboarding changes nothing on it until Tenir is installed.".to_owned(),
@@ -456,8 +453,8 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
             None,
         ),
         StepId::Images => (
-            "Copy every image this release's packs pin into the cluster's registry, by digest.".to_owned(),
-            "The cluster pulls only from the registry its owners chose. The gate, tried next, may pull Tenir's own image from there too.".to_owned(),
+            "Pin Tenir's own image by its digest, and when you name a mirror, check that it holds every image this release's packs pin.".to_owned(),
+            "The cluster pulls each image from where the release pins it, or from your mirror. Onboarding copies nothing: copying into a mirror is yours, with tenir copy-images if you like.".to_owned(),
             None,
         ),
         StepId::Install => (
@@ -474,7 +471,7 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
             None,
         ),
         StepId::Sample => (
-            format!("Build the sample agent echo, push it to the registry, declare it as team {team}'s workload, and accept it."),
+            format!("Make the sample agent echo on the cluster, with a Job that pushes it to the registry with your push Secret, declare it as team {team}'s workload, and accept it."),
             "It is the task Tenir runs and keeps at the end.".to_owned(),
             None,
         ),
@@ -511,12 +508,11 @@ pub(crate) mod tests {
             context: Some("lab".into()),
             kubeconfig: None,
             registry: Some("registry.example.com/acme".into()),
-            registry_auth: Default::default(),
+            registry_names: Default::default(),
             snapshot_storage: None,
             image_credential_provider: None,
             database_volume: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
-            images_from: None,
             registry_endpoint: None,
         }
     }

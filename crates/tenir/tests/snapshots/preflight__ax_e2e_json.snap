@@ -63,7 +63,7 @@ expression: report
     {
       "id": "registry",
       "pack": "ax",
-      "reason": "localhost:5001/tenir allows pulls without credentials",
+      "reason": "wrapped images go to localhost:5001/tenir, and the Secret tenir-registry-push is in tenir-system; it serves pulls without a sign-in",
       "source": "AX [pinned commit], docs/installation.md, Prerequisites: a registry the cluster can pull from. Tenir, docs/reference/upstream.md, Private images on kind",
       "status": "met"
     },

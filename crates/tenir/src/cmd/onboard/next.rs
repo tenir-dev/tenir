@@ -300,12 +300,11 @@ mod tests {
             context: None,
             kubeconfig: None,
             registry: None,
-            registry_auth: Default::default(),
+            registry_names: Default::default(),
             snapshot_storage: None,
             image_credential_provider: None,
             database_volume: None,
             image_repository: tenir_packs::mirror::TENIR_REPOSITORY.into(),
-            images_from: None,
             registry_endpoint: None,
         };
         plan::all(&[], &chosen, None)

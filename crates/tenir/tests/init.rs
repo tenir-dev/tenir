@@ -365,15 +365,16 @@ fn from_preflight_fills_what_must_be_reused() {
         charter.must_reuse.gitops.is_none(),
         "no engine was there, so Tenir installs Argo CD"
     );
-    assert_eq!(
-        charter
-            .must_reuse
-            .registry
-            .as_ref()
-            .map(ToString::to_string)
-            .as_deref(),
-        Some("localhost:5001/tenir")
+    assert!(
+        charter.must_reuse.registry.is_none(),
+        "the registry block alone"
     );
+    let registry = charter
+        .registry
+        .as_ref()
+        .expect("the registry preflight saw");
+    assert_eq!(registry.wraps.as_str(), "localhost:5001/tenir");
+    assert_eq!(registry.push_secret.as_str(), "tenir-registry-push");
 }
 
 #[test]
@@ -399,7 +400,7 @@ fn from_preflight_with_argo_cd_reuses_it_and_with_flux_says_why_not() {
         );
         let text = std::fs::read_to_string(repo.path().join("charter/lab.yaml")).unwrap();
         assert_eq!(
-            text.contains("\nmustReuse: { gitops: argo-cd, "),
+            text.contains("\nmustReuse: { gitops: argo-cd }"),
             reused,
             "{engine}: {text}"
         );

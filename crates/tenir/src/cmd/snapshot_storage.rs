@@ -159,7 +159,7 @@ pub fn secret_commands(
 
 /// `text` as one word of a POSIX shell: as it is when it holds nothing the
 /// shell reads as its own, else in single quotes.
-fn shell_word(text: &str) -> String {
+pub(crate) fn shell_word(text: &str) -> String {
     let plain = !text.is_empty()
         && text
             .bytes()
