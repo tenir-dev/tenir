@@ -529,9 +529,10 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             .flat_map(|pack| pack.images.values())
             .filter_map(|image| digest(image.as_str()))
             .collect();
-        // Tenir's own image, which no pack pins: the keeper's Deployment and
-        // the door's key relay run it, as the platform's `tenir` component
-        // names it, and a Tenir release moves it.
+        // Tenir's own image, which no pack pins (the `tenir` pack has no
+        // `images`): a Tenir release moves it, as the platform's `tenir`
+        // component names it. It belongs in two places alone, and is taken
+        // as pinned there and nowhere else ([`runs_tenir`]).
         let tenir = tenir_packs::render::door::tenir_image(platform, packs);
         let mut out = Vec::new();
         let mut canary = None;
@@ -575,14 +576,18 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 found.name = format!("{}/{}", component.name, check.id);
                 out.push(found);
                 if let PlatformCheckKind::Ready {
-                    namespace, name, ..
+                    kind,
+                    namespace,
+                    name,
                 } = &check.check
                 {
+                    let own = runs_tenir(pack, *kind, name);
                     foreign.extend(
                         images
                             .into_iter()
                             .filter(|image| {
-                                *image != tenir && digest(image).is_none_or(|d| !pinned.contains(d))
+                                !(own && *image == tenir)
+                                    && digest(image).is_none_or(|d| !pinned.contains(d))
                             })
                             .map(|image| format!("{namespace}/{name} runs {image}")),
                     );
@@ -692,6 +697,20 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             record(name, CheckResult::Failed, evidence)
         }
     }
+}
+
+/// Whether a workload that a pack's `ready` check names is one of the two
+/// places Tenir's own image belongs: a Deployment of the `tenir` component
+/// (the keeper), and the door's Deployment, whose key relay runs it (design
+/// 19.4). Tenir's image in any other component's workload is an image no
+/// pack pins, as any other image in the door's pod is.
+fn runs_tenir(pack: &Pack, kind: WorkloadKind, name: &str) -> bool {
+    kind == WorkloadKind::Deployment
+        && match pack.name.as_str() {
+            "tenir" => true,
+            "door" => name == tenir_packs::render::door::DEPLOYMENT,
+            _ => false,
+        }
 }
 
 fn versions(component: &Component, pack: &Pack, foreign: &[String]) -> CheckRecord {

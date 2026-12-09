@@ -844,6 +844,65 @@ async fn another_image_beside_the_door_still_fails_its_versions_check() {
     );
 }
 
+/// Tenir's own image belongs in the keeper's Deployment and the door's, and
+/// nowhere else: in any other component's workload it is an image no pack
+/// pins, as it was before the door.
+#[tokio::test]
+async fn tenir_s_own_image_in_another_component_fails_its_versions_check() {
+    let packs = Index::builtin().unwrap();
+    let (record, mut fake) = with_a_door(&packs);
+    let tenir = tenir_packs::render::door::tenir_image(&record.platforms[&lab()], &packs);
+    fake.images
+        .get_mut(&("ate-system".to_owned(), "ate-controller".to_owned()))
+        .unwrap()
+        .push(tenir.clone());
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row
+        .iter()
+        .find(|r| r.name.ends_with("/versions") && r.result != CheckResult::Passed)
+        .unwrap_or_else(|| panic!("no versions check fails: {row:#?}"));
+    assert!(
+        found
+            .evidence
+            .contains(&format!("ate-system/ate-controller runs {tenir}")),
+        "{}: {}",
+        found.name,
+        found.evidence
+    );
+    for name in ["door/versions", "tenir/versions"] {
+        let found = row.iter().find(|r| r.name == name).unwrap();
+        assert_eq!(
+            found.result,
+            CheckResult::Passed,
+            "{name}: {}",
+            found.evidence
+        );
+    }
+}
+
+/// Any image in the door's pod but Envoy's, which the door pack pins, and
+/// Tenir's own fails `door/versions`, whatever it is.
+#[tokio::test]
+async fn any_other_image_in_the_door_s_pod_fails_its_versions_check() {
+    let packs = Index::builtin().unwrap();
+    let (record, mut fake) = with_a_door(&packs);
+    let other = "registry.example.com/acme/sidecar:1".to_owned();
+    fake.images
+        .get_mut(&("tenir-door".to_owned(), "door".to_owned()))
+        .unwrap()
+        .push(other.clone());
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/versions").unwrap();
+    assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
+    assert!(
+        found
+            .evidence
+            .contains(&format!("tenir-door/door runs {other}")),
+        "{}",
+        found.evidence
+    );
+}
+
 #[tokio::test]
 async fn the_door_holds_the_routes_of_its_configmap_and_fetches_both_issuers_keys() {
     let packs = Index::builtin().unwrap();

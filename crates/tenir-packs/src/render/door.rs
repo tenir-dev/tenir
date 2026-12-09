@@ -74,6 +74,9 @@ pub const AUDIENCE: &str = "https://agents.tenir-door.svc";
 /// The door's service account, whose pod certificate is its identity towards
 /// the router: `spiffe://cluster.local/ns/tenir-door/sa/door`.
 pub const ACCOUNT: &str = "door";
+/// The door's Deployment, whose pod runs Envoy and the key relay: the one
+/// workload outside the `tenir` component that runs Tenir's own image.
+pub const DEPLOYMENT: &str = "door";
 /// A team's session driver: the Service in the team's runs namespace.
 pub const DRIVER_SERVICE: &str = "session-driver";
 /// The one port of a driver (design 19.6): gRPC over TLS, for Envoy's
