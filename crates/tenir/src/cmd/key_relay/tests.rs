@@ -839,7 +839,8 @@ async fn an_answer_it_will_not_serve_is_not_served() {
         let why = failed(&fetched).to_owned();
         assert!(why.contains(want), "{want}: {why}");
         assert!(!why.contains(TOKEN), "{why}");
-        at += Duration::from_secs(50);
+        // Every case within --keep of the good fetch: 14 cases, 560 s.
+        at += Duration::from_secs(40);
         relay.record(fetched, at, jiff::Timestamp::now());
         assert!(
             matches!(relay.state(at), State::ServingLast { .. }),
