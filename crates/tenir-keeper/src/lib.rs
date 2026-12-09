@@ -2275,6 +2275,11 @@ where
         {
             return Ok(status);
         }
+        // The settings that the workloads changed come before the changes of
+        // components that are built on them.
+        if let Some(status) = self.reconfigure(&record, &platform).await? {
+            return Ok(status);
+        }
         self.say_recorded_declines(&record).await;
         let (next, held_by) = self.next_planned(&record);
         match next {
@@ -2391,6 +2396,81 @@ where
                 self.start(&record, &platform, &planned, &copies).await
             }
         }
+    }
+
+    /// Opens the plan's first settings change: a pull request that changes
+    /// an installed component's parameters in `platform.yaml`, with no
+    /// change marker, and every file that renders from them. The gate judges
+    /// each parameter by its own class, and Argo CD runs the changed Jobs
+    /// again. One closed without a merge declines those values: the plan goes
+    /// on without them. One whose base main moved waits for a person, as a
+    /// placement does. Nothing while main moved under another change of
+    /// Tenir's, which this tick builds again first.
+    async fn reconfigure(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+    ) -> Result<Option<Status>, Error> {
+        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+        let stale = self.catching_up();
+        for settings in &plan.settings {
+            let branch = settings.branch(&self.branch_prefix);
+            if stale.as_ref().is_some_and(|s| s.change.branch != branch) {
+                return Ok(None);
+            }
+            match self.closed.branch(&self.host, &branch).await? {
+                Branch::Closed(_) => continue,
+                Branch::Open(found) => return Ok(Some(self.waiting(found).await)),
+                Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+            }
+            let mut next = platform.clone();
+            for component in next
+                .components
+                .iter_mut()
+                .filter(|c| c.name == settings.component.name)
+            {
+                *component = settings.component.clone();
+            }
+            let files = execute::platform_files(record, &self.cluster, &self.packs, &next)
+                .map_err(Error::Change)?;
+            let title = format!(
+                "Change {}'s settings on {}",
+                settings.component.name, self.cluster
+            );
+            let mut body = format!(
+                "The accepted workloads change what `{}` should have. Tenir changes its parameters in `platform.yaml`, at the version it is at. The gate judges each by its own class; Argo CD applies the objects again, and runs again the Jobs that changed.\n",
+                settings.component.name
+            );
+            for change in &settings.changes {
+                body.push_str(&format!(
+                    "\n- `{}`: {} to {}, class `{}`, undone by `{}`",
+                    change.parameter,
+                    shown(change.from.as_ref()),
+                    shown(change.to.as_ref()),
+                    change.class,
+                    change.undo
+                ));
+            }
+            body.push_str("\n\nFor ops:\n");
+            for line in plan::settings_words(settings) {
+                body.push_str(&format!("\n- {line}"));
+            }
+            let change = branch::open(
+                &self.host,
+                tenir_githost::NewChange {
+                    branch,
+                    title: title.clone(),
+                    body,
+                    files,
+                },
+            )
+            .await?;
+            return Ok(Some(Status::Opened {
+                change: change.number,
+                title,
+            }));
+        }
+        Ok(None)
     }
 
     /// The plan's next change of a component, and when there is none, the
@@ -3758,6 +3838,17 @@ fn waiting_on(change: ChangeStatus) -> Status {
         change: change.change.number,
         title: change.title,
         gate: change.gate,
+    }
+}
+
+/// A parameter's value in a pull request's words: empty when absent.
+fn shown(value: Option<&tenir_record::platform::Parameter>) -> String {
+    use tenir_record::platform::Parameter;
+    match value {
+        None => "empty".into(),
+        Some(Parameter::Text(t)) => format!("`{t}`"),
+        Some(Parameter::Number(n)) => format!("`{n}`"),
+        Some(other) => format!("`{other:?}`"),
     }
 }
 
