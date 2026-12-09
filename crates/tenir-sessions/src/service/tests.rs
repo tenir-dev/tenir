@@ -347,3 +347,28 @@ async fn the_loop_makes_the_templates_and_gives_the_lease_back_when_stopped() {
         "the lease went back with the stop"
     );
 }
+
+#[tokio::test]
+async fn a_standby_keeps_the_last_file_for_a_handover() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let service = service(standby, Fixed::of(&["notes"]));
+    // It reads while it waits, and does nothing else.
+    let waiting = service.tick().await.unwrap();
+    assert!(!waiting.leading && waiting.agents.is_empty());
+    assert!(r.fake.calls().is_empty());
+    assert!(service.agent(&Name::new("notes").unwrap()).is_some());
+
+    // The file breaks, and the lease changes hands.
+    unreadable(&service.source);
+    r.driver.leadership().give_back().await.unwrap();
+    service.leadership().renew().await.unwrap();
+    let tick = service.tick().await.unwrap();
+    assert!(tick.leading);
+    assert_eq!(tick.agents.len(), 1);
+    assert!(tick.agents[0].from_last_file);
+    assert_eq!(
+        tick.agents[0].templates.as_ref().unwrap()[0].made,
+        Ok(Made::Created)
+    );
+}

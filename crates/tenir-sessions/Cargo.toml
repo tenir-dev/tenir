@@ -16,7 +16,6 @@ readme.workspace = true
 [dependencies]
 k8s-openapi.workspace = true
 kube.workspace = true
-prost.workspace = true
 serde.workspace = true
 sha2.workspace = true
 tenir-cluster.workspace = true

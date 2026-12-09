@@ -4009,7 +4009,6 @@ version = "0.8.1"
 dependencies = [
  "k8s-openapi",
  "kube",
- "prost",
  "serde",
  "serde_json",
  "sha2 0.11.3",

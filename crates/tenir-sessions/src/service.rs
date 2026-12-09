@@ -97,10 +97,12 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
     /// One pass. An agent whose templates cannot be made does not stop the
     /// others, and a version that cannot be used does not stop its agent; the
     /// pass says which, and why.
+    ///
+    /// A replica that does not hold the lease reads the files too, which
+    /// needs no lease, and keeps the last ones, so that a handover is not a
+    /// restart for a file that cannot be read. It reports nothing.
     pub async fn tick(&self) -> Result<Tick, Error> {
-        if !self.leadership().acting() {
-            return Ok(Tick::default());
-        }
+        let acting = self.leadership().acting();
         let loaded = self.source.agents().await?;
         let mut served: Vec<(String, Arc<DriverFile>, bool)> = Vec::new();
         {
@@ -118,6 +120,9 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 }
             }
             *files = next;
+        }
+        if !acting {
+            return Ok(Tick::default());
         }
         served.sort_by(|a, b| (a.1.agent.as_str(), &a.0).cmp(&(b.1.agent.as_str(), &b.0)));
         let mut tick = Tick {
