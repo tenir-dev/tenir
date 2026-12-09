@@ -1,0 +1,8 @@
+# An agent that keeps 31 directories fills 31 of a template's 32 volumes, the 32nd being the
+# trust bundle, and passes.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: workload growth/digest-bot declared, outcome: allowed, why: "team growth: alice is the author" }

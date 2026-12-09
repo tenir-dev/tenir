@@ -439,18 +439,22 @@ fn a_value_that_substrate_refuses_is_refused() {
         &format!("{probe}.httpGet.port"),
         "from 1 to 65535",
     );
-    only(
-        |f| {
-            let env = &mut f.templates[0].template.containers[0].env;
-            for i in env.len()..33 {
-                env.push(EnvVar {
-                    name: format!("V{i}"),
-                    value: String::new(),
-                });
-            }
-        },
-        "templates[0].template.containers[0].env",
-        "at most 32 variables",
+    // More variables than the API takes: the bound is the one error that
+    // names the count (the variables also break the rule of the environment).
+    let mut f = smallest();
+    for i in 0..31 {
+        f.templates[0].template.containers[0].env.push(EnvVar {
+            name: format!("V{i:02}"),
+            value: "placeholder".to_owned(),
+        });
+    }
+    let errors = named(f).validate();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.field == "templates[0].template.containers[0].env"
+                && e.message.contains("at most 32 variables")),
+        "{errors:#?}"
     );
     only(
         |f| {
@@ -716,4 +720,121 @@ fn all_ports_is_an_empty_object_as_in_the_api() {
     // The flag form of the first release is not the API's.
     let flag = file("release-helper").replace("numbers:\n          - 443", "all: true");
     assert!(from_yaml::<AgentFile>(&flag).is_err());
+}
+
+// ---- the environment, which this read judges without the charter ----
+
+fn env(name: &str, value: &str) -> EnvVar {
+    EnvVar {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+#[test]
+fn a_template_s_environment_has_port_the_bundle_and_at_most_one_placeholder_variable() {
+    let at = "templates[0].template.containers[0].env";
+    let with = |extra: Vec<EnvVar>| {
+        let mut f = smallest();
+        f.templates[0].template.containers[0].env.extend(extra);
+        f.templates[0].template.containers[0]
+            .env
+            .sort_by(|a, b| a.name.cmp(&b.name));
+        f
+    };
+    // The credential's variable, sorted among the others, whatever its name.
+    for name in ["OPENAI_API_KEY", "_KEY", "ZED"] {
+        assert_eq!(
+            named(with(vec![env(name, "placeholder")])).validate(),
+            vec![],
+            "{name}"
+        );
+    }
+    // A real value, a second variable, a name that is no variable's, an
+    // order that is not by name, a missing PORT: each one error.
+    only(
+        |f| {
+            f.templates[0].template.containers[0]
+                .env
+                .push(env("TOKEN", "sk-live"))
+        },
+        &format!("{at}[2].value"),
+        "never the key",
+    );
+    let mut f = with(vec![env("A", "placeholder"), env("B", "placeholder")]);
+    let errors = named(f.clone()).validate();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("at most one variable")),
+        "{errors:#?}"
+    );
+    f = with(vec![env("not a name", "placeholder")]);
+    let errors = named(f).validate();
+    assert!(
+        errors.iter().any(|e| e
+            .message
+            .contains("not the name of an environment variable")),
+        "{errors:#?}"
+    );
+    only(
+        |f| f.templates[0].template.containers[0].env.reverse(),
+        at,
+        "sorted by name",
+    );
+    only(
+        |f| {
+            f.templates[0].template.containers[0].env.remove(0);
+        },
+        at,
+        "set PORT",
+    );
+}
+
+#[test]
+fn a_rule_names_a_host_once_and_holds_at_most_256_of_them() {
+    let rule = |names: Vec<String>| -> Vec<EgressRule> {
+        serde_json::from_value(serde_json::json!([
+            { "tlsPassthrough": { "hostnames": names, "ports": { "numbers": [443] } } }
+        ]))
+        .unwrap()
+    };
+    let mut f = smallest();
+    f.egress = rule(vec!["a.example.com".into(), "a.example.com".into()]);
+    assert!(
+        f.validate()
+            .iter()
+            .any(|e| e.message.contains("listed twice"))
+    );
+    f.egress = rule((0..257).map(|i| format!("h{i}.example.com")).collect());
+    assert!(
+        f.validate()
+            .iter()
+            .any(|e| e.message.contains("at most 256"))
+    );
+    f.egress = rule((0..256).map(|i| format!("h{i}.example.com")).collect());
+    assert_eq!(f.validate(), vec![]);
+}
+
+#[test]
+fn a_template_s_limits_are_what_the_version_holds_whole_and_above_zero() {
+    for memory in ["500m", "1.5", "0"] {
+        let mut f = smallest();
+        f.settings.versions[0].memory = Quantity::parse(memory).unwrap();
+        let errors = named(f).validate();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field.ends_with("limits.memoryBytes")),
+            "{memory}: {errors:#?}"
+        );
+    }
+    let mut f = smallest();
+    f.settings.versions[0].cpu = Quantity::parse("0").unwrap();
+    assert!(
+        named(f)
+            .validate()
+            .iter()
+            .any(|e| e.field.ends_with("limits.cpuMillicores"))
+    );
 }
