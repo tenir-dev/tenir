@@ -2902,12 +2902,16 @@ async fn a_gate_run_that_could_not_pull_tenir_s_image_names_the_step() {
         ..GateWrong::default()
     })
     .await;
+    // Tenir's image is in a stand-in of where the release publishes it, so
+    // the test asks no registry outside this machine, whatever the version.
+    gate.change_state(|state| state["chosen"]["imageRepository"] = json!(gate.source));
     let output = gate.run();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
         stderr.contains(&format!(
-            "the gate's workflow run https://github.com/alice/tenir-record/actions/runs/2 could not pull Tenir's image ghcr.io/tenir-dev/tenir:{}",
+            "the gate's workflow run https://github.com/alice/tenir-record/actions/runs/2 could not pull Tenir's image {}:{}",
+            gate.source,
             env!("CARGO_PKG_VERSION")
         )),
         "{stderr}"
