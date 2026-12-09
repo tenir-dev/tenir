@@ -3922,15 +3922,21 @@ impl wiremock::Respond for Jobs {
                         .iter()
                         .map(|a| a.as_str().expect("an argument").to_owned())
                         .collect();
-                let config = std::env::temp_dir().join(format!(
-                    "tenir-sample-config-{}.json",
-                    std::process::id()
-                ));
-                let secret = self.1.lock().expect("the Secret").clone();
-                std::fs::write(&config, secret.as_deref().unwrap_or(r#"{"auths":{}}"#))
+                // The mounted Secret, in a file of this Job's own, gone
+                // once the Job ran.
+                let config = tempfile::Builder::new()
+                    .prefix("tenir-sample-config-")
+                    .suffix(".json")
+                    .tempfile()
                     .expect("config");
+                let secret = self.1.lock().expect("the Secret").clone();
+                std::fs::write(
+                    config.path(),
+                    secret.as_deref().unwrap_or(r#"{"auths":{}}"#),
+                )
+                .expect("config");
                 if let Some(at) = args.iter().position(|a| a == "--registry-config") {
-                    args[at + 1] = config.display().to_string();
+                    args[at + 1] = config.path().display().to_string();
                 }
                 let output = Command::new(env!("CARGO_BIN_EXE_tenir"))
                     .args(&args)
