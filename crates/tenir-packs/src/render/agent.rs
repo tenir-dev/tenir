@@ -23,9 +23,9 @@ use serde_json::{Map, Value, json};
 use tenir_record::agent::egress::{Effects, HostRule, Ports, ReplaceHeader};
 use tenir_record::agent::file::{AGENT_LABEL, DATA_KEY};
 use tenir_record::agent::template::{
-    CONTAINER, Container, DataSource, DurableDir, EnvVar, GoldenSnapshotConfig, GoldenSnapshotMode,
-    HttpGet, Limits, ResourceRequirements, SnapshotConfig, SnapshotFidelity, SystemInfo,
-    TemplateMetadata, TrustBundle, Volume, VolumeMount, WakeupProbe,
+    CONTAINER, CPU_MILLICORES_MAX, Container, DataSource, DurableDir, EnvVar, GoldenSnapshotConfig,
+    GoldenSnapshotMode, HttpGet, Limits, MEMORY_BYTES_MAX, ResourceRequirements, SnapshotConfig,
+    SnapshotFidelity, SystemInfo, TemplateMetadata, TrustBundle, Volume, VolumeMount, WakeupProbe,
 };
 use tenir_record::agent::{
     ActorTemplate, AgentFile, EgressRule, SessionSettings, SessionVersion, VersionTemplate,
@@ -81,10 +81,10 @@ pub fn actor_template(
             version.name
         )
     })?;
-    let limit = |what: &str, value: u128| {
+    let limit = |what: &str, value: u128, max: u64| {
         u64::try_from(value)
             .ok()
-            .filter(|v| *v <= tenir_record::agent::template::LIMIT_MAX)
+            .filter(|v| *v <= max)
             .ok_or_else(|| format!("version {}: the {what} limit is too large", version.name))
     };
     let dirs = durable_dirs(version);
@@ -156,8 +156,8 @@ pub fn actor_template(
         },
         resources: ResourceRequirements {
             limits: Limits {
-                cpu_millicores: limit("cpu", version.cpu.millis())?,
-                memory_bytes: limit("memory", version.memory.millis() / 1000)?,
+                cpu_millicores: limit("cpu", version.cpu.millis(), CPU_MILLICORES_MAX)?,
+                memory_bytes: limit("memory", version.memory.millis() / 1000, MEMORY_BYTES_MAX)?,
             },
         },
     };
