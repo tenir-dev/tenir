@@ -8,8 +8,8 @@ A scenario uses it to check that a session keeps what it wrote: call it twice wi
 
 | Request | Answer |
 | --- | --- |
-| `GET /healthz` | 200 once it takes requests. The ready path. |
-| `POST /notes`, the body is the note | Appends it and answers 201 with `{"n":<number>}`. The first note is 1. A note is text (UTF-8) of at most 1 MiB. |
+| `GET /healthz` | 200 once it takes requests. The ready path. 503 once the store is broken (see below). |
+| `POST /notes`, the body is the note | Appends it and answers 201 with `{"n":<number>}`. The first note is 1. A note is text (UTF-8) of at most 1 MiB. At most 10,000 notes are kept: a further `POST` answers 507. A broken store answers 503. |
 | `GET /notes` | Every note, in order, as a JSON list of strings. |
 | `GET /notes/<n>` | `{"n":<n>,"note":"…"}`, or 404 when there is no such note. |
 | `GET /whoami` | `{"id","starts","uptime_seconds","hostname"}`: `id` is made once and kept in the data directory, so it is the same across suspends and differs between two sessions; `starts` counts how many times a process has started against this directory; `uptime_seconds` is this process's; `hostname` is where it runs. |
@@ -30,15 +30,23 @@ So a resume starts the binary again against the kept directory: the notes and th
 
 A process killed mid-write may leave a torn last line. At its start the process drops it and cuts the file back to the last whole note. An empty directory, or one that does not exist yet, is fine.
 
+A write or a sync that fails while it runs (a full disk) is undone: the file is cut back to the length it had before the note, the `POST` answers 500, and the next note is numbered as if it had not happened. If the file cannot be cut back, the store is broken: every `POST` answers 503 and `/healthz` stops answering 200, so that nothing is acknowledged that a restart would not read. Reads still answer.
+
+Every start reads every note, so a resume's time grows with them: the store takes at most 10,000.
+
 Two processes must not share one directory, and nothing locks it. Each reads the notes once, at its start, so each numbers its next note from what it saw: two processes that saw two notes both answer `3` to their next note. Their lines do not overwrite each other, because the file is opened for append, and a later start reads both.
 
 ## Why Go
 
-An image's start counts at every resume, and under gVisor at a small CPU limit it costs more than on a laptop: the spike's Python sample took 8.4 s to start at a quarter of a CPU, because its imports cost about two CPU-seconds (cluster check C1), and the router gives up on a slow resume after 9 seconds. This agent is one static Go binary built from the standard library alone, which has no imports to load.
+An image's start counts at every resume, and under gVisor at a small CPU limit it costs more than on a laptop: the spike's Python sample took 8.4 s to start at a quarter of a CPU, because its imports cost about two CPU-seconds (cluster check C1), and the router answers 503 at 9 seconds while the resume goes on. This agent is one static Go binary built from the standard library alone, which has no imports to load.
 
 It does nothing for `SIGTERM`: Go's default ends the process, as in most plain images. The platform's own drain hook keeps a plain image's session safe (C6, C6b), and a sample must not hide a need for it.
 
-The image is `scratch` and the binary, runs as user 10001, declares `EXPOSE 80`, `VOLUME /data` and a `HEALTHCHECK` (`/notes healthcheck`, because there is no shell or curl), which Tenir's inspection of an image reads to draft the agent's settings. Its root file system can be read-only.
+The image is `scratch` and the binary, runs as user 10001, declares `EXPOSE 80`, `VOLUME /data` and a `HEALTHCHECK` (`/notes healthcheck /healthz`, because there is no shell or curl; the command carries the ready path as its argument). An inspection of the image reads the port from `EXPOSE`, the kept directory from `VOLUME` and the ready path from that command, and drafts the agent's settings from them. Its root file system can be read-only.
+
+## Running it as an agent
+
+The workload that runs this image must list `/data` in `keep.files`. Without it the notes are written to a directory that a suspend does not keep. A kept directory must be writable by the image's user, 10001; nobody has yet seen that come true on Agent Substrate for a non-root user, and the cluster scenario is where it shows.
 
 ## Build and run
 

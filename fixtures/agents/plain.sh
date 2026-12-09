@@ -65,7 +65,9 @@ echo "${log}"
 grep -q 'POST /v1/chat/completions 200 key=expected' <<<"${log}"
 grep -q 'POST /v1/chat/completions 401 key=unexpected' <<<"${log}"
 # The notes agent runs as the image says: non-root, a read-only root file
-# system, and its notes in a volume, which a second container reuses.
+# system, and its notes in a volume, which a second container reuses. The
+# script checks that the process is not root, becomes healthy by its own
+# health check, and ends on SIGTERM by itself.
 notes_up() {
   docker run -d --name "${tag}-notes" --read-only -v "${tag}-data:/data" \
     -p 127.0.0.1::80 "${tag}-notes" >/dev/null
@@ -92,7 +94,36 @@ test -n "${id1}"
 [[ "${who}" == *'"starts":1'* ]]
 test "$(docker inspect -f '{{.Config.User}}' "${tag}-notes")" = "10001:10001"
 test "$(curl -s -o /dev/null -w '%{http_code}' "${notes_url}/nothing-here")" = 404
-docker stop "${tag}-notes" >/dev/null
+
+# The process inside runs as the user the image names: the real uid of every
+# process in the container, as the host lists them, not the image's label.
+uids="$(docker top "${tag}-notes" -eo pid,uid | awk 'NR > 1 { print $2 }' | sort -u)"
+[[ "${uids}" == '10001' ]] || { echo "the notes agent runs as uid(s): ${uids}" >&2; exit 1; }
+
+# The container becomes healthy by its own health check, which asks the ready
+# path (the image's interval is 10 s).
+healthy=
+for _ in $(seq 1 60); do
+  if [[ "$(docker inspect -f '{{.State.Health.Status}}' "${tag}-notes")" == healthy ]]; then
+    healthy=yes
+    break
+  fi
+  sleep 1
+done
+[[ -n "${healthy}" ]] || { echo "the notes agent never became healthy" >&2; docker inspect -f '{{json .State.Health}}' "${tag}-notes" >&2; exit 1; }
+test "$(docker inspect -f '{{json .Config.Healthcheck.Test}}' "${tag}-notes")" = '["CMD","/notes","healthcheck","/healthz"]'
+
+# On a stop it ends by itself and promptly: it traps no SIGTERM, and the
+# platform relies on that. Go's runtime ends a process that took SIGTERM with
+# no handler of its own with exit code 2 (a shell would show 143, 128 and
+# SIGTERM). A process that had to be killed after the timeout shows 137 and
+# takes the whole 30 s.
+began="$(date +%s)"
+docker stop -t 30 "${tag}-notes" >/dev/null
+took=$(( $(date +%s) - began ))
+code="$(docker inspect -f '{{.State.ExitCode}}' "${tag}-notes")"
+[[ "${code}" == 2 || "${code}" == 143 ]] || { echo "the notes agent exited with ${code} on a stop, not on SIGTERM (2 or 143)" >&2; exit 1; }
+(( took < 10 )) || { echo "the notes agent took ${took} s to end on a stop" >&2; exit 1; }
 docker rm "${tag}-notes" >/dev/null
 
 echo "notes agent, restarted on the same volume:"

@@ -1,0 +1,7 @@
+# A memory of 2000m is two bytes: a whole number, but written with the m suffix, which is never a limit. The gate refuses it.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "did you mean 2000Mi" }

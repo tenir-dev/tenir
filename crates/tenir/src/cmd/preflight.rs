@@ -338,10 +338,22 @@ pub(crate) fn read_charter(file: &Path) -> anyhow::Result<Charter> {
 }
 
 /// The worker pool that the charter's allocations make room for: its
-/// teams' and its draft's. A charter that lets no task run has none built
-/// from them, as the planner builds none: the pool's least.
+/// teams' and its draft's. It follows the planner's rule (`tenir-keeper`'s
+/// `plan`): the planner builds a pool when the record holds a task or an
+/// agent, and counts every accepted workload's allocation in it, an agent's
+/// `atOnce` sessions as a task's runs. Preflight judges before any workload
+/// is accepted, so it reads what the charter allows instead: a charter that
+/// lets tasks or agents run is counted from its teams' allocations and its
+/// draft's, as a charter of tasks has always been, because a team's
+/// allocation is the share that its agents' running sessions are counted
+/// against, as its tasks' runs are. A charter that lets neither run has none
+/// built from them: the pool's least.
 fn pool_of(charter: &Charter) -> PoolSize {
-    if !charter.may_run.iter().any(|m| m.kind == WorkloadType::Task) {
+    if !charter
+        .may_run
+        .iter()
+        .any(|m| matches!(m.kind, WorkloadType::Task | WorkloadType::Agent))
+    {
         return sizing::charter_pool([], None);
     }
     sizing::charter_pool(
@@ -855,5 +867,52 @@ mod tests {
         let storage = storage_of(None, &flags).unwrap().expect("the flags'");
         assert_eq!(storage.location().as_deref(), Some("s3://flags/"));
         assert_eq!(storage_of(None, &none).unwrap(), None);
+    }
+
+    /// The lab's charter, with only the workload types named allowed. A
+    /// charter that allows none is not valid, but `pool_of` still answers.
+    fn allowing(types: &str) -> Charter {
+        let mut charter = charter("");
+        charter.may_run.clear();
+        for (kind, name) in [(WorkloadType::Task, "task"), (WorkloadType::Agent, "agent")] {
+            if types.split_whitespace().any(|t| t == name) {
+                let mut allowed = self::charter("").may_run[0].clone();
+                allowed.kind = kind;
+                charter.may_run.push(allowed);
+            }
+        }
+        charter
+    }
+
+    fn pool(types: &str) -> (u32, String, String) {
+        let size = pool_of(&allowing(types));
+        (
+            size.replicas,
+            size.cpu.as_str().to_owned(),
+            size.memory.as_str().to_owned(),
+        )
+    }
+
+    /// A charter that lets agents run and no task has its pool counted from
+    /// its allocations, as the planner builds one for an agent alone; one
+    /// that lets tasks run counts exactly as before; neither is the least.
+    #[test]
+    fn the_pool_is_counted_for_a_charter_that_allows_agents() {
+        let least = (1, "500m".to_owned(), "512Mi".to_owned());
+        assert_eq!(pool(""), least, "neither");
+        let tasks = pool("task");
+        assert_eq!(
+            tasks,
+            (6, "1250m".to_owned(), "3328Mi".to_owned()),
+            "tasks only"
+        );
+        assert!(tasks.0 > 1, "tasks have room counted: {tasks:?}");
+        assert_eq!(
+            pool("agent"),
+            tasks,
+            "agents alone are counted as tasks are"
+        );
+        assert_eq!(pool("task agent"), tasks, "both");
+        assert_ne!(pool("agent"), least);
     }
 }

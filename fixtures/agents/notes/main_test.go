@@ -4,7 +4,10 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -289,10 +293,206 @@ func TestServeAndHealthcheck(t *testing.T) {
 	go serve(t.TempDir(), "127.0.0.1:0", func(a net.Addr) { addr <- a })
 	a := <-addr
 	_, port, _ := net.SplitHostPort(a.String())
-	if got := healthcheck(port); got != 0 {
+	if got := healthcheck(port, "/healthz"); got != 0 {
 		t.Fatalf("healthcheck: %d", got)
 	}
-	if got := healthcheck("1"); got != 1 {
+	if got := healthcheck(port, "/nothing-here"); got != 1 {
+		t.Fatalf("healthcheck on a path that answers 404: %d", got)
+	}
+	if got := healthcheck("1", "/healthz"); got != 1 {
 		t.Fatalf("healthcheck on a closed port: %d", got)
+	}
+}
+
+// flaky is a notes file that fails on demand: a write that lands half its
+// bytes and then fails (a full disk), a sync that fails after the whole line
+// was written, and a truncate that fails.
+type flaky struct {
+	notesFile
+	halfWrite, failSync, failTruncate bool
+}
+
+var errDisk = errors.New("no space left on device")
+
+func (f *flaky) Write(p []byte) (int, error) {
+	if f.halfWrite {
+		n, _ := f.notesFile.Write(p[:len(p)/2])
+		return n, errDisk
+	}
+	return f.notesFile.Write(p)
+}
+
+func (f *flaky) Sync() error {
+	if f.failSync {
+		return errDisk
+	}
+	return f.notesFile.Sync()
+}
+
+func (f *flaky) Truncate(n int64) error {
+	if f.failTruncate {
+		return errDisk
+	}
+	return f.notesFile.Truncate(n)
+}
+
+func flakyStart(t *testing.T) (string, *httptest.Server, *flaky) {
+	t.Helper()
+	dir := t.TempDir()
+	srv, s := start(t, dir)
+	f := &flaky{notesFile: s.file}
+	s.file = f
+	return dir, srv, f
+}
+
+func fileOf(t *testing.T, dir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "notes.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestAPartialWriteLeavesNoTornLineForTheNextNote(t *testing.T) {
+	dir, srv, f := flakyStart(t)
+	if code, _ := do(t, "POST", srv.URL+"/notes", "before"); code != 201 {
+		t.Fatalf("first note: %d", code)
+	}
+	f.halfWrite = true
+	if code, _ := do(t, "POST", srv.URL+"/notes", "lost to a full disk"); code != 500 {
+		t.Fatalf("a failed write: %d, want 500", code)
+	}
+	f.halfWrite = false
+	if code, body := do(t, "POST", srv.URL+"/notes", "after"); code != 201 || strings.TrimSpace(body) != `{"n":2}` {
+		t.Fatalf("the next note: %d %q", code, body)
+	}
+	if got := fileOf(t, dir); got != "\"before\"\n\"after\"\n" {
+		t.Fatalf("the file holds a torn line: %q", got)
+	}
+	if code, _ := do(t, "GET", srv.URL+"/healthz", ""); code != 200 {
+		t.Fatalf("healthz after a failure that was undone: %d", code)
+	}
+	again, _ := start(t, dir)
+	if _, body := do(t, "GET", again.URL+"/notes", ""); strings.TrimSpace(body) != `["before","after"]` {
+		t.Fatalf("after a restart: %q", body)
+	}
+}
+
+func TestASyncThatFailsAfterAFullWriteLeavesNoLineBehind(t *testing.T) {
+	dir, srv, f := flakyStart(t)
+	f.failSync = true
+	if code, _ := do(t, "POST", srv.URL+"/notes", "written, not synced"); code != 500 {
+		t.Fatalf("a failed sync: %d, want 500", code)
+	}
+	f.failSync = false
+	if code, body := do(t, "POST", srv.URL+"/notes", "next"); code != 201 || strings.TrimSpace(body) != `{"n":1}` {
+		t.Fatalf("the next number must be what a restart reads: %d %q", code, body)
+	}
+	if got := fileOf(t, dir); got != "\"next\"\n" {
+		t.Fatalf("the file: %q", got)
+	}
+	again, _ := start(t, dir)
+	if _, body := do(t, "GET", again.URL+"/notes", ""); strings.TrimSpace(body) != `["next"]` {
+		t.Fatalf("after a restart: %q", body)
+	}
+}
+
+func TestAStoreThatCannotCutItsFileBackIsBroken(t *testing.T) {
+	_, srv, f := flakyStart(t)
+	if code, _ := do(t, "POST", srv.URL+"/notes", "fine"); code != 201 {
+		t.Fatalf("first note: %d", code)
+	}
+	f.halfWrite, f.failTruncate = true, true
+	if code, _ := do(t, "POST", srv.URL+"/notes", "torn"); code != 500 {
+		t.Fatalf("the failed write: %d, want 500", code)
+	}
+	f.halfWrite, f.failTruncate = false, false
+	if code, _ := do(t, "POST", srv.URL+"/notes", "refused"); code != 503 {
+		t.Fatalf("a write to a broken store: %d, want 503", code)
+	}
+	if code, _ := do(t, "GET", srv.URL+"/healthz", ""); code != 503 {
+		t.Fatalf("healthz of a broken store: %d, want 503", code)
+	}
+	if code, body := do(t, "GET", srv.URL+"/notes", ""); code != 200 || strings.TrimSpace(body) != `["fine"]` {
+		t.Fatalf("reads still work: %d %q", code, body)
+	}
+}
+
+func TestTheStoreHoldsAtMostTenThousandNotes(t *testing.T) {
+	srv, s := start(t, t.TempDir())
+	s.notes = make([]string, maxNotes-1)
+	if code, body := do(t, "POST", srv.URL+"/notes", "the last"); code != 201 || strings.TrimSpace(body) != `{"n":10000}` {
+		t.Fatalf("the 10,000th note: %d %q", code, body)
+	}
+	code, body := do(t, "POST", srv.URL+"/notes", "one too many")
+	if code != 507 || !strings.Contains(body, "10000 notes") {
+		t.Fatalf("a further note: %d %q, want 507 with the reason", code, body)
+	}
+	if code, _ := do(t, "GET", srv.URL+"/healthz", ""); code != 200 {
+		t.Fatalf("a full store is still healthy: %d", code)
+	}
+}
+
+func TestSlowIsCappedAtThreeHundredInItsFirstLine(t *testing.T) {
+	srv, _ := start(t, t.TempDir())
+	resp, err := http.Get(srv.URL + "/slow?seconds=100000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if line != "second 1 of 300\n" {
+		t.Fatalf("first line: %q", line)
+	}
+}
+
+func TestConcurrentPostsAreNumberedOnceEach(t *testing.T) {
+	srv, _ := start(t, t.TempDir())
+	const posts = 60
+	numbers := make([]int, posts)
+	var wg sync.WaitGroup
+	for i := 0; i < posts; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Post(srv.URL+"/notes", "text/plain", strings.NewReader(fmt.Sprintf("note %d", i)))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			var got map[string]int
+			if err := json.NewDecoder(resp.Body).Decode(&got); err != nil || resp.StatusCode != 201 {
+				t.Errorf("post %d: %d %v", i, resp.StatusCode, err)
+				return
+			}
+			numbers[i] = got["n"]
+		}()
+	}
+	wg.Wait()
+	seen := map[int]bool{}
+	for _, n := range numbers {
+		if n < 1 || n > posts || seen[n] {
+			t.Fatalf("numbers are not one to %d, each once: %v", posts, numbers)
+		}
+		seen[n] = true
+	}
+	_, body := do(t, "GET", srv.URL+"/notes", "")
+	var all []string
+	if err := json.Unmarshal([]byte(body), &all); err != nil || len(all) != posts {
+		t.Fatalf("the list: %d notes, %v", len(all), err)
+	}
+	have := map[string]bool{}
+	for _, n := range all {
+		have[n] = true
+	}
+	for i := 0; i < posts; i++ {
+		if !have[fmt.Sprintf("note %d", i)] {
+			t.Errorf("note %d is missing", i)
+		}
 	}
 }
