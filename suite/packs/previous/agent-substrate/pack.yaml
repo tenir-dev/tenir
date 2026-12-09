@@ -95,7 +95,7 @@ parameters:
     shape: name
     default: ""
     change: { class: platform-upgrade, undo: restore }
-  # The bucket of an S3-compatible store that a charter of Tenir 0.8.0 or 0.8.1 or 0.8.1 names
+  # The bucket of an S3-compatible store that a charter of Tenir 0.8.0 or 0.8.1 names
   # in its snapshotStorage, with the keys of the Secret
   # ate-snapshot-store-keys, rendered as they render it.
   - name: snapshotEndpoint

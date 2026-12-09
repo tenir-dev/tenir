@@ -587,7 +587,7 @@
           "$ref": "#/$defs/BucketName"
         },
         "endpoint": {
-          "description": "Where the object store answers, such as\n`https://fsn1.your-objectstorage.com`.",
+          "description": "Where the object store answers, such as\n`https://objects.example.com`.",
           "$ref": "#/$defs/StorageEndpoint"
         },
         "region": {
@@ -609,11 +609,11 @@
       ]
     },
     "SnapshotSettings": {
-      "description": "Agent Substrate's storage settings and the environment of its\nobject-store plugin, under their own names, which Tenir passes on\nunchanged and keeps no list of. The plugin speaks S3 and GCS.",
+      "description": "Agent Substrate's storage settings and the environment of its\nobject-store plugin, under their own names, which Tenir passes on\nunchanged and keeps no list of: which stores the plugin speaks is\nupstream's to say.",
       "type": "object",
       "properties": {
         "plugin": {
-          "description": "The environment of both object-store plugin sidecars, such as\n`ATE_STORAGE_BACKEND: s3` and the `AWS_*` variables its S3 backend\nreads. Without it, the plugin's default backend, GCS, with the\ncredentials of the pods' identity.",
+          "description": "The environment of both object-store plugin sidecars, such as\n`ATE_STORAGE_BACKEND` and the variables its backend reads. Without\nit, the plugin's default backend, with the pods' own identity.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -634,7 +634,7 @@
           ]
         },
         "settings": {
-          "description": "The installer's storage settings: `storage.snapshotLocation`, which\nis needed, such as `s3://acme-snapshots/` or `gs://acme-snapshots/`,\nand the others of the `storage.` group, such as `storage.bucketName`\nand `storage.transferGSAName`, and `gcp.projectID`.",
+          "description": "The installer's storage settings: `storage.snapshotLocation`, which\nis needed, such as `s3://acme-snapshots/`,\nand the others of the `storage.` group, such as `storage.bucketName`\nand `storage.transferGSAName`, and `gcp.projectID`.",
           "type": "object",
           "additionalProperties": {
             "type": "string"

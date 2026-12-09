@@ -42,21 +42,21 @@ expression: report
     {
       "id": "default-storage-class",
       "pack": "agent-substrate",
-      "reason": "standard is the default StorageClass. A volume of 500Gi will be claimed from standard (provisioner rancher.io/local-path): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume, make a StorageClass of a cheaper kind the default, or ask for a higher quota",
+      "reason": "standard is the default StorageClass. A volume of 500Gi will be claimed from standard (provisioner rancher.io/local-path): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume with --database-volume-size, claim it from a StorageClass of a cheaper kind with --database-storage-class, make a StorageClass of a cheaper kind the default, or ask for a higher quota",
       "source": "Agent Substrate v1.0.1, manifests/ate-install/postgres/postgres.yaml: the bundled PostgreSQL claims a 500Gi ReadWriteOnce volume without a storage class",
       "status": "met"
     },
     {
       "id": "snapshot-storage",
       "pack": "agent-substrate",
-      "reason": "nothing is given for snapshots: give Agent Substrate's storage settings, storage.snapshotLocation at least (--snapshot-setting), and the Secret its object-store plugin reads, if any (--snapshot-secret)",
+      "reason": "nothing is given for snapshots: give Agent Substrate's storage settings, storage.snapshotLocation at least (--snapshot-setting), and the Secret its object-store plugin reads, if any (--snapshot-secret), or a charter that names them (--charter)",
       "source": "Agent Substrate v1.0.1, docs/guides/operator-install.md, Settings: storage.*. Tenir, docs/reference/upstream.md, Snapshot storage",
       "status": "unknown"
     },
     {
       "id": "default-storage-class",
       "pack": "ax",
-      "reason": "standard is the default StorageClass. A volume of 10Gi will be claimed from standard (provisioner rancher.io/local-path): on a cloud, its disk quota must allow 10Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume, make a StorageClass of a cheaper kind the default, or ask for a higher quota",
+      "reason": "standard is the default StorageClass. A volume of 10Gi will be claimed from standard (provisioner rancher.io/local-path): on a cloud, its disk quota must allow 10Gi, or the volume is never made and the install fails. If it does not, make a StorageClass of a cheaper kind the default, or ask for a higher quota",
       "source": "AX [pinned commit], docs/installation.md, Prerequisites: a default StorageClass for PostgreSQL's 10 GiB ReadWriteOnce volume",
       "status": "met"
     },
@@ -84,7 +84,7 @@ expression: report
     {
       "id": "room",
       "pack": "platform",
-      "reason": "10250m CPU and 5.3 GiB are free, the platform needs 3200m CPU and 3.2 GiB: 2310m CPU and 1.8 GiB for agent-substrate, 200m CPU and 384 MiB for ax, 190m CPU and 576 MiB for tenir, and 500m CPU and 512 MiB for the worker pool at its least, one worker for AX's canary. The charter's allocations add a worker for each run they allow at once: give the charter with --charter to count them",
+      "reason": "10250m CPU and 5.3 GiB are free, the platform needs 690m CPU and 1.1 GiB besides agent-substrate and ax, which are there already: 190m CPU and 576 MiB for tenir, and 500m CPU and 512 MiB for the worker pool at its least, one worker for AX's canary. The charter's allocations add a worker for each run they allow at once: give the charter with --charter to count them",
       "source": "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it",
       "status": "met"
     }

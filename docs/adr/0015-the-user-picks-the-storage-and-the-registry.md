@@ -1,4 +1,4 @@
-# 0008. The user picks the storage and the registry, and Tenir uses them as given
+# 0015. The user picks the storage and the registry, and Tenir uses them as given
 
 This record explains why Tenir takes the snapshot store and the registry as the user's configuration, used with the user's own credentials, instead of choosing a kind of either. It is for contributors who change the charter, onboarding, preflight or a pack's settings.
 
@@ -28,7 +28,7 @@ The user picks the storage and the registry, passes them to Tenir as configurati
 2. **Credentials stay the user's.** The user makes each credential, with the rights they choose, where the component that reads it runs: a Secret in that namespace, which the charter names, an identity bound to the component's service account, or the nodes' own credentials. Tenir reads no key file and writes no credential Secret for a store or a registry. Onboarding says what to make and where, and waits until it is there.
 3. **A registry only where Tenir needs one.** Pack images run from the references the release pins, unless the charter names a registry to pull them from. Copying them there is the user's step, with `tenir copy-images` if they want it, and not a step of onboarding. Tenir needs a registry only for what it builds, the wrapped images: the charter names that registry and the Secret that may push to it.
 4. **Checks confirm, never choose.** Preflight checks what it can judge without knowing the provider: that the settings are given, and that each Secret the charter names exists. It never refuses a store or a registry for its kind. The first snapshot that Agent Substrate writes proves the store works, and when it fails, Tenir shows the plugin's own error.
-5. **What the consumer cannot speak is upstream's limit.** Agent Substrate's plugin speaks S3 and GCS. A store that speaks neither, and the GCS signature fault in its S3 path, are for upstream to fix, not for Tenir to work around one provider at a time. Tenir's patch of upstream's base manifests stays: upstream sets the backend to `gcs` as a literal there, and the patch is what lets the user's setting reach the plugin at all ([Snapshot storage](../reference/upstream.md#snapshot-storage)).
+5. **What the consumer cannot speak is upstream's limit.** Which stores Agent Substrate's plugin speaks is upstream's to say. A store it does not speak, or a fault in how it speaks one, such as [#184](https://github.com/tenir-dev/tenir/issues/184), is for upstream to fix, not for Tenir to work around one provider at a time. Tenir's patch of upstream's base manifests stays: upstream sets the backend to `gcs` as a literal there, and the patch is what lets the user's setting reach the plugin at all ([Snapshot storage](../reference/upstream.md#snapshot-storage)).
 
 ## Consequences
 
