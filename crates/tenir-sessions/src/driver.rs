@@ -183,6 +183,9 @@ pub enum ReachOutcome {
     /// A half-made session that never ran, whose policy Substrate refused:
     /// removed, so that an open leaves a whole session or nothing (S1).
     Removed,
+    /// The session went during the pass: an open undid it, or it was
+    /// deleted.
+    Gone,
 }
 
 /// What a delete came to.
@@ -647,7 +650,7 @@ impl<L: Lease> Driver<L> {
                 let actor = match self.control.get_actor(&self.atespace, actor.name()).await {
                     Ok(actor) => actor,
                     // An open undid it meanwhile.
-                    Err(ControlError::NotFound(_)) => return Ok(ReachOutcome::Removed),
+                    Err(ControlError::NotFound(_)) => return Ok(ReachOutcome::Gone),
                     Err(e) => return Err(e.into()),
                 };
                 match self.complete(&actor, &rules).await {

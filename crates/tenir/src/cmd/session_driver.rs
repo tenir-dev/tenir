@@ -221,7 +221,7 @@ fn lines(tick: &Tick) -> impl Iterator<Item = String> + '_ {
             Ok(done) => {
                 for r in done {
                     match &r.outcome {
-                        Ok(ReachOutcome::Policy(EgressOutcome::Unchanged)) => {}
+                        Ok(ReachOutcome::Policy(EgressOutcome::Unchanged) | ReachOutcome::Gone) => {}
                         Ok(ReachOutcome::Policy(EgressOutcome::Replaced)) => said.push(format!(
                             "brought the egress policy of {} session {} to the agent's rules",
                             a.agent, r.actor
