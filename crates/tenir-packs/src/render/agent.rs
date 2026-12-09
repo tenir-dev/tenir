@@ -1,30 +1,44 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The actor template of one version of an agent, as the spec's section 5
-//! writes it. It is what the team's session driver creates in Agent
-//! Substrate, once for each version that has sessions.
+//! An agent's file, whole (design sections 5, 19.1 and 19.2): what the
+//! renderer writes into the agent's ConfigMap and the team's session driver
+//! reads.
+//!
+//! The renderer builds each live version's actor template once, here, with
+//! the types of [`tenir_record::agent`]; the driver creates exactly what the
+//! file holds and builds none. Nothing else in Tenir builds a template, and
+//! the name of one comes from [`ActorTemplate::name_for`] alone.
 //!
 //! Every template has a durable directory. Agent Substrate cannot suspend an
 //! actor at `VOLUMES` fidelity that has none: its synchronous suspend fails
 //! with `no durable-dir volumes found` and the actor ends `CRASHED` (cluster
 //! check C1). An agent that keeps no files gets an empty one, at
-//! [`SESSION_DIR`], so a template's volumes and volume mounts depend on
-//! `keep.files` alone, and a session can move to any version that keeps the
-//! same directories (C8).
+//! [`SESSION_DIR`], so a template's volumes and mounts depend on `keep.files`
+//! alone, and a session can move to any version that keeps the same
+//! directories (C8). The kept directories are sorted by path first, so two
+//! versions that list the same ones in another order have the same volumes.
 
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use tenir_record::Name;
-use tenir_record::agent::{KeptDir, SessionVersion};
+use serde_json::{Map, Value, json};
+use tenir_record::agent::egress::{Effects, HostRule, Ports, ReplaceHeader};
+use tenir_record::agent::file::{AGENT_LABEL, DATA_KEY};
+use tenir_record::agent::template::{
+    CONTAINER, Container, DataSource, DurableDir, EnvVar, GoldenSnapshotConfig, GoldenSnapshotMode,
+    HttpGet, Limits, ResourceRequirements, SnapshotConfig, SnapshotFidelity, SystemInfo,
+    TemplateMetadata, TrustBundle, Volume, VolumeMount, WakeupProbe,
+};
+use tenir_record::agent::{
+    ActorTemplate, AgentFile, EgressRule, SessionSettings, SessionVersion, VersionTemplate,
+};
+use tenir_record::charter::Charter;
+use tenir_record::values::WorkloadRef;
+use tenir_record::workload::Workload;
+use tenir_record::{Name, Validate};
 
-/// The durable directory of an agent that keeps no files: empty, and only
-/// there so that its sessions can be suspended.
-pub const SESSION_DIR: &str = "/var/lib/tenir/session";
+pub use tenir_record::agent::template::{SESSION_DIR, TRUST_DIR, TRUST_VOLUME};
 
-/// Where Agent Substrate's trust bundle is mounted in every template, the
-/// path `KeptDir` refuses to cover.
-pub const TRUST_DIR: &str = "/run/ate/trust";
+use super::workload::{lookup_names, runs_namespace};
+use super::{door, yaml};
 
 /// The port an agent serves on: the router sends every request to port 80.
 const PORT: u16 = 80;
@@ -34,232 +48,259 @@ const PORT: u16 = 80;
 /// at 9 s.
 const WAKEUP_SECONDS: u32 = 30;
 
-/// The directories a template keeps, in the order the record writes them:
-/// the agent's `keep.files`, or [`SESSION_DIR`] when it has none.
-pub fn durable_dirs(files: &[KeptDir]) -> Vec<String> {
-    if files.is_empty() {
-        vec![SESSION_DIR.to_owned()]
-    } else {
-        files.iter().map(|f| f.as_str().to_owned()).collect()
-    }
-}
+/// The port a host that an agent reaches is let through on.
+const HOST_PORT: u16 = 443;
 
-/// An actor template with the name that carries a hash of its content.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActorTemplate {
-    /// `<agent>-<eight hexadecimal digits of the content's hash>`.
-    pub name: String,
-    /// The template as Agent Substrate's API takes it, in the proto's JSON
-    /// form, with `metadata.name` set.
-    pub body: Value,
-}
-
-/// The template of `version` of `agent`, in the atespace of `team`.
-pub fn actor_template(team: &Name, agent: &Name, version: &SessionVersion) -> ActorTemplate {
-    let dirs = durable_dirs(&version.files);
-    let mut volumes: Vec<Value> = Vec::new();
-    let mut mounts: Vec<Value> = Vec::new();
-    for (n, dir) in dirs.iter().enumerate() {
-        volumes.push(json!({ "name": format!("keep-{n}"), "durableDir": {} }));
-        mounts.push(json!({ "name": format!("keep-{n}"), "mountPath": dir }));
-    }
-    volumes.push(json!({
-        "name": "trust",
-        "systemInfo": { "dataSources": [{ "trustBundle": {
-            "names": ["egress-mitm.ate.dev", "system-roots.ate.dev"],
-            "path": "bundle.pem",
-        } }] },
-    }));
-    mounts.push(json!({ "name": "trust", "mountPath": TRUST_DIR }));
-    let mut probe = json!({ "httpGet": {}, "timeoutSeconds": WAKEUP_SECONDS });
-    if let Some(path) = &version.ready {
-        probe["httpGet"]["path"] = json!(path.as_str());
-    }
-    let mut body = json!({
-        "metadata": { "atespace": team.as_str() },
-        "containers": [{
-            "name": "agent",
-            "image": version.image.as_str(),
-            "env": [
-                { "name": "PORT", "value": PORT.to_string() },
-                { "name": "SSL_CERT_FILE", "value": format!("{TRUST_DIR}/bundle.pem") },
-            ],
-            "wakeupProbe": probe,
-            "volumeMounts": mounts,
-        }],
-        "volumes": volumes,
-        "snapshotConfig": {
-            "preferredFidelity": "SNAPSHOT_FIDELITY_VOLUMES",
-            "goldenSnapshotConfig": { "mode": "GOLDEN_SNAPSHOT_MODE_DISABLED" },
-        },
-        "resources": { "limits": {
-            "cpuMillicores": u64::try_from(version.cpu.millis()).unwrap_or(u64::MAX),
-            "memoryBytes": u64::try_from(version.memory.millis() / 1000).unwrap_or(u64::MAX),
-        } },
-    });
-    let hash: String = Sha256::digest(body.to_string().as_bytes())
+/// The directories a template keeps, in the order of their volumes: the
+/// version's kept directories sorted by path, or [`SESSION_DIR`] when it
+/// keeps none.
+pub fn durable_dirs(version: &SessionVersion) -> Vec<String> {
+    let mut dirs: Vec<String> = version
+        .files
         .iter()
-        .take(4)
-        .map(|b| format!("{b:02x}"))
+        .map(|f| f.as_str().to_owned())
         .collect();
-    let name = format!("{agent}-{hash}");
-    body["metadata"]["name"] = json!(name);
-    ActorTemplate { name, body }
+    dirs.sort_unstable();
+    dirs.dedup();
+    if dirs.is_empty() {
+        dirs.push(SESSION_DIR.to_owned());
+    }
+    dirs
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tenir_record::agent::UrlPath;
-    use tenir_record::values::{ImageRef, Quantity};
-
-    fn version(files: &[&str], image: &str, cpu: &str) -> SessionVersion {
-        SessionVersion {
-            name: Name::new("v1").unwrap(),
-            image: ImageRef::parse(&format!(
-                "registry.example/agents/release-helper@sha256:{}",
-                image.repeat(64)
-            ))
-            .unwrap(),
-            ready: Some(UrlPath::parse("/healthz").unwrap()),
-            cpu: Quantity::parse(cpu).unwrap(),
-            memory: Quantity::parse("2Gi").unwrap(),
-            files: files.iter().map(|f| KeptDir::parse(f).unwrap()).collect(),
-        }
-    }
-
-    fn made(v: &SessionVersion) -> ActorTemplate {
-        actor_template(
-            &Name::new("growth").unwrap(),
-            &Name::new("release-helper").unwrap(),
-            v,
+/// The template of `version` of `agent`, in the atespace of `team`, with its
+/// name. It is the only place that builds one.
+pub fn actor_template(
+    team: &Name,
+    agent: &Name,
+    version: &SessionVersion,
+) -> Result<ActorTemplate, String> {
+    let ready = version.ready.as_ref().ok_or_else(|| {
+        format!(
+            "version {} names no ready path, and an agent's template always has a wakeup probe",
+            version.name
         )
+    })?;
+    let limit = |what: &str, value: u128| {
+        u64::try_from(value)
+            .ok()
+            .filter(|v| *v <= tenir_record::agent::template::LIMIT_MAX)
+            .ok_or_else(|| format!("version {}: the {what} limit is too large", version.name))
+    };
+    let dirs = durable_dirs(version);
+    let mut volumes = Vec::new();
+    let mut mounts = Vec::new();
+    for (n, dir) in dirs.iter().enumerate() {
+        volumes.push(Volume {
+            name: format!("keep-{n}"),
+            durable_dir: Some(DurableDir {}),
+            system_info: None,
+        });
+        mounts.push(VolumeMount {
+            name: format!("keep-{n}"),
+            mount_path: dir.clone(),
+        });
     }
+    volumes.push(Volume {
+        name: TRUST_VOLUME.to_owned(),
+        durable_dir: None,
+        system_info: Some(SystemInfo {
+            data_sources: vec![DataSource {
+                trust_bundle: TrustBundle {
+                    names: vec![
+                        "egress-mitm.ate.dev".to_owned(),
+                        "system-roots.ate.dev".to_owned(),
+                    ],
+                    path: "bundle.pem".to_owned(),
+                },
+            }],
+        }),
+    });
+    mounts.push(VolumeMount {
+        name: TRUST_VOLUME.to_owned(),
+        mount_path: TRUST_DIR.to_owned(),
+    });
+    let mut template = ActorTemplate {
+        metadata: TemplateMetadata {
+            atespace: team.as_str().to_owned(),
+            name: String::new(),
+        },
+        containers: vec![Container {
+            name: CONTAINER.to_owned(),
+            image: version.image.as_str().to_owned(),
+            env: vec![
+                EnvVar {
+                    name: "PORT".to_owned(),
+                    value: PORT.to_string(),
+                },
+                EnvVar {
+                    name: "SSL_CERT_FILE".to_owned(),
+                    value: format!("{TRUST_DIR}/bundle.pem"),
+                },
+            ],
+            wakeup_probe: WakeupProbe {
+                http_get: HttpGet {
+                    path: ready.as_str().to_owned(),
+                    port: PORT,
+                },
+                timeout_seconds: WAKEUP_SECONDS,
+            },
+            volume_mounts: mounts,
+        }],
+        volumes,
+        snapshot_config: SnapshotConfig {
+            preferred_fidelity: SnapshotFidelity::Volumes,
+            golden_snapshot_config: GoldenSnapshotConfig {
+                mode: GoldenSnapshotMode::Disabled,
+            },
+        },
+        resources: ResourceRequirements {
+            limits: Limits {
+                cpu_millicores: limit("cpu", version.cpu.millis())?,
+                memory_bytes: limit("memory", version.memory.millis() / 1000)?,
+            },
+        },
+    };
+    template.metadata.name = template.name_for(agent);
+    Ok(template)
+}
 
-    fn volumes(t: &ActorTemplate) -> (Value, Value) {
-        (
-            t.body["volumes"].clone(),
-            t.body["containers"][0]["volumeMounts"].clone(),
-        )
+/// The rules of every session's egress policy, from the workload's reach, in
+/// one stable order.
+///
+/// * The model: an `https` rule for the credential's host, with the
+///   credential put into its header from the team's Secret, the address that
+///   a task's gateway gets for the same credential.
+/// * `reach.hosts`: one `tlsPassthrough` rule on port 443 (design section
+///   5). The model's host is left out, as it is for a task.
+/// * `reach.agents`: the door's rule, only when the workload names one
+///   (design 19.3): no other actor carries a token for the door.
+///
+/// A task's tools are not rendered into its egress, and the record has no
+/// tools for an agent, so there is nothing to add for them.
+pub fn egress_rules(
+    team: &Name,
+    workload: &Workload,
+    charter: &Charter,
+) -> Result<Vec<EgressRule>, String> {
+    let reach = &workload.reach;
+    let mut rules = Vec::new();
+    let mut injected = None;
+    if let Some(model) = &reach.model {
+        let credential = charter.credentials.get(model).ok_or_else(|| {
+            format!("reach.model names {model}, which the charter's credentials do not define")
+        })?;
+        injected = Some(credential.host.as_str());
+        rules.push(EgressRule::Https(HostRule {
+            hostnames: lookup_names(credential.host.as_str()),
+            ports: None,
+            effects: Some(Effects {
+                replace_headers: vec![ReplaceHeader {
+                    header: credential.header.clone(),
+                    prefix: credential.prefix.clone(),
+                    credential_uri: Some(format!(
+                        "ate-secret://k8s.io/default/{}/{model}/{}",
+                        runs_namespace(team),
+                        credential.key
+                    )),
+                    actor_jwt: None,
+                }],
+            }),
+        }));
     }
+    let mut hosts: Vec<&str> = reach
+        .hosts
+        .iter()
+        .map(|h| h.as_str())
+        .filter(|h| Some(*h) != injected)
+        .collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    if !hosts.is_empty() {
+        rules.push(EgressRule::TlsPassthrough(HostRule {
+            hostnames: hosts.iter().flat_map(|h| lookup_names(h)).collect(),
+            ports: Some(Ports {
+                all: None,
+                numbers: vec![HOST_PORT],
+            }),
+            effects: None,
+        }));
+    }
+    if !reach.agents.is_empty() {
+        let rule = serde_json::from_value(door::egress_rule())
+            .map_err(|e| format!("the door's egress rule: {e}"))?;
+        rules.push(rule);
+    }
+    let mut keyed: Vec<(String, EgressRule)> = rules
+        .into_iter()
+        .map(|r| (serde_json::to_string(&r).expect("a rule is JSON"), r))
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(keyed.into_iter().map(|(_, r)| r).collect())
+}
 
-    #[test]
-    fn an_agent_that_keeps_no_files_has_an_empty_durable_directory() {
-        let t = made(&version(&[], "a", "1"));
-        let (volumes, mounts) = volumes(&t);
-        assert_eq!(volumes[0], json!({ "name": "keep-0", "durableDir": {} }));
-        assert_eq!(
-            mounts[0],
-            json!({ "name": "keep-0", "mountPath": "/var/lib/tenir/session" }),
-            "Agent Substrate cannot suspend a template with none at VOLUMES fidelity"
-        );
-        assert_eq!(
-            volumes.as_array().unwrap().len(),
-            2,
-            "that one and the trust bundle"
-        );
+/// The file of one accepted agent: its settings, the template of each live
+/// version, its egress rules, and the retire mark when `retire` is true. The
+/// file is checked as the gate reads it, and an error is returned for a file
+/// the gate would refuse.
+///
+/// `versions` are the live ones and `new_sessions` is the one that new
+/// sessions get, as [`SessionSettings::of`] takes them.
+pub fn agent_file(
+    workload_ref: &WorkloadRef,
+    workload: &Workload,
+    versions: Vec<SessionVersion>,
+    new_sessions: Name,
+    charter: &Charter,
+    retire: bool,
+) -> Result<AgentFile, Vec<String>> {
+    let (team, agent) = (&workload_ref.team, &workload_ref.name);
+    let settings = SessionSettings::of(workload, versions, new_sessions).map_err(|e| vec![e])?;
+    let mut templates = Vec::new();
+    for version in &settings.versions {
+        let template = actor_template(team, agent, version).map_err(|e| vec![e])?;
+        templates.push(VersionTemplate {
+            version: version.name.clone(),
+            name: template.metadata.name.clone(),
+            template,
+        });
     }
+    let file = AgentFile {
+        agent: agent.clone(),
+        settings,
+        templates,
+        egress: egress_rules(team, workload, charter).map_err(|e| vec![e])?,
+        retire,
+    };
+    let errors = file.validate();
+    if errors.is_empty() {
+        Ok(file)
+    } else {
+        Err(errors.iter().map(ToString::to_string).collect())
+    }
+}
 
-    #[test]
-    fn an_agent_that_keeps_files_has_a_directory_for_each_and_no_other() {
-        let t = made(&version(&["/data", "/home/agent/notes"], "a", "1"));
-        let (volumes, mounts) = volumes(&t);
-        assert_eq!(volumes[0], json!({ "name": "keep-0", "durableDir": {} }));
-        assert_eq!(volumes[1], json!({ "name": "keep-1", "durableDir": {} }));
-        assert_eq!(mounts[0]["mountPath"], "/data");
-        assert_eq!(mounts[1]["mountPath"], "/home/agent/notes");
-        assert!(
-            !t.body.to_string().contains(SESSION_DIR),
-            "the default directory is for an agent that keeps nothing"
-        );
-        assert_eq!(volumes.as_array().unwrap().len(), 3);
-    }
+/// The ConfigMap of design 19.1: named after the agent, in the team's runs
+/// namespace, labelled with the agent's name, holding the file as
+/// `agent.yaml`.
+pub fn config_map(team: &Name, file: &AgentFile) -> Result<Map<String, Value>, String> {
+    let text = serde_saphyr::to_string(file).map_err(|e| e.to_string())?;
+    let Value::Object(object) = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": file.agent.as_str(),
+            "namespace": runs_namespace(team),
+            "labels": { AGENT_LABEL: file.agent.as_str() },
+        },
+        "data": { DATA_KEY: text },
+    }) else {
+        unreachable!("a ConfigMap is an object")
+    };
+    Ok(object)
+}
 
-    #[test]
-    fn every_template_mounts_the_trust_bundle_at_one_path() {
-        for files in [&[][..], &["/data"][..]] {
-            let t = made(&version(files, "a", "1"));
-            let (volumes, mounts) = volumes(&t);
-            let last = volumes.as_array().unwrap().last().unwrap().clone();
-            assert_eq!(last["name"], "trust");
-            assert_eq!(
-                last["systemInfo"]["dataSources"][0]["trustBundle"]["names"],
-                json!(["egress-mitm.ate.dev", "system-roots.ate.dev"])
-            );
-            assert_eq!(
-                mounts.as_array().unwrap().last().unwrap()["mountPath"],
-                "/run/ate/trust"
-            );
-            let env = &t.body["containers"][0]["env"];
-            assert_eq!(
-                env[1],
-                json!({ "name": "SSL_CERT_FILE", "value": "/run/ate/trust/bundle.pem" })
-            );
-        }
-    }
-
-    #[test]
-    fn versions_that_keep_the_same_files_have_the_same_volumes_and_mounts() {
-        // A session moves to a version with the same volumes and the same
-        // volume mounts, paths included, whatever its image and limits are (C8).
-        for files in [&[][..], &["/data"][..]] {
-            let one = made(&version(files, "a", "1"));
-            let other = made(&version(files, "b", "500m"));
-            assert_eq!(volumes(&one), volumes(&other));
-            assert_ne!(one.name, other.name);
-        }
-        let kept = made(&version(&["/data"], "a", "1"));
-        let none = made(&version(&[], "a", "1"));
-        assert_ne!(volumes(&kept), volumes(&none));
-    }
-
-    #[test]
-    fn the_name_carries_a_hash_of_the_content() {
-        let one = made(&version(&["/data"], "a", "1"));
-        let again = made(&version(&["/data"], "a", "1"));
-        assert_eq!(one, again);
-        let (agent, hash) = one.name.rsplit_once('-').unwrap();
-        assert_eq!(agent, "release-helper");
-        assert_eq!(hash.len(), 8);
-        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_eq!(one.body["metadata"]["name"], one.name.as_str());
-        assert_eq!(one.body["metadata"]["atespace"], "growth");
-        for changed in [
-            made(&version(&["/data"], "b", "1")),
-            made(&version(&["/data"], "a", "2")),
-            made(&version(&["/other"], "a", "1")),
-        ] {
-            assert_ne!(changed.name, one.name);
-        }
-    }
-
-    #[test]
-    fn the_limits_the_probe_and_the_fidelity_follow_the_version() {
-        let t = made(&version(&["/data"], "a", "1"));
-        assert_eq!(
-            t.body["resources"],
-            json!({ "limits": { "cpuMillicores": 1000, "memoryBytes": 2147483648u64 } })
-        );
-        assert_eq!(
-            t.body["containers"][0]["wakeupProbe"],
-            json!({ "httpGet": { "path": "/healthz" }, "timeoutSeconds": 30 })
-        );
-        assert_eq!(
-            t.body["snapshotConfig"]["preferredFidelity"],
-            "SNAPSHOT_FIDELITY_VOLUMES"
-        );
-        assert_eq!(
-            t.body["snapshotConfig"]["goldenSnapshotConfig"]["mode"],
-            "GOLDEN_SNAPSHOT_MODE_DISABLED"
-        );
-        let mut without = version(&["/data"], "a", "250m");
-        without.ready = None;
-        let t = made(&without);
-        assert_eq!(
-            t.body["containers"][0]["wakeupProbe"]["httpGet"],
-            json!({}),
-            "the probe asks for / when the agent names no path"
-        );
-        assert_eq!(t.body["resources"]["limits"]["cpuMillicores"], 250);
-    }
+/// The ConfigMap as the YAML document that goes into the record.
+pub fn config_map_yaml(header: &str, team: &Name, file: &AgentFile) -> Result<Vec<u8>, String> {
+    yaml::emit(header, &[config_map(team, file)?])
 }

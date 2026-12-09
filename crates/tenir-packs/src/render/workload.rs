@@ -295,7 +295,7 @@ type Files = Vec<(RecordPath, Vec<Map<String, Value>>, u32)>;
 /// relay forwards only the names that a rule lists, so a `.svc` host is
 /// listed with its `.cluster.local` name too, as AX's own tests list their
 /// echo server.
-fn lookup_names(host: &str) -> Vec<String> {
+pub(super) fn lookup_names(host: &str) -> Vec<String> {
     let mut names = vec![host.to_owned()];
     if host.ends_with(".svc") {
         names.push(format!("{host}.cluster.local"));
