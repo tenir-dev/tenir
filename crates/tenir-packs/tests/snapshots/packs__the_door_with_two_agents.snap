@@ -266,6 +266,7 @@ data:
                 - remove_on_match:
                     key_matcher:
                       prefix: tenir-door-
+                - remove: x-request-id
             generate_request_id: true
             http_filters:
             - name: strip_caller_headers
@@ -371,6 +372,9 @@ data:
                 "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
                 suppress_envoy_headers: true
             internal_address_config:
+              cidr_ranges:
+              - address_prefix: "255.255.255.255"
+                prefix_len: 32
               unix_sockets: false
             merge_slashes: true
             normalize_path: true

@@ -579,6 +579,16 @@ fn strip_caller_prefixes() -> Vec<Value> {
         .collect()
 }
 
+/// What the door's own listener drops before a route is chosen: the
+/// caller's steering headers, and the caller's request id, so that the
+/// connection manager makes the door's own (CI's job `door` saw a caller's
+/// `x-request-id` reach the router while the door only declined to keep it).
+fn edge_mutations() -> Vec<Value> {
+    let mut mutations = strip_caller_prefixes();
+    mutations.push(json!({ "remove": "x-request-id" }));
+    mutations
+}
+
 /// An early header mutation: it runs before a route is chosen and before
 /// any filter.
 fn early_mutation(mutations: Vec<Value>) -> Value {
@@ -758,11 +768,14 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
                             // is trusted.
                             "use_remote_address": true,
                             "xff_num_trusted_hops": 0,
-                            "internal_address_config": { "unix_sockets": false },
+                            // No address is internal: one range that holds
+                            // no caller's address, since an empty list can
+                            // mean Envoy's own private ranges.
+                            "internal_address_config": { "unix_sockets": false, "cidr_ranges": [{ "address_prefix": "255.255.255.255", "prefix_len": 32 }] },
                             "generate_request_id": true,
                             "preserve_external_request_id": false,
                             "common_http_protocol_options": { "headers_with_underscores_action": "REJECT_REQUEST" },
-                            "early_header_mutation_extensions": early_mutation(strip_caller_prefixes()),
+                            "early_header_mutation_extensions": early_mutation(edge_mutations()),
                             // One spelling of a path, so that a route's
                             // prefix and the `_tenir` lock see what the
                             // agent would: dot segments and repeated slashes
@@ -1534,7 +1547,12 @@ mod tests {
             early[0]["typed_config"]["@type"],
             "type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation"
         );
-        assert_eq!(early[0]["typed_config"]["mutations"], dropped);
+        let mut early_dropped = dropped.as_array().unwrap().clone();
+        early_dropped.push(serde_json::json!({ "remove": "x-request-id" }));
+        assert_eq!(
+            early[0]["typed_config"]["mutations"],
+            serde_json::json!(early_dropped)
+        );
         // And again as the first filter, after what the connection manager
         // added itself, such as `x-envoy-external-address`.
         let filters = http_filters(&config);
@@ -1578,7 +1596,7 @@ mod tests {
         assert_eq!(manager["xff_num_trusted_hops"], 0);
         assert_eq!(
             manager["internal_address_config"],
-            serde_json::json!({ "unix_sockets": false }),
+            serde_json::json!({ "unix_sockets": false, "cidr_ranges": [{ "address_prefix": "255.255.255.255", "prefix_len": 32 }] }),
             "no caller's address is internal"
         );
         assert_eq!(manager["generate_request_id"], true);
