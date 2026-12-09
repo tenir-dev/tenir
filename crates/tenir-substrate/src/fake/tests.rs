@@ -179,7 +179,7 @@ async fn c4_a_revert_recovers_a_dead_process_to_the_last_durable_files() {
 // C4: memory kill and killed sandbox.
 
 #[tokio::test]
-async fn c4_a_memory_kill_is_crashed_at_once_with_its_message_and_time() {
+async fn c4_a_memory_kill_is_seen_crashed_2_9_s_after_with_its_message_and_time() {
     let r = rig().await;
     r.actor("m1").await;
     r.running("m1", "saved", KEEP).await;
@@ -345,7 +345,7 @@ async fn c5_the_snapshots_are_what_the_proto_exposes() {
 }
 
 #[tokio::test]
-async fn c5_a_failed_upload_leaves_the_previous_durable_snapshot() {
+async fn assumed_a_failed_upload_leaves_the_previous_durable_snapshot() {
     // The proto has no failed state: dropping the pending snapshot is assumed.
     let r = rig().await;
     r.actor("a1").await;
@@ -370,7 +370,7 @@ async fn c5_a_failed_upload_leaves_the_previous_durable_snapshot() {
 }
 
 #[tokio::test]
-async fn c5_the_time_of_the_last_save_is_the_durable_snapshots_capture_time() {
+async fn assumed_the_stand_ins_last_save_is_the_durable_snapshots_capture_time() {
     let r = rig().await;
     r.actor("a1").await;
     assert_eq!(r.fake.last_save(A, "a1"), None);
@@ -462,10 +462,8 @@ async fn proto_the_workers_actor_count_bounds_placement_too() {
 // C6, C6b: a draining worker.
 
 #[tokio::test]
-async fn c6_a_drained_worker_shows_draining_at_once_and_takes_no_new_actor() {
+async fn c6b_a_drained_worker_shows_draining_at_once_before_any_sigterm() {
     let r = rig().await;
-    r.fake
-        .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
     r.actor("a1").await;
     assert_eq!(r.fake.request(A, "a1").worker.as_deref(), Some("w1"));
 
@@ -476,22 +474,40 @@ async fn c6_a_drained_worker_shows_draining_at_once_and_takes_no_new_actor() {
         .iter()
         .map(|w| (worker_name(w), worker_state(w)))
         .collect();
-    assert_eq!(
-        states,
-        [
-            ("w1", ate::WorkerState::Draining),
-            ("w2", ate::WorkerState::Active)
-        ]
-    );
-    // Its actor is left alone, and is not signalled yet.
-    assert_eq!(r.state("a1").await, ate::ActorState::Running);
-    assert_eq!(r.fake.request(A, "a1").status, 200);
+    assert_eq!(states, [("w1", ate::WorkerState::Draining)]);
+}
+
+// PROTO (`WorkerState`: a draining worker is "Not schedulable"). No trace shows
+// placement skipping it: in C6 and C6b the request that resumed elsewhere came
+// after the old pod was gone.
+#[tokio::test]
+async fn proto_a_drained_worker_takes_no_new_actor() {
+    let r = rig().await;
+    r.fake
+        .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
+    r.fake.drain_worker("w1");
     r.actor("a2").await;
     assert_eq!(r.fake.request(A, "a2").worker.as_deref(), Some("w2"));
 }
 
-// After SIGTERM: run 13 `checks-c/c06.log` lines 28 to 42 and run 17
-// `checks-c/c06b.log` lines 43 to 57. The driver's synchronous suspend fails
+// ASSUMED: no trace has a request to a running actor on a draining worker,
+// nor says what `drain_worker` does to its actors. The stand-in leaves them
+// alone and answers 200. A test must not depend on it.
+#[tokio::test]
+async fn assumed_a_running_actor_on_a_drained_worker_is_left_alone_and_answered_200() {
+    let r = rig().await;
+    r.actor("a1").await;
+    assert_eq!(r.fake.request(A, "a1").worker.as_deref(), Some("w1"));
+
+    r.fake.drain_worker("w1");
+
+    assert_eq!(r.state("a1").await, ate::ActorState::Running);
+    assert_eq!(r.fake.request(A, "a1").status, 200);
+}
+
+// After SIGTERM: run 13 `checks-c/c06.log` lines 28 to 34 (the `SUSPENDING`
+// reads at 28 to 30) and run 17 `checks-c/c06b.log` lines 43 to 57 (the run
+// without the hook: the failed suspend, the old pod gone +11.7 s). The driver's synchronous suspend fails
 // `UNAVAILABLE`; the actor is `SUSPENDING` and a request gets the router's
 // text with `got: ACTOR_STATE_SUSPENDING`; `CRASHED` is seen only after the old
 // pod is gone, six seconds and more later (`c06.log` line 46: 6 s; `c06b.log`
@@ -557,6 +573,11 @@ async fn c6_after_sigterm_a_plain_images_synchronous_suspend_fails_and_the_actor
         );
     }
     assert_eq!(r.state("a1").await, ate::ActorState::Suspending);
+    assert_eq!(
+        r.fake.take_refusals().len(),
+        2,
+        "the suspend and the resume"
+    );
 
     // The old pod is gone: `CRASHED`, and now a revert works.
     r.fake.advance(Duration::from_secs(6));
@@ -599,6 +620,7 @@ async fn c6_the_clients_retry_of_the_failed_suspend_meets_a_suspending_actor() {
     };
     assert_eq!((call, code), ("SuspendActor", Code::Unimplemented));
     assert_eq!(r.state("a1").await, ate::ActorState::Suspending);
+    assert_eq!(r.fake.take_refusals().len(), 1, "the retry's refusal");
 }
 
 #[tokio::test]
@@ -777,7 +799,7 @@ async fn proto_after_a_detach_a_suspended_actor_is_at_its_durable_snapshot_and_a
 // and a test that cares chooses.
 
 #[tokio::test]
-async fn c11_a_test_chooses_the_worker_an_actor_lands_on() {
+async fn assumed_a_test_chooses_the_worker_an_actor_lands_on() {
     let r = rig().await;
     r.fake
         .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
@@ -804,7 +826,7 @@ async fn c11_a_test_chooses_the_worker_an_actor_lands_on() {
 // design's lifecycle has a row for it.
 
 #[tokio::test]
-async fn c1_a_resume_that_fails_leaves_the_actor_crashed_and_a_revert_recovers_it() {
+async fn c1_a_resume_that_fails_leaves_the_actor_crashed_and_c4s_revert_recovers_it() {
     let r = rig().await;
     r.actor("a1").await;
     r.running("a1", "saved", KEEP).await;
@@ -826,7 +848,7 @@ async fn c1_a_resume_that_fails_leaves_the_actor_crashed_and_a_revert_recovers_i
 // worker's name is its pod's UID, not the pod's name).
 
 #[tokio::test]
-async fn c10_an_empty_worker_has_no_allocated_and_its_name_is_its_pods_uid() {
+async fn c10_an_empty_worker_has_no_allocated_its_name_is_its_pods_uid_and_its_own_uid_differs() {
     let r = rig().await;
     let empty = r.control.list_workers().await.unwrap().remove(0);
     assert_eq!(empty.status.as_ref().unwrap().allocated, None);
@@ -854,4 +876,145 @@ async fn c10_an_empty_worker_has_no_allocated_and_its_name_is_its_pods_uid() {
     assert_eq!(served.worker.as_deref(), Some("w1"));
     let busy = r.control.list_workers().await.unwrap().remove(0);
     assert_eq!(busy.status.unwrap().allocated.unwrap().actors, 1);
+}
+
+// What the stand-in refuses because nothing says what happens: the record, the
+// check at the end of a test, and a refusal with no side effect.
+
+#[tokio::test]
+async fn a_refusal_of_what_is_not_modelled_is_recorded_and_checked_at_the_end() {
+    let r = rig().await;
+    r.actor("a1").await;
+    r.running("a1", "f", b"1").await;
+    r.fake.kill_process(A, "a1");
+
+    let error = r
+        .control
+        .suspend_actor(A, "a1", Durability::Synchronous)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::Other { .. }), "{error}");
+    assert_eq!(r.fake.refusals().len(), 1);
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.fake.assert_no_refusals();
+    }));
+    assert!(ended.is_err(), "a refusal nobody took must fail the test");
+    // The test takes it, as a test whose point is the refusal does.
+    assert_eq!(r.fake.take_refusals().len(), 1);
+    r.fake.assert_no_refusals();
+}
+
+#[tokio::test]
+async fn a_failed_resume_through_resume_actor_is_refused_before_it_changes_anything() {
+    let r = rig().await;
+    r.actor("a1").await;
+    r.running("a1", "saved", KEEP).await;
+    r.suspend("a1", Durability::Synchronous).await;
+    r.fake.fail_next_resume(A, "a1");
+
+    let error = r.control.resume_actor(A, "a1").await.unwrap_err();
+
+    assert!(matches!(error, Error::Other { .. }), "{error}");
+    assert_eq!(r.state("a1").await, ate::ActorState::Suspended);
+    assert_eq!(r.fake.take_refusals().len(), 1);
+    // The failure stays armed for the router.
+    assert_eq!(r.fake.request(A, "a1").status, 503);
+    assert_eq!(r.state("a1").await, ate::ActorState::Crashed);
+}
+
+// The stand-in's panics leave its lock free: a later call still answers.
+
+fn panics(f: impl FnOnce() + std::panic::UnwindSafe) -> bool {
+    std::panic::catch_unwind(f).is_err()
+}
+
+#[tokio::test]
+async fn a_panic_of_the_stand_in_does_not_poison_its_state() {
+    let r = rig().await;
+    r.actor("a1").await;
+    // Not running: a write, a kill.
+    let f = r.fake.clone();
+    assert!(panics(move || f.write_file(A, "a1", "f", b"1")));
+    assert!(r.control.get_actor(A, "a1").await.is_ok());
+    // Not suspended: a detach of a running actor.
+    r.running("a1", "f", b"1").await;
+    let f = r.fake.clone();
+    assert!(panics(move || f.detach(A, "a1")));
+    assert!(r.control.get_actor(A, "a1").await.is_ok());
+    // A request between SIGTERM and the failed suspend (not seen).
+    r.fake.drain_worker("w1");
+    r.fake.sigterm_worker("w1");
+    let f = r.fake.clone();
+    assert!(panics(move || {
+        f.request(A, "a1");
+    }));
+    assert!(r.control.get_actor(A, "a1").await.is_ok());
+    assert_eq!(r.fake.count("GetActor"), 3);
+}
+
+// PROTO: a detach makes the latest local snapshot durable
+// (`ActorSnapshotState.latest_local`, `upload_due_time`).
+
+#[tokio::test]
+async fn proto_a_detach_makes_a_pending_snapshot_durable_and_clears_its_locality() {
+    let r = rig().await;
+    r.actor("a1").await;
+    r.running("a1", "f", b"1").await;
+    r.suspend("a1", Durability::Synchronous).await;
+    r.running("a1", "f", b"2").await;
+    let pending = r.suspend("a1", Durability::Asynchronous).await;
+    assert_eq!(snapshot_states(&pending), [(1, COMPLETED), (2, PENDING)]);
+
+    r.fake.detach(A, "a1");
+
+    let actor = r.control.get_actor(A, "a1").await.unwrap();
+    assert_eq!(snapshot_states(&actor), [(1, COMPLETED), (2, COMPLETED)]);
+    assert!(
+        actor
+            .status
+            .as_ref()
+            .unwrap()
+            .snapshots
+            .iter()
+            .all(|x| x.locality.is_empty())
+    );
+    assert!(!r.fake.upload_pending(A, "a1"));
+    assert_eq!(
+        r.fake.files(A, "a1").get("f").map(Vec::as_slice),
+        Some(&b"2"[..])
+    );
+}
+
+// PROTO: `ActorStatus.snapshots` holds at most 16. Beyond that the stand-in
+// refuses, loudly; what Substrate does was not seen.
+
+#[tokio::test]
+async fn proto_the_snapshot_list_holds_sixteen_and_the_next_asynchronous_suspend_is_refused() {
+    let r = rig().await;
+    r.actor("a1").await;
+    for n in 0..MAX_SNAPSHOTS {
+        r.running("a1", "f", &[u8::try_from(n).unwrap()]).await;
+        r.suspend("a1", Durability::Asynchronous).await;
+        assert!(r.fake.finish_upload(A, "a1"));
+    }
+    let actor = r.control.get_actor(A, "a1").await.unwrap();
+    assert_eq!(
+        actor.status.as_ref().unwrap().snapshots.len(),
+        MAX_SNAPSHOTS
+    );
+
+    r.running("a1", "f", b"last").await;
+    let error = r
+        .control
+        .suspend_actor(A, "a1", Durability::Asynchronous)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::Other { .. }), "{error}");
+    assert_eq!(r.state("a1").await, ate::ActorState::Running);
+    assert_eq!(r.fake.take_refusals().len(), 1);
+    // A synchronous suspend keeps one snapshot, so it is not refused.
+    let again = r.suspend("a1", Durability::Synchronous).await;
+    assert_eq!(again.status.unwrap().snapshots.len(), 1);
 }

@@ -25,12 +25,12 @@
 //! | Behaviour | Follows | Marked |
 //! | --- | --- | --- |
 //! | A template needs a digest-pinned image, limits, and mounts that name declared volumes | the proto's rules (C1 refused nothing of the kind) | PROTO; ASSUMED: the `INVALID_ARGUMENT` code and every message |
-//! | A new actor is `SUSPENDED`, has no worker, no snapshot | C11 (`13/checks-a/c11.log`, `kate create` rows), C5 (`c05.log:7-9`) | SEEN |
+//! | A new actor is `SUSPENDED` and has no worker | C5 (`13/checks-a/c05.log:7-9`: `kate create actor big` lists `ACTOR_STATE_SUSPENDED`, worker `<none>`, version 1) | SEEN for the state and the missing worker. PROTO: it has no snapshot (the proto: a suspend writes the first). C11 timed `CreateActor` (`c11.log:9-17`, 31 to 125 ms, rc 0) and shows no rows |
 //! | A suspend of an actor with no durable directory (at `VOLUMES` fidelity) fails `INTERNAL` with C1's text and leaves the actor `CRASHED` | C1 (`13/checks-a/c01.log:338`, the trace cuts the text short; the note completes it) | SEEN for a synchronous suspend. C10 saw an asynchronous suspend of such an actor return in 46 ms and the actor end `CRASHED` (`13/checks-b/c10.log:61,65`): the end state, not the call's own result. ASSUMED: the asynchronous call's answer (the same as the synchronous one), and the crash message |
 //! | An actor is pointed at another template only while `SUSPENDED`, with the same volumes and mounts; the refusals are `FAILED_PRECONDITION` with C8's texts, the running one ending `(got: ACTOR_STATE_RUNNING)` | C8 (`13/checks-a/c08.log:33,81,86`) | SEEN |
 //! | Updates carry the uid and version they read; a stale one is refused | the proto (`UpdateActorRequest`: uid and version are required preconditions) | PROTO; ASSUMED: the code `ABORTED` and the text |
 //! | A synchronous suspend returns the actor with its snapshot `COMPLETED`, and the older snapshots are gone: after generation 2 only generation 2 was listed | C5 (`13/checks-a/c05.log:21-52`) | SEEN |
-//! | An asynchronous suspend returns with its snapshot `PENDING` and node-local, beside the older durable snapshot; it is durable only when the test calls [`Fake::finish_upload`], and then both are listed, oldest first, both `COMPLETED` | C5 (`c05.log:68` the call returned in 0.578 s; `:69-127` generation 2 `COMPLETED`, generation 3 `PENDING`; `:128` both `COMPLETED` after 304 s) | SEEN. ASSUMED: a newer pending snapshot supersedes an older pending one; several asynchronous suspends in a row keep every durable snapshot until a synchronous one; a failed upload ([`Fake::fail_upload`]) drops the pending snapshot (the proto has no failed state) |
+//! | An asynchronous suspend returns with its snapshot `PENDING`, beside the older durable snapshot; it is durable only when the test calls [`Fake::finish_upload`], and then both are listed, oldest first, both `COMPLETED` | C5 (`c05.log:68` the call returned in 0.578 s; `:69-127` generation 2 `COMPLETED`, generation 3 `PENDING`; `:128` both `COMPLETED` after 304 s) | SEEN. PROTO, not seen: the pending snapshot is node-local (`Snapshot.locality`, `durable_snapshot`; `c05.log:69-127` show generation and state only). ASSUMED: a newer pending snapshot supersedes an older pending one; several asynchronous suspends in a row keep every durable snapshot until a synchronous one, up to 16 (`ActorStatus.snapshots` holds at most 16, `ateapi.proto` `maxItems=16`; the 17th asynchronous suspend is refused loudly, because what Substrate does then was not seen); a failed upload ([`Fake::fail_upload`]) drops the pending snapshot (the proto has no failed state) |
 //! | A suspend of a `SUSPENDED` actor returns it as it is | the proto | PROTO |
 //! | An actor's status lists its snapshots (generation, fidelity, `locality`, state, URI) and `last_assigned_generation`, which never goes down | C5 (`c05.log:21-52` shows the fields), the proto (`ActorStatus`, even during a revert) | SEEN for the fields; PROTO for the rest. The proto has **no time on a snapshot**; [`Fake::last_save`] gives the capture time of the last durable snapshot, for a test to compare with |
 //! | A resume through the router goes to an `ACTIVE` worker with room and restores the files of the latest snapshot, a node-local one included; with `ResumeActor`, `resumed: false` for a running actor | C6 (the router, `13/checks-c/c06.log`), C9 (`13/checks-a/c09.log:15-19`: `ResumeActor` and a synchronous `SuspendActor` answered ok), the proto | SEEN; PROTO: a resume uses the node-local snapshot while it exists |
@@ -39,23 +39,32 @@
 //! | Which worker an actor lands on: C11 saw five sessions started one after another go to two workers in an order that is not first-fit, while the first had room for all | C11 (`13/checks-a/c11.log:29-33`) | SEEN that it is not first-fit; the rule was not seen. The stand-in's choice, the first `ACTIVE` worker with room, is **there to be deterministic**: no test may depend on it. A test that needs a worker says so with [`Fake::place_on`] |
 //! | `ResumeActor` with no room answers `UNAVAILABLE` | the router's 503 text (`13/checks-b/c10.log:29`) | ASSUMED: the call's code (the call was not seen without room) |
 //! | The router ([`Fake::request`]): a suspended actor is resumed and answered; no room: `503 … no worker has room for the actor` | C10 (`c10.log:29,55-57`) | SEEN. Not modelled: the 5 s hold, the 9 s `still resuming` and a parked request that is served when room appears |
-//! | A process that exits leaves the actor `RUNNING`, and a request gets `503 … reset reason: connection termination` ([`Fake::kill_process`]) | C4 (`13/checks-b/c04.log:27,33`) | SEEN. The text is C4's, for a process that exited; C6 never answered a request with it |
-//! | A memory kill ([`Fake::crash_out_of_memory`]) and a killed sandbox ([`Fake::kill_sandbox`]) make the actor `CRASHED` at once, with the crash message and time; a request gets `503 … AssignWorker prerequisite not met … (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)` | C4 (`13/checks-b/c04-m1-after.yaml:15`, `c04-k1-after.yaml`, `c04.log:124`) | SEEN. The memory kill is seen only on a kernel with memory-pressure counters (PSI); on one without, the worker cannot tell (`20-cluster-checks.md`, C4) |
+//! | A process that exits leaves the actor `RUNNING`, and a request gets `503 … reset reason: connection termination` ([`Fake::kill_process`]) | C4 (`13/checks-b/c04.log:27,33`) | SEEN. **That text alone does not prove a dead process**: a request cut by a suspend got the same text (C5, `13/checks-a/c05.log:140`, a 20 s request in flight when the suspend arrived), so a driver must not take it as a dead process without the actor's state. The stand-in returns it only for `kill_process`; C6 never answered a request with it |
+//! | A memory kill ([`Fake::crash_out_of_memory`]) and a killed sandbox ([`Fake::kill_sandbox`]) make the actor `CRASHED`, with the crash message and time, from the moment the test calls them (C4 read it 2.9 s after the trigger, polling every 2 to 3 s, `13/checks-b/c04.log:122-123`: the stand-in has no delay); a request gets `503 … AssignWorker prerequisite not met … (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)` | C4 (`13/checks-b/c04-m1-after.yaml:15`, `c04-k1-after.yaml`, `c04.log:122-124`) | SEEN. The memory kill is seen only on a kernel with memory-pressure counters (PSI); on one without, the worker cannot tell (`20-cluster-checks.md`, C4) |
 //! | A revert of a `RUNNING` (dead process or not) or `CRASHED` actor ends `SUSPENDED` at the last durable snapshot: kept files as of the last durable save, later writes lost | C4 (`13/checks-b/c04.log:105,203`, all three cases), C7 (live running actor) | SEEN. PROTO, not seen: "the crash cleared" and "the last durable one" (C4 never had a pending snapshot and never read the actor back after its reverts). ASSUMED: a revert of a `CRASHED` actor with no durable snapshot gives an empty `SUSPENDED` actor |
-//! | A revert of a `SUSPENDED` actor succeeds only while a snapshot of it has a `locality` (what the proto calls node-local: a reading of ours) and goes back to the last durable one; with none it is `FAILED_PRECONDITION`, "nothing to revert". A revert, a detach ([`Fake::detach`]) or a later checkpoint clears the older copies' `locality` | the proto (`RevertActor`, `Snapshot.locality`); C5 saw the `locality` of a `SUSPENDED` actor's `COMPLETED` snapshot (`13/checks-a/c05.log:32`) | PROTO; ASSUMED: the code, and that a suspend leaves the snapshot node-local until a revert, a detach or a later checkpoint. No check detached or reverted a suspended actor |
+//! | A revert of a `SUSPENDED` actor succeeds only while a snapshot of it has a `locality` (what the proto calls node-local: a reading of ours) and goes back to the last durable one; with none it is `FAILED_PRECONDITION`, "nothing to revert". A revert, a detach ([`Fake::detach`]) or a later checkpoint clears the older copies' `locality`; a detach also makes the latest local snapshot durable (a pending one becomes `COMPLETED`) | the proto (`RevertActor`, `Snapshot.locality`; `ActorSnapshotState.latest_local`, `upload_due_time`); C5 saw the `locality` of a `SUSPENDED` actor's `COMPLETED` snapshot (`13/checks-a/c05.log:32`) | PROTO; ASSUMED: the code, and that a suspend leaves the snapshot node-local until a revert, a detach or a later checkpoint. No check detached or reverted a suspended actor |
 //! | A revert of a `SUSPENDING` (or `RESUMING`, `REVERTING`, `DELETING`) actor is `FAILED_PRECONDITION` | the proto: a revert accepts crashed and running actors and suspended ones with a node-local snapshot | PROTO; ASSUMED: the code and the text |
-//! | A suspend or a resume of a `SUSPENDING` (or `RESUMING`, `REVERTING`, `DELETING`) actor answers `UNIMPLEMENTED` | nothing: no trace and no proto line says what they answer | refused loudly |
+//! | A suspend or a resume of a `SUSPENDING` (or `RESUMING`, `REVERTING`, `DELETING`) actor answers `UNIMPLEMENTED` | nothing: no trace and no proto line says what they answer | refused loudly, and counted ([`Fake::refusals`]) |
 //! | A suspend of a `CRASHED` actor, and `ResumeActor` of one (with the router's text), are `FAILED_PRECONDITION` | the router's text for a crashed actor (`13/checks-b/c04.log:124`) | ASSUMED: both codes; the suspend's text |
-//! | A resume that fails ([`Fake::fail_next_resume`]) leaves the actor `CRASHED`, with no worker; a revert recovers it | C1, the control image (`13/checks-a/c01.log:253-264`: 31.7 s, ten 503s, `CRASHED`, version 3) | SEEN for the end state; the crash message and the 503's text were not read (empty here); `ResumeActor`'s answer: `UNIMPLEMENTED` |
-//! | A worker has a state (`ACTIVE`, `DRAINING`, `UNAVAILABLE`); [`Fake::drain_worker`] shows `DRAINING` at once, before any `SIGTERM`; placement skips it | C6 (`13/checks-c/c06.log:31-32`), C6b (`17/checks-c/c06b.log:54`) | SEEN |
-//! | After [`Fake::sigterm_worker`] a process that does not ignore `SIGTERM` is dead, and the actor reads `RUNNING` until its synchronous suspend fails `UNAVAILABLE` (atelet's text); the actor is then `SUSPENDING` and a request gets `(got: ACTOR_STATE_SUSPENDING, want ACTOR_STATE_SUSPENDED)`; it is `CRASHED` only when the test removes the worker (the old pod is gone, six seconds and more later); one that ignores `SIGTERM` ([`Fake::ignore_sigterm`]), or one suspended before the signal (the `preStop` hook), is suspended and resumes elsewhere with every file | C6 (`13/checks-c/c06.log:28-46`), C6b (`17/checks-c/c06b.log:43-57`) | SEEN. Not seen: what a request gets between the signal and the failed suspend (the stand-in refuses it loudly); the crash message when the old pod goes (ASSUMED: the worker-gone text); that an asynchronous suspend fails the same (ASSUMED) |
+//! | A resume that fails ([`Fake::fail_next_resume`]) leaves the actor `CRASHED`, with no worker; a revert of a `CRASHED` actor recovers it | C1, the control image (`13/checks-a/c01.log:253-264`: 31.7 s, ten 503s, `CRASHED`, version 3); the revert is C4's (`13/checks-b/c04.log:105,203`), C1 reverted nothing | SEEN for the end state; the crash message and the 503's text were not read (empty here). Through `ResumeActor` the answer was not seen: the call is refused loudly (`UNIMPLEMENTED`, counted) **before anything changes**, and the failure stays armed for the router |
+//! | A worker has a state (`ACTIVE`, `DRAINING`, `UNAVAILABLE`); [`Fake::drain_worker`] shows `DRAINING` at once, before any `SIGTERM` | C6b, the runs with the hook (`17/checks-c/c06b.log:104-105,115` and `:125-126,136`: `DRAINING` seen 0.27 to 0.31 s after the pod terminates, the worker's `SIGTERM` 20 s later); C6 (`13/checks-c/c06.log:32,34`: `DRAINING` 0.3 s after the pod's deletion). Without the hook the signal came within the same second (`c06b.log:44,54`) | SEEN |
+//! | Placement skips a worker that is not `ACTIVE` | the proto (`WorkerState`: `DRAINING` is "Pod terminating. Not schedulable."; `UNAVAILABLE` "Not schedulable") | PROTO. No trace shows it: in C6 and C6b the request that resumed elsewhere came after the old pod was gone |
+//! | A request to a running actor on a `DRAINING` worker is answered 200, and [`Fake::drain_worker`] leaves its actors alone | nothing: no trace has a request in that window | ASSUMED |
+//! | After [`Fake::sigterm_worker`] a process that does not ignore `SIGTERM` is dead, and the actor reads `RUNNING` until its synchronous suspend fails `UNAVAILABLE` (atelet's text); the actor is then `SUSPENDING` and a request gets `(got: ACTOR_STATE_SUSPENDING, want ACTOR_STATE_SUSPENDED)`; it is `CRASHED` only when the test removes the worker (the old pod is gone, six seconds and more later); one that ignores `SIGTERM` ([`Fake::ignore_sigterm`]), or one suspended before the signal (the `preStop` hook), is suspended and resumes elsewhere with every file | C6 (`13/checks-c/c06.log:28-30` the `SUSPENDING` reads; `:34` the plain image's failed suspend; `:45-111` the other images: the `log` and `wrapped` ones suspended, `:57,103`, the `exit` one failed like the plain one, `:80`), C6b (`17/checks-c/c06b.log:43,54,57` the run without the hook, the old pod gone +11.7 s; `:99-139` the runs with the `preStop` hook, suspended before the signal) | SEEN. Not seen: what a request gets between the signal and the failed suspend (the stand-in refuses it loudly); the crash message when the old pod goes (ASSUMED: the worker-gone text); that an asynchronous suspend fails the same (ASSUMED) |
 //! | A worker removed without warning ([`Fake::remove_worker`]) crashes its actors at once: `worker pod went away while hosting the actor`; a revert and a request resume them on another worker with the last durable files | C6, killed (`13/checks-c/c06.log:121-139`) | SEEN |
+//! | `DeleteActor` removes an actor at once, in any state, with its egress policy | C9 (`13/checks-a/c09.log:27`: `DeleteActor` answered ok in 17 ms), C7 (`13/checks-b/c07.log:95`); the proto (`DeleteActor`: a running actor's workload is terminated and its worker released before the record is removed) | SEEN that a call answered ok. PROTO for a running actor. ASSUMED: the removal is at once in every state, with no `DELETING` step in between |
+//! | The router ([`Fake::request`]) answers `404 actor <atespace>/<name> not found` for an actor that does not exist | nothing: no trace has the text | ASSUMED: the status and the text |
 //! | A template cannot be deleted while actors point at it | nothing | ASSUMED: the code and the text |
 //! | Times (create, update, crash) come from a clock the test sets ([`Fake::set_time`], [`Fake::advance`]) | the stand-in's own choice, so that the driver's tests can compare times | ASSUMED; the server's real times are its own |
 //! | An egress policy belongs to an actor, is named `default`, and goes with the actor | the proto | PROTO |
 //!
 //! **Not modelled** (the stand-in does not pretend): a request in flight when a
-//! suspend arrives, and a request during a suspend (C5); the resume's duration
+//! suspend arrives, and a request during a suspend (C5). The consequence: such
+//! a request got `503 … connection termination` (`c05.log:140`), the text the
+//! stand-in gives only for a process that exited, so a driver that read that
+//! text alone as a dead process would pass here and could fail on a cluster;
+//! an actor with more than 16 snapshots (the 17th asynchronous suspend is
+//! refused; Substrate's answer was not seen); the resume's duration
 //! and the router's waits (C1, C10); a suspend of an actor whose process has
 //! exited (C4 did not try it: the call answers `UNIMPLEMENTED`); the states
 //! `RESUMING` and `REVERTING`, and `SUSPENDING` except after a failed
@@ -65,7 +74,7 @@
 //! `worker_assignment` instead); `CreateWorker`, `UpdateWorker`,
 //! `DeleteWorker`, `DrainWorker` and the `MarkWorker…` calls (the test sets
 //! them with the methods above); what a lost node does to a node-local
-//! snapshot; what a detach does to a pending snapshot (it panics); fidelities
+//! snapshot; fidelities
 //! other than that the kept files are what a snapshot holds.
 //!
 //! Tests set what goes wrong: [`Fake::fail`] makes the next calls of a method
@@ -87,6 +96,9 @@ use ate::control_server::{Control as Service, ControlServer};
 
 type Key = (String, String);
 
+/// What `ActorStatus.snapshots` holds at most (`ateapi.proto`, `maxItems=16`).
+const MAX_SNAPSHOTS: usize = 16;
+
 /// What C4 saw in `status.crash.message`.
 const OUT_OF_MEMORY: &str = "killed for exceeding its memory limit";
 const SANDBOX_KILLED: &str = "gVisor sandbox exited";
@@ -97,11 +109,6 @@ const CONNECTION_TERMINATION: &str = "upstream connect error or disconnect/reset
 
 /// The state's record of a running actor, for the tests that break it.
 fn running<'a>(s: &'a mut State, k: &Key) -> &'a mut Rt {
-    let is_running = s
-        .actors
-        .get(k)
-        .is_some_and(|a| state_of(a) == ate::ActorState::Running);
-    assert!(is_running, "actor {}/{} is not running", k.0, k.1);
     s.rt.get_mut(k).expect("a running actor has a record")
 }
 
@@ -183,6 +190,9 @@ struct State {
     policies: BTreeMap<String, ate::AccessPolicy>,
     global_policy: Option<ate::AccessPolicy>,
     uids: u64,
+    /// What the stand-in refused with `UNIMPLEMENTED` because neither a
+    /// trace nor the proto says what happens, in order.
+    refused: Vec<String>,
     calls: Vec<(String, Option<String>)>,
     suspends: Vec<i32>,
     faults: Vec<Fault>,
@@ -209,7 +219,23 @@ pub struct Serving {
 impl Drop for Serving {
     fn drop(&mut self) {
         self.task.abort();
+        // A test that ends with a refusal nobody took has passed through a
+        // path the stand-in does not model. (Not while another panic is on its
+        // way: that one is the failure.)
+        if !std::thread::panicking() {
+            self.fake.assert_no_refusals();
+        }
     }
+}
+
+/// Refuses a case the stand-in does not model, and records it: the client
+/// maps `UNIMPLEMENTED` to the same error as a real `INTERNAL`, so a caller
+/// that handles that error generically would pass straight through. The tests
+/// read the record ([`Fake::take_refusals`]); a [`Serving`] dropped with
+/// refusals left fails the test. Call it with the state's guard held.
+fn refuse(s: &mut State, what: String) -> Status {
+    s.refused.push(what.clone());
+    Status::unimplemented(what)
 }
 
 fn key(atespace: &str, name: &str) -> Key {
@@ -611,6 +637,22 @@ impl Fake {
         self.state.lock().expect("the fake's state")
     }
 
+    /// The state, locked, for a test that needs the actor to be running. A
+    /// test's mistake panics with the guard already released, so the state is
+    /// not poisoned and a later call of the server still answers.
+    fn lock_running(&self, k: &Key) -> MutexGuard<'_, State> {
+        let s = self.lock();
+        let is_running = s
+            .actors
+            .get(k)
+            .is_some_and(|a| state_of(a) == ate::ActorState::Running);
+        if !is_running {
+            drop(s);
+            panic!("actor {}/{} is not running", k.0, k.1);
+        }
+        s
+    }
+
     /// Listens on a free local port, in plain HTTP/2.
     pub async fn serve(&self) -> Serving {
         self.listen(None)
@@ -859,9 +901,8 @@ impl Fake {
     /// If the actor is not running.
     pub fn kill_process(&self, atespace: &str, name: &str) {
         let k = key(atespace, name);
-        let mut s = self.lock();
-        let rt = running(&mut s, &k);
-        rt.dead = Some(Dead::Exited);
+        let mut s = self.lock_running(&k);
+        running(&mut s, &k).dead = Some(Dead::Exited);
     }
 
     /// The actor is killed for exceeding its memory limit: `CRASHED` at once
@@ -871,8 +912,7 @@ impl Fake {
     /// If the actor is not running.
     pub fn crash_out_of_memory(&self, atespace: &str, name: &str) {
         let k = key(atespace, name);
-        let mut s = self.lock();
-        running(&mut s, &k);
+        let mut s = self.lock_running(&k);
         crash(&mut s, &k, OUT_OF_MEMORY);
     }
 
@@ -882,8 +922,7 @@ impl Fake {
     /// If the actor is not running.
     pub fn kill_sandbox(&self, atespace: &str, name: &str) {
         let k = key(atespace, name);
-        let mut s = self.lock();
-        running(&mut s, &k);
+        let mut s = self.lock_running(&k);
         crash(&mut s, &k, SANDBOX_KILLED);
     }
 
@@ -895,7 +934,7 @@ impl Fake {
     /// If the actor is not running.
     pub fn write_file(&self, atespace: &str, name: &str, path: &str, content: &[u8]) {
         let k = key(atespace, name);
-        let mut s = self.lock();
+        let mut s = self.lock_running(&k);
         running(&mut s, &k)
             .files
             .insert(path.to_owned(), content.to_vec());
@@ -953,12 +992,14 @@ impl Fake {
     /// The node's copy of the actor's snapshots is detached: no snapshot of a
     /// suspended actor has a `locality` any more, so a revert has nothing
     /// node-local to go back from (PROTO, `Snapshot.locality`: "Detach,
-    /// revert, or a later checkpoint clears it"). No check saw a detach.
+    /// revert, or a later checkpoint clears it"). A detach also makes the
+    /// latest local snapshot durable: a pending one becomes `COMPLETED` (PROTO,
+    /// `ActorSnapshotState.latest_local`: "Unset once a detach has made the
+    /// snapshot durable and begun deleting it", and `upload_due_time`: "a
+    /// promote or detach can upload it sooner"). No check detached an actor.
     ///
     /// # Panics
-    /// If the actor is not suspended, or its upload is still pending: the
-    /// pending snapshot exists only on the node, and what a detach does to it
-    /// was seen nowhere.
+    /// If the actor is not suspended (with the state's lock released first).
     pub fn detach(&self, atespace: &str, name: &str) {
         let k = key(atespace, name);
         let mut s = self.lock();
@@ -966,13 +1007,13 @@ impl Fake {
             .actors
             .get(&k)
             .is_some_and(|a| state_of(a) == ate::ActorState::Suspended);
-        assert!(suspended, "actor {atespace}/{name} is not suspended");
+        if !suspended {
+            drop(s);
+            panic!("actor {atespace}/{name} is not suspended");
+        }
         let rt = s.rt.get_mut(&k).expect("an actor has a record");
-        assert!(
-            rt.snaps.iter().all(|x| x.durable),
-            "a detach with an upload pending is not modelled: no trace and no proto line says what it does"
-        );
         for x in &mut rt.snaps {
+            x.durable = true;
             x.locality.clear();
         }
         sync_status(&mut s, &k);
@@ -1043,10 +1084,12 @@ impl Fake {
             },
             ate::ActorState::Running => {
                 let rt = s.rt.get(&k);
-                assert!(
-                    rt.is_none_or(|r| r.dead != Some(Dead::Sigterm)),
-                    "a request to an actor between SIGTERM and its failed suspend: the traces show no such request (C6's first sample already read SUSPENDING)"
-                );
+                if rt.is_some_and(|r| r.dead == Some(Dead::Sigterm)) {
+                    drop(s);
+                    panic!(
+                        "a request to an actor between SIGTERM and its failed suspend: the traces show no such request (C6's first sample already read SUSPENDING)"
+                    );
+                }
                 if rt.is_some_and(|r| r.dead.is_some()) {
                     answer(
                         503,
@@ -1099,6 +1142,38 @@ impl Fake {
             .iter()
             .map(|m| ate::DurabilityMode::try_from(*m).unwrap_or(ate::DurabilityMode::Unspecified))
             .collect()
+    }
+
+    /// What the stand-in refused with `UNIMPLEMENTED` so far, because neither
+    /// a trace nor the proto says what happens: one text for each refusal,
+    /// in order. A test whose point is a refusal takes them with
+    /// [`Fake::take_refusals`].
+    pub fn refusals(&self) -> Vec<String> {
+        self.lock().refused.clone()
+    }
+
+    /// The refusals so far, and the record emptied: for a test whose point is
+    /// a refusal.
+    pub fn take_refusals(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().refused)
+    }
+
+    /// Fails the test, listing what was refused, if the stand-in refused
+    /// anything a test did not take. The client reads `UNIMPLEMENTED` as it
+    /// does `INTERNAL`, so a driver that handles that error generically passes
+    /// through an unmodelled path unseen: this is how a test sees it. A
+    /// [`Serving`] runs it when dropped.
+    ///
+    /// # Panics
+    /// If a refusal is on record.
+    pub fn assert_no_refusals(&self) {
+        let refused = self.refusals();
+        assert!(
+            refused.is_empty(),
+            "the stand-in refused {} call(s) it does not model, and the code under test went on:\n  {}",
+            refused.len(),
+            refused.join("\n  ")
+        );
     }
 
     pub fn forget_calls(&self) {
@@ -1217,7 +1292,12 @@ macro_rules! unimplemented_methods {
                 'life0: 'async_trait,
                 Self: 'async_trait,
             {
-                Box::pin(async { Err(Status::unimplemented(stringify!($method))) })
+                Box::pin(async move {
+                    Err(refuse(
+                        &mut self.lock(),
+                        format!("{}: a method the stand-in does not model", stringify!($method)),
+                    ))
+                })
             }
         )*
     };
@@ -1363,8 +1443,8 @@ impl Service for Fake {
                     // C6, C6b: the worker's end killed the process, and the
                     // checkpoint cannot reach the worker. After the failed
                     // suspend the actor is `SUSPENDING` (run 13
-                    // `checks-c/c06.log` lines 28 to 30, run 17 `c06b.log`
-                    // lines 43 to 57), not `CRASHED`: that comes only when
+                    // `checks-c/c06.log` lines 28 to 30), not `CRASHED`: that
+                    // comes only when
                     // the old pod is gone ([`Fake::remove_worker`]), six
                     // seconds and more later.
                     Some(Dead::Sigterm) => {
@@ -1377,8 +1457,9 @@ impl Service for Fake {
                         ));
                     }
                     Some(Dead::Exited) => {
-                        return Err(Status::unimplemented(
-                            "the stand-in does not model a suspend of an actor whose process exited: C4 did not try it",
+                        return Err(refuse(
+                            &mut s,
+                            "the stand-in does not model a suspend of an actor whose process exited: C4 did not try it".to_owned(),
                         ));
                     }
                     None => {}
@@ -1396,6 +1477,22 @@ impl Service for Fake {
                         "internal server error: workflow failed at step CallAteletSuspend: actor {}/{} crashed: rpc error: code = Internal desc = while calling worker CheckpointWorkload: rpc error: code = Internal desc = no durable-dir volumes found",
                         k.0, k.1
                     )));
+                }
+                // The API holds at most 16 snapshots in an actor's status
+                // (`ActorStatus.snapshots`, `maxItems=16`). An asynchronous
+                // suspend keeps every durable snapshot beside the new one:
+                // refused loudly beyond the cap, before anything changes.
+                if !synchronous
+                    && s.rt.get(&k).is_some_and(|rt| {
+                        rt.snaps.iter().filter(|x| x.durable).count() >= MAX_SNAPSHOTS
+                    })
+                {
+                    return Err(refuse(
+                        &mut s,
+                        format!(
+                            "the stand-in does not model an actor with more than {MAX_SNAPSHOTS} snapshots: the API's list holds at most that many and what Substrate does then was not seen"
+                        ),
+                    ));
                 }
                 let uuid = Self::new_uid(&mut s);
                 let rt = s.rt.get_mut(&k).expect("read above");
@@ -1447,10 +1544,13 @@ impl Service for Fake {
             | ate::ActorState::Resuming
             | ate::ActorState::Reverting
             | ate::ActorState::Deleting) => {
-                return Err(Status::unimplemented(format!(
-                    "the stand-in does not model a suspend of an actor that is {}: no trace and no proto line says what it answers",
-                    other.as_str_name()
-                )));
+                return Err(refuse(
+                    &mut s,
+                    format!(
+                        "the stand-in does not model a suspend of an actor that is {}: no trace and no proto line says what it answers",
+                        other.as_str_name()
+                    ),
+                ));
             }
             // ASSUMED: the code and the text; no check suspended a crashed
             // actor.
@@ -1472,15 +1572,27 @@ impl Service for Fake {
         self.enter("ResumeActor", &request).await?;
         let k = reference(&request.get_ref().actor)?;
         let mut s = self.lock();
+        // A resume that is set to fail is refused before anything changes:
+        // what `ResumeActor` answers when the start fails was not seen (C1 saw
+        // it through the router only), and a refusal must not crash the actor
+        // as a side effect. The failure stays armed.
+        if s.failing_resumes.contains(&k)
+            && s.actors
+                .get(&k)
+                .is_some_and(|a| state_of(a) == ate::ActorState::Suspended)
+        {
+            return Err(refuse(
+                &mut s,
+                "the stand-in does not model what ResumeActor answers when the start fails: C1 saw it through the router only".to_owned(),
+            ));
+        }
         let resumed = match resume(&mut s, &k) {
             Ok(resumed) => resumed,
             Err(Refusal::NotFound) => return Err(not_found("actor", &k)),
             // Not seen: C1 started its control image through the router, not
             // through this call.
             Err(Refusal::StartFailed) => {
-                return Err(Status::unimplemented(
-                    "the stand-in does not model what ResumeActor answers when the start fails: C1 saw it through the router only",
-                ));
+                unreachable!("refused before the resume, above");
             }
             // The router's 503 was seen (C10); the call's code was not.
             Err(Refusal::NoRoom) => {
@@ -1494,10 +1606,13 @@ impl Service for Fake {
                 | ate::ActorState::Reverting
                 | ate::ActorState::Deleting),
             )) => {
-                return Err(Status::unimplemented(format!(
-                    "the stand-in does not model a resume of an actor that is {}: no trace and no proto line says what the call answers",
-                    state.as_str_name()
-                )));
+                return Err(refuse(
+                    &mut s,
+                    format!(
+                        "the stand-in does not model a resume of an actor that is {}: no trace and no proto line says what the call answers",
+                        state.as_str_name()
+                    ),
+                ));
             }
             // ASSUMED: the code. The router's text for a crashed actor was
             // seen (run 13 `checks-b/c04.log` line 124); the call's code was
