@@ -1,0 +1,15 @@
+# The marker the keeper writes for the worker pool's settings change that
+# pauses the schedules: an upgrade at the version the pool is at, with a
+# settings change's entry and the schedules paused. Which component and step
+# may carry it is the gate's to judge.
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.3.0
+components:
+  - name: tenir-workers
+    pack: worker-pool
+    version: v1.0.1
+    parameters: { size: 2, workerCpu: "1", workerMemory: 2Gi }
+    reason: The accepted workloads' runs, and AX's canary task.
+    change: { phase: upgrade, target: v1.0.1, step: pool, entry: settings-tenir-workers-0123456789abcdef, paused: true, from: 1111111111111111111111111111111111111111 }
