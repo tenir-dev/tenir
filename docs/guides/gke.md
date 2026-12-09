@@ -304,13 +304,13 @@ kubectl annotate --overwrite storageclass standard-rwo storageclass.kubernetes.i
 Run these with `kubectl`, once you have the kubeconfig of step 3 (`export KUBECONFIG=$PWD/kubeconfig`). `tenir preflight` then names the class, the size and the quota:
 
 ```text
-met      agent-substrate/default-storage-class: tenir-default is the default StorageClass. A volume of 500Gi will be claimed from tenir-default (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume, make a StorageClass of a cheaper kind the default, or ask for a higher quota.
+met      agent-substrate/default-storage-class: tenir-default is the default StorageClass. A volume of 500Gi will be claimed from tenir-default (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume with --database-volume-size, claim it from a StorageClass of a cheaper kind with --database-storage-class, make a StorageClass of a cheaper kind the default, or ask for a higher quota.
 ```
 
 With `--database-volume-size 100Gi --database-storage-class standard-rwo` instead, it says:
 
 ```text
-met      agent-substrate/default-storage-class: A volume of 100Gi will be claimed from standard-rwo (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 100Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume, name a StorageClass of a cheaper kind, or ask for a higher quota.
+met      agent-substrate/default-storage-class: A volume of 100Gi will be claimed from standard-rwo (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 100Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume with --database-volume-size, name a StorageClass of a cheaper kind with --database-storage-class, or ask for a higher quota.
 ```
 
 ## 2. Choose a bucket for snapshots
