@@ -23,13 +23,23 @@ use tenir_record::agent::{AGENT_NAME_MAX, Caller};
 
 use crate::Error;
 
-/// Hex digits of an actor's hash: 48 bits. Two sessions get the same actor
-/// only by colliding here, and a collision would give one caller another's
-/// files.
+/// Hex digits of an actor's hash: 80 bits, the record's
+/// [`SESSION_HASH_LEN`].
+///
+/// **The hash is what makes a session its caller's, so it is long; never
+/// shorten it for looks** (design 19.3). A session's actor is found by its
+/// name alone, since Substrate's actors carry no labels, and the name is a
+/// hash of things a caller knows or chooses: the agent, the caller's own
+/// identity, which the agent's file lists, and the session's name. With a
+/// short hash, a listed caller that knows another caller's session name could
+/// search for a session name of its own that gives the same actor, and get
+/// that caller's files: [`crate::Driver::open_session`] returns any actor of
+/// that name, and nothing else tells the two apart.
 pub const ACTOR_HASH: usize = SESSION_HASH_LEN;
 
 // The longest agent name leaves room for `--`, the candidate's mark and the
-// hash in a DNS label (63 characters, which Substrate's names follow).
+// hash in a DNS label (63 characters, which Substrate's names follow): 40, 2,
+// 1 and 20 are 63.
 const _: () = assert!(AGENT_NAME_MAX + 2 + 1 + ACTOR_HASH <= Name::MAX);
 
 const SESSION_NAME_MAX: usize = 64;
@@ -158,8 +168,6 @@ fn check_agent(agent: &Name) -> Result<(), Error> {
 /// The name of the actor that serves `subject` of `agent` on `route`.
 pub fn actor_name(agent: &Name, subject: &Subject<'_>, route: &Route) -> Result<String, Error> {
     check_agent(agent)?;
-    // The serving route's domain and fields are those of the first release,
-    // so that the sessions it made keep their names.
     let fields = match route {
         Route::Serving => Fields::new("tenir.dev/session/v1").field(agent.as_str().as_bytes()),
         Route::Candidate(version) => Fields::new("tenir.dev/candidate/v1")
@@ -236,7 +244,7 @@ mod tests {
             name,
             actor_name(&a, &Subject::session(&c, "7f3a").unwrap(), &S).unwrap()
         );
-        assert_eq!(name, "release-helper--edbd655f25ce");
+        assert_eq!(name, "release-helper--edbd655f25ce1938acaf");
         assert_eq!(agent_of(&name), Some(("release-helper", Kind::Serving)));
         assert!(is_session_of(&a, &name));
         assert!(!is_session_of(&agent("other"), &name));
@@ -352,23 +360,23 @@ mod tests {
     #[test]
     fn the_agent_of_an_actor_is_read_only_off_a_session_s_name() {
         assert_eq!(
-            agent_of("notes--0123456789ab"),
+            agent_of("notes--0123456789abcdef0123"),
             Some(("notes", Kind::Serving))
         );
         assert_eq!(
-            agent_of("notes--p0123456789ab"),
+            agent_of("notes--p0123456789abcdef0123"),
             Some(("notes", Kind::Candidate))
         );
         assert_eq!(agent_of("notes-1234"), None);
         assert_eq!(agent_of("notes--xyz"), None);
-        assert_eq!(agent_of("--0123456789ab"), None);
+        assert_eq!(agent_of("--0123456789abcdef0123"), None);
         // A run of a task is a workload's actor, and no session.
         assert_eq!(agent_of("nightly--20261206t030200-7f3c"), None);
         // An AX task is named for its workload and a run id with one hyphen
         // (C12), which is not a session of anything.
         assert_eq!(agent_of("nightly-20261206t030200-7f3c"), None);
         // An agent's name holds no `--`.
-        assert_eq!(agent_of("a--b--0123456789ab"), None);
+        assert_eq!(agent_of("a--b--0123456789abcdef0123"), None);
     }
 
     #[test]
@@ -392,17 +400,27 @@ mod tests {
         assert_ne!(&on_v3["notes--p".len()..], &serving["notes--".len()..]);
         // The longest agent's candidate name fits.
         let longest = agent(&"a".repeat(AGENT_NAME_MAX));
-        assert!(actor_name(&longest, &subject, &v3).unwrap().len() <= Name::MAX);
+        assert_eq!(actor_name(&longest, &subject, &v3).unwrap().len(), Name::MAX);
     }
 
     #[test]
-    fn a_session_of_the_first_release_keeps_its_name() {
-        // Names live in Substrate: the serving route's hash does not move.
+    fn a_session_s_hash_is_80_bits_and_never_shrinks() {
+        // The hash alone makes a session its caller's (design 19.3): at 48
+        // bits a listed caller could search, in about 2^48 tries, for a
+        // session name of its own that names another caller's actor, and get
+        // its files. 20 hexadecimal digits put that out of reach. A shorter
+        // hash would look tidier and give sessions away: it must never
+        // shrink.
+        assert_eq!(ACTOR_HASH, 20);
         let c = caller("support/nightly-triage");
         let subject = Subject::session(&c, "7f3a").unwrap();
-        assert_eq!(
-            actor_name(&agent("release-helper"), &subject, &S).unwrap(),
-            "release-helper--edbd655f25ce"
-        );
+        let serving = actor_name(&agent("release-helper"), &subject, &S).unwrap();
+        assert_eq!(serving.len(), "release-helper--".len() + 20, "{serving}");
+        let candidate =
+            actor_name(&agent("release-helper"), &subject, &Route::Candidate(agent("v2"))).unwrap();
+        assert_eq!(candidate.len(), "release-helper--p".len() + 20, "{candidate}");
+        // A name of the first build's 12 digits is no session.
+        assert_eq!(agent_of("release-helper--edbd655f25ce"), None);
+        assert_eq!(agent_of("release-helper--pedbd655f25ce"), None);
     }
 }

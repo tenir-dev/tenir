@@ -144,8 +144,8 @@ mod tests {
             ("nightly--x--20261120t070003-7f3a", "growth/nightly--x"),
             ("nightly--s1f2e3d-20261120t070003-7f3a", "growth/nightly"),
             ("nightly--t214-20261120t070003-7f3a", "growth/nightly"),
-            ("release-helper--edbd655f25ce", "growth/release-helper"),
-            ("release-helper--pedbd655f25ce", "growth/release-helper"),
+            ("release-helper--edbd655f25ce1938acaf", "growth/release-helper"),
+            ("release-helper--pedbd655f25ce1938acaf", "growth/release-helper"),
         ] {
             assert_eq!(
                 of(Issuer::Substrate, &format!("actor/growth/{actor}")).as_deref(),
@@ -165,6 +165,8 @@ mod tests {
             "nightly--yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy-20261120t070003-7f3a",
             "nightly--x",
             "nightly--edbd655f25c",
+            // The first build's 12-digit hash is no session's.
+            "release-helper--edbd655f25ce",
         ] {
             assert!(
                 matches!(

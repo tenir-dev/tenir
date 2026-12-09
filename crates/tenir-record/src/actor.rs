@@ -42,9 +42,30 @@ pub const LONGEST_RUN_SUFFIX: usize = 1 + 6 + 1 + RUN_ID_LEN;
 /// task with such a name only when it reaches agents.
 pub const WORKLOAD_NAME_MAX_FOR_RUNS: usize = Name::MAX - SEPARATOR.len() - LONGEST_RUN_SUFFIX;
 
-/// Hex digits of the hash that names an agent's session: 48 bits. A session
-/// of the serving route is `<agent>--<hash>`.
-pub const SESSION_HASH_LEN: usize = 12;
+/// Hex digits of the hash that names an agent's session: 80 bits. A session
+/// of the serving route is `<agent>--<hash>`, a candidate session
+/// `<agent>--p<hash>`.
+///
+/// **The hash is what makes a session its caller's, so it is long, and it
+/// must never shrink** (design 19.3). A session's actor is found by its name
+/// alone, since Substrate's actors carry no labels, and the name is a hash of
+/// things a caller knows or chooses: the agent, the caller's own identity,
+/// which the agent's file lists, and the session's name. With a short hash,
+/// a listed caller that knows another caller's session name could search for
+/// a session name of its own that gives the same actor, and get that
+/// caller's files: at 48 bits that search is about 2^48 tries, a few
+/// GPU-hours. At 80 bits it is out of reach. `<agent>--p<20 hex>` is 63
+/// characters for an agent's longest name, 40 ([`SESSION_SUFFIX_MAX`]).
+pub const SESSION_HASH_LEN: usize = 20;
+
+/// The longest suffix of a session's actor: a candidate's, `p` and the hash.
+pub const SESSION_SUFFIX_MAX: usize = 1 + SESSION_HASH_LEN;
+
+// The longest agent's candidate session fits in a Kubernetes name: 40, `--`,
+// `p` and 20 hexadecimal digits are 63.
+const _: () = assert!(
+    crate::agent::AGENT_NAME_MAX + SEPARATOR.len() + SESSION_SUFFIX_MAX <= Name::MAX
+);
 
 /// What begins the suffix of a candidate session (design 19.10), before its
 /// hash: `<agent>--p<hash>`. It is no hex digit, so a candidate session and a
@@ -68,9 +89,9 @@ pub enum Made {
     ScenarioRun,
     /// A trial's run: `t<number>-<run id>`.
     TrialRun,
-    /// A session of an agent, on its serving route: `<12 hex>`.
+    /// A session of an agent, on its serving route: `<20 hex>`.
     Session,
-    /// A candidate session of an agent: `p<12 hex>`.
+    /// A candidate session of an agent: `p<20 hex>`.
     CandidateSession,
 }
 
@@ -185,7 +206,7 @@ mod tests {
                 "my-nightly-job",
                 "s1f2e3d-20261120t070003-7f3a",
             ),
-            ("digest-bot--4be1a3c5d7e9", "digest-bot", "4be1a3c5d7e9"),
+            ("digest-bot--4be1a3c5d7e90f1a2b3c", "digest-bot", "4be1a3c5d7e90f1a2b3c"),
         ] {
             assert_eq!(split(actor), Some((workload, suffix)), "{actor}");
             assert_eq!(workload_of(actor), Some(workload));
@@ -233,8 +254,8 @@ mod tests {
             ("s1f2e3d-20261120t070003-7f3a", Made::ScenarioRun),
             ("t214-20261120t070003-7f3a", Made::TrialRun),
             ("t123456-20261120t070003-7f3a", Made::TrialRun),
-            ("4be1a3c5d7e9", Made::Session),
-            ("p4be1a3c5d7e9", Made::CandidateSession),
+            ("4be1a3c5d7e90f1a2b3c", Made::Session),
+            ("p4be1a3c5d7e90f1a2b3c", Made::CandidateSession),
         ] {
             assert_eq!(made(suffix), Some(kind), "{suffix}");
             let actor = name("nightly", suffix).unwrap();
@@ -257,10 +278,14 @@ mod tests {
             "t1234567-20261120t070003-7f3a",
             "u214-20261120t070003-7f3a",
             // A session's hash of another length, or a mark of another letter.
-            "4be1a3c5d7e",
-            "4be1a3c5d7e9a",
-            "q4be1a3c5d7e9",
-            "p4be1a3c5d7e",
+            // The 12 digits of the first build's hash are no session's.
+            "4be1a3c5d7e9",
+            "p4be1a3c5d7e9",
+            "4be1a3c5d7e90f1a2b3",
+            "4be1a3c5d7e90f1a2b3c4",
+            "q4be1a3c5d7e90f1a2b3c",
+            "p4be1a3c5d7e90f1a2b3",
+            "4BE1A3C5D7E90F1A2B3C",
         ] {
             assert_eq!(made(suffix), None, "{suffix}");
         }
@@ -276,6 +301,23 @@ mod tests {
         let actor = format!("{task}-{ID}");
         assert_eq!(workload_of(&actor), Some("nightly"));
         assert_eq!(made_by_tenir(&actor), None);
+    }
+
+    #[test]
+    fn a_session_s_hash_is_80_bits_and_the_longest_candidate_name_fits() {
+        // The hash is what makes a session its caller's (design 19.3): it
+        // must never shrink, whatever a shorter name would look like.
+        assert_eq!(SESSION_HASH_LEN, 20);
+        let agent = "a".repeat(crate::agent::AGENT_NAME_MAX);
+        let hash = "0".repeat(SESSION_HASH_LEN);
+        let candidate = name(&agent, &format!("{CANDIDATE_MARK}{hash}")).unwrap();
+        assert_eq!(candidate.len(), 63);
+        assert_eq!(made_by_tenir(&candidate), Some((agent.as_str(), Made::CandidateSession)));
+        let serving = name(&agent, &hash).unwrap();
+        assert_eq!(made_by_tenir(&serving), Some((agent.as_str(), Made::Session)));
+        // A session's suffix is shorter than a run's longest, so the limit of
+        // a workload's name for runs is not the agents' limit.
+        assert!(SESSION_SUFFIX_MAX < LONGEST_RUN_SUFFIX);
     }
 
     #[test]
