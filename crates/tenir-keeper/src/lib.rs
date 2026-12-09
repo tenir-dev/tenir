@@ -3621,6 +3621,16 @@ where
             let (decline, closes) = self
                 .declined_as_brought(record, component, step, &closed, (id.clone(), entry))
                 .await?;
+            // The decline's own pull request lifts the pause. A person may
+            // have closed that one too: the schedules then stay paused.
+            let decline_branch = format!("{}{}-declined", self.branch_prefix, decline.0);
+            let lifts = match crate::branch::branch(&self.host, &decline_branch).await? {
+                Branch::Closed(found) => format!(
+                    "#{n}, the decline's pull request, which lifts that pause, was closed without a merge too, so the schedules stay paused: reopen #{n}, and the pause lifts when it merges.",
+                    n = found.change.number
+                ),
+                _ => "The decline's pull request lifts that pause when it merges.".to_owned(),
+            };
             let status = self
                 .record_decline(record, &next, decline, closes, step.id.as_str(), closed)
                 .await?;
@@ -3632,9 +3642,7 @@ where
                 } => Status::Declined {
                     title,
                     change,
-                    way_back: format!(
-                        "{words} The decline's pull request lifts that pause when it merges. {way_back}"
-                    ),
+                    way_back: format!("{words} {lifts} {way_back}"),
                 },
                 other => other,
             });
@@ -3736,6 +3744,95 @@ where
             changelog::settings_opened(&brought, &record.charters[&self.cluster], &planned, at);
         let decline_id = execute::entry_id(record, &self.cluster, &brought.stem());
         Ok(((decline_id, decline), Some((id, entry))))
+    }
+
+    /// A paused settings change whose step failed after it brought the new
+    /// settings, and ops answered `leave`: the pause is lifted, as after a
+    /// failed pause, and the component stays as it is, with the settings the
+    /// change brought. Nothing is rolled back: a roll back would restart the
+    /// workers again, with the schedules running. The entry ends failed.
+    /// `None` when that is not the case.
+    async fn lift_left_pause(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        component: &Component,
+        change: &InChange,
+        tries: usize,
+    ) -> Result<Option<Status>, Error> {
+        if !(plan::is_settings(change.entry.as_str()) && change.paused) {
+            return Ok(None);
+        }
+        let id = &change.entry;
+        let step = change.step.as_str();
+        let Some(mut entry) = record
+            .changelog
+            .get(&(self.cluster.clone(), id.clone()))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let failed = entry
+            .steps
+            .iter()
+            .rev()
+            .find(|s| s.id.as_str() == step)
+            .is_some_and(|s| s.result == Some(StepResult::Failed));
+        let asked = execute::failed_decision_id(id, step, tries);
+        let left = record.decisions.iter().any(|(d, decision)| {
+            d.as_str() == asked
+                && decision
+                    .answer
+                    .as_ref()
+                    .is_some_and(|a| a.option.as_str() == "leave")
+        });
+        if !(failed && left) {
+            return Ok(None);
+        }
+        let words = self.paused_words(record, change).await;
+        changelog::close(&mut entry, Outcome::Failed);
+        let mut next = platform.clone();
+        if let Some(slot) = next
+            .components
+            .iter_mut()
+            .find(|c| c.name == component.name)
+        {
+            slot.change = None;
+        }
+        let name = &component.name;
+        let title = format!("{}: the pause lifted", entry.summary);
+        let lift = format!(
+            "{}{id}-lift-{step}{}",
+            self.branch_prefix,
+            execute::try_suffix(tries)
+        );
+        if let Branch::Closed(found) = self.closed.branch(&self.host, &lift).await? {
+            let n = found.change.number;
+            return Ok(Some(Status::Declined {
+                title: found.title,
+                change: Some(n),
+                way_back: format!(
+                    "{words} #{n} lifts that pause, and it was closed without a merge, so the schedules stay paused: reopen #{n}, and the pause lifts when it merges. {}",
+                    branch::way_back(n)
+                ),
+            }));
+        }
+        self.open(
+            record,
+            Transition {
+                platform: next,
+                entry: (id.clone(), entry),
+                closes: None,
+                decision: None,
+                branch: lift,
+                title,
+                body: format!(
+                    "Ops answered leave to the failed {step} step. {words} This pull request lifts that pause, so the schedules go on, and {name} stays as it is now, with the settings this change brought. Tenir does not roll the workers back."
+                ),
+            },
+        )
+        .await
+        .map(Some)
     }
 
     /// The branch of a change's step: the changelog entry's name with the
@@ -4008,8 +4105,45 @@ where
             // are looked at again.
             Branch::Open(found) if self.rebuilds(&found) => {}
             Branch::Open(found) => return Ok(self.waiting(found).await),
-            Branch::Closed(found) => return Ok(Status::declined(found.title, found.change.number)),
+            Branch::Closed(found) => {
+                let n = found.change.number;
+                let status = Status::declined(found.title, n);
+                // A paused settings change's schedules stay paused while
+                // that pull request is closed: the status says so.
+                if !(plan::is_settings(change.entry.as_str()) && change.paused) {
+                    return Ok(status);
+                }
+                let lifts = if pausing {
+                    format!(
+                        "#{n} lifts that pause, and it was closed without a merge, so the schedules stay paused: reopen #{n}, and the pause lifts when it merges."
+                    )
+                } else {
+                    format!(
+                        "#{n} records the failed {at_step} step and asks ops what to do, and it was closed without a merge, so the schedules stay paused: reopen #{n}. Once it merges, ops' answer either runs the step again or lifts the pause."
+                    )
+                };
+                let words = self.paused_words(record, &change).await;
+                return Ok(match status {
+                    Status::Declined {
+                        title,
+                        change,
+                        way_back,
+                    } => Status::Declined {
+                        title,
+                        change,
+                        way_back: format!("{words} {lifts} {way_back}"),
+                    },
+                    other => other,
+                });
+            }
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+        }
+        if !pausing
+            && let Some(status) = self
+                .lift_left_pause(record, platform, component, &change, tries)
+                .await?
+        {
+            return Ok(status);
         }
         if let Some(status) = self
             .run_again(record, head, platform, component, &change, tries)
@@ -4336,6 +4470,19 @@ where
         let paused = if plan::is_settings(change.entry.as_str()) && change.paused {
             let words = self.paused_words(record, &change).await;
             decision.question = format!("{} {words}", decision.question);
+            // A settings change's words, not an upgrade's: the version does
+            // not move. `leave` lifts the pause (`lift_left_pause`).
+            let name = &component.name;
+            if let [_, leave] = decision.options.as_mut_slice() {
+                leave.summary = format!("Lift the pause, and leave {name} as it is now.");
+                leave.cost = format!(
+                    "The schedules go on before every worker is the new one. Tenir does not roll the workers back: {name} keeps the settings this change brought, and the plan goes on from them."
+                );
+            }
+            decision.fallback = format!(
+                "The schedules stay paused, and {name}'s change stays at its {} step.",
+                step.id
+            );
             format!(" {words}")
         } else {
             String::new()

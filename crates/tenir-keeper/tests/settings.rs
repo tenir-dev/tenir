@@ -1756,3 +1756,171 @@ async fn a_decline_is_recorded_against_what_the_closed_pull_request_brought() {
         ]
     );
 }
+
+/// The pull request that undoes a failed pause, which lifts it, is closed:
+/// the schedules stay paused, and the status says so, since when, and
+/// which pull request lifts the pause.
+#[tokio::test]
+async fn a_closed_undo_of_a_failed_pause_says_the_schedules_are_paused() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper_with(
+        &dir,
+        &record(all, false, built_for_tasks),
+        None,
+        Checks::default(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step failed its checks"
+    );
+    let undo = titled(
+        &keeper,
+        "Change tenir-workers's settings: the pause step failed its checks",
+    )
+    .await;
+    keeper.host.close(&undo.change).unwrap();
+    let said = holds(&keeper.tick().await);
+    let n = undo.change.number;
+    for words in [
+        "Every task's schedule is paused since #".to_owned(),
+        format!(
+            "#{n} lifts that pause, and it was closed without a merge, so the schedules stay paused: reopen #{n}"
+        ),
+    ] {
+        assert!(said.contains(&words), "{words:?} in {said}");
+    }
+    assert!(head(&keeper).await.platforms[&lab()].paused());
+}
+
+/// The workers' roll fails, and ops close the pull request that reports it
+/// and carries their decision: the schedules stay paused, and the status
+/// says so. Reopened and answered `leave`, the pause is lifted, as after a
+/// failed pause, and the pool stays as the change left it. The decision
+/// speaks of the settings change, not of a new version.
+#[tokio::test]
+async fn a_failed_pool_step_closed_says_the_pause_and_leave_lifts_it() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &record(all, false, built_for_tasks),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pool step"
+    );
+    checks.set(Roll::Failed);
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pool step failed its checks"
+    );
+    let failed = titled(
+        &keeper,
+        "Change tenir-workers's settings: the pool step failed its checks",
+    )
+    .await;
+    keeper.host.close(&failed.change).unwrap();
+    let said = holds(&keeper.tick().await);
+    let n = failed.change.number;
+    for words in [
+        "Every task's schedule is paused since #".to_owned(),
+        format!(
+            "#{n} records the failed pool step and asks ops what to do, and it was closed without a merge, so the schedules stay paused: reopen #{n}."
+        ),
+    ] {
+        assert!(said.contains(&words), "{words:?} in {said}");
+    }
+    // Reopened, it merges, and ops answer `leave`.
+    keeper.host.reopen(&failed.change).unwrap();
+    let mut held = false;
+    for _ in 0..4 {
+        if let Status::HeldBack { .. } = keeper.tick().await {
+            held = true;
+            break;
+        }
+    }
+    assert!(held);
+    let record = head(&keeper).await;
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.is_open() && d.cause.starts_with("check/tenir-workers/"))
+        .expect("ops' decision");
+    let text = format!("{decision:?}");
+    assert!(!text.contains("new version"), "{text}");
+    assert!(
+        text.contains("Lift the pause, and leave tenir-workers as it is now."),
+        "{text}"
+    );
+    answer(&keeper, "pool", "leave").await;
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause lifted"
+    );
+    let lifted = titled(&keeper, "Change tenir-workers's settings: the pause lifted").await;
+    let body = body(&dir, &lifted);
+    assert!(
+        body.contains("Ops answered leave to the failed pool step.")
+            && body.contains("This pull request lifts that pause"),
+        "{body}"
+    );
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    let record = head(&keeper).await;
+    assert!(!record.platforms[&lab()].paused(), "the schedules go on");
+    let workers = record.platforms[&lab()].component("tenir-workers").unwrap();
+    assert!(workers.change.is_none(), "{workers:#?}");
+    assert!(
+        workers.parameters.contains_key("preStopSeconds"),
+        "the pool keeps what the change brought: {workers:#?}"
+    );
+    assert_eq!(pool_entry(&record).outcome, Some(Outcome::Failed));
+}
+
+/// Ops close the pool step's pull request, and then the decline's own,
+/// which lifts the pause: the status says the schedules stay paused, and
+/// which pull request lifts the pause.
+#[tokio::test]
+async fn a_closed_decline_of_a_pool_change_says_the_schedules_stay_paused() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(&dir, &record(all, false, built_for_tasks));
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pool step"
+    );
+    let pool = titled(&keeper, "Change tenir-workers's settings: the pool step").await;
+    keeper.host.close(&pool.change).unwrap();
+    holds(&keeper.tick().await);
+    let declined = titled(&keeper, "Change tenir-workers's settings: declined").await;
+    keeper.host.close(&declined.change).unwrap();
+    let said = holds(&keeper.tick().await);
+    let n = declined.change.number;
+    for words in [
+        "Every task's schedule is paused since #".to_owned(),
+        format!(
+            "#{n}, the decline's pull request, which lifts that pause, was closed without a merge too, so the schedules stay paused: reopen #{n}"
+        ),
+    ] {
+        assert!(said.contains(&words), "{words:?} in {said}");
+    }
+    assert!(
+        !said.contains("lifts that pause when it merges. "),
+        "{said}"
+    );
+    assert!(head(&keeper).await.platforms[&lab()].paused());
+}
