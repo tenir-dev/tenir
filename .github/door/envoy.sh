@@ -467,19 +467,22 @@ echo "no admin on 127.0.0.1:9901 (${code}); admin socket: $(admin /ready)"
 echo "== a pod that did not load the door's files answers as stale"
 # A new version of the door's files, as the kubelet writes a ConfigMap: a
 # directory of its own, then ..data moved onto it in one step. The files
-# are the rendered ones with the new version for the old; `broken` names the
-# one Envoy must refuse: its first resource's name is a map, which no
-# resource reads. (A field Envoy does not know would not do: it takes a
-# dynamic file with one, and warns.)
+# are the rendered ones with the new version for the old; `file` names the
+# one that `change`, a yq expression, makes Envoy refuse, whole or in part.
 counters() {
   admin /stats | awk -F': ' '/^(listener_manager\.lds|cluster_manager\.cds|http\.door\.rds\.door_routes)\.update_(success|rejected|failure): / { n += $2 } END { print n + 0 }'
 }
+# How many updates of a source Envoy refused so far: rejected or failed.
+refusals() {
+  admin /stats | awk -F': ' -v r="$1.update_rejected" -v f="$1.update_failure" \
+    '$1 == r { a = $2 } $1 == f { b = $2 } END { print a + b }'
+}
 release() {
-  local next="$1" broken="$2" dir="${cm}/..${1:0:12}" before
+  local next="$1" file="$2" change="$3" dir="${cm}/..${1:0:12}" before
   before=$(counters)
   mkdir -p "${dir}"
   for name in "${names[@]}"; do sed "s/${version}/${next}/g" "${cm}/..v1/${name}" >"${dir}/${name}"; done
-  [[ -z "${broken}" ]] || yq -i '.resources[0].name = {"not": "a name"}' "${dir}/${broken}"
+  [[ -z "${file}" ]] || yq -i "${change}" "${dir}/${file}"
   chmod -R a+rX "${dir}"
   ln -sfn "$(basename "${dir}")" "${cm}/..data_tmp" && mv -Tf "${cm}/..data_tmp" "${cm}/..data"
   # Each of the three sources takes the new files or refuses them.
@@ -489,22 +492,61 @@ release() {
   done
   # A listener that changed is replaced once its routes are in.
   sleep 2
-  echo "-- ${next:0:12}…, ${broken:-nothing} refused:"
+  echo "-- ${next:0:12}…, ${file:-nothing} changed by ${change:-nothing}:"
   admin /stats | grep -E '^(listener_manager\.lds|cluster_manager\.cds|http\.door\.rds\.door_routes)\.update_(success|rejected|failure)' |
     tee -a "${out}/updates-stale.txt"
 }
+# The keeper's check `routes`, for this one pod: it passes only when the pod
+# answers 200 on /routes/<version>.
+routes_check() {
+  local want="$1" code
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8090/routes/${want}")
+  echo "the routes check, for ${want:0:12}…: /routes answered ${code}"
+  [[ "${code}" == 200 ]]
+}
+# A file Envoy cannot parse: its first resource's name is a map, which no
+# resource reads. (A field Envoy does not know would not do: it takes a
+# dynamic file with one, and warns.)
+unparsable='.resources[0].name = {"not": "a name"}'
 next=$(printf '%s cds' "${version}" | sha256sum | cut -c1-64)
-release "${next}" cds.yaml
+release "${next}" cds.yaml "${unparsable}"
 expect 503 "listeners and routes of the new version, its clusters refused" "http://127.0.0.1:8090/routes/${next}"
 expect 404 "the version before, whose listeners and routes went" "http://127.0.0.1:8090/routes/${version}"
 good=$(printf '%s good' "${version}" | sha256sum | cut -c1-64)
-release "${good}" ""
+release "${good}" "" ""
 expect 200 "every file of a new version loaded" "http://127.0.0.1:8090/routes/${good}"
+routes_check "${good}" || fail "every file of ${good:0:12}… loaded: the routes check fails"
+
+echo "== one listener or one cluster that Envoy refuses alone"
+# Envoy applies listeners and clusters one at a time: it refuses the one it
+# cannot apply and keeps the rest of the file. The door's listener on the
+# readiness listener's port is one it parses and cannot apply.
+lds_refused=$(refusals listener_manager.lds)
+next=$(printf '%s door listener' "${version}" | sha256sum | cut -c1-64)
+release "${next}" lds.yaml '(.resources[] | select(.name == "door") | .address.socket_address.port_value) = 8081'
+[[ "$(refusals listener_manager.lds)" -gt "${lds_refused}" ]] ||
+  fail "the door's listener on port 8081: Envoy did not refuse it"
+admin /listeners | grep -E '^door::' | tee -a "${out}/updates-stale.txt"
+if routes_check "${next}"; then
+  fail "the door's listener refused alone: the routes check passes for ${next:0:12}…, while the door serves the listener before"
+fi
+# One driver's cluster whose trust bundle is a file that is not there: Envoy
+# parses it, and cannot build it.
+cds_refused=$(refusals cluster_manager.cds)
+next=$(printf '%s driver cluster' "${version}" | sha256sum | cut -c1-64)
+release "${next}" cds.yaml '(.resources[] | select(.name == "driver_claims") | .transport_socket.typed_config.common_tls_context.validation_context.trusted_ca.filename) = "/run/door/servicedns-ca/no-such-file.pem"'
+[[ "$(refusals cluster_manager.cds)" -gt "${cds_refused}" ]] ||
+  fail "claims' driver's cluster with no trust bundle: Envoy did not refuse it"
+if routes_check "${next}"; then
+  fail "claims' driver's cluster refused alone: the routes check passes for ${next:0:12}…, while the door holds the cluster before"
+fi
+
+echo "== a whole file that Envoy refuses"
 next=$(printf '%s lds' "${version}" | sha256sum | cut -c1-64)
-release "${next}" lds.yaml
+release "${next}" lds.yaml "${unparsable}"
 expect 404 "clusters and routes of the new version, its listeners refused" "http://127.0.0.1:8090/routes/${next}"
 next=$(printf '%s rds' "${version}" | sha256sum | cut -c1-64)
-release "${next}" rds.yaml
+release "${next}" rds.yaml "${unparsable}"
 expect 404 "listeners and clusters of the new version, its routes refused" "http://127.0.0.1:8090/routes/${next}"
 # Envoy counts a file it cannot parse as a failed update, and one it parses
 # but will not apply as a rejected one: either way, it refused it.
