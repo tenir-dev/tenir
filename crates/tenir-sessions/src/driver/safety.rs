@@ -734,24 +734,140 @@ async fn a_new_session_is_counted_in_memory_and_the_list_is_the_truth_after_a_le
     let actors = r.driver.actors().await.unwrap();
     r.driver.recount(stamp, &actors);
     open(&r, &agent, &session(&nightly(), "c")).await.unwrap();
-    // A pass whose list is older than a change does not correct the counts.
+    assert_eq!(held(&r), Some(2));
+    // A pass whose list is older than a change does not correct the counts
+    // (review finding 2): the pass stamps and lists two sessions, then the
+    // driver deletes one, then the pass hands in its list. Without the
+    // guard the count would go back to 2, and "d" be refused.
     let stamp = r.driver.count_stamp();
     let before = r.driver.actors().await.unwrap();
+    assert_eq!(before.len(), 2);
     let c = r.fake.actors(TEAM)[0].clone();
-    r.control
-        .delete_actor(TEAM, c.name(), c.uid())
-        .await
-        .unwrap();
-    open(&r, &agent, &session(&nightly(), "d"))
+    assert_eq!(r.driver.delete_session(&c).await.unwrap(), Deleted::Now);
+    assert_eq!(held(&r), Some(1));
+    r.driver.recount(stamp, &before);
+    assert_eq!(held(&r), Some(1), "the older list was not used");
+    open(&r, &agent, &session(&nightly(), "d")).await.unwrap();
+    let error = open(&r, &agent, &session(&nightly(), "e"))
         .await
         .unwrap_err();
-    r.driver.recount(stamp, &before);
+    assert!(matches!(error, OpenError::Full { max: 2, .. }), "{error:?}");
+    // A list newer than every change is used.
+    let stamp = r.driver.count_stamp();
+    let now = r.driver.actors().await.unwrap();
+    r.driver.recount(stamp, &now);
+    assert_eq!(held(&r), Some(2));
     // After a time without the lease, the next open lists again.
     let lists = r.fake.count("ListActors");
     r.driver.leadership().give_back().await.unwrap();
     r.driver.leadership().renew().await.unwrap();
-    open(&r, &agent, &session(&nightly(), "d")).await.unwrap();
+    let d = r.fake.actors(TEAM)[0].clone();
+    r.control
+        .delete_actor(TEAM, d.name(), d.uid())
+        .await
+        .unwrap();
+    open(&r, &agent, &session(&nightly(), "e")).await.unwrap();
     assert_eq!(r.fake.count("ListActors"), lists + 1);
+}
+
+/// The driver's count of `notes`' serving sessions, as it holds it now.
+fn held(r: &Rig) -> Option<usize> {
+    r.driver.counts().held.get("notes").copied()
+}
+
+/// S32 (review finding 1): a delete that races a pass. The pass stamps, the
+/// delete lands in Substrate, the pass lists (without the actor) and hands
+/// in its list, and only then does the delete finish its read-back. The
+/// count ends at the truth, not one below it, and the cap holds. The same
+/// when the delete starts before the pass stamps. Without the mark at the
+/// delete's start, the list would be used and the delete then subtract
+/// again: the count would be 0 and a third session would open.
+#[tokio::test]
+async fn a_delete_that_races_a_pass_leaves_the_count_true() {
+    for stamp_first in [true, false] {
+        let r = rig().await;
+        let agent = file_with_max(2);
+        open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+        open(&r, &agent, &session(&nightly(), "b")).await.unwrap();
+        assert_eq!(held(&r), Some(2));
+        let b = r.fake.actors(TEAM)[1].clone();
+        // The delete's read-back waits, so the pass runs in between.
+        r.fake.delay("GetActor", Duration::from_millis(300));
+        let early = stamp_first.then(|| r.driver.count_stamp());
+        let pass = async {
+            while r.fake.count("DeleteActor") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let stamp = early.unwrap_or_else(|| r.driver.count_stamp());
+            let listed = r.driver.actors().await.unwrap();
+            assert_eq!(listed.len(), 1, "the delete has landed");
+            r.driver.recount(stamp, &listed);
+        };
+        let (deleted, ()) = tokio::join!(r.driver.delete_session(&b), pass);
+        assert_eq!(deleted.unwrap(), Deleted::Now);
+        assert_eq!(held(&r), Some(1), "stamp first: {stamp_first}");
+        r.fake.delay("GetActor", Duration::ZERO);
+        open(&r, &agent, &session(&nightly(), "c")).await.unwrap();
+        let error = open(&r, &agent, &session(&nightly(), "d"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OpenError::Full { max: 2, .. }), "{error:?}");
+    }
+}
+
+/// S33 c: a delete that Substrate has taken and still works on. The stand-in
+/// is set to keep the actor `DELETING` (ASSUMED in its table): the delete
+/// says [`Deleted::Deleting`], forgets the agent's count so that the next
+/// open lists, and an open of that session waits until the actor is gone.
+#[tokio::test]
+async fn a_delete_substrate_is_still_working_on_is_deleting() {
+    let r = rig().await;
+    let agent = file_with_max(2);
+    open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    let a = r.fake.actors(TEAM)[0].clone();
+    r.fake.delete_slowly(Duration::from_secs(10));
+    assert_eq!(
+        r.driver.delete_session(&a).await.unwrap(),
+        Deleted::Deleting
+    );
+    assert_eq!(held(&r), None, "the count is forgotten");
+    assert_eq!(r.fake.count("DeleteActorEgressPolicy"), 0);
+    let error = open(&r, &agent, &session(&nightly(), "a"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, OpenError::Later(Error::Deleting { .. })),
+        "{error:?}"
+    );
+    // Once it is gone, with its policy, the session opens afresh, and the
+    // count comes from a list.
+    r.fake.advance(Duration::from_secs(10));
+    let lists = r.fake.count("ListActors");
+    let opened = open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    assert!(opened.created);
+    assert_eq!(opened.egress, EgressOutcome::Created);
+    assert_eq!(r.fake.count("ListActors"), lists + 1);
+    assert_eq!(held(&r), Some(1));
+}
+
+/// S33 c: a delete that takes the actor and leaves its egress policy behind
+/// (the stand-in's setting, ASSUMED: the proto says the policy goes with
+/// the actor). The driver reads back, finds the policy, and deletes it by
+/// its own uid.
+#[tokio::test]
+async fn a_policy_a_delete_leaves_behind_is_deleted_by_its_uid() {
+    let r = rig().await;
+    let agent = file_with_max(2);
+    open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    let a = r.fake.actors(TEAM)[0].clone();
+    r.fake.delete_leaves_policy(true);
+    assert_eq!(r.driver.delete_session(&a).await.unwrap(), Deleted::Now);
+    assert_eq!(r.fake.count("DeleteActorEgressPolicy"), 1);
+    assert!(r.fake.egress(TEAM, a.name()).is_none(), "nothing is left");
+    assert_eq!(held(&r), Some(0));
+    // A later session under the name gets a policy of its own.
+    let opened = open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    assert_eq!(opened.egress, EgressOutcome::Created);
 }
 
 // ---- S1: no actor left behind ----
@@ -973,14 +1089,18 @@ async fn a_pass_reads_the_policies_with_a_bounded_number_in_flight() {
     let r = rig().await;
     let agent = file_with_max(100);
     sessions_of(&r, &agent, 48).await;
-    // 48 reads of 50 ms: 2.4 s one after another, 150 ms 16 at a time.
+    // 48 reads that each wait 200 ms in the server, which counts how many
+    // are in it at once (S33 c: by counting, not by timing).
     r.fake
-        .delay("GetActorEgressPolicy", Duration::from_millis(50));
+        .delay("GetActorEgressPolicy", Duration::from_millis(200));
     let actors = r.driver.actors().await.unwrap();
-    let started = std::time::Instant::now();
     let done = r.driver.bring_reach(&agent, &actors).await;
-    let took = started.elapsed();
     assert_eq!(done.len(), 48);
+    assert_eq!(
+        r.fake.most_at_once("GetActorEgressPolicy"),
+        REACH_IN_FLIGHT,
+        "never more than 16 in flight, and 16 at a time"
+    );
     assert!(
         done.iter().all(|d| matches!(
             d.outcome,
@@ -988,7 +1108,6 @@ async fn a_pass_reads_the_policies_with_a_bounded_number_in_flight() {
         )),
         "{done:?}"
     );
-    assert!(took < Duration::from_millis(1200), "{took:?}");
     // Reported in the order of the list.
     let names: Vec<&str> = done.iter().map(|d| d.actor.as_str()).collect();
     let listed: Vec<&str> = actors.iter().map(|a| a.name()).collect();

@@ -7,19 +7,36 @@
 //! editor; the other waits. The logic is in `tenir-sessions`; this reads the
 //! command line, makes the clients and runs the loop until SIGTERM, when it
 //! gives the lease back.
+//!
+//! It serves its probes in plain HTTP on `--probes` (`0.0.0.0:8080`), apart
+//! from the door's port 9001, which serves Envoy alone (design 19.6):
+//!
+//! - `GET /readyz`: 200 only while this replica holds the lease and acts,
+//!   and falls before it stops acting (design 19.9), so that the door's
+//!   Service sends its questions to the replica that acts and to no
+//!   standby. 503 otherwise, with why.
+//! - `GET /healthz`: 200 while the loop that keeps the lease goes round,
+//!   whether this replica holds the lease or not; 503 once it has stopped
+//!   going round. A standby is alive.
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use tenir_cluster::{Reader, Scope, Writer};
 use tenir_record::Name;
 use tenir_sessions::{
-    ConfigMaps, Driver, EgressOutcome, KubeLease, Leadership, Made, ReachOutcome, Service, Tick,
-    Timing,
+    ConfigMaps, Driver, EgressOutcome, KubeLease, Leadership, Lease, Made, ReachOutcome, Service,
+    Tick, Timing,
 };
 use tenir_substrate::control::{Config, Control};
 
@@ -47,11 +64,15 @@ pub struct SessionDriver {
     /// The name of the lease that the team's two replicas compete for.
     #[arg(long, default_value = "tenir-session-driver")]
     pub lease: String,
-    /// How long the lease lasts without a renewal, in seconds. It is renewed
-    /// every third of that, and the driver stops acting a sixth before it
-    /// runs out.
-    #[arg(long, default_value_t = 30)]
+    /// How long the lease lasts without a renewal, in seconds (design 19.9:
+    /// 15). It is renewed every third of that, and the driver stops acting a
+    /// third before it runs out. A replica that does not hold it looks every
+    /// second.
+    #[arg(long, default_value_t = 15)]
     pub lease_seconds: u64,
+    /// Where the probes listen, in plain HTTP: `/readyz` and `/healthz`.
+    #[arg(long, env = "TENIR_PROBES", default_value = "0.0.0.0:8080")]
+    pub probes: SocketAddr,
     /// Seconds between passes over the team's agents.
     #[arg(long, default_value_t = 30)]
     pub tick: u64,
@@ -60,10 +81,13 @@ pub struct SessionDriver {
 impl SessionDriver {
     fn timing(&self) -> Timing {
         let duration = Duration::from_secs(self.lease_seconds.max(6));
+        let renew_every = duration / 3;
         Timing {
             duration,
-            renew_every: duration / 3,
-            margin: duration / 6,
+            renew_every,
+            margin: duration / 3,
+            look_every: Duration::from_secs(1),
+            ready_lead: renew_every * 2 / 5,
         }
     }
 
@@ -98,6 +122,10 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
         let reader = Reader::in_cluster().context("the cluster, from inside")?;
         let lease = KubeLease::new(writer, &namespace, &args.lease, &holder, timing);
         let leadership = Arc::new(Leadership::new(lease, timing));
+        let listener = tokio::net::TcpListener::bind(args.probes)
+            .await
+            .with_context(|| format!("listening for the probes on {}", args.probes))?;
+        let probes = tokio::spawn(axum::serve(listener, probes(leadership.clone())).into_future());
         let driver = Arc::new(Driver::new(control, &team, leadership));
         let service = Service::new(driver, ConfigMaps::new(reader, &namespace));
         eprintln!(
@@ -117,9 +145,48 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
                 |e| eprintln!("tenir session-driver: the lease: {e}"),
             )
             .await;
+        eprintln!("tenir session-driver: stopped, and gave the lease back");
+        probes.abort();
         anyhow::Ok(())
     })?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The probes of a replica: `/readyz` follows the lease, `/healthz` does
+/// not.
+fn probes<L: Lease>(leadership: Arc<Leadership<L>>) -> Router {
+    Router::new()
+        .route("/readyz", get(readyz::<L>))
+        .route("/healthz", get(healthz::<L>))
+        .with_state(leadership)
+}
+
+async fn readyz<L: Lease>(State(leadership): State<Arc<Leadership<L>>>) -> Response {
+    if leadership.ready() {
+        (
+            StatusCode::OK,
+            "ready: this replica holds the lease and acts\n",
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not ready: this replica does not hold the lease, or is about to stop acting\n",
+        )
+            .into_response()
+    }
+}
+
+async fn healthz<L: Lease>(State(leadership): State<Arc<Leadership<L>>>) -> Response {
+    if leadership.alive() {
+        (StatusCode::OK, "ok\n").into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the loop that keeps the lease has stopped going round\n",
+        )
+            .into_response()
+    }
 }
 
 /// What the driver has said, so that a pass that finds the same as the
@@ -274,11 +341,17 @@ mod tests {
             a.ca_file,
             PathBuf::from("/run/servicedns-ca/trust-bundle.pem")
         );
+        // Design 19.9: 15 seconds, renewed every 5; the same as the
+        // driver's own default.
         let timing = a.timing();
-        assert_eq!(timing.duration, Duration::from_secs(30));
-        assert_eq!(timing.renew_every, Duration::from_secs(10));
+        assert_eq!(timing, Timing::default());
+        assert_eq!(timing.duration, Duration::from_secs(15));
+        assert_eq!(timing.renew_every, Duration::from_secs(5));
         assert_eq!(timing.margin, Duration::from_secs(5));
+        assert_eq!(timing.look_every, Duration::from_secs(1));
+        assert_eq!(timing.ready_lead, Duration::from_secs(2));
         assert_eq!(a.tick, 30);
+        assert_eq!(a.probes, "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
         // The pod's namespace, when it says one.
         let cli =
             Cli::try_parse_from(["x", "--team", "growth", "--namespace", "elsewhere"]).unwrap();
@@ -292,6 +365,57 @@ mod tests {
         let t = cli.args.timing();
         assert_eq!(t.duration, Duration::from_secs(6));
         assert!(t.renew_every + t.margin < t.duration);
+        // Readiness falls before acting does, and not at each renewal.
+        assert!(t.ready_lead > Duration::ZERO);
+        assert!(t.ready_lead < t.duration - t.margin - t.renew_every);
+    }
+
+    /// S13: `/readyz` is 200 only while this replica holds the lease and
+    /// acts, and falls when it stops; `/healthz` does not follow the lease.
+    #[tokio::test]
+    async fn the_probes_follow_the_lease_and_liveness_does_not() {
+        use tenir_sessions::leader::memory::Memory;
+
+        let store = Memory::new();
+        let timing = Timing::default();
+        let a = Arc::new(Leadership::new(
+            store.holder("driver-a", timing.duration),
+            timing,
+        ));
+        let b = Arc::new(Leadership::new(
+            store.holder("driver-b", timing.duration),
+            timing,
+        ));
+        let serve = |l: Arc<Leadership<_>>| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = listener.local_addr().unwrap();
+            tokio::spawn(axum::serve(listener, probes(l)).into_future());
+            format!("http://{at}")
+        };
+        let (at_a, at_b) = (serve(a.clone()).await, serve(b.clone()).await);
+        let http = reqwest::Client::new();
+        let status = |url: String| {
+            let http = http.clone();
+            async move { http.get(url).send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(
+            status(format!("{at_a}/readyz")).await,
+            503,
+            "before the lease"
+        );
+        assert_eq!(status(format!("{at_a}/healthz")).await, 200);
+        a.renew().await.unwrap();
+        b.renew().await.unwrap();
+        assert_eq!(status(format!("{at_a}/readyz")).await, 200);
+        assert_eq!(status(format!("{at_b}/readyz")).await, 503, "the standby");
+        assert_eq!(
+            status(format!("{at_b}/healthz")).await,
+            200,
+            "a standby lives"
+        );
+        a.stop();
+        assert_eq!(status(format!("{at_a}/readyz")).await, 503, "stopped");
+        assert_eq!(status(format!("{at_a}/healthz")).await, 200);
     }
 
     #[test]

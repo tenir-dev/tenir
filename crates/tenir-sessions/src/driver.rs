@@ -32,16 +32,28 @@
 //! sessions or reads a template stops it before it creates anything. Reads
 //! do not ask.
 //!
-//! What a check cannot exclude: the lease lapsing between the check and the
-//! call, or while a write is in flight. [`Leadership`] stops acting `margin`
-//! before the lease could run out, and the other replica takes it only after
-//! a whole `duration` without a renewal, so a write that passed its check is
-//! sent before the other replica may act. One still in flight can land
-//! after: the harm is bounded by one write for each operation in flight at
-//! the handover, and for the cap by one create for each agent, because a
-//! replica opens one session of an agent at a time under that agent's lock.
-//! The open that the other replica makes then finds `ALREADY_EXISTS`, and
-//! the next pass repairs a policy that is missing.
+//! **The client asks the lease too** ([`Driver::new`] makes it the client's
+//! guard, [`tenir_substrate::control::Guard`]): before every attempt of a
+//! write, so a write repeated on `UNAVAILABLE` is not repeated once the lease
+//! has lapsed, and while the write is in flight, so a call that is still
+//! waiting when this replica stops acting (a synchronous suspend can take
+//! minutes) is given up then, not when it answers. A write so stopped is
+//! [`Error::NotLeader`].
+//!
+//! What that bounds. [`Leadership`] stops acting `margin` before the lease
+//! could run out, and the other replica takes it only after it has seen the
+//! lease unchanged for a whole `duration`; so no write is *sent* after the
+//! other replica may act. What a check cannot undo is a write Substrate
+//! already received: giving a call up resets its stream, and Substrate may
+//! still carry it out, during the margin or after. So the harm is bounded by
+//! the writes in flight at the moment this replica stopped acting, one for
+//! each operation then under way, and for the cap by one create for each
+//! agent, because a replica opens one session of an agent at a time under
+//! that agent's lock. What the next leader finds: a create that landed finds
+//! `ALREADY_EXISTS` at its own open, and its count lists afresh in its new
+//! term; a policy write that landed late is brought back to the file's rules
+//! by its passes; a suspend that went on is `SUSPENDED`, or `SUSPENDING`,
+//! which it leaves for a later pass; a delete that landed is gone.
 //!
 //! What the door asks (design 6.4, 19.3, 19.10) comes through
 //! [`Driver::admit`], [`Driver::find_session`] and [`Driver::open_session`],
@@ -244,8 +256,11 @@ pub enum Deleted {
     /// delete that finds a later session under the same name, which it
     /// leaves alone.
     AlreadyGone,
-    /// Substrate took the delete and still holds the actor: a later pass
-    /// looks again.
+    /// Substrate took the delete and still holds the actor, `DELETING`. The
+    /// agent's count is forgotten, so the next open lists; an open of the
+    /// same session waits until the actor is gone ([`Error::Deleting`]). No
+    /// pass looks again for a policy that Substrate may leave behind once
+    /// the actor goes: an open that later uses the name replaces it.
     Deleting,
 }
 
@@ -306,17 +321,28 @@ pub struct Driver<L> {
 /// agent's lock, and the count follows each create and delete it makes. A
 /// change whose outcome is unknown (an answer lost, a delete that Substrate
 /// still works on) forgets the agent's count, and the next open lists again.
-/// Every pass sets the counts again from its own list, unless a session was
-/// made or deleted while the pass listed, which would make that list stale.
+///
+/// Every pass sets the counts again from its own list, except an agent's
+/// whose sessions this replica changed since the pass read its
+/// [`CountStamp`], or is changing now: that list may hold the change or not,
+/// and the count follows the change itself. A counted create or delete is
+/// marked when it **starts** and again when it ends (S32): a delete that
+/// lands while a pass lists, and ends after, would otherwise be counted
+/// twice, once by the list and once by its own end, and leave the count one
+/// low and the cap one over.
 #[derive(Debug, Default)]
 struct Counts {
     /// The term of the lease the counts hold for.
     term: u64,
-    /// One more for each change of a count, so that a pass can tell whether
-    /// its list is older than a change.
+    /// One more for each mark, so that a pass can tell whether its list is
+    /// older than a change.
     changes: u64,
     /// Serving sessions by agent.
     held: BTreeMap<String, usize>,
+    /// The value of `changes` at each agent's last mark.
+    marked: BTreeMap<String, u64>,
+    /// Each agent's counted creates and deletes under way.
+    pending: BTreeMap<String, usize>,
 }
 
 /// What a pass read of the counts before it listed the actors: its list
@@ -338,28 +364,60 @@ impl Counts {
         self
     }
 
-    /// One serving session more (`by` 1) or fewer (`by` -1) for `agent`,
-    /// when its count is known.
-    fn add(&mut self, term: u64, agent: &str, by: isize) {
-        let counts = self.of(term);
-        if let Some(n) = counts.held.get_mut(agent) {
-            *n = n.saturating_add_signed(by);
-        }
-        counts.changes += 1;
+    /// Marks a change of `agent`'s sessions: a list read before it is not
+    /// used for `agent`.
+    fn mark(&mut self, agent: &str) {
+        self.changes += 1;
+        self.marked.insert(agent.to_owned(), self.changes);
     }
 
-    /// Forgets `agent`'s count: the next open lists.
-    fn forget(&mut self, agent: &str) {
-        self.held.remove(agent);
-        self.changes += 1;
+    /// A counted create or delete of one of `agent`'s sessions starts.
+    fn start(&mut self, agent: &str) {
+        *self.pending.entry(agent.to_owned()).or_default() += 1;
+        self.mark(agent);
+    }
+
+    /// A counted change of `agent`'s sessions, started in `term`, ends: one
+    /// serving session more (`Some(1)`) or fewer (`Some(-1)`) when its count
+    /// is known, or an outcome nobody knows (`None`), which forgets the
+    /// count, so that the next open lists. A change of an older term moves
+    /// no count: the counts of a new term come from a list.
+    fn end(&mut self, term: u64, agent: &str, by: Option<isize>) {
+        if let Some(n) = self.pending.get_mut(agent) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.pending.remove(agent);
+            }
+        }
+        if self.term == term {
+            match by {
+                Some(by) => {
+                    if let Some(n) = self.held.get_mut(agent) {
+                        *n = n.saturating_add_signed(by);
+                    }
+                }
+                None => {
+                    self.held.remove(agent);
+                }
+            }
+        }
+        self.mark(agent);
+    }
+
+    /// Whether a list read after `changes` still tells `agent`'s count: no
+    /// change of its sessions was marked since, and none is under way.
+    fn listed_holds(&self, agent: &str, changes: u64) -> bool {
+        !self.pending.contains_key(agent) && self.marked.get(agent).is_none_or(|m| *m <= changes)
     }
 }
 
 impl<L: Lease> Driver<L> {
-    /// The driver of `team`, whose atespace is named for it.
+    /// The driver of `team`, whose atespace is named for it. Its client's
+    /// writes ask `leadership` first, before each repeat too, and are given
+    /// up in flight when this replica stops acting (design 19.9).
     pub fn new(control: Control, team: &Name, leadership: Arc<Leadership<L>>) -> Self {
         Self {
-            control,
+            control: control.guarded(leadership.clone()),
             atespace: team.as_str().to_owned(),
             leadership,
             scenario: scenario_caller(team),
@@ -385,27 +443,28 @@ impl<L: Lease> Driver<L> {
     }
 
     /// Sets every agent's count of serving sessions from `actors`, the
-    /// team's, as a pass listed them after it read `stamp`. A list older than
-    /// a change the driver made since is not used: the counts it has follow
-    /// that change.
+    /// team's, as a pass listed them after it read `stamp`. The list is not
+    /// used for an agent whose sessions this replica changed since `stamp`,
+    /// or is changing now: the count it has follows that change. A list of
+    /// another term is not used at all.
     pub fn recount(&self, stamp: CountStamp, actors: &[ate::Actor]) {
         let mut counts = self.counts();
-        if counts.term != stamp.term || counts.changes != stamp.changes {
+        if counts.term != stamp.term {
             return;
         }
-        let mut held: BTreeMap<String, usize> = BTreeMap::new();
+        let mut listed: BTreeMap<String, usize> = BTreeMap::new();
         for actor in actors {
             if let Some((agent, Kind::Serving)) = agent_of(actor.name()) {
-                *held.entry(agent.to_owned()).or_default() += 1;
+                *listed.entry(agent.to_owned()).or_default() += 1;
             }
         }
-        for (agent, n) in counts.held.iter_mut() {
-            *n = held.get(agent).copied().unwrap_or(0);
+        let agents: BTreeSet<String> = counts.held.keys().chain(listed.keys()).cloned().collect();
+        for agent in agents {
+            if counts.listed_holds(&agent, stamp.changes) {
+                let n = listed.get(&agent).copied().unwrap_or(0);
+                counts.held.insert(agent, n);
+            }
         }
-        for (agent, n) in held {
-            counts.held.entry(agent).or_insert(n);
-        }
-        counts.changes += 1;
     }
 
     /// `agent`'s serving sessions: from memory within a term, else from a
@@ -416,7 +475,7 @@ impl<L: Lease> Driver<L> {
         if let Some(n) = self.counts().of(term).held.get(agent.as_str()) {
             return Ok(*n);
         }
-        let changes = self.counts().of(term).changes;
+        let stamp = self.counts().of(term).changes;
         let n = self
             .control
             .list_actors(&self.atespace)
@@ -426,9 +485,10 @@ impl<L: Lease> Driver<L> {
             .count();
         let mut counts = self.counts();
         let counts = counts.of(term);
-        // Nothing changed this agent's sessions while it listed: it holds the
-        // lock, and a change of term clears the counts.
-        if counts.changes == changes {
+        // Nothing changed this agent's sessions while it listed, unless a
+        // change marked one: it holds the lock, and a change of term clears
+        // the counts.
+        if counts.term == term && counts.listed_holds(agent.as_str(), stamp) {
             counts.held.insert(agent.as_str().to_owned(), n);
         }
         Ok(n)
@@ -746,6 +806,10 @@ impl<L: Lease> Driver<L> {
         }
         let template = self.ready(agent, &admitted.version).await?;
         self.leadership.require()?;
+        let counted = admitted.kind == Kind::Serving;
+        if counted {
+            self.counts().start(agent.agent.as_str());
+        }
         let made = self
             .control
             .create_actor(&self.atespace, &admitted.actor, &template.name)
@@ -753,14 +817,12 @@ impl<L: Lease> Driver<L> {
         // The actor was not there when this looked, under the lock: a create
         // that answers, or a repeat that finds it, made one session more. An
         // answer that says neither leaves the count unknown.
-        if admitted.kind == Kind::Serving {
-            let mut counts = self.counts();
-            match &made {
-                Ok(_) | Err(ControlError::AlreadyExists(_)) => {
-                    counts.add(term, agent.agent.as_str(), 1)
-                }
-                Err(_) => counts.forget(agent.agent.as_str()),
-            }
+        if counted {
+            let by = match &made {
+                Ok(_) | Err(ControlError::AlreadyExists(_)) => Some(1),
+                Err(_) => None,
+            };
+            self.counts().end(term, agent.agent.as_str(), by);
         }
         match made {
             Ok(actor) => Ok((actor, true)),
@@ -988,23 +1050,37 @@ impl<L: Lease> Driver<L> {
     /// - **Read back.** The proto says a delete takes the actor at once, with
     ///   its egress policy; the driver does not rely on it. When the actor is
     ///   still there afterwards (Substrate is still deleting it), the answer
-    ///   is [`Deleted::Deleting`], and the next pass looks again. When the
-    ///   actor is gone and a policy is still held under its name, that policy
-    ///   is deleted too, by its own uid, so that a later session under the
-    ///   name does not inherit it.
+    ///   is [`Deleted::Deleting`]. When the actor is gone and a policy is
+    ///   still held under its name, that policy is deleted too, by its own
+    ///   uid, so that a later session under the name does not inherit it.
+    /// - **What nobody looks at again.** After [`Deleted::Deleting`], a
+    ///   policy that Substrate leaves behind once the actor goes is not
+    ///   looked for: a pass works from the actors it lists, and that one is
+    ///   no longer listed. It does no harm to a session: an open that later
+    ///   uses the name finds `ALREADY_EXISTS` when it creates the policy, and
+    ///   replaces it with the file's rules before the session is whole. Until
+    ///   then the policy is an orphan that a check of the platform would
+    ///   report.
     ///
     /// The lease is checked before each write. Its cost: one `DeleteActor`,
     /// one `GetActor`, one `GetActorEgressPolicy`, and a
     /// `DeleteActorEgressPolicy` only for a policy left behind.
     async fn delete_session(&self, actor: &ate::Actor) -> Result<Deleted, Error> {
         let term = self.leadership.term();
+        let counted = match agent_of(actor.name()) {
+            Some((agent, Kind::Serving)) => Some(agent),
+            _ => None,
+        };
+        if let Some(agent) = counted {
+            self.counts().start(agent);
+        }
         let done = self.delete_whole(actor).await;
-        if let Some((agent, Kind::Serving)) = agent_of(actor.name()) {
-            let mut counts = self.counts();
-            match done {
-                Ok(Deleted::Now) => counts.add(term, agent, -1),
-                _ => counts.forget(agent),
-            }
+        if let Some(agent) = counted {
+            let by = match done {
+                Ok(Deleted::Now) => Some(-1),
+                _ => None,
+            };
+            self.counts().end(term, agent, by);
         }
         done
     }

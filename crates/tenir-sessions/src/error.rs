@@ -10,7 +10,7 @@ use crate::driver::Unusable;
 pub enum Error {
     /// Substrate's own answer, with the call that got it.
     #[error(transparent)]
-    Substrate(#[from] ControlError),
+    Substrate(ControlError),
     #[error(transparent)]
     Cluster(#[from] tenir_cluster::Error),
     /// This replica does not hold the lease, so it does not act.
@@ -69,6 +69,18 @@ pub enum Error {
     /// What the driver was asked cannot be made into Substrate's objects.
     #[error("{0}")]
     Invalid(String),
+}
+
+impl From<ControlError> for Error {
+    /// A write that the lease stopped ([`ControlError::Lapsed`]) is this
+    /// replica no longer holding the lease, as a refused check is: a caller
+    /// tries again later, at the replica that holds it.
+    fn from(e: ControlError) -> Self {
+        match e {
+            ControlError::Lapsed { .. } => Error::NotLeader { holder: None },
+            e => Error::Substrate(e),
+        }
+    }
 }
 
 fn held_by(holder: &Option<String>) -> String {
