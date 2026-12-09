@@ -8,4 +8,4 @@ expect:
   - change: workload growth/digest-bot declared
     outcome: needs
     from: [ops]
-    why: "with growth's other workloads it takes 11000m CPU, 22528Mi and 21 runs at once, beyond growth's allocation of 8 CPU, 16Gi and 24 runs at once"
+    why: "with growth's other workloads it takes 11000m CPU, 22528Mi, beyond growth's allocation of 8 CPU, 16Gi"
