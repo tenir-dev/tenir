@@ -147,6 +147,13 @@ impl Checker for NoChecks {
     }
 }
 
+/// How long a change of the door waits, by default, for Agent Substrate's
+/// router to list exactly what the record renders. The installer's Job has
+/// 25 minutes and Kubernetes 2 more to end it, and the router's roll then
+/// 10 minutes without progress before Kubernetes fails it (its default
+/// `progressDeadlineSeconds`): an hour holds both, with room for Argo CD.
+pub const ROUTER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// How long a step's objects have, by default, from the merge of the step's
 /// pull request, to be applied synced and healthy.
 pub const APPLY_WITHIN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -186,6 +193,14 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// merged. A step whose pull request has no merge the host knows of, as
     /// one put under way on main by hand, has it from the step's start.
     pub apply_within: std::time::Duration,
+    /// How long a change of the door waits on Agent Substrate's router to
+    /// list exactly the identities the record renders: past it, the door's
+    /// change fails and a decision asks ops (`router_failed`).
+    pub router_within: std::time::Duration,
+    /// When this keeper first saw a change of the door wait on the router,
+    /// by the change's phase and version: a cache that a restart empties,
+    /// which only makes the wait start again.
+    router_since: Mutex<BTreeMap<String, Timestamp>>,
     pub checker: C,
     pub inputs: Inputs,
     /// Brings AX's objects to the record after each merge, when set.
@@ -308,6 +323,8 @@ impl<H, S> Keeper<H, S> {
                 name: "tenir-apps".into(),
             },
             apply_within: APPLY_WITHIN,
+            router_within: ROUTER_WITHIN,
+            router_since: Mutex::new(BTreeMap::new()),
             checker: NoChecks,
             inputs: Inputs {
                 keeper_image: format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION")),
@@ -370,6 +387,8 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             app: self.app,
             apps: self.apps,
             apply_within: self.apply_within,
+            router_within: self.router_within,
+            router_since: self.router_since,
             checker,
             inputs,
             ax: self.ax,
@@ -3133,68 +3152,196 @@ where
                 }
             }
         }
-        if let Some(waiting) = self.router_holds(platform, planned).await? {
-            return Ok(waiting);
+        match self.router_wait(record, platform, planned).await? {
+            RouterWait::Open => {}
+            RouterWait::Waits(waiting) => return Ok(waiting),
+            RouterWait::Late { checks, since } => {
+                return self
+                    .router_failed(record, platform, planned, checks, since)
+                    .await;
+            }
         }
         self.open_first(record, platform, planned, None).await
     }
 
     /// Whether the change of the door waits on Agent Substrate's router
-    /// (design 19.7): the door's removal does not open while the router
-    /// still lists the door, and its install not before the router lists it.
-    /// Agent Substrate's settings change counts as done when it merges, and
-    /// Tenir does not wait for the installer's Job, so the router on the
-    /// cluster can still hold what the record no longer asks, for good if
-    /// the Job fails. The pack's check `router-identities` says whether the
-    /// router lists exactly the identities the record renders; a platform
-    /// that asks nothing of it (no agent) never waits.
-    async fn router_holds(
+    /// (design 19.7): the door's removal does not open while a router pod
+    /// still lists the door, and its install not before every router pod
+    /// lists it. Agent Substrate's settings change counts as done when it
+    /// merges, and Tenir does not wait for the installer's Job, so the
+    /// router on the cluster can still hold what the record no longer asks,
+    /// for good if the Job fails. The pack's check `router-identities` says
+    /// whether the router's Deployment and every one of its pods list
+    /// exactly the identities the record renders, with the roll done. It is
+    /// asked here whatever its `when` says: when the last agent retires,
+    /// Agent Substrate's settings change empties that condition before the
+    /// door's removal comes, and only a change of the door reaches here.
+    ///
+    /// The wait has an end: `router_within` from when this keeper first saw
+    /// it, or from ops' answer `retry` to a decision about it, whichever is
+    /// later. Past it, the door's change fails (`router_failed`).
+    async fn router_wait(
         &self,
+        record: &Snapshot,
         platform: &Platform,
         planned: &Planned,
-    ) -> Result<Option<Status>, Error> {
+    ) -> Result<RouterWait, Error> {
         if planned.component.pack.as_str() != "door" || planned.phase == Phase::Upgrade {
-            return Ok(None);
+            return Ok(RouterWait::Open);
         }
         let Some(substrate) = platform
             .components
             .iter()
-            .find(|c| c.pack.as_str() == "agent-substrate" && c.change.is_none())
+            .find(|c| c.pack.as_str() == "agent-substrate")
         else {
-            return Ok(None);
+            return Ok(RouterWait::Open);
         };
-        let Some(pack) = self.packs.get(substrate.pack.as_str()) else {
-            return Ok(None);
+        let Some(mut pack) = self.packs.get(substrate.pack.as_str()).cloned() else {
+            return Ok(RouterWait::Open);
         };
         let Some(mut step) = pack.steps.install.first().cloned() else {
-            return Ok(None);
+            return Ok(RouterWait::Open);
         };
-        step.checks = vec![Name::new("router-identities").expect("a check id is a name")];
+        let id = Name::new(ROUTER_CHECK).expect("a check id is a name");
+        for check in pack.checks.iter_mut().filter(|c| c.id == id) {
+            check.when = None;
+        }
+        step.checks = vec![id];
         let found = self
             .checker
-            .check(&self.cluster, substrate, pack, &step)
+            .check(&self.cluster, substrate, &pack, &step)
             .await;
-        let open: Vec<String> = found
-            .iter()
-            .filter(|c| c.result != CheckResult::Passed)
-            .map(|c| c.evidence.clone())
-            .collect();
-        if open.is_empty() {
-            return Ok(None);
+        let key = format!("{:?} {}", planned.phase, planned.component.version);
+        if !found.is_empty() && found.iter().all(|c| c.result == CheckResult::Passed) {
+            if let Ok(mut since) = self.router_since.lock() {
+                since.remove(&key);
+            }
+            return Ok(RouterWait::Open);
         }
-        let (what, until) = if planned.phase == Phase::Remove {
-            ("removal", "no longer lists the door")
-        } else {
-            ("install", "lists the door")
-        };
-        Ok(Some(Status::Applying {
+        let at = now();
+        let seen = self
+            .router_since
+            .lock()
+            .map(|mut since| *since.entry(key).or_insert(at))
+            .unwrap_or(at);
+        // Ops' `retry` to a decision about this wait starts it again.
+        let cause = format!(
+            "check/{}/{}/",
+            planned.component.name, planned.component.version
+        );
+        let since = record
+            .decisions
+            .values()
+            .filter(|d| d.cluster == self.cluster && d.cause.starts_with(&cause))
+            .filter_map(|d| d.answer.as_ref())
+            .filter(|a| a.option.as_str() == "retry")
+            .map(|a| a.at)
+            .chain([seen])
+            .max_by_key(|t| t.as_jiff())
+            .unwrap_or(seen);
+        let open: Vec<CheckRecord> = found
+            .into_iter()
+            .filter(|c| c.result != CheckResult::Passed)
+            .collect();
+        if past(since, self.router_within, at) {
+            return Ok(RouterWait::Late {
+                checks: open,
+                since,
+            });
+        }
+        let (what, until) = router_words(planned.phase);
+        Ok(RouterWait::Waits(Status::Applying {
             revision: self.host.head().await?.0,
             why: format!(
-                "the door's {what} waits until {}'s router {until}: {}",
+                "the door's {what} waits until {}'s router {until}, for {}m from {since}: {}",
                 substrate.name,
-                open.join("; ")
+                self.router_within.as_secs() / 60,
+                open.iter()
+                    .map(|c| c.evidence.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
             ),
         }))
+    }
+
+    /// The change of the door, whose wait on the router passed its time:
+    /// it fails as a step that fails its checks does, in a pull request
+    /// that records its changelog entry with its first step failed and the
+    /// router's check as its evidence, undone (nothing of it reached the
+    /// cluster), and a decision that asks ops, `retry` to wait again or
+    /// `leave` to keep the door as it is. Until they answer, the plan holds
+    /// the door's change, as it holds a component whose step failed.
+    async fn router_failed(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        planned: &Planned,
+        checks: Vec<CheckRecord>,
+        since: Timestamp,
+    ) -> Result<Status, Error> {
+        let Some(first) = planned.steps.first() else {
+            return Ok(Status::Idle {
+                revision: String::new(),
+            });
+        };
+        let id = execute::entry_id(record, &self.cluster, &execute::stem(planned));
+        let at = now();
+        let minutes = self.router_within.as_secs() / 60;
+        let (what, until) = router_words(planned.phase);
+        let evidence = checks
+            .iter()
+            .map(|c| format!("{}: {}", c.name, c.evidence))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut entry = changelog::opened(planned, &record.charters[&self.cluster], first, since);
+        changelog::finish(&mut entry, &first.id, StepResult::Failed, checks, "", at);
+        if let Some(step) = entry
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| s.id.as_str() == first.id)
+        {
+            step.revision = None;
+        }
+        changelog::close(&mut entry, Outcome::Undone);
+        let mut decision = execute::failed_decision(
+            &self.cluster,
+            &planned.component,
+            planned.phase,
+            &first.id,
+            &[],
+            &evidence,
+            at,
+        );
+        decision.question = format!(
+            "The door's {what} did not open: Agent Substrate's router did not come to list exactly what the record renders within {minutes}m of {since}, and the door's {what} waits until it {until}. {evidence}"
+        );
+        if let [retry, _] = decision.options.as_mut_slice() {
+            retry.summary = "Wait for the router again.".into();
+            retry.cost = format!(
+                "The door's {what} waits {minutes}m more, and opens once the router {until}. Nothing else, if the installer's Job has run since."
+            );
+        }
+        let decision_id = Id::new(execute::failed_decision_id(&id, &first.id, 1))
+            .map_err(|e| Error::Change(e.to_string()))?;
+        let title = format!("{}: the router does not follow", entry.summary);
+        let body = format!(
+            "The door's {what} waited {minutes}m, from {since}, for Agent Substrate's router to list exactly the identities the record renders, in its Deployment and in every one of its pods, with its roll done, and it does not: {evidence}\n\nNothing of the door's {what} reached the cluster. Merging records the change as failed and asks ops: `retry` waits for the router again, `leave` keeps the door as it is. Agent Substrate's installer Job is what changes the router's list: its log says why it did not."
+        );
+        let branch = format!("{}{id}-undo-{}", self.branch_prefix, first.id);
+        self.open(
+            record,
+            Transition {
+                platform: platform.clone(),
+                entry: (id, entry),
+                closes: None,
+                decision: Some((decision_id, decision)),
+                branch,
+                title,
+                body,
+            },
+        )
+        .await
     }
 
     /// Opens the first step of `planned`, on `platform`. With `closes`, the
@@ -3353,8 +3500,12 @@ where
         {
             return Ok(None);
         }
-        // The end goes alone while the door waits on the router.
-        if self.router_holds(platform, &planned).await?.is_some() {
+        // The end goes alone while the door waits on the router, or once
+        // that wait has failed: the next tick says so.
+        if !matches!(
+            self.router_wait(&after, platform, &planned).await?,
+            RouterWait::Open
+        ) {
             return Ok(None);
         }
         self.open_first(record, platform, &planned, Some(done.clone()))
@@ -4683,6 +4834,30 @@ impl std::fmt::Display for Since {
                 "the step's start ({at}), as no merge of its pull request was found"
             ),
         }
+    }
+}
+
+/// Agent Substrate's check that its router lists what the record renders.
+const ROUTER_CHECK: &str = "router-identities";
+
+/// Whether a change of the door opens, waits on the router, or waited past
+/// its time.
+enum RouterWait {
+    Open,
+    Waits(Status),
+    Late {
+        /// The router's check, not passed.
+        checks: Vec<CheckRecord>,
+        since: Timestamp,
+    },
+}
+
+/// What a change of the door is, and what it waits for of the router.
+fn router_words(phase: Phase) -> (&'static str, &'static str) {
+    if phase == Phase::Remove {
+        ("removal", "no longer lists the door")
+    } else {
+        ("install", "lists the door")
     }
 }
 

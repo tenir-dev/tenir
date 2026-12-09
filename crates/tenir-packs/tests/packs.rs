@@ -1152,14 +1152,51 @@ fn a_pool_with_a_drain_hook_renders_objects_kubernetes_accepts() {
     use k8s_openapi::api::core::v1::{ConfigMap, ServiceAccount};
     use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 
-    fn kind<K: serde::de::DeserializeOwned>(objects: &[Value], name: &str, kind: &str) -> K {
+    /// Where `back` lacks or changes a field of `found`, if anywhere.
+    fn lost(back: &Value, found: &Value, at: &str) -> Option<String> {
+        match (back, found) {
+            (Value::Object(back), Value::Object(found)) => found.iter().find_map(|(k, v)| {
+                let at = format!("{at}.{k}");
+                match back.get(k) {
+                    Some(b) => lost(b, v, &at),
+                    None => Some(at),
+                }
+            }),
+            (Value::Array(back), Value::Array(found)) if back.len() == found.len() => back
+                .iter()
+                .zip(found)
+                .enumerate()
+                .find_map(|(i, (b, f))| lost(b, f, &format!("{at}[{i}]"))),
+            (back, found) => (back != found).then(|| at.to_owned()),
+        }
+    }
+
+    /// The object as its Kubernetes type, which must hold every field of
+    /// it: the types drop a field they do not know when they parse, so the
+    /// typed object is written back and every rendered field must be there,
+    /// with its value. A field Kubernetes does not know, or one in the
+    /// wrong place, fails here. (The type may add a required field a patch
+    /// leaves out, such as a Deployment's empty `selector`.)
+    fn typed<K: serde::de::DeserializeOwned + serde::Serialize>(found: &Value, what: &str) -> K {
+        let typed: K = serde_json::from_value(found.clone())
+            .unwrap_or_else(|e| panic!("{what} is not one: {e}"));
+        let back = serde_json::to_value(&typed).unwrap();
+        if let Some(at) = lost(&back, found, "") {
+            panic!("{what}: its type does not know {at}, which Kubernetes would drop or refuse");
+        }
+        typed
+    }
+
+    fn kind<K: serde::de::DeserializeOwned + serde::Serialize>(
+        objects: &[Value],
+        name: &str,
+        kind: &str,
+    ) -> K {
         let found = objects
             .iter()
             .find(|o| o["kind"] == kind && o["metadata"]["name"] == name)
             .unwrap_or_else(|| panic!("no {kind} {name}"));
-        // A field Kubernetes does not know is refused by strict validation.
-        serde_json::from_value(found.clone())
-            .unwrap_or_else(|e| panic!("{kind} {name} is not a {kind}: {e}"))
+        typed(found, &format!("{kind} {name}"))
     }
 
     let tree = rendered("worker-pool/with-a-hook");
@@ -1210,6 +1247,16 @@ fn a_pool_with_a_drain_hook_renders_objects_kubernetes_accepts() {
             .is_some_and(|s| s.len() == 64),
         "{raw}"
     );
+    // The round trip catches a field in the wrong place: the annotations
+    // under `spec.template` itself, as P2 found them, are lost.
+    let mut misplaced = raw.clone();
+    misplaced["spec"]["template"]["annotations"] = serde_json::json!({ "a": "b" });
+    let back =
+        serde_json::to_value(serde_json::from_value::<Job>(misplaced.clone()).unwrap()).unwrap();
+    assert_eq!(
+        lost(&back, &misplaced, ""),
+        Some(".spec.template.annotations".to_owned())
+    );
     let job: Job = kind(&objects, "tenir-workers-hook", "Job");
     let template = job.spec.unwrap().template;
     assert!(
@@ -1223,8 +1270,9 @@ fn a_pool_with_a_drain_hook_renders_objects_kubernetes_accepts() {
 
     // The patch the Job applies is a Deployment's, and sleeps as asked.
     let config: ConfigMap = kind(&objects, "tenir-workers-hook", "ConfigMap");
+    let patch: Value = serde_saphyr::from_str(&config.data.unwrap()["deployment.yaml"]).unwrap();
     let deployment: k8s_openapi::api::apps::v1::Deployment =
-        serde_saphyr::from_str(&config.data.unwrap()["deployment.yaml"]).unwrap();
+        typed(&patch, "the hook's patch of the Deployment");
     let container = &deployment.spec.unwrap().template.spec.unwrap().containers[0];
     assert_eq!(container.name, "worker");
     assert_eq!(
@@ -1305,10 +1353,21 @@ fn agent_substrate_s_new_checks_follow_the_record_and_wait_for_an_agent() {
         global,
         atespaces,
         atespace,
+        granted_by,
     } = named(&agents, "access-policies").check
     else {
         panic!("access policies");
     };
+    // The Job it waits on before a refusal fails it is the access Job, the
+    // one the step's `access-policy` check proves.
+    let PlatformCheckKind::JobComplete { namespace, name } = named(&agents, "access-policy").check
+    else {
+        panic!("the access Job");
+    };
+    assert_eq!(
+        (granted_by.namespace.as_str(), granted_by.name.as_str()),
+        (namespace.as_str(), name.as_str())
+    );
     let rendered_policies = access(&settings);
     let data = rendered_policies[0]["data"].as_object().unwrap();
     let from_yaml = |file: &str| -> Vec<(String, Vec<String>)> {

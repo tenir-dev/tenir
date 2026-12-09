@@ -3959,7 +3959,6 @@ dependencies = [
  "reqwest",
  "ring",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -3979,7 +3978,6 @@ dependencies = [
  "tenir-substrate",
  "thiserror",
  "tokio",
- "tokio-rustls",
  "tower",
  "wiremock",
 ]

@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use tenir_keeper::checks::platform::{
-    Bindings, JobState, LiveObject, PlatformChecks, PodAddress, PoolState, Probe, RollState,
-    Workload,
+    ArgsRolled, Bindings, InitState, JobState, LiveObject, PlatformChecks, PodAddress, PolicyRead,
+    PoolState, Probe, RollState, Workload,
 };
 use tenir_keeper::execute::Checker;
 use tenir_keeper::plan::{Inputs, plan};
@@ -81,16 +81,28 @@ struct Fake {
     sleeps: BTreeMap<String, i64>,
     /// The keys of the cluster's ConfigMaps, by namespace and name.
     config: BTreeMap<(String, String, String), String>,
-    /// The arguments of the router's container; none: the Deployment is not there.
+    /// The arguments of the router's container in its Deployment's template;
+    /// none: the Deployment is not there.
     router_args: Option<Vec<String>>,
+    /// The router's pods, each with its container's arguments; none: two
+    /// pods that run the template's.
+    router_pods: Option<Vec<(String, Option<Vec<String>>)>>,
+    /// Why the router's roll is not done, if it is not.
+    router_rolling: Option<String>,
+    /// What Kubernetes said of a router's roll past its progress deadline.
+    router_stalled: Option<String>,
     /// Agent Substrate's policies, by atespace (none for the global one).
     policies: BTreeMap<Option<String>, Bindings>,
+    /// Whether Agent Substrate's API refuses the keeper every read.
+    refused: bool,
     /// What the issuer's key set holds, or why it did not answer.
     issuer: Result<usize, String>,
     /// When the `servicedns` trust bundle last changed.
     bundle_changed: Option<jiff::Timestamp>,
     /// The egress pods, and when each one's init container ended.
     egress_pods: Vec<(String, Option<jiff::Timestamp>)>,
+    /// When every egress pod started; none: a minute ago.
+    egress_started: Option<jiff::Timestamp>,
     /// The pods behind the door's status Service.
     pods: Vec<DoorPod>,
     asked: Mutex<Vec<String>>,
@@ -181,7 +193,11 @@ impl Fake {
                 "--mode=ingress".into(),
                 "--ingress-client-ca-file=/run/podidentity.podcert.ate.dev/trust-bundle.pem".into(),
             ]),
+            router_pods: None,
+            router_rolling: None,
+            router_stalled: None,
             policies: BTreeMap::new(),
+            refused: false,
             issuer: Ok(2),
             bundle_changed: Some("2026-12-01T00:00:00Z".parse().unwrap()),
             egress_pods: vec![
@@ -194,6 +210,7 @@ impl Fake {
                     Some("2026-12-02T00:01:00Z".parse().unwrap()),
                 ),
             ],
+            egress_started: None,
             pods: Vec::new(),
             asked: Mutex::new(Vec::new()),
         }
@@ -358,23 +375,42 @@ impl Probe for Fake {
             .get(&(namespace.to_owned(), name.to_owned(), key.to_owned()))
             .cloned())
     }
-    async fn container_args(
+    async fn deployment_args(
         &self,
         _: &str,
         deployment: &str,
         container: &str,
-    ) -> Result<Option<Vec<String>>, String> {
+    ) -> Result<Option<ArgsRolled>, String> {
         if self.unreachable {
             return Err("the API server did not answer".into());
         }
         assert_eq!((deployment, container), ("atenet-router", "atenet-router"));
-        Ok(self.router_args.clone())
+        Ok(self.router_args.clone().map(|args| ArgsRolled {
+            template: Some(args.clone()),
+            pods: self.router_pods.clone().unwrap_or_else(|| {
+                vec![
+                    ("atenet-router-5c8d-a".into(), Some(args.clone())),
+                    ("atenet-router-5c8d-b".into(), Some(args)),
+                ]
+            }),
+            rolling: self.router_rolling.clone(),
+            stalled: self.router_stalled.clone(),
+        }))
     }
-    async fn access_policy(&self, atespace: Option<&str>) -> Result<Option<Bindings>, String> {
+    async fn access_policy(&self, atespace: Option<&str>) -> Result<PolicyRead, String> {
         if self.unreachable {
             return Err("Agent Substrate's API did not answer".into());
         }
-        Ok(self.policies.get(&atespace.map(str::to_owned)).cloned())
+        if self.refused {
+            return Ok(PolicyRead::Refused(
+                "permission denied: viewer on the policy".into(),
+            ));
+        }
+        Ok(self
+            .policies
+            .get(&atespace.map(str::to_owned))
+            .cloned()
+            .map_or(PolicyRead::Missing, PolicyRead::Found))
     }
     async fn issuer_keys(
         &self,
@@ -394,12 +430,25 @@ impl Probe for Fake {
         namespace: &str,
         selector: &str,
         container: &str,
-    ) -> Result<Vec<(String, Option<jiff::Timestamp>)>, String> {
+    ) -> Result<Vec<InitState>, String> {
         assert_eq!(
             (namespace, selector, container),
             ("ate-system", "app=atenet-egress", "merge-upstream-ca")
         );
-        Ok(self.egress_pods.clone())
+        let started = self.egress_started.unwrap_or_else(|| {
+            jiff::Timestamp::now()
+                .checked_sub(jiff::SignedDuration::from_secs(60))
+                .unwrap()
+        });
+        Ok(self
+            .egress_pods
+            .iter()
+            .map(|(pod, ended)| InitState {
+                pod: pod.clone(),
+                started: Some(started),
+                ended: *ended,
+            })
+            .collect())
     }
     async fn bundle_changed(&self, signer: &str) -> Result<Option<jiff::Timestamp>, String> {
         assert_eq!(signer, "servicedns.podcert.ate.dev/identity");
@@ -700,6 +749,25 @@ async fn the_survey_adopts_substrate_at_the_pinned_release_and_refuses_the_rest(
     assert!(
         evidence.iter().all(|c| c.name != "installed"),
         "the installer Job is not Tenir's yet"
+    );
+    // A platform with tasks alone: the adoption's evidence is exactly what
+    // it was before the checks that wait for an agent (origin/agents), none
+    // of those among it.
+    let names: Vec<&str> = evidence.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "api-server",
+            "controller",
+            "idp-server",
+            "router",
+            "egress",
+            "credential-provider",
+            "database",
+            "atelet",
+            "crds",
+            "trust-bundles",
+        ]
     );
     assert!(matches!(
         healthy.survey(&lab(), ax, packs.get("ax").unwrap()).await,
@@ -1637,4 +1705,133 @@ async fn tasks_alone_and_the_keeper_on_tenir_s_own_image_pass_the_versions_check
         .find(|r| r.name == "tenir/versions")
         .unwrap_or_else(|| panic!("no tenir/versions in {row:#?}"));
     assert_eq!(found.result, CheckResult::Passed, "{}", found.evidence);
+}
+
+/// The router's template lists what the record renders, but a pod still
+/// runs the list it had: the check is not yet a pass, and names that pod
+/// and what it lists more than rendered.
+#[tokio::test]
+async fn a_router_pod_that_still_runs_an_older_list_is_not_yet_a_pass_and_is_named() {
+    let found = substrate_checks(|f| {
+        let args = f.router_args.clone().unwrap();
+        let mut old = args.clone();
+        old.last_mut()
+            .unwrap()
+            .push_str(",spiffe://cluster.local/ns/tenir-door/sa/door-old");
+        f.router_pods = Some(vec![
+            ("atenet-router-5c8d-a".into(), Some(args)),
+            ("atenet-router-49f1-z".into(), Some(old)),
+        ]);
+        f.router_rolling = Some("1 old pods are left".into());
+    })
+    .await;
+    let record = only(&found, "router-identities");
+    assert_eq!(record.result, CheckResult::Unknown, "{}", record.evidence);
+    let said = &record.evidence;
+    assert!(
+        said.contains("its roll is not done: 1 old pods are left")
+            && said.contains("pod atenet-router-49f1-z's --ingress-allowed-spiffe-ids has spiffe://cluster.local/ns/tenir-door/sa/door-old more than rendered")
+            && !said.contains("atenet-router-5c8d-a"),
+        "{said}"
+    );
+}
+
+/// A roll that is under way is never a pass, even when every pod listed
+/// holds the list; one that Kubernetes says failed fails.
+#[tokio::test]
+async fn a_router_roll_under_way_is_not_a_pass_and_one_past_its_deadline_fails() {
+    let rolling = substrate_checks(|f| {
+        f.router_rolling = Some("Kubernetes has not looked at its new template yet".into());
+    })
+    .await;
+    let record = only(&rolling, "router-identities");
+    assert_eq!(record.result, CheckResult::Unknown, "{}", record.evidence);
+    let stalled = substrate_checks(|f| {
+        f.router_rolling = Some("1 of 2 pods are new".into());
+        f.router_stalled =
+            Some("ReplicaSet \"atenet-router-7f\" has timed out progressing.".into());
+    })
+    .await;
+    let record = only(&stalled, "router-identities");
+    assert_eq!(record.result, CheckResult::Failed, "{}", record.evidence);
+    assert!(
+        record.evidence.contains("Kubernetes says its roll failed"),
+        "{}",
+        record.evidence
+    );
+    let empty = substrate_checks(|f| f.router_pods = Some(Vec::new())).await;
+    assert_eq!(
+        only(&empty, "router-identities").result,
+        CheckResult::Failed
+    );
+    let done = substrate_checks(|_| {}).await;
+    let record = only(&done, "router-identities");
+    assert_eq!(record.result, CheckResult::Passed);
+    assert!(
+        record
+            .evidence
+            .contains("in the template and in each of its pods (atenet-router-5c8d-a, atenet-router-5c8d-b), and its roll is done"),
+        "{}",
+        record.evidence
+    );
+}
+
+/// Agent Substrate's API refusing the keeper a read is the missing viewer
+/// grant once the access Job has completed, and unknown before.
+#[tokio::test]
+async fn a_refused_read_fails_naming_the_viewer_grant_once_the_access_job_completed() {
+    let complete = substrate_checks(|f| f.refused = true).await;
+    let record = only(&complete, "access-policies");
+    assert_eq!(record.result, CheckResult::Failed, "{}", record.evidence);
+    assert!(
+        record.evidence.contains("refused the keeper's read")
+            && record
+                .evidence
+                .contains("Job tenir-install/agent-substrate-access-policy has completed")
+            && record.evidence.contains("viewer grant is missing"),
+        "{}",
+        record.evidence
+    );
+    let running = substrate_checks(|f| {
+        f.refused = true;
+        f.job = JobState::Running {
+            failed: 0,
+            tries: 4,
+            limit: Duration::from_secs(1800),
+            late: false,
+            last: None,
+        };
+    })
+    .await;
+    let record = only(&running, "access-policies");
+    assert_eq!(record.result, CheckResult::Unknown, "{}", record.evidence);
+    assert!(
+        record.evidence.contains("has not completed yet"),
+        "{}",
+        record.evidence
+    );
+}
+
+/// A pod that stays in its init container past the limit fails the check,
+/// named; one that started a minute ago is not yet a pass.
+#[tokio::test]
+async fn an_egress_pod_stuck_in_its_init_container_fails_and_is_named() {
+    let stuck = substrate_checks(|f| {
+        f.egress_pods[1].1 = None;
+        f.egress_started = Some("2026-12-02T00:00:00Z".parse().unwrap());
+    })
+    .await;
+    let record = only(&stuck, "egress-trust");
+    assert_eq!(record.result, CheckResult::Failed, "{}", record.evidence);
+    assert!(
+        record.evidence.contains(
+            "atenet-egress-b: merge-upstream-ca has not ended within 10m of the pod's start"
+        ) && !record.evidence.contains("atenet-egress-a"),
+        "{}",
+        record.evidence
+    );
+    let starting = substrate_checks(|f| f.egress_pods[1].1 = None).await;
+    let record = only(&starting, "egress-trust");
+    assert_eq!(record.result, CheckResult::Unknown, "{}", record.evidence);
+    assert!(record.evidence.contains("has 10m from the pod's start"));
 }
