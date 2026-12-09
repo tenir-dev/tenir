@@ -19,7 +19,8 @@
 //	own              OK, ate-target-actor: <route's team>/<agent>--s1
 //	other            OK, ate-target-actor: <the other team>/<agent>--s1
 //	prefix           OK, ate-target-actor: <route's team>x/<agent>--s1
-//	two              OK, two ate-target-actor values of the route's team
+//	two              OK, two ate-target-actor values of the route's team,
+//	                 the second appended
 //	none             OK, and no header
 //	extra:<name>     OK with own's header, and <name>: forged
 //	remove:<name>    OK with own's header, and <name> removed
@@ -59,6 +60,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 func main() {
@@ -209,10 +211,12 @@ func (s *authServer) Check(_ context.Context, req *auth.CheckRequest) (*auth.Che
 		return ok([]*core.HeaderValueOption{header("ate-target-actor", fmt.Sprintf("%sx/%s--s1", s.team, agent),
 			core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)}, nil), nil
 	case answer == "two":
-		return ok([]*core.HeaderValueOption{
-			set,
-			header("ate-target-actor", fmt.Sprintf("%s/%s--s2", s.team, agent), core.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD),
-		}, nil), nil
+		// Envoy's external authorisation reads the old `append` field, not
+		// `append_action`: a second value set with append_action alone
+		// replaces the first.
+		second := header("ate-target-actor", fmt.Sprintf("%s/%s--s2", s.team, agent), core.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD)
+		second.Append = wrapperspb.Bool(true)
+		return ok([]*core.HeaderValueOption{set, second}, nil), nil
 	case answer == "none":
 		return ok(nil, nil), nil
 	case strings.HasPrefix(answer, "extra:"):

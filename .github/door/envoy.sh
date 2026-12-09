@@ -192,7 +192,10 @@ echo "server: $(admin /ready)"
 echo "== what Envoy loaded"
 admin /stats | grep -E '^(listener_manager\.lds|cluster_manager\.cds|http\.[a-z_]+\.rds\.[a-z_]+)\.update_(success|rejected|failure)' |
   tee "${out}/updates.txt"
-for source in listener_manager.lds cluster_manager.cds http.door.rds.door_routes http.status.rds.door_routes; do
+# The status listener shares the door's subscription to the routes file: one
+# update counter, http.door.rds.door_routes. That it holds them is what its
+# answer for the routes' version shows below.
+for source in listener_manager.lds cluster_manager.cds http.door.rds.door_routes; do
   success=$(awk -F': ' -v k="${source}.update_success" '$1 == k { print $2 }' "${out}/updates.txt")
   rejected=$(awk -F': ' -v k="${source}.update_rejected" '$1 == k { print $2 }' "${out}/updates.txt")
   [[ "${success:-0}" -ge 1 ]] || fail "${source}: no update accepted"
@@ -262,10 +265,6 @@ expect 200 "an actor's token, Agent Substrate's issuer" -H "Authorization: Beare
   "${door}/growth/release-helper/whoami"
 expect 404 "a path with no route" "${auth[@]}" "${door}/nowhere/"
 grep -q 'GET /k8s/jwks' "${out}/relay.log" || fail "Envoy never asked the relay for the API server's keys"
-grep -q '"pod_claims"' "${out}/driver-growth/checks.jsonl" ||
-  fail "the driver did not get the pod's claims under pod_claims"
-grep -q '"actor_claims"' "${out}/driver-growth/checks.jsonl" ||
-  fail "the driver did not get the actor's claims under actor_claims"
 
 echo "== the team check: the driver's answer is held to the route's team"
 expect 200 "growth's route, growth's driver names one of growth's actors" "${auth[@]}" -H "x-test-answer: own" \
@@ -275,6 +274,10 @@ clean "growth's own actor" growth/release-helper--s1 growth/release-helper
 expect 200 "claims' route, claims' driver names one of claims' actors" "${auth[@]}" -H "x-test-answer: own" \
   "${door}/claims/triage-helper/whoami"
 clean "claims' own actor" claims/triage-helper--s1 claims/triage-helper
+grep -q '"pod_claims"' "${out}/driver-growth/checks.jsonl" ||
+  fail "the driver did not get the pod's claims under pod_claims"
+grep -q '"actor_claims"' "${out}/driver-growth/checks.jsonl" ||
+  fail "the driver did not get the actor's claims under actor_claims"
 for answer in other prefix two none; do
   before=$(routed)
   expect 403 "growth's route, growth's driver answers '${answer}'" "${auth[@]}" -H "x-test-answer: ${answer}" \
