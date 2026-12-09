@@ -34,7 +34,7 @@ pub struct Observations {
     pub storage_classes: Option<Vec<StorageClass>>,
     /// The nodes' allocatable CPU and memory, and what pods already request.
     pub capacity: Option<Capacity>,
-    /// The registry probe's result for the charter's registry.
+    /// The registry the charter names for wrapped images, and its Secrets.
     pub registry: Option<RegistryAccess>,
     /// What is given for snapshots, and whether the Secret it names is on
     /// the cluster. `None` when nothing is given.
@@ -114,14 +114,19 @@ impl std::fmt::Display for HeldBack {
     }
 }
 
+/// The registry where Tenir pushes wrapped images, as preflight sees it
+/// without a credential of its own.
 #[derive(Debug, Clone)]
 pub struct RegistryAccess {
+    /// The registry path, the charter's `registry.wraps`.
     pub registry: String,
-    /// Whether a pull without credentials worked.
-    pub anonymous_pull: bool,
-    /// What a pull signed with the credentials given answered: `Ok` when
-    /// the registry served it, else why not. `None` without credentials.
-    pub signed_pull: Option<Result<(), String>>,
+    /// What a pull as anyone answered: `Ok(true)` when the registry served
+    /// it, `Ok(false)` when it asked for a sign-in, and why not when it did
+    /// not answer. `None` when it was not asked.
+    pub anonymous_pull: Option<Result<bool, String>>,
+    /// Each Secret the charter names for the registry, and whether it is in
+    /// Tenir's namespace, as its metadata says.
+    pub secrets: Vec<NamedObject>,
 }
 
 /// What is given for snapshots, as preflight judges it without knowing the
@@ -666,35 +671,72 @@ fn memory(bytes: u128) -> String {
 
 fn registry(observed: &Observations) -> (Status, String) {
     let Some(access) = &observed.registry else {
-        return (Status::Unknown, "the registry was not probed".to_owned());
+        return (
+            Status::Unknown,
+            "no registry is named for wrapped images: give the one Tenir pushes them to, and \
+             the Secret that pushes there (--registry, --push-secret)"
+                .to_owned(),
+        );
     };
-    match &access.signed_pull {
-        Some(Ok(())) => (
-            Status::Met,
-            format!(
-                "{} answers a pull signed with the credentials given",
-                access.registry
-            ),
-        ),
-        Some(Err(why)) => (
+    let missing: Vec<&NamedObject> = access
+        .secrets
+        .iter()
+        .filter(|s| matches!(s.found, Ok(false)))
+        .collect();
+    if let Some(first) = missing.first() {
+        let names: Vec<&str> = missing.iter().map(|s| s.name.as_str()).collect();
+        return (
             Status::NotMet,
             format!(
-                "{} refused a pull signed with the credentials given: {why}",
+                "{} not in {}: make {} there, of type kubernetes.io/dockerconfigjson, with \
+                 the rights you choose on {}",
+                match names[..] {
+                    [one] => format!("the Secret {one} is"),
+                    _ => format!("the Secrets {} are", names.join(", ")),
+                },
+                first.namespace,
+                if names.len() == 1 { "it" } else { "them" },
                 access.registry
             ),
+        );
+    }
+    if let Some(unread) = access.secrets.iter().find_map(|s| s.found.as_ref().err()) {
+        return (
+            Status::Unknown,
+            format!("whether the registry's Secrets are there could not be read: {unread}"),
+        );
+    }
+    let secrets: Vec<&str> = access.secrets.iter().map(|s| s.name.as_str()).collect();
+    let named = match (&secrets[..], access.secrets.first()) {
+        ([], _) | (_, None) => String::new(),
+        ([one], Some(s)) => format!(", and the Secret {one} is in {}", s.namespace),
+        (_, Some(s)) => format!(
+            ", and the Secrets {} are in {}",
+            secrets.join(", "),
+            s.namespace
         ),
-        None if access.anonymous_pull => (
-            Status::Met,
-            format!("{} allows pulls without credentials", access.registry),
-        ),
-        None => (
+    };
+    let answer = match &access.anonymous_pull {
+        Some(Ok(true)) => "; it serves pulls without a sign-in".to_owned(),
+        Some(Ok(false)) => "; it asks for a sign-in, which the Secrets give".to_owned(),
+        Some(Err(why)) => {
+            format!("; it did not answer from here ({why}), which says nothing of the cluster")
+        }
+        None => String::new(),
+    };
+    if secrets.is_empty() {
+        return (
             Status::Unknown,
             format!(
-                "{} needs credentials: give them as a file, and whether the nodes pull with their own does not show in the API",
+                "wrapped images go to {}, and no Secret is named to push there{answer}",
                 access.registry
             ),
-        ),
+        );
     }
+    (
+        Status::Met,
+        format!("wrapped images go to {}{named}{answer}", access.registry),
+    )
 }
 
 fn snapshot_storage(observed: &Observations) -> (Status, String) {
@@ -1438,32 +1480,75 @@ mod tests {
     }
 
     #[test]
-    fn registry_anonymous_signed_refused_and_unprobed() {
-        let with = |anonymous_pull: bool, signed_pull: Option<Result<(), String>>| Observations {
-            registry: Some(RegistryAccess {
-                registry: "ghcr.io/acme".to_owned(),
-                anonymous_pull,
-                signed_pull,
-            }),
-            ..Observations::default()
+    fn registry_met_by_its_secrets_and_never_by_its_kind() {
+        let secret = |name: &str, found: Result<bool, String>| NamedObject {
+            name: name.to_owned(),
+            namespace: "tenir-system".to_owned(),
+            found,
         };
-        assert_eq!(status(Check::Registry, &with(true, None)).0, Status::Met);
+        let with = |anonymous_pull: Option<Result<bool, String>>, secrets: Vec<NamedObject>| {
+            Observations {
+                registry: Some(RegistryAccess {
+                    registry: "registry.example.com/acme/agents".to_owned(),
+                    anonymous_pull,
+                    secrets,
+                }),
+                ..Observations::default()
+            }
+        };
         assert_eq!(
-            status(Check::Registry, &with(false, Some(Ok(())))),
+            status(
+                Check::Registry,
+                &with(Some(Ok(false)), vec![secret("acme-registry-push", Ok(true))])
+            ),
             (
                 Status::Met,
-                "ghcr.io/acme answers a pull signed with the credentials given".to_owned()
+                "wrapped images go to registry.example.com/acme/agents, and the Secret acme-registry-push is in tenir-system; it asks for a sign-in, which the Secrets give".to_owned()
             )
         );
+        // A registry that does not answer from here is still met: the
+        // cluster reaches it, not this machine.
         assert_eq!(
-            status(Check::Registry, &with(true, Some(Err("denied".to_owned())))),
-            (
-                Status::NotMet,
-                "ghcr.io/acme refused a pull signed with the credentials given: denied".to_owned()
+            status(
+                Check::Registry,
+                &with(
+                    Some(Err("connection refused".to_owned())),
+                    vec![secret("acme-registry-push", Ok(true))]
+                )
             )
+            .0,
+            Status::Met
+        );
+        let (missing, why) = status(
+            Check::Registry,
+            &with(
+                None,
+                vec![
+                    secret("acme-registry-push", Ok(false)),
+                    secret("acme-registry-read", Ok(false)),
+                ],
+            ),
+        );
+        assert_eq!(missing, Status::NotMet);
+        assert!(
+            why.starts_with(
+                "the Secrets acme-registry-push, acme-registry-read are not in tenir-system"
+            ),
+            "{why}"
         );
         assert_eq!(
-            status(Check::Registry, &with(false, None)).0,
+            status(
+                Check::Registry,
+                &with(
+                    None,
+                    vec![secret("acme-registry-push", Err("forbidden".to_owned()))]
+                )
+            )
+            .0,
+            Status::Unknown
+        );
+        assert_eq!(
+            status(Check::Registry, &with(Some(Ok(true)), vec![])).0,
             Status::Unknown
         );
         assert_eq!(

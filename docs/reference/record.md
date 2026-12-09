@@ -21,6 +21,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `people` | `People` | yes |  |
 | `pins` | list of `Pin` | no | Components that must stay where they are. |
 | `reach` | object | no | What each team's workloads may reach. |
+| `registry` | `Registry` | no | The registry Tenir pushes the images it builds to, the Secrets it uses there, and where pack images are pulled from. Without it, Tenir wraps no team's image. |
 | `slack` | `Slack` | no | Tenir in Slack. Without it, Tenir is in no channel. |
 | `snapshotStorage` | `SnapshotStorage` | no | Where Agent Substrate keeps sandbox snapshots: its own storage settings and its object-store plugin's environment, which Tenir passes on unchanged. Its keys are not in the record: ops make them where the plugin reads them. |
 | `state` | `CharterState` | no | `held` stops every change from Tenir until ops sets `active` again. |
@@ -138,7 +139,7 @@ One of: string.
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `gitops` | `GitOps` | no | The GitOps engine already on the cluster. Without it, Tenir installs Argo CD. |
-| `registry` | `RegistryPath` | no | Where Tenir pushes the images it wraps. |
+| `registry` | `RegistryPath` | no | The older form of `registry`: one registry that Tenir pushes the images it wraps to and pulls every pack image from, with the Secrets tenir-registry-push and tenir-registry-read. A charter names the registry here or under `registry`, not both. |
 
 ### `Name`
 
@@ -188,9 +189,21 @@ One of: string or number.
 | `credentials` | list of `Name` | no | Credentials the team's workloads may have injected, by name. |
 | `hosts` | list of `Host` | no | Hosts the team's workloads may call. |
 
+### `Registry`
+
+The registry, as the user set it up: Tenir pushes what it builds there, with a Secret the user made, and pulls pack images from a mirror only when the charter names one. The Secrets are in Tenir's namespace, `tenir-system`, of type `kubernetes.io/dockerconfigjson`. Tenir reads none of their values itself: the pods that use them mount them.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `mirror` | `RegistryPath` | no | Where every pack image is pulled from, under the digest the release pins. The user copies the images in, with `tenir copy-images` if they like. Without it, each image is pulled from where the release pins it. |
+| `pullSecret` | `Name` | no | The Secret that Tenir's service accounts name for kubelet's pulls. Without it, the nodes pull as they are set up to. |
+| `pushSecret` | `Name` | yes | The Secret that the wrap Jobs push to `wraps` with. |
+| `readSecret` | `Name` | no | The Secret that the keeper reads `wraps`, the declared images and Tenir's releases with. Without it, `pushSecret`. |
+| `wraps` | `RegistryPath` | yes | Where Tenir pushes the images it builds: each team's wrapped image. |
+
 ### `RegistryPath`
 
-A registry path such as ghcr.io/acme/agents.
+A registry path such as registry.example.com/acme/agents.
 
 One of: string.
 

@@ -377,7 +377,7 @@ Agent Substrate's installer keeps a namespace you made first. Then give its sett
 
 ## 3. Write the files Tenir reads
 
-Tenir reads credentials from files only. It never asks a credential helper or the keychain, and it refuses a Docker configuration that leaves a registry to `credsStore` or `credHelpers`.
+Tenir reads no registry credential: you put the registry's credentials in Secrets on the cluster, and `tenir copy-images`, which you run, reads the push file. Both read the files as they are, so a Docker configuration that leaves a registry to `credsStore` or `credHelpers` does not serve.
 
 **The registry's two files.** Each is a Docker configuration whose `auths` hold an Artifact Registry key as the user `_json_key`:
 
@@ -415,13 +415,27 @@ Its context is `gke_<project>_<zone>_<cluster>`. `gcloud container clusters get-
 
 ## 4. Onboard
 
-You also need what the [quickstart](../quickstart.md#what-you-need) lists for every cluster: `tenir`, a signed-in `gh`, and a GitHub account or organisation. Then:
+You also need what the [quickstart](../quickstart.md#what-you-need) lists for every cluster: `tenir`, a signed-in `gh`, and a GitHub account or organisation.
+
+The tested run was made with the flags of 0.8.1, which took the registry's files. In this release, you make the registry's Secrets and copy the images yourself, and onboarding names and checks them; the commands below do what the tested run did. First, the two Secrets in `tenir-system`, and the release's images in the Artifact Registry repository, which the nodes pull from with their own sign-in:
+
+```bash
+k="kubectl --kubeconfig kubeconfig --context gke_<project>_<zone>_<cluster>"
+$k create namespace tenir-system
+$k -n tenir-system create secret generic tenir-registry-push \
+  --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=registry-push.json
+$k -n tenir-system create secret generic tenir-registry-read \
+  --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=registry-read.json
+tenir copy-images --to <region>-docker.pkg.dev/<project>/<repository> --registry-config registry-push.json
+```
+
+Then:
 
 ```bash
 tenir onboard \
   --kubeconfig kubeconfig --context gke_<project>_<zone>_<cluster> \
   --registry <region>-docker.pkg.dev/<project>/<repository> \
-  --registry-auth registry-push.json --registry-read-auth registry-read.json \
+  --mirror <region>-docker.pkg.dev/<project>/<repository> --read-secret tenir-registry-read \
   --snapshot-setting storage.snapshotLocation=s3://<bucket>/ --snapshot-setting storage.bucketName=<bucket> \
   --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=<url> \
   --snapshot-plugin-env AWS_REGION=<region> --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true \
@@ -433,7 +447,8 @@ tenir onboard \
 - The `--snapshot-*` flags are the S3 bucket's from step 2. For a GCS bucket, give its four `--snapshot-setting` flags in their place.
 - The two `--image-credential-provider-*` paths are where a GKE node keeps its image sign-in settings and the program that signs in. Without them, `atelet` pulls the tasks' images without signing in, which a private repository refuses.
 - To give Agent Substrate's database a smaller disk, or one of another StorageClass, add `--database-volume-size` or `--database-storage-class`, as [a database disk the quota allows](#a-database-disk-the-quota-allows) says. The test did not.
-- Tenir copies its own images from `ghcr.io/tenir-dev` into the Artifact Registry repository itself, with no sign-in. On a machine that cannot reach `ghcr.io`, add `--images-from <folder>`, a folder that holds the images as files, as [Releasing](../contributing/releasing.md#tenirs-images-as-files) says. The tested runs read them from such a folder.
+- `--mirror` has the cluster pull every pack image from the Artifact Registry repository, where `tenir copy-images` put them. Onboarding checks that each one is there, and copies nothing. On a machine that cannot reach where Tenir's images are published, add `--from-layouts <folder>` to `tenir copy-images`, a folder that holds the images as files, as [Releasing](../contributing/releasing.md#tenirs-images-as-files) says. The tested runs read them from such a folder.
+- The repository asks for a sign-in, so the step `gate` waits until you set the record's secret `TENIR_REGISTRY_AUTH` from `registry-read.json`, with the `gh secret set` command it prints. It holds read rights alone.
 - [The reference](../reference/cli.md#tenir-onboard) has every flag.
 
 ### What you see and approve

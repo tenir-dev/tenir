@@ -22,9 +22,20 @@
 # WHERE is the cluster, the registry and the bucket, as files and names:
 #   --kubeconfig <file> --context <name>       the cluster
 #   --registry <path> --registry-auth <file>   the registry, and a Docker
-#                                              config with `auths` to push
-#   [--registry-read-auth <file>]              credentials the record's gate
-#                                              reads the registry with
+#                                              config with `auths` to push,
+#                                              or a <user>:<token> file
+#   [--registry-read-auth <file>]              read-only credentials, in
+#                                              the same forms
+#                                              The test does what the person
+#                                              does with them: it copies the
+#                                              release into the registry with
+#                                              tenir copy-images, makes the
+#                                              Secrets tenir-registry-push
+#                                              and tenir-registry-read in
+#                                              tenir-system with kubectl, and
+#                                              gives tenir onboard the
+#                                              registry as its mirror and the
+#                                              Secrets by their names
 #   [--registry-endpoint <url>]                where the cluster's pods reach
 #                                              the registry, when not at its
 #                                              own name
@@ -111,7 +122,7 @@
 #   TENIR_ONBOARD_IMAGES       OCI layouts of Tenir's images, as `gh run
 #                              download` leaves the release workflow's
 #                              artifact `image` or pack-export.yml's: given
-#                              to tenir onboard as --images-from, which
+#                              to tenir copy-images as --from-layouts, which
 #                              copies them to the registry, and
 #                              TENIR_IMAGE_REPOSITORY names the registry's
 #                              tenir
@@ -591,8 +602,8 @@ show() {
 # What tenir onboard is given of the cluster, the registry and the bucket,
 # as words of its command line. Sets where_args.
 where_args() {
-  where=(--kubeconfig "${kubeconfig}" --context "${context}" --registry "${registry}" --registry-auth "${registry_auth}")
-  [[ -z ${registry_read_auth} ]] || where+=(--registry-read-auth "${registry_read_auth}")
+  where=(--kubeconfig "${kubeconfig}" --context "${context}" --registry "${registry}" --mirror "${registry}")
+  [[ -z ${registry_read_auth} ]] || where+=(--read-secret tenir-registry-read)
   [[ -z ${registry_endpoint} ]] || where+=(--registry-endpoint "${registry_endpoint}")
   [[ -z ${snapshot_endpoint} ]] || where+=(--snapshot-setting "storage.snapshotLocation=s3://${snapshot_bucket}/" \
     --snapshot-setting "storage.bucketName=${snapshot_bucket}" --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 \
@@ -620,6 +631,69 @@ snapshot_secret_up() {
   fi
 }
 
+# A Docker configuration of the credentials' file $1, for kubectl and tenir
+# copy-images: the file as it is, or one written from a <user>:<token> line,
+# as $2 in the run's folder.
+docker_config() {
+  if python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$1" 2>/dev/null; then
+    echo "$1"
+    return
+  fi
+  local out=${run}/registry-$2.json
+  (umask 077 && printf '{"auths":{"%s":{"auth":"%s"}}}' "${registry%%/*}" \
+    "$(head -n 1 "$1" | tr -d '\r\n' | base64 | tr -d '\n')" >"${out}")
+  echo "${out}"
+}
+
+# The registry's Secrets in tenir-system, made with kubectl from the
+# credentials' files before tenir onboard, as the person makes them: Tenir
+# reads no credential file and writes no Secret. Applied, so that a run
+# again finds them as it left them.
+registry_secrets_up() {
+  local -a k=(kubectl --kubeconfig "${kubeconfig}" --context "${context}")
+  local made name file
+  if ! { made=$("${k[@]}" create namespace tenir-system --dry-run=client -o yaml) &&
+    "${k[@]}" apply -f - <<<"${made}" >/dev/null; }; then
+    fail "making the namespace tenir-system with kubectl"
+    return 1
+  fi
+  for name in tenir-registry-push ${registry_read_auth:+tenir-registry-read}; do
+    if [[ ${name} == tenir-registry-push ]]; then
+      file=$(docker_config "${registry_auth}" push)
+    else
+      file=$(docker_config "${registry_read_auth}" read)
+    fi
+    if made=$("${k[@]}" -n tenir-system create secret generic "${name}" --type=kubernetes.io/dockerconfigjson \
+      --from-file=.dockerconfigjson="${file}" --dry-run=client -o yaml) &&
+      "${k[@]}" apply -f - <<<"${made}" >/dev/null; then
+      pass "the registry's credentials are in the Secret ${name} in tenir-system, made with kubectl"
+    else
+      fail "making the Secret ${name} in tenir-system with kubectl"
+      return 1
+    fi
+  done
+}
+
+# The release's images, copied into the registry with tenir copy-images
+# before tenir onboard, as the person copies them: onboarding copies none,
+# and the charter names the registry as the mirror the cluster pulls from.
+images_up() {
+  local -a copy=(copy-images --to "${registry}" --registry-config "$(docker_config "${registry_auth}" push)")
+  [[ -z ${images} ]] || copy+=(--from-layouts "${images}")
+  if "${person[@]}" "${run}/bin/tenir" "${copy[@]}" </dev/null >"${run}/copy-images.log" 2>&1; then
+    pass "the release's images are in ${registry}, copied with tenir copy-images"
+  else
+    fail "tenir copy-images did not copy the release into ${registry}: ${run}/copy-images.log says why"
+    return 1
+  fi
+}
+
+# What the person makes before tenir onboard: the bucket's Secret, the
+# registry's Secrets, and the release's images in the registry.
+before_onboard() {
+  snapshot_secret_up && registry_secrets_up && images_up
+}
+
 # tenir onboard as the person types it, until it ends or the limit is up.
 # It prints into a file, which is read once a second, so that what it
 # starts and leaves running holds nothing open here. Sets onboarded to its
@@ -633,7 +707,6 @@ onboard() {
     how=(--yes --approve "build,placement")
   fi
   where_args
-  [[ -z ${images} ]] || where+=(--images-from "${images}")
   typed_onboard="tenir onboard ${how[*]} ${where[*]}"
   typed=$((typed + 1))
   say "the person types: ${typed_onboard}"
@@ -803,9 +876,9 @@ EOF
   done
 }
 
-# The OCI layouts in TENIR_ONBOARD_IMAGES, as tenir onboard reads them with
-# --images-from. Tenir's own image then comes from the registry it goes to,
-# which is where the record's gate pulls it. Sets images.
+# The OCI layouts in TENIR_ONBOARD_IMAGES, as tenir copy-images reads them
+# with --from-layouts. Tenir's own image then comes from the registry it
+# goes to, which is where the record's gate pulls it. Sets images.
 take_images() {
   local dir=${TENIR_ONBOARD_IMAGES%/}
   [[ -d ${dir} ]] || stop "TENIR_ONBOARD_IMAGES names no folder: ${dir}"
@@ -878,7 +951,7 @@ if [[ ${mode} == seed ]]; then
   fresh_path "${run}/bin" "${run}/tools"
   person_env "${seed}" "${kubeconfig}"
   line "${run}/bin" || exit 1
-  snapshot_secret_up || exit 1
+  before_onboard || exit 1
   where_args
   say "tenir onboard, until the gate is set up: answer what it asks, and click through GitHub's pages"
   "${person[@]}" "${run}/bin/tenir" onboard --cluster "${cluster}" --owner "${record%%/*}" \
@@ -969,7 +1042,7 @@ person_env "${run}/home" "${kubeconfig}"
 ((status != 0)) || reset_record
 if ((status == 0)); then
   read -r start start_iso < <(date -u '+%s %Y-%m-%dT%H:%M:%SZ')
-  if line "${run}/bin" && snapshot_secret_up; then
+  if line "${run}/bin" && before_onboard; then
     onboard
     measure
     down

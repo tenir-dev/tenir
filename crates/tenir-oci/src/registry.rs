@@ -134,7 +134,7 @@ pub enum Access {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
-    #[error("{0:?} is not a registry path such as ghcr.io/acme/agents")]
+    #[error("{0:?} is not a registry path such as registry.example.com/acme/agents")]
     Repository(String),
     #[error("{reference:?} is not an image reference: {reason}")]
     Reference { reference: String, reason: String },

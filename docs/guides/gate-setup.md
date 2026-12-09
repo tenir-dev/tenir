@@ -173,7 +173,7 @@ If the image is in a private package, give the record repository read access to 
 
 The workflow reads the record, and pulls one image: Tenir's own. It runs `tenir verify --images-by-keeper`, which reads no registry. The keeper checks the workloads' images in the cluster, on every commit of the default branch, before Argo CD may apply it: see [Who checks the images](../security-model.md#who-checks-the-images).
 
-Set the secret `TENIR_REGISTRY_AUTH` only if Tenir's image is private and the workflow's own token cannot read it. It is a Docker configuration whose `auths` hold read-only credentials. Never put credentials that can push in it. The workflow uses it for `docker pull` alone, and never gives it to the container that judges the pull request.
+Set the secret `TENIR_REGISTRY_AUTH` only if Tenir's image, or the registry of wrapped images, asks for a sign-in that the workflow's own token cannot give. Tenir never sets it: `tenir onboard` waits until you do. It is a Docker configuration whose `auths` hold read-only credentials. Never put credentials that can push in it. The workflow uses it for `docker pull` alone, and never gives it to the container that judges the pull request.
 
 ## 7. The ruleset
 

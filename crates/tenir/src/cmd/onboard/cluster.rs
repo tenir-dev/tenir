@@ -16,7 +16,6 @@ use k8s_openapi::api::core::v1::Node;
 use kube::api::ListParams;
 use serde::Serialize;
 use tenir_cluster::Reader;
-use tenir_oci::registry::CredentialSource;
 use tenir_record::charter::DatabaseVolume;
 
 use tenir_record::charter::SnapshotStorage;
@@ -31,11 +30,9 @@ pub struct Inputs<'a> {
     pub context: Option<&'a str>,
     /// The kubeconfig named with `--kubeconfig` or kept in the state.
     pub kubeconfig: Option<&'a Path>,
-    /// The registry the cluster pulls from, for preflight to judge.
-    pub registry: Option<&'a str>,
-    /// The file of the registry's read credentials, which preflight signs
-    /// its pull with.
-    pub registry_auth: Option<&'a Path>,
+    /// The registry Tenir pushes wrapped images to, and the Secrets named
+    /// for it, for preflight to judge.
+    pub registry: Option<&'a preflight::RegistryAsk>,
     /// Where snapshots go, in either of the charter's forms, which
     /// preflight judges.
     pub storage: Option<&'a SnapshotStorage>,
@@ -65,18 +62,10 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
     let contexts = kube_contexts(inputs.kubeconfig);
     let (mut findings, mut observed) = judge(inputs, contexts);
     if let Some(context) = observed.context.clone() {
-        let credentials = match (inputs.registry_auth, inputs.registry) {
-            (Some(path), Some(registry)) => CredentialSource::Registry {
-                path: path.to_owned(),
-                host: super::credentials::host(registry).to_owned(),
-            },
-            _ => CredentialSource::None,
-        };
         let judged = read_preflight(
             inputs.kubeconfig,
             &context,
             inputs.registry,
-            credentials,
             inputs.storage,
             inputs.database_volume,
         )
@@ -240,8 +229,7 @@ pub(crate) async fn reader(
 pub async fn read_preflight(
     kubeconfig: Option<&Path>,
     context: &str,
-    registry: Option<&str>,
-    credentials: CredentialSource,
+    registry: Option<&preflight::RegistryAsk>,
     storage: Option<&SnapshotStorage>,
     volume: Option<&DatabaseVolume>,
 ) -> Result<Judged, String> {
@@ -257,7 +245,7 @@ pub async fn read_preflight(
             .apiserver_version()
             .await
             .map_err(|e| format!("it does not answer: {e}"))?;
-        let observed = preflight::collect(&reader, registry, credentials, false, storage)
+        let observed = preflight::collect(&reader, registry, storage)
             .await
             .map_err(|e| format!("{e:#}"))?;
         let pool = super::record::worker_pool();
@@ -324,7 +312,6 @@ mod tests {
             context,
             kubeconfig: None,
             registry: None,
-            registry_auth: None,
             storage: None,
             database_volume: None,
         }

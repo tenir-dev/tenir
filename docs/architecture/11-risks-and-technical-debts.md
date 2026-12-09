@@ -43,4 +43,4 @@ What the packs and the keeper do not do yet is listed with the [pack format](../
 
 One more:
 
-- The keeper looks for a release's images in the registry before an upgrade, but not before the first build: there, `tenir onboard` copies them before it installs. See [upgrading](../guides/upgrading.md#before-an-upgrade-copy-the-images).
+- The keeper looks for a release's images in the registry before an upgrade, but not before the first build: there, the step `images` of `tenir onboard` checks that a mirror the charter names holds them before it installs, and the person copies them in. See [upgrading](../guides/upgrading.md#before-an-upgrade-copy-the-images).

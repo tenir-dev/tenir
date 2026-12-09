@@ -20,18 +20,21 @@ An open source agent that builds, runs and keeps the platform your AI agents nee
 
 ### Try Tenir
 
-You need a Kubernetes cluster of your own, a registry of your own and a bucket for snapshots in a store that Agent Substrate's object-store plugin speaks, as [its operator guide](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/guides/operator-install.md#snapshot-storage) lists. The cluster can be any provider's, or kind, k3d or minikube on a laptop. You need no paid GitHub plan and no runner: the gate runs on GitHub's own runners, and the keeper enforces it on every account. On a free plan, give a read-only file for the registry with `--registry-read-auth`: the record's writers can read the gate's credentials. The cluster's nodes must read the registry themselves, because Agent Substrate's `atelet` pulls sandbox images through the node's credentials or anonymously, never through a pull secret.
+You need a Kubernetes cluster of your own, a registry of your own and a bucket for snapshots in a store that Agent Substrate's object-store plugin speaks, as [its operator guide](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/guides/operator-install.md#snapshot-storage) lists. The cluster can be any provider's, or kind, k3d or minikube on a laptop. You need no paid GitHub plan and no runner: the gate runs on GitHub's own runners, and the keeper enforces it on every account. Tenir reads no registry credential and writes none: you make the registry's Secret in `tenir-system`, with the rights you choose, and onboarding names it and waits for it. The cluster's nodes must read the registry themselves, because Agent Substrate's `atelet` pulls sandbox images through the node's credentials or anonymously, never through a pull secret.
 
 ```bash
 curl -fsSL https://dl.tenir.dev/install.sh | bash    # installs tenir, checked against the release's sums
+kubectl create namespace tenir-system                  # the registry's push credentials, in a Secret you make
+kubectl -n tenir-system create secret generic tenir-registry-push --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson=<Docker configuration>
 kubectl create namespace ate-system                    # the bucket's keys, in a Secret you make
 kubectl -n ate-system create secret generic snapshot-keys --from-env-file=<keys file>
-tenir onboard --context <yours> --registry <yours> --registry-auth <push file> \
+tenir onboard --context <yours> --registry <yours> \
   --snapshot-setting storage.snapshotLocation=s3://<bucket>/ --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 \
   --snapshot-plugin-env AWS_ENDPOINT_URL=<url> --snapshot-secret snapshot-keys
 ```
 
-That takes your cluster, a record behind the gate and an agent kept. Tenir passes the bucket's settings on to Agent Substrate unchanged and never reads the Secret of its keys. `tenir preflight` checks each requirement first.
+That takes your cluster, a record behind the gate and an agent kept. Tenir passes the bucket's settings on to Agent Substrate unchanged and never reads the Secret of its keys, nor the registry's. `tenir preflight` checks each requirement first.
 
 With a coding agent, such as Claude Code, give it this and answer what it asks:
 

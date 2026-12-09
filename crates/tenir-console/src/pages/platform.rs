@@ -146,8 +146,11 @@ pub fn charter_card(charter: &Charter) -> Vec<Row> {
                 .unwrap_or_default()
         ));
     }
-    if let Some(registry) = &charter.must_reuse.registry {
-        reuse.push(format!("registry: {registry}"));
+    if let Some(registry) = charter.registry() {
+        reuse.push(format!("registry: {}", registry.wraps()));
+        if let Some(mirror) = registry.mirror().filter(|m| *m != registry.wraps()) {
+            reuse.push(format!("pack images from: {mirror}"));
+        }
     }
     let console = match &charter.console {
         Some(c) if c.act_for_people => {
