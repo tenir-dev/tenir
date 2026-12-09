@@ -1017,3 +1017,72 @@ async fn proto_the_snapshot_list_holds_sixteen_and_the_next_asynchronous_suspend
     let again = r.suspend("a1", Durability::Synchronous).await;
     assert_eq!(again.status.unwrap().snapshots.len(), 1);
 }
+
+#[tokio::test]
+async fn assumed_a_slow_delete_leaves_the_actor_deleting_until_its_time() {
+    let r = rig().await;
+    r.actor("a").await;
+    r.control.create_egress_policy(A, "a", &[]).await.unwrap();
+    r.fake.delete_slowly(Duration::from_secs(10));
+    let uid = r.control.get_actor(A, "a").await.unwrap().uid().to_owned();
+    let answered = r.control.delete_actor(A, "a", &uid).await.unwrap();
+    assert_eq!(answered.state(), ate::ActorState::Deleting);
+    assert_eq!(r.state("a").await, ate::ActorState::Deleting);
+    assert!(r.control.get_egress_policy(A, "a").await.is_ok());
+    // A repeat answers as the first did.
+    let again = r.control.delete_actor(A, "a", &uid).await.unwrap();
+    assert_eq!(again.state(), ate::ActorState::Deleting);
+    r.fake.advance(Duration::from_secs(9));
+    assert_eq!(r.state("a").await, ate::ActorState::Deleting);
+    r.fake.advance(Duration::from_secs(1));
+    assert!(matches!(
+        r.control.get_actor(A, "a").await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        r.control.get_egress_policy(A, "a").await,
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn assumed_a_delete_can_leave_the_egress_policy_behind() {
+    let r = rig().await;
+    r.actor("a").await;
+    r.control.create_egress_policy(A, "a", &[]).await.unwrap();
+    r.fake.delete_leaves_policy(true);
+    let uid = r.control.get_actor(A, "a").await.unwrap().uid().to_owned();
+    r.control.delete_actor(A, "a", &uid).await.unwrap();
+    assert!(r.fake.actor(A, "a").is_none());
+    let left = r.control.get_egress_policy(A, "a").await.unwrap();
+    // A later session under the name meets it.
+    r.actor("a").await;
+    assert!(matches!(
+        r.control.create_egress_policy(A, "a", &[]).await,
+        Err(Error::AlreadyExists(_))
+    ));
+    let policy_uid = left.metadata.as_ref().unwrap().uid.clone();
+    r.control
+        .delete_egress_policy(A, "a", &policy_uid)
+        .await
+        .unwrap();
+    r.control.create_egress_policy(A, "a", &[]).await.unwrap();
+}
+
+#[tokio::test]
+async fn calls_in_the_server_at_once_are_counted() {
+    let r = rig().await;
+    r.fake.delay("GetActor", Duration::from_millis(200));
+    let reads: Vec<_> = (0..3)
+        .map(|_| {
+            let c = r.control.clone();
+            tokio::spawn(async move { c.get_actor(A, "none").await })
+        })
+        .collect();
+    for read in reads {
+        let _ = read.await.unwrap();
+    }
+    assert_eq!(r.fake.most_at_once("GetActor"), 3);
+    assert_eq!(r.fake.in_server("GetActor"), 0);
+    assert_eq!(r.fake.most_at_once("ListActors"), 0);
+}

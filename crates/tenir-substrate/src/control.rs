@@ -30,6 +30,17 @@
 //!   a suspended actor that still holds a node-local snapshot. Nothing else is
 //!   retried: a timed out call may have changed something, and the caller
 //!   decides what to do about it.
+//! - **A guard on writes ([`Guard`]).** A client made with
+//!   [`Control::guarded`] asks its guard before every attempt of a write,
+//!   the repeats included, and gives up a write in flight the moment the
+//!   guard says writes must stop. The session driver's guard is its lease
+//!   (design 19.9). Reads are never guarded. A write given up in flight
+//!   ends in [`Error::Lapsed`]: the client drops the call, which resets its
+//!   HTTP/2 stream, but **a call Substrate already received may still be
+//!   carried out**. Substrate sees the reset as a cancelled request; whether
+//!   it stops or finishes the work is its own (a synchronous suspend whose
+//!   snapshot is on its way may still finish, or leave the actor
+//!   `SUSPENDING`). Whoever acts next reads what the call left.
 //! - **Timeouts.** Substrate's blocking calls are slow by design.
 //!   `ResumeActor` returns when the wakeup probe has answered, 8 s and more
 //!   at a small CPU limit (C1, C9), and a synchronous `SuspendActor` waits
@@ -96,6 +107,11 @@ pub enum Error {
     /// address.
     #[error("{0}")]
     Setup(String),
+    /// The client's [`Guard`] stopped a write: before it was sent, before a
+    /// repeat, or while it was in flight. A write given up in flight may
+    /// still have been carried out.
+    #[error("{call}: {why}")]
+    Lapsed { call: &'static str, why: String },
 }
 
 impl Error {
@@ -168,6 +184,22 @@ pub fn repeat_of(call: &str) -> Repeat {
         "SuspendActor" | "ResumeActor" | "RevertActor" => Repeat::Once,
         _ => Repeat::Safe,
     }
+}
+
+/// Whether a call only reads: a read is never guarded.
+fn is_read(call: &str) -> bool {
+    call.starts_with("Get") || call.starts_with("List")
+}
+
+/// What a client asks before each write it sends, the repeats included, and
+/// watches while the write is in flight: for the session driver, whether this
+/// replica still holds its lease (design 19.9).
+pub trait Guard: Send + Sync {
+    /// `Ok` while writes may be sent, else why not.
+    fn check(&self) -> Result<(), String>;
+
+    /// Ends when writes may no longer be sent; at once if they may not now.
+    fn lapsed(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 /// How long each class of call may take. Every call has a limit, so that a
@@ -311,6 +343,7 @@ pub struct Control {
     client: Inner,
     limits: Limits,
     retry: Retry,
+    guard: Option<Arc<dyn Guard>>,
 }
 
 /// How a suspend persists the snapshot.
@@ -417,20 +450,61 @@ impl Control {
             client: ControlClient::with_interceptor(endpoint.connect_lazy(), bearer),
             limits: config.limits,
             retry: config.retry,
+            guard: None,
         })
     }
 
+    /// The same client, sharing its connection, whose writes ask `guard`
+    /// first, before each repeat too, and are given up in flight when it
+    /// lapses.
+    pub fn guarded(&self, guard: Arc<dyn Guard>) -> Self {
+        Self {
+            guard: Some(guard),
+            ..self.clone()
+        }
+    }
+
+    /// The guard's word before a write: `Ok` when there is no guard or it
+    /// lets the write go.
+    fn may_write(&self, call: &'static str) -> Result<Option<&dyn Guard>, Error> {
+        match self.guard.as_deref() {
+            Some(guard) if !is_read(call) => match guard.check() {
+                Ok(()) => Ok(Some(guard)),
+                Err(why) => Err(Error::Lapsed { call, why }),
+            },
+            _ => Ok(None),
+        }
+    }
+
     /// One call, retried while its answer is retryable for that call
-    /// ([`repeat_of`]), and ended by `limit` for each attempt.
+    /// ([`repeat_of`]), and ended by `limit` for each attempt. A write asks
+    /// the guard, when the client has one, before each attempt, and is given
+    /// up when the guard lapses while it is in flight or waits to repeat.
     async fn call<T, F, Fut>(&self, call: &'static str, limit: Duration, f: F) -> Result<T, Error>
     where
         F: Fn(Inner) -> Fut,
         Fut: Future<Output = Result<tonic::Response<T>, Status>>,
     {
+        let given_up = || {
+            Error::Lapsed {
+            call,
+            why: "given up in flight: writes stopped while it was sent or waited to repeat, and Agent Substrate may still carry out what it received".into(),
+        }
+        };
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let error = match tokio::time::timeout(limit, f(self.client.clone())).await {
+            let guard = self.may_write(call)?;
+            let sent = tokio::time::timeout(limit, f(self.client.clone()));
+            let answer = match guard {
+                Some(guard) => tokio::select! {
+                    biased;
+                    () = guard.lapsed() => return Err(given_up()),
+                    answer = sent => answer,
+                },
+                None => sent.await,
+            };
+            let error = match answer {
                 Ok(Ok(response)) => return Ok(response.into_inner()),
                 Ok(Err(status)) => Error::from_status(call, status),
                 Err(_) => Error::Timeout { call, limit },
@@ -438,7 +512,15 @@ impl Control {
             if !error.is_retryable_for(repeat_of(call)) || attempt >= self.retry.attempts {
                 return Err(error);
             }
-            tokio::time::sleep(self.retry.wait(attempt)).await;
+            let wait = tokio::time::sleep(self.retry.wait(attempt));
+            match guard {
+                Some(guard) => tokio::select! {
+                    biased;
+                    () = guard.lapsed() => return Err(given_up()),
+                    () = wait => {}
+                },
+                None => wait.await,
+            }
         }
     }
 
