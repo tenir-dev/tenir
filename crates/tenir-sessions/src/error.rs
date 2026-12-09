@@ -31,6 +31,14 @@ pub enum Error {
     /// The actor is not one of this agent's sessions.
     #[error("actor {actor} is not a session of {agent}")]
     NotASession { agent: String, actor: String },
+    /// The actor is not a candidate session of this agent.
+    #[error("actor {actor} is not a candidate session of {agent}")]
+    NotACandidate { agent: String, actor: String },
+    /// A session in a state that no revert takes.
+    #[error(
+        "session {actor} is {state}, and a revert takes a crashed, running or suspended session"
+    )]
+    CannotRevert { actor: String, state: String },
     /// A session moves only while it is suspended.
     #[error("session {actor} is {state}: it moves to another version only while it is suspended")]
     NotSuspended { actor: String, state: String },
@@ -54,6 +62,10 @@ pub enum Error {
     /// The agent already has as many sessions as its settings allow.
     #[error("{agent} has {max} sessions, which is as many as its settings allow")]
     SessionsFull { agent: String, max: u32 },
+    /// Substrate is deleting the session's actor: a request for it waits
+    /// until it is gone, and then opens a new one.
+    #[error("session {actor} is being deleted")]
+    Deleting { actor: String },
     /// What the driver was asked cannot be made into Substrate's objects.
     #[error("{0}")]
     Invalid(String),

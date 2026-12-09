@@ -17,7 +17,10 @@ use std::time::Duration;
 use anyhow::Context;
 use tenir_cluster::{Reader, Scope, Writer};
 use tenir_record::Name;
-use tenir_sessions::{ConfigMaps, Driver, KubeLease, Leadership, Made, Service, Tick, Timing};
+use tenir_sessions::{
+    ConfigMaps, Driver, EgressOutcome, KubeLease, Leadership, Made, ReachOutcome, Service, Tick,
+    Timing,
+};
 use tenir_substrate::control::{Config, Control};
 
 #[derive(Debug, clap::Args)]
@@ -214,6 +217,35 @@ fn lines(tick: &Tick) -> impl Iterator<Item = String> + '_ {
             }
             Err(e) => said.push(format!("{}: {e}", a.agent)),
         }
+        match &a.reach {
+            Ok(done) => {
+                for r in done {
+                    match &r.outcome {
+                        Ok(ReachOutcome::Policy(EgressOutcome::Unchanged) | ReachOutcome::Gone) => {}
+                        Ok(ReachOutcome::Policy(EgressOutcome::Replaced)) => said.push(format!(
+                            "brought the egress policy of {} session {} to the agent's rules",
+                            a.agent, r.actor
+                        )),
+                        Ok(ReachOutcome::Policy(EgressOutcome::Created)) => said.push(format!(
+                            "made the missing egress policy of {} session {}",
+                            a.agent, r.actor
+                        )),
+                        Ok(ReachOutcome::Removed) => said.push(format!(
+                            "removed {} session {}, which was half made and never ran: Agent Substrate refused its egress policy",
+                            a.agent, r.actor
+                        )),
+                        Err(e) => said.push(format!(
+                            "{} session {}: its egress policy: {e}",
+                            a.agent, r.actor
+                        )),
+                    }
+                }
+            }
+            Err(e) => said.push(format!(
+                "{}: the sessions could not be listed to bring their egress policies to its rules: {e}",
+                a.agent
+            )),
+        }
         said
     });
     refused.chain(agents)
@@ -289,6 +321,7 @@ mod tests {
                     made,
                     warnings: Vec::new(),
                 }]),
+                reach: Ok(Vec::new()),
             }],
             refused: Vec::new(),
         };

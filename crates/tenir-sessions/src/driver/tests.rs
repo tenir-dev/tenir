@@ -12,9 +12,10 @@ use tenir_substrate::fake::{Fake, Serving};
 use tonic::Code;
 
 use super::*;
+use crate::ask::OpenError;
 use crate::leader::Timing;
 use crate::leader::memory::{Memory, MemoryLease};
-use crate::testing::{TEAM, agent_file, file, read, renamed, rendered};
+use crate::testing::{TEAM, agent_file, bare, file, read, renamed, rendered, session, tenant};
 
 pub(crate) struct Rig {
     pub fake: Fake,
@@ -45,10 +46,15 @@ pub(crate) fn control_config(uri: &str) -> Config {
 
 /// A driver of team `growth` that holds the lease.
 pub(crate) async fn rig() -> Rig {
-    let fake = Fake::new();
     // The tests stand in for the router with `resume_actor`, which needs a
     // worker with room (C10).
-    fake.add_worker("w1", tenir_substrate::control::ate::WorkerState::Active);
+    rig_on(|fake| fake.add_worker("w1", tenir_substrate::control::ate::WorkerState::Active)).await
+}
+
+/// [`rig`], with the workers `workers` adds.
+pub(crate) async fn rig_on(workers: impl FnOnce(&Fake)) -> Rig {
+    let fake = Fake::new();
+    workers(&fake);
     let serving = fake.serve().await;
     let control = Control::connect(&control_config(&serving.uri))
         .await
@@ -79,13 +85,13 @@ pub(crate) async fn driver_of(
     Driver::new(control.clone(), &Name::new(TEAM).unwrap(), leadership)
 }
 
-fn caller(text: &str) -> Caller {
+pub(crate) fn caller(text: &str) -> Caller {
     Caller::parse(text).unwrap()
 }
 
 /// `notes`, with versions `v1` and `v2` that both keep `/data`, and `v1`
 /// the one that new sessions get, as the renderer writes it.
-fn notes_file() -> AgentFile {
+pub(crate) fn notes_file() -> AgentFile {
     agent_file(
         "notes",
         &[("v1", &["/data"]), ("v2", &["/data"])],
@@ -95,16 +101,25 @@ fn notes_file() -> AgentFile {
 }
 
 /// [`notes_file`], as the driver reads it.
-fn notes() -> DriverFile {
+pub(crate) fn notes() -> DriverFile {
     read(&notes_file())
 }
 
-fn v(name: &str) -> Name {
+/// [`notes_file`], serving per tenant, with tenants named by
+/// `support/nightly-triage` and `pod:support/helpdesk`.
+fn per_tenant() -> DriverFile {
+    let mut f = notes_file();
+    f.settings.per = tenir_record::agent::Per::Tenant;
+    f.settings.tenants_from = f.settings.callers.clone();
+    read(&f)
+}
+
+pub(crate) fn v(name: &str) -> Name {
     Name::new(name).unwrap()
 }
 
 /// The name of the template that the file gives `version`.
-fn template_of(agent: &DriverFile, version: &str) -> String {
+pub(crate) fn template_of(agent: &DriverFile, version: &str) -> String {
     agent.usable(&v(version)).unwrap().name.clone()
 }
 
@@ -120,7 +135,7 @@ fn verdicts(done: &[TemplateOutcome]) -> Vec<(String, Result<Made, String>)> {
         .collect()
 }
 
-fn open_calls(fake: &Fake) -> Vec<String> {
+pub(crate) fn open_calls(fake: &Fake) -> Vec<String> {
     fake.calls()
         .into_iter()
         .filter(|c| c.starts_with("Create") || c.starts_with("Update") || c.starts_with("Delete"))
@@ -191,13 +206,17 @@ async fn the_first_request_creates_the_actor_suspended_with_its_egress_policy() 
     let c = caller("support/nightly-triage");
     let opened = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "7f3a").unwrap())
+        .open_session(&agent, &session(&c, "7f3a").ask())
         .await
         .unwrap();
     assert!(opened.created);
     assert_eq!(opened.egress, EgressOutcome::Created);
 
-    let expected = actor_name(&agent.agent, &Subject::session(&c, "7f3a").unwrap()).unwrap();
+    let expected = r
+        .driver
+        .admit(&agent, &session(&c, "7f3a").ask())
+        .unwrap()
+        .actor;
     assert_eq!(opened.actor.name(), expected);
     assert_eq!(opened.actor.state(), ate::ActorState::Suspended);
     let v1 = template_of(&agent, "v1");
@@ -223,10 +242,10 @@ async fn a_second_request_for_the_session_makes_nothing() {
     let r = rig().await;
     let agent = notes();
     let c = caller("support/nightly-triage");
-    let subject = Subject::session(&c, "7f3a").unwrap();
-    let first = r.driver.open_session(&agent, &subject).await.unwrap();
+    let subject = session(&c, "7f3a");
+    let first = r.driver.open_session(&agent, &subject.ask()).await.unwrap();
     r.fake.forget_calls();
-    let again = r.driver.open_session(&agent, &subject).await.unwrap();
+    let again = r.driver.open_session(&agent, &subject.ask()).await.unwrap();
     assert!(!again.created);
     assert_eq!(again.egress, EgressOutcome::Unchanged);
     assert_eq!(again.actor.name(), first.actor.name());
@@ -243,12 +262,12 @@ async fn two_callers_with_the_same_session_name_get_two_actors() {
     );
     let a = r
         .driver
-        .open_session(&agent, &Subject::session(&one, "main").unwrap())
+        .open_session(&agent, &session(&one, "main").ask())
         .await
         .unwrap();
     let b = r
         .driver
-        .open_session(&agent, &Subject::session(&two, "main").unwrap())
+        .open_session(&agent, &session(&two, "main").ask())
         .await
         .unwrap();
     assert!(a.created && b.created);
@@ -260,17 +279,27 @@ async fn two_callers_with_the_same_session_name_get_two_actors() {
 #[tokio::test]
 async fn an_agent_that_serves_per_tenant_gives_every_trusted_caller_the_one_actor() {
     let r = rig().await;
-    let agent = notes();
-    let tenant = Subject::tenant("acme").unwrap();
-    let a = r.driver.open_session(&agent, &tenant).await.unwrap();
-    let b = r.driver.open_session(&agent, &tenant).await.unwrap();
+    let agent = per_tenant();
+    let (one, two) = (
+        caller("support/nightly-triage"),
+        caller("pod:support/helpdesk"),
+    );
+    let a = r
+        .driver
+        .open_session(&agent, &tenant(&one, "acme").ask())
+        .await
+        .unwrap();
+    let b = r
+        .driver
+        .open_session(&agent, &tenant(&two, "acme").ask())
+        .await
+        .unwrap();
     assert!(a.created && !b.created);
     assert_eq!(a.actor.name(), b.actor.name());
     // Each caller is its own tenant otherwise.
-    let c = caller("support/nightly-triage");
     let own = r
         .driver
-        .open_session(&agent, &Subject::caller_as_tenant(&c))
+        .open_session(&agent, &bare(&one).ask())
         .await
         .unwrap();
     assert!(own.created);
@@ -282,14 +311,18 @@ async fn an_egress_policy_that_changed_or_was_lost_is_brought_back_when_the_sess
     let r = rig().await;
     let agent = notes();
     let c = caller("support/nightly-triage");
-    let subject = Subject::session(&c, "7f3a").unwrap();
-    let opened = r.driver.open_session(&agent, &subject).await.unwrap();
+    let subject = session(&c, "7f3a");
+    let opened = r.driver.open_session(&agent, &subject.ask()).await.unwrap();
     let name = opened.actor.name().to_owned();
 
     let mut changed = notes_file();
     changed.egress.truncate(1);
     let changed = read(&changed);
-    let again = r.driver.open_session(&changed, &subject).await.unwrap();
+    let again = r
+        .driver
+        .open_session(&changed, &subject.ask())
+        .await
+        .unwrap();
     assert_eq!(
         (again.created, again.egress),
         (false, EgressOutcome::Replaced)
@@ -300,8 +333,11 @@ async fn an_egress_policy_that_changed_or_was_lost_is_brought_back_when_the_sess
     );
 
     // A crash between the actor and its policy leaves an actor without one.
-    r.control.delete_egress_policy(TEAM, &name).await.unwrap();
-    let healed = r.driver.open_session(&agent, &subject).await.unwrap();
+    r.control
+        .delete_egress_policy(TEAM, &name, "")
+        .await
+        .unwrap();
+    let healed = r.driver.open_session(&agent, &subject.ask()).await.unwrap();
     assert_eq!(
         (healed.created, healed.egress),
         (false, EgressOutcome::Created)
@@ -320,30 +356,30 @@ async fn a_new_session_is_refused_at_the_agent_s_limit_without_a_call_that_creat
     let c = caller("support/nightly-triage");
     for session in ["a", "b"] {
         r.driver
-            .open_session(&agent, &Subject::session(&c, session).unwrap())
+            .open_session(&agent, &crate::testing::session(&c, session).ask())
             .await
             .unwrap();
     }
     // Another agent's sessions in the same atespace do not count.
     r.driver
-        .open_session(&other, &Subject::session(&c, "a").unwrap())
+        .open_session(&other, &session(&c, "a").ask())
         .await
         .unwrap();
     r.fake.forget_calls();
     let error = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "c").unwrap())
+        .open_session(&agent, &session(&c, "c").ask())
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, Error::SessionsFull { agent, max: 2 } if agent == "notes"),
+        matches!(&error, OpenError::Full { agent, max: 2 } if agent == "notes"),
         "{error:?}"
     );
     assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
     // A session that exists is found, though the agent is full.
     let found = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .open_session(&agent, &session(&c, "a").ask())
         .await
         .unwrap();
     assert!(!found.created);
@@ -356,7 +392,7 @@ async fn new_sessions_get_the_version_that_says_so_and_the_others_stay_on_theirs
     let before = notes();
     let old = r
         .driver
-        .open_session(&before, &Subject::session(&c, "old").unwrap())
+        .open_session(&before, &session(&c, "old").ask())
         .await
         .unwrap();
     let mut after = notes_file();
@@ -364,12 +400,12 @@ async fn new_sessions_get_the_version_that_says_so_and_the_others_stay_on_theirs
     let after = read(&after);
     let new = r
         .driver
-        .open_session(&after, &Subject::session(&c, "new").unwrap())
+        .open_session(&after, &session(&c, "new").ask())
         .await
         .unwrap();
     let again = r
         .driver
-        .open_session(&after, &Subject::session(&c, "old").unwrap())
+        .open_session(&after, &session(&c, "old").ask())
         .await
         .unwrap();
     assert_eq!(old.actor.template(), template_of(&after, "v1"));
@@ -388,10 +424,11 @@ async fn two_requests_for_one_new_session_make_one_actor() {
     let c = caller("support/nightly-triage");
     // Both pass the read that finds no actor before either creates.
     r.fake.delay("CreateActor", Duration::from_millis(100));
-    let subject = Subject::session(&c, "7f3a").unwrap();
+    let subject = session(&c, "7f3a");
+    let ask = subject.ask();
     let (a, b) = tokio::join!(
-        r.driver.open_session(&agent, &subject),
-        r.driver.open_session(&agent, &subject)
+        r.driver.open_session(&agent, &ask),
+        r.driver.open_session(&agent, &ask)
     );
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_eq!(a.actor.name(), b.actor.name());
@@ -412,12 +449,12 @@ async fn a_session_is_suspended_synchronously_when_its_version_keeps_files() {
     let bare = file("bare", &[("v1", &[])], "v1", 10);
     let keeping = r
         .driver
-        .open_session(&keeps, &Subject::session(&c, "a").unwrap())
+        .open_session(&keeps, &session(&c, "a").ask())
         .await
         .unwrap();
     let none = r
         .driver
-        .open_session(&bare, &Subject::session(&c, "a").unwrap())
+        .open_session(&bare, &session(&c, "a").ask())
         .await
         .unwrap();
     for name in [keeping.actor.name(), none.actor.name()] {
@@ -428,7 +465,10 @@ async fn a_session_is_suspended_synchronously_when_its_version_keeps_files() {
         .suspend(&keeps, keeping.actor.name())
         .await
         .unwrap();
-    assert_eq!(suspended.state(), ate::ActorState::Suspended);
+    assert_eq!(
+        suspended_actor(suspended).state(),
+        ate::ActorState::Suspended
+    );
     r.driver.suspend(&bare, none.actor.name()).await.unwrap();
     assert_eq!(
         r.fake.suspend_modes(),
@@ -464,7 +504,7 @@ async fn a_session_is_suspended_synchronously_when_its_version_keeps_files() {
     r.fake
         .set_state(TEAM, keeping.actor.name(), ate::ActorState::Crashed);
     let reverted = r.driver.revert(&gone, keeping.actor.name()).await.unwrap();
-    assert_eq!(reverted.state(), ate::ActorState::Suspended);
+    assert_eq!(reverted_actor(reverted).state(), ate::ActorState::Suspended);
 }
 
 #[tokio::test]
@@ -475,7 +515,7 @@ async fn the_driver_touches_only_the_sessions_of_the_agent_it_is_told() {
     let todos = file("todos", &[("v1", &["/data"])], "v1", 10);
     let theirs = r
         .driver
-        .open_session(&todos, &Subject::session(&c, "a").unwrap())
+        .open_session(&todos, &session(&c, "a").ask())
         .await
         .unwrap();
     r.fake.forget_calls();
@@ -520,14 +560,14 @@ async fn a_crashed_session_is_reverted_to_suspended() {
     let c = caller("support/nightly-triage");
     let opened = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .open_session(&agent, &session(&c, "a").ask())
         .await
         .unwrap();
     let name = opened.actor.name().to_owned();
     r.control.resume_actor(TEAM, &name).await.unwrap();
     r.fake.set_state(TEAM, &name, ate::ActorState::Crashed);
     let reverted = r.driver.revert(&agent, &name).await.unwrap();
-    assert_eq!(reverted.state(), ate::ActorState::Suspended);
+    assert_eq!(reverted_actor(reverted).state(), ate::ActorState::Suspended);
 }
 
 #[tokio::test]
@@ -537,7 +577,7 @@ async fn a_session_moves_to_another_version_only_while_it_is_suspended() {
     let c = caller("support/nightly-triage");
     let opened = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .open_session(&agent, &session(&c, "a").ask())
         .await
         .unwrap();
     let name = opened.actor.name().to_owned();
@@ -589,7 +629,7 @@ async fn a_session_does_not_move_to_a_version_that_keeps_other_files() {
     let c = caller("support/nightly-triage");
     let opened = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .open_session(&agent, &session(&c, "a").ask())
         .await
         .unwrap();
     let name = opened.actor.name().to_owned();
@@ -622,7 +662,7 @@ async fn a_session_moves_between_versions_that_list_the_same_files_in_another_or
     let c = caller("support/nightly-triage");
     let name = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .open_session(&agent, &session(&c, "a").ask())
         .await
         .unwrap()
         .actor
@@ -643,7 +683,7 @@ async fn a_version_the_file_does_not_hold_is_refused() {
     let c = caller("support/nightly-triage");
     let name = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .open_session(&agent, &session(&c, "a").ask())
         .await
         .unwrap()
         .actor
@@ -664,7 +704,7 @@ async fn a_replica_that_does_not_hold_the_lease_changes_nothing() {
     let r = rig().await;
     let agent = notes();
     let c = caller("support/nightly-triage");
-    let subject = Subject::session(&c, "a").unwrap();
+    let subject = session(&c, "a");
     let standby = driver_of(&r.control, &r.lease, "driver-b").await;
     r.fake.forget_calls();
 
@@ -675,22 +715,33 @@ async fn a_replica_that_does_not_hold_the_lease_changes_nothing() {
         );
     };
     refused(standby.ensure_templates(&agent).await.unwrap_err());
-    refused(standby.open_session(&agent, &subject).await.unwrap_err());
+    match standby
+        .open_session(&agent, &subject.ask())
+        .await
+        .unwrap_err()
+    {
+        OpenError::Later(error) => refused(error),
+        other => panic!("{other:?}"),
+    }
     refused(
         standby
-            .suspend(&agent, "notes--0123456789ab")
+            .suspend(&agent, "notes--0123456789abcdef0123")
             .await
             .unwrap_err(),
     );
     refused(
         standby
-            .revert(&agent, "notes--0123456789ab")
+            .revert(&agent, "notes--0123456789abcdef0123")
             .await
             .unwrap_err(),
     );
     refused(
         standby
-            .move_to(&agent, "notes--0123456789ab", &Name::new("v2").unwrap())
+            .move_to(
+                &agent,
+                "notes--0123456789abcdef0123",
+                &Name::new("v2").unwrap(),
+            )
             .await
             .unwrap_err(),
     );
@@ -704,14 +755,14 @@ async fn the_other_replica_finds_the_work_done_after_a_handover() {
     let r = rig().await;
     let agent = notes();
     let c = caller("support/nightly-triage");
-    let subject = Subject::session(&c, "a").unwrap();
+    let subject = session(&c, "a");
     let standby = driver_of(&r.control, &r.lease, "driver-b").await;
     r.driver.ensure_templates(&agent).await.unwrap();
-    let opened = r.driver.open_session(&agent, &subject).await.unwrap();
+    let opened = r.driver.open_session(&agent, &subject.ask()).await.unwrap();
 
     // A stops cleanly; B takes the lease at its next renewal.
     r.driver.leadership().give_back().await.unwrap();
-    assert!(r.driver.open_session(&agent, &subject).await.is_err());
+    assert!(r.driver.open_session(&agent, &subject.ask()).await.is_err());
     assert!(!r.driver.leadership().acting());
     assert!(standby.leadership().renew().await.is_ok());
     assert!(standby.leadership().acting());
@@ -719,7 +770,7 @@ async fn the_other_replica_finds_the_work_done_after_a_handover() {
     r.fake.forget_calls();
     let templates = standby.ensure_templates(&agent).await.unwrap();
     assert!(templates.iter().all(|t| t.made == Ok(Made::Existed)));
-    let found = standby.open_session(&agent, &subject).await.unwrap();
+    let found = standby.open_session(&agent, &subject.ask()).await.unwrap();
     assert!(!found.created);
     assert_eq!(found.actor.name(), opened.actor.name());
     assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
@@ -748,11 +799,11 @@ async fn what_substrate_refuses_comes_back_as_its_own_error() {
     );
     let error = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .open_session(&agent, &session(&c, "a").ask())
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, Error::Substrate(ControlError::PermissionDenied(m)) if m.contains("lacks")),
+        matches!(&error, OpenError::Fault(Error::Substrate(ControlError::PermissionDenied(m))) if m.contains("lacks")),
         "{error:?}"
     );
     assert!(
@@ -805,7 +856,7 @@ async fn a_template_substrate_refuses_costs_that_version_alone() {
     let c = caller("support/nightly-triage");
     let opened = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .open_session(&agent, &session(&c, "a").ask())
         .await
         .unwrap();
     assert_eq!(opened.actor.template(), template_of(&agent, "v2"));
@@ -813,11 +864,11 @@ async fn a_template_substrate_refuses_costs_that_version_alone() {
     f.settings.new_sessions = v("v1");
     let error = r
         .driver
-        .open_session(&read(&f), &Subject::session(&c, "b").unwrap())
+        .open_session(&read(&f), &session(&c, "b").ask())
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, Error::VersionUnusable { version, why: Unusable::Refused { .. }, .. } if version == "v1"),
+        matches!(&error, OpenError::VersionUnusable { version, why: Unusable::Refused { .. }, .. } if version == "v1"),
         "{error:?}"
     );
 }
@@ -846,7 +897,7 @@ async fn a_version_that_cannot_be_used_costs_that_version_alone() {
     on_v2.settings.new_sessions = v("v2");
     let early = r
         .driver
-        .open_session(&read(&on_v2), &Subject::session(&c, "early").unwrap())
+        .open_session(&read(&on_v2), &session(&c, "early").ask())
         .await
         .unwrap();
 
@@ -886,11 +937,11 @@ async fn a_version_that_cannot_be_used_costs_that_version_alone() {
     r.fake.forget_calls();
     let error = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "late").unwrap())
+        .open_session(&agent, &session(&c, "late").ask())
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, Error::VersionUnusable { version, why: Unusable::InFile(_), .. } if version == "v2"),
+        matches!(&error, OpenError::VersionUnusable { version, why: Unusable::InFile(_), .. } if version == "v2"),
         "{error:?}"
     );
     assert!(error.to_string().contains("v2 cannot be used"), "{error}");
@@ -898,7 +949,7 @@ async fn a_version_that_cannot_be_used_costs_that_version_alone() {
     // The session that exists goes on.
     let found = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "early").unwrap())
+        .open_session(&agent, &session(&c, "early").ask())
         .await
         .unwrap();
     assert!(!found.created);
@@ -917,7 +968,7 @@ async fn a_version_that_cannot_be_used_costs_that_version_alone() {
     let agent = with_second_template(&on_v1, |t| t["futureSetting"] = serde_json::json!(true));
     let opened = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "late").unwrap())
+        .open_session(&agent, &session(&c, "late").ask())
         .await
         .unwrap();
     assert!(opened.created);
@@ -957,11 +1008,11 @@ async fn a_template_under_the_file_s_name_with_other_content_is_not_replaced() {
     r.fake.forget_calls();
     let error = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .open_session(&agent, &session(&c, "a").ask())
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, Error::VersionUnusable { version, why: Unusable::Differs { .. }, .. } if version == "v1"),
+        matches!(&error, OpenError::VersionUnusable { version, why: Unusable::Differs { .. }, .. } if version == "v1"),
         "{error:?}"
     );
     assert!(r.fake.actors(TEAM).is_empty());
@@ -1074,13 +1125,13 @@ async fn a_template_for_another_atespace_is_not_created() {
     let c = caller("support/nightly-triage");
     let error = r
         .driver
-        .open_session(&read(&f2), &Subject::session(&c, "a").unwrap())
+        .open_session(&read(&f2), &session(&c, "a").ask())
         .await
         .unwrap_err();
     assert!(
         matches!(
             &error,
-            Error::VersionUnusable {
+            OpenError::VersionUnusable {
                 why: Unusable::OtherAtespace { .. },
                 ..
             }
@@ -1110,7 +1161,7 @@ async fn what_a_version_keeps_comes_from_its_template_when_the_file_swapped_vers
     let c = caller("support/nightly-triage");
     let opened = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .open_session(&agent, &session(&c, "a").ask())
         .await
         .unwrap();
     assert_eq!(
@@ -1146,7 +1197,7 @@ async fn a_retiring_agent_opens_no_new_session_and_gets_no_template() {
     let open = notes();
     let before = r
         .driver
-        .open_session(&open, &Subject::session(&c, "a").unwrap())
+        .open_session(&open, &session(&c, "a").ask())
         .await
         .unwrap();
     let mut f = notes_file();
@@ -1156,17 +1207,17 @@ async fn a_retiring_agent_opens_no_new_session_and_gets_no_template() {
     r.fake.forget_calls();
     let error = r
         .driver
-        .open_session(&retiring, &Subject::session(&c, "b").unwrap())
+        .open_session(&retiring, &session(&c, "b").ask())
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Retiring { .. }), "{error:?}");
+    assert!(matches!(error, OpenError::Retiring { .. }), "{error:?}");
     assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
     assert_eq!(r.driver.ensure_templates(&retiring).await.unwrap(), vec![]);
     assert!(open_calls(&r.fake).is_empty());
     // A session that exists is still found, and still suspended.
     let found = r
         .driver
-        .open_session(&retiring, &Subject::session(&c, "a").unwrap())
+        .open_session(&retiring, &session(&c, "a").ask())
         .await
         .unwrap();
     assert_eq!(found.actor.name(), before.actor.name());
@@ -1187,7 +1238,7 @@ async fn a_retiring_agent_gets_no_new_template_when_a_session_moves() {
     let c = caller("support/nightly-triage");
     let opened = r
         .driver
-        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .open_session(&agent, &session(&c, "a").ask())
         .await
         .unwrap();
     let name = opened.actor.name().to_owned();
@@ -1233,7 +1284,11 @@ async fn a_session_on_a_template_substrate_holds_otherwise_is_suspended_synchron
     impostor.metadata.as_mut().unwrap().name = t.name.clone();
     r.control.create_template(&impostor).await.unwrap();
     let c = caller("support/nightly-triage");
-    let name = actor_name(&agent.agent, &Subject::session(&c, "a").unwrap()).unwrap();
+    let name = r
+        .driver
+        .admit(&agent, &session(&c, "a").ask())
+        .unwrap()
+        .actor;
     r.control.create_actor(TEAM, &name, &t.name).await.unwrap();
     r.control.resume_actor(TEAM, &name).await.unwrap();
     let session = r.control.get_actor(TEAM, &name).await.unwrap();
@@ -1286,4 +1341,20 @@ fn a_template_keeps_files_unless_it_has_only_the_empty_directory() {
     let some = rendered(TEAM, &agent, &crate::testing::version("v1", &["/data"]));
     assert!(!keeps_files(&none.template));
     assert!(keeps_files(&some.template));
+}
+
+/// The actor of a suspend that was done.
+fn suspended_actor(s: Suspended) -> ate::Actor {
+    match s {
+        Suspended::Done(actor) => actor,
+        other => panic!("not suspended: {other:?}"),
+    }
+}
+
+/// The actor of a revert that was done.
+fn reverted_actor(r: Reverted) -> ate::Actor {
+    match r {
+        Reverted::Done(actor) => actor,
+        other => panic!("not reverted: {other:?}"),
+    }
 }

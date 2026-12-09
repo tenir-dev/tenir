@@ -14,8 +14,11 @@ homepage.workspace = true
 readme.workspace = true
 
 [dependencies]
+futures.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
+prost.workspace = true
+prost-types.workspace = true
 serde.workspace = true
 sha2.workspace = true
 tenir-cluster.workspace = true
@@ -25,9 +28,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
-prost-types.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tenir-packs.workspace = true
 tenir-substrate = { workspace = true, features = ["fake"] }
 tokio = { workspace = true, features = ["test-util"] }
 tonic.workspace = true

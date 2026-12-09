@@ -203,6 +203,28 @@ impl Caller {
     }
 }
 
+/// The service account that a team's trial, scenario and `tenir call` Jobs
+/// run under, in the team's runs namespace (design section 5, "Who holds
+/// what", and 6.7): the team's scenario account. The session driver admits
+/// it on the candidate route of the team's agents and nowhere else (design
+/// 19.10), and the Jobs that call the door run as it. Its one name is here.
+pub const SCENARIO_ACCOUNT: &str = "tenir-scenario";
+
+/// The namespace of a team's runs, which holds its session driver and its
+/// scenario account (design section 5, "Names").
+pub fn runs_namespace(team: &Name) -> String {
+    format!("tenir-runs-{team}")
+}
+
+/// The team's scenario account as a caller: `pod:tenir-runs-<team>/tenir-scenario`.
+/// `None` for a team whose runs namespace would not be a name.
+pub fn scenario_caller(team: &Name) -> Option<Caller> {
+    Some(Caller::Pod {
+        namespace: Name::new(runs_namespace(team)).ok()?,
+        account: SCENARIO_ACCOUNT.to_owned(),
+    })
+}
+
 /// A service account's name, as Kubernetes takes it: a DNS subdomain of at
 /// most 253 characters, whose dot-separated labels are lowercase letters,
 /// digits and `-`, each starting and ending with a letter or a digit.
@@ -584,6 +606,17 @@ impl Validate for SessionSettings {
 mod tests {
     use super::*;
     use crate::parse::from_yaml;
+
+    #[test]
+    fn the_team_s_scenario_account_is_a_pod_in_its_runs_namespace() {
+        let team = Name::new("growth").unwrap();
+        let caller = scenario_caller(&team).unwrap();
+        assert_eq!(caller.to_string(), "pod:tenir-runs-growth/tenir-scenario");
+        assert_eq!(Caller::parse(&caller.to_string()).unwrap(), caller);
+        // The longest team name a runs namespace holds (TEAM_NAME_MAX).
+        let longest = Name::new("t".repeat(TEAM_NAME_MAX)).unwrap();
+        assert!(scenario_caller(&longest).is_some());
+    }
 
     #[test]
     fn callers_are_workloads_or_pods() {

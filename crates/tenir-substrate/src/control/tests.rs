@@ -241,7 +241,20 @@ async fn an_actor_goes_through_its_states() {
     assert_eq!(listed.len(), 1);
     assert!(r.control.list_actors("another").await.unwrap().is_empty());
 
-    r.control.delete_actor(ATESPACE, "notes--a1").await.unwrap();
+    let uid = reverted.uid().to_owned();
+    assert!(!uid.is_empty());
+    // A uid that is not the actor's removes nothing.
+    assert!(
+        r.control
+            .delete_actor(ATESPACE, "notes--a1", "another-uid")
+            .await
+            .is_err()
+    );
+    assert!(r.control.get_actor(ATESPACE, "notes--a1").await.is_ok());
+    r.control
+        .delete_actor(ATESPACE, "notes--a1", &uid)
+        .await
+        .unwrap();
     assert!(matches!(
         r.control.get_actor(ATESPACE, "notes--a1").await,
         Err(Error::NotFound(_))
@@ -393,8 +406,15 @@ async fn an_egress_policy_is_created_read_replaced_and_deleted() {
         .unwrap();
     assert_eq!(got.rules, rules("api.openai.com"));
 
+    let policy_uid = got.metadata.as_ref().unwrap().uid.clone();
+    assert!(
+        r.control
+            .delete_egress_policy(ATESPACE, "notes--a1", "another-uid")
+            .await
+            .is_err()
+    );
     r.control
-        .delete_egress_policy(ATESPACE, "notes--a1")
+        .delete_egress_policy(ATESPACE, "notes--a1", &policy_uid)
         .await
         .unwrap();
     assert!(matches!(
@@ -547,6 +567,48 @@ async fn unavailable_and_aborted_are_retried_until_they_clear() {
             "{code:?}: two refusals, then the answer"
         );
     }
+}
+
+#[tokio::test]
+async fn unavailable_is_not_retried_for_a_suspend_a_resume_or_a_revert() {
+    // S17: each may have acted before its answer was lost, and a repeat meets
+    // the state it left. ABORTED, which means the write did not land, is.
+    for call in ["SuspendActor", "ResumeActor", "RevertActor"] {
+        assert_eq!(repeat_of(call), Repeat::Once, "{call}");
+        for (code, calls) in [(Code::Unavailable, 1), (Code::Aborted, 2)] {
+            let r = rig().await;
+            r.fake.fail(call, code, "no", 1);
+            let got = match call {
+                "SuspendActor" => r
+                    .control
+                    .suspend_actor(ATESPACE, "a", Durability::Synchronous)
+                    .await
+                    .map(|_| ()),
+                "ResumeActor" => r.control.resume_actor(ATESPACE, "a").await.map(|_| ()),
+                _ => r.control.revert_actor(ATESPACE, "a").await.map(|_| ()),
+            };
+            assert_eq!(r.fake.count(call), calls, "{call} {code:?}: {got:?}");
+            if code == Code::Unavailable {
+                assert!(matches!(got, Err(Error::Unavailable(_))), "{call}: {got:?}");
+            }
+        }
+    }
+    for call in [
+        "GetActor",
+        "ListActors",
+        "CreateActor",
+        "UpdateActor",
+        "DeleteActor",
+        "CreateActorTemplate",
+        "UpdateActorEgressPolicy",
+        "DeleteActorEgressPolicy",
+    ] {
+        assert_eq!(repeat_of(call), Repeat::Safe, "{call}");
+    }
+    let unavailable = Error::Unavailable("x".into());
+    assert!(unavailable.is_retryable_for(Repeat::Safe));
+    assert!(!unavailable.is_retryable_for(Repeat::Once));
+    assert!(Error::Aborted("x".into()).is_retryable_for(Repeat::Once));
 }
 
 #[tokio::test]

@@ -4053,14 +4053,17 @@ dependencies = [
 name = "tenir-sessions"
 version = "0.8.2"
 dependencies = [
+ "futures",
  "k8s-openapi",
  "kube",
+ "prost",
  "prost-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
  "tenir-cluster",
+ "tenir-packs",
  "tenir-record",
  "tenir-substrate",
  "thiserror",
