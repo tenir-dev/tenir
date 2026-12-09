@@ -1,0 +1,622 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The stand-in's own behaviours, each named for the cluster check it follows
+//! (`docs/aegis/work/2026-12-05-agent-services/20-cluster-checks.md`). A
+//! behaviour that the proto describes and no check saw says so.
+
+use std::time::Duration;
+
+use super::*;
+use crate::control::{Config, Control, Durability, Error, Limits, Retry};
+
+const A: &str = "growth";
+const KEEP: &[u8] = b"saved";
+
+fn digest() -> String {
+    format!("registry.test/agents/notes@sha256:{}", "cd".repeat(32))
+}
+
+/// A template with one kept directory, and the limits given.
+fn template(name: &str, kept: bool, cpu: i64, memory: i64) -> ate::ActorTemplate {
+    let mut volumes = Vec::new();
+    let mut volume_mounts = Vec::new();
+    if kept {
+        volumes.push(ate::Volume {
+            name: "keep".into(),
+            durable_dir: Some(ate::DurableDirVolumeSource {}),
+            ..ate::Volume::default()
+        });
+        volume_mounts.push(ate::VolumeMount {
+            name: "keep".into(),
+            mount_path: "/data".into(),
+        });
+    }
+    ate::ActorTemplate {
+        metadata: metadata(A, name),
+        containers: vec![ate::Container {
+            name: "agent".into(),
+            image: digest(),
+            volume_mounts,
+            ..ate::Container::default()
+        }],
+        volumes,
+        snapshot_config: Some(ate::SnapshotConfig {
+            preferred_fidelity: ate::SnapshotFidelity::Volumes as i32,
+            ..ate::SnapshotConfig::default()
+        }),
+        resources: Some(ate::ResourceRequirements {
+            limits: Some(ate::Resources {
+                cpu_millicores: cpu,
+                memory_bytes: memory,
+            }),
+        }),
+        ..ate::ActorTemplate::default()
+    }
+}
+
+struct Rig {
+    fake: Fake,
+    control: Control,
+    _serving: Serving,
+}
+
+/// A stand-in with one active worker `w1`, one template `t` (400m, 200 MiB,
+/// a kept directory) and the client that calls it once per call.
+async fn rig() -> Rig {
+    let fake = Fake::new();
+    let serving = fake.serve().await;
+    let config = Config {
+        uri: serving.uri.clone(),
+        tls: None,
+        token_file: None,
+        limits: Limits {
+            connect: Duration::from_secs(5),
+            call: Duration::from_secs(5),
+            resume: Duration::from_secs(5),
+            suspend: Duration::from_secs(5),
+        },
+        retry: Retry {
+            attempts: 1,
+            first: Duration::from_millis(1),
+            longest: Duration::from_millis(1),
+        },
+    };
+    let control = Control::connect(&config).await.unwrap();
+    control
+        .create_template(&template("t", true, 400, 200 << 20))
+        .await
+        .unwrap();
+    fake.add_worker_sized("w1", ate::WorkerState::Active, 1000, 960 << 20, 1000);
+    Rig {
+        fake,
+        control,
+        _serving: serving,
+    }
+}
+
+impl Rig {
+    async fn actor(&self, name: &str) {
+        self.control.create_actor(A, name, "t").await.unwrap();
+    }
+
+    /// The router resumes the actor, and the agent writes a file.
+    async fn running(&self, name: &str, file: &str, content: &[u8]) {
+        assert_eq!(self.fake.request(A, name).status, 200);
+        self.fake.write_file(A, name, file, content);
+    }
+
+    async fn state(&self, name: &str) -> ate::ActorState {
+        self.control.get_actor(A, name).await.unwrap().state()
+    }
+
+    async fn suspend(&self, name: &str, how: Durability) -> ate::Actor {
+        self.control.suspend_actor(A, name, how).await.unwrap()
+    }
+}
+
+fn snapshot_states(actor: &ate::Actor) -> Vec<(i32, i32)> {
+    actor
+        .status
+        .as_ref()
+        .unwrap()
+        .snapshots
+        .iter()
+        .map(|x| (x.generation, x.durable_snapshot.as_ref().unwrap().state))
+        .collect()
+}
+
+const COMPLETED: i32 = ate::SnapshotStorageState::Completed as i32;
+const PENDING: i32 = ate::SnapshotStorageState::Pending as i32;
+
+// C4: the process exits.
+
+#[tokio::test]
+async fn c4_a_process_that_exits_leaves_the_actor_running_and_a_request_gets_503() {
+    let r = rig().await;
+    r.actor("a1").await;
+    r.running("a1", "saved", KEEP).await;
+    r.suspend("a1", Durability::Synchronous).await;
+    r.running("a1", "unsaved", b"later").await;
+
+    r.fake.kill_process(A, "a1");
+    r.fake.advance(Duration::from_secs(90));
+
+    assert_eq!(r.state("a1").await, ate::ActorState::Running);
+    let answer = r.fake.request(A, "a1");
+    assert_eq!(answer.status, 503);
+    assert_eq!(
+        answer.message,
+        "upstream connect error or disconnect/reset before headers. reset reason: connection termination"
+    );
+}
+
+#[tokio::test]
+async fn c4_a_revert_recovers_a_dead_process_to_the_last_durable_files() {
+    let r = rig().await;
+    r.actor("a1").await;
+    r.running("a1", "saved", KEEP).await;
+    r.suspend("a1", Durability::Synchronous).await;
+    r.running("a1", "unsaved", b"later").await;
+    r.fake.kill_process(A, "a1");
+
+    let reverted = r.control.revert_actor(A, "a1").await.unwrap();
+    assert_eq!(reverted.state(), ate::ActorState::Suspended);
+    // A request now resumes it, with `saved` and without `unsaved`.
+    assert_eq!(r.fake.request(A, "a1").status, 200);
+    let files = r.fake.files(A, "a1");
+    assert_eq!(files.get("saved").map(Vec::as_slice), Some(KEEP));
+    assert!(!files.contains_key("unsaved"));
+}
+
+// C4: memory kill and killed sandbox.
+
+#[tokio::test]
+async fn c4_a_memory_kill_is_crashed_at_once_with_its_message_and_time() {
+    let r = rig().await;
+    r.actor("m1").await;
+    r.running("m1", "saved", KEEP).await;
+    r.fake.advance(Duration::from_secs(30));
+
+    r.fake.crash_out_of_memory(A, "m1");
+
+    let actor = r.control.get_actor(A, "m1").await.unwrap();
+    assert_eq!(actor.state(), ate::ActorState::Crashed);
+    assert_eq!(
+        actor.crash_message(),
+        Some("killed for exceeding its memory limit")
+    );
+    let crash = actor.status.unwrap().crash.unwrap();
+    assert_eq!(crash.crash_time, stamp(r.fake.now()));
+    let answer = r.fake.request(A, "m1");
+    assert_eq!(answer.status, 503);
+    assert_eq!(
+        answer.message,
+        "actor growth/m1 unavailable: AssignWorker prerequisite not met for Actor: growth/m1 (got: ACTOR_STATE_CRASHED, want: ACTOR_STATE_SUSPENDED)"
+    );
+    let reverted = r.control.revert_actor(A, "m1").await.unwrap();
+    assert_eq!(reverted.state(), ate::ActorState::Suspended);
+    assert_eq!(reverted.crash_message(), None);
+}
+
+#[tokio::test]
+async fn c4_a_killed_sandbox_is_crashed_at_once_and_a_revert_loses_unsaved_files() {
+    let r = rig().await;
+    r.actor("k1").await;
+    r.running("k1", "saved", KEEP).await;
+    r.suspend("k1", Durability::Synchronous).await;
+    r.running("k1", "unsaved", b"later").await;
+
+    r.fake.kill_sandbox(A, "k1");
+
+    let actor = r.control.get_actor(A, "k1").await.unwrap();
+    assert_eq!(actor.state(), ate::ActorState::Crashed);
+    assert_eq!(actor.crash_message(), Some("gVisor sandbox exited"));
+    assert!(actor.status.unwrap().worker_assignment.is_none());
+    r.control.revert_actor(A, "k1").await.unwrap();
+    assert_eq!(r.fake.request(A, "k1").status, 200);
+    let files = r.fake.files(A, "k1");
+    assert!(files.contains_key("saved") && !files.contains_key("unsaved"));
+}
+
+// Reverts of a suspended actor: the proto (S5). C4 saw reverts of running and
+// crashed actors only.
+
+#[tokio::test]
+async fn proto_a_revert_of_a_suspended_actor_with_nothing_local_is_refused() {
+    let r = rig().await;
+    r.actor("s1").await;
+    // Never run: no snapshot at all.
+    let refused = r.control.revert_actor(A, "s1").await.unwrap_err();
+    assert!(matches!(refused, Error::FailedPrecondition(_)), "{refused}");
+
+    // A suspend leaves a node-local snapshot: one revert works, and a retry
+    // of it (the server had already succeeded) is refused.
+    r.running("s1", "saved", KEEP).await;
+    r.suspend("s1", Durability::Synchronous).await;
+    let reverted = r.control.revert_actor(A, "s1").await.unwrap();
+    assert_eq!(reverted.state(), ate::ActorState::Suspended);
+    let again = r.control.revert_actor(A, "s1").await.unwrap_err();
+    assert!(matches!(again, Error::FailedPrecondition(_)), "{again}");
+    // The durable snapshot is kept: the actor still resumes with its file.
+    assert_eq!(r.fake.request(A, "s1").status, 200);
+    assert!(r.fake.files(A, "s1").contains_key("saved"));
+}
+
+#[tokio::test]
+async fn proto_a_revert_after_an_asynchronous_suspend_goes_back_to_the_durable_snapshot() {
+    let r = rig().await;
+    r.actor("s1").await;
+    r.running("s1", "v", b"1").await;
+    r.suspend("s1", Durability::Synchronous).await;
+    r.running("s1", "v", b"2").await;
+    r.suspend("s1", Durability::Asynchronous).await;
+    assert!(r.fake.upload_pending(A, "s1"));
+
+    let reverted = r.control.revert_actor(A, "s1").await.unwrap();
+
+    assert_eq!(snapshot_states(&reverted), [(1, COMPLETED)]);
+    assert!(!r.fake.upload_pending(A, "s1"));
+    assert_eq!(r.fake.request(A, "s1").status, 200);
+    assert_eq!(
+        r.fake.files(A, "s1").get("v").map(Vec::as_slice),
+        Some(&b"1"[..])
+    );
+}
+
+// C5: a synchronous suspend returns when the snapshot is durable; an
+// asynchronous one before.
+
+#[tokio::test]
+async fn c5_a_synchronous_suspend_is_durable_and_an_asynchronous_one_is_pending_until_it_ends() {
+    let r = rig().await;
+    r.actor("a1").await;
+    r.running("a1", "f", b"1").await;
+    let sync = r.suspend("a1", Durability::Synchronous).await;
+    assert_eq!(snapshot_states(&sync), [(1, COMPLETED)]);
+
+    r.running("a1", "f", b"2").await;
+    let asynchronous = r.suspend("a1", Durability::Asynchronous).await;
+    assert_eq!(
+        snapshot_states(&asynchronous),
+        [(1, COMPLETED), (2, PENDING)]
+    );
+    assert_eq!(
+        asynchronous
+            .status
+            .as_ref()
+            .unwrap()
+            .last_assigned_generation,
+        2
+    );
+
+    assert!(r.fake.finish_upload(A, "a1"));
+    let done = r.control.get_actor(A, "a1").await.unwrap();
+    assert_eq!(snapshot_states(&done), [(2, COMPLETED)]);
+    assert!(!r.fake.finish_upload(A, "a1"), "nothing is pending now");
+}
+
+#[tokio::test]
+async fn c5_the_snapshots_are_what_the_proto_exposes() {
+    let r = rig().await;
+    r.actor("a1").await;
+    r.running("a1", "f", b"1").await;
+    let suspended = r.suspend("a1", Durability::Synchronous).await;
+    let status = suspended.status.as_ref().unwrap();
+    let snapshot = &status.snapshots[0];
+    assert_eq!(snapshot.owner, ate::SnapshotOwner::Actor as i32);
+    assert_eq!(snapshot.fidelity, ate::SnapshotFidelity::Volumes as i32);
+    assert_eq!(snapshot.locality, "node-1");
+    let uri = &snapshot
+        .durable_snapshot
+        .as_ref()
+        .unwrap()
+        .object
+        .as_ref()
+        .unwrap()
+        .snapshot_uri;
+    assert!(uri.contains("/atespaces/growth/actors/") && uri.ends_with(&snapshot.uuid));
+    assert_eq!(status.assigned_node, "node-1");
+    assert!(status.worker_assignment.is_none());
+    // The generation never goes down, even across a revert.
+    r.running("a1", "f", b"2").await;
+    r.fake.kill_sandbox(A, "a1");
+    let reverted = r.control.revert_actor(A, "a1").await.unwrap();
+    assert_eq!(reverted.status.unwrap().last_assigned_generation, 1);
+    r.running("a1", "f", b"3").await;
+    let again = r.suspend("a1", Durability::Synchronous).await;
+    assert_eq!(snapshot_states(&again), [(2, COMPLETED)]);
+}
+
+#[tokio::test]
+async fn c5_a_failed_upload_leaves_the_previous_durable_snapshot() {
+    // The proto has no failed state: dropping the pending snapshot is assumed.
+    let r = rig().await;
+    r.actor("a1").await;
+    r.running("a1", "f", b"1").await;
+    r.suspend("a1", Durability::Synchronous).await;
+    r.running("a1", "f", b"2").await;
+    r.suspend("a1", Durability::Asynchronous).await;
+    // While pending, a resume uses the node-local snapshot.
+    assert_eq!(
+        r.fake.files(A, "a1").get("f").map(Vec::as_slice),
+        Some(&b"2"[..])
+    );
+
+    assert!(r.fake.fail_upload(A, "a1"));
+
+    assert_eq!(
+        r.fake.files(A, "a1").get("f").map(Vec::as_slice),
+        Some(&b"1"[..])
+    );
+    let actor = r.control.get_actor(A, "a1").await.unwrap();
+    assert_eq!(snapshot_states(&actor), [(1, COMPLETED)]);
+}
+
+#[tokio::test]
+async fn c5_the_time_of_the_last_save_is_the_durable_snapshots_capture_time() {
+    let r = rig().await;
+    r.actor("a1").await;
+    assert_eq!(r.fake.last_save(A, "a1"), None);
+    r.running("a1", "f", b"1").await;
+    r.fake.advance(Duration::from_secs(600));
+    r.suspend("a1", Durability::Synchronous).await;
+    let saved = r.fake.now();
+    assert_eq!(r.fake.last_save(A, "a1"), Some(saved));
+
+    r.fake.advance(Duration::from_secs(60));
+    r.running("a1", "f", b"2").await;
+    r.suspend("a1", Durability::Asynchronous).await;
+    // Pending: not yet a save.
+    assert_eq!(r.fake.last_save(A, "a1"), Some(saved));
+    r.fake.finish_upload(A, "a1");
+    assert_eq!(
+        r.fake.last_save(A, "a1"),
+        Some(saved + Duration::from_secs(60))
+    );
+}
+
+// C1: a suspend with no durable directory.
+
+#[tokio::test]
+async fn c1_a_suspend_with_no_durable_directory_crashes_the_actor() {
+    let r = rig().await;
+    r.control
+        .create_template(&template("bare", false, 400, 200 << 20))
+        .await
+        .unwrap();
+    r.control.create_actor(A, "b1", "bare").await.unwrap();
+    assert_eq!(r.fake.request(A, "b1").status, 200);
+    let error = r
+        .control
+        .suspend_actor(A, "b1", Durability::Synchronous)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Other { .. }), "{error}");
+    let actor = r.control.get_actor(A, "b1").await.unwrap();
+    assert_eq!(actor.state(), ate::ActorState::Crashed);
+}
+
+// C10: a worker's limits bound placement.
+
+#[tokio::test]
+async fn c10_two_fit_the_third_gets_no_room_and_a_suspend_makes_room() {
+    let r = rig().await;
+    for n in ["a1", "a2", "a3"] {
+        r.actor(n).await;
+    }
+    assert_eq!(r.fake.request(A, "a1").status, 200);
+    assert_eq!(r.fake.request(A, "a2").status, 200);
+    let worker = r.fake.worker("w1").unwrap().status.unwrap();
+    let allocated = worker.allocated.unwrap();
+    assert_eq!((allocated.cpu_millicores, allocated.actors), (800, 2));
+    assert_eq!(allocated.memory_bytes, 400 << 20);
+
+    let full = r.fake.request(A, "a3");
+    assert_eq!(full.status, 503);
+    assert_eq!(
+        full.message,
+        "actor growth/a3 unavailable: no worker has room for the actor"
+    );
+    assert_eq!(r.state("a3").await, ate::ActorState::Suspended);
+    let refused = r.control.resume_actor(A, "a3").await.unwrap_err();
+    assert!(matches!(refused, Error::Unavailable(_)), "{refused}");
+
+    r.suspend("a1", Durability::Synchronous).await;
+    let served = r.fake.request(A, "a3");
+    assert_eq!((served.status, served.worker.as_deref()), (200, Some("w1")));
+}
+
+#[tokio::test]
+async fn c10_the_workers_actor_count_bounds_placement_too() {
+    let r = rig().await;
+    r.fake
+        .add_worker_sized("w2", ate::WorkerState::Active, 100_000, 100 << 30, 1);
+    r.fake.remove_worker("w1");
+    r.actor("a1").await;
+    r.actor("a2").await;
+    assert_eq!(r.fake.request(A, "a1").status, 200);
+    assert_eq!(r.fake.request(A, "a2").status, 503);
+}
+
+// C6, C6b: a draining worker.
+
+#[tokio::test]
+async fn c6_a_drained_worker_shows_draining_at_once_and_takes_no_new_actor() {
+    let r = rig().await;
+    r.fake
+        .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
+    r.actor("a1").await;
+    assert_eq!(r.fake.request(A, "a1").worker.as_deref(), Some("w1"));
+
+    r.fake.drain_worker("w1");
+
+    let workers = r.control.list_workers().await.unwrap();
+    let states: Vec<_> = workers
+        .iter()
+        .map(|w| (worker_name(w), worker_state(w)))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("w1", ate::WorkerState::Draining),
+            ("w2", ate::WorkerState::Active)
+        ]
+    );
+    // Its actor is left alone, and is not signalled yet.
+    assert_eq!(r.state("a1").await, ate::ActorState::Running);
+    assert_eq!(r.fake.request(A, "a1").status, 200);
+    r.actor("a2").await;
+    assert_eq!(r.fake.request(A, "a2").worker.as_deref(), Some("w2"));
+}
+
+#[tokio::test]
+async fn c6_a_plain_image_dies_of_sigterm_and_its_synchronous_suspend_fails() {
+    let r = rig().await;
+    r.fake
+        .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
+    r.actor("a1").await;
+    r.running("a1", "saved", KEEP).await;
+    r.suspend("a1", Durability::Synchronous).await;
+    r.running("a1", "unsaved", b"later").await;
+    r.fake.drain_worker("w1");
+    r.fake.sigterm_worker("w1");
+
+    // The actor stays RUNNING and its requests get the 503 of C4.
+    assert_eq!(r.state("a1").await, ate::ActorState::Running);
+    assert_eq!(r.fake.request(A, "a1").status, 503);
+    let error = r
+        .control
+        .suspend_actor(A, "a1", Durability::Synchronous)
+        .await
+        .unwrap_err();
+    let Error::Unavailable(text) = error else {
+        panic!("not unavailable: {error}");
+    };
+    assert!(text.contains("the worker is unavailable: connection error"));
+    assert_eq!(r.state("a1").await, ate::ActorState::Crashed);
+
+    // After a revert it resumes on another worker: `unsaved` is lost.
+    r.control.revert_actor(A, "a1").await.unwrap();
+    r.fake.remove_worker("w1");
+    let answer = r.fake.request(A, "a1");
+    assert_eq!((answer.status, answer.worker.as_deref()), (200, Some("w2")));
+    let files = r.fake.files(A, "a1");
+    assert!(files.contains_key("saved") && !files.contains_key("unsaved"));
+}
+
+#[tokio::test]
+async fn c6_a_process_that_ignores_sigterm_is_suspended_and_resumes_elsewhere_with_every_file() {
+    let r = rig().await;
+    r.fake
+        .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
+    r.actor("a1").await;
+    r.fake.ignore_sigterm(A, "a1", true);
+    r.running("a1", "saved", KEEP).await;
+    r.fake.write_file(A, "a1", "unsaved", b"later");
+    r.fake.drain_worker("w1");
+    r.fake.sigterm_worker("w1");
+
+    let suspended = r.suspend("a1", Durability::Synchronous).await;
+    assert_eq!(suspended.state(), ate::ActorState::Suspended);
+    let answer = r.fake.request(A, "a1");
+    assert_eq!((answer.status, answer.worker.as_deref()), (200, Some("w2")));
+    let files = r.fake.files(A, "a1");
+    assert!(files.contains_key("saved") && files.contains_key("unsaved"));
+}
+
+#[tokio::test]
+async fn c6b_a_plain_image_suspended_before_sigterm_keeps_every_file() {
+    // The preStop hook holds SIGTERM back while the driver suspends.
+    let r = rig().await;
+    r.fake
+        .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
+    r.actor("a1").await;
+    r.running("a1", "saved", KEEP).await;
+    r.fake.write_file(A, "a1", "unsaved", b"later");
+    r.fake.drain_worker("w1");
+
+    let suspended = r.suspend("a1", Durability::Synchronous).await;
+    assert_eq!(suspended.state(), ate::ActorState::Suspended);
+    r.fake.sigterm_worker("w1");
+    r.fake.remove_worker("w1");
+
+    assert_eq!(r.state("a1").await, ate::ActorState::Suspended);
+    assert_eq!(r.fake.request(A, "a1").worker.as_deref(), Some("w2"));
+    let files = r.fake.files(A, "a1");
+    assert!(files.contains_key("saved") && files.contains_key("unsaved"));
+}
+
+#[tokio::test]
+async fn c6_a_worker_removed_without_warning_crashes_its_actors_at_once() {
+    let r = rig().await;
+    r.fake
+        .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
+    r.actor("a1").await;
+    r.running("a1", "saved", KEEP).await;
+    r.suspend("a1", Durability::Synchronous).await;
+    r.running("a1", "unsaved", b"later").await;
+    r.fake.advance(Duration::from_secs(5));
+
+    r.fake.remove_worker("w1");
+
+    let actor = r.control.get_actor(A, "a1").await.unwrap();
+    assert_eq!(actor.state(), ate::ActorState::Crashed);
+    assert_eq!(
+        actor.crash_message(),
+        Some("worker pod went away while hosting the actor")
+    );
+    assert_eq!(r.control.list_workers().await.unwrap().len(), 1);
+    r.control.revert_actor(A, "a1").await.unwrap();
+    let answer = r.fake.request(A, "a1");
+    assert_eq!((answer.status, answer.worker.as_deref()), (200, Some("w2")));
+    let files = r.fake.files(A, "a1");
+    assert!(files.contains_key("saved") && !files.contains_key("unsaved"));
+}
+
+// A resume (what the router does).
+
+#[tokio::test]
+async fn c6_a_resume_restores_the_files_of_the_latest_snapshot_and_assigns_a_worker() {
+    let r = rig().await;
+    r.actor("a1").await;
+    let resumed = r.control.resume_actor(A, "a1").await.unwrap();
+    assert!(resumed.resumed);
+    let assignment = resumed.actor.status.unwrap().worker_assignment.unwrap();
+    assert_eq!(assignment.worker_pod, "w1");
+    assert_eq!(assignment.node_name, "node-1");
+    assert_eq!(assignment.worker_pod_ips, ["10.0.0.1"]);
+    r.fake.write_file(A, "a1", "f", b"x");
+    let suspended = r.suspend("a1", Durability::Synchronous).await;
+    assert!(suspended.status.unwrap().worker_assignment.is_none());
+    r.fake.request(A, "a1");
+    assert_eq!(
+        r.fake.files(A, "a1").get("f").map(Vec::as_slice),
+        Some(&b"x"[..])
+    );
+}
+
+// The clock.
+
+#[tokio::test]
+async fn s19_the_times_come_from_the_clock_the_test_sets() {
+    let r = rig().await;
+    let start = r.fake.now();
+    assert_eq!(start, SystemTime::UNIX_EPOCH + Duration::from_secs(START));
+    r.actor("a1").await;
+    r.fake.advance(Duration::from_secs(600));
+    r.fake.request(A, "a1");
+
+    let actor = r.control.get_actor(A, "a1").await.unwrap();
+    let meta = actor.metadata.unwrap();
+    assert_eq!(meta.create_time, stamp(start));
+    assert_eq!(meta.update_time, stamp(start + Duration::from_secs(600)));
+
+    r.fake.set_time(start + Duration::from_secs(3600));
+    r.fake.kill_sandbox(A, "a1");
+    let crashed = r.control.get_actor(A, "a1").await.unwrap();
+    assert_eq!(
+        crashed.status.unwrap().crash.unwrap().crash_time,
+        stamp(start + Duration::from_secs(3600))
+    );
+}
