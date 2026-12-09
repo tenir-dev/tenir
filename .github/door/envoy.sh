@@ -490,7 +490,7 @@ release() {
   # A listener that changed is replaced once its routes are in.
   sleep 2
   echo "-- ${next:0:12}…, ${broken:-nothing} refused:"
-  admin /stats | grep -E '^(listener_manager\.lds|cluster_manager\.cds|http\.door\.rds\.door_routes)\.update_(success|rejected)' |
+  admin /stats | grep -E '^(listener_manager\.lds|cluster_manager\.cds|http\.door\.rds\.door_routes)\.update_(success|rejected|failure)' |
     tee -a "${out}/updates-stale.txt"
 }
 next=$(printf '%s cds' "${version}" | sha256sum | cut -c1-64)
@@ -506,9 +506,12 @@ expect 404 "clusters and routes of the new version, its listeners refused" "http
 next=$(printf '%s rds' "${version}" | sha256sum | cut -c1-64)
 release "${next}" rds.yaml
 expect 404 "listeners and clusters of the new version, its routes refused" "http://127.0.0.1:8090/routes/${next}"
+# Envoy counts a file it cannot parse as a failed update, and one it parses
+# but will not apply as a rejected one: either way, it refused it.
 for source in listener_manager.lds cluster_manager.cds http.door.rds.door_routes; do
-  rejected=$(awk -F': ' -v k="${source}.update_rejected" '$1 == k { v = $2 } END { print v + 0 }' "${out}/updates-stale.txt")
-  [[ "${rejected}" -ge 1 ]] || fail "${source}: Envoy did not refuse the broken file"
+  refused=$(awk -F': ' -v r="${source}.update_rejected" -v f="${source}.update_failure" \
+    '$1 == r { a = $2 } $1 == f { b = $2 } END { print a + b }' "${out}/updates-stale.txt")
+  [[ "${refused}" -ge 1 ]] || fail "${source}: Envoy did not refuse the broken file"
 done
 
 echo "== what came in"
