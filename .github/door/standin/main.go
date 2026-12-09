@@ -36,6 +36,10 @@
 //	                 <name>: forged-by-the-driver
 //	deny             denied, 403
 //
+// A request with the header `x-test-set-cookie` has its driver's answer,
+// whatever it is, add the response header `set-cookie: from-the-driver=1`,
+// and the router's answer `set-cookie: from-the-agent=1`.
+//
 // It writes each check it got to <out>/checks.jsonl, with the request's
 // headers, path, context extensions and metadata, and each access log
 // entry to <out>/access.jsonl, one JSON object a line.
@@ -161,6 +165,10 @@ func router(out string) http.Handler {
 		headers["host"] = []string{r.Host}
 		_, _ = io.Copy(io.Discard, r.Body)
 		echo := map[string]any{"method": r.Method, "path": r.URL.RequestURI(), "headers": headers}
+		if r.Header.Get("x-test-set-cookie") != "" {
+			w.Header().Set("set-cookie", "from-the-agent=1")
+			echo["set-cookie"] = "from-the-agent=1"
+		}
 		seen.write(echo)
 		w.Header().Set("content-type", "application/json")
 		_ = json.NewEncoder(w).Encode(echo)
@@ -180,7 +188,21 @@ func header(name, value string, appendAction core.HeaderValueOption_HeaderAppend
 	}
 }
 
-func (s *authServer) Check(_ context.Context, req *auth.CheckRequest) (*auth.CheckResponse, error) {
+func (s *authServer) Check(ctx context.Context, req *auth.CheckRequest) (*auth.CheckResponse, error) {
+	response, err := s.answer(ctx, req)
+	if err != nil || req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-set-cookie"] == "" {
+		return response, err
+	}
+	cookie := header("set-cookie", "from-the-driver=1", core.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD)
+	if allowed := response.GetOkResponse(); allowed != nil {
+		allowed.ResponseHeadersToAdd = append(allowed.ResponseHeadersToAdd, cookie)
+	} else if denied := response.GetDeniedResponse(); denied != nil {
+		denied.Headers = append(denied.Headers, cookie)
+	}
+	return response, nil
+}
+
+func (s *authServer) answer(_ context.Context, req *auth.CheckRequest) (*auth.CheckResponse, error) {
 	asked := req.GetAttributes().GetRequest().GetHttp()
 	headers := asked.GetHeaders()
 	metadata, _ := protojson.Marshal(req.GetAttributes().GetMetadataContext())

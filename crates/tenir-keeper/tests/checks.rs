@@ -1119,3 +1119,36 @@ async fn a_door_pod_that_refused_one_listener_or_one_cluster_fails_the_routes_ch
         found.evidence
     );
 }
+
+/// A platform of tasks alone, with the keeper in the record: no door, and
+/// the keeper's own Deployment runs Tenir's own image, which no pack pins.
+/// `tenir/versions` passes on it.
+#[tokio::test]
+async fn tasks_alone_and_the_keeper_on_tenir_s_own_image_pass_the_versions_check() {
+    let packs = Index::builtin().unwrap();
+    let record = built_with(&packs, "lab", &["tenir"]);
+    let platform = &record.platforms[&lab()];
+    assert!(platform.component("door").is_none(), "no agent, no door");
+    assert!(
+        platform.component("tenir").is_some(),
+        "the keeper is in the record"
+    );
+    let tenir = tenir_packs::render::door::tenir_image(platform, &packs);
+    assert_eq!(
+        tenir, "ghcr.io/tenir-dev/tenir:0.3.0",
+        "the keeper's own image"
+    );
+    let mut fake = Fake::healthy(&packs);
+    fake.images
+        .insert(("tenir-system".into(), "tenir-keeper".into()), vec![tenir]);
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    assert!(
+        row.iter().all(|r| !r.name.starts_with("door/")),
+        "no door check: {row:#?}"
+    );
+    let found = row
+        .iter()
+        .find(|r| r.name == "tenir/versions")
+        .unwrap_or_else(|| panic!("no tenir/versions in {row:#?}"));
+    assert_eq!(found.result, CheckResult::Passed, "{}", found.evidence);
+}

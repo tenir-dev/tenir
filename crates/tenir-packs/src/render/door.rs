@@ -41,18 +41,29 @@
 //!    actor. A path under `/_tenir` is never passed on, whatever the driver
 //!    answered: the driver answers those calls itself. Neither the router
 //!    nor the agent gets a caller's `authorization` or `proxy-authorization`
-//!    ([`KEPT_FROM_UPSTREAM`]); a caller's `cookie` is the caller's business
-//!    with the agent, and goes on.
+//!    ([`KEPT_FROM_UPSTREAM`]).
 //!
-//! What a driver may set on the response is not held by the door: this
+//! No cookie passes the door, in either direction (design 19.5). Every
+//! team's agents are served from one host, [`HOST`], so a cookie that one
+//! team's agent or driver set would go, from a caller's cookie jar, to every
+//! other team's agent there. A caller's `cookie` goes before a route is
+//! chosen, so neither a driver nor an agent sees it, and the first filter
+//! ([`STRIP_FILTER`]), which is the last to see an answer, drops `set-cookie`
+//! from every answer: an agent's, the headers a driver adds on an allowed
+//! request, a driver's refusal, and the door's own refusals. An agent tells
+//! a session by `Tenir-Session`, never by a cookie.
+//!
+//! What else a driver may set on the response is not held by the door: this
 //! Envoy's external authorisation, over gRPC, checks only that the response
 //! headers a driver sets are valid HTTP, and has no rule on their names. A
 //! driver is meant to set `Tenir-Session-Restored` on an allowed request
-//! (design 6.4) and, on a refusal, the status and a body. It could set any
-//! other response header, such as `set-cookie` or `location`, on an answer
-//! to its own team's callers. That is within what design section 5 says of
-//! a wrong driver: it can spoil its own team's requests, and no other
-//! team's.
+//! (design 6.4) and, on a refusal, the status and a body. It could set
+//! another response header on an answer to its own team's callers, and so
+//! spoil its own team's requests. Through the door it reaches no other
+//! team's agent or callers: no cookie passes, and a `location` it sets on a
+//! refusal can only send the caller, with the caller's own token, to another
+//! path of the door, where the driver of that path's team decides, as it
+//! would on a request the caller made itself.
 //!
 //! The driver of the route's team sees every finished request that took one
 //! of its routes, through the gRPC access log. Which driver gets a line is
@@ -148,14 +159,28 @@ pub const TOKEN_QUERY: &str = "access_token";
 /// door hands the driver the claims it verified instead (design 19.5).
 pub const KEPT_FROM_DRIVER: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 /// The request headers that neither the router nor the agent gets: a
-/// caller's credentials for the door. A caller's `cookie` goes on, since it
-/// is the caller's business with the agent.
-pub const KEPT_FROM_UPSTREAM: &[&str] = &["authorization", "proxy-authorization"];
-/// What a caller may write of its own address, which the door drops before
-/// a route is chosen. The door is the edge: Envoy then sets
-/// `x-forwarded-for` to the address the caller connected from, and the
-/// router and the agent get that alone.
-pub const CALLER_ADDRESS: &[&str] = &["x-forwarded-for", "forwarded", "x-real-ip"];
+/// caller's credentials for the door, and its cookies, which the door drops
+/// before a route is chosen as well ([`COOKIE`]).
+pub const KEPT_FROM_UPSTREAM: &[&str] = &["authorization", "proxy-authorization", "cookie"];
+/// A caller's cookies, which the door drops before a route is chosen, so
+/// that neither a driver nor an agent sees them (design 19.5).
+pub const COOKIE: &str = "cookie";
+/// The answer's cookies, which the door drops from every answer, an agent's,
+/// a driver's and its own (design 19.5).
+pub const SET_COOKIE: &str = "set-cookie";
+/// What a caller may write of its own address, and of the door's host and
+/// port as it reached them, which the door drops before a route is chosen.
+/// The door is the edge: Envoy then sets `x-forwarded-for` to the address
+/// the caller connected from, and the router and the agent get that alone,
+/// and no `x-forwarded-host` or `x-forwarded-port`, which this Envoy adds
+/// only when asked to.
+pub const CALLER_ADDRESS: &[&str] = &[
+    "x-forwarded-for",
+    "forwarded",
+    "x-real-ip",
+    "x-forwarded-host",
+    "x-forwarded-port",
+];
 /// The prefixes of the request headers a caller may never send through the
 /// door: Agent Substrate's (`ate-`, the target among them), Envoy's own
 /// (`x-envoy-`: a timeout, a retry, an original path) and the door's own
@@ -687,13 +712,14 @@ fn strip_caller_prefixes() -> Vec<Value> {
 /// caller's steering headers, the caller's request id, so that the
 /// connection manager makes the door's own (CI's job `door` saw a caller's
 /// `x-request-id` reach the router while the door only declined to keep it),
-/// and what the caller wrote of its own address, so that the connection
+/// what the caller wrote of its own address, so that the connection
 /// manager's `x-forwarded-for` holds the address the caller connected from
-/// and nothing else.
+/// and nothing else, and the caller's cookies.
 fn edge_mutations() -> Vec<Value> {
     let mut mutations = strip_caller_prefixes();
     mutations.push(json!({ "remove": "x-request-id" }));
     mutations.extend(CALLER_ADDRESS.iter().map(|h| json!({ "remove": h })));
+    mutations.push(json!({ "remove": COOKIE }));
     mutations
 }
 
@@ -730,6 +756,9 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
         // so that nothing of the kind reaches the router.
         // A token in the query is no way in, and goes nowhere: the
         // parameter goes before the token filter reads the request.
+        // The first filter is the last to see an answer: it drops
+        // `set-cookie` from every answer, the agent's, the driver's, and the
+        // refusals of the filters after it.
         json!({
             "name": STRIP_FILTER,
             "typed_config": {
@@ -737,6 +766,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                 "mutations": {
                     "request_mutations": strip_caller_prefixes(),
                     "query_parameter_mutations": [{ "remove": TOKEN_QUERY }],
+                    "response_mutations": [{ "remove": SET_COOKIE }],
                 },
             },
         }),
@@ -1720,10 +1750,10 @@ mod tests {
             assert!(authz.get("allowed_headers").is_none());
         }
         // Neither the router nor the agent gets a caller's credentials for
-        // the door; a cookie is the caller's business with the agent.
+        // the door, or its cookies.
         assert_eq!(
             resources(&config, "rds.yaml")[0]["request_headers_to_remove"],
-            serde_json::json!(["authorization", "proxy-authorization"])
+            serde_json::json!(["authorization", "proxy-authorization", "cookie"])
         );
         let manager = manager(&config);
         assert_eq!(manager["normalize_path"], true);
@@ -1753,9 +1783,17 @@ mod tests {
         );
         let mut early_dropped = dropped.as_array().unwrap().clone();
         early_dropped.push(serde_json::json!({ "remove": "x-request-id" }));
-        for address in ["x-forwarded-for", "forwarded", "x-real-ip"] {
+        for address in [
+            "x-forwarded-for",
+            "forwarded",
+            "x-real-ip",
+            "x-forwarded-host",
+            "x-forwarded-port",
+        ] {
             early_dropped.push(serde_json::json!({ "remove": address }));
         }
+        // No cookie of the caller's reaches a driver or an agent.
+        early_dropped.push(serde_json::json!({ "remove": "cookie" }));
         assert_eq!(
             early[0]["typed_config"]["mutations"],
             serde_json::json!(early_dropped)
@@ -1778,6 +1816,13 @@ mod tests {
             strip["typed_config"]["mutations"]["query_parameter_mutations"],
             serde_json::json!([{ "remove": "access_token" }]),
             "a token in the query is dropped before the token filter reads the request"
+        );
+        // No cookie passes the door in an answer: the first filter is the
+        // last to see one, an agent's, a driver's or a refusal of a filter
+        // after it.
+        assert_eq!(
+            strip["typed_config"]["mutations"]["response_mutations"],
+            serde_json::json!([{ "remove": "set-cookie" }])
         );
         assert_eq!(
             named(&filters, "envoy.filters.http.router")["typed_config"]["suppress_envoy_headers"],
@@ -2405,8 +2450,13 @@ mod tests {
             assert!(
                 path.starts_with("/etc/door")
                     || path.starts_with("/run/door/")
-                    || [READY_PATH, STATUS_POD_KEYS, STATUS_ACTOR_KEYS, STATUS_LOADED]
-                        .contains(&path.as_str())
+                    || [
+                        READY_PATH,
+                        STATUS_POD_KEYS,
+                        STATUS_ACTOR_KEYS,
+                        STATUS_LOADED
+                    ]
+                    .contains(&path.as_str())
                     || path.starts_with(STATUS_ROUTES),
                 "{path} is not under what the pod mounts"
             );
