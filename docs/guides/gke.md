@@ -304,18 +304,18 @@ kubectl annotate --overwrite storageclass standard-rwo storageclass.kubernetes.i
 Run these with `kubectl`, once you have the kubeconfig of step 3 (`export KUBECONFIG=$PWD/kubeconfig`). `tenir preflight` then names the class, the size and the quota:
 
 ```text
-met      agent-substrate/default-storage-class: tenir-default is the default StorageClass. A volume of 500Gi will be claimed from tenir-default (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume, make a StorageClass of a cheaper kind the default, or ask for a higher quota.
+met      agent-substrate/default-storage-class: tenir-default is the default StorageClass. A volume of 500Gi will be claimed from tenir-default (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume with --database-volume-size, claim it from a StorageClass of a cheaper kind with --database-storage-class, make a StorageClass of a cheaper kind the default, or ask for a higher quota.
 ```
 
 With `--database-volume-size 100Gi --database-storage-class standard-rwo` instead, it says:
 
 ```text
-met      agent-substrate/default-storage-class: A volume of 100Gi will be claimed from standard-rwo (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 100Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume, name a StorageClass of a cheaper kind, or ask for a higher quota.
+met      agent-substrate/default-storage-class: A volume of 100Gi will be claimed from standard-rwo (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 100Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume with --database-volume-size, name a StorageClass of a cheaper kind with --database-storage-class, or ask for a higher quota.
 ```
 
 ## 2. Choose a bucket for snapshots
 
-Agent Substrate saves sandbox snapshots in a bucket, through its object-store plugin, which speaks GCS and S3. Tenir passes Agent Substrate's own settings on, under their own names, and the credential stays yours: an identity that Agent Substrate's pods run as, or a Secret you make in `ate-system`. Two examples follow. Only the second has run with Tenir, with a store in the cluster over plain HTTP; the GCS one has not run yet.
+Agent Substrate saves sandbox snapshots in a bucket, through its object-store plugin; [its operator guide](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/guides/operator-install.md#snapshot-storage) says which stores it speaks. Tenir passes Agent Substrate's own settings on, under their own names, and the credential stays yours: an identity that Agent Substrate's pods run as, or a Secret you make in `ate-system`. Two ways to do it on GKE follow, as examples. The test ran the second, a store in the cluster over plain HTTP, in the form of 0.8.0 and 0.8.1; neither has run through the new settings yet.
 
 ### Snapshots on GCS
 
@@ -342,7 +342,7 @@ substrate-gke's `tools/setup-gcp create bucket` and `create iam` make the same f
 --snapshot-setting gcp.projectID=<project>
 ```
 
-This path has not been tried with Tenir yet. GCS through its S3 interface does not work: Google refuses Agent Substrate's uploads with `403 SignatureDoesNotMatch`, because the plugin's signature covers the `Accept-Encoding` header. That is for upstream to fix ([#184](https://github.com/tenir-dev/tenir/issues/184)).
+This way has not been tried with Tenir yet.
 
 ### Snapshots in an S3 bucket
 
@@ -546,7 +546,7 @@ If a step fails, answering `retry` runs the step again: Tenir deletes its Jobs, 
 - An upgrade that changes the database, as a minor release would. The tested upgrade was a patch release, so the schema stayed the same.
 - An undo or a restore. No step failed in the tested upgrade ([#193](https://github.com/tenir-dev/tenir/issues/193)).
 - A bucket of a real provider, over TLS. The tested store ran in the cluster over plain HTTP.
-- Google Cloud Storage for snapshots, through Agent Substrate's GCS backend, as step 2 shows. Through Google's S3 interface it refuses them.
+- Snapshots through the charter's new settings, in either way of step 2.
 - A Kubernetes other than GKE, on Google or anywhere else, apart from kind.
 
 ## Remove Tenir

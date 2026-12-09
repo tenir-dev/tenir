@@ -45,7 +45,7 @@ notify: {}
 # console: { address: https://tenir.example.com, actForPeople: false }
 # Where Agent Substrate keeps sandbox snapshots: its storage settings and its
 # object-store plugin's environment, under their own names, which Tenir passes
-# on unchanged. The plugin speaks S3 and GCS. The store's keys never go here:
+# on unchanged. The store's keys never go here:
 # make a Secret in ate-system and name it.
 # snapshotStorage: { settings: { storage.snapshotLocation: "s3://acme-snapshots/" }, plugin: { ATE_STORAGE_BACKEND: s3 }, secret: acme-snapshot-keys }
 # The image credential provider on the nodes, when your registry asks the nodes

@@ -384,7 +384,7 @@ fn room(components: &[(u32, usize, &Component, &Pack)]) -> Option<String> {
     );
     let parts = match parts.as_slice() {
         [] | [_] => String::new(),
-        several => format!(": {}", crate::requirements::listed(several)),
+        several => format!(": {}", crate::requirements::listed_parts(several)),
     };
     Some(format!(
         "- {total}{parts}. ({}: {})\n",
@@ -443,6 +443,7 @@ fn describe(check: &Check, claim: Option<&Claim>) -> String {
             Some(Claim {
                 size,
                 storage_class: Some(class),
+                ..
             }) => format!(
                 "The storage class `{class}` exists, and a volume of {size} can be made from it: on a cloud, its disk quota must allow it."
             ),

@@ -619,7 +619,7 @@ impl Release<'_> {
         };
         // The build that follows installs Agent Substrate: the Secret its
         // object-store plugin reads is there first, the named one, or the
-        // one of a bucket that a charter of 0.8.0 or 0.8.1 or 0.8.1 names.
+        // one of a bucket that a charter of 0.8.0 or 0.8.1 names.
         let (storage, file) = install_storage(&state.chosen);
         if let Some(storage) = &storage
             && let Some(why) = self
@@ -1355,9 +1355,9 @@ mod tests {
     fn the_step_install_checks_the_secret_of_the_bucket_a_state_of_0_8_0_kept() {
         let mut chosen = state::Choices {
             snapshot: Some(state::LegacyBucket {
-                endpoint: "https://fsn1.your-objectstorage.com".into(),
+                endpoint: "https://objects.example.com".into(),
                 bucket: "acme-snapshots".into(),
-                region: "fsn1".into(),
+                region: "us-east-1".into(),
                 keys: "/home/alice/snapshot-keys.env".into(),
             }),
             ..state::Choices::default()

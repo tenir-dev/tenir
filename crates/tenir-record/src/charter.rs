@@ -517,20 +517,20 @@ pub enum SnapshotStorage {
 
 /// Agent Substrate's storage settings and the environment of its
 /// object-store plugin, under their own names, which Tenir passes on
-/// unchanged and keeps no list of. The plugin speaks S3 and GCS.
+/// unchanged and keeps no list of: which stores the plugin speaks is
+/// upstream's to say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SnapshotSettings {
     /// The installer's storage settings: `storage.snapshotLocation`, which
-    /// is needed, such as `s3://acme-snapshots/` or `gs://acme-snapshots/`,
+    /// is needed, such as `s3://acme-snapshots/`,
     /// and the others of the `storage.` group, such as `storage.bucketName`
     /// and `storage.transferGSAName`, and `gcp.projectID`.
     #[schemars(extend("propertyNames" = { "pattern": "^(storage\\.[A-Za-z][A-Za-z0-9]*|gcp\\.projectID)$" }))]
     pub settings: BTreeMap<String, String>,
     /// The environment of both object-store plugin sidecars, such as
-    /// `ATE_STORAGE_BACKEND: s3` and the `AWS_*` variables its S3 backend
-    /// reads. Without it, the plugin's default backend, GCS, with the
-    /// credentials of the pods' identity.
+    /// `ATE_STORAGE_BACKEND` and the variables its backend reads. Without
+    /// it, the plugin's default backend, with the pods' own identity.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("propertyNames" = { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }))]
     pub plugin: BTreeMap<String, String>,
@@ -559,7 +559,7 @@ impl SnapshotSettings {
             problems.push((
                 "settings".to_owned(),
                 format!(
-                    "{SNAPSHOT_LOCATION} is missing: Agent Substrate keeps snapshots under it, such as s3://<bucket>/ or gs://<bucket>/"
+                    "{SNAPSHOT_LOCATION} is missing: Agent Substrate keeps snapshots under it, such as <scheme>://<bucket>/"
                 ),
             ));
         }
@@ -609,7 +609,7 @@ const PLAIN: &str =
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SnapshotBucket {
     /// Where the object store answers, such as
-    /// `https://fsn1.your-objectstorage.com`.
+    /// `https://objects.example.com`.
     pub endpoint: StorageEndpoint,
     /// The bucket, which must exist.
     pub bucket: BucketName,

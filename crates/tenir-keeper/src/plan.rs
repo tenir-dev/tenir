@@ -166,7 +166,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
                 substrate.insert("snapshotSecret".into(), text(secret.as_str()));
             }
         }
-        // The bucket a charter of 0.8.0 or 0.8.1 or 0.8.1 names, rendered as they did.
+        // The bucket a charter of 0.8.0 or 0.8.1 names, rendered as they did.
         Some(SnapshotStorage::Bucket(storage)) => {
             substrate.insert("snapshotEndpoint".into(), text(storage.endpoint.as_str()));
             substrate.insert("snapshotBucket".into(), text(storage.bucket.as_str()));
