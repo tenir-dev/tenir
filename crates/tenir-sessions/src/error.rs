@@ -3,6 +3,8 @@
 
 use tenir_substrate::ControlError;
 
+use crate::driver::Unusable;
+
 /// What stops the driver from doing what it was asked.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -38,16 +40,21 @@ pub enum Error {
         "session {actor} cannot move to {template}: its volumes or volume mounts differ from the ones it has, and a session moves only between versions that keep the same files"
     )]
     OtherFiles { actor: String, template: String },
-    /// A template with this name exists, and it is not what the version
-    /// asks for: a template never changes, so the name's hash was reused or
-    /// another writer made it.
-    #[error("template {template} exists and differs from the version it is named for: {what}")]
-    TemplateDiffers { template: String, what: String },
+    /// The version cannot be used: the driver creates nothing for it and
+    /// opens no new session on it. Its sessions that exist go on.
+    #[error("{agent} version {version} cannot be used: {why}")]
+    VersionUnusable {
+        agent: String,
+        version: String,
+        why: Unusable,
+    },
+    /// The agent's file carries the retire mark: no new session is opened.
+    #[error("{agent} is retiring: it opens no new session")]
+    Retiring { agent: String },
     /// The agent already has as many sessions as its settings allow.
     #[error("{agent} has {max} sessions, which is as many as its settings allow")]
     SessionsFull { agent: String, max: u32 },
-    /// What a version or an egress rule asks for cannot be made into
-    /// Substrate's objects.
+    /// What the driver was asked cannot be made into Substrate's objects.
     #[error("{0}")]
     Invalid(String),
 }

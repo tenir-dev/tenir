@@ -7,7 +7,9 @@
 
 use std::path::PathBuf;
 
-use tenir_record::agent::template::{LIMIT_MAX, PROBE_SECONDS_MAX, VolumeMount};
+use tenir_record::agent::template::{
+    CPU_MILLICORES_MAX, EnvVar, MEMORY_BYTES_MAX, PROBE_SECONDS_MAX, PROBE_SECONDS_MIN, VolumeMount,
+};
 use tenir_record::agent::{AGENT_NAME_MAX, AgentFile, EgressRule};
 use tenir_record::values::Quantity;
 use tenir_record::{FieldError, Name, Validate, from_yaml};
@@ -393,9 +395,12 @@ fn a_template_is_checked_against_its_versions_limits_and_ready_path() {
 }
 
 #[test]
-fn a_value_that_the_api_cannot_hold_is_refused() {
+fn a_value_that_substrate_refuses_is_refused() {
+    // The bounds are those ateapi.proto states.
+    assert_eq!(CPU_MILLICORES_MAX, 999_999);
+    assert_eq!((PROBE_SECONDS_MIN, PROBE_SECONDS_MAX), (1, 3600));
     let mut f = smallest();
-    f.templates[0].template.resources.limits.memory_bytes = LIMIT_MAX + 1;
+    f.templates[0].template.resources.limits.memory_bytes = MEMORY_BYTES_MAX + 1;
     let errors = named(f).validate();
     assert!(
         errors.iter().any(
@@ -405,28 +410,65 @@ fn a_value_that_the_api_cannot_hold_is_refused() {
         "{errors:#?}"
     );
     let mut f = smallest();
-    f.templates[0].template.resources.limits.cpu_millicores = LIMIT_MAX + 1;
+    f.templates[0].template.resources.limits.cpu_millicores = CPU_MILLICORES_MAX + 1;
     assert!(
         named(f)
             .validate()
             .iter()
-            .any(|e| e.field.ends_with("limits.cpuMillicores") && e.message.contains("int64"))
+            .any(|e| e.field.ends_with("limits.cpuMillicores") && e.message.contains("999999"))
     );
+    let probe = "templates[0].template.containers[0].wakeupProbe";
+    for seconds in [PROBE_SECONDS_MAX + 1, 0] {
+        only(
+            |f| {
+                f.templates[0].template.containers[0]
+                    .wakeup_probe
+                    .timeout_seconds = seconds
+            },
+            &format!("{probe}.timeoutSeconds"),
+            "from 1 to 3600",
+        );
+    }
     only(
         |f| {
             f.templates[0].template.containers[0]
                 .wakeup_probe
-                .timeout_seconds = PROBE_SECONDS_MAX + 1
+                .http_get
+                .port = 0
         },
-        "templates[0].template.containers[0].wakeupProbe.timeoutSeconds",
-        "int32",
+        &format!("{probe}.httpGet.port"),
+        "from 1 to 65535",
     );
-    // The edge itself fits.
-    let mut f = smallest();
-    f.templates[0].template.containers[0]
-        .wakeup_probe
-        .timeout_seconds = PROBE_SECONDS_MAX;
-    assert_eq!(named(f).validate(), vec![]);
+    only(
+        |f| {
+            let env = &mut f.templates[0].template.containers[0].env;
+            for i in env.len()..33 {
+                env.push(EnvVar {
+                    name: format!("V{i}"),
+                    value: String::new(),
+                });
+            }
+        },
+        "templates[0].template.containers[0].env",
+        "at most 32 variables",
+    );
+    only(
+        |f| {
+            let names = &mut f.templates[0].template.volumes.last_mut().unwrap();
+            let bundle = &mut names.system_info.as_mut().unwrap().data_sources[0].trust_bundle;
+            bundle.names = (0..9).map(|i| format!("b{i}.ate.dev")).collect();
+        },
+        "templates[0].template.volumes[1].systemInfo.dataSources[0].trustBundle.names",
+        "at most 8 names",
+    );
+    // The edges themselves fit.
+    for seconds in [PROBE_SECONDS_MIN, PROBE_SECONDS_MAX] {
+        let mut f = smallest();
+        f.templates[0].template.containers[0]
+            .wakeup_probe
+            .timeout_seconds = seconds;
+        assert_eq!(named(f).validate(), vec![]);
+    }
 }
 
 // ---- the driver's read ----
@@ -572,6 +614,76 @@ fn the_parts_outside_the_templates_are_judged_the_same_in_both_reads() {
     let text = serde_json::to_string(&f).unwrap();
     assert!(AgentFile::read(&text).is_err());
     assert!(AgentFile::read_for_driver(&text).is_err());
+    // A version without a ready path, in both, with the same error.
+    let mut f = smallest();
+    f.settings.versions[0].ready = None;
+    let text = serde_json::to_string(&named(f)).unwrap();
+    for (how, errors) in [
+        ("strict", AgentFile::read(&text).map(|_| ()).unwrap_err()),
+        (
+            "driver",
+            AgentFile::read_for_driver(&text).map(|_| ()).unwrap_err(),
+        ),
+    ] {
+        assert!(
+            has(&errors, "settings.versions[0].ready", "ready path"),
+            "{how}: {errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn the_driver_s_read_refuses_a_value_that_the_api_cannot_hold_in_that_version_alone() {
+    let mut f: AgentFile = from_yaml(&file("release-helper")).unwrap();
+    f.templates[1].template.resources.limits.cpu_millicores = CPU_MILLICORES_MAX + 1;
+    f.templates[1].template.containers[0]
+        .wakeup_probe
+        .timeout_seconds = PROBE_SECONDS_MAX + 1;
+    let f = named(f);
+    let text = serde_json::to_string(&f).unwrap();
+    let read = AgentFile::read_for_driver(&text).unwrap();
+    assert!(read.versions[0].template.is_ok());
+    let why = read.versions[1].template.as_ref().unwrap_err();
+    assert!(
+        has(
+            why,
+            "templates[1].template.resources.limits.cpuMillicores",
+            "999999"
+        ),
+        "{why:#?}"
+    );
+    assert!(
+        has(
+            why,
+            "templates[1].template.containers[0].wakeupProbe.timeoutSeconds",
+            "3600"
+        ),
+        "{why:#?}"
+    );
+    assert_eq!(why.len(), 2, "{why:#?}");
+    // It keeps the template's name, so that a report can name it.
+    assert_eq!(
+        read.versions[1].name.as_deref(),
+        Some(f.templates[1].name.as_str())
+    );
+}
+
+#[test]
+fn a_version_that_cannot_be_used_keeps_the_name_its_entry_gives() {
+    let read = AgentFile::read_for_driver(&driver_fixture("unknown-field-in-template")).unwrap();
+    let whole: AgentFile = from_yaml(&file("release-helper")).unwrap();
+    assert!(read.versions[1].template.is_err());
+    assert_eq!(
+        read.versions[1].name.as_deref(),
+        Some(whole.templates[1].name.as_str())
+    );
+    assert_eq!(
+        read.versions[0].name.as_deref(),
+        Some(whole.templates[0].name.as_str())
+    );
+    // A version without an entry has no name to keep.
+    let read = AgentFile::read_for_driver(&file("refused-version-without-template")).unwrap();
+    assert_eq!(read.versions[1].name, None);
 }
 
 #[test]

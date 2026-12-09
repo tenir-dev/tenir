@@ -2,52 +2,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What the driver reads about its team's agents: one ConfigMap for each
-//! agent in the team's runs namespace, which the keeper renders under
-//! `apps/<team>/` and Argo CD applies (spec section 5).
+//! agent in the team's runs namespace, labelled `tenir.dev/agent: <agent>`,
+//! whose key `agent.yaml` is the agent's file (design section 19.1).
 //!
-//! ```yaml
-//! apiVersion: v1
-//! kind: ConfigMap
-//! metadata:
-//!   name: release-helper
-//!   namespace: tenir-runs-growth
-//!   labels: { tenir.dev/agent: release-helper }
-//! data:
-//!   agent.yaml: |
-//!     agent: release-helper
-//!     settings:                  # tenir_record::agent::SessionSettings
-//!       per: session
-//!       callers: [support/nightly-triage]
-//!       …
-//!     egress:                    # what each session may reach
-//!       - https:
-//!           hostnames: [api.openai.com]
-//!           effects:
-//!             replaceHeaders:
-//!               - { header: Authorization, prefix: "Bearer ", credentialUri: "ate-secret://k8s.io/default/…" }
-//!       - tlsPassthrough: { hostnames: [api.github.com], ports: { numbers: [443] } }
-//! ```
-//!
-//! `settings` is the record's own type, so the renderer and the driver
-//! cannot disagree on it. `egress` follows Substrate's egress rules, in the
-//! same names as its API's JSON, so that the rules of the spec's section 5
-//! are written as they are there. The label is how the driver finds the
-//! ConfigMaps, and it must agree with the name in the document.
+//! The file's type is the record's own, [`tenir_record::agent::AgentFile`],
+//! so the renderer and the driver compile against the same fields. The
+//! driver reads it with [`AgentFile::read_for_driver`] and nothing else: a
+//! plain deserialisation would skip every check. That read refuses the whole
+//! file for a fault outside the templates, and gives a verdict for each
+//! version, so a template the driver cannot use costs that version alone. The
+//! label is how the driver finds the ConfigMaps, and it must equal the
+//! agent's name in the file. Two ConfigMaps that name one agent are the
+//! service's to judge, because it keeps the last file of each agent
+//! ([`crate::service`]).
 
 use std::future::Future;
 
 use k8s_openapi::api::core::v1::ConfigMap;
 use kube::api::ListParams;
-use serde::{Deserialize, Serialize};
 use tenir_cluster::Reader;
-pub use tenir_record::agent::EgressRule;
-use tenir_record::agent::SessionSettings;
-use tenir_record::parse::{Errors, FieldError, Validate};
-use tenir_record::{Name, from_yaml};
-use tenir_substrate::control::ate;
+use tenir_record::agent::{AgentFile, DriverFile};
+use tenir_record::parse::FieldError;
 
 use crate::Error;
-use crate::names::AGENT_NAME_MAX;
 
 /// The label that marks a ConfigMap as an agent's, with the agent's name.
 pub const AGENT_LABEL: &str = "tenir.dev/agent";
@@ -55,104 +32,28 @@ pub const AGENT_LABEL: &str = "tenir.dev/agent";
 /// The key of the ConfigMap's document.
 pub const DATA_KEY: &str = "agent.yaml";
 
-/// An agent as its ConfigMap holds it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct AgentConfig {
-    pub agent: Name,
-    pub settings: SessionSettings,
-    /// The rules of every session's egress policy.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub egress: Vec<EgressRule>,
+/// An agent's file, and the ConfigMap it was read from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub config_map: String,
+    pub file: DriverFile,
 }
 
-impl AgentConfig {
-    /// Substrate's rules for a session's egress policy.
-    pub fn egress_rules(&self) -> Vec<ate::EgressRule> {
-        self.egress.iter().map(to_proto).collect()
-    }
-}
-
-/// Substrate's own form of one egress rule.
-fn to_proto(rule: &EgressRule) -> ate::EgressRule {
-    let (_, r) = rule.kind_and_hosts();
-    let ports = r.ports.as_ref().map(|p| ate::Ports {
-        all: p.all.as_ref().map(|_| ate::AllPorts {}),
-        numbers: p.numbers.iter().map(|n| i32::from(*n)).collect(),
-    });
-    let effects = r.effects.as_ref().map(|e| ate::HttpRuleEffects {
-        replace_headers: e
-            .replace_headers
-            .iter()
-            .map(|h| ate::CredentialHeader {
-                header: h.header.clone(),
-                prefix: h.prefix.clone(),
-                credential_uri: h.credential_uri.clone().unwrap_or_default(),
-                actor_jwt: h.actor_jwt.as_ref().map(|j| ate::ActorJwtSource {
-                    audiences: j.audiences.clone(),
-                    expiration_seconds: j.expiration_seconds,
-                }),
-            })
-            .collect(),
-    });
-    let hostnames = r.hostnames.clone();
-    match rule {
-        EgressRule::Http(_) => ate::EgressRule {
-            http: Some(ate::HttpRule {
-                hostnames,
-                ports,
-                effects,
-            }),
-            ..ate::EgressRule::default()
-        },
-        EgressRule::Https(_) => ate::EgressRule {
-            https: Some(ate::HttpsRule {
-                hostnames,
-                ports,
-                effects,
-            }),
-            ..ate::EgressRule::default()
-        },
-        EgressRule::TlsPassthrough(_) => ate::EgressRule {
-            tls_passthrough: Some(ate::TlsPassthroughRule { hostnames, ports }),
-            ..ate::EgressRule::default()
-        },
-    }
-}
-
-impl Validate for AgentConfig {
-    fn validate(&self) -> Vec<FieldError> {
-        let mut errors = Errors::default();
-        for e in self.settings.validate() {
-            errors.push(format!("settings.{}", e.field), e.message);
-        }
-        if self.agent.as_str().contains("--") || self.agent.as_str().len() > AGENT_NAME_MAX {
-            errors.push(
-                "agent",
-                format!(
-                    "an agent's name has no '--' and at most {AGENT_NAME_MAX} characters, so that its sessions' actors have names"
-                ),
-            );
-        }
-        for (i, rule) in self.egress.iter().enumerate() {
-            rule.check(i, &mut errors);
-        }
-        errors.into_vec()
-    }
-}
-
-/// A ConfigMap that the driver could not use, and why. One agent's mistake
-/// does not stop the others.
+/// A ConfigMap that the driver did not take, and why: its file could not be
+/// read, or another ConfigMap names the same agent. One agent's mistake does
+/// not stop the others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     pub config_map: String,
+    /// The agent that the ConfigMap's label names, when it has the label.
+    pub agent: Option<String>,
     pub reason: String,
 }
 
 /// What a read of the agents gave.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Loaded {
-    pub agents: Vec<AgentConfig>,
+    pub agents: Vec<Found>,
     pub refused: Vec<Refused>,
 }
 
@@ -176,8 +77,23 @@ impl ConfigMaps {
     }
 }
 
+/// Field errors as one line.
+pub fn said(errors: &[FieldError]) -> String {
+    errors
+        .iter()
+        .map(|e| {
+            if e.field.is_empty() {
+                e.message.clone()
+            } else {
+                format!("{}: {}", e.field, e.message)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// One ConfigMap's agent.
-pub fn read(config_map: &ConfigMap) -> Result<AgentConfig, String> {
+pub fn read(config_map: &ConfigMap) -> Result<DriverFile, String> {
     let label = config_map
         .metadata
         .labels
@@ -189,27 +105,15 @@ pub fn read(config_map: &ConfigMap) -> Result<AgentConfig, String> {
         .as_ref()
         .and_then(|d| d.get(DATA_KEY))
         .ok_or_else(|| format!("it has no {DATA_KEY}"))?;
-    let config: AgentConfig = from_yaml(text).map_err(|errors| {
-        errors
-            .iter()
-            .map(|e| {
-                if e.field.is_empty() {
-                    e.message.clone()
-                } else {
-                    format!("{}: {}", e.field, e.message)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
-    })?;
-    if label.as_deref() != Some(config.agent.as_str()) {
+    let file = AgentFile::read_for_driver(text).map_err(|errors| said(&errors))?;
+    if label.as_deref() != Some(file.agent.as_str()) {
         return Err(format!(
             "its label {AGENT_LABEL} is {:?} and its document is for {}",
             label.unwrap_or_default(),
-            config.agent
+            file.agent
         ));
     }
-    Ok(config)
+    Ok(file)
 }
 
 impl AgentSource for ConfigMaps {
@@ -222,57 +126,59 @@ impl AgentSource for ConfigMaps {
         for map in &maps {
             let name = map.metadata.name.clone().unwrap_or_default();
             match read(map) {
-                Ok(config) => loaded.agents.push(config),
+                Ok(file) => loaded.agents.push(Found {
+                    config_map: name,
+                    file,
+                }),
                 Err(reason) => loaded.refused.push(Refused {
                     config_map: name,
+                    agent: map
+                        .metadata
+                        .labels
+                        .as_ref()
+                        .and_then(|l| l.get(AGENT_LABEL))
+                        .cloned(),
                     reason,
                 }),
             }
         }
         loaded
             .agents
-            .sort_by(|a, b| a.agent.as_str().cmp(b.agent.as_str()));
+            .sort_by(|a, b| a.file.agent.as_str().cmp(b.file.agent.as_str()));
         Ok(loaded)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use serde_json::json;
+    use serde_json::{Value, json};
+    use tenir_record::Name;
 
     use super::*;
-    use crate::testing::{EGRESS, agent_yaml};
+    use crate::convert;
+    use crate::testing::{agent_file, config_map, text};
 
-    fn config_map(name: &str, label: Option<&str>, text: Option<&str>) -> ConfigMap {
-        let mut map = ConfigMap::default();
-        map.metadata.name = Some(name.into());
-        map.metadata.labels =
-            label.map(|l| BTreeMap::from([(AGENT_LABEL.to_owned(), l.to_owned())]));
-        map.data = text.map(|t| BTreeMap::from([(DATA_KEY.to_owned(), t.to_owned())]));
-        map
+    fn notes() -> String {
+        text(&agent_file("notes", &[("v1", &["/data"])], "v1", 200))
     }
 
     #[test]
     fn an_agent_is_read_from_its_config_map() {
-        let text = agent_yaml("notes", EGRESS);
-        let config = read(&config_map("notes", Some("notes"), Some(&text))).unwrap();
-        assert_eq!(config.agent.as_str(), "notes");
-        assert_eq!(config.settings.versions.len(), 1);
-        assert_eq!(config.egress.len(), 2);
+        let file = read(&config_map("notes", Some("notes"), Some(&notes()))).unwrap();
+        assert_eq!(file.agent.as_str(), "notes");
+        assert_eq!(file.settings.versions.len(), 1);
+        assert!(file.usable(&Name::new("v1").unwrap()).is_some());
+        assert_eq!(file.egress.len(), 2);
     }
 
     #[test]
     fn a_config_map_that_cannot_be_used_says_why() {
-        let text = agent_yaml("notes", "");
+        let text = notes();
         let why = |map: ConfigMap| read(&map).unwrap_err();
         assert!(why(config_map("notes", Some("notes"), None)).contains("no agent.yaml"));
         assert!(why(config_map("notes", Some("other"), Some(&text))).contains("label"));
         assert!(why(config_map("notes", None, Some(&text))).contains("label"));
         assert!(why(config_map("notes", Some("notes"), Some("agent: [\n"))).contains("YAML"));
-        let unknown = format!("{text}surprise: 1\n");
-        assert!(why(config_map("notes", Some("notes"), Some(&unknown))).contains("surprise"));
         // The record's own checks reach through: a version needs a digest.
         let tagged = text.replace(&format!("@sha256:{}", "1".repeat(64)), ":latest");
         assert!(
@@ -282,44 +188,52 @@ mod tests {
     }
 
     #[test]
+    fn a_field_this_release_does_not_know_is_ignored_outside_the_templates() {
+        // A driver one release behind the renderer still reads the file.
+        let mut value: Value = serde_json::from_str(&notes()).unwrap();
+        value["surprise"] = json!(1);
+        value["settings"]["laterSetting"] = json!("x");
+        let file = read(&config_map(
+            "notes",
+            Some("notes"),
+            Some(&value.to_string()),
+        ))
+        .unwrap();
+        assert!(file.versions.iter().all(|v| v.template.is_ok()));
+    }
+
+    #[test]
     fn an_agent_name_that_leaves_no_room_for_its_sessions_is_refused() {
-        for name in ["a--b", &"a".repeat(AGENT_NAME_MAX + 1)] {
-            let text = agent_yaml(name, "");
+        for name in ["a--b", &"a".repeat(tenir_record::agent::AGENT_NAME_MAX + 1)] {
+            let text = text(&agent_file(name, &[("v1", &[])], "v1", 10));
             let why = read(&config_map("m", Some(name), Some(&text))).unwrap_err();
             assert!(
-                why.contains("agent:") && why.contains("--"),
+                why.contains("agent:") && why.contains("--") && why.contains("40"),
                 "{name}: {why}"
             );
         }
     }
 
-    fn rules(text: &str) -> Result<AgentConfig, String> {
-        let text = agent_yaml("notes", text);
-        read(&config_map("notes", Some("notes"), Some(&text)))
+    /// The text of the notes agent whose `egress` is `rules`.
+    fn with_rules(rules: Value) -> String {
+        let mut value: Value = serde_json::from_str(&notes()).unwrap();
+        value["egress"] = rules;
+        value.to_string()
     }
 
     #[test]
     fn egress_rules_become_substrate_s() {
-        let config = rules(
-            r#"
-egress:
-  - https:
-      hostnames: [api.openai.com]
-      effects:
-        replaceHeaders:
-          - { header: Authorization, prefix: "Bearer ", credentialUri: "ate-secret://k8s.io/default/creds/key" }
-  - https:
-      hostnames: [agents.tenir-door.svc, agents.tenir-door.svc.cluster.local]
-      effects:
-        replaceHeaders:
-          - { header: Authorization, prefix: "Bearer ", actorJwt: { audiences: ["https://agents.tenir-door.svc"], expirationSeconds: 900 } }
-  - http: { hostnames: [plain.example], ports: { numbers: [8080] } }
-  - tlsPassthrough: { hostnames: [api.github.com], ports: { numbers: [443] } }
-  - tlsPassthrough: { hostnames: ["*.example.org"], ports: { all: {} } }
-"#,
-        )
-        .unwrap();
-        let rules = config.egress_rules();
+        let text = with_rules(json!([
+            { "https": { "hostnames": ["api.openai.com"], "effects": { "replaceHeaders": [
+                { "header": "Authorization", "prefix": "Bearer ", "credentialUri": "ate-secret://k8s.io/default/creds/key" } ] } } },
+            { "https": { "hostnames": ["agents.tenir-door.svc", "agents.tenir-door.svc.cluster.local"], "effects": { "replaceHeaders": [
+                { "header": "Authorization", "prefix": "Bearer ", "actorJwt": { "audiences": ["https://agents.tenir-door.svc"], "expirationSeconds": 900 } } ] } } },
+            { "http": { "hostnames": ["plain.example"], "ports": { "numbers": [8080] } } },
+            { "tlsPassthrough": { "hostnames": ["api.github.com"], "ports": { "numbers": [443] } } },
+            { "tlsPassthrough": { "hostnames": ["*.example.org"], "ports": { "all": {} } } },
+        ]));
+        let file = read(&config_map("notes", Some("notes"), Some(&text))).unwrap();
+        let rules = convert::egress_rules(&file.egress);
         assert_eq!(rules.len(), 5);
         let https = rules[0].https.as_ref().unwrap();
         assert_eq!(https.hostnames, ["api.openai.com"]);
@@ -374,56 +288,57 @@ egress:
                 .all
                 .is_some()
         );
-        // The rules round-trip through the document that carries them.
-        let text = serde_json::to_string(&config).unwrap();
-        assert_eq!(serde_json::from_str::<AgentConfig>(&text).unwrap(), config);
     }
 
     #[test]
     fn egress_rules_that_substrate_would_refuse_are_refused_here() {
-        let bad = |rules: &str, wanted: &str| {
-            let why = rules_err(rules);
+        let bad = |rules: Value, wanted: &str| {
+            let text = with_rules(rules.clone());
+            let why = read(&config_map("notes", Some("notes"), Some(&text))).unwrap_err();
             assert!(why.contains(wanted), "{rules}: {why}");
         };
         bad(
-            "egress:\n  - https: { hostnames: [] }\n",
+            json!([{ "https": { "hostnames": [] } }]),
             "egress[0].https.hostnames",
         );
         bad(
-            "egress:\n  - https: { hostnames: [a.test], ports: { all: {}, numbers: [1] } }\n",
+            json!([{ "https": { "hostnames": ["a.test"], "ports": { "all": {}, "numbers": [1] } } }]),
             "ports",
         );
         bad(
-            "egress:\n  - https: { hostnames: [a.test], ports: {} }\n",
+            json!([{ "https": { "hostnames": ["a.test"], "ports": {} } }]),
             "ports",
         );
         bad(
-            "egress:\n  - tlsPassthrough: { hostnames: [a.test], effects: { replaceHeaders: [] } }\n",
+            json!([{ "tlsPassthrough": { "hostnames": ["a.test"], "effects": { "replaceHeaders": [] } } }]),
             "no effects",
         );
         bad(
-            "egress:\n  - https: { hostnames: [a.test], effects: { replaceHeaders: [{ header: X }] } }\n",
+            json!([{ "https": { "hostnames": ["a.test"], "effects": { "replaceHeaders": [{ "header": "X" }] } } }]),
             "credentialUri or actorJwt",
         );
         bad(
-            "egress:\n  - https: { hostnames: [a.test], effects: { replaceHeaders: [{ header: X, credentialUri: u, actorJwt: { audiences: [a], expirationSeconds: 900 } }] } }\n",
+            json!([{ "https": { "hostnames": ["a.test"], "effects": { "replaceHeaders": [
+                { "header": "X", "credentialUri": "u", "actorJwt": { "audiences": ["a"], "expirationSeconds": 900 } }] } } }]),
             "credentialUri or actorJwt",
         );
         bad(
-            "egress:\n  - https: { hostnames: [a.test], effects: { replaceHeaders: [{ header: X, actorJwt: { audiences: [], expirationSeconds: 900 } }] } }\n",
+            json!([{ "https": { "hostnames": ["a.test"], "effects": { "replaceHeaders": [
+                { "header": "X", "actorJwt": { "audiences": [], "expirationSeconds": 900 } }] } } }]),
             "an audience",
         );
         bad(
-            "egress:\n  - https: { hostnames: [a.test], effects: { replaceHeaders: [{ header: X, actorJwt: { audiences: [a], expirationSeconds: 30 } }] } }\n",
+            json!([{ "https": { "hostnames": ["a.test"], "effects": { "replaceHeaders": [
+                { "header": "X", "actorJwt": { "audiences": ["a"], "expirationSeconds": 30 } }] } } }]),
             "300 to 3600",
         );
-        bad("egress:\n  - ftp: { hostnames: [a.test] }\n", "ftp");
-    }
-
-    /// The error of a document whose `egress` is `rules`.
-    fn rules_err(rules: &str) -> String {
-        let text = agent_yaml("notes", rules);
-        read(&config_map("notes", Some("notes"), Some(&text))).unwrap_err()
+        bad(json!([{ "ftp": { "hostnames": ["a.test"] } }]), "ftp");
+        // An effect this release does not know fails the whole file: it
+        // could give a session more reach than the record says.
+        bad(
+            json!([{ "https": { "hostnames": ["a.test"], "futureEffect": true } }]),
+            "futureEffect",
+        );
     }
 
     /// The agents' ConfigMaps, read through the cluster's API: an agent with
@@ -450,9 +365,9 @@ egress:
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "apiVersion": "v1", "kind": "ConfigMapList", "metadata": {},
                 "items": [
-                    item("zebra", "zebra", Some(agent_yaml("zebra", ""))),
+                    item("zebra", "zebra", Some(text(&agent_file("zebra", &[("v1", &[])], "v1", 10)))),
                     item("broken", "broken", None),
-                    item("notes", "notes", Some(agent_yaml("notes", ""))),
+                    item("notes", "notes", Some(notes())),
                 ],
             })))
             .mount(&server)
@@ -477,8 +392,12 @@ egress:
             .agents()
             .await
             .unwrap();
-        let names: Vec<_> = loaded.agents.iter().map(|a| a.agent.as_str()).collect();
-        assert_eq!(names, ["notes", "zebra"]);
+        let names: Vec<_> = loaded
+            .agents
+            .iter()
+            .map(|a| (a.config_map.as_str(), a.file.agent.as_str()))
+            .collect();
+        assert_eq!(names, [("notes", "notes"), ("zebra", "zebra")]);
         assert_eq!(loaded.refused.len(), 1);
         assert_eq!(loaded.refused[0].config_map, "broken");
         assert!(loaded.refused[0].reason.contains("no agent.yaml"));
