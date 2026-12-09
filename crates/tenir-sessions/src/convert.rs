@@ -273,19 +273,49 @@ pub fn same_files(a: &ate::ActorTemplate, b: &ate::ActorTemplate) -> bool {
 }
 
 /// Where a template that Substrate holds differs from the one the file
-/// holds, or None when it holds the same. What Substrate itself writes into
-/// a template it holds (its uid, version and times, and its status) is not
-/// content. Nor are the fields that the file's template has no place for:
-/// the driver never sets them, so only Substrate could have, as a default.
+/// holds, or None when it holds the same.
+///
+/// Only what `ateapi.proto` says the server writes is left out of the
+/// comparison:
+///
+/// - `metadata.uid`, `metadata.version`, `metadata.create_time`,
+///   `update_time` and `delete_time`: "server-assigned", "ignored during
+///   create operations" and "ignored on input" (`ResourceMetadata`), and
+///   "Server-assigned metadata (uid, version, timestamps) is ignored"
+///   (`CreateActorTemplateRequest`);
+/// - `status`: "as are the status fields" (`CreateActorTemplateRequest`);
+///   it holds only the golden snapshot's state, which "the template
+///   controller" sets (`GoldenSnapshotStatus`);
+/// - `golden_egress_policy`: it "May not be set when
+///   snapshot_config.golden_snapshot_config.mode is DISABLED"
+///   (`ActorTemplate`), and the mode is compared, so a template that the
+///   comparison takes has none.
+///
+/// Every other field is content. The four that the file's template has no
+/// place for, and so the driver never sets, must be unset or empty in the
+/// held template: `worker_selector` (it chooses the pools, and so the
+/// sandbox class, an actor runs on), each container's `security_context`
+/// (capabilities) and its own `resources`, and
+/// `snapshot_config.storage_location` (where the session's snapshots go).
+/// The proto does not say that Substrate fills any of them, so a held
+/// template that sets one was written by someone else, such as another
+/// global owner, and it differs.
+///
+/// What the real Substrate writes back into a template it holds has not been
+/// seen on a cluster yet. If the first run on one shows a field that
+/// Substrate fills by itself, it is added to the list above then, with that
+/// run's trace as the evidence.
 pub fn differs(want: &ate::ActorTemplate, held: &ate::ActorTemplate) -> Option<String> {
     let ate::ActorTemplate {
         metadata,
-        worker_selector: _,
+        worker_selector,
         containers,
         volumes,
         snapshot_config,
         resources,
+        // Forbidden by the proto while the mode, compared below, is DISABLED.
         golden_egress_policy: _,
+        // Written by the server.
         status: _,
     } = held;
     let names = |m: &Option<ate::ResourceMetadata>| {
@@ -296,18 +326,22 @@ pub fn differs(want: &ate::ActorTemplate, held: &ate::ActorTemplate) -> Option<S
     if names(metadata) != names(&want.metadata) {
         return Some("it has another atespace or name".into());
     }
-    let containers: Vec<ate::Container> = containers
-        .iter()
-        .map(|c| ate::Container {
-            security_context: None,
-            resources: None,
-            ..c.clone()
-        })
-        .collect();
+    if !unset(worker_selector) {
+        return Some("it sets a worker selector".into());
+    }
     if containers.len() != want.containers.len() {
         return Some("it has another number of containers".into());
     }
     for (have, wanted) in containers.iter().zip(&want.containers) {
+        if !unset(&have.security_context) {
+            return Some(format!(
+                "its container {} sets a security context",
+                have.name
+            ));
+        }
+        if !unset(&have.resources) {
+            return Some(format!("its container {} sets its own limits", have.name));
+        }
         if have.image != wanted.image {
             return Some(format!("it runs the image {}", have.image));
         }
@@ -317,7 +351,13 @@ pub fn differs(want: &ate::ActorTemplate, held: &ate::ActorTemplate) -> Option<S
         if have.wakeup_probe != wanted.wakeup_probe {
             return Some("it has another wakeup probe".into());
         }
-        if have != wanted {
+        // Both are unset or empty, which is the same.
+        let have = ate::Container {
+            security_context: None,
+            resources: None,
+            ..have.clone()
+        };
+        if have != *wanted {
             return Some(format!("its container {} differs", have.name));
         }
     }
@@ -327,14 +367,20 @@ pub fn differs(want: &ate::ActorTemplate, held: &ate::ActorTemplate) -> Option<S
     if *volumes != want.volumes {
         return Some("it has other volumes".into());
     }
-    let snapshot = snapshot_config.as_ref().map(|s| ate::SnapshotConfig {
-        storage_location: String::new(),
-        ..s.clone()
-    });
-    if snapshot != want.snapshot_config {
+    if let Some(s) = snapshot_config
+        && !s.storage_location.is_empty()
+    {
+        return Some(format!("it stores snapshots at {}", s.storage_location));
+    }
+    if *snapshot_config != want.snapshot_config {
         return Some("it has another snapshot configuration".into());
     }
     None
+}
+
+/// Whether a message is absent, or present with nothing set.
+fn unset<T: Default + PartialEq>(field: &Option<T>) -> bool {
+    field.as_ref().is_none_or(|v| *v == T::default())
 }
 
 #[cfg(test)]
@@ -476,13 +522,27 @@ mod tests {
     }
 
     #[test]
-    fn what_substrate_writes_into_a_template_is_not_a_difference() {
+    fn what_the_proto_says_the_server_writes_is_not_a_difference() {
         let want = template(&fixture("release-helper").templates[0].template).unwrap();
         let mut held = want.clone();
         let m = held.metadata.as_mut().unwrap();
         m.uid = "u-1".into();
         m.version = 3;
-        held.snapshot_config.as_mut().unwrap().storage_location = "gs://x".into();
+        m.create_time = Some(prost_types::Timestamp {
+            seconds: 1,
+            nanos: 0,
+        });
+        m.update_time = m.create_time;
+        held.status = Some(ate::ActorTemplateStatus {
+            golden_snapshot_status: Some(ate::GoldenSnapshotStatus {
+                error_message: "x".into(),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(differs(&want, &held), None);
+        // An empty message is as good as none.
+        held.worker_selector = Some(ate::Selector::default());
+        held.containers[0].security_context = Some(ate::SecurityContext::default());
         assert_eq!(differs(&want, &held), None);
 
         let other = |change: fn(&mut ate::ActorTemplate), what: &str| {
@@ -513,6 +573,41 @@ mod tests {
         other(
             |t| t.metadata.as_mut().unwrap().atespace = "support".into(),
             "atespace",
+        );
+        // What the file's template has no place for, set by someone else.
+        other(
+            |t| {
+                t.worker_selector = Some(ate::Selector {
+                    match_labels: [("class".to_owned(), "gvisor".to_owned())].into(),
+                });
+            },
+            "worker selector",
+        );
+        other(
+            |t| {
+                t.containers[0].security_context = Some(ate::SecurityContext {
+                    capabilities: Some(ate::Capabilities {
+                        add: vec!["SETUID".into()],
+                        drop: vec![],
+                    }),
+                });
+            },
+            "security context",
+        );
+        other(
+            |t| {
+                t.containers[0].resources = Some(ate::ResourceRequirements {
+                    limits: Some(ate::Resources {
+                        cpu_millicores: 1,
+                        memory_bytes: 0,
+                    }),
+                });
+            },
+            "its own limits",
+        );
+        other(
+            |t| t.snapshot_config.as_mut().unwrap().storage_location = "gs://x".into(),
+            "gs://x",
         );
     }
 

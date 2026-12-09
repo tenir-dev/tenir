@@ -904,6 +904,82 @@ async fn a_template_under_the_file_s_name_with_other_content_is_not_replaced() {
     assert_eq!(open_calls(&r.fake), Vec::<String>::new());
 }
 
+/// Substrate holds, under v1's name, the file's own template with `change`
+/// made to it, and `what` is the part the verdict must name.
+async fn impostor_of_v1(change: impl FnOnce(&mut ate::ActorTemplate), what: &str) {
+    let r = rig().await;
+    let agent = notes();
+    let mut impostor = convert::template(&agent.usable(&v("v1")).unwrap().template).unwrap();
+    change(&mut impostor);
+    r.control.create_template(&impostor).await.unwrap();
+    r.fake.forget_calls();
+    let done = r.driver.ensure_templates(&agent).await.unwrap();
+    assert!(
+        matches!(&done[0].made, Err(Unusable::Differs { what: w }) if w.contains(what)),
+        "{what}: {:?}",
+        done[0].made
+    );
+    assert_eq!(done[1].made, Ok(Made::Created), "v2 is served");
+    assert_eq!(r.fake.count("UpdateActorTemplate"), 0);
+}
+
+#[tokio::test]
+async fn a_held_template_that_selects_worker_pools_differs() {
+    impostor_of_v1(
+        |t| {
+            t.worker_selector = Some(ate::Selector {
+                match_labels: [("sandbox".to_owned(), "none".to_owned())].into(),
+            });
+        },
+        "worker selector",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_held_template_whose_container_adds_capabilities_differs() {
+    impostor_of_v1(
+        |t| {
+            t.containers[0].security_context = Some(ate::SecurityContext {
+                capabilities: Some(ate::Capabilities {
+                    add: vec!["SETUID".into(), "DAC_OVERRIDE".into()],
+                    drop: vec![],
+                }),
+            });
+        },
+        "security context",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_held_template_whose_container_sets_its_own_limits_differs() {
+    impostor_of_v1(
+        |t| {
+            t.containers[0].resources = Some(ate::ResourceRequirements {
+                limits: Some(ate::Resources {
+                    cpu_millicores: 100,
+                    memory_bytes: 1 << 20,
+                }),
+            });
+        },
+        "its own limits",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_held_template_that_stores_snapshots_elsewhere_differs() {
+    impostor_of_v1(
+        |t| {
+            t.snapshot_config.as_mut().unwrap().storage_location =
+                "s3://elsewhere/snapshots".into();
+        },
+        "s3://elsewhere/snapshots",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_template_for_another_atespace_is_not_created() {
     let r = rig().await;

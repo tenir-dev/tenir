@@ -25,6 +25,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
+prost-types.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tenir-substrate = { workspace = true, features = ["fake"] }
