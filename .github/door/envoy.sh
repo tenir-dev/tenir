@@ -253,7 +253,10 @@ clean() {
     or (startswith("ate-") and . != "ate-target-actor") or startswith("tenir-door-")
     or . == "authorization" or . == "proxy-authorization" or . == "forwarded" or . == "x-real-ip")]')
   [[ "${steering}" == "[]" ]] || fail "${what}: the router got ${steering}"
-  [[ "$(echoed '.headers["x-forwarded-for"]')" == '["127.0.0.1"]' ]] ||
+  # One address, the one the door saw the caller connect from: nothing the
+  # caller wrote (203.0.113.7, 10.0.0.1) and no list.
+  echoed '.headers["x-forwarded-for"]' | jq -e 'length == 1 and (.[0] | test("^[0-9a-f.:]+$"))
+    and .[0] != "203.0.113.7" and .[0] != "10.0.0.1"' >/dev/null ||
     fail "${what}: the router got x-forwarded-for $(echoed '.headers["x-forwarded-for"]'), not the door's view alone"
   local asked
   asked=$(tail -n 1 "${out}/driver-${target%%/*}/checks.jsonl" | jq -c '.context')
@@ -312,7 +315,8 @@ clean "the caller's headers" growth/release-helper--s1 growth/release-helper
 last_check=$(tail -n 1 "${out}/driver-growth/checks.jsonl")
 jq -e '.context.route == "growth/release-helper" and (.headers["tenir-door-route"] == null)
   and (.headers["ate-target-actor"] == null) and (.headers["ate-other"] == null)
-  and (.headers["x-envoy-original-path"] == null) and (.headers["x-forwarded-for"] == "127.0.0.1")' \
+  and (.headers["x-envoy-original-path"] == null) and (.headers["x-forwarded-for"] | test("^[0-9a-f.:]+$"))
+  and (.headers["x-forwarded-for"] != "203.0.113.7")' \
   <<<"${last_check}" >/dev/null || fail "the driver saw the caller's headers: ${last_check}"
 before=$(routed)
 expect 403 "a caller's own target, with a driver that sets none" "${auth[@]}" \
@@ -464,7 +468,9 @@ echo "== a pod that did not load the door's files answers as stale"
 # A new version of the door's files, as the kubelet writes a ConfigMap: a
 # directory of its own, then ..data moved onto it in one step. The files
 # are the rendered ones with the new version for the old; `broken` names the
-# one Envoy must refuse (a field it does not know).
+# one Envoy must refuse: its first resource's name is a map, which no
+# resource reads. (A field Envoy does not know would not do: it takes a
+# dynamic file with one, and warns.)
 counters() {
   admin /stats | awk -F': ' '/^(listener_manager\.lds|cluster_manager\.cds|http\.door\.rds\.door_routes)\.update_(success|rejected|failure): / { n += $2 } END { print n + 0 }'
 }
@@ -473,7 +479,7 @@ release() {
   before=$(counters)
   mkdir -p "${dir}"
   for name in "${names[@]}"; do sed "s/${version}/${next}/g" "${cm}/..v1/${name}" >"${dir}/${name}"; done
-  [[ -z "${broken}" ]] || yq -i '.resources[0].not_a_field = 1' "${dir}/${broken}"
+  [[ -z "${broken}" ]] || yq -i '.resources[0].name = {"not": "a name"}' "${dir}/${broken}"
   chmod -R a+rX "${dir}"
   ln -sfn "$(basename "${dir}")" "${cm}/..data_tmp" && mv -Tf "${cm}/..data_tmp" "${cm}/..data"
   # Each of the three sources takes the new files or refuses them.

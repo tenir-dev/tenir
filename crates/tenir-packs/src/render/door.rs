@@ -244,8 +244,8 @@ pub const READY_PATH: &str = "/ready";
 ///   of the three files a request depends on, [`Config::routes_version`].
 ///   Each file carries its own mark of the version, so Envoy answers 200
 ///   only when it loaded all three:
-///   - the listeners: the status listener writes the version into
-///     [`STATUS_HEADER`] on each of its requests;
+///   - the listeners: the status listener writes the version into its
+///     header `tenir-door-status` on each of its requests;
 ///   - the routes: the route for `/routes/<version>` takes a request only
 ///     when that header holds the same version;
 ///   - the clusters: that route goes to the cluster `routes-<version>`,
