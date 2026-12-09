@@ -79,14 +79,6 @@ pub struct Keeper {
         default_value = "http://ax-server.ax-system.svc:8080"
     )]
     pub ax_endpoint: String,
-    /// The Secret in Tenir's namespace, of type kubernetes.io/dockerconfigjson,
-    /// that the wrap Job pushes to the charter's registry with. Ops create it.
-    #[arg(
-        long,
-        env = "TENIR_REGISTRY_SECRET",
-        default_value = "tenir-registry-push"
-    )]
-    pub registry_secret: String,
     /// Where pods reach a registry elsewhere than at its name, such as
     /// localhost:5001=http://kind-registry:5000.
     #[arg(long, env = "TENIR_REGISTRY_ENDPOINTS", value_delimiter = ',')]
@@ -121,22 +113,30 @@ pub struct Keeper {
     /// credentials, where they have an entry for that repository's registry.
     #[arg(long, env = "TENIR_RELEASES_AUTH")]
     pub releases_auth: Option<PathBuf>,
-    /// A Docker configuration file with the pull credentials of the
+    /// A Docker configuration file with the read credentials of the
     /// charter's registry, read as a file alone: the keeper reads the
     /// placements' wraps, the declared images and, when its own image comes
-    /// from that registry, the releases' tags with it. The `tenir`
-    /// pack mounts it from the Secret tenir-registry-read, which `tenir
-    /// onboard` writes from the person's read credentials. Without it, or
-    /// while the Secret is missing where `--registry-read` does not require
-    /// it, the releases' credential, or none. It is looked for on each read,
-    /// so a Secret that comes or changes later counts too.
+    /// from that registry, the releases' tags with it. The `tenir` pack
+    /// mounts it from the Secret of `--registry-read-secret`, which the user
+    /// makes. Without it, or while the Secret is missing where
+    /// `--registry-read` does not require it, the releases' credential, or
+    /// none. It is looked for on each read, so a Secret that comes or
+    /// changes later counts too.
     #[arg(long, env = "TENIR_REGISTRY_AUTH")]
     pub registry_auth: Option<PathBuf>,
-    /// `required` when the install names the Secret of `--registry-auth`: the
-    /// keeper then waits three minutes for its file, and reads nothing from a
-    /// registry while it is missing.
+    /// `required` when the charter or the install names the Secret of
+    /// `--registry-auth`: the keeper then waits three minutes for its file,
+    /// and reads nothing from a registry while it is missing.
     #[arg(long, env = "TENIR_REGISTRY_READ", value_enum)]
     pub registry_read: Option<RegistryRead>,
+    /// The Secret in Tenir's namespace that holds `--registry-auth`: the
+    /// charter's `registry.readSecret`, or else its `registry.pushSecret`.
+    #[arg(
+        long,
+        env = "TENIR_REGISTRY_READ_SECRET",
+        default_value = "tenir-registry-read"
+    )]
+    pub registry_read_secret: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -327,7 +327,6 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         });
         let mut trial = TrialSettings::new(inputs.keeper_image.clone(), args.ax_endpoint.clone());
         trial.namespace = lease.namespace.clone();
-        trial.registry_secret = args.registry_secret.clone();
         trial.endpoints = args.registry_endpoint.clone();
         trial.job_endpoints = args.registry_endpoint.clone();
         trial.registry_read = registry_read(args);
@@ -375,6 +374,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         )));
         keeper.sign_in = required(args).map(|file| tenir_keeper::sign_in::SignIn {
             file: file.clone(),
+            secret: args.registry_read_secret.clone(),
             until: std::time::Instant::now() + REGISTRY_READ_WAIT,
         });
         keeper.app.namespace = args.argocd_namespace.clone();
@@ -604,6 +604,8 @@ mod tests {
 
     #[tokio::test]
     async fn releases_in_the_private_registry_are_read_with_its_pull_credentials() {
+        // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::TempDir::new().unwrap();
         let server = registry().await;
@@ -663,6 +665,8 @@ mod tests {
     #[tokio::test]
     async fn a_required_file_that_is_missing_is_never_an_anonymous_read() {
         use clap::Parser as _;
+        // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("late.json").display().to_string();
@@ -829,6 +833,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_placement_s_wrap_is_judged_with_the_registry_s_secret() {
+        // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::TempDir::new().unwrap();
         let server = registry().await;

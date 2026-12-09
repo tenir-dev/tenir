@@ -1291,6 +1291,54 @@ fn tenir_itself_keeps_the_keeper_s_registry_endpoints() {
     );
 }
 
+/// A charter that names its Secrets under `registry` has the keeper read
+/// with them already, so Tenir's component carries no `registryRead`; and
+/// pack images are copied only into a mirror the charter names.
+#[test]
+fn a_charter_that_names_its_registry_secrets_needs_no_registry_read_and_copies_only_to_a_mirror() {
+    let packs = Index::builtin().unwrap();
+    let mut keeping = inputs(true);
+    keeping.also = vec!["tenir".into()];
+    keeping.registry_read = true;
+    let named = |block: &str| {
+        let mut record = with_platform(record(), Vec::new());
+        let charter = record.charters.get_mut(&lab()).unwrap();
+        charter.must_reuse.registry = None;
+        charter.registry = Some(serde_saphyr::from_str(block).unwrap());
+        plan(&record, &lab(), &packs, &keeping)
+    };
+    let tenir = |plan: &tenir_keeper::plan::Plan| {
+        plan.components
+            .iter()
+            .find(|c| c.component.name.as_str() == "tenir")
+            .expect("Tenir in the plan")
+            .component
+            .parameters
+            .clone()
+    };
+
+    let wraps_only = named("{ wraps: ghcr.io/acme/agents, pushSecret: acme-registry-push }");
+    assert!(!tenir(&wraps_only).contains_key("registryRead"));
+    assert!(
+        wraps_only.copies.is_empty(),
+        "nothing to copy without a mirror: {:#?}",
+        wraps_only.copies
+    );
+
+    let mirrored = named(
+        "{ wraps: ghcr.io/acme/agents, mirror: registry.acme.internal/mirror, pushSecret: acme-registry-push }",
+    );
+    assert!(!mirrored.copies.is_empty());
+    assert!(
+        mirrored
+            .copies
+            .iter()
+            .all(|c| c.to.starts_with("registry.acme.internal/mirror/")),
+        "{:#?}",
+        mirrored.copies
+    );
+}
+
 #[test]
 fn the_charter_s_snapshot_storage_fills_agent_substrate_s_parameters() {
     let packs = Index::builtin().unwrap();

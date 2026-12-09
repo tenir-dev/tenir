@@ -91,12 +91,17 @@ pub struct Choices {
     /// `kubectl` would use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubeconfig: Option<PathBuf>,
-    /// The registry the cluster pulls from and onboarding pushes to, as the
-    /// record's charter names it.
+    /// The registry Tenir pushes wrapped images to, as the record's charter
+    /// names it in `registry.wraps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
-    /// The files of the registry's credentials, by their paths, and
-    /// whether Tenir writes a pull secret.
+    /// The mirror and the Secrets that go with the registry, as the
+    /// charter's `registry` names them.
+    #[serde(default, skip_serializing_if = "RegistryNames::is_empty")]
+    pub registry_names: RegistryNames,
+    /// The credentials' files that a state of 0.8.0 or 0.8.1 kept, by their
+    /// paths. This release reads none of them: they fill in the commands
+    /// that make the registry's Secrets, and nothing else.
     #[serde(default, skip_serializing_if = "super::credentials::Files::is_empty")]
     pub registry_auth: super::credentials::Files,
     /// Agent Substrate's storage settings for snapshots, for the record's
@@ -121,6 +126,44 @@ pub struct Choices {
     /// `images` used it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_repository: Option<String>,
+}
+
+/// What goes with the registry Tenir pushes wrapped images to: a mirror
+/// that pack images are pulled from, and the Secrets that the person made in
+/// Tenir's namespace, each by its name. Tenir reads none of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryNames {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
+    /// The Secret the wrap Jobs push with. Without it,
+    /// `tenir-registry-push`. Kept as `push`, `read` and `pull`: names that
+    /// say "secret" beside a value read as a credential to the secret
+    /// filter, which then refuses to write the state.
+    #[serde(default, rename = "push", skip_serializing_if = "Option::is_none")]
+    pub push_secret: Option<String>,
+    #[serde(default, rename = "read", skip_serializing_if = "Option::is_none")]
+    pub read_secret: Option<String>,
+    #[serde(default, rename = "pull", skip_serializing_if = "Option::is_none")]
+    pub pull_secret: Option<String>,
+}
+
+impl RegistryNames {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The charter's `registry`, with `wraps`.
+    pub fn registry(&self, wraps: &str) -> anyhow::Result<tenir_record::charter::Registry> {
+        crate::cmd::registry_secrets::registry(
+            Some(wraps),
+            self.mirror.as_deref(),
+            self.push_secret.as_deref(),
+            self.read_secret.as_deref(),
+            self.pull_secret.as_deref(),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("no registry is named"))
+    }
 }
 
 /// The bucket for snapshots as a state of 0.8.0 or 0.8.1 kept it, with its keys'

@@ -16,6 +16,7 @@ expression: waves(&building)
 100 platform/lab/system/tenir-workers/trial-access.yaml
 100 platform/lab/system/tenir-workers/workerpool.yaml
 100 platform/lab/system/tenir/engine.yaml
+100 platform/lab/system/tenir/keeper-ingress.yaml
 100 platform/lab/system/tenir/keeper.yaml
 100 platform/lab/system/tenir/namespace.yaml
 100 platform/lab/system/tenir/rbac.yaml

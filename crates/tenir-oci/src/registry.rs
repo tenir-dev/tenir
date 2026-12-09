@@ -134,7 +134,7 @@ pub enum Access {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
-    #[error("{0:?} is not a registry path such as ghcr.io/acme/agents")]
+    #[error("{0:?} is not a registry path such as registry.example.com/acme/agents")]
     Repository(String),
     #[error("{reference:?} is not an image reference: {reason}")]
     Reference { reference: String, reason: String },
@@ -226,6 +226,8 @@ fn client_within(
     read_timeout: Option<std::time::Duration>,
 ) -> Client {
     // oci-client is built without a crypto provider of its own: it uses the process default, ring.
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::new(ClientConfig {
         protocol: if plain_http {

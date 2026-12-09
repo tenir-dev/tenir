@@ -5,7 +5,8 @@
 # install line installs it. The check writes the case's settings in above
 # this text: `standin`, the case's folder, `version`, `base`, the record's
 # first commit, and `behaviour`, what `tenir onboard` does in the case. It
-# answers --version, `onboard --help`, `onboard` as the test types it,
+# answers --version, `onboard --help`, `copy-images --to`, `onboard` as the
+# test types it,
 # `onboard --until gate` as the seed's, and `onboard down --yes`, and notes
 # each of the last three, with what it was given, in tenir.log.
 set -uo pipefail
@@ -124,6 +125,15 @@ case "$*" in
     exit 2
   fi
   echo "Onboards you: from an empty machine to a task that Tenir keeps"
+  ;;
+"copy-images --to "*)
+  # The person's copy of the release into the registry, before onboarding.
+  note "$@"
+  [ "${behaviour}" != copyfails ] || {
+    echo "1 of 9 images could not be copied" >&2
+    exit 1
+  }
+  echo "9 images: 9 copied, 0 there already"
   ;;
 "onboard --yes --approve build,placement --kubeconfig "*)
   note "$@"

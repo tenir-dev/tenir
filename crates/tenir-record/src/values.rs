@@ -538,7 +538,7 @@ string_schema!(
 );
 
 /// Where an S3-compatible object store answers, such as
-/// `https://fsn1.your-objectstorage.com` or, for a store in the cluster,
+/// `https://objects.example.com` or, for a store in the cluster,
 /// `http://minio.storage.svc:9000`: `https://` or `http://`, a host and an
 /// optional port, with no path, query or user.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -643,7 +643,7 @@ string_schema!(
     "An S3 bucket's name."
 );
 
-/// An object store's region, such as `us-east-1`, `fsn1` or `auto`: lower-case
+/// An object store's region, such as `us-east-1` or `auto`: lower-case
 /// letters, digits and hyphens.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StorageRegion {
@@ -844,7 +844,7 @@ string_schema!(
 );
 
 /// Where images are pushed: a registry host with an optional port and an
-/// optional path, such as `ghcr.io/acme/agents` or `localhost:5001`.
+/// optional path, such as `registry.example.com/acme/agents` or `localhost:5001`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RegistryPath {
     text: String,
@@ -852,7 +852,8 @@ pub struct RegistryPath {
 
 impl RegistryPath {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let not = || format!("{text:?} is not a registry path such as ghcr.io/acme/agents");
+        let not =
+            || format!("{text:?} is not a registry path such as registry.example.com/acme/agents");
         let mut parts = text.split('/');
         let host = parts.next().ok_or_else(not)?;
         let (name, port) = host.split_once(':').unwrap_or((host, ""));
@@ -886,7 +887,7 @@ string_deserialize!(RegistryPath);
 string_schema!(
     RegistryPath,
     "^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)*$",
-    "A registry path such as ghcr.io/acme/agents."
+    "A registry path such as registry.example.com/acme/agents."
 );
 
 /// A container image reference: `[registry/]repository[:tag][@sha256:<hex>]`.

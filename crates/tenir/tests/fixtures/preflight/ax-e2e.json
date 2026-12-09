@@ -528,18 +528,24 @@
     ]
   },
   "registry": {
-    "repository": "localhost:5001/tenir",
-    "image": "localhost:5001/tenir/tenir-probe:probe",
-    "credentials": {
-      "found": "none"
+    "wraps": "localhost:5001/tenir",
+    "probe": {
+      "repository": "localhost:5001/tenir",
+      "image": "localhost:5001/tenir/tenir-probe:probe",
+      "credentials": {
+        "found": "none"
+      },
+      "anonymousPull": {
+        "outcome": "allowed",
+        "digest": "sha256:841b00e25b0835ce3c8f4e4022395e10452d5262b9b5222e1740fc4f67e58809"
+      }
     },
-    "anonymousPull": {
-      "outcome": "allowed",
-      "digest": "sha256:841b00e25b0835ce3c8f4e4022395e10452d5262b9b5222e1740fc4f67e58809"
-    },
-    "push": {
-      "outcome": "allowed",
-      "digest": "sha256:841b00e25b0835ce3c8f4e4022395e10452d5262b9b5222e1740fc4f67e58809"
-    }
+    "secrets": [
+      {
+        "name": "tenir-registry-push",
+        "namespace": "tenir-system",
+        "found": true
+      }
+    ]
   }
 }

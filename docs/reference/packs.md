@@ -234,9 +234,9 @@ A pack's `room` is what its own pods request. Preflight does not judge each one 
 | `argo-cd` | none | none |
 | The worker pool | a worker's size times the workers | |
 
-The worker pool's size comes from the charter, the same way as the planner sizes it ([`worker-pool`'s parameters](#how-parameters-get-their-values)), but before any task is accepted: one worker for AX's canary, one for each run that a team's allocation allows at once, and one for each of the draft's. Each worker fits a run of the draft allocation, as big as Tenir drafts a task, plus 250m and 256Mi for its sandbox; without a draft, a team's allocation split evenly over its runs. `tenir onboard`'s charter, one team of one run at once and a draft of 500m and 512Mi, makes three workers of 750m and 768Mi, so the platform needs 4950m and about 5.0 GiB. A task whose allocation asks for bigger runs makes every worker bigger.
+The worker pool's size comes from the charter, the same way as the planner sizes it ([`worker-pool`'s parameters](#how-parameters-get-their-values)), but before any task is accepted: one worker for AX's canary, one for each run that a team's allocation allows at once, and one for each of the draft's. A team's run is counted as Tenir drafts a task from a trial under the draft allocation: no more CPU than the draft's, and the trial's peak memory with half again as headroom, rounded up to 64Mi, so up to 1.5 times the draft's memory. Neither is more than the team's allocation split evenly over its runs, which is the whole run without a draft. Each worker fits the largest run, plus 250m and 256Mi for its sandbox, and is never smaller than 500m and 512Mi, the canary's worker. `tenir onboard`'s charter, one team of one run at once with 1 CPU and 1Gi, and a draft of 500m and 512Mi, makes three workers of 750m and 1Gi: a trial that peaks at 512Mi is drafted 768Mi, which the team's 1Gi allows. So the platform needs 4950m and about 5.7 GiB. A task whose allocation asks for bigger runs makes every worker bigger.
 
-`tenir onboard` counts its charter's pool, and `tenir preflight --charter` counts the pool of the charter it is given. Without a charter, preflight counts the pool at its least, one worker of 500m and 512Mi for AX's canary, 3200m and about 3.2 GiB in all, and says that the charter's allocations add more. Preflight judges a cluster before the platform is there: on one where it is, its pods' requests are counted among those already on the nodes as well.
+`tenir onboard` counts its charter's pool, and `tenir preflight --charter` counts the pool of the charter it is given. Without a charter, preflight counts the pool at its least, one worker of 500m and 512Mi for AX's canary, 3200m and about 3.2 GiB in all, and says that the charter's allocations add more. The parts of the platform that preflight lists under `platform`, Agent Substrate and AX when it finds them running, are left out of the sum, since their pods' requests are among those on the nodes already, and the reason names them. Preflight does not look for Tenir's own pods or the worker pool: on a cluster where they run, their requests are counted twice.
 
 `REBUILD.md` gives the same sum as one line, with the worker pool that `platform.yaml` sizes and without Tenir's own pack, which a rebuild leaves out.
 
@@ -520,11 +520,12 @@ A template sees these values:
 | `component.name` | The component's name in `platform.yaml`, such as `tenir-workers` for the worker pool. |
 | `component.pack` | The pack's name. |
 | `component.version` | The version the pack pins, such as `v1.0.1`. A release renders no other, and keeps the files of a component that is still at another. |
-| `images.<name>` | Each of the pack's images, as the cluster pulls it: the pinned reference, or its copy in the charter's registry. |
+| `images.<name>` | Each of the pack's images, as the cluster pulls it: the pinned reference, or its copy in the charter's mirror. |
 | `params.<name>` | Each parameter's value. |
 | `installed` | The packs of the platform's components whose install is done, by pack name. A component that an upgrade or a removal moves stays in it until it leaves the platform. Only the `tenir` pack uses it, so that the keeper mounts the certificate that Agent Substrate issues once `"agent-substrate" in installed`. A pack's checks see it empty. |
 | `building` | True while the cluster is empty or its first build is under way: `platform.yaml` holds nothing but Argo CD and Tenir as `tenir install` applied them, or has `build`. Only the `argo-cd` pack uses it, to give `tenir-system` `retry: { limit: 0 }` then, so that a wave that fails stops the build's sync instead of being retried past. A pack's checks see it false. |
 | `webhooks` | The names of the Secrets that hold the crews' webhook addresses, as the charter's `notify` names them. Only the `tenir` pack uses it, to let the keeper read those Secrets and no other. |
+| `registry` | The registry's Secrets, as the charter's `registry` names them: `pushSecret`, `readSecret` (the charter's `readSecret`, or else its `pushSecret`), `pullSecret` (empty when the charter names none), and `named`, true when the charter names them. Without `registry`, the Secrets of the older `mustReuse.registry`: `tenir-registry-push`, `tenir-registry-read`, and no pull secret. Only the `tenir` pack uses it: the keeper mounts the read Secret, and Tenir's service accounts name the pull secret. |
 
 The worker pool's template:
 
@@ -609,7 +610,7 @@ spec:
 
 Files under `upstream/` are not templates. The renderer takes them as they are, and changes two things:
 
-- every `image:` that names one of the pack's images by its tag alone, as upstream manifests do, is pointed at the pinned reference, or at its copy in the charter's registry;
+- every `image:` that names one of the pack's images by its tag alone, as upstream manifests do, is pointed at the pinned reference, or at its copy in the charter's mirror;
 - when the step has a `namespace`, objects that name no namespace and are not of a cluster-wide kind get it.
 
 Anything else the pack changes in them, it names in [`patches`](#patches).
@@ -670,7 +671,7 @@ Every parameter of the shipped packs, with what fills it:
 | --- | --- | --- | --- | --- | --- |
 | `agent-substrate` | `namespace` | | `ate-system` | `platform-upgrade`, `restore` | |
 | | `snapshotSettings` (`storage-settings`), `snapshotPlugin` (`environment`), `snapshotSecret` (`name`) | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the charter's `snapshotStorage`, unchanged: Agent Substrate's storage settings, which go into the installer's settings under their own names; the object-store plugin's environment, which goes into the ConfigMap `ate-snapshot-store`; and the Secret in `ate-system` that both sidecars read. Every cluster, kind's too, needs a store: the installer has none of its own |
-| | `snapshotEndpoint`, `snapshotBucket`, `snapshotRegion` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the bucket that a charter of Tenir 0.8.0 or 0.8.1 or 0.8.1 names, with the region `us-east-1` when it names none, rendered as they render it, with the Secret `ate-snapshot-store-keys` |
+| | `snapshotEndpoint`, `snapshotBucket`, `snapshotRegion` | `charter.snapshotStorage` | empty | `platform-upgrade`, `restore` | the bucket that a charter of Tenir 0.8.0 or 0.8.1 names, with the region `us-east-1` when it names none, rendered as they render it, with the Secret `ate-snapshot-store-keys` |
 | | `imageCredentialProviderConfig`, `imageCredentialProviderBinDir` | | empty | `platform-upgrade`, `revert` | the charter's `imageCredentialProvider`. Without it, an upgrade keeps what ops set in `platform.yaml`. They are two paths on the nodes: the image credential provider's config file and the folder of its plugins. Needed when the registry asks the nodes to sign in. Set both or neither. On GKE, for example, they are `/etc/srv/kubernetes/cri_auth_config.yaml` and `/home/kubernetes/bin` |
 | | `databaseVolumeSize`, `databaseStorageClass` | `charter.databaseVolume` | `500Gi`, empty | `platform-upgrade`, `revert` | the charter's `databaseVolume`, on a new install: the size of the volume that Agent Substrate's PostgreSQL claims, and the StorageClass it is made from, the cluster's default when empty. A cloud's disk quota must allow the size. The installer makes the volume once, so an upgrade keeps the values the platform was installed with, whatever the charter says by then. Kubernetes refuses a change to a StatefulSet's volume claim: a new value in `platform.yaml` on an installed platform fails the install's Job, and the change is undone |
 | | `routerIdentities` | `platform.routerIdentities` | | `reach`, `revert` | AX's server and the keeper, as SPIFFE IDs, and the door's, `spiffe://cluster.local/ns/tenir-door/sa/door`, once the record has an accepted agent |
@@ -700,7 +701,7 @@ Every parameter of the shipped packs, with what fills it:
 | | `engineModelCidrs` | | empty | `reach`, `revert` | |
 | | `engineModelPorts` | | `443` | `reach`, `revert` | |
 | | `registryEndpoints` | `keeper.registryEndpoints` | empty | `reach`, `revert` | where the keeper and its Jobs reach a registry elsewhere than at its name, from `tenir keeper --registry-endpoint` |
-| | `registryRead` | `keeper.registryRead` | empty | `reach`, `revert` | `required` when the keeper reads the registry with the Secret `tenir-registry-read` and never without it, from `tenir keeper --registry-read` |
+| | `registryRead` | `keeper.registryRead` | empty | `reach`, `revert` | for a charter with the older `mustReuse.registry`: `required` when the keeper reads the registry with the Secret `tenir-registry-read` and never without it, from `tenir keeper --registry-read`. A charter that names its Secrets under `registry` needs none: the keeper reads with them, and never without them |
 | | `gitopsEngine` | | `argo-cd` | `platform-swap`, `revert` | |
 
 The planner fills values by parameter name, in code; `from` only tells a reader where each value is meant to come from. On a platform of tasks alone it does not change the values of a component that is already installed at the release's version: the worker pool keeps the size it was installed with until the component is next installed or upgraded.
@@ -722,27 +723,27 @@ Every image a pack names is pinned by digest. Some are upstream's own published 
 
 Each workflow publishes the images under `ghcr.io/tenir-dev/tenir-packs`, then pushes a branch that writes the commit or tag and the new digests into the pack's `pack.yaml`, and opens a pull request where the repository allows it. The AX workflow also copies upstream's manifests, licence and protos from the same commit into the pack. The `pack-export` workflow saves the images that packs pin as OCI layouts in a workflow artifact, for a machine that cannot read the registry.
 
-### Pulling from the charter's registry
+### Pulling from the charter's mirror
 
-When the charter names a registry in `mustReuse.registry`, every pack image is pulled from there instead, under the same digest. A cluster then pulls only from the registry its owners chose, and its nodes need no credentials for Tenir's registry.
+By default, a cluster pulls each pack image from where the release pins it, under `ghcr.io/tenir-dev/tenir-packs` or upstream's own registry. When the charter names a mirror in `registry.mirror`, every pack image is pulled from there instead, under the same digest. A cluster then pulls only from the registry its owners chose, and its nodes need no credentials for Tenir's registry.
 
-The copy keeps the image's last path segment, tag and digest, under the registry's path. With `mustReuse: { registry: ghcr.io/acme/agents }`:
+The copy keeps the image's last path segment, tag and digest, under the mirror's path. With `registry: { wraps: ghcr.io/acme/agents, mirror: ghcr.io/acme/mirror, pushSecret: acme-registry-push }`:
 
 ```text
 ghcr.io/tenir-dev/tenir-packs/ax-server:28c414720e32@sha256:72c1442f497ddf1d1f6ebccc44996706337d5555ee402d46a99b8be3fee25c53
   is pulled as
-ghcr.io/acme/agents/ax-server:28c414720e32@sha256:72c1442f497ddf1d1f6ebccc44996706337d5555ee402d46a99b8be3fee25c53
+ghcr.io/acme/mirror/ax-server:28c414720e32@sha256:72c1442f497ddf1d1f6ebccc44996706337d5555ee402d46a99b8be3fee25c53
 ```
 
-This applies to `{{ images.<name> }}` in templates and to the images the renderer pins in upstream files.
+This applies to `{{ images.<name> }}` in templates, to the images the renderer pins in upstream files, and to the runner layer the wrap Jobs append. The older `mustReuse.registry` still works and means what it did: one registry that is the mirror as well as where wrapped images go.
 
-The images must be in the charter's registry before the components that use them are built. `tenir render --copies` prints the copies a cluster's components need, as `from to` on each line:
+Copying the images in is your step, not Tenir's, and they must be in the mirror before the components that use them are built. `tenir render --copies` prints the copies a cluster's components need, as `from to` on each line:
 
 ```bash
 tenir render --repo . --cluster lab --copies
 ```
 
-`tenir copy-images --to <registry>` copies every image the release runs, Tenir's own included, with your Docker credentials, by digest; a second run copies nothing. Run it before the build reaches the components. Before an upgrade, the keeper opens no move of a component until the registry holds every image the plan pins, and `tenir status` names those missing. [How the upstream projects behave](upstream.md#private-images-on-kind) says why, on kind, the registry must be one that workers can read without signing in.
+`tenir copy-images --to <mirror>` copies every image the release runs, Tenir's own included, with your Docker credentials, by digest; a second run copies nothing. Any other tool that copies by digest does the same. Before an upgrade, the keeper opens no move of a component until the mirror holds every image the plan pins, and `tenir status` names those missing. Without a mirror, the keeper waits for no copy. [How the upstream projects behave](upstream.md#private-images-on-kind) says why, on kind, the mirror must be one that workers can read without signing in.
 
 ## How a step is checked and undone
 
@@ -819,7 +820,7 @@ The tests in `crates/tenir-packs/tests/` render the shipped packs against fixtur
 
 | Test file | What it shows |
 | --- | --- |
-| `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind, with the settings a charter passes on, on GCS with settings alone, and with a charter of 0.8.0 or 0.8.1's bucket, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, the keeper reads only the webhook Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
+| `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind, with the settings a charter passes on, on GCS with settings alone, and with a charter of 0.8.0 or 0.8.1's bucket, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, pack images come from the charter's mirror alone, the keeper reads only the webhook Secrets the charter names, the keeper and Tenir's service accounts use the registry Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
 | `classes.rs` | Every parameter of every shipped pack has a `change`, and removing one stops the packs from loading. |
 | `render.rs` | The renderer's rules: an install renders its steps so far, a removal keeps the install's files and adds its own, an upgrade renders at the target, the same input gives the same bytes, every error names its file, and a patch names one object. |
 | `upgrade_together.rs` | In a release that moves several components, one whose turn has not come keeps its files, every step renders and passes the gate, an undo brings back what was there, and no version comes in that neither the release pins nor the record runs. |
@@ -864,7 +865,7 @@ A pull request that changes a pack says which scenarios it ran. [Testing](../con
 - **No pack check command and no schema.** Tenir has no command that checks a pack directory on its own, and no JSON schema for `pack.yaml`. A contributor learns what is wrong from the loader's errors and the tests.
 - **No packs from outside a release.** The keeper and the CLI use only the packs built into the binary. There is no option to load another.
 - **`from` and version ranges are not read.** A parameter's `from`, and the range in `pin.needs`, are for readers.
-- **No image copies by the keeper.** Ops copy pack images into the charter's registry, with `tenir copy-images`.
+- **No image copies by the keeper.** Ops copy pack images into the charter's mirror, with `tenir copy-images` or their own tool.
 - **No restore.** A step whose undo is `restore` names what needs a backup, and the pack takes the backup, but Tenir does not restore it.
 - **No resize after install.** The planner sizes the worker pool when it installs or upgrades it, and not when workloads change later.
 - **A new kind of component needs code.** Which packs a workload needs is decided by the planner, in code, and actions are code in the keeper. A pack for a new kind of component, or a step that needs the keeper to do something new, comes with a change to the code and is discussed in an issue first.

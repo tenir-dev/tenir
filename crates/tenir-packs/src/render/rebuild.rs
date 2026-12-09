@@ -161,7 +161,9 @@ pub(super) fn rebuild<'b>(
         let ax_namespace = ax_component
             .and_then(|(_, _, component, pack)| parameter(component, pack, "namespace"))
             .unwrap_or_else(|| "ax-system".into());
-        let registry = charter.and_then(|charter| charter.must_reuse.registry.as_ref());
+        let registry = charter
+            .and_then(|charter| charter.registry())
+            .and_then(|registry| registry.mirror());
         // While AX waits for its turn, the CLI stays the one of the AX there.
         let ax_cli = ax_component
             .and_then(|(_, _, component, _)| cli(before(&component.name)?))
@@ -384,7 +386,7 @@ fn room(components: &[(u32, usize, &Component, &Pack)]) -> Option<String> {
     );
     let parts = match parts.as_slice() {
         [] | [_] => String::new(),
-        several => format!(": {}", crate::requirements::listed(several)),
+        several => format!(": {}", crate::requirements::listed_parts(several)),
     };
     Some(format!(
         "- {total}{parts}. ({}: {})\n",
@@ -443,6 +445,7 @@ fn describe(check: &Check, claim: Option<&Claim>) -> String {
             Some(Claim {
                 size,
                 storage_class: Some(class),
+                ..
             }) => format!(
                 "The storage class `{class}` exists, and a volume of {size} can be made from it: on a cloud, its disk quota must allow it."
             ),

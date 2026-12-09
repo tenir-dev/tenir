@@ -79,6 +79,9 @@ as_typed() {
   read -r -a words <<<"$1"
   while ((i < ${#words[@]})); do
     case "${words[i]}" in
+    --registry) out+=(--registry "${words[i + 1]}" --mirror "${words[i + 1]}") ;;
+    --registry-auth) ;;
+    --registry-read-auth) out+=(--read-secret tenir-registry-read) ;;
     --snapshot-endpoint) endpoint=${words[i + 1]} ;;
     --snapshot-bucket) bucket=${words[i + 1]} ;;
     --snapshot-region) region=${words[i + 1]} ;;
@@ -267,7 +270,6 @@ untouched() { [[ "$(cat "${c}/gh/main")" == "${later}" && "$(cat "${c}/gh/enforc
 ruleset_on() { [[ "$(cat "${c}/gh/enforcement")" == active ]]; }
 seed_unchanged() { fingerprint "${c}/seed" | cmp -s - "${c}/seed.before"; }
 unlocked() { [[ ! -e "${c}/seed/onboard-test.lock" ]]; }
-no_kubectl() { [[ ! -s "${c}/kubectl.log" ]]; }
 copy_gone() { ! compgen -G "${c}/work/*/home" >/dev/null; }
 copy_kept() { compgen -G "${c}/work/*/home" >/dev/null; }
 summary() { cat "${c}"/work/*/logs/summary.txt 2>/dev/null; }
@@ -306,6 +308,8 @@ case_kept() {
   check "the record ends at the base, its ruleset active" at_base
   check "the install line installs the release" says "${c}/out" "PASS the install line installed tenir ${version}"
   check "tenir onboard is typed as the person types it, given the cluster, the registry and the bucket" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement $(as_typed "${WHERE}")"
+  check "the test copies the release into the registry first, as the person does" says_line "${c}/tenir.log" "argv: copy-images --to registry.test/agents --registry-config ${c}/where/registry-auth.json"
+  check "and makes the registry's push Secret with kubectl" says "${c}/kubectl.log" "-n tenir-system create secret generic tenir-registry-push --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=${c}/where/registry-auth.json"
   check "it runs in Tenir's folder of the run" says_match "${c}/tenir.log" "^TENIR_HOME=${run_dir}/home\$"
   check "it runs with the fresh PATH" says_match "${c}/tenir.log" "^PATH=${run_dir}/bin:${run_dir}/tools:${system}\$"
   check "it runs with the kubeconfig given" says_line "${c}/tenir.log" "KUBECONFIG=${c}/where/kubeconfig"
@@ -740,7 +744,8 @@ case_images() {
   WHERE="${WHERE/registry-auth.json/token}"
   run TENIR_ONBOARD_IMAGES="${c}/layouts/" TENIR_IMAGE_REPOSITORY=
   check "it ends with 0" status_is 0
-  check "tenir onboard is given the layouts" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement $(as_typed "${WHERE}") --images-from ${c}/layouts"
+  check "tenir copy-images is given the layouts" says_match "${c}/tenir.log" "^argv: copy-images --to registry.test/agents --registry-config [^ ]*/registry-push.json --from-layouts ${c}/layouts\$"
+  check "tenir onboard is given the registry as its mirror" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement $(as_typed "${WHERE}")"
   check "Tenir's own image comes from the registry" says_line "${c}/tenir.log" "TENIR_IMAGE_REPOSITORY=registry.test/agents/tenir"
   check "it pushes nothing itself" [ ! -e "${c}/docker.log" ]
 }
@@ -813,7 +818,7 @@ case_standins() {
   local where_dir="${c}/work/[0-9TZ]*/where"
   check "it ends with 0" status_is 0
   check "the test makes the stand-ins, into the run's folder" says_match "${c}/stand-ins.log" "^argv: up ${where_dir}\$"
-  check "tenir onboard is given the stand-ins" says_match "${c}/tenir.log" "^argv: onboard --yes --until install --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test --registry localhost:5021/tenir --registry-auth ${where_dir}/registry-auth.json --registry-endpoint http://tenir-any-registry:5000 --snapshot-setting storage.snapshotLocation=s3://tenir-any-snapshots/ --snapshot-setting storage.bucketName=tenir-any-snapshots --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=http://tenir-any-s3:9000 --snapshot-plugin-env AWS_REGION=us-east-1 --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true --snapshot-secret tenir-snapshot-keys\$"
+  check "tenir onboard is given the stand-ins" says_match "${c}/tenir.log" "^argv: onboard --yes --until install --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test --registry localhost:5021/tenir --mirror localhost:5021/tenir --registry-endpoint http://tenir-any-registry:5000 --snapshot-setting storage.snapshotLocation=s3://tenir-any-snapshots/ --snapshot-setting storage.bucketName=tenir-any-snapshots --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=http://tenir-any-s3:9000 --snapshot-plugin-env AWS_REGION=us-east-1 --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true --snapshot-secret tenir-snapshot-keys\$"
   check "the test makes the bucket's Secret with kubectl, from the stand-ins' keys" says_match "${c}/kubectl.log" "^argv: --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test -n ate-system create secret generic tenir-snapshot-keys --from-env-file=${where_dir}/snapshot-keys --dry-run=client -o yaml\$"
   check "it takes Tenir off the stand-in cluster" says_match "${c}/tenir.log" "^argv: onboard down --yes --kubeconfig ${where_dir}/kubeconfig --context kind-tenir-any-test\$"
   check "then takes the stand-ins down" says_match "${c}/stand-ins.log" "^argv: down ${where_dir}\$"
@@ -1059,7 +1064,7 @@ case_nobucket() {
   run
   check "it ends with 0" status_is 0
   check "tenir onboard is given no bucket" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement $(as_typed "${WHERE}")"
-  check "and the test makes no Secret" no_kubectl
+  check "and the test makes no Secret for a bucket" silent "${c}/kubectl.log" "ate-system"
 }
 
 case_nosecret() {
@@ -1077,7 +1082,8 @@ case_readauth() {
   WHERE="${WHERE/ --snapshot-endpoint/ --registry-read-auth ${c}/where/read-token --snapshot-endpoint}"
   run
   check "it ends with 0" status_is 0
-  check "tenir onboard is given the read credentials" says "${c}/tenir.log" "--registry-read-auth ${c}/where/read-token --snapshot-setting"
+  check "tenir onboard is given the read Secret's name" says "${c}/tenir.log" "--read-secret tenir-registry-read --snapshot-setting"
+  check "which the test makes with kubectl from the token" says_match "${c}/kubectl.log" "create secret generic tenir-registry-read --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=[^ ]*/registry-read.json"
 }
 
 case_nokubeconfig() {

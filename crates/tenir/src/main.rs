@@ -89,6 +89,10 @@ enum Command {
     /// pack's Job.
     #[command(hide = true)]
     EnsureSecret(cmd::ensure_secret::EnsureSecret),
+    /// Make Tenir's sample agent and push it; run by the Job that onboarding
+    /// starts on the cluster.
+    #[command(hide = true)]
+    SampleImage(cmd::sample_image::SampleImage),
     /// Run a workload's task once; run by the workload's Job.
     #[command(hide = true)]
     RunDriver(cmd::run_driver::RunDriver),
@@ -111,6 +115,8 @@ const USAGE: u8 = 64;
 fn main() -> ExitCode {
     // reqwest is built without a crypto provider of its own; ring is the
     // workspace's only one.
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     // A command line that does not parse exits with 64, as sysexits' EX_USAGE,
     // so that 2 means only that a command waits on a person; help and the
@@ -154,6 +160,7 @@ fn main() -> ExitCode {
         Some(Command::Follows(args)) => cmd::follows::run(&args),
         Some(Command::Starts(args)) => cmd::starts::run(&args),
         Some(Command::Wrap(args)) => cmd::wrap::run(&args),
+        Some(Command::SampleImage(args)) => cmd::sample_image::run(&args),
         Some(Command::CopyImages(args)) => cmd::copy_images::run(&args),
         Some(Command::CheckWrap(args)) => cmd::wrap::run_check(&args),
         Some(Command::EnsureSecret(args)) => cmd::ensure_secret::run(&args),

@@ -179,6 +179,30 @@ pub fn render_with(
     packs: &Index,
     marks: &dyn Marks,
 ) -> Result<Generated, Vec<RenderError>> {
+    rendered(record, committed, cluster, packs, marks, None)
+}
+
+/// As `render`, for `tenir install`'s bootstrap manifests, before the record
+/// has a charter: the keeper and Tenir's service accounts name the Secrets
+/// of `registry`, the charter's to be, as the record renders them after.
+pub fn render_bootstrap(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    marks: &dyn Marks,
+    registry: Option<&tenir_record::charter::Registry>,
+) -> Result<Generated, Vec<RenderError>> {
+    rendered(record, record, cluster, packs, marks, registry)
+}
+
+fn rendered(
+    record: &Snapshot,
+    committed: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    marks: &dyn Marks,
+    bootstrap: Option<&tenir_record::charter::Registry>,
+) -> Result<Generated, Vec<RenderError>> {
     let Some(platform) = record.platforms.get(cluster) else {
         return Ok(Generated::default());
     };
@@ -189,7 +213,8 @@ pub fn render_with(
         .map(|((_, file), patch)| (file, patch))
         .collect();
     let charter = record.charters.get(cluster);
-    let registry = charter.and_then(|charter| charter.must_reuse.registry.as_ref());
+    let registry = charter.and_then(|charter| charter.registry());
+    let mirror = registry.and_then(|registry| registry.mirror());
     let webhooks: Vec<String> = charter
         .map(|c| {
             c.notify
@@ -207,11 +232,14 @@ pub fn render_with(
         slack: charter.is_some_and(|c| c.slack.is_some()),
         console: charter.and_then(|c| c.console.clone()),
         door: door::config_of(record, platform, packs),
+        registry: charter
+            .and_then(|c| c.registry.clone())
+            .or_else(|| bootstrap.cloned()),
     };
     let kept = |path: &RecordPath| committed.files.get(&path.to_string()).cloned();
     let waiting = waiting::waiting(record, committed, cluster, packs)?;
     let system = system::render(
-        cluster, platform, &patches, registry, &charted, packs, marks, &kept, &waiting,
+        cluster, platform, &patches, mirror, &charted, packs, marks, &kept, &waiting,
     );
     let workloads = workload::render(cluster, platform, charter, packs, marks);
     let mut tree = match (system, workloads) {

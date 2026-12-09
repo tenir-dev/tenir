@@ -548,6 +548,7 @@ async fn follow(
     let mut kept: Vec<LogLine> = Vec::new();
     let mut seen: std::collections::BTreeSet<(String, String, String)> =
         std::collections::BTreeSet::new();
+    let mut tail_start = 0;
     loop {
         if began.elapsed() >= run.deadline {
             result.outcome = Outcome::Deadline;
@@ -555,13 +556,13 @@ async fn follow(
                 "the deadline of {}s came first",
                 run.deadline.as_secs()
             ));
-            return actor;
+            break;
         }
         match ax.task(task).await {
             Ok(status) if status.state.is_final() => {
                 result.outcome = Outcome::Ended;
                 result.note(format!("AX ended the task: {}", ended(&status.state)));
-                return actor;
+                break;
             }
             Ok(status)
                 if actor.is_none()
@@ -595,7 +596,7 @@ async fn follow(
                     if let Some(start) = start {
                         result.ready_after_seconds = since(resumed, &lines[start]);
                     }
-                    result.log_tail = tail(&lines[start.unwrap_or(0)..]);
+                    tail_start = start.unwrap_or(0);
                     if let Some((own, found)) = first_exit(lines, &spec) {
                         result.outcome = Outcome::Exited;
                         result.exit_code = Some(found.exit.code);
@@ -613,7 +614,7 @@ async fn follow(
                             "the worker pool's log can be read, and {}s after the task began to work it holds no line of it, so its exit cannot be read",
                             run.silent_after.as_secs()
                         ));
-                        return Some(actor.clone());
+                        break;
                     }
                 }
                 Err(e) => {
@@ -623,13 +624,15 @@ async fn follow(
                         result.note(format!(
                             "the worker pool's log could not be read {lost} times in a row: {e}"
                         ));
-                        return Some(actor.clone());
+                        break;
                     }
                 }
             }
         }
         tokio::time::sleep(run.poll).await;
     }
+    result.log_tail = tail(&kept[tail_start..]);
+    actor
 }
 
 /// The exit that one of the template's actors recorded first, with that
@@ -680,12 +683,14 @@ fn since(then: jiff::Timestamp, to: &LogLine) -> Option<f64> {
 
 /// The last lines of the task's log, at most [`TAIL_BYTES`].
 fn tail(lines: &[LogLine]) -> String {
-    let start = lines.len().saturating_sub(TAIL_LINES);
-    let text = lines[start..]
+    let text = lines
         .iter()
         .map(|l| l.message.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    let text = tenir_secrets::filter(&text).text;
+    let tail: Vec<_> = text.lines().rev().take(TAIL_LINES).collect();
+    let text = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
     if text.len() <= TAIL_BYTES {
         return text;
     }
@@ -931,6 +936,20 @@ mod tests {
             result.output
         );
         assert!(result.output.contains("still writing"), "{}", result.output);
+    }
+
+    #[test]
+    fn the_byte_limit_never_exposes_the_end_of_a_detectable_token() {
+        let token = concat!("ghp_", "aB3dE5fG7hJ9kL2mN4pQ6rS8tU1vW3xY5zA7");
+        let lines = [LogLine {
+            actor: String::new(),
+            container: String::new(),
+            time: String::new(),
+            message: format!("token={token} {} all done", "x".repeat(TAIL_BYTES - 30)),
+        }];
+        let published = tail(&lines);
+        assert!(published.ends_with("all done"));
+        assert!(!published.contains(&token[token.len() - 10..]));
     }
 
     /// A scenario's output check reads every line the agent wrote before

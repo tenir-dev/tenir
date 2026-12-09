@@ -23,8 +23,9 @@ requires:
 # system/tenir/ afterwards. The keeper reads the cluster but not secret values,
 # writes only in its own namespace, and reaches AX and Agent Substrate as a
 # labelled client with its own identity. Its credentials, such as the GitHub
-# App's key, reach it as mounted Secrets that ops creates; no Secret is
-# rendered here, so a sync never overwrites one.
+# App's key and the registry's Secrets that the charter names, reach it as
+# mounted Secrets that ops creates; no Secret is rendered here, so a sync
+# never overwrites one.
 parameters:
   - name: namespace
     default: tenir-system
@@ -57,10 +58,13 @@ parameters:
     from: keeper.registryEndpoints
     default: ""
     change: { class: reach, undo: revert }
-  # `required` when the keeper reads the registry with the Secret
-  # tenir-registry-read and never without it: the keeper waits for the Secret,
-  # and reads nothing from the registry as anyone. Empty where the install
-  # names no such Secret; it is used then too, while it is there.
+  # For a charter with the older mustReuse.registry: `required` when the
+  # keeper reads the registry with the Secret tenir-registry-read and never
+  # without it, so that it waits for the Secret and reads nothing from the
+  # registry as anyone. Empty where the install names no such Secret; it is
+  # used then too, while it is there. A charter that names its Secrets under
+  # registry needs none of this: the keeper reads with them, and never
+  # without them.
   - name: registryRead
     from: keeper.registryRead
     default: ""
@@ -81,7 +85,7 @@ steps:
     - id: keeper
       class: platform-install
       undo: revert
-      renders: [namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml, slack.yaml, agent.yaml, console.yaml]
+      renders: [namespace.yaml, rbac.yaml, keeper.yaml, keeper-ingress.yaml, engine.yaml, slack.yaml, agent.yaml, console.yaml]
       checks: [keeper]
   # Tenir moves itself in two steps. The release it runs renders the first,
   # which changes only the keeper's image; the keeper restarts on the new
@@ -97,7 +101,7 @@ steps:
     - id: keeper
       class: platform-upgrade
       undo: restore
-      renders: [namespace.yaml, rbac.yaml, keeper.yaml, engine.yaml, slack.yaml, agent.yaml, console.yaml]
+      renders: [namespace.yaml, rbac.yaml, keeper.yaml, keeper-ingress.yaml, engine.yaml, slack.yaml, agent.yaml, console.yaml]
       checks: [keeper]
   remove:
     - id: keeper

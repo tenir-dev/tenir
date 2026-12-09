@@ -5,7 +5,8 @@
 //! prints them, applied to the person's cluster through their own
 //! kubeconfig's context, with the keeper's real credentials in place of the
 //! placeholders, so that the keeper starts on them and nothing is restarted
-//! by hand. Then it waits until the keeper is ready, and keeps where it
+//! by hand. The registry's Secrets are the person's: the keeper and Tenir's
+//! service accounts name them, and Tenir writes none. Then it waits until the keeper is ready, and keeps where it
 //! answers: its Service, which a later command reaches through a
 //! port-forward of the person's own. `down` removes what `tenir install
 //! --uninstall` lists, through the same context, and nothing else.
@@ -44,41 +45,26 @@ pub struct Inputs<'a> {
     pub tenir: &'a App,
     /// The app whose check alone is the gate's.
     pub verify: &'a App,
-    /// Tenir's own image in the cluster's registry, pinned by its digest.
+    /// Tenir's own image, pinned by its digest when it could be read.
     pub image: &'a str,
-    /// The registry's credentials, as Docker configurations for it alone.
-    pub registry: Registry,
+    /// The charter's `registry`, whose Secrets the keeper and Tenir's
+    /// service accounts name.
+    pub registry: tenir_record::charter::Registry,
     /// Where the keeper and its Jobs reach the registry when not at its
     /// own name.
     pub registry_endpoint: Option<&'a tenir_oci::wrap::Endpoint>,
     pub say: &'a dyn Fn(&str),
 }
 
-/// The registry's credentials the cluster gets, each a Docker
-/// configuration of the registry alone, written from the person's files.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Registry {
-    /// What the keeper's Jobs push with, in `tenir-registry-push`: empty
-    /// `auths` without a push file.
-    pub push: String,
-    /// What the keeper reads the registry with, in `tenir-registry-read`:
-    /// the read file's, or else the push file's.
-    pub read: Option<String>,
-    /// Whether the read credentials also go to the pull secret
-    /// `tenir-registry-pull`, on every service account of Tenir's
-    /// namespaces, for kubelet's pulls.
-    pub pull_secret: bool,
-}
-
 /// Tenir's bootstrap manifests for the cluster, as `tenir install` prints
 /// them, with where the keeper reaches the registry when one is given, and
-/// whether it reads the registry with credentials of the person's alone.
+/// the Secrets of the charter's registry.
 fn manifests(
     cluster: &str,
     repository: String,
     image: &str,
     endpoint: Option<&tenir_oci::wrap::Endpoint>,
-    registry_read: bool,
+    registry: &tenir_record::charter::Registry,
 ) -> anyhow::Result<String> {
     bootstrap::manifests(&Install {
         cluster: cluster.to_owned(),
@@ -86,7 +72,9 @@ fn manifests(
         gitops: Gitops::None,
         image: Some(image.to_owned()),
         registry_endpoint: endpoint.into_iter().cloned().collect(),
-        registry_read,
+        registry_read: false,
+        charter: None,
+        registry: Some(registry.clone()),
         uninstall: false,
         apply: false,
         context: None,
@@ -106,7 +94,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
         ),
         inputs.image,
         inputs.registry_endpoint,
-        inputs.registry.read.is_some(),
+        &inputs.registry,
     )?;
     let objects = apply::objects(&manifests)?;
     let keeper = KeeperService {
@@ -114,16 +102,12 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
         ..service(&objects)?
     };
     let objects = with_credentials(objects, inputs)?;
-    let (objects, secrets) = with_registry(objects, &inputs.registry);
     let (client, server) = apply::client(inputs.kubeconfig, inputs.context).await?;
     (inputs.say)(&format!(
         "applying Tenir's bootstrap manifests to {server}, through the context {}",
         inputs.context
     ));
-    // The registry's credentials replace what a run before wrote: the
-    // person may have given other files since. They are there before the
-    // keeper is.
-    let applied = apply::apply_objects(&client, objects, &secrets, apply::WAIT).await?;
+    let applied = apply::apply_objects(&client, objects, &[], apply::WAIT).await?;
     (inputs.say)("waiting for the keeper to be ready");
     ready(&client, &keeper, READY).await?;
     let note = format!(
@@ -202,74 +186,6 @@ fn with_credentials(objects: Vec<Value>, inputs: &Inputs<'_>) -> anyhow::Result<
         );
     }
     Ok(with)
-}
-
-/// A `kubernetes.io/dockerconfigjson` Secret of the registry's.
-fn registry_secret(name: &str, namespace: &str, config: &str) -> Value {
-    json!({
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "labels": { "app.kubernetes.io/managed-by": "tenir" },
-        },
-        "type": "kubernetes.io/dockerconfigjson",
-        "stringData": { ".dockerconfigjson": config },
-    })
-}
-
-/// The registry's Secrets for the keeper's namespace, and, with a pull
-/// secret, one in each namespace of the manifests, named on each of their
-/// service accounts and on their `default` one, for kubelet's pulls.
-fn with_registry(mut objects: Vec<Value>, registry: &Registry) -> (Vec<Value>, Vec<Value>) {
-    let keeper_namespace = objects
-        .iter()
-        .find(|o| o["kind"] == "Secret" && o["metadata"]["name"] == "tenir-github-app")
-        .and_then(|o| o["metadata"]["namespace"].as_str())
-        .unwrap_or("tenir-system")
-        .to_owned();
-    let mut secrets = vec![registry_secret(
-        super::credentials::PUSH_SECRET,
-        &keeper_namespace,
-        &registry.push,
-    )];
-    let Some(read) = &registry.read else {
-        return (objects, secrets);
-    };
-    secrets.push(registry_secret(
-        super::credentials::READ_SECRET,
-        &keeper_namespace,
-        read,
-    ));
-    if !registry.pull_secret {
-        return (objects, secrets);
-    }
-    let namespaces: Vec<String> = objects
-        .iter()
-        .filter(|o| o["kind"] == "Namespace")
-        .filter_map(|o| o["metadata"]["name"].as_str().map(str::to_owned))
-        .collect();
-    let pull = json!([{ "name": super::credentials::PULL_SECRET }]);
-    for object in &mut objects {
-        if object["kind"] == "ServiceAccount" {
-            object["imagePullSecrets"] = pull.clone();
-        }
-    }
-    for namespace in &namespaces {
-        secrets.push(registry_secret(
-            super::credentials::PULL_SECRET,
-            namespace,
-            read,
-        ));
-        objects.push(json!({
-            "apiVersion": "v1",
-            "kind": "ServiceAccount",
-            "metadata": { "name": "default", "namespace": namespace },
-            "imagePullSecrets": pull,
-        }));
-    }
-    (objects, secrets)
 }
 
 /// What `tenir install --uninstall` lists, deleted through the context, in
@@ -406,26 +322,45 @@ mod tests {
     }
 
     /// The stand-in registry the machine pushes to at localhost:5021, which
-    /// pods reach as tenir-any-registry: the keeper is told where.
+    /// pods reach as tenir-any-registry: the keeper is told where. The
+    /// keeper reads with the Secret the person named, and writes none.
     #[test]
-    fn the_keeper_is_told_where_pods_reach_the_registry() {
+    fn the_keeper_is_told_where_pods_reach_the_registry_and_its_secret() {
         let endpoint: tenir_oci::wrap::Endpoint = "localhost:5021=http://tenir-any-registry:5000"
             .parse()
             .expect("an endpoint");
         let repository = "https://github.com/acme/record.git".to_owned();
         let image = "localhost:5021/tenir/tenir@sha256:0000000000000000000000000000000000000000000000000000000000000000";
-        let told =
-            manifests("onb", repository.clone(), image, Some(&endpoint), true).expect("manifests");
+        let registry = crate::cmd::registry_secrets::registry(
+            Some("localhost:5021/tenir"),
+            None,
+            Some("acme-registry-push"),
+            Some("acme-registry-read"),
+            Some("acme-registry-pull"),
+        )
+        .expect("names")
+        .expect("a registry");
+        let told = manifests("onb", repository.clone(), image, Some(&endpoint), &registry)
+            .expect("manifests");
         assert!(
             told.contains(
                 "TENIR_REGISTRY_ENDPOINTS: localhost:5021=http://tenir-any-registry:5000"
             ),
             "{told}"
         );
-        let untold = manifests("onb", repository, image, None, false).expect("manifests");
+        let untold = manifests("onb", repository, image, None, &registry).expect("manifests");
         assert!(!untold.contains("TENIR_REGISTRY_ENDPOINTS"), "{untold}");
         assert!(told.contains("TENIR_REGISTRY_READ: required"), "{told}");
-        assert!(!untold.contains("TENIR_REGISTRY_READ"), "{untold}");
+        assert!(
+            told.contains("TENIR_REGISTRY_READ_SECRET: acme-registry-read"),
+            "{told}"
+        );
+        assert!(told.contains("secretName: acme-registry-read"), "{told}");
+        assert!(told.contains("- name: acme-registry-pull"), "{told}");
+        assert!(
+            !told.contains("kind: Secret\ntype: kubernetes.io/dockerconfigjson"),
+            "{told}"
+        );
     }
 
     #[test]

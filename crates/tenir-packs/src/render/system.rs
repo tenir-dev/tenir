@@ -51,6 +51,35 @@ pub(super) struct Charted {
     pub console: Option<tenir_record::charter::Console>,
     /// The door's files and callers, from the accepted agents.
     pub door: super::door::Config,
+    /// The charter's `registry`, whose Secrets the keeper and its service
+    /// accounts name. Without it, the Secrets of `mustReuse.registry`.
+    pub registry: Option<tenir_record::charter::Registry>,
+}
+
+impl Charted {
+    /// The registry's Secrets as the templates see them. `named` says that
+    /// the charter named them, so that the keeper reads with its Secret and
+    /// never without it.
+    fn registry(&self) -> Value {
+        use tenir_record::charter::RegistryUse;
+        match &self.registry {
+            Some(registry) => {
+                let named = RegistryUse::Named(registry);
+                json!({
+                    "named": true,
+                    "pushSecret": named.push_secret(),
+                    "readSecret": named.read_secret(),
+                    "pullSecret": named.pull_secret(),
+                })
+            }
+            None => json!({
+                "named": false,
+                "pushSecret": RegistryUse::OLDER_PUSH_SECRET,
+                "readSecret": RegistryUse::OLDER_READ_SECRET,
+                "pullSecret": null,
+            }),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -662,7 +691,7 @@ fn default_namespace(objects: &mut [Map<String, Value>], namespace: &str) {
 }
 
 /// Points every `image` that names a pack image by its tag alone, as upstream
-/// manifests do, at the pinned image, or at its copy in the charter's registry.
+/// manifests do, at the pinned image, or at its copy in the charter's mirror.
 fn pin_images(value: &mut Map<String, Value>, pack: &Pack, registry: Option<&RegistryPath>) {
     for (key, inner) in value.iter_mut() {
         match inner {
@@ -756,7 +785,7 @@ fn steps<'p>(component: &Component, pack: &'p Pack) -> Result<StepsAndKept<'p>, 
 }
 
 /// What a template sees: the cluster, the component, the pack's images,
-/// pulled from the charter's registry when it names one, and the
+/// pulled from the charter's mirror when it names one, and the
 /// parameters, the pack's defaults overlaid with the platform file's values.
 /// `charted` is what the templates take from the charter, and `on` what they
 /// take from the rest of the platform.
@@ -912,6 +941,7 @@ fn context(
             "relayImage": charted.door.relay_image,
             "keeper": charted.door.keeper,
         },
+        "registry": charted.registry(),
     }))
 }
 

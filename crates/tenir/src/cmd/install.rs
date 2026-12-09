@@ -15,7 +15,7 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use serde_json::Value;
-use tenir_packs::render::{ArgoCd, render};
+use tenir_packs::render::{ArgoCd, render_bootstrap};
 use tenir_record::platform::{Component, Parameter, Platform, PlatformKind};
 use tenir_record::{Name, RecordPath, Snapshot, Version};
 
@@ -54,6 +54,16 @@ pub struct Install {
     /// the registry nothing as anyone. Make the Secret before the keeper.
     #[arg(long)]
     pub registry_read: bool,
+    /// The record's charter, such as charter/lab.yaml. When it names its
+    /// registry, the keeper reads with that registry's Secret and Tenir's
+    /// service accounts name its pull secret, as the record renders them
+    /// afterwards. Tenir writes none of them: make them before the keeper.
+    #[arg(long, value_name = "FILE")]
+    pub charter: Option<PathBuf>,
+    /// The charter's registry, when onboarding has it before the charter
+    /// is a file.
+    #[arg(skip)]
+    pub registry: Option<tenir_record::charter::Registry>,
     /// Print what to delete, in order, to remove Tenir, and what stays.
     #[arg(long, conflicts_with = "apply")]
     pub uninstall: bool,
@@ -247,10 +257,17 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
             workloads: Vec::new(),
         },
     );
-    let tree = render(&record, &cluster, &packs, &ArgoCd).map_err(|errors| {
-        let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
-        anyhow::anyhow!("rendering the bootstrap manifests: {}", lines.join("; "))
-    })?;
+    let registry = match (&args.registry, &args.charter) {
+        (Some(registry), _) => Some(registry.clone()),
+        (None, Some(file)) => super::preflight::read_charter(file)?.registry,
+        (None, None) => None,
+    };
+    let tree = render_bootstrap(&record, &cluster, &packs, &ArgoCd, registry.as_ref()).map_err(
+        |errors| {
+            let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+            anyhow::anyhow!("rendering the bootstrap manifests: {}", lines.join("; "))
+        },
+    )?;
     let mut objects: Vec<Value> = Vec::new();
     for (path, bytes) in &tree.files {
         if !matches!(path, RecordPath::Generated { .. }) {

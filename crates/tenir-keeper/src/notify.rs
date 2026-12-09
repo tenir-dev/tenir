@@ -134,6 +134,8 @@ mod tests {
     /// what a run or a server said.
     #[tokio::test]
     async fn a_notification_shows_no_secret() {
+        // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let server = MockServer::start().await;
         Mock::given(method("POST"))

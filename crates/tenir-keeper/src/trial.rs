@@ -51,9 +51,6 @@ pub struct TrialSettings {
     pub namespace: String,
     /// Tenir's own image, which wraps and drives the run.
     pub tenir_image: String,
-    /// The Secret, of type `kubernetes.io/dockerconfigjson`, with the
-    /// credential that pushes to the charter's registry.
-    pub registry_secret: String,
     /// Where the keeper reaches a registry elsewhere than at its name, as in
     /// kind, for its own reads of a declared image.
     pub endpoints: Vec<Endpoint>,
@@ -73,8 +70,8 @@ pub struct TrialSettings {
     /// The runner layer the wrap Jobs append, instead of this release's
     /// AX pack's: for a cluster that two releases share in a test.
     pub runner_layer: Option<tenir_record::values::ImageRef>,
-    /// What the keeper reads a declared image with: the registry's pull
-    /// credentials, from the Secret `tenir-registry-read`.
+    /// What the keeper reads a declared image with: the registry's read
+    /// credentials, from the Secret the charter names for them.
     pub registry_read: CredentialSource,
 }
 
@@ -84,7 +81,6 @@ impl TrialSettings {
         Self {
             namespace: "tenir-system".into(),
             tenir_image: tenir_image.into(),
-            registry_secret: "tenir-registry-push".into(),
             endpoints: Vec::new(),
             job_endpoints: Vec::new(),
             job_ax: ax.clone(),
@@ -228,6 +224,15 @@ fn short_hash(text: &str) -> String {
         .collect()
 }
 
+/// The trial's unstructured output is for the card, not for parsing. Redact
+/// the complete text before selecting lines (a credential can span lines).
+pub(crate) fn no_result_note(log: &str) -> String {
+    let text = tenir_secrets::filter(log).text;
+    let tail: Vec<_> = text.lines().rev().take(10).collect();
+    let excerpt = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+    format!("The trial wrote no result:\n\n```text\n{excerpt}\n```")
+}
+
 impl ClusterTrials {
     async fn jobs(&self, declaration: &Declaration) -> Result<Vec<Job>, String> {
         let params = ListParams::default().labels(&format!(
@@ -339,7 +344,7 @@ impl ClusterTrials {
                 )
                 .await;
         };
-        let Some(registry) = charter.must_reuse.registry.as_ref() else {
+        let Some(registry) = charter.registry() else {
             return self
                 .inspected(
                     declaration,
@@ -371,16 +376,17 @@ impl ClusterTrials {
             }) else {
                 return done(vec!["This release's AX pack has no runner layer.".into()]);
             };
-            let runner = mirror::pulled(&runner, Some(registry));
+            let runner = mirror::pulled(&runner, registry.mirror());
             let labels = labels(declaration, "wrap");
             let job = wrap_job(&WrapJob {
                 namespace: &self.settings.namespace,
                 tenir: &self.settings.tenir_image,
                 image: &declaration.image,
                 runner: &runner,
-                to: registry.as_str(),
+                to: registry.wraps().as_str(),
                 architecture: &architecture,
-                credential: &self.settings.registry_secret,
+                credential: registry.push_secret(),
+                pull_secret: registry.pull_secret(),
                 endpoints: &self.settings.job_endpoints,
                 memory: &self.settings.wrap_memory,
                 labels: &labels,
@@ -443,12 +449,7 @@ impl ClusterTrials {
             .and_then(|value| serde_json::from_value::<RunResult>(value).ok());
         if result.is_none() {
             let log = self.log(trial).await;
-            let tail: Vec<&str> = log.lines().rev().take(10).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            notes.push(format!(
-                "The trial wrote no result:\n\n```text\n{}\n```",
-                tail.join("\n")
-            ));
+            notes.push(no_result_note(&log));
         }
         Progress::Done(Box::new(Found {
             inspection: Some(wrapped.inspection),
@@ -577,11 +578,7 @@ impl ClusterTrials {
 
 impl ClusterTrials {
     async fn wrap(&self, key: &str, image: &str, record: &Snapshot, cluster: &Name) -> Wrap {
-        let Some(registry) = record
-            .charters
-            .get(cluster)
-            .and_then(|c| c.must_reuse.registry.as_ref())
-        else {
+        let Some(registry) = record.charters.get(cluster).and_then(|c| c.registry()) else {
             return Wrap::Failed("the charter names no registry for wrapped images".into());
         };
         let params = ListParams::default().labels(&format!("{PLACING_LABEL}={key}"));
@@ -623,16 +620,17 @@ impl ClusterTrials {
             }) else {
                 return Wrap::Failed("this release's AX pack has no runner layer".into());
             };
-            let runner = mirror::pulled(&runner, Some(registry));
+            let runner = mirror::pulled(&runner, registry.mirror());
             let labels = vec![(PLACING_LABEL.to_owned(), key.to_owned())];
             let mut job = wrap_job(&WrapJob {
                 namespace: &self.settings.namespace,
                 tenir: &self.settings.tenir_image,
                 image,
                 runner: &runner,
-                to: registry.as_str(),
+                to: registry.wraps().as_str(),
                 architecture: &architecture,
-                credential: &self.settings.registry_secret,
+                credential: registry.push_secret(),
+                pull_secret: registry.pull_secret(),
                 endpoints: &self.settings.job_endpoints,
                 memory: &self.settings.wrap_memory,
                 labels: &labels,

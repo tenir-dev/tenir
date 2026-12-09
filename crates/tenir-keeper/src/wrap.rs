@@ -24,13 +24,17 @@ pub struct WrapJob<'a> {
     pub tenir: &'a str,
     /// The owner's image.
     pub image: &'a str,
-    /// The runner layer's artifact, as the charter's registry holds it.
+    /// The runner layer's artifact: where the release pins it, or its copy
+    /// in the charter's mirror.
     pub runner: &'a str,
-    /// The charter's registry path.
+    /// Where the charter says wrapped images go: `registry.wraps`.
     pub to: &'a str,
     pub architecture: &'a str,
     /// The Secret with the push credential, of type `kubernetes.io/dockerconfigjson`.
     pub credential: &'a str,
+    /// The Secret that kubelet pulls Tenir's image with, when the charter
+    /// names one.
+    pub pull_secret: Option<&'a str>,
     pub endpoints: &'a [Endpoint],
     /// The pod's memory limit, such as `1Gi`: every blob passes through
     /// memory once, so it must hold the image's largest layer.
@@ -62,7 +66,7 @@ pub fn job(spec: &WrapJob<'_>) -> Job {
     for (key, value) in spec.labels {
         labels[key] = json!(value);
     }
-    serde_json::from_value(json!({
+    let mut job = json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
@@ -113,8 +117,12 @@ pub fn job(spec: &WrapJob<'_>) -> Job {
                 },
             },
         },
-    }))
-    .unwrap_or_else(|e| unreachable!("the wrap Job's template is a Job: {e}"))
+    });
+    if let Some(pull) = spec.pull_secret {
+        job["spec"]["template"]["spec"]["imagePullSecrets"] = json!([{ "name": pull }]);
+    }
+    serde_json::from_value(job)
+        .unwrap_or_else(|e| unreachable!("the wrap Job's template is a Job: {e}"))
 }
 
 /// The result in the wrap pod's log, or what the log says instead.
@@ -122,7 +130,8 @@ pub fn result(log: &str) -> Result<Wrapped, String> {
     log.find('{')
         .and_then(|start| serde_json::from_str(log[start..].trim_end()).ok())
         .ok_or_else(|| {
-            let tail: Vec<&str> = log.lines().rev().take(5).collect();
+            let text = tenir_secrets::filter(log).text;
+            let tail: Vec<&str> = text.lines().rev().take(5).collect();
             tail.into_iter().rev().collect::<Vec<_>>().join("\n")
         })
 }
@@ -140,10 +149,35 @@ mod tests {
             to: "ghcr.io/acme/tenir",
             architecture: "arm64",
             credential: "tenir-registry-push",
+            pull_secret: None,
             endpoints,
             memory: "1Gi",
             labels: &[],
         }
+    }
+
+    #[test]
+    fn the_pod_names_the_charter_s_pull_secret_and_no_other() {
+        let pod = |pull| {
+            job(&WrapJob {
+                credential: "acme-registry-push",
+                pull_secret: pull,
+                ..spec(&[])
+            })
+            .spec
+            .and_then(|s| s.template.spec)
+            .expect("pod")
+        };
+        assert_eq!(pod(None).image_pull_secrets, None);
+        let named = pod(Some("acme-registry-pull"));
+        let pull = named.image_pull_secrets.expect("a pull secret");
+        assert_eq!(pull.len(), 1);
+        assert_eq!(pull[0].name, "acme-registry-pull");
+        let secret = named.volumes.as_deref().unwrap_or_default()[0]
+            .secret
+            .clone()
+            .expect("the credential");
+        assert_eq!(secret.secret_name.as_deref(), Some("acme-registry-push"));
     }
 
     #[test]

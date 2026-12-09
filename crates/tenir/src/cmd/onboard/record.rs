@@ -17,7 +17,6 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tenir_cluster::Reader;
-use tenir_oci::registry::CredentialSource;
 use tenir_packs::sizing::{self, PoolSize};
 use tenir_record::charter::{Allocation, DatabaseVolume, ImageCredentialProvider};
 
@@ -65,10 +64,9 @@ pub struct Inputs<'a> {
     /// is not the one `kubectl` uses.
     pub context: &'a str,
     pub kubeconfig: Option<&'a Path>,
-    /// The registry the cluster pulls from, which the charter names.
-    pub registry: &'a str,
-    /// What preflight reads the registry with: the read credentials' file.
-    pub credentials: CredentialSource,
+    /// The registry Tenir pushes wrapped images to, and the mirror and
+    /// Secrets that go with it, which the charter names.
+    pub registry: &'a preflight::RegistryAsk,
     /// Agent Substrate's storage settings for snapshots, which preflight
     /// judges and the charter passes on.
     pub snapshot: Option<&'a SnapshotSettings>,
@@ -342,14 +340,7 @@ pub async fn make(
         .snapshot
         .cloned()
         .map(tenir_record::charter::SnapshotStorage::Settings);
-    let observed = preflight::collect(
-        &reader,
-        Some(inputs.registry),
-        inputs.credentials.clone(),
-        false,
-        storage.as_ref(),
-    )
-    .await?;
+    let observed = preflight::collect(&reader, Some(inputs.registry), storage.as_ref()).await?;
     let report = preflight::report_json(
         observed,
         preflight::Judging {
@@ -502,13 +493,13 @@ mod tests {
     const WORKFLOW: &str = include_str!("../../../assets/init/tenir-verify.yml");
 
     /// One worker for AX's canary, one for the team's run and one for the
-    /// draft's, each a draft's run with room for its sandbox.
+    /// draft's, each a run as Tenir drafts it, with room for its sandbox.
     #[test]
     fn the_charter_s_shares_make_room_for_three_workers() {
         let pool = worker_pool();
         assert_eq!(
             (pool.replicas, pool.cpu.as_str(), pool.memory.as_str()),
-            (3, "750m", "768Mi")
+            (3, "750m", "1Gi")
         );
     }
 

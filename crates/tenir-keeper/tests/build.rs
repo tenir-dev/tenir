@@ -364,6 +364,8 @@ fn keeper<G: GitOpsEngine, C: Checker>(
     checks: C,
     ops: &str,
 ) -> Keeper<LocalHost, GitDir, G, C> {
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let source = GitDir(host.repository().to_owned());
     Keeper::new(

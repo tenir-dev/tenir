@@ -204,7 +204,25 @@ async fn cluster() -> MockServer {
             .mount(&server)
             .await;
     }
+    push_secret_there(&server).await;
     server
+}
+
+/// The registry's push Secret, by the name onboarding takes by default.
+const PUSH_SECRET_PATH: &str = "/api/v1/namespaces/tenir-system/secrets/tenir-registry-push";
+
+/// The push Secret the person made for the registry before onboarding,
+/// which the cluster serves by its metadata alone.
+async fn push_secret_there(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path(PUSH_SECRET_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "meta.k8s.io/v1",
+            "kind": "PartialObjectMetadata",
+            "metadata": { "name": "tenir-registry-push", "namespace": "tenir-system" },
+        })))
+        .mount(server)
+        .await;
 }
 
 /// A registry that has no image yet and lets anyone pull.
@@ -582,6 +600,7 @@ async fn cluster_stand_in() -> MockServer {
             .mount(&server)
             .await;
     }
+    push_secret_there(&server).await;
     server
 }
 
@@ -779,7 +798,7 @@ async fn another_registry_is_refused_once_the_record_names_one() {
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
         both(&output).contains(&format!(
-            "--registry {}: the record's charter of tenir names the registry {other}, which the cluster pulls from",
+            "--registry {}: the record's charter of tenir names the registry {other}, which Tenir pushes wrapped images to: change it in a pull request to the charter",
             own.registry
         )),
         "{}",
@@ -800,7 +819,7 @@ fn storage_flags(location: &str) -> Vec<String> {
         "--snapshot-plugin-env",
         "ATE_STORAGE_BACKEND=s3",
         "--snapshot-plugin-env",
-        "AWS_ENDPOINT_URL=https://fsn1.your-objectstorage.com",
+        "AWS_ENDPOINT_URL=https://objects.example.com",
         "--snapshot-secret",
         SNAPSHOT_SECRET,
     ]
@@ -843,7 +862,7 @@ async fn the_settings_for_snapshots_are_judged_and_kept_and_the_secret_read_by_i
             "settings": { "storage.snapshotLocation": "s3://snapshots/" },
             "plugin": {
                 "ATE_STORAGE_BACKEND": "s3",
-                "AWS_ENDPOINT_URL": "https://fsn1.your-objectstorage.com",
+                "AWS_ENDPOINT_URL": "https://objects.example.com",
             },
             "secret": SNAPSHOT_SECRET,
         }),
@@ -946,9 +965,9 @@ fn as_0_8_0_left_it(own: &Own, recorded: bool) {
     let path = own.host.machine.path("tenir/onboard/tenir.json");
     let mut state = own.host.state();
     state["chosen"]["snapshot"] = json!({
-        "endpoint": "https://fsn1.your-objectstorage.com",
+        "endpoint": "https://objects.example.com",
         "bucket": "acme-snapshots",
-        "region": "fsn1",
+        "region": "us-east-1",
         "keys": "/home/alice/snapshot-keys.env",
     });
     if recorded {
@@ -966,11 +985,11 @@ async fn a_bucket_kept_by_0_8_0_stops_onboarding_with_what_to_give_instead() {
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     let said = both(&output);
     for line in [
-        "keeps the bucket acme-snapshots at https://fsn1.your-objectstorage.com and its keys' file /home/alice/snapshot-keys.env, which this release no longer reads",
+        "keeps the bucket acme-snapshots at https://objects.example.com and its keys' file /home/alice/snapshot-keys.env, which this release no longer reads",
         &format!(
             "kubectl --context {CONTEXT} -n ate-system create secret generic snapshot-keys --from-env-file=/home/alice/snapshot-keys.env"
         ),
-        "tenir onboard --snapshot-setting storage.snapshotLocation=s3://acme-snapshots/ --snapshot-setting storage.bucketName=acme-snapshots --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=https://fsn1.your-objectstorage.com --snapshot-plugin-env AWS_REGION=fsn1 --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true --snapshot-secret snapshot-keys",
+        "tenir onboard --snapshot-setting storage.snapshotLocation=s3://acme-snapshots/ --snapshot-setting storage.bucketName=acme-snapshots --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=https://objects.example.com --snapshot-plugin-env AWS_REGION=us-east-1 --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true --snapshot-secret snapshot-keys",
     ] {
         assert!(said.contains(line), "{line}\n{said}");
     }
@@ -1356,8 +1375,8 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
         .1;
     assert!(
         charter.contains(&format!(
-            "mustReuse: {{ registry: localhost:{port}/tenir }}"
-        )),
+            "registry: {{ wraps: localhost:{port}/tenir, pushSecret: tenir-registry-push }}"
+        )) && charter.contains("mustReuse: {}"),
         "{charter}"
     );
     assert!(
@@ -1504,67 +1523,74 @@ async fn a_repository_with_anything_but_tenir_s_beginning_is_refused_and_left() 
     let written =
         json!({ "repository": "alice/tenir-record", "defaultBranch": "main", "commit": "c0ffee" });
     let edited = format!("{INITIAL_README}\nMy own notes");
-    for (what, record, files, commits, readme) in [
-        ("no state", None, &["README.md"][..], 1, INITIAL_README),
-        (
-            "another repository",
-            made("other"),
-            &["README.md"],
-            1,
-            INITIAL_README,
-        ),
-        (
-            "written before",
-            Some(written),
-            &["README.md"],
-            1,
-            INITIAL_README,
-        ),
-        (
-            "a file more",
-            made("tenir-record"),
-            &["README.md", "notes.txt"],
-            1,
-            INITIAL_README,
-        ),
-        (
-            "a commit more",
-            made("tenir-record"),
-            &["README.md"],
-            2,
-            INITIAL_README,
-        ),
-        (
-            "another README",
-            made("tenir-record"),
-            &["README.md"],
-            1,
-            &edited,
-        ),
-    ] {
-        let github = github_taking_the_record().await;
-        let cluster = cluster_stand_in().await;
-        let registry = registry().await;
-        let host = Host::new(&cluster);
-        begin_the_record(&host, registry.address().port(), record);
-        record_begun(&github, files, commits, readme).await;
-        let output = host.tenir(&[
-            "onboard",
-            "--yes",
-            "--until",
-            "record",
-            "--api",
-            &github.uri(),
-        ]);
-        assert_eq!(output.status.code(), Some(2), "{what}: {}", both(&output));
-        for words in [
-            "alice/tenir-record is there and holds no charter of tenir.",
-            "choose another name with --repository: onboarding writes a new record, never into a repository that holds other files",
+    // wiremock's MockServer verifies on drop by blocking on its tokio lock.
+    // Once this task has spent tokio's budget, that lock leaves its wake-up
+    // to the scheduler, which a blocked thread never returns to, and the drop
+    // hangs. Six cases in one task spend it: run them outside the budget.
+    tokio::task::unconstrained(async {
+        for (what, record, files, commits, readme) in [
+            ("no state", None, &["README.md"][..], 1, INITIAL_README),
+            (
+                "another repository",
+                made("other"),
+                &["README.md"],
+                1,
+                INITIAL_README,
+            ),
+            (
+                "written before",
+                Some(written),
+                &["README.md"],
+                1,
+                INITIAL_README,
+            ),
+            (
+                "a file more",
+                made("tenir-record"),
+                &["README.md", "notes.txt"],
+                1,
+                INITIAL_README,
+            ),
+            (
+                "a commit more",
+                made("tenir-record"),
+                &["README.md"],
+                2,
+                INITIAL_README,
+            ),
+            (
+                "another README",
+                made("tenir-record"),
+                &["README.md"],
+                1,
+                &edited,
+            ),
         ] {
-            assert!(both(&output).contains(words), "{what}: {}", both(&output));
+            let github = github_taking_the_record().await;
+            let cluster = cluster_stand_in().await;
+            let registry = registry().await;
+            let host = Host::new(&cluster);
+            begin_the_record(&host, registry.address().port(), record);
+            record_begun(&github, files, commits, readme).await;
+            let output = host.tenir(&[
+                "onboard",
+                "--yes",
+                "--until",
+                "record",
+                "--api",
+                &github.uri(),
+            ]);
+            assert_eq!(output.status.code(), Some(2), "{what}: {}", both(&output));
+            for words in [
+                "alice/tenir-record is there and holds no charter of tenir.",
+                "choose another name with --repository: onboarding writes a new record, never into a repository that holds other files",
+            ] {
+                assert!(both(&output).contains(words), "{what}: {}", both(&output));
+            }
+            only_reads(&github, "GitHub").await;
         }
-        only_reads(&github, "GitHub").await;
-    }
+    })
+    .await;
 }
 
 /// A throwaway RSA key, as GitHub gives an app's: `openssl genrsa`, as the
@@ -2317,16 +2343,6 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
             answer(200, json!({ "name": "TENIR_VERIFY_PRIVATE_KEY" })),
         ),
         (
-            "GET",
-            format!("{repo}/environments/tenir-verify/secrets/TENIR_REGISTRY_AUTH"),
-            answer(200, json!({ "name": "TENIR_REGISTRY_AUTH" })),
-        ),
-        (
-            "GET",
-            format!("{repo}/actions/secrets/TENIR_REGISTRY_AUTH"),
-            answer(200, json!({ "name": "TENIR_REGISTRY_AUTH" })),
-        ),
-        (
             "PUT",
             format!("{repo}/actions/permissions/workflow"),
             ResponseTemplate::new(204),
@@ -2465,24 +2481,17 @@ struct Gate {
     verify_key: String,
 }
 
-/// The registry's credentials the person gave, as their files hold them.
-#[derive(Default)]
-struct RegistryFiles {
-    push: Option<&'static str>,
-    read: Option<&'static str>,
-    pull_secret: bool,
-}
-
 /// A token for the stand-in registry, which nothing may print.
 const REGISTRY_TOKEN: &str = "registry-push-token-never-to-be-printed-0001";
-const REGISTRY_READ_TOKEN: &str = "registry-read-token-never-to-be-printed-0002";
 
 impl Gate {
     async fn new(wrong: GateWrong) -> Self {
-        Self::with_files(wrong, &RegistryFiles::default()).await
+        Self::with_names(wrong, json!({})).await
     }
 
-    async fn with_files(wrong: GateWrong, files: &RegistryFiles) -> Self {
+    /// With the mirror and the registry's Secrets, by their names, as the
+    /// state keeps them.
+    async fn with_names(wrong: GateWrong, names: Value) -> Self {
         let lacks_tenir = wrong.registry_lacks_tenir;
         let github = github_for_the_gate(wrong).await;
         let cluster = cluster_stand_in().await;
@@ -2506,23 +2515,12 @@ impl Gate {
             file.display().to_string()
         };
         let at = json!({ "at": "2026-11-28T00:00:00Z" });
-        let mut auth = serde_json::Map::new();
-        for (key, text) in [("push", files.push), ("read", files.read)] {
-            if let Some(text) = text {
-                let file = host.machine.path(&format!("registry-{key}"));
-                std::fs::write(&file, text).expect("credentials' file");
-                auth.insert(key.to_owned(), json!(file.display().to_string()));
-            }
-        }
-        if files.pull_secret {
-            auth.insert("pullSecret".to_owned(), json!(true));
-        }
         let state = json!({
             "version": 1, "cluster": "tenir",
             "chosen": {
                 "owner": "alice", "repository": "tenir-record", "team": "growth",
                 "context": CONTEXT, "registry": format!("localhost:{port}/tenir"),
-                "registryAuth": auth,
+                "registryNames": names,
             },
             "done": {
                 "owner": at, "repository": at, "cluster": at, "team": at, "preflight": at,
@@ -2790,14 +2788,12 @@ async fn a_gate_run_that_fails_before_its_check_is_named_at_once() {
 
 /// A fresh run from the four clicks: Tenir's image is in the person's
 /// registry before the gate's first trial, whose workflow pulls it from
-/// there.
+/// The step `images` runs before the gate's first trial: it pins Tenir's
+/// own image by the digest its repository gives, and copies nothing into
+/// the person's registry.
 #[tokio::test]
-async fn a_run_copies_tenir_s_image_into_the_registry_before_the_gate_is_tried() {
+async fn the_step_images_pins_tenir_s_image_before_the_gate_and_copies_nothing() {
     let gate = Gate::new(GateWrong::default()).await;
-    let registry = gate.host.state()["chosen"]["registry"]
-        .as_str()
-        .expect("registry")
-        .to_owned();
     gate.change_state(|state| {
         state["done"]
             .as_object_mut()
@@ -2813,24 +2809,26 @@ async fn a_run_copies_tenir_s_image_into_the_registry_before_the_gate_is_tried()
     let state = gate.host.state();
     assert_eq!(
         state["images"]["tenirImage"],
-        format!("{registry}/tenir@{}", tenir_digest()).as_str(),
+        format!(
+            "{}:{}@{}",
+            gate.source,
+            env!("CARGO_PKG_VERSION"),
+            tenir_digest()
+        )
+        .as_str(),
         "{state:#}"
     );
-    // Tenir's image was asked for in the registry under the release's tag,
-    // where the copy puts it and the gate's workflow pulls it from.
-    let tagged = format!(
-        "/v2/{}/tenir/manifests/",
-        registry.split_once('/').expect("a path").1
-    );
+    // Nothing was written to the person's registry.
     let asked = gate._registry.received_requests().await.expect("recorded");
     assert!(
-        asked.iter().any(|r| r
-            .url
-            .path()
-            .strip_prefix(tagged.as_str())
-            .is_some_and(|tag| !tag.starts_with("sha256:"))),
-        "{tagged}<tag>: {:?}",
-        asked.iter().map(|r| r.url.path()).collect::<Vec<_>>()
+        asked
+            .iter()
+            .all(|r| matches!(r.method.as_str(), "GET" | "HEAD")),
+        "{:?}",
+        asked
+            .iter()
+            .map(|r| (r.method.to_string(), r.url.path().to_owned()))
+            .collect::<Vec<_>>()
     );
     assert!(state["done"]["gate"].is_object(), "{state:#}");
 }
@@ -2880,7 +2878,7 @@ async fn a_gate_run_that_could_not_pull_tenir_s_image_from_the_registry_says_so(
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
         stderr.contains(&format!(
-            "Tenir's image {repository}:{} is not in your registry yet, so the gate's workflow run https://github.com/alice/tenir-record/actions/runs/2 could not pull it",
+            "Tenir's image {repository}:{} is not there yet, so the gate's workflow run https://github.com/alice/tenir-record/actions/runs/2 could not pull it",
             env!("CARGO_PKG_VERSION")
         )),
         "{stderr}"
@@ -2889,7 +2887,7 @@ async fn a_gate_run_that_could_not_pull_tenir_s_image_from_the_registry_says_so(
     assert!(state["done"].get("gate").is_none(), "{state:#}");
     assert!(
         state["done"].get("images").is_none(),
-        "a run again copies the images first: {state:#}"
+        "a run again reads the image first: {state:#}"
     );
 }
 
@@ -2914,7 +2912,7 @@ async fn a_gate_run_that_could_not_pull_tenir_s_image_names_the_step() {
         )),
         "{stderr}"
     );
-    assert!(!stderr.contains("not in your registry"), "{stderr}");
+    assert!(!stderr.contains("is not there yet"), "{stderr}");
     let state = gate.host.state();
     assert!(state["done"].get("images").is_some(), "{state:#}");
 }
@@ -3863,7 +3861,149 @@ struct Sample {
     hub: Served,
     /// The person's registry, `localhost:5002`, with the base's layers.
     pushed: Served,
+    /// The Jobs the cluster ran: the sample's.
+    jobs: Jobs,
     api: String,
+}
+
+/// The cluster runs its Jobs: the stand-in runs a Job's container as
+/// `tenir` on this machine, with its arguments, and with an empty Docker
+/// configuration in place of the push Secret, since the stand-in registries
+/// let anyone push. What it printed is the pod's log.
+#[derive(Clone, Default)]
+struct Jobs(
+    std::sync::Arc<std::sync::Mutex<Vec<JobRan>>>,
+    /// What the push Secret holds on the cluster: an empty Docker
+    /// configuration unless a test puts credentials in it.
+    std::sync::Arc<std::sync::Mutex<Option<String>>>,
+);
+
+#[derive(Clone, Debug)]
+struct JobRan {
+    spec: Value,
+    succeeded: bool,
+    log: String,
+}
+
+impl Jobs {
+    async fn mount(&self, cluster: &MockServer) {
+        Mock::given(wiremock::matchers::path_regex(
+            r"^/apis/batch/v1/namespaces/tenir-system/jobs(/.*)?$|^/api/v1/namespaces/tenir-system/pods(/.*)?$",
+        ))
+        .respond_with(self.clone())
+        .mount(cluster)
+        .await;
+    }
+
+    /// The Jobs the cluster was asked to run.
+    fn ran(&self) -> Vec<JobRan> {
+        self.0.lock().expect("the Jobs").clone()
+    }
+}
+
+impl wiremock::Respond for Jobs {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let at = request.url.path().to_owned();
+        let mut ran = self.0.lock().expect("the Jobs");
+        let index = |name: &str| {
+            name.trim_start_matches("tenir-sample-")
+                .split('-')
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+        };
+        match request.method.as_str() {
+            "POST" if at.ends_with("/jobs") => {
+                let spec: Value = serde_json::from_slice(&request.body).expect("a Job");
+                let mut args: Vec<String> =
+                    spec["spec"]["template"]["spec"]["containers"][0]["args"]
+                        .as_array()
+                        .expect("args")
+                        .iter()
+                        .map(|a| a.as_str().expect("an argument").to_owned())
+                        .collect();
+                // The mounted Secret, in a file of this Job's own, gone
+                // once the Job ran.
+                let config = tempfile::Builder::new()
+                    .prefix("tenir-sample-config-")
+                    .suffix(".json")
+                    .tempfile()
+                    .expect("config");
+                let secret = self.1.lock().expect("the Secret").clone();
+                std::fs::write(
+                    config.path(),
+                    secret.as_deref().unwrap_or(r#"{"auths":{}}"#),
+                )
+                .expect("config");
+                if let Some(at) = args.iter().position(|a| a == "--registry-config") {
+                    args[at + 1] = config.path().display().to_string();
+                }
+                let output = Command::new(env!("CARGO_BIN_EXE_tenir"))
+                    .args(&args)
+                    .env_clear()
+                    .output()
+                    .expect("tenir");
+                ran.push(JobRan {
+                    spec,
+                    succeeded: output.status.success(),
+                    log: format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    ),
+                });
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "apiVersion": "batch/v1", "kind": "Job",
+                    "metadata": { "name": format!("tenir-sample-{}", ran.len()), "namespace": "tenir-system" },
+                }))
+            }
+            "GET" if at.contains("/jobs/") => {
+                let name = at.rsplit('/').next().unwrap_or_default();
+                let Some(job) = index(name).and_then(|i| ran.get(i)) else {
+                    return ResponseTemplate::new(404);
+                };
+                let status = if job.succeeded {
+                    json!({ "succeeded": 1 })
+                } else {
+                    json!({ "failed": 1 })
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "apiVersion": "batch/v1", "kind": "Job",
+                    "metadata": { "name": name, "namespace": "tenir-system" },
+                    "status": status,
+                }))
+            }
+            "GET" if at.ends_with("/pods") => {
+                let selector = request
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "labelSelector")
+                    .map(|(_, v)| v.to_string())
+                    .unwrap_or_default();
+                let job = selector.trim_start_matches("job-name=");
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "apiVersion": "v1", "kind": "PodList", "metadata": {},
+                    "items": [{ "metadata": { "name": format!("{job}-pod"), "namespace": "tenir-system" } }],
+                }))
+            }
+            "GET" if at.ends_with("/log") => {
+                let pod = at
+                    .trim_end_matches("/log")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default();
+                let job = pod.trim_end_matches("-pod");
+                match index(job).and_then(|i| ran.get(i)) {
+                    Some(job) => ResponseTemplate::new(200).set_body_string(job.log.clone()),
+                    None => ResponseTemplate::new(404),
+                }
+            }
+            "DELETE" => ResponseTemplate::new(200).set_body_json(json!({
+                "apiVersion": "v1", "kind": "Status", "status": "Success", "metadata": {},
+            })),
+            _ => ResponseTemplate::new(405),
+        }
+    }
 }
 
 /// A file of the sample's base image, as Docker Hub serves it.
@@ -3927,6 +4067,8 @@ impl Sample {
         .mount(&github)
         .await;
         let cluster = cluster_stand_in().await;
+        let jobs = Jobs::default();
+        jobs.mount(&cluster).await;
         let registry = registry().await;
         let host = Host::new(&cluster);
         let keys = host.machine.path("tenir/onboard/lab");
@@ -3990,6 +4132,7 @@ impl Sample {
             _registry: registry,
             hub: docker_hub().await,
             pushed: holding_the_base(Served::open().await),
+            jobs,
             api,
         };
         sample.reach();
@@ -4133,6 +4276,18 @@ async fn the_sample_task_is_kept_with_the_two_approvals_alone_and_the_charter_s_
         text.contains(&format!("pushed localhost:5002/lab/echo:1.0@{digest}")),
         "{text}"
     );
+    // Made on the cluster: one Job of Tenir's image, which pushes with the
+    // push Secret the person made, and holds no service account token.
+    let jobs = sample.jobs.ran();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    let pod = &jobs[0].spec["spec"]["template"]["spec"];
+    assert_eq!(pod["containers"][0]["args"][0], "sample-image");
+    assert_eq!(
+        pod["volumes"][0]["secret"]["secretName"],
+        "tenir-registry-push"
+    );
+    assert_eq!(pod["automountServiceAccountToken"], false);
+    assert_eq!(jobs[0].spec["metadata"]["namespace"], "tenir-system");
     let agent = {
         let holds = sample.pushed.holds();
         assert_eq!(holds.manifest("lab/echo", &digest).1, digest);
@@ -5099,8 +5254,6 @@ fn tenir_digest() -> String {
 #[derive(Clone, Copy)]
 enum Source {
     Serves,
-    AsksForASignIn,
-    Lacks,
 }
 
 async fn tenir_source(source: Source) -> MockServer {
@@ -5114,30 +5267,23 @@ async fn tenir_source(source: Source) -> MockServer {
         Source::Serves => ResponseTemplate::new(200)
             .insert_header("Docker-Content-Digest", tenir_digest().as_str())
             .set_body_raw(TENIR_MANIFEST, "application/vnd.oci.image.manifest.v1+json"),
-        Source::AsksForASignIn => ResponseTemplate::new(401).set_body_json(json!({
-            "errors": [{ "code": "UNAUTHORIZED", "message": "authentication required" }],
-        })),
-        Source::Lacks => ResponseTemplate::new(404).set_body_json(json!({
-            "errors": [{ "code": "MANIFEST_UNKNOWN", "message": "manifest unknown" }],
-        })),
     };
-    Mock::given(method("GET"))
-        .and(wiremock::matchers::path_regex(
-            r"^/v2/tenir-dev/tenir/manifests/[^/]+$",
-        ))
-        .respond_with(answer)
-        .mount(&server)
-        .await;
+    Mock::given(wiremock::matchers::path_regex(
+        r"^/v2/tenir-dev/tenir/manifests/[^/]+$",
+    ))
+    .respond_with(answer)
+    .mount(&server)
+    .await;
     server
 }
 
-/// A machine done up to the gate, whose cluster's registry and repository
-/// of Tenir's image are stand-ins on this machine.
+/// A machine done up to the gate, whose mirror and repository of Tenir's
+/// image are stand-ins on this machine.
 struct Images {
     sample: Sample,
     target: MockServer,
     _source: MockServer,
-    /// The cluster's registry path.
+    /// The mirror's registry path.
     at: String,
     /// The repository of Tenir's image.
     repository: String,
@@ -5145,8 +5291,11 @@ struct Images {
 
 impl Images {
     async fn new(source: Source) -> Self {
+        Self::with_mirror(source, holding_registry().await).await
+    }
+
+    async fn with_mirror(source: Source, target: MockServer) -> Self {
         let sample = Sample::new(KeepWrong::default()).await;
-        let target = holding_registry().await;
         let served = tenir_source(source).await;
         let at = format!("localhost:{}/lab", target.address().port());
         let repository = format!("localhost:{}/tenir-dev/tenir", served.address().port());
@@ -5155,7 +5304,7 @@ impl Images {
             for step in ["images", "install", "context"] {
                 done.remove(step);
             }
-            state["chosen"]["registry"] = json!(at);
+            state["chosen"]["registryNames"] = json!({ "mirror": at });
             state["chosen"]["imageRepository"] = json!(repository);
         });
         Self {
@@ -5172,23 +5321,39 @@ impl Images {
     }
 }
 
+/// A registry that asks for a sign-in for every image.
+async fn asking_registry() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::path_regex(r"^/v2/.*$"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "errors": [{ "code": "UNAUTHORIZED", "message": "authentication required" }],
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
 #[tokio::test]
-async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_release_and_keeps_tenir_s_own()
- {
+async fn the_step_images_reads_the_mirror_for_every_image_of_the_release_and_pins_tenir_s_own() {
     let images = Images::new(Source::Serves).await;
     let output = images.run();
     let ran = parsed(&output);
     assert_eq!(output.status.code(), Some(0), "{ran:#}");
     let state = images.sample.state();
-    let pinned = format!("{}/tenir@{}", images.at, tenir_digest());
+    let pinned = format!(
+        "{}/tenir:{}@{}",
+        images.at,
+        env!("CARGO_PKG_VERSION"),
+        tenir_digest()
+    );
     assert_eq!(state["images"]["tenirImage"], pinned.as_str(), "{state:#}");
     assert_eq!(
         state["chosen"]["imageRepository"],
         images.repository.as_str()
     );
 
-    // Every image of the release, by its digest, at the cluster's registry:
-    // what `tenir copy-images --list` names.
+    // Every image of the release, by its digest, in the mirror: what
+    // `tenir copy-images --list` names, and Tenir's own under its tag.
     let listed = images.sample.host.tenir(&[
         "copy-images",
         "--list",
@@ -5198,14 +5363,15 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
         &images.repository,
     ]);
     assert!(listed.status.success(), "{}", both(&listed));
-    let wanted: std::collections::BTreeSet<String> = stdout(&listed)
-        .lines()
+    let list = stdout(&listed);
+    let lines: Vec<&str> = list.lines().collect();
+    let (tenir_line, others) = lines.split_last().expect("Tenir's own image last");
+    let mut looked_up: std::collections::BTreeSet<String> = others
+        .iter()
         .map(|line| {
             let to = line.split_whitespace().nth(1).expect("from and to");
             let (_, at) = to.split_once('/').expect("a registry");
-            let (name, digest) = at
-                .split_once('@')
-                .map_or((at, tenir_digest()), |(n, d)| (n, d.to_owned()));
+            let (name, digest) = at.split_once('@').expect("by digest");
             let name = match name.rsplit_once('/') {
                 Some((dir, last)) => format!("{dir}/{}", last.split(':').next().unwrap_or(last)),
                 None => name.to_owned(),
@@ -5213,28 +5379,19 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
             format!("/v2/{name}/manifests/{digest}")
         })
         .collect();
-    // Tenir's own image is asked for under the release's tag too, which the
-    // copy puts it under beside its digest.
-    let mut looked_up = wanted.clone();
-    let list = stdout(&listed);
-    let tenir_to = list
-        .lines()
-        .last()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .expect("Tenir's own image last");
+    let tenir_to = tenir_line.split_whitespace().nth(1).expect("from and to");
     let (_, at) = tenir_to.split_once('/').expect("a registry");
     let (name, tag) = at.rsplit_once(':').expect("Tenir's own image by its tag");
     looked_up.insert(format!("/v2/{name}/manifests/{tag}"));
     let requests = images.target.received_requests().await.expect("recorded");
-    // Discovery's pull as anyone, of the probe image, aside.
     let asked: std::collections::BTreeSet<String> = requests
         .iter()
-        .filter(|r| r.method.as_str() == "HEAD" && !r.url.path().contains("/tenir-probe/"))
+        .filter(|r| r.method.as_str() == "HEAD")
         .map(|r| r.url.path().to_owned())
         .collect();
-    assert!(wanted.len() > 1, "{wanted:?}");
+    assert!(looked_up.len() > 1, "{looked_up:?}");
     assert_eq!(asked, looked_up);
-    // Each was there already, so nothing was written.
+    // Onboarding copies nothing: it only read.
     assert!(
         requests
             .iter()
@@ -5248,8 +5405,9 @@ async fn the_step_images_asks_the_cluster_s_registry_for_every_image_of_the_rele
     assert_eq!(
         state["done"]["images"]["note"],
         format!(
-            "{n} images: 0 copied, {n} there already; Tenir's own is {pinned}",
-            n = wanted.len()
+            "all {n} images are in the mirror {}; Tenir's own is {pinned}",
+            images.at,
+            n = lines.len()
         )
         .as_str(),
         "{state:#}"
@@ -5284,42 +5442,56 @@ async fn a_state_saved_after_the_gate_and_before_the_images_goes_on() {
     );
 }
 
+/// A mirror that lacks images waits for the person's copy, and onboarding
+/// copies none itself.
 #[tokio::test]
-async fn the_step_images_waits_for_a_sign_in_that_a_registry_asks_for_and_names_the_file_to_give() {
-    let images = Images::new(Source::AsksForASignIn).await;
+async fn the_step_images_waits_for_the_person_to_copy_what_the_mirror_lacks() {
+    let images = Images::with_mirror(Source::Serves, registry().await).await;
     let output = images.run();
     let ran = parsed(&output);
     assert_eq!(output.status.code(), Some(2), "{ran:#}");
     assert_eq!(ran["stopped"]["step"], "images", "{ran:#}");
     assert_eq!(ran["stopped"]["reason"], "waits", "{ran:#}");
-    let host = images.repository.split('/').next().expect("a registry");
     let why = ran["stopped"]["why"].as_str().unwrap_or_default();
     assert!(
-        why.starts_with("1 of ")
+        why.contains("images this release runs are not in the mirror")
             && why.contains(&format!(
-                "give {host}'s credentials in the Docker configuration that --registry-auth names, then run tenir onboard again"
+                "`tenir copy-images --to {} --image-repository {}`",
+                images.at, images.repository
             )),
         "{why}"
+    );
+    let requests = images.target.received_requests().await.expect("recorded");
+    assert!(
+        requests
+            .iter()
+            .all(|r| matches!(r.method.as_str(), "GET" | "HEAD")),
+        "onboarding copied nothing"
     );
     let state = images.sample.state();
     assert!(state["done"].get("images").is_none(), "{state:#}");
     assert!(state.get("images").is_none(), "{state:#}");
 }
 
+/// A mirror that asks this machine for a sign-in is the cluster's to read:
+/// the step goes on, and says it could not read it.
 #[tokio::test]
-async fn the_step_images_fails_when_an_image_cannot_be_copied_for_another_reason() {
-    let images = Images::new(Source::Lacks).await;
+async fn a_mirror_that_asks_for_a_sign_in_is_left_to_the_cluster() {
+    let images = Images::with_mirror(Source::Serves, asking_registry().await).await;
     let output = images.run();
-    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
-    let error = String::from_utf8_lossy(&output.stderr);
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
+    let state = images.sample.state();
+    let note = state["done"]["images"]["note"].as_str().unwrap_or_default();
     assert!(
-        error.contains("1 of ")
-            && error.contains("images could not be copied")
-            && error.contains(&images.repository),
-        "{error}"
+        note.contains("could not be read from here, which says nothing of the cluster"),
+        "{note}"
     );
-    assert!(!error.contains("docker login"), "{error}");
-    assert!(images.sample.state()["done"].get("images").is_none());
+    assert_eq!(
+        state["images"]["tenirImage"],
+        format!("{}/tenir:{}", images.at, env!("CARGO_PKG_VERSION")).as_str(),
+        "by its tag, which the cluster reads: {state:#}"
+    );
 }
 
 #[tokio::test]
@@ -5673,8 +5845,8 @@ async fn the_step_install_applies_tenir_with_the_keeper_s_real_secrets_and_keeps
     // Every object of `tenir install`'s manifests, applied.
     assert_eq!(
         holds.all().len(),
-        objects.len() + 1,
-        "and the push credential"
+        objects.len(),
+        "and no registry credential"
     );
     // The keeper starts on its real credentials: no placeholder is applied.
     let key = std::fs::read_to_string(
@@ -5704,10 +5876,23 @@ async fn the_step_install_applies_tenir_with_the_keeper_s_real_secrets_and_keeps
         argo_cd["metadata"]["labels"]["argocd.argoproj.io/secret-type"],
         "repository"
     );
-    let push = holds.at("/api/v1/namespaces/tenir-system/secrets/tenir-registry-push");
-    assert_eq!(push["type"], "kubernetes.io/dockerconfigjson");
-    assert_eq!(push["stringData"][".dockerconfigjson"], r#"{"auths":{}}"#);
+    // Tenir writes no registry credential: the keeper reads with the push
+    // Secret the person made, as the charter's registry names it.
     let all = serde_json::to_string(&holds.all()).expect("JSON");
+    assert!(
+        !all.contains("kubernetes.io/dockerconfigjson"),
+        "a registry Secret was written"
+    );
+    let keeper_pod = &holds.at("/apis/apps/v1/namespaces/tenir-system/deployments/tenir-keeper")["spec"]
+        ["template"]["spec"];
+    assert!(
+        keeper_pod["volumes"]
+            .as_array()
+            .expect("volumes")
+            .iter()
+            .any(|v| v["secret"]["secretName"] == "tenir-registry-push"),
+        "{keeper_pod:#}"
+    );
     assert!(!all.contains("REPLACE-ME"), "a placeholder was applied");
     // The keeper runs Tenir's own image from the cluster's registry.
     let deployment = holds.at("/apis/apps/v1/namespaces/tenir-system/deployments/tenir-keeper");
@@ -6177,149 +6362,120 @@ fn registry_host(gate: &Gate) -> String {
     format!("localhost:{}", gate._registry.address().port())
 }
 
-fn basic(user: &str, token: &str) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"))
-}
-
-#[tokio::test]
-async fn the_gate_reads_the_registry_with_read_only_credentials_as_the_record_s_secret() {
-    let push = format!("robot:{REGISTRY_TOKEN}\n");
-    let read = format!("reader:{REGISTRY_READ_TOKEN}\n");
-    let gate = Gate::with_files(
-        GateWrong::default(),
-        &RegistryFiles {
-            push: Some(Box::leak(push.into_boxed_str())),
-            read: Some(Box::leak(read.into_boxed_str())),
-            pull_secret: false,
-        },
-    )
-    .await;
-    let output = gate.run();
-    let printed = both(&output);
-    assert_eq!(output.status.code(), Some(0), "{printed}");
-    // The plan has environments: the secret is the environment's, sealed
-    // by gh from the file onboarding wrote for the registry alone.
-    let log = gate.host.machine.log("gh");
-    assert!(
-        log.iter()
-            .any(|l| l
-                == "secret set TENIR_REGISTRY_AUTH --repo alice/tenir-record --env tenir-verify"),
-        "{log:?}"
-    );
-    let sealed: Value = serde_json::from_str(
-        &std::fs::read_to_string(gate.host.machine.path("gh-secret-TENIR_REGISTRY_AUTH"))
-            .expect("sealed by gh"),
-    )
-    .expect("a Docker configuration");
-    assert_eq!(
-        sealed,
-        json!({ "auths": { registry_host(&gate): { "auth": basic("reader", REGISTRY_READ_TOKEN) } } })
-    );
-    assert!(!printed.contains("No --registry-read-auth"), "{printed}");
-    for token in [REGISTRY_TOKEN, REGISTRY_READ_TOKEN] {
-        assert!(!printed.contains(token), "{printed}");
-        assert!(!gate.host.state().to_string().contains(token));
+/// The cluster serves each of `names` as a Secret in tenir-system, by
+/// its metadata alone, as the person made them.
+async fn secrets_there(cluster: &MockServer, names: &[&str]) {
+    for name in names {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/api/v1/namespaces/tenir-system/secrets/{name}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "apiVersion": "meta.k8s.io/v1",
+                "kind": "PartialObjectMetadata",
+                "metadata": { "name": name, "namespace": "tenir-system" },
+            })))
+            // Before any responder that holds what is applied.
+            .with_priority(1)
+            .mount(cluster)
+            .await;
     }
 }
 
+/// When a registry asks for a sign-in, the gate's workflow needs the
+/// record's secret TENIR_REGISTRY_AUTH: onboarding says how to set it and
+/// waits, and sets nothing from a file of its own.
 #[tokio::test]
-async fn without_read_credentials_nothing_goes_to_github_and_onboarding_says_so() {
-    let gate = Gate::with_files(
-        GateWrong {
-            no_rulesets: true,
-            ..GateWrong::default()
-        },
-        &RegistryFiles::default(),
-    )
-    .await;
-    // A Docker configuration that names another registry too: only the
-    // charter's registry's entry reaches the record.
-    let host = registry_host(&gate);
-    let push = gate.host.machine.path("registry-push");
-    std::fs::write(
-        &push,
-        json!({ "auths": {
-            "ghcr.io": { "auth": basic("someone", "ghcr-token-not-for-the-record") },
-            host.as_str(): { "auth": basic("robot", REGISTRY_TOKEN) },
-        } })
-        .to_string(),
-    )
-    .expect("push file");
-    let output = gate.host.tenir(&[
-        "onboard",
-        "--json",
-        "--until",
-        "gate",
-        "--api",
-        &gate.api,
-        "--registry-auth",
-        &push.display().to_string(),
-    ]);
-    let printed = both(&output);
-    assert_eq!(output.status.code(), Some(0), "{printed}");
-    let log = gate.host.machine.log("gh");
-    assert!(
-        !log.iter().any(|l| l.contains("TENIR_REGISTRY_AUTH")),
-        "the push credentials never go to GitHub: {log:?}"
-    );
-    assert!(
-        !gate
-            .host
-            .machine
-            .path("gh-secret-TENIR_REGISTRY_AUTH")
-            .exists()
-    );
-    assert!(
-        printed.contains(&format!(
-            "No --registry-read-auth: GitHub gets no sign-in for {host}/tenir, since push credentials never go there. The gate needs one only to pull Tenir's own image"
-        )),
-        "{printed}"
-    );
-    assert!(!printed.contains(REGISTRY_TOKEN), "{printed}");
-    // The state keeps the file's path, never what it holds.
-    let state = gate.host.state();
-    assert_eq!(
-        state["chosen"]["registryAuth"]["push"],
-        json!(push.display().to_string())
-    );
-    assert!(!state.to_string().contains(REGISTRY_TOKEN));
-}
-
-#[tokio::test]
-async fn a_push_file_left_to_a_credential_helper_is_refused_before_any_step() {
+async fn the_gate_waits_for_the_person_s_sign_in_secret_when_a_registry_asks_for_one() {
     let gate = Gate::new(GateWrong::default()).await;
-    let host = registry_host(&gate);
-    let push = gate.host.machine.path("registry-push");
-    std::fs::write(
-        &push,
-        json!({ "auths": { host.as_str(): {} }, "credsStore": "osxkeychain" }).to_string(),
-    )
-    .expect("push file");
-    let output = gate.host.tenir(&[
-        "onboard",
-        "--json",
-        "--until",
-        "gate",
-        "--api",
-        &gate.api,
-        "--registry-auth",
-        &push.display().to_string(),
-    ]);
-    let printed = both(&output);
-    assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(printed.contains("--registry-auth: "), "{printed}");
+    let asking = Served::asking("robot", REGISTRY_TOKEN).await;
+    let registry = format!("{}/tenir", asking.host());
+    gate.change_state(|state| state["chosen"]["registry"] = json!(registry));
+    let output = gate.run();
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(2), "{ran:#}\n{}", both(&output));
+    assert_eq!(ran["stopped"]["step"], "gate", "{ran:#}");
+    let why = ran["stopped"]["why"].as_str().unwrap_or_default();
     assert!(
-        printed
-            .contains("docker-credential-osxkeychain, and Tenir reads no helper and no keychain"),
-        "{printed}"
+        why.starts_with(&format!("the registry {registry} asks for a sign-in"))
+            && why.ends_with("gh secret set TENIR_REGISTRY_AUTH --repo alice/tenir-record --env tenir-verify < <your read-only Docker configuration>"),
+        "{why}"
     );
     assert!(
         gate.host
             .machine
             .log("gh")
             .iter()
-            .all(|l| !l.starts_with("secret"))
+            .all(|l| !l.contains("TENIR_REGISTRY_AUTH")),
+        "Tenir sets no sign-in of its own"
+    );
+    // Once the person set it, the gate goes on.
+    Mock::given(method("GET"))
+        .and(path(
+            "/repos/alice/tenir-record/environments/tenir-verify/secrets/TENIR_REGISTRY_AUTH",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "name": "TENIR_REGISTRY_AUTH" })),
+        )
+        .with_priority(1)
+        .mount(&gate.github)
+        .await;
+    let output = gate.run();
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
+    assert_eq!(ids(&ran["done"]), ["gate"], "{ran:#}");
+}
+
+/// A registry anyone reads needs no sign-in on GitHub: nothing is asked of
+/// the person, and nothing is set.
+#[tokio::test]
+async fn a_registry_anyone_reads_asks_for_no_sign_in_on_github() {
+    let gate = Gate::new(GateWrong::default()).await;
+    let output = gate.run();
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    assert!(
+        gate.host
+            .machine
+            .log("gh")
+            .iter()
+            .all(|l| !l.contains("TENIR_REGISTRY_AUTH"))
+    );
+}
+
+/// The flags of 0.8.x that took credentials' files are gone, and a
+/// Secret's name is held to its shape before any step.
+#[tokio::test]
+async fn the_credential_files_flags_are_gone_and_a_secret_s_name_is_held_to_its_shape() {
+    let gate = Gate::new(GateWrong::default()).await;
+    for flag in ["--registry-auth", "--registry-read-auth"] {
+        let output = gate.host.tenir(&[
+            "onboard",
+            "--json",
+            "--until",
+            "gate",
+            "--api",
+            &gate.api,
+            flag,
+            "/home/me/auth.json",
+        ]);
+        assert_eq!(output.status.code(), Some(64), "{}", both(&output));
+        assert!(both(&output).contains(&format!("unexpected argument '{flag}'")));
+    }
+    let output = gate.host.tenir(&[
+        "onboard",
+        "--json",
+        "--until",
+        "gate",
+        "--api",
+        &gate.api,
+        "--push-secret",
+        "Acme_Push",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains("--push-secret names a Secret"),
+        "{}",
+        both(&output)
     );
     assert!(
         gate.requests()
@@ -6329,30 +6485,102 @@ async fn a_push_file_left_to_a_credential_helper_is_refused_before_any_step() {
     );
 }
 
+/// The Secrets the person names for the registry and has not made yet:
+/// the step preflight waits for them with the commands that make them,
+/// each from the person's own Docker configuration, and goes on once they
+/// are there.
 #[tokio::test]
-async fn the_step_install_writes_the_registry_s_secrets_from_the_files_and_a_pull_secret_when_asked()
- {
-    let push = format!("robot:{REGISTRY_TOKEN}\n");
-    let read = format!("reader:{REGISTRY_READ_TOKEN}\n");
-    let gate = Gate::with_files(
+async fn the_step_preflight_waits_for_the_named_registry_secrets_with_the_commands_that_make_them()
+{
+    let own = Own::new().await;
+    let names = [
+        "acme-registry-push",
+        "acme-registry-read",
+        "acme-registry-pull",
+    ];
+    let args = [
+        "--context",
+        CONTEXT,
+        "--registry",
+        own.registry.as_str(),
+        "--push-secret",
+        names[0],
+        "--read-secret",
+        names[1],
+        "--pull-secret",
+        names[2],
+    ];
+    let output = own.run(&args);
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(2), "{ran:#}\n{}", both(&output));
+    assert_eq!(ran["stopped"]["step"], "preflight", "{ran:#}");
+    assert_eq!(ran["stopped"]["reason"], "waits", "{ran:#}");
+    let why = ran["stopped"]["why"].as_str().unwrap_or_default();
+    assert!(
+        why.starts_with(&format!(
+            "The Secrets {} for the registry {} are not in tenir-system yet. Tenir writes no registry credential",
+            names.join(", "),
+            own.registry
+        )),
+        "{why}"
+    );
+    for name in names {
+        assert!(
+            why.contains(&format!(
+                "kubectl --context {CONTEXT} -n tenir-system create secret generic {name} --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<your Docker configuration>"
+            )),
+            "{why}"
+        );
+    }
+    let writes: Vec<String> = own
+        .cluster
+        .received_requests()
+        .await
+        .expect("recorded")
+        .iter()
+        .filter(|r| r.method.as_str() != "GET")
+        .map(|r| format!("{} {}", r.method, r.url.path()))
+        .collect();
+    assert!(writes.is_empty(), "{writes:#?}");
+
+    // Run again with no flags once they are there: the names were kept.
+    secrets_there(&own.cluster, &names).await;
+    let output = own.run(&[]);
+    let ran = parsed(&output);
+    assert!(
+        ids(&ran["done"]).iter().any(|id| id == "preflight"),
+        "{ran:#}\n{}",
+        both(&output)
+    );
+    assert_eq!(
+        own.host.state()["chosen"]["registryNames"],
+        json!({ "push": names[0], "read": names[1], "pull": names[2] })
+    );
+}
+
+/// The step install names the Secrets the person made and writes none:
+/// it is held back until each is there, then the keeper reads with the one named
+/// and Tenir's service accounts name the pull secret.
+#[tokio::test]
+async fn the_step_install_names_the_person_s_registry_secrets_and_writes_none() {
+    let names = [
+        "acme-registry-push",
+        "acme-registry-read",
+        "acme-registry-pull",
+    ];
+    let gate = Gate::with_names(
         GateWrong::default(),
-        &RegistryFiles {
-            push: Some(Box::leak(push.into_boxed_str())),
-            read: Some(Box::leak(read.into_boxed_str())),
-            pull_secret: true,
-        },
+        json!({ "push": names[0], "read": names[1], "pull": names[2] }),
     )
     .await;
     let output = gate.run();
     assert_eq!(output.status.code(), Some(0), "{}", both(&output));
     let host = registry_host(&gate);
     let image = format!("{host}/tenir/tenir@sha256:{}", "5".repeat(64));
-    let state_file = gate.host.machine.path("tenir/onboard/tenir.json");
-    let mut state: Value =
-        serde_json::from_str(&std::fs::read_to_string(&state_file).expect("state")).expect("JSON");
-    state["done"]["images"] = json!({ "at": "2026-11-28T00:00:00Z" });
-    state["images"] = json!({ "tenirImage": image });
-    std::fs::write(&state_file, state.to_string()).expect("state");
+    gate.change_state(|state| {
+        state["done"]["images"] = json!({ "at": "2026-11-28T00:00:00Z" });
+        state["images"] = json!({ "tenirImage": image });
+    });
     let printed = gate.host.machine.tenir(
         &[
             "install",
@@ -6371,26 +6599,35 @@ async fn the_step_install_writes_the_registry_s_secrets_from_the_files_and_a_pul
     let holds = Holds::default();
     holding_the_install(&gate._cluster, &holds, &objects).await;
 
+    // Not there yet: preflight, judged again on each run, holds the step
+    // install back and names them; nothing is applied.
+    let output = gate.host.tenir(&[
+        "onboard", "--json", "--until", "install", "--api", &gate.api,
+    ]);
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(2), "{ran:#}\n{}", both(&output));
+    assert_eq!(ran["stopped"]["step"], "install", "{ran:#}");
+    assert_eq!(ran["stopped"]["reason"], "waits", "{ran:#}");
+    let fix = &ran["stopped"]["fixes"][0];
+    assert_eq!(fix["id"], "cluster.preflight", "{ran:#}");
+    assert!(
+        fix["what"].as_str().unwrap_or_default().contains(&format!(
+            "the Secrets {} are not in tenir-system",
+            names.join(", ")
+        )),
+        "{ran:#}"
+    );
+    assert!(
+        holds.all().is_empty(),
+        "nothing applied before they are there"
+    );
+
+    secrets_there(&gate._cluster, &names).await;
     let output = gate.host.tenir(&[
         "onboard", "--json", "--until", "install", "--api", &gate.api,
     ]);
     let printed = both(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
-    let config = |name: &str, namespace: &str| -> Value {
-        let secret = holds.at(&format!("/api/v1/namespaces/{namespace}/secrets/{name}"));
-        assert_eq!(secret["type"], "kubernetes.io/dockerconfigjson", "{name}");
-        serde_json::from_str(
-            secret["stringData"][".dockerconfigjson"]
-                .as_str()
-                .expect("config"),
-        )
-        .expect("JSON")
-    };
-    let pushes = json!({ "auths": { host.as_str(): { "auth": basic("robot", REGISTRY_TOKEN) } } });
-    let reads =
-        json!({ "auths": { host.as_str(): { "auth": basic("reader", REGISTRY_READ_TOKEN) } } });
-    // The keeper's Deployment is applied only once each Secret that its pod
-    // mounts is there.
     let applied: Vec<String> = gate
         ._cluster
         .received_requests()
@@ -6400,102 +6637,55 @@ async fn the_step_install_writes_the_registry_s_secrets_from_the_files_and_a_pul
         .filter(|r| r.method.as_str() == "PATCH")
         .map(|r| r.url.path().to_owned())
         .collect();
-    let at = |path: &str| {
+    assert!(
         applied
             .iter()
-            .position(|p| p == path)
-            .unwrap_or_else(|| panic!("{path} was not applied: {applied:#?}"))
-    };
-    let deployment = at("/apis/apps/v1/namespaces/tenir-system/deployments/tenir-keeper");
-    for name in [
-        "tenir-registry-read",
-        "tenir-registry-push",
-        "tenir-github-app",
-    ] {
-        assert!(
-            at(&format!("/api/v1/namespaces/tenir-system/secrets/{name}")) < deployment,
-            "{name} comes after the keeper: {applied:#?}"
-        );
-    }
+            .all(|p| !p.contains("/secrets/acme-registry-")
+                && !p.contains("/secrets/tenir-registry-")),
+        "{applied:#?}"
+    );
     let settings = holds.at("/api/v1/namespaces/tenir-system/configmaps/tenir-keeper");
     assert_eq!(settings["data"]["TENIR_REGISTRY_READ"], "required");
-    assert_eq!(config("tenir-registry-push", "tenir-system"), pushes);
-    assert_eq!(config("tenir-registry-read", "tenir-system"), reads);
-    // The pull secret, in each of Tenir's namespaces, on every service
-    // account there, the default one too.
-    let namespaces: Vec<&str> = objects
-        .iter()
-        .filter(|o| o["kind"] == "Namespace")
-        .filter_map(|o| o["metadata"]["name"].as_str())
-        .collect();
-    assert!(!namespaces.is_empty());
-    for namespace in &namespaces {
-        assert_eq!(
-            config("tenir-registry-pull", namespace),
-            reads,
-            "{namespace}"
-        );
-        let default = holds.at(&format!(
-            "/api/v1/namespaces/{namespace}/serviceaccounts/default"
-        ));
-        assert_eq!(
-            default["imagePullSecrets"],
-            json!([{ "name": "tenir-registry-pull" }])
-        );
-    }
-    let keeper = holds.at("/api/v1/namespaces/tenir-system/serviceaccounts/tenir-keeper");
-    assert_eq!(
-        keeper["imagePullSecrets"],
-        json!([{ "name": "tenir-registry-pull" }])
-    );
+    assert_eq!(settings["data"]["TENIR_REGISTRY_READ_SECRET"], names[1]);
+    let keeper_pod = &holds.at("/apis/apps/v1/namespaces/tenir-system/deployments/tenir-keeper")["spec"]
+        ["template"]["spec"];
     assert!(
-        printed.contains("atelet, which pulls the tasks' images, never reads a pull secret"),
-        "{printed}"
+        keeper_pod["volumes"]
+            .as_array()
+            .expect("volumes")
+            .iter()
+            .any(|v| v["secret"]["secretName"] == names[1]),
+        "{keeper_pod:#}"
     );
-    for token in [REGISTRY_TOKEN, REGISTRY_READ_TOKEN] {
-        assert!(!printed.contains(token), "{printed}");
-    }
+    let keeper = holds.at("/api/v1/namespaces/tenir-system/serviceaccounts/tenir-keeper");
+    assert_eq!(keeper["imagePullSecrets"], json!([{ "name": names[2] }]));
 }
 
 #[tokio::test]
-async fn the_sample_is_pushed_with_tenir_s_file_alone_and_no_credential_is_printed() {
+async fn the_sample_is_pushed_on_the_cluster_with_the_person_s_secret_and_no_credential_reaches_the_machine()
+ {
     let mut sample = Sample::new(KeepWrong::default()).await;
     sample.pushed = holding_the_base(Served::asking("robot", REGISTRY_TOKEN).await);
     sample.reach();
-    // Without a file nothing is pushed, and what to give is said.
+    // The push Secret on the cluster does not sign in: nothing is pushed,
+    // and the Secret to fix is named.
     let output = sample.run(&["--yes", "--approve", "build,placement"]);
     let printed = both(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
     assert!(
-        printed.contains("give credentials that push to the registry with --registry-auth"),
+        printed.contains("the Secret tenir-registry-push may push to localhost:5002/lab"),
         "{printed}"
     );
-    assert!(sample.pushed.holds().manifests.is_empty());
-    // With a token that the registry does not take, neither.
-    let token_file = sample.host.machine.path("registry-push");
-    sample.change_state(|state| {
-        state["chosen"]["registryAuth"] = json!({ "push": token_file });
-    });
-    std::fs::write(&token_file, "robot:another-token-never-to-be-printed\n").expect("token file");
-    let output = sample.run(&["--yes", "--approve", "build,placement"]);
-    let printed = both(&output);
-    assert_eq!(output.status.code(), Some(1), "{printed}");
     assert!(
-        printed.contains("the credentials of --registry-auth must be able to push"),
+        printed.contains("the push Secret must hold credentials that may push"),
         "{printed}"
     );
-    assert!(!printed.contains("another-token"), "{printed}");
     assert!(sample.pushed.holds().manifests.is_empty());
-    std::fs::write(&token_file, format!("robot:{REGISTRY_TOKEN}\n")).expect("token file");
-    // A title that carries the token: shown hidden, by value.
-    sample
-        .world
-        .lock()
-        .expect("the world")
-        .pulls
-        .get_mut(&1)
-        .expect("ops' change")
-        .title = format!("The charter: a second team {REGISTRY_TOKEN}");
+    // Once the person put credentials that push in their Secret, the Job
+    // pushes with them. Tenir never held them on this machine.
+    let auth = base64_of(&format!("robot:{REGISTRY_TOKEN}"));
+    *sample.jobs.1.lock().expect("the Secret") =
+        Some(json!({ "auths": { "localhost:5002": { "auth": auth } } }).to_string());
     let output = sample.run(&["--yes", "--approve", "build,placement"]);
     let printed = both(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
@@ -6505,10 +6695,19 @@ async fn the_sample_is_pushed_with_tenir_s_file_alone_and_no_credential_is_print
         assert!(request.headers.get("authorization").is_none());
     }
     assert!(!printed.contains(REGISTRY_TOKEN), "{printed}");
+    assert!(!printed.contains(&auth), "{printed}");
+    let state = std::fs::read_to_string(sample.host.machine.path("tenir/onboard/lab.json"))
+        .expect("the state");
     assert!(
-        printed.contains("[REDACTED_SECRET:registry-credential]"),
-        "{printed}"
+        !state.contains(REGISTRY_TOKEN) && !state.contains(&auth),
+        "{state}"
     );
+}
+
+/// `text` in standard base64, as a Docker configuration's `auth` holds it.
+fn base64_of(text: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(text)
 }
 
 #[tokio::test]

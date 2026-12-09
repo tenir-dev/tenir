@@ -349,7 +349,8 @@ pub fn prepare_from(
     if let Some(registry) = snapshot
         .charters
         .get(&lab())
-        .and_then(|c| c.must_reuse.registry.as_ref())
+        .and_then(|c| c.registry())
+        .and_then(|registry| registry.mirror())
     {
         images::copy_all(&tenir_packs::mirror::release_copies(&packs, registry))?;
     } else {

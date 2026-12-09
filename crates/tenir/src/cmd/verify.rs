@@ -183,7 +183,8 @@ pub fn wraps_with(
         let registry = base
             .charters
             .get(cluster)
-            .and_then(|c| c.must_reuse.registry.as_ref());
+            .and_then(|c| c.registry())
+            .and_then(|registry| registry.mirror());
         let runner = mirror::pulled(runner, registry);
         let (image, original) = (placed.image.to_string(), placed.original.to_string());
         let found = runtime.block_on(check::check(&Check {

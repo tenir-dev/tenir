@@ -22,7 +22,23 @@ pub const DEFAULT_MEMORY: &str = "512Mi";
 pub const OVERHEAD_CPU_MILLIS: u128 = 250;
 pub const OVERHEAD_MEMORY_MIB: u128 = 256;
 
+/// How much more than a trial used Tenir drafts a run's limits with: half
+/// again, in memory and CPU. Preflight counts the worker pool with it too.
+pub const HEADROOM: f64 = 1.5;
+/// What a drafted run's memory is rounded up to, in bytes.
+pub const MEMORY_STEP: u64 = 64 << 20;
+
 pub(crate) const MIB_MILLIS: u128 = (1 << 20) * 1000;
+
+/// The most memory Tenir drafts for a run whose trial ran under the draft
+/// allocation's `memory_millis`: the trial's peak, at most that much, with
+/// [`HEADROOM`], rounded up to [`MEMORY_STEP`]. In thousandths of a byte.
+fn drafted_memory_millis(memory_millis: u128) -> u128 {
+    let peak = memory_millis / 1000;
+    let wanted = (peak as f64 * HEADROOM).ceil() as u128;
+    let step = u128::from(MEMORY_STEP);
+    wanted.div_ceil(step) * step * 1000
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolSize {
@@ -42,9 +58,11 @@ pub fn worker_pool<'a>(allocations: impl IntoIterator<Item = &'a WorkloadAllocat
 /// The pool that a charter's allocations make room for, before any task is
 /// accepted: one worker for AX's canary, one for each run that a team's
 /// allocation allows at once, and one for each of the draft's. A team's
-/// runs are counted as Tenir drafts a task, no bigger than a run of the
-/// draft allocation, and no bigger than the team's allocation split evenly
-/// over its runs. A task that asks for bigger runs, within its team's
+/// runs are counted as Tenir drafts a task from a trial under the draft
+/// allocation: no more CPU than the draft's, and no more memory than the
+/// trial's peak with headroom, so up to [`HEADROOM`] times the draft's,
+/// rounded up. Neither is more than the team's allocation split evenly over
+/// its runs. A task that asks for bigger runs, within its team's
 /// allocation, makes every worker bigger.
 pub fn charter_pool<'a>(
     teams: impl IntoIterator<Item = &'a Allocation>,
@@ -52,13 +70,16 @@ pub fn charter_pool<'a>(
 ) -> PoolSize {
     let teams = teams.into_iter().map(|team| {
         let runs = u128::from(team.at_once.max(1));
-        let cap = |of_draft: Option<u128>, share: u128| match of_draft {
-            Some(draft) => (share / runs).min(draft),
+        let cap = |as_drafted: Option<u128>, share: u128| match as_drafted {
+            Some(drafted) => (share / runs).min(drafted),
             None => share / runs,
         };
         Runs {
             cpu_millis: cap(draft.map(|d| d.cpu.millis()), team.cpu.millis()),
-            memory_millis: cap(draft.map(|d| d.memory.millis()), team.memory.millis()),
+            memory_millis: cap(
+                draft.map(|d| drafted_memory_millis(d.memory.millis())),
+                team.memory.millis(),
+            ),
             at_once: team.at_once,
         }
     });
@@ -182,14 +203,36 @@ mod tests {
     }
 
     /// `tenir onboard`'s charter: one team of one run at once, and a draft
-    /// of 500m and 512Mi. The team's run is counted as big as a draft's.
+    /// of 500m and 512Mi. The team's run is counted as Tenir drafts it from
+    /// a trial that peaked at the draft's 512Mi: 500m, and 768Mi with
+    /// headroom, which the team's 1Gi allows.
     #[test]
     fn the_quickstart_s_charter_makes_room_for_three_workers() {
         let team = share("1", "1Gi", 1);
         let draft = share("500m", "512Mi", 1);
         assert_eq!(
             shown(&charter_pool([&team], Some(&draft))),
-            (3, "750m", "768Mi")
+            (3, "750m", "1Gi")
+        );
+    }
+
+    /// A drafted run's memory is the trial's peak with headroom, rounded up
+    /// to 64Mi, as `tenir-keeper`'s draft has it, and never more than the
+    /// team's share of a run.
+    #[test]
+    fn a_drafted_run_s_memory_has_headroom_within_the_share() {
+        let draft = share("500m", "300Mi", 1);
+        let ample = share("1", "4Gi", 1);
+        assert_eq!(
+            shown(&charter_pool([&ample], Some(&draft))),
+            (3, "750m", "768Mi"),
+            "300Mi with headroom is 450Mi, rounded up to 512Mi"
+        );
+        let tight = share("1", "600Mi", 1);
+        assert_eq!(
+            shown(&charter_pool([&tight], Some(&share("500m", "512Mi", 1)))),
+            (3, "750m", "856Mi"),
+            "the share's 600Mi, not 768Mi"
         );
     }
 
@@ -206,7 +249,7 @@ mod tests {
         let draft = share("1", "2Gi", 1);
         assert_eq!(
             shown(&charter_pool([&small, &other], Some(&draft))),
-            (5, "1250m", "2304Mi")
+            (5, "1250m", "3328Mi")
         );
     }
 

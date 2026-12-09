@@ -394,11 +394,18 @@ struct Node {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Registry {
-    repository: String,
+    wraps: String,
+    mirror: Option<String>,
+    push_secret: Option<String>,
+    read_secret: Option<String>,
+    pull_secret: Option<String>,
 }
 
-const REUSE_BLOCK: &str = "# What Tenir must reuse, for example { gitops: argo-cd, registry: ghcr.io/acme/agents }.\nmustReuse: {}\n";
+const REUSE_BLOCK: &str =
+    "# What Tenir must reuse, for example { gitops: argo-cd }.\nmustReuse: {}\n";
+const REGISTRY_EXAMPLE: &str = "# The registry Tenir pushes wrapped images to, and the Secrets you make for it\n# in tenir-system, for example:\n# registry: { wraps: registry.example.com/acme/agents, pushSecret: tenir-registry-push }\n";
 const FIRST_FIELD: &str = "kind: Charter\n";
 
 /// The charter draft with what preflight found: what must be reused, and a
@@ -422,18 +429,51 @@ fn from_preflight(charter: &str, text: &str, name: &str) -> anyhow::Result<Strin
         }
         _ => reuse_note.push_str(" No GitOps engine is there, so Tenir installs Argo CD."),
     }
-    if let Some(registry) = &report.observed.registry {
-        let path = RegistryPath::parse(&registry.repository)
-            .map_err(anyhow::Error::msg)
-            .context("the registry in the preflight report")?;
-        reuse.push(format!("registry: {path}"));
-    }
     let reuse_line = format!("mustReuse: {{ {} }}", reuse.join(", "));
+    let mut registry_block = None;
     let reuse_line = if reuse.is_empty() {
         "mustReuse: {}".to_owned()
     } else {
         reuse_line
     };
+    if let Some(registry) = &report.observed.registry {
+        let path = RegistryPath::parse(&registry.wraps)
+            .map_err(anyhow::Error::msg)
+            .context("the registry in the preflight report")?;
+        let mut fields = vec![
+            format!("wraps: {path}"),
+            format!(
+                "pushSecret: {}",
+                registry
+                    .push_secret
+                    .as_deref()
+                    .unwrap_or(super::registry_secrets::DEFAULT_PUSH_SECRET)
+            ),
+        ];
+        if let Some(mirror) = &registry.mirror {
+            let mirror = RegistryPath::parse(mirror)
+                .map_err(anyhow::Error::msg)
+                .context("the mirror in the preflight report")?;
+            fields.insert(1, format!("mirror: {mirror}"));
+        }
+        fields.extend(
+            registry
+                .read_secret
+                .as_ref()
+                .map(|s| format!("readSecret: {s}")),
+        );
+        fields.extend(
+            registry
+                .pull_secret
+                .as_ref()
+                .map(|s| format!("pullSecret: {s}")),
+        );
+        registry_block = Some(format!(
+            "# The registry Tenir pushes wrapped images to, from preflight, and the Secrets\n# you make for it in {}.\nregistry: {{ {} }}\n",
+            super::registry_secrets::namespace(),
+            fields.join(", ")
+        ));
+    }
 
     let mut seen = vec![preflight_line(&report)];
     let open: Vec<String> = report
@@ -472,9 +512,13 @@ fn from_preflight(charter: &str, text: &str, name: &str) -> anyhow::Result<Strin
     });
     let note: String = seen.iter().map(|line| format!("# {line}\n")).collect();
 
-    Ok(charter
+    let charter = charter
         .replacen(FIRST_FIELD, &format!("{note}{FIRST_FIELD}"), 1)
-        .replacen(REUSE_BLOCK, &format!("{reuse_note}\n{reuse_line}\n"), 1))
+        .replacen(REUSE_BLOCK, &format!("{reuse_note}\n{reuse_line}\n"), 1);
+    Ok(match registry_block {
+        Some(block) => charter.replacen(REGISTRY_EXAMPLE, &block, 1),
+        None => charter,
+    })
 }
 
 fn preflight_line(report: &Preflight) -> String {

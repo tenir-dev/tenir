@@ -32,13 +32,13 @@ pub fn namespace() -> String {
 pub struct SnapshotStorageArgs {
     /// One of Agent Substrate's storage settings, KEY=VALUE, under the
     /// installer's own name: storage.snapshotLocation, which is needed,
-    /// such as s3://acme-snapshots/ or gs://acme-snapshots/, the other
+    /// such as s3://acme-snapshots/, the other
     /// storage.* settings, and gcp.projectID. Repeat it for each.
     #[arg(long = "snapshot-setting", value_name = "KEY=VALUE")]
     pub snapshot_setting: Vec<String>,
     /// One variable of the object-store plugin's environment, NAME=VALUE,
-    /// such as ATE_STORAGE_BACKEND=s3 or AWS_ENDPOINT_URL=https://.... The
-    /// plugin speaks S3 and GCS; without any, GCS. Repeat it for each.
+    /// such as ATE_STORAGE_BACKEND=s3 or AWS_ENDPOINT_URL=https://.... Without
+    /// any, the plugin's default backend. Repeat it for each.
     #[arg(long = "snapshot-plugin-env", value_name = "NAME=VALUE")]
     pub snapshot_plugin_env: Vec<String>,
     /// A Secret you made in ate-system whose keys become the plugin's
@@ -159,7 +159,7 @@ pub fn secret_commands(
 
 /// `text` as one word of a POSIX shell: as it is when it holds nothing the
 /// shell reads as its own, else in single quotes.
-fn shell_word(text: &str) -> String {
+pub(crate) fn shell_word(text: &str) -> String {
     let plain = !text.is_empty()
         && text
             .bytes()
@@ -203,7 +203,7 @@ mod tests {
             ]),
             &strings(&[
                 "ATE_STORAGE_BACKEND=s3",
-                "AWS_ENDPOINT_URL=https://fsn1.your-objectstorage.com",
+                "AWS_ENDPOINT_URL=https://objects.example.com",
             ]),
             Some("acme-snapshot-keys"),
         )
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(storage.location(), Some("s3://acme-snapshots/"));
         assert_eq!(
             charter_lines(&storage),
-            "snapshotStorage:\n  settings:\n    storage.bucketName: \"acme-snapshots\"\n    storage.snapshotLocation: \"s3://acme-snapshots/\"\n  plugin:\n    \"ATE_STORAGE_BACKEND\": \"s3\"\n    \"AWS_ENDPOINT_URL\": \"https://fsn1.your-objectstorage.com\"\n  secret: acme-snapshot-keys\n"
+            "snapshotStorage:\n  settings:\n    storage.bucketName: \"acme-snapshots\"\n    storage.snapshotLocation: \"s3://acme-snapshots/\"\n  plugin:\n    \"ATE_STORAGE_BACKEND\": \"s3\"\n    \"AWS_ENDPOINT_URL\": \"https://objects.example.com\"\n  secret: acme-snapshot-keys\n"
         );
     }
 

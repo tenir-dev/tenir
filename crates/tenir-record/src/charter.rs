@@ -22,7 +22,8 @@
 //!     namespaces: [helpdesk]      # pods in these namespaces
 //! reach:
 //!   growth: { credentials: [growth-openai], hosts: [api.github.com] }
-//! mustReuse: { gitops: argo-cd, registry: ghcr.io/acme/agents }
+//! mustReuse: { gitops: argo-cd }
+//! registry: { wraps: registry.example.com/acme/agents, pushSecret: acme-registry-push }
 //! authority: { workload-same-version: alone, platform-patch: alone, ... }
 //! pins: [{ component: ax, version: 68877621f9e2, until: 2027-01-31 }]
 //! notify: { ops: tenir-notify-ops, teams: { growth: tenir-notify-growth } }
@@ -85,6 +86,11 @@ pub struct Charter {
     /// What Tenir must reuse instead of installing its own.
     #[serde(default)]
     pub must_reuse: MustReuse,
+    /// The registry Tenir pushes the images it builds to, the Secrets it
+    /// uses there, and where pack images are pulled from. Without it, Tenir
+    /// wraps no team's image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<Registry>,
     /// For every class of change, whether Tenir may make it alone, must ask
     /// the owning crew, or must never make it.
     pub authority: BTreeMap<AuthorityClass, Authority>,
@@ -285,9 +291,124 @@ pub struct MustReuse {
     /// Argo CD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gitops: Option<GitOps>,
-    /// Where Tenir pushes the images it wraps.
+    /// The older form of `registry`: one registry that Tenir pushes the
+    /// images it wraps to and pulls every pack image from, with the Secrets
+    /// tenir-registry-push and tenir-registry-read. A charter names the
+    /// registry here or under `registry`, not both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryPath>,
+}
+
+/// The registry, as the user set it up: Tenir pushes what it builds there,
+/// with a Secret the user made, and pulls pack images from a mirror only
+/// when the charter names one. The Secrets are in Tenir's namespace,
+/// `tenir-system`, of type `kubernetes.io/dockerconfigjson`. Tenir reads
+/// none of their values itself: the pods that use them mount them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Registry {
+    /// Where Tenir pushes the images it builds: each team's wrapped image.
+    pub wraps: RegistryPath,
+    /// Where every pack image is pulled from, under the digest the release
+    /// pins. The user copies the images in, with `tenir copy-images` if
+    /// they like. Without it, each image is pulled from where the release
+    /// pins it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<RegistryPath>,
+    /// The Secret that the wrap Jobs push to `wraps` with.
+    pub push_secret: Name,
+    /// The Secret that the keeper reads `wraps`, the declared images and
+    /// Tenir's releases with. Without it, `pushSecret`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_secret: Option<Name>,
+    /// The Secret that Tenir's service accounts name for kubelet's pulls.
+    /// Without it, the nodes pull as they are set up to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_secret: Option<Name>,
+}
+
+/// The registry a charter names, in either form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryUse<'a> {
+    /// `registry`, with the Secrets the user named.
+    Named(&'a Registry),
+    /// `mustReuse.registry`: one registry for the wraps and the pack
+    /// images, with the fixed Secrets that onboarding used to write. It
+    /// means what it did before `registry` came: the keeper reads with
+    /// [`RegistryUse::OLDER_READ_SECRET`] while that Secret is there.
+    Older(&'a RegistryPath),
+}
+
+impl<'a> RegistryUse<'a> {
+    /// The push Secret of `mustReuse.registry`.
+    pub const OLDER_PUSH_SECRET: &'static str = "tenir-registry-push";
+    /// The read Secret of `mustReuse.registry`.
+    pub const OLDER_READ_SECRET: &'static str = "tenir-registry-read";
+
+    /// Where Tenir pushes the images it wraps.
+    pub fn wraps(self) -> &'a RegistryPath {
+        match self {
+            RegistryUse::Named(registry) => &registry.wraps,
+            RegistryUse::Older(path) => path,
+        }
+    }
+
+    /// Where pack images are pulled from, when not from where the release
+    /// pins them.
+    pub fn mirror(self) -> Option<&'a RegistryPath> {
+        match self {
+            RegistryUse::Named(registry) => registry.mirror.as_ref(),
+            RegistryUse::Older(path) => Some(path),
+        }
+    }
+
+    /// The Secret the wrap Jobs push with.
+    pub fn push_secret(self) -> &'a str {
+        match self {
+            RegistryUse::Named(registry) => registry.push_secret.as_str(),
+            RegistryUse::Older(_) => Self::OLDER_PUSH_SECRET,
+        }
+    }
+
+    /// The Secret the keeper reads the registry with.
+    pub fn read_secret(self) -> &'a str {
+        match self {
+            RegistryUse::Named(registry) => registry
+                .read_secret
+                .as_ref()
+                .unwrap_or(&registry.push_secret)
+                .as_str(),
+            RegistryUse::Older(_) => Self::OLDER_READ_SECRET,
+        }
+    }
+
+    /// The Secret Tenir's service accounts and Jobs name for kubelet's
+    /// pulls. `mustReuse.registry` names none in what Tenir renders: a pull
+    /// secret that onboarding wrote stays where it put it.
+    pub fn pull_secret(self) -> Option<&'a str> {
+        match self {
+            RegistryUse::Named(registry) => registry.pull_secret.as_ref().map(Name::as_str),
+            RegistryUse::Older(_) => None,
+        }
+    }
+
+    /// The Secrets the charter names, each once, in the order push, read,
+    /// pull. `mustReuse.registry` names none.
+    pub fn named_secrets(self) -> Vec<&'a str> {
+        let RegistryUse::Named(registry) = self else {
+            return Vec::new();
+        };
+        let mut secrets = vec![registry.push_secret.as_str()];
+        for secret in [&registry.read_secret, &registry.pull_secret]
+            .into_iter()
+            .flatten()
+        {
+            if !secrets.contains(&secret.as_str()) {
+                secrets.push(secret.as_str());
+            }
+        }
+        secrets
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -456,20 +577,20 @@ pub enum SnapshotStorage {
 
 /// Agent Substrate's storage settings and the environment of its
 /// object-store plugin, under their own names, which Tenir passes on
-/// unchanged and keeps no list of. The plugin speaks S3 and GCS.
+/// unchanged and keeps no list of: which stores the plugin speaks is
+/// upstream's to say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SnapshotSettings {
     /// The installer's storage settings: `storage.snapshotLocation`, which
-    /// is needed, such as `s3://acme-snapshots/` or `gs://acme-snapshots/`,
+    /// is needed, such as `s3://acme-snapshots/`,
     /// and the others of the `storage.` group, such as `storage.bucketName`
     /// and `storage.transferGSAName`, and `gcp.projectID`.
     #[schemars(extend("propertyNames" = { "pattern": "^(storage\\.[A-Za-z][A-Za-z0-9]*|gcp\\.projectID)$" }))]
     pub settings: BTreeMap<String, String>,
     /// The environment of both object-store plugin sidecars, such as
-    /// `ATE_STORAGE_BACKEND: s3` and the `AWS_*` variables its S3 backend
-    /// reads. Without it, the plugin's default backend, GCS, with the
-    /// credentials of the pods' identity.
+    /// `ATE_STORAGE_BACKEND` and the variables its backend reads. Without
+    /// it, the plugin's default backend, with the pods' own identity.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("propertyNames" = { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }))]
     pub plugin: BTreeMap<String, String>,
@@ -498,7 +619,7 @@ impl SnapshotSettings {
             problems.push((
                 "settings".to_owned(),
                 format!(
-                    "{SNAPSHOT_LOCATION} is missing: Agent Substrate keeps snapshots under it, such as s3://<bucket>/ or gs://<bucket>/"
+                    "{SNAPSHOT_LOCATION} is missing: Agent Substrate keeps snapshots under it, such as <scheme>://<bucket>/"
                 ),
             ));
         }
@@ -548,7 +669,7 @@ const PLAIN: &str =
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SnapshotBucket {
     /// Where the object store answers, such as
-    /// `https://fsn1.your-objectstorage.com`.
+    /// `https://objects.example.com`.
     pub endpoint: StorageEndpoint,
     /// The bucket, which must exist.
     pub bucket: BucketName,
@@ -688,6 +809,16 @@ impl DatabaseVolume {
 impl Charter {
     pub fn is_held(&self) -> bool {
         self.state == CharterState::Held
+    }
+
+    /// The registry the charter names, under `registry` or in the older
+    /// `mustReuse.registry`.
+    pub fn registry(&self) -> Option<RegistryUse<'_>> {
+        match (&self.registry, &self.must_reuse.registry) {
+            (Some(registry), _) => Some(RegistryUse::Named(registry)),
+            (None, Some(path)) => Some(RegistryUse::Older(path)),
+            (None, None) => None,
+        }
     }
 
     pub fn is_ops(&self, login: &str) -> bool {
@@ -930,6 +1061,13 @@ impl Validate for Charter {
             for (field, problem) in settings.problems() {
                 errors.push(format!("snapshotStorage.{field}"), problem);
             }
+        }
+
+        if self.registry.is_some() && self.must_reuse.registry.is_some() {
+            errors.push(
+                "mustReuse.registry",
+                "is the older form of registry: name the registry under registry alone",
+            );
         }
 
         if let Some(size) = self.database_volume.as_ref().and_then(|v| v.size.as_ref())

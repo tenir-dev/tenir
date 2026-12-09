@@ -24,8 +24,8 @@ pub struct Render {
     /// it replaces the generated files that are there.
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// Print the images to copy into the charter's registry, `from to` on
-    /// each line, instead of rendering.
+    /// Print the images to copy into the charter's mirror, `from to` on
+    /// each line, instead of rendering. Without a mirror, nothing.
     #[arg(long)]
     pub copies: bool,
 }
@@ -48,7 +48,8 @@ pub fn run(args: &Render) -> anyhow::Result<ExitCode> {
         let registry = record
             .charters
             .get(&cluster)
-            .and_then(|c| c.must_reuse.registry.as_ref());
+            .and_then(|c| c.registry())
+            .and_then(|registry| registry.mirror());
         if let (Some(registry), Some(platform)) = (registry, record.platforms.get(&cluster)) {
             for copy in mirror::copies(&packs, platform, registry) {
                 println!("{} {}", copy.from, copy.to);

@@ -22,6 +22,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `people` | `People` | yes |  |
 | `pins` | list of `Pin` | no | Components that must stay where they are. |
 | `reach` | object | no | What each team's workloads may reach. |
+| `registry` | `Registry` | no | The registry Tenir pushes the images it builds to, the Secrets it uses there, and where pack images are pulled from. Without it, Tenir wraps no team's image. |
 | `slack` | `Slack` | no | Tenir in Slack. Without it, Tenir is in no channel. |
 | `snapshotStorage` | `SnapshotStorage` | no | Where Agent Substrate keeps sandbox snapshots: its own storage settings and its object-store plugin's environment, which Tenir passes on unchanged. Its keys are not in the record: ops make them where the plugin reads them. |
 | `state` | `CharterState` | no | `held` stops every change from Tenir until ops sets `active` again. |
@@ -149,7 +150,7 @@ One of: string.
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `gitops` | `GitOps` | no | The GitOps engine already on the cluster. Without it, Tenir installs Argo CD. |
-| `registry` | `RegistryPath` | no | Where Tenir pushes the images it wraps. |
+| `registry` | `RegistryPath` | no | The older form of `registry`: one registry that Tenir pushes the images it wraps to and pulls every pack image from, with the Secrets tenir-registry-push and tenir-registry-read. A charter names the registry here or under `registry`, not both. |
 
 ### `Name`
 
@@ -199,9 +200,21 @@ One of: string or number.
 | `credentials` | list of `Name` | no | Credentials the team's workloads may have injected, by name. |
 | `hosts` | list of `Host` | no | Hosts the team's workloads may call. |
 
+### `Registry`
+
+The registry, as the user set it up: Tenir pushes what it builds there, with a Secret the user made, and pulls pack images from a mirror only when the charter names one. The Secrets are in Tenir's namespace, `tenir-system`, of type `kubernetes.io/dockerconfigjson`. Tenir reads none of their values itself: the pods that use them mount them.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `mirror` | `RegistryPath` | no | Where every pack image is pulled from, under the digest the release pins. The user copies the images in, with `tenir copy-images` if they like. Without it, each image is pulled from where the release pins it. |
+| `pullSecret` | `Name` | no | The Secret that Tenir's service accounts name for kubelet's pulls. Without it, the nodes pull as they are set up to. |
+| `pushSecret` | `Name` | yes | The Secret that the wrap Jobs push to `wraps` with. |
+| `readSecret` | `Name` | no | The Secret that the keeper reads `wraps`, the declared images and Tenir's releases with. Without it, `pushSecret`. |
+| `wraps` | `RegistryPath` | yes | Where Tenir pushes the images it builds: each team's wrapped image. |
+
 ### `RegistryPath`
 
-A registry path such as ghcr.io/acme/agents.
+A registry path such as registry.example.com/acme/agents.
 
 One of: string.
 
@@ -233,18 +246,18 @@ A bucket in an S3-compatible object store, the form that Tenir 0.8.0 and 0.8.1 w
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `bucket` | `BucketName` | yes | The bucket, which must exist. |
-| `endpoint` | `StorageEndpoint` | yes | Where the object store answers, such as `https://fsn1.your-objectstorage.com`. |
+| `endpoint` | `StorageEndpoint` | yes | Where the object store answers, such as `https://objects.example.com`. |
 | `region` | `StorageRegion` | no | The store's region. Without it, `us-east-1`, which stores with no regions of their own accept. |
 
 ### `SnapshotSettings`
 
-Agent Substrate's storage settings and the environment of its object-store plugin, under their own names, which Tenir passes on unchanged and keeps no list of. The plugin speaks S3 and GCS.
+Agent Substrate's storage settings and the environment of its object-store plugin, under their own names, which Tenir passes on unchanged and keeps no list of: which stores the plugin speaks is upstream's to say.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `plugin` | map of string | no | The environment of both object-store plugin sidecars, such as `ATE_STORAGE_BACKEND: s3` and the `AWS_*` variables its S3 backend reads. Without it, the plugin's default backend, GCS, with the credentials of the pods' identity. |
+| `plugin` | map of string | no | The environment of both object-store plugin sidecars, such as `ATE_STORAGE_BACKEND` and the variables its backend reads. Without it, the plugin's default backend, with the pods' own identity. |
 | `secret` | `Name` | no | A Secret that ops made in `ate-system`, whose keys become the plugin's environment too, such as an S3 store's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Tenir checks that it is there and never reads it. |
-| `settings` | map of string | yes | The installer's storage settings: `storage.snapshotLocation`, which is needed, such as `s3://acme-snapshots/` or `gs://acme-snapshots/`, and the others of the `storage.` group, such as `storage.bucketName` and `storage.transferGSAName`, and `gcp.projectID`. |
+| `settings` | map of string | yes | The installer's storage settings: `storage.snapshotLocation`, which is needed, such as `s3://acme-snapshots/`, and the others of the `storage.` group, such as `storage.bucketName` and `storage.transferGSAName`, and `gcp.projectID`. |
 
 ### `SnapshotStorage`
 

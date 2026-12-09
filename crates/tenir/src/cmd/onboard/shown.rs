@@ -70,7 +70,6 @@ pub fn hold_kept(state: Option<&State>) {
                 hold_file("webhook-secret", file);
             }
         }
-        super::credentials::hold(&state.chosen.registry_auth);
     }
     if let Ok(Some(sign_in)) = crate::cmd::login::load() {
         hold("token", &sign_in.token);

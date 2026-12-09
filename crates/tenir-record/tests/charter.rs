@@ -4,7 +4,7 @@
 mod common;
 
 use tenir_record::Charter;
-use tenir_record::charter::{Authority, AuthorityClass, Sandbox, WorkloadType};
+use tenir_record::charter::{Authority, AuthorityClass, RegistryUse, Sandbox, WorkloadType};
 use tenir_record::name::Name;
 
 #[test]
@@ -95,4 +95,56 @@ fn a_team_s_own_workloads_may_call_its_agents_and_others_need_the_charter() {
     assert!(lab.lets_call(&support, &caller("support/triage")));
     assert!(!lab.lets_call(&support, &caller("growth/crawler")));
     assert!(!lab.lets_call(&support, &caller("pod:helpdesk/web")));
+}
+
+#[test]
+fn the_registry_block_names_what_the_older_form_fixed() {
+    let charters = common::assert_all_load::<Charter>("charters/valid");
+    let charter = |file: &str| {
+        charters
+            .iter()
+            .find(|(path, _)| path.ends_with(file))
+            .map(|(_, charter)| charter)
+            .unwrap()
+    };
+
+    let named = charter("valid/registry.yaml").registry().unwrap();
+    assert!(matches!(named, RegistryUse::Named(_)));
+    assert_eq!(named.wraps().as_str(), "ghcr.io/acme/agents");
+    assert_eq!(
+        named.mirror().map(|m| m.as_str()),
+        Some("registry.acme.internal/mirror")
+    );
+    assert_eq!(named.push_secret(), "acme-registry-push");
+    assert_eq!(named.read_secret(), "acme-registry-read");
+    assert_eq!(named.pull_secret(), Some("acme-registry-pull"));
+    assert_eq!(
+        named.named_secrets(),
+        [
+            "acme-registry-push",
+            "acme-registry-read",
+            "acme-registry-pull"
+        ]
+    );
+
+    // Without a mirror, pack images come from where the release pins them,
+    // and the keeper reads with the push Secret.
+    let wraps = charter("registry-wraps-only.yaml").registry().unwrap();
+    assert_eq!(wraps.mirror(), None);
+    assert_eq!(wraps.read_secret(), "acme-registry-push");
+    assert_eq!(wraps.pull_secret(), None);
+    assert_eq!(wraps.named_secrets(), ["acme-registry-push"]);
+
+    // mustReuse.registry means what it meant: one registry for both, and the
+    // Secrets that onboarding used to write, none of which the charter names.
+    let older = charter("valid/lab.yaml").registry().unwrap();
+    assert!(matches!(older, RegistryUse::Older(_)));
+    assert_eq!(older.wraps().as_str(), "ghcr.io/acme/agents");
+    assert_eq!(older.mirror(), Some(older.wraps()));
+    assert_eq!(older.push_secret(), "tenir-registry-push");
+    assert_eq!(older.read_secret(), "tenir-registry-read");
+    assert_eq!(older.pull_secret(), None);
+    assert!(older.named_secrets().is_empty());
+
+    assert!(charter("minimal.yaml").registry().is_none());
 }

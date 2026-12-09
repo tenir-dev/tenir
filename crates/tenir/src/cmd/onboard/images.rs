@@ -1,263 +1,247 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The step `images`: every image this release runs, copied into the
-//! cluster's registry by digest, Tenir's own last, so that the cluster
-//! pulls only from the registry its owners chose. An image there already is
-//! left alone, so a run again copies only what is missing. With
-//! `--images-from`, the images come from OCI image layouts on disk, for a
-//! machine that cannot read the registries that hold them.
-
-use std::path::Path;
+//! The step `images`: Tenir's own image, pinned by digest for the step
+//! `install`, and, when the person names a mirror, a check that the mirror
+//! holds every image this release runs. Onboarding copies nothing: copying
+//! into a mirror is the person's step, with `tenir copy-images` if they like.
+//! It reads as anyone, so it needs no credential of the person's; an image
+//! it cannot read from here is left for the cluster to pull with its own.
 
 use serde::{Deserialize, Serialize};
-use tenir_oci::copy::JOBS;
-use tenir_oci::registry::CredentialSource;
-use tenir_record::values::RegistryPath;
-
-use crate::cmd::copy_images::{self, Outcome, Report};
+use tenir_oci::registry::{Access, CredentialSource, Probe};
+use tenir_packs::mirror;
+use tenir_record::values::{ImageRef, RegistryPath};
 
 /// What the step leaves for the step `install`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Made {
-    /// Tenir's own image in the cluster's registry, pinned by its digest,
-    /// as `tenir install --image` takes it.
+    /// Tenir's own image, as `tenir install --image` takes it: pinned by
+    /// its digest when it could be read, else by the release's tag.
     pub tenir_image: String,
 }
 
 pub struct Inputs<'a> {
-    /// The registry the person named, such as `ghcr.io/acme/agents`.
-    pub registry: &'a str,
-    /// The repository Tenir's own image is copied from, under this
+    /// The repository Tenir's own image is published in, under this
     /// release's tag.
     pub repository: &'a str,
-    /// What every registry is read and the person's pushed with: the
-    /// Docker configuration of `--registry-auth`, read as a file alone.
-    pub credentials: &'a CredentialSource,
-    /// A folder of OCI image layouts the images are read from, when the
-    /// person gave one: those it does not hold come from their registries.
-    pub layouts: Option<&'a Path>,
-    /// Says how each image ended, as it ends.
+    /// The mirror the charter names, which every pack image is pulled from.
+    pub mirror: Option<&'a str>,
+    /// Says what it reads, as it goes.
     pub say: &'a dyn Fn(&str),
 }
 
-/// How the copy ended, for the run.
+/// How the step ended, for the run.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ended {
-    /// Every image is in the registry.
-    Done { made: Made, note: String },
-    /// Registries refused images for want of the person's credentials, and
-    /// nothing else failed: what the person does before a run again.
+    Done {
+        made: Made,
+        note: String,
+    },
+    /// The mirror lacks images: what the person copies before a run again.
     Waits(String),
 }
 
-/// Copies the release into the cluster's registry, with the credentials of
-/// the person's file for the registries it reads and the one it pushes to.
-pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
-    let registry = RegistryPath::parse(inputs.registry)
-        .map_err(|e| anyhow::anyhow!("the cluster's registry: {e}"))?;
-    let layouts = inputs.layouts.map(copy_images::open_layouts).transpose()?;
-    let report = copy_images::copy_release(
-        &registry,
-        inputs.repository,
-        inputs.credentials,
-        &[],
-        JOBS,
-        layouts.as_ref(),
-        |outcome| {
-            (inputs.say)(&said(&outcome));
+/// What a read as anyone found of one image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    There {
+        digest: String,
+    },
+    Missing,
+    /// It could not be read from here: a sign-in, or no answer.
+    Unread(String),
+}
+
+async fn seen(image: &str) -> Seen {
+    let Ok(parsed) = ImageRef::parse(image) else {
+        return Seen::Unread(format!("{image} is not an image reference"));
+    };
+    let repository = parsed
+        .name()
+        .rsplit_once('/')
+        .map_or(parsed.name(), |(repository, _)| repository)
+        .to_owned();
+    let probe = Probe {
+        repository,
+        image: Some(image.to_owned()),
+        push: false,
+        credentials: CredentialSource::None,
+    };
+    match tenir_oci::probe(&probe).await {
+        Ok(report) => match report.anonymous_pull {
+            Access::Allowed { digest } => Seen::There { digest },
+            Access::Missing => Seen::Missing,
+            Access::Denied { reason }
+            | Access::Unreachable { reason }
+            | Access::Failed { reason } => Seen::Unread(reason),
         },
-    )
-    .await?;
-    ended(&report)
-}
-
-/// One line for an image, as it ends.
-fn said(outcome: &Outcome<'_>) -> String {
-    match outcome {
-        Outcome::Copied { copied, .. } if copied.already_there => {
-            format!("{} is there already", copied.to)
-        }
-        Outcome::Copied { copied, took } => format!(
-            "copied {}: {} of {} blobs, {:.1} MB, in {:.1}s",
-            copied.to,
-            copied.copied,
-            copied.blobs,
-            copied.bytes_copied as f64 / 1_000_000.0,
-            took.as_secs_f64()
-        ),
-        Outcome::Failed { error } => format!("not copied: {error}"),
+        Err(e) => Seen::Unread(e.to_string()),
     }
 }
 
-/// The registry an image is read from: its first name when that names a
-/// host, else Docker Hub.
-fn host(image: &str) -> &str {
-    match image.split_once('/') {
-        Some((first, _)) if first.contains(['.', ':']) || first == "localhost" => first,
-        _ => "docker.io",
+/// Tenir's image pinned by the digest `seen` gives, or by its tag.
+fn pinned(image: &str, seen: &Seen) -> String {
+    match seen {
+        Seen::There { digest } => format!("{image}@{digest}"),
+        _ => image.to_owned(),
     }
 }
 
-/// The step's end, from what the copy reported.
-pub fn ended(report: &Report) -> anyhow::Result<Ended> {
-    let copied = report.images.len();
-    let all = copied + report.failed.len();
-    if report.failed.is_empty() {
-        let Some(tenir_image) = report.tenir_image.clone() else {
-            anyhow::bail!(
-                "this build's packs name no image of Tenir's own, so there is nothing to install"
-            );
-        };
-        let there = report.images.iter().filter(|c| c.already_there).count();
+pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
+    let packs = crate::cmd::packs()?;
+    let Some(published) = mirror::tenir_image(&packs, inputs.repository) else {
+        anyhow::bail!(
+            "this build's packs name no image of Tenir's own, so there is nothing to install"
+        );
+    };
+    let Some(mirror_path) = inputs.mirror else {
+        let seen = seen(&published).await;
+        let tenir_image = pinned(&published, &seen);
         return Ok(Ended::Done {
             note: format!(
-                "{all} images: {} copied, {there} there already; Tenir's own is {tenir_image}",
-                copied - there
+                "Tenir's own image is {tenir_image}; the cluster pulls every pack image from where the release pins it"
             ),
             made: Made { tenir_image },
         });
-    }
-    let sign_in: Vec<String> = report
-        .sign_in
-        .iter()
-        .map(|host| {
-            format!(
-                "give {host}'s credentials in the Docker configuration that --registry-auth names"
-            )
-        })
-        .collect();
-    let others: Vec<&str> = report
-        .failed
-        .iter()
-        .filter(|f| !report.sign_in.iter().any(|h| h == host(&f.image)))
-        .map(|f| f.error.as_str())
-        .collect();
-    let failed = report.failed.len();
-    let files = if report
-        .failed
-        .iter()
-        .any(|f| copy_images::tenir_s_own(&f.image))
-    {
-        format!(" {}.", copy_images::layouts_hint("--images-from"))
-    } else {
-        String::new()
     };
-    if others.is_empty() {
-        return Ok(Ended::Waits(format!(
-            "{failed} of {all} images were refused without your credentials for their registry: {}, then run tenir onboard again. Tenir reads that file alone, never a credential helper or the keychain. The {copied} in the registry already are left alone.{files}",
-            sign_in.join("; ")
-        )));
+    let registry = RegistryPath::parse(mirror_path.trim_end_matches('/'))
+        .map_err(|e| anyhow::anyhow!("the mirror {mirror_path}: {e}"))?;
+    let mut wanted: Vec<String> = mirror::release_copies(&packs, &registry)
+        .into_iter()
+        .map(|copy| copy.to)
+        .collect();
+    let tenir = mirror::tenir_copy(&packs, &registry, inputs.repository)
+        .map(|copy| copy.to)
+        .unwrap_or_else(|| published.clone());
+    wanted.push(tenir.clone());
+    (inputs.say)(&format!(
+        "reading {} images in the mirror {registry}, as anyone",
+        wanted.len()
+    ));
+    let mut missing = Vec::new();
+    let mut unread = Vec::new();
+    let mut tenir_seen = Seen::Missing;
+    for image in &wanted {
+        let found = seen(image).await;
+        match &found {
+            Seen::There { .. } => {}
+            Seen::Missing => missing.push(image.clone()),
+            Seen::Unread(why) => unread.push(format!("{image} ({why})")),
+        }
+        if *image == tenir {
+            tenir_seen = found;
+        }
     }
-    let mut why = format!(
-        "{failed} of {all} images could not be copied: {}",
-        others.join("; ")
-    );
-    if !sign_in.is_empty() {
-        why.push_str(&format!(". Also {}", sign_in.join("; ")));
+    Ok(ended(
+        &registry,
+        inputs.repository,
+        wanted.len(),
+        &missing,
+        &unread,
+        pinned(&tenir, &tenir_seen),
+    ))
+}
+
+/// The step's end, from what the mirror holds.
+fn ended(
+    registry: &RegistryPath,
+    repository: &str,
+    all: usize,
+    missing: &[String],
+    unread: &[String],
+    tenir_image: String,
+) -> Ended {
+    if !missing.is_empty() {
+        let from = if repository == mirror::TENIR_REPOSITORY {
+            String::new()
+        } else {
+            format!(" --image-repository {repository}")
+        };
+        return Ended::Waits(format!(
+            "{} of {all} images this release runs are not in the mirror {registry}, which the charter has the cluster pull them from: {}. Copy them there, with credentials of yours that may push to it, such as with `tenir copy-images --to {registry}{from}`, then run tenir onboard again",
+            missing.len(),
+            missing.join(", ")
+        ));
     }
-    anyhow::bail!(why)
+    let note = if unread.is_empty() {
+        format!("all {all} images are in the mirror {registry}; Tenir's own is {tenir_image}")
+    } else {
+        format!(
+            "{} of {all} images could not be read from here, which says nothing of the cluster, whose nodes pull them as they are set up to: {}; Tenir's own is {tenir_image}",
+            unread.len(),
+            unread.join(", ")
+        )
+    };
+    Ended::Done {
+        made: Made { tenir_image },
+        note,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use tenir_oci::copy::Copied;
-
     use super::*;
-    use crate::cmd::copy_images::Failed;
 
-    fn copied(to: &str, there: bool) -> Copied {
-        Copied {
-            from: format!("ghcr.io/tenir-dev/{to}"),
-            to: format!("localhost:5001/tenir/{to}"),
-            digest: "sha256:0".to_owned(),
-            already_there: there,
-            manifests: 1,
-            blobs: 3,
-            copied: if there { 0 } else { 3 },
-            bytes_copied: if there { 0 } else { 2_000_000 },
-            tagged: None,
-        }
-    }
-
-    fn failed(image: &str) -> Failed {
-        Failed {
-            image: image.to_owned(),
-            error: format!("{image}: the registry did not give it"),
-        }
+    fn mirror() -> RegistryPath {
+        RegistryPath::parse("registry.example.com/acme/mirror").unwrap()
     }
 
     #[test]
-    fn every_image_in_the_registry_keeps_tenir_s_own_for_the_install() {
-        let report = Report {
-            images: vec![copied("tenir", false), copied("redis", true)],
-            tenir_image: Some("localhost:5001/tenir/tenir:0.6.2@sha256:1".to_owned()),
-            ..Report::default()
+    fn a_mirror_without_every_image_waits_for_the_person_s_copy() {
+        let ended = ended(
+            &mirror(),
+            mirror::TENIR_REPOSITORY,
+            3,
+            &["registry.example.com/acme/mirror/redis@sha256:1".to_owned()],
+            &[],
+            "registry.example.com/acme/mirror/tenir:0.8.2".to_owned(),
+        );
+        let Ended::Waits(why) = ended else {
+            panic!("{ended:?}")
         };
-        assert_eq!(
-            ended(&report).expect("done"),
-            Ended::Done {
-                made: Made {
-                    tenir_image: "localhost:5001/tenir/tenir:0.6.2@sha256:1".to_owned()
-                },
-                note: "2 images: 1 copied, 1 there already; Tenir's own is localhost:5001/tenir/tenir:0.6.2@sha256:1".to_owned(),
-            }
+        assert!(why.starts_with("1 of 3 images"), "{why}");
+        assert!(
+            why.contains("`tenir copy-images --to registry.example.com/acme/mirror`"),
+            "{why}"
         );
     }
 
     #[test]
-    fn a_release_without_tenir_s_own_image_cannot_be_installed() {
-        let report = Report {
-            images: vec![copied("redis", true)],
-            ..Report::default()
-        };
-        let error = ended(&report).expect_err("no image of Tenir's own");
-        assert!(error.to_string().contains("nothing to install"), "{error}");
-    }
-
-    #[test]
-    fn refusals_for_want_of_a_sign_in_wait_with_the_file_to_give() {
-        let report = Report {
-            images: vec![copied("redis", true)],
-            failed: vec![
-                failed("ghcr.io/tenir-dev/tenir:0.6.2"),
-                failed("ghcr.io/tenir-dev/ax-server@sha256:2"),
-            ],
-            sign_in: vec!["ghcr.io".to_owned()],
-            ..Report::default()
+    fn images_it_cannot_read_from_here_are_left_to_the_cluster() {
+        let ended = ended(
+            &mirror(),
+            "registry.example.com/acme/builds/tenir",
+            3,
+            &[],
+            &["registry.example.com/acme/mirror/redis@sha256:1 (sign-in)".to_owned()],
+            "registry.example.com/acme/mirror/tenir:0.8.2".to_owned(),
+        );
+        let Ended::Done { made, note } = ended else {
+            panic!("{ended:?}")
         };
         assert_eq!(
-            ended(&report).expect("waits"),
-            Ended::Waits(format!(
-                "2 of 3 images were refused without your credentials for their registry: give ghcr.io's credentials in the Docker configuration that --registry-auth names, then run tenir onboard again. Tenir reads that file alone, never a credential helper or the keychain. The 1 in the registry already are left alone. Tenir's own images can be read as files instead: download the release's images, `gh run download --repo tenir-dev/tenir --name tenir-images-{v} --dir tenir-images`, and give that folder to --images-from.",
-                v = env!("CARGO_PKG_VERSION")
-            ))
+            made.tenir_image,
+            "registry.example.com/acme/mirror/tenir:0.8.2"
         );
+        assert!(note.contains("says nothing of the cluster"), "{note}");
     }
 
     #[test]
-    fn any_other_failure_fails_the_step_and_still_names_the_sign_in() {
-        let report = Report {
-            failed: vec![
-                failed("ghcr.io/tenir-dev/tenir:0.6.2"),
-                failed("redis:8@sha256:3"),
-            ],
-            sign_in: vec!["ghcr.io".to_owned()],
-            ..Report::default()
-        };
-        let error = ended(&report).expect_err("fails").to_string();
+    fn tenir_s_image_is_pinned_by_the_digest_read() {
         assert_eq!(
-            error,
-            "2 of 2 images could not be copied: redis:8@sha256:3: the registry did not give it. Also give ghcr.io's credentials in the Docker configuration that --registry-auth names"
+            pinned(
+                "ghcr.io/tenir-dev/tenir:0.8.2",
+                &Seen::There {
+                    digest: "sha256:1".into()
+                }
+            ),
+            "ghcr.io/tenir-dev/tenir:0.8.2@sha256:1"
         );
-    }
-
-    #[test]
-    fn an_image_s_registry_is_its_first_name_or_docker_hub() {
-        assert_eq!(host("ghcr.io/tenir-dev/tenir:0.6.2"), "ghcr.io");
-        assert_eq!(host("localhost:5001/acme/tenir@sha256:0"), "localhost:5001");
-        assert_eq!(host("postgres:18-alpine@sha256:0"), "docker.io");
-        assert_eq!(host("postgres:18-alpine@sha256:0"), "docker.io");
+        assert_eq!(
+            pinned("ghcr.io/tenir-dev/tenir:0.8.2", &Seen::Unread("401".into())),
+            "ghcr.io/tenir-dev/tenir:0.8.2"
+        );
     }
 }

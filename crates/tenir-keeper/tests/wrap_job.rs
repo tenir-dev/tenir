@@ -120,6 +120,7 @@ async fn the_job_wraps_as_this_machine_does() {
                 to: &to,
                 architecture: &architecture,
                 credential: &credential,
+                pull_secret: None,
                 endpoints: &endpoints,
                 memory: "512Mi",
                 labels: &[],

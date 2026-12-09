@@ -330,7 +330,7 @@ pub fn for_run(
         check.result.refused_hosts.clone()
     };
     if !unnamed.is_empty() {
-        let hosts = unnamed.join(", ");
+        let hosts = tenir_secrets::filter(&unnamed.join(", ")).text;
         return Some((
             format!("{}-{}-reach", w.team, w.name),
             decision(

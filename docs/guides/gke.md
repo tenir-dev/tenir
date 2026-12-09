@@ -304,18 +304,18 @@ kubectl annotate --overwrite storageclass standard-rwo storageclass.kubernetes.i
 Run these with `kubectl`, once you have the kubeconfig of step 3 (`export KUBECONFIG=$PWD/kubeconfig`). `tenir preflight` then names the class, the size and the quota:
 
 ```text
-met      agent-substrate/default-storage-class: tenir-default is the default StorageClass. A volume of 500Gi will be claimed from tenir-default (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume, make a StorageClass of a cheaper kind the default, or ask for a higher quota.
+met      agent-substrate/default-storage-class: tenir-default is the default StorageClass. A volume of 500Gi will be claimed from tenir-default (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume with --database-volume-size, claim it from a StorageClass of a cheaper kind with --database-storage-class, make a StorageClass of a cheaper kind the default, or ask for a higher quota.
 ```
 
 With `--database-volume-size 100Gi --database-storage-class standard-rwo` instead, it says:
 
 ```text
-met      agent-substrate/default-storage-class: A volume of 100Gi will be claimed from standard-rwo (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 100Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume, name a StorageClass of a cheaper kind, or ask for a higher quota.
+met      agent-substrate/default-storage-class: A volume of 100Gi will be claimed from standard-rwo (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 100Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume with --database-volume-size, name a StorageClass of a cheaper kind with --database-storage-class, or ask for a higher quota.
 ```
 
 ## 2. Choose a bucket for snapshots
 
-Agent Substrate saves sandbox snapshots in a bucket, through its object-store plugin, which speaks GCS and S3. Tenir passes Agent Substrate's own settings on, under their own names, and the credential stays yours: an identity that Agent Substrate's pods run as, or a Secret you make in `ate-system`. Two examples follow. Only the second has run with Tenir, with a store in the cluster over plain HTTP; the GCS one has not run yet.
+Agent Substrate saves sandbox snapshots in a bucket, through its object-store plugin; [its operator guide](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/guides/operator-install.md#snapshot-storage) says which stores it speaks. Tenir passes Agent Substrate's own settings on, under their own names, and the credential stays yours: an identity that Agent Substrate's pods run as, or a Secret you make in `ate-system`. Two ways to do it on GKE follow, as examples. The test ran the second, a store in the cluster over plain HTTP, in the form of 0.8.0 and 0.8.1; neither has run through the new settings yet.
 
 ### Snapshots on GCS
 
@@ -342,7 +342,7 @@ substrate-gke's `tools/setup-gcp create bucket` and `create iam` make the same f
 --snapshot-setting gcp.projectID=<project>
 ```
 
-This path has not been tried with Tenir yet. GCS through its S3 interface does not work: Google refuses Agent Substrate's uploads with `403 SignatureDoesNotMatch`, because the plugin's signature covers the `Accept-Encoding` header. That is for upstream to fix ([#184](https://github.com/tenir-dev/tenir/issues/184)).
+This way has not been tried with Tenir yet.
 
 ### Snapshots in an S3 bucket
 
@@ -377,7 +377,7 @@ Agent Substrate's installer keeps a namespace you made first. Then give its sett
 
 ## 3. Write the files Tenir reads
 
-Tenir reads credentials from files only. It never asks a credential helper or the keychain, and it refuses a Docker configuration that leaves a registry to `credsStore` or `credHelpers`.
+Tenir reads no registry credential: you put the registry's credentials in Secrets on the cluster, and `tenir copy-images`, which you run, reads the push file. Both read the files as they are, so a Docker configuration that leaves a registry to `credsStore` or `credHelpers` does not serve.
 
 **The registry's two files.** Each is a Docker configuration whose `auths` hold an Artifact Registry key as the user `_json_key`:
 
@@ -415,13 +415,27 @@ Its context is `gke_<project>_<zone>_<cluster>`. `gcloud container clusters get-
 
 ## 4. Onboard
 
-You also need what the [quickstart](../quickstart.md#what-you-need) lists for every cluster: `tenir`, a signed-in `gh`, and a GitHub account or organisation. Then:
+You also need what the [quickstart](../quickstart.md#what-you-need) lists for every cluster: `tenir`, a signed-in `gh`, and a GitHub account or organisation.
+
+The tested run was made with the flags of 0.8.1, which took the registry's files. In this release, you make the registry's Secrets and copy the images yourself, and onboarding names and checks them; the commands below do what the tested run did. First, the two Secrets in `tenir-system`, and the release's images in the Artifact Registry repository, which the nodes pull from with their own sign-in:
+
+```bash
+k="kubectl --kubeconfig kubeconfig --context gke_<project>_<zone>_<cluster>"
+$k create namespace tenir-system
+$k -n tenir-system create secret generic tenir-registry-push \
+  --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=registry-push.json
+$k -n tenir-system create secret generic tenir-registry-read \
+  --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=registry-read.json
+tenir copy-images --to <region>-docker.pkg.dev/<project>/<repository> --registry-config registry-push.json
+```
+
+Then:
 
 ```bash
 tenir onboard \
   --kubeconfig kubeconfig --context gke_<project>_<zone>_<cluster> \
   --registry <region>-docker.pkg.dev/<project>/<repository> \
-  --registry-auth registry-push.json --registry-read-auth registry-read.json \
+  --mirror <region>-docker.pkg.dev/<project>/<repository> --read-secret tenir-registry-read \
   --snapshot-setting storage.snapshotLocation=s3://<bucket>/ --snapshot-setting storage.bucketName=<bucket> \
   --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=<url> \
   --snapshot-plugin-env AWS_REGION=<region> --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true \
@@ -433,7 +447,8 @@ tenir onboard \
 - The `--snapshot-*` flags are the S3 bucket's from step 2. For a GCS bucket, give its four `--snapshot-setting` flags in their place.
 - The two `--image-credential-provider-*` paths are where a GKE node keeps its image sign-in settings and the program that signs in. Without them, `atelet` pulls the tasks' images without signing in, which a private repository refuses.
 - To give Agent Substrate's database a smaller disk, or one of another StorageClass, add `--database-volume-size` or `--database-storage-class`, as [a database disk the quota allows](#a-database-disk-the-quota-allows) says. The test did not.
-- Tenir copies its own images from `ghcr.io/tenir-dev` into the Artifact Registry repository itself, with no sign-in. On a machine that cannot reach `ghcr.io`, add `--images-from <folder>`, a folder that holds the images as files, as [Releasing](../contributing/releasing.md#tenirs-images-as-files) says. The tested runs read them from such a folder.
+- `--mirror` has the cluster pull every pack image from the Artifact Registry repository, where `tenir copy-images` put them. Onboarding checks that each one is there, and copies nothing. On a machine that cannot reach where Tenir's images are published, add `--from-layouts <folder>` to `tenir copy-images`, a folder that holds the images as files, as [Releasing](../contributing/releasing.md#tenirs-images-as-files) says. The tested runs read them from such a folder.
+- The repository asks for a sign-in, so the step `gate` waits until you set the record's secret `TENIR_REGISTRY_AUTH` from `registry-read.json`, with the `gh secret set` command it prints. It holds read rights alone.
 - [The reference](../reference/cli.md#tenir-onboard) has every flag.
 
 ### What you see and approve
@@ -531,7 +546,7 @@ If a step fails, answering `retry` runs the step again: Tenir deletes its Jobs, 
 - An upgrade that changes the database, as a minor release would. The tested upgrade was a patch release, so the schema stayed the same.
 - An undo or a restore. No step failed in the tested upgrade ([#193](https://github.com/tenir-dev/tenir/issues/193)).
 - A bucket of a real provider, over TLS. The tested store ran in the cluster over plain HTTP.
-- Google Cloud Storage for snapshots, through Agent Substrate's GCS backend, as step 2 shows. Through Google's S3 interface it refuses them.
+- Snapshots through the charter's new settings, in either way of step 2.
 - A Kubernetes other than GKE, on Google or anywhere else, apart from kind.
 
 ## Remove Tenir

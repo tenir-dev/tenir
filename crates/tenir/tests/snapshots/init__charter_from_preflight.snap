@@ -29,7 +29,10 @@ allocations:
 # What each team's workloads may reach: credentials by name, and hosts.
 reach: {}
 # What Tenir must reuse, from preflight. No GitOps engine is there, so Tenir installs Argo CD.
-mustReuse: { registry: localhost:5001/tenir }
+mustReuse: {}
+# The registry Tenir pushes wrapped images to, from preflight, and the Secrets
+# you make for it in tenir-system.
+registry: { wraps: localhost:5001/tenir, pushSecret: tenir-registry-push }
 # What Tenir may do alone, must ask about, or must never do.
 authority:
   workload-same-version: alone
@@ -49,7 +52,7 @@ notify: {}
 # console: { address: https://tenir.example.com, actForPeople: false }
 # Where Agent Substrate keeps sandbox snapshots: its storage settings and its
 # object-store plugin's environment, under their own names, which Tenir passes
-# on unchanged. The plugin speaks S3 and GCS. The store's keys never go here:
+# on unchanged. The store's keys never go here:
 # make a Secret in ate-system and name it.
 # snapshotStorage: { settings: { storage.snapshotLocation: "s3://acme-snapshots/" }, plugin: { ATE_STORAGE_BACKEND: s3 }, secret: acme-snapshot-keys }
 # The image credential provider on the nodes, when your registry asks the nodes

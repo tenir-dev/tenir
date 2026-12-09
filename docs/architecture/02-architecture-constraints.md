@@ -10,7 +10,7 @@ This page lists what Tenir has to work within: what it builds on, what a cluster
 | AX has no releases and publishes no images | The AX pack pins a commit, and Tenir's own workflow builds AX's images at that commit. | [Releasing](../contributing/releasing.md#the-packs-images) |
 | AX's API checks no caller | A network policy that admits only Tenir's labelled clients is AX's only guard, and Tenir's code keeps teams apart. | [Security model](../security-model.md#ax-and-agent-substrate) |
 | Agent Substrate publishes no installer image, and its installer needs cluster-admin | Tenir builds the installer's image, and runs it as Jobs in `tenir-install` under a cluster-admin account that only those Jobs use. | [Pack format](../reference/packs.md#the-packs-tenir-ships) |
-| Agent Substrate chooses its snapshot storage in its base manifests, with no setting | Tenir's installer image patches them, so that the settings and plugin environment that the charter passes on, and the Secret it names, reach both object-store sidecars. Tenir keeps no list of stores: the plugin speaks S3 and GCS, and a store it cannot speak is upstream's to add. | [Snapshot storage](../reference/upstream.md#snapshot-storage), [decision record 0015](https://github.com/tenir-dev/tenir/pull/215) |
+| Agent Substrate chooses its snapshot storage in its base manifests, with no setting | Tenir's installer image patches them, so that the settings and plugin environment that the charter passes on, and the Secret it names, reach both object-store sidecars. Tenir keeps no list of stores: a store the plugin cannot speak is upstream's to add. | [Snapshot storage](../reference/upstream.md#snapshot-storage), [decision record 0015](https://github.com/tenir-dev/tenir/pull/215) |
 
 ## What a cluster must offer
 
@@ -20,7 +20,7 @@ This page lists what Tenir has to work within: what it builds on, what a cluster
 | Nodes on amd64 or arm64, the architectures the packs' images exist for | [Onboarding by hand](../guides/onboarding-by-hand.md#what-you-need) |
 | A Linux kernel 6.7 or newer, or 6.6.23 or newer in the 6.6 series, for Agent Substrate's image cache | The Agent Substrate pack's requirements |
 | The features `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest`, with `certificates.k8s.io/v1beta1` | [Onboarding by hand](../guides/onboarding-by-hand.md#2-have-a-cluster-a-registry-and-a-bucket) |
-| Room for the platform: about 5 CPUs and 5 GiB of requests, 2.3 CPUs and 1.8 GiB of them Agent Substrate's | [Agent Substrate's requests as Tenir installs it](../reference/upstream.md#agent-substrates-requests-as-tenir-installs-it) |
+| Room for the platform: about 5 CPUs and 6 GiB of requests, 2.3 CPUs and 1.8 GiB of them Agent Substrate's | [Agent Substrate's requests as Tenir installs it](../reference/upstream.md#agent-substrates-requests-as-tenir-installs-it) |
 | A registry the nodes can pull from: without signing in, or with the nodes' own credential provider; over TLS, but for a registry on the node itself | [Private images on kind](../reference/upstream.md#private-images-on-kind) |
 | A network plugin that enforces network policies, which carry AX's guard and the engine's limits | [Security model](../security-model.md#reach-secrets-and-the-network) |
 

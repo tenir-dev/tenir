@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The step `sample`: Tenir's sample agent echo, from the repository's own
-//! fixture, made and pushed to the cluster's registry, then declared as the
-//! first team's workload and accepted, in the person's name, as the
-//! quickstart's steps 9 and 10 do by hand. Tenir makes the image itself, as
-//! the fixture's build file says, so no builder is needed. The draft that `tenir accept`
+//! fixture, made and pushed to the registry Tenir pushes wrapped images to,
+//! then declared as the first team's workload and accepted, in the person's
+//! name, as the quickstart's steps 9 and 10 do by hand. Tenir makes the image
+//! itself, as the fixture's build file says, so no builder is needed, and it
+//! makes it on the cluster: a Job of Tenir's own image pushes with the push
+//! Secret the person made, so no credential leaves the cluster. The draft that `tenir accept`
 //! commits is in Tenir's card, so accepting waits for the card first.
 
 use std::collections::BTreeSet;
@@ -55,13 +57,18 @@ pub struct Inputs<'a> {
     /// The record repository, `owner/name`.
     pub record: &'a str,
     pub team: &'a str,
-    /// The cluster's registry, as the charter names it.
+    /// The registry Tenir pushes wrapped images to, as the charter names it.
     pub registry: &'a str,
     /// The cluster's context, and the kubeconfig that holds it.
     pub context: &'a str,
     pub kubeconfig: Option<&'a Path>,
-    /// The registry's push credentials, from `--registry-auth`.
-    pub credentials: &'a CredentialSource,
+    /// Tenir's own image, as the keeper runs it: the Job that makes the
+    /// sample runs it too.
+    pub tenir_image: &'a str,
+    /// The Secret the Job pushes with, and the one kubelet pulls Tenir's
+    /// image with, when the charter names one.
+    pub push_secret: &'a str,
+    pub pull_secret: Option<&'a str>,
     /// Where a registry is reached when not at its own name.
     pub endpoints: &'a [Endpoint],
     /// The app tenir-verify, whose check alone is the gate's.
@@ -169,8 +176,15 @@ fn label(text: &str) -> Option<(String, String)> {
     plain.then(|| (key.to_owned(), value.to_owned()))
 }
 
-/// Makes the sample's image as its build file says and pushes it.
-async fn push(inputs: &Inputs<'_>, image: &str, architecture: &str) -> anyhow::Result<()> {
+/// Makes the sample's image as its build file says and pushes it to
+/// `image`, with `credentials`: what the Job of [`job`] runs, through
+/// `tenir sample-image`.
+pub async fn append_here(
+    image: &str,
+    architecture: &str,
+    credentials: &CredentialSource,
+    endpoints: &[Endpoint],
+) -> anyhow::Result<tenir_oci::Appended> {
     let recipe = Recipe::parse(DOCKERFILE)?;
     let (from, path) = &recipe.file;
     if from != "agent" {
@@ -188,18 +202,15 @@ async fn push(inputs: &Inputs<'_>, image: &str, architecture: &str) -> anyhow::R
         },
         labels: &recipe.labels,
         entrypoint: &recipe.entrypoint,
-        credentials: inputs.credentials,
-        endpoints: inputs.endpoints,
+        credentials,
+        endpoints,
     };
     match tokio::time::timeout(IMAGE_LIMIT, append::append(&wanted)).await {
         Err(_) => anyhow::bail!(
-            "{image} was not made and pushed within {} minutes: run tenir onboard again",
+            "{image} was not made and pushed within {} minutes",
             IMAGE_LIMIT.as_secs() / 60
         ),
-        Ok(Ok(made)) => {
-            (inputs.say)(&format!("pushed {}, on {}", made.image, made.base));
-            Ok(())
-        }
+        Ok(Ok(made)) => Ok(made),
         Ok(Err(AppendError::Base(WrapError::NoPlatform {
             wanted, mut found, ..
         }))) => {
@@ -216,14 +227,174 @@ async fn push(inputs: &Inputs<'_>, image: &str, architecture: &str) -> anyhow::R
                 access: Access::Denied { .. },
                 ..
             },
-        )) => {
-            let error = anyhow::Error::new(error);
-            Err(match inputs.credentials {
-                CredentialSource::None => error.context("the sample agent was not pushed: give credentials that push to the registry with --registry-auth, then run tenir onboard again"),
-                _ => error.context("the sample agent was not pushed: the credentials of --registry-auth must be able to push to the registry"),
-            })
-        }
+        )) => Err(anyhow::Error::new(error).context(
+            "the sample agent was not pushed: the push Secret must hold credentials that may push to the registry",
+        )),
         Ok(Err(error)) => Err(anyhow::Error::new(error).context("making the sample agent's image")),
+    }
+}
+
+/// Where the Job mounts the push Secret.
+const CREDENTIAL_DIR: &str = "/var/run/tenir/registry";
+/// Tenir's image runs as this user.
+const TENIR_USER: i64 = 10001;
+
+/// The Job that makes the sample on the cluster, in Tenir's namespace, as
+/// the keeper's wrap Jobs are made: Tenir's own image, the push Secret
+/// mounted as a Docker configuration, and no service account token.
+fn job(inputs: &Inputs<'_>, namespace: &str, image: &str, architecture: &str) -> serde_json::Value {
+    let mut args = vec![
+        "sample-image".to_owned(),
+        "--to".to_owned(),
+        image.to_owned(),
+        "--arch".to_owned(),
+        architecture.to_owned(),
+        "--registry-config".to_owned(),
+        format!("{CREDENTIAL_DIR}/config.json"),
+    ];
+    for endpoint in inputs.endpoints {
+        args.push("--endpoint".to_owned());
+        args.push(endpoint.to_string());
+    }
+    let labels = serde_json::json!({
+        "app.kubernetes.io/managed-by": "tenir",
+        "tenir.dev/job": "sample",
+    });
+    let mut job = serde_json::json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": { "generateName": "tenir-sample-", "namespace": namespace, "labels": labels },
+        "spec": {
+            "backoffLimit": 0,
+            "activeDeadlineSeconds": IMAGE_LIMIT.as_secs(),
+            "ttlSecondsAfterFinished": 3600,
+            "template": {
+                "metadata": { "labels": labels },
+                "spec": {
+                    "restartPolicy": "Never",
+                    "automountServiceAccountToken": false,
+                    "enableServiceLinks": false,
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": TENIR_USER,
+                        "runAsGroup": TENIR_USER,
+                        "fsGroup": TENIR_USER,
+                        "seccompProfile": { "type": "RuntimeDefault" },
+                    },
+                    "containers": [{
+                        "name": "sample",
+                        "image": inputs.tenir_image,
+                        "args": args,
+                        "resources": {
+                            "requests": { "cpu": "100m", "memory": "128Mi" },
+                            "limits": { "memory": "512Mi" },
+                        },
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "readOnlyRootFilesystem": true,
+                            "capabilities": { "drop": ["ALL"] },
+                        },
+                        "volumeMounts": [{ "name": "registry", "mountPath": CREDENTIAL_DIR, "readOnly": true }],
+                    }],
+                    "volumes": [{
+                        "name": "registry",
+                        "secret": {
+                            "secretName": inputs.push_secret,
+                            "items": [{ "key": ".dockerconfigjson", "path": "config.json" }],
+                            "defaultMode": 0o440,
+                        },
+                    }],
+                },
+            },
+        },
+    });
+    if let Some(pull) = inputs.pull_secret {
+        job["spec"]["template"]["spec"]["imagePullSecrets"] = serde_json::json!([{ "name": pull }]);
+    }
+    job
+}
+
+/// The line `tenir sample-image` prints once the image is pushed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Pushed {
+    pub image: String,
+    pub base: String,
+}
+
+/// Makes the sample's image on the cluster, through the person's context:
+/// a Job pushes it with the push Secret, and its log says what it pushed.
+/// The Job is deleted once it ended, its pod with it.
+async fn push(inputs: &Inputs<'_>, image: &str, architecture: &str) -> anyhow::Result<()> {
+    use k8s_openapi::api::batch::v1::Job;
+    use k8s_openapi::api::core::v1::Pod;
+    use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams};
+
+    let namespace = crate::cmd::registry_secrets::namespace();
+    let (client, _) = crate::cmd::apply::client(inputs.kubeconfig, inputs.context).await?;
+    let jobs: Api<Job> = Api::namespaced(client.clone(), &namespace);
+    let pods: Api<Pod> = Api::namespaced(client, &namespace);
+    let wanted: Job = serde_json::from_value(job(inputs, &namespace, image, architecture))
+        .context("the sample's Job")?;
+    let made = jobs
+        .create(&PostParams::default(), &wanted)
+        .await
+        .with_context(|| format!("starting the Job that makes the sample in {namespace}"))?;
+    let name = made.metadata.name.clone().unwrap_or_default();
+    (inputs.say)(&format!(
+        "the Job {name} in {namespace} makes it with Tenir's image and pushes it with the Secret {}",
+        inputs.push_secret
+    ));
+    let start = Instant::now();
+    let ended = loop {
+        let job = jobs.get(&name).await?;
+        let status = job.status.unwrap_or_default();
+        if status.succeeded.unwrap_or(0) > 0 {
+            break true;
+        }
+        if status.failed.unwrap_or(0) > 0 {
+            break false;
+        }
+        if start.elapsed() > IMAGE_LIMIT + EVERY * 12 {
+            break false;
+        }
+        tokio::time::sleep(EVERY).await;
+    };
+    let listed = pods
+        .list(&ListParams::default().labels(&format!("job-name={name}")))
+        .await?;
+    let mut log = String::new();
+    for pod in &listed.items {
+        if let Some(pod) = &pod.metadata.name {
+            log = pods
+                .logs(pod, &LogParams::default())
+                .await
+                .unwrap_or_default();
+        }
+    }
+    let _ = jobs.delete(&name, &DeleteParams::background()).await;
+    let pushed = log
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Pushed>(line).ok());
+    match (ended, pushed) {
+        (true, Some(pushed)) => {
+            (inputs.say)(&format!("pushed {}, on {}", pushed.image, pushed.base));
+            Ok(())
+        }
+        _ => {
+            let last: Vec<&str> = log.lines().rev().take(5).collect();
+            let last: Vec<&str> = last.into_iter().rev().collect();
+            anyhow::bail!(
+                "the Job {name} in {namespace} did not make and push the sample{}: run tenir onboard again once it can, such as when the Secret {} may push to {}",
+                if last.is_empty() {
+                    String::new()
+                } else {
+                    format!(", and its log ends: {}", last.join(" / "))
+                },
+                inputs.push_secret,
+                inputs.registry
+            )
+        }
     }
 }
 

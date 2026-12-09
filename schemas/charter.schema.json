@@ -121,6 +121,17 @@
         }
       }
     },
+    "registry": {
+      "description": "The registry Tenir pushes the images it builds to, the Secrets it\nuses there, and where pack images are pulled from. Without it, Tenir\nwraps no team's image.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Registry"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "slack": {
       "description": "Tenir in Slack. Without it, Tenir is in no channel.",
       "anyOf": [
@@ -431,7 +442,7 @@
           ]
         },
         "registry": {
-          "description": "Where Tenir pushes the images it wraps.",
+          "description": "The older form of `registry`: one registry that Tenir pushes the\nimages it wraps to and pulls every pack image from, with the Secrets\ntenir-registry-push and tenir-registry-read. A charter names the\nregistry here or under `registry`, not both.",
           "anyOf": [
             {
               "$ref": "#/$defs/RegistryPath"
@@ -581,8 +592,60 @@
       },
       "additionalProperties": false
     },
+    "Registry": {
+      "description": "The registry, as the user set it up: Tenir pushes what it builds there,\nwith a Secret the user made, and pulls pack images from a mirror only\nwhen the charter names one. The Secrets are in Tenir's namespace,\n`tenir-system`, of type `kubernetes.io/dockerconfigjson`. Tenir reads\nnone of their values itself: the pods that use them mount them.",
+      "type": "object",
+      "properties": {
+        "mirror": {
+          "description": "Where every pack image is pulled from, under the digest the release\npins. The user copies the images in, with `tenir copy-images` if\nthey like. Without it, each image is pulled from where the release\npins it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegistryPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pullSecret": {
+          "description": "The Secret that Tenir's service accounts name for kubelet's pulls.\nWithout it, the nodes pull as they are set up to.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pushSecret": {
+          "description": "The Secret that the wrap Jobs push to `wraps` with.",
+          "$ref": "#/$defs/Name"
+        },
+        "readSecret": {
+          "description": "The Secret that the keeper reads `wraps`, the declared images and\nTenir's releases with. Without it, `pushSecret`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wraps": {
+          "description": "Where Tenir pushes the images it builds: each team's wrapped image.",
+          "$ref": "#/$defs/RegistryPath"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "wraps",
+        "pushSecret"
+      ]
+    },
     "RegistryPath": {
-      "description": "A registry path such as ghcr.io/acme/agents.",
+      "description": "A registry path such as registry.example.com/acme/agents.",
       "type": "string",
       "pattern": "^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)*$"
     },
@@ -629,7 +692,7 @@
           "$ref": "#/$defs/BucketName"
         },
         "endpoint": {
-          "description": "Where the object store answers, such as\n`https://fsn1.your-objectstorage.com`.",
+          "description": "Where the object store answers, such as\n`https://objects.example.com`.",
           "$ref": "#/$defs/StorageEndpoint"
         },
         "region": {
@@ -651,11 +714,11 @@
       ]
     },
     "SnapshotSettings": {
-      "description": "Agent Substrate's storage settings and the environment of its\nobject-store plugin, under their own names, which Tenir passes on\nunchanged and keeps no list of. The plugin speaks S3 and GCS.",
+      "description": "Agent Substrate's storage settings and the environment of its\nobject-store plugin, under their own names, which Tenir passes on\nunchanged and keeps no list of: which stores the plugin speaks is\nupstream's to say.",
       "type": "object",
       "properties": {
         "plugin": {
-          "description": "The environment of both object-store plugin sidecars, such as\n`ATE_STORAGE_BACKEND: s3` and the `AWS_*` variables its S3 backend\nreads. Without it, the plugin's default backend, GCS, with the\ncredentials of the pods' identity.",
+          "description": "The environment of both object-store plugin sidecars, such as\n`ATE_STORAGE_BACKEND` and the variables its backend reads. Without\nit, the plugin's default backend, with the pods' own identity.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -676,7 +739,7 @@
           ]
         },
         "settings": {
-          "description": "The installer's storage settings: `storage.snapshotLocation`, which\nis needed, such as `s3://acme-snapshots/` or `gs://acme-snapshots/`,\nand the others of the `storage.` group, such as `storage.bucketName`\nand `storage.transferGSAName`, and `gcp.projectID`.",
+          "description": "The installer's storage settings: `storage.snapshotLocation`, which\nis needed, such as `s3://acme-snapshots/`,\nand the others of the `storage.` group, such as `storage.bucketName`\nand `storage.transferGSAName`, and `gcp.projectID`.",
           "type": "object",
           "additionalProperties": {
             "type": "string"

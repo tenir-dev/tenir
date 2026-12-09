@@ -32,6 +32,8 @@ mod record;
 mod registry;
 mod run;
 mod sample;
+
+pub(crate) use sample::append_here as sample_here;
 mod shown;
 mod state;
 
@@ -39,11 +41,12 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use super::preflight;
 use anyhow::{Context, bail};
 use serde::Serialize;
 use tenir_packs::mirror;
 use tenir_record::charter::{
-    DatabaseVolume, ImageCredentialProvider, SnapshotSettings, SnapshotStorage,
+    DatabaseVolume, ImageCredentialProvider, RegistryUse, SnapshotSettings, SnapshotStorage,
 };
 use tenir_record::name::Name;
 use tenir_record::values::{ImageRef, Login, RegistryPath};
@@ -107,31 +110,35 @@ pub struct Options {
     /// The first team, which the sample task is for. Default: `growth`.
     #[arg(long, global = true)]
     pub team: Option<String>,
-    /// The registry path the cluster pulls from and onboarding pushes to,
-    /// such as `ghcr.io/acme/agents`: one you run or rent, which the
-    /// cluster's nodes and pods can reach. GitHub's runners need to reach it
-    /// only when Tenir's own image comes from it. Default: the one chosen before.
+    /// The registry path Tenir pushes the images it builds to, the teams'
+    /// wrapped images and the sample's, such as
+    /// `registry.example.com/acme/agents`: one you run or rent, which the
+    /// cluster's pods can reach. Default: the one chosen before.
     #[arg(long, global = true)]
     pub registry: Option<String>,
-    /// A file of credentials that push to the registry: a Docker
-    /// configuration whose "auths" hold them, or a token file, one line
-    /// `<user>:<token>`. Tenir reads the file alone, never a credential
-    /// helper or the keychain. The image copy, the sample's push and the
-    /// keeper's Jobs push with it. Default: the one given before.
-    #[arg(long, global = true, value_name = "FILE")]
-    pub registry_auth: Option<PathBuf>,
-    /// A file of read-only credentials for the registry, in the same forms:
-    /// the keeper reads the registry with it, preflight checks it, and the
-    /// gate's workflow pulls Tenir's own image with it. Without it the push
-    /// file serves on the cluster, and GitHub gets no sign-in.
-    #[arg(long, global = true, value_name = "FILE")]
-    pub registry_read_auth: Option<PathBuf>,
-    /// Write a pull secret from the read credentials, for kubelet's pulls
-    /// of Tenir's own images. Agent Substrate's atelet never reads it: the
-    /// tasks' images are pulled through the nodes' image credential
-    /// provider, or anonymously.
-    #[arg(long, global = true)]
-    pub pull_secret: bool,
+    /// A registry path that every pack image is pulled from, under the
+    /// digest the release pins, such as `registry.example.com/acme/mirror`.
+    /// You copy the images in, with `tenir copy-images --to` if you like;
+    /// onboarding checks that they are there. Without it, each image is
+    /// pulled from where the release pins it. Default: the one chosen before.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub mirror: Option<String>,
+    /// The Secret you made in Tenir's namespace, of type
+    /// `kubernetes.io/dockerconfigjson`, that the keeper's Jobs push to the
+    /// registry with. Tenir checks that it is there and never reads it.
+    /// Default: the one chosen before, or `tenir-registry-push`.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub push_secret: Option<String>,
+    /// A Secret of the same kind that the keeper reads the registry with.
+    /// Without it, the push Secret. Default: the one chosen before.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub read_secret: Option<String>,
+    /// A Secret of the same kind that Tenir's service accounts name for
+    /// kubelet's pulls. Agent Substrate's atelet never reads it: the tasks'
+    /// images are pulled through the nodes' image credential provider, or
+    /// anonymously. Default: the one chosen before.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub pull_secret: Option<String>,
     /// Where the cluster's pods reach the registry when not at its own
     /// name, such as `http://registry.internal:5000` for a registry this
     /// machine reaches at `localhost:5021`: the keeper and its Jobs read and
@@ -141,15 +148,15 @@ pub struct Options {
     pub registry_endpoint: Option<String>,
     /// One of Agent Substrate's storage settings, KEY=VALUE, under the
     /// installer's own name: `storage.snapshotLocation`, which is needed,
-    /// such as `s3://acme-snapshots/` or `gs://acme-snapshots/`, the other
+    /// such as `s3://acme-snapshots/`, the other
     /// `storage.*` settings, and `gcp.projectID`. The charter passes them on
     /// in `snapshotStorage`. Repeat it for each. Default: the ones chosen
     /// before.
     #[arg(long = "snapshot-setting", global = true, value_name = "KEY=VALUE")]
     pub snapshot_setting: Vec<String>,
     /// One variable of the object-store plugin's environment, NAME=VALUE,
-    /// such as `ATE_STORAGE_BACKEND=s3`. The plugin speaks S3 and GCS;
-    /// without any, GCS. Repeat it for each. Default: the ones chosen before.
+    /// such as `ATE_STORAGE_BACKEND=s3`. Without any, the plugin's default
+    /// backend. Repeat it for each. Default: the ones chosen before.
     #[arg(long = "snapshot-plugin-env", global = true, value_name = "NAME=VALUE")]
     pub snapshot_plugin_env: Vec<String>,
     /// A Secret you make in ate-system, whose keys become the plugin's
@@ -195,8 +202,8 @@ pub struct Options {
     pub database_storage_class: Option<String>,
     /// The repository Tenir's own image is pulled from, under this
     /// release's tag: the step `gate` names it to the gate's workflow, and
-    /// the step `images` copies Tenir's image from it. Another one serves a
-    /// build of Tenir published before its release. Default:
+    /// the step `images` pins Tenir's image from it, by its digest. Another
+    /// one serves a build of Tenir published before its release. Default:
     /// ghcr.io/tenir-dev/tenir.
     #[arg(
         long,
@@ -205,13 +212,6 @@ pub struct Options {
         value_name = "REPOSITORY"
     )]
     pub image_repository: Option<String>,
-    /// A folder of OCI image layouts that the step `images` reads Tenir's
-    /// images from instead of their registry, for a machine that cannot
-    /// read it: the release's image export, which `gh run download` gives
-    /// (docs/contributing/releasing.md). Images it does not hold are read
-    /// from their registries.
-    #[arg(long, global = true, value_name = "DIR")]
-    pub images_from: Option<PathBuf>,
     /// Where the step `sample` reaches a registry when not at its own name,
     /// `<registry>=<url>`, such as a mirror of the base image's:
     /// `docker.io=https://mirror.example.com`.
@@ -315,8 +315,8 @@ struct Resolved {
     context: Option<String>,
     kubeconfig: Option<PathBuf>,
     registry: Option<String>,
-    /// The registry's credentials' files: given, or kept.
-    registry_auth: credentials::Files,
+    /// The mirror and the registry's Secrets, by their names: given, or kept.
+    registry_names: state::RegistryNames,
     /// Agent Substrate's storage settings for snapshots: given, or kept.
     snapshot: Option<SnapshotSettings>,
     /// The nodes' image credential provider: given, or kept.
@@ -325,8 +325,6 @@ struct Resolved {
     database_volume: Option<DatabaseVolume>,
     /// Where Tenir's own image comes from: given, kept, or tenir-dev's.
     image_repository: String,
-    /// The image layouts given for this run.
-    images_from: Option<PathBuf>,
     /// Where the cluster's pods reach the registry, given for this run.
     registry_endpoint: Option<tenir_oci::wrap::Endpoint>,
 }
@@ -347,6 +345,18 @@ fn registry_endpoint(registry: &str, given: &str) -> anyhow::Result<tenir_oci::w
                 "--registry-endpoint {given:?} is not <host>:<port>, http://<host>:<port> or https://<host>:<port>"
             )
         })
+}
+
+/// The mirror and the registry's Secrets that the flags name, each one not
+/// given as it was `kept`.
+fn given_names(options: &Options, kept: &state::RegistryNames) -> state::RegistryNames {
+    let or = |given: &Option<String>, kept: &Option<String>| given.clone().or_else(|| kept.clone());
+    state::RegistryNames {
+        mirror: or(&options.mirror, &kept.mirror).map(|m| m.trim_end_matches('/').to_owned()),
+        push_secret: or(&options.push_secret, &kept.push_secret),
+        read_secret: or(&options.read_secret, &kept.read_secret),
+        pull_secret: or(&options.pull_secret, &kept.pull_secret),
+    }
 }
 
 /// Agent Substrate's storage settings for snapshots that the flags give.
@@ -471,24 +481,34 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
     let mut state = store.load(&cluster)?;
     // The secrets kept beside the state, hidden from here on in all that is shown.
     shown::hold_kept(state.as_ref());
+    // Each name given is held to its shape before any step, and before it
+    // is weighed against what the state keeps.
+    if let Some(registry) = options
+        .registry
+        .as_ref()
+        .or(state.as_ref().and_then(|s| s.chosen.registry.as_ref()))
+    {
+        given_names(options, &state::RegistryNames::default()).registry(registry)?;
+    }
     if let Some(state) = &mut state {
         revise(state, options)?;
     }
     let kept = state.as_ref().map(|s| s.chosen.clone()).unwrap_or_default();
-    let whole = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone());
-    let registry_auth = credentials::Files {
-        push: options
-            .registry_auth
-            .as_ref()
-            .map(whole)
-            .or(kept.registry_auth.push.clone()),
-        read: options
-            .registry_read_auth
-            .as_ref()
-            .map(whole)
-            .or(kept.registry_auth.read.clone()),
-        pull_secret: options.pull_secret || kept.registry_auth.pull_secret,
-    };
+    let registry_names = given_names(options, &kept.registry_names);
+    if let Some(registry) = options.registry.as_ref().or(kept.registry.as_ref()) {
+        // Each name is held to its shape before any step.
+        registry_names.registry(registry)?;
+    } else if let Some(flag) = [
+        (options.mirror.is_some(), "--mirror"),
+        (options.push_secret.is_some(), "--push-secret"),
+        (options.read_secret.is_some(), "--read-secret"),
+        (options.pull_secret.is_some(), "--pull-secret"),
+    ]
+    .iter()
+    .find_map(|(given, flag)| given.then_some(*flag))
+    {
+        bail!("{flag} goes with --registry, the registry Tenir pushes wrapped images to");
+    }
     let snapshot = given_storage(options)?.or(kept.snapshot_storage.clone());
     // A state of 0.8.0 or 0.8.1 kept a bucket and its keys' file, which this release
     // no longer reads. Before the record, the settings replace it; after,
@@ -509,17 +529,6 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
     let image_credential_provider = given_provider(options)?.or(kept.image_credential_provider);
     let database_volume =
         given_volume(options, kept.database_volume.as_ref())?.or(kept.database_volume);
-    // What the files hold is hidden from here on, and a file that holds
-    // no credentials of the registry's own is refused before any step.
-    credentials::hold(&registry_auth);
-    if let Some(registry) = options.registry.as_ref().or(kept.registry.as_ref()) {
-        if let Some(path) = &registry_auth.push {
-            credentials::check("--registry-auth", path, registry)?;
-        }
-        if let Some(path) = &registry_auth.read {
-            credentials::check("--registry-read-auth", path, registry)?;
-        }
-    }
     let registry_endpoint = match &options.registry_endpoint {
         None => None,
         Some(given) => {
@@ -554,7 +563,7 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .map(|path| std::path::absolute(&path).unwrap_or(path))
             .or(kept.kubeconfig),
         registry: options.registry.clone().or(kept.registry),
-        registry_auth,
+        registry_names,
         snapshot,
         image_credential_provider,
         database_volume,
@@ -562,7 +571,6 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
             .map(str::to_owned)
             .or(kept.image_repository)
             .unwrap_or_else(|| mirror::TENIR_REPOSITORY.to_owned()),
-        images_from: options.images_from.as_ref().map(whole),
         registry_endpoint,
         state,
     })
@@ -667,7 +675,7 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
     {
         if state.is_done(StepId::Record) {
             bail!(
-                "--registry {given}: the record's charter of {} names the registry {kept}, which the cluster pulls from",
+                "--registry {given}: the record's charter of {} names the registry {kept}, which Tenir pushes wrapped images to: change it in a pull request to the charter",
                 state.cluster
             );
         }
@@ -713,22 +721,17 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
         }
         state.undo(StepId::Preflight);
     }
-    // Other credentials' files, or a pull secret asked for, are given again
-    // to the record's gate and to the cluster.
-    let whole = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone());
-    let files = &state.chosen.registry_auth;
-    let changed = options
-        .registry_auth
-        .as_ref()
-        .is_some_and(|given| files.push.as_ref() != Some(&whole(given)))
-        || options
-            .registry_read_auth
-            .as_ref()
-            .is_some_and(|given| files.read.as_ref() != Some(&whole(given)))
-        || (options.pull_secret && !files.pull_secret);
-    if changed {
-        state.undo(StepId::Gate);
-        state.undo(StepId::Install);
+    // The mirror and the Secrets are judged again by preflight until the
+    // record's charter names them.
+    let given = given_names(options, &state.chosen.registry_names);
+    if given != state.chosen.registry_names {
+        if state.is_done(StepId::Record) {
+            bail!(
+                "--mirror, --push-secret, --read-secret, --pull-secret: the record's charter of {} names its registry already, which changes in a pull request to the charter",
+                state.cluster
+            );
+        }
+        state.undo(StepId::Preflight);
     }
     // The gate judges with Tenir's image from this repository, and the
     // cluster runs it: both are made again with another one, until Tenir is
@@ -776,7 +779,7 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         apps_kept,
         made: resolved.state.as_ref().and_then(|s| s.record.as_ref()),
     };
-    // Either the settings, or the bucket that a charter of 0.8.0 or 0.8.1 or 0.8.1 names.
+    // Either the settings, or the bucket that a charter of 0.8.0 or 0.8.1 names.
     let storage = resolved
         .snapshot
         .clone()
@@ -789,17 +792,23 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
                 .and_then(state::LegacyBucket::charter_form)
                 .map(SnapshotStorage::Bucket)
         });
+    // The registry and its Secrets, as the charter will name them.
+    let ask = resolved.registry.as_deref().and_then(|wraps| {
+        resolved
+            .registry_names
+            .registry(wraps)
+            .ok()
+            .map(|named| preflight::RegistryAsk::of(RegistryUse::Named(&named)))
+    });
     let cluster = cluster::Inputs {
         context: resolved.context.as_deref(),
         kubeconfig: resolved.kubeconfig.as_deref(),
-        registry: resolved.registry.as_deref(),
-        registry_auth: resolved.registry_auth.reader(),
+        registry: ask.as_ref(),
         storage: storage.as_ref(),
         database_volume: resolved.database_volume.as_ref(),
     };
     let registry = registry::Inputs {
         named: resolved.registry.as_deref(),
-        credentials: resolved.registry_auth.reader(),
     };
     let ((g, github), (c, cluster), (r, registry)) = tokio::join!(
         github::probe(&github),
@@ -851,12 +860,11 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
             .or_else(|| observed.cluster.context.clone()),
         kubeconfig: resolved.kubeconfig.clone(),
         registry: resolved.registry.clone(),
-        registry_auth: resolved.registry_auth.clone(),
+        registry_names: resolved.registry_names.clone(),
         snapshot_storage: resolved.snapshot.clone(),
         image_credential_provider: resolved.image_credential_provider.clone(),
         database_volume: resolved.database_volume.clone(),
         image_repository: resolved.image_repository.clone(),
-        images_from: resolved.images_from.clone(),
         registry_endpoint: resolved.registry_endpoint.clone(),
     }
 }

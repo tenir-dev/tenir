@@ -704,8 +704,8 @@ fn agent_substrate_passes_the_settings_on() {
         store["data"],
         serde_json::json!({
             "ATE_STORAGE_BACKEND": "s3",
-            "AWS_ENDPOINT_URL": "https://fsn1.your-objectstorage.com",
-            "AWS_REGION": "fsn1",
+            "AWS_ENDPOINT_URL": "https://objects.example.com",
+            "AWS_REGION": "us-east-1",
             "AWS_S3_USE_PATH_STYLE": "true",
         })
     );
@@ -767,7 +767,7 @@ fn a_setting_passed_on_writes_no_yaml() {
             "snapshotPlugin".into(),
             Parameter::Map(BTreeMap::from([(
                 "AWS_REGION".into(),
-                "fsn1\nkind: Secret".into(),
+                "us-east-1\nkind: Secret".into(),
             )])),
         );
     });
@@ -852,7 +852,7 @@ fn a_setting_passed_on_writes_no_yaml() {
     let why = refused(&|p| {
         p.insert(
             "snapshotPlugin".into(),
-            Parameter::Map(BTreeMap::from([("AWS-REGION".into(), "fsn1".into())])),
+            Parameter::Map(BTreeMap::from([("AWS-REGION".into(), "us-east-1".into())])),
         );
     });
     assert!(
@@ -1873,6 +1873,68 @@ fn the_keeper_mounts_agent_substrate_s_certificate_once_agent_substrate_is_insta
     );
 }
 
+#[test]
+fn keeper_ingress_allows_only_the_expected_peer_port_pairs() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let tenir = packs.get("tenir").expect("the tenir pack");
+    let charter = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/charters/valid/lab.yaml"),
+    )
+    .unwrap();
+    let platform = format!(
+        "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.4.0\ncomponents:\n  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ namespace: custom-tenir, recordRepository: https://github.com/acme/record.git }}\n    reason: Tenir keeps this cluster.\n",
+        tenir.pin.version()
+    );
+    let tree = |extra: &str| {
+        let (record, errors) = Snapshot::from_files(
+            [
+                (
+                    "charter/lab.yaml".to_owned(),
+                    format!("{charter}{extra}").into_bytes(),
+                ),
+                (
+                    "platform/lab/platform.yaml".to_owned(),
+                    platform.clone().into_bytes(),
+                ),
+            ]
+            .into(),
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+        render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap()
+    };
+    let slack = "slack:\n  channels: [C0123456789]\n";
+    let console = "console:\n  address: https://tenir.example.com\n";
+    let named =
+        |name| serde_json::json!({"podSelector":{"matchLabels":{"app.kubernetes.io/name":name}}});
+    let engine = serde_json::json!({"podSelector":{"matchExpressions":[{"key":"tenir.dev/engine-job","operator":"Exists"}]}});
+    for (extra, http) in [
+        ("".to_owned(), vec![]),
+        (slack.into(), vec![named("tenir-slack")]),
+        (console.into(), vec![named("tenir-console")]),
+        (
+            format!("{slack}{console}"),
+            vec![named("tenir-slack"), named("tenir-console")],
+        ),
+    ] {
+        let mut rules = Vec::new();
+        if !http.is_empty() {
+            rules.push(serde_json::json!({"from":http,"ports":[{"protocol":"TCP","port":8080}]}));
+        }
+        rules.push(serde_json::json!({"from":[named("tenir-agent"),engine],"ports":[{"protocol":"TCP","port":8081}]}));
+        let tree = tree(&extra);
+        let docs = objects(&tree, "platform/lab/system/tenir/keeper-ingress.yaml");
+        assert_eq!(docs.len(), 1);
+        let policy = &docs[0];
+        assert_eq!(policy["kind"], "NetworkPolicy");
+        assert_eq!(policy["metadata"]["namespace"], "custom-tenir");
+        assert_eq!(
+            policy["spec"],
+            serde_json::json!({"podSelector":named("tenir-keeper")["podSelector"],"policyTypes":["Ingress"],"ingress":rules})
+        );
+    }
+}
+
 /// The tokens by which the Slack process, the console, the agent and the
 /// keeper know each other follow the charter: the Job `tenir-chat-tokens`
 /// makes the agent's always, Slack's with the slack entry and the console's
@@ -2471,6 +2533,7 @@ fn the_packs_name_the_volumes_they_claim_from_the_default_storage_class() {
         Some(Claim {
             size: size.to_owned(),
             storage_class: storage_class.map(str::to_owned),
+            from_parameters: true,
         })
     };
     assert_eq!(claimed("agent-substrate", &[]), claim("500Gi", None));
@@ -2484,5 +2547,224 @@ fn the_packs_name_the_volumes_they_claim_from_the_default_storage_class() {
         ),
         claim("100Gi", Some("standard-rwo"))
     );
-    assert_eq!(claimed("ax", &[]), claim("10Gi", None));
+    // AX's size is fixed: no parameter of the charter sets it.
+    assert_eq!(
+        claimed("ax", &[]),
+        Some(Claim {
+            size: "10Gi".to_owned(),
+            storage_class: None,
+            from_parameters: false,
+        })
+    );
+}
+
+/// The record of `case` with its charter's `mustReuse.registry` swapped for
+/// `registry`, a block of the charter's own.
+fn with_registry(case: &str, registry: &str) -> Generated {
+    let dir = fixtures().join(case);
+    let mut files = BTreeMap::new();
+    for entry in walk(&dir) {
+        let path = entry
+            .strip_prefix(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut bytes = std::fs::read(&entry).unwrap();
+        if path == "charter/lab.yaml" {
+            let text = String::from_utf8(bytes).unwrap();
+            let older = text
+                .lines()
+                .find(|l| l.trim_start().starts_with("registry:"))
+                .map(|l| format!("{l}\n"))
+                .unwrap_or_default();
+            // A `mustReuse` left with nothing under it is an empty map.
+            let kept: Vec<String> = text
+                .replace(&older, "")
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            let lines: Vec<String> = kept
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let empty = kept.get(i + 1).is_none_or(|next| !next.starts_with(' '));
+                    if line == "mustReuse:" && empty {
+                        "mustReuse: {}".to_owned()
+                    } else {
+                        line.clone()
+                    }
+                })
+                .collect();
+            bytes = format!("{}\n{registry}", lines.join("\n")).into_bytes();
+        }
+        files.insert(path, bytes);
+    }
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{case}: {errors:#?}");
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd)
+        .unwrap_or_else(|e| panic!("{case}: {e:#?}"))
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// A charter that names no mirror has every pack image pulled from where the
+/// release pins it, and one that names a mirror has them pulled from there,
+/// as `mustReuse.registry` did.
+#[test]
+fn pack_images_come_from_the_mirror_alone() {
+    let image = |tree: &Generated| {
+        objects(tree, "platform/lab/system/ax/server.yaml")[1]["spec"]["template"]["spec"]
+            ["containers"][0]["image"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let pinned = with_registry(
+        "ax/built",
+        "registry: { wraps: localhost:5001/tenir, pushSecret: acme-registry-push }\n",
+    );
+    let packs = Index::builtin().unwrap();
+    let ax = packs.get("ax").unwrap();
+    assert_eq!(image(&pinned), ax.images["server"].to_string());
+
+    let mirrored = with_registry(
+        "ax/built",
+        "registry: { wraps: localhost:5001/agents, mirror: localhost:5001/tenir, pushSecret: acme-registry-push }\n",
+    );
+    assert_eq!(image(&mirrored), image(&rendered("ax/built")));
+    assert!(image(&mirrored).starts_with("localhost:5001/tenir/ax-server:"));
+}
+
+/// The keeper reads the registry with the Secret the charter names, and
+/// never without it; every service account of Tenir's names the charter's
+/// pull secret; and no Secret is rendered. A charter with the older
+/// `mustReuse.registry` renders the Secrets it always did.
+#[test]
+fn the_keeper_and_its_accounts_use_the_secrets_the_charter_names() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let tenir = packs.get("tenir").expect("the tenir pack");
+    let older = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/charters/valid/lab.yaml"),
+    )
+    .unwrap();
+    let without = older.replace("  registry: ghcr.io/acme/agents\n", "");
+    assert_ne!(older, without, "lab.yaml names a registry in mustReuse");
+    let platform = format!(
+        "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.4.0\ncomponents:\n  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git }}\n    reason: Tenir keeps this cluster.\n",
+        tenir.pin.version()
+    );
+    let tree = |charter: String| {
+        let (record, errors) = Snapshot::from_files(
+            [
+                ("charter/lab.yaml".to_owned(), charter.into_bytes()),
+                (
+                    "platform/lab/platform.yaml".to_owned(),
+                    platform.clone().into_bytes(),
+                ),
+            ]
+            .into(),
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+        render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap()
+    };
+    let all = |tree: &Generated| -> Vec<Value> {
+        tree.files
+            .keys()
+            .map(ToString::to_string)
+            .filter(|p| p.starts_with("platform/lab/system/tenir/"))
+            .flat_map(|p| objects(tree, &p))
+            .collect()
+    };
+    let config = |tree: &Generated| {
+        objects(tree, "platform/lab/system/tenir/keeper.yaml")[0]["data"].clone()
+    };
+    let read_volume = |tree: &Generated| {
+        let deployment = objects(tree, "platform/lab/system/tenir/keeper.yaml")
+            .into_iter()
+            .find(|o| o["kind"] == "Deployment")
+            .unwrap();
+        deployment["spec"]["template"]["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "registry-read")
+            .cloned()
+            .unwrap()
+    };
+    // What each service account names for kubelet's pulls.
+    let pull_secrets = |tree: &Generated| -> Vec<Value> {
+        all(tree)
+            .into_iter()
+            .filter(|o| o["kind"] == "ServiceAccount")
+            .map(|o| o["imagePullSecrets"].clone())
+            .collect()
+    };
+
+    let named = tree(format!(
+        "{without}registry:\n  wraps: ghcr.io/acme/agents\n  pushSecret: acme-registry-push\n  readSecret: acme-registry-read\n  pullSecret: acme-registry-pull\n"
+    ));
+    assert_eq!(config(&named)["TENIR_REGISTRY_READ"], "required");
+    assert_eq!(
+        config(&named)["TENIR_REGISTRY_READ_SECRET"],
+        "acme-registry-read"
+    );
+    assert_eq!(
+        read_volume(&named)["secret"]["secretName"],
+        "acme-registry-read"
+    );
+    assert_eq!(read_volume(&named)["secret"]["optional"], true);
+    let named_on = pull_secrets(&named);
+    assert!(
+        named_on.len() >= 2,
+        "the keeper's, the trial's and the engine's service accounts"
+    );
+    assert!(
+        named_on
+            .iter()
+            .all(|p| p == &serde_json::json!([{ "name": "acme-registry-pull" }])),
+        "every service account names the charter's pull secret"
+    );
+    assert!(
+        all(&named).iter().all(|o| o["kind"] != "Secret"),
+        "no Secret is rendered"
+    );
+
+    // Without readSecret, the keeper reads with the push Secret.
+    let push_only = tree(format!(
+        "{without}registry: {{ wraps: ghcr.io/acme/agents, pushSecret: acme-registry-push }}\n"
+    ));
+    assert_eq!(
+        read_volume(&push_only)["secret"]["secretName"],
+        "acme-registry-push"
+    );
+    assert_eq!(
+        config(&push_only)["TENIR_REGISTRY_READ_SECRET"],
+        "acme-registry-push"
+    );
+    assert!(pull_secrets(&push_only).iter().all(Value::is_null));
+
+    // The older form, and no registry at all, render what they always did.
+    for charter in [older, without] {
+        let tree = tree(charter);
+        assert!(config(&tree).get("TENIR_REGISTRY_READ").is_none());
+        assert!(config(&tree).get("TENIR_REGISTRY_READ_SECRET").is_none());
+        assert_eq!(
+            read_volume(&tree)["secret"]["secretName"],
+            "tenir-registry-read"
+        );
+        assert!(pull_secrets(&tree).iter().all(Value::is_null));
+    }
 }
