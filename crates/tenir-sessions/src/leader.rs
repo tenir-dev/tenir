@@ -116,6 +116,9 @@ struct State {
     until: Option<Instant>,
     /// Who held the lease when it last looked, if not this driver.
     holder: Option<String>,
+    /// The stretches of acting so far: one more each time this driver
+    /// starts to act after a time it did not.
+    term: u64,
 }
 
 impl<L: Lease> Leadership<L> {
@@ -139,6 +142,9 @@ impl<L: Lease> Leadership<L> {
         match self.lease.take().await? {
             Taken::Held => {
                 let mut state = self.state();
+                if !state.until.is_some_and(|until| Instant::now() < until) {
+                    state.term += 1;
+                }
                 state.until = Some(sent + self.timing.duration.saturating_sub(self.timing.margin));
                 state.holder = None;
                 Ok(Role::Leading)
@@ -150,6 +156,14 @@ impl<L: Lease> Leadership<L> {
                 Ok(Role::Standby { holder })
             }
         }
+    }
+
+    /// Which stretch of acting this is: it changes each time this driver
+    /// starts to act after a time it did not, when the other replica may
+    /// have acted in between. What the driver keeps in memory about
+    /// Substrate holds within one term.
+    pub fn term(&self) -> u64 {
+        self.state().term
     }
 
     /// Whether this driver holds the lease, as far as it can tell.

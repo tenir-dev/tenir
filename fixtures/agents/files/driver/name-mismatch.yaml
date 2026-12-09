@@ -1,7 +1,7 @@
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# A template whose content changed after it was named (env PORT).
+# A template whose content changed after it was named (the wakeup probe's timeout).
 # The strict read refuses the file; the driver's read keeps v7c1d09aa and
 # refuses v9e3b2f10 alone. Everything else is release-helper.yaml.
 
@@ -96,14 +96,14 @@ templates:
           image: "registry.example/agents/release-helper@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           env:
             - name: "PORT"
-              value: "81"
+              value: "80"
             - name: "SSL_CERT_FILE"
               value: "/run/ate/trust/bundle.pem"
           wakeupProbe:
             httpGet:
               path: "/healthz"
               port: 80
-            timeoutSeconds: 30
+            timeoutSeconds: 31
           volumeMounts:
             - name: "keep-0"
               mountPath: "/cache"

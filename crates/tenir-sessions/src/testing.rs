@@ -1,27 +1,24 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the tests of this crate share: an agent's file, built in Rust as the
-//! renderer builds it, written as the ConfigMap carries it, and read back
-//! through the driver's own read, so that every test goes through it.
+//! What the tests of this crate share: an agent's file, its templates
+//! rendered by the renderer itself, written as the ConfigMap carries it, and
+//! read back through the driver's own read, so that every test goes through
+//! it.
 
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::core::v1::ConfigMap;
 use tenir_record::Name;
 use tenir_record::agent::egress::{Effects, HostRule, Ports, ReplaceHeader};
-use tenir_record::agent::template::{
-    ActorTemplate, CONTAINER, Container, DataSource, DurableDir, EnvVar, GoldenSnapshotConfig,
-    GoldenSnapshotMode, HttpGet, Limits, ResourceRequirements, SESSION_DIR, SnapshotConfig,
-    SnapshotFidelity, SystemInfo, TRUST_DIR, TRUST_VOLUME, TemplateMetadata, TrustBundle, Volume,
-    VolumeMount, WakeupProbe,
-};
 use tenir_record::agent::{
     AgentFile, Caller, DriverFile, EgressRule, KeptDir, Per, SessionLimits, SessionSettings,
     SessionVersion, UrlPath, VersionTemplate,
 };
 use tenir_record::values::{Duration, ImageRef, Quantity};
 
+use crate::ask::{Ask, Route};
+use crate::caller::{DoorClaims, VerifiedCaller};
 use crate::config::{self, AGENT_LABEL, DATA_KEY};
 
 /// The team of the tests, which is its atespace.
@@ -49,89 +46,15 @@ pub(crate) fn version(name: &str, files: &[&str]) -> SessionVersion {
 }
 
 /// The template that the renderer writes for `version` of `agent`, in
-/// `atespace`: the design's section 5, with its name worked out from its
-/// content.
+/// `atespace`: the renderer's own ([`tenir_packs::render::agent`]), so that
+/// the driver is tested on what the renderer writes.
 pub(crate) fn rendered(atespace: &str, agent: &Name, version: &SessionVersion) -> VersionTemplate {
-    let mut kept: Vec<&str> = version.files.iter().map(|f| f.as_str()).collect();
-    kept.sort_unstable();
-    if kept.is_empty() {
-        kept.push(SESSION_DIR);
-    }
-    let mut volumes = Vec::new();
-    let mut mounts = Vec::new();
-    for (i, path) in kept.iter().enumerate() {
-        volumes.push(Volume {
-            name: format!("keep-{i}"),
-            durable_dir: Some(DurableDir {}),
-            system_info: None,
-        });
-        mounts.push(VolumeMount {
-            name: format!("keep-{i}"),
-            mount_path: (*path).to_owned(),
-        });
-    }
-    volumes.push(Volume {
-        name: TRUST_VOLUME.into(),
-        durable_dir: None,
-        system_info: Some(SystemInfo {
-            data_sources: vec![DataSource {
-                trust_bundle: TrustBundle {
-                    names: vec!["egress-mitm.ate.dev".into(), "system-roots.ate.dev".into()],
-                    path: "bundle.pem".into(),
-                },
-            }],
-        }),
-    });
-    mounts.push(VolumeMount {
-        name: TRUST_VOLUME.into(),
-        mount_path: TRUST_DIR.into(),
-    });
-    let mut template = ActorTemplate {
-        metadata: TemplateMetadata {
-            atespace: atespace.into(),
-            name: String::new(),
-        },
-        containers: vec![Container {
-            name: CONTAINER.into(),
-            image: version.image.as_str().to_owned(),
-            env: vec![
-                EnvVar {
-                    name: "PORT".into(),
-                    value: "80".into(),
-                },
-                EnvVar {
-                    name: "SSL_CERT_FILE".into(),
-                    value: format!("{TRUST_DIR}/bundle.pem"),
-                },
-            ],
-            wakeup_probe: WakeupProbe {
-                http_get: HttpGet {
-                    path: version.ready.as_ref().unwrap().as_str().to_owned(),
-                    port: 80,
-                },
-                timeout_seconds: 30,
-            },
-            volume_mounts: mounts,
-        }],
-        volumes,
-        snapshot_config: SnapshotConfig {
-            preferred_fidelity: SnapshotFidelity::Volumes,
-            golden_snapshot_config: GoldenSnapshotConfig {
-                mode: GoldenSnapshotMode::Disabled,
-            },
-        },
-        resources: ResourceRequirements {
-            limits: Limits {
-                cpu_millicores: u64::try_from(version.cpu.millis()).unwrap(),
-                memory_bytes: u64::try_from(version.memory.millis() / 1000).unwrap(),
-            },
-        },
-    };
-    let name = template.name_for(agent);
-    template.metadata.name = name.clone();
+    let team = Name::new(atespace).unwrap();
+    let template = tenir_packs::render::agent::actor_template(&team, agent, version, None)
+        .unwrap_or_else(|e| panic!("the renderer refused version {}: {e}", version.name));
     VersionTemplate {
         version: version.name.clone(),
-        name,
+        name: template.metadata.name.clone(),
         template,
     }
 }
@@ -186,7 +109,10 @@ pub(crate) fn agent_file(
         agent: name,
         settings: SessionSettings {
             per: Per::Session,
-            callers: vec![Caller::parse("support/nightly-triage").unwrap()],
+            callers: vec![
+                Caller::parse("support/nightly-triage").unwrap(),
+                Caller::parse("pod:support/helpdesk").unwrap(),
+            ],
             tenants_from: vec![],
             resume_within: Duration::parse("5s").unwrap(),
             answer_within: Duration::parse("2m").unwrap(),
@@ -236,4 +162,89 @@ pub(crate) fn file(
     max: u32,
 ) -> DriverFile {
     read(&agent_file(agent, versions, new_sessions, max))
+}
+
+/// A request as the door would ask it, owning what an [`Ask`] borrows.
+pub(crate) struct Asking {
+    pub caller: VerifiedCaller,
+    pub route: Route,
+    pub session: Option<String>,
+    pub tenant: Option<String>,
+}
+
+impl Asking {
+    pub(crate) fn ask(&self) -> Ask<'_> {
+        Ask {
+            caller: &self.caller,
+            route: &self.route,
+            session: self.session.as_deref(),
+            tenant: self.tenant.as_deref(),
+        }
+    }
+
+    /// The same request on the candidate route of `version`.
+    pub(crate) fn on(mut self, version: &str) -> Self {
+        self.route = Route::Candidate(Name::new(version).unwrap());
+        self
+    }
+}
+
+/// `caller` as the door's verified claims would name it: a workload through
+/// the actor of one of its runs, a pod through its service account.
+pub(crate) fn verified(caller: &Caller) -> VerifiedCaller {
+    match caller {
+        Caller::Workload(w) => from_actor(&format!(
+            "actor/{}/{}--20261120t070003-7f3a",
+            w.team, w.name
+        )),
+        Caller::Pod { namespace, account } => VerifiedCaller::from_door(DoorClaims {
+            pod: Some(&format!("system:serviceaccount:{namespace}:{account}")),
+            actor: None,
+        })
+        .unwrap(),
+    }
+}
+
+/// The caller that an actor's subject, `actor/<team>/<actor>`, names.
+pub(crate) fn from_actor(subject: &str) -> VerifiedCaller {
+    VerifiedCaller::from_door(DoorClaims {
+        pod: None,
+        actor: Some(subject),
+    })
+    .unwrap()
+}
+
+/// A request of `caller` for its session `session`, on the serving route.
+pub(crate) fn session(caller: &Caller, session: &str) -> Asking {
+    Asking {
+        caller: verified(caller),
+        route: Route::Serving,
+        session: Some(session.to_owned()),
+        tenant: None,
+    }
+}
+
+/// A request of `caller` that names the tenant `tenant`.
+pub(crate) fn tenant(caller: &Caller, tenant: &str) -> Asking {
+    Asking {
+        caller: verified(caller),
+        route: Route::Serving,
+        session: None,
+        tenant: Some(tenant.to_owned()),
+    }
+}
+
+/// A request of `caller` that names no session and no tenant.
+pub(crate) fn bare(caller: &Caller) -> Asking {
+    Asking {
+        caller: verified(caller),
+        route: Route::Serving,
+        session: None,
+        tenant: None,
+    }
+}
+
+/// The tests' team's scenario account.
+pub(crate) fn scenario() -> Caller {
+    tenir_record::agent::scenario_caller(&Name::new(TEAM).unwrap()).unwrap()
 }

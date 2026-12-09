@@ -1,7 +1,7 @@
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Refused: the template's content changed after it was named (env PORT).
+# Refused: the template's content changed after it was named (the wakeup probe's timeout).
 # expect: templates[0].name | content gives
 # expect: templates[0].template.metadata.name | content gives
 
@@ -36,14 +36,14 @@ templates:
           image: "registry.example/agents/notes@sha256:1111111111111111111111111111111111111111111111111111111111111111"
           env:
             - name: "PORT"
-              value: "81"
+              value: "80"
             - name: "SSL_CERT_FILE"
               value: "/run/ate/trust/bundle.pem"
           wakeupProbe:
             httpGet:
               path: "/healthz"
               port: 80
-            timeoutSeconds: 30
+            timeoutSeconds: 31
           volumeMounts:
             - name: "keep-0"
               mountPath: "/var/lib/tenir/session"

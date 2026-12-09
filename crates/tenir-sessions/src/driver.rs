@@ -22,31 +22,61 @@
 //!
 //! The driver keeps nothing of its own: it asks Substrate for what exists, so
 //! every operation can be run again, by this replica or by the other one
-//! after a handover, and finds the work done. Every operation that changes
-//! Substrate first asks the [`Leadership`] whether this replica holds the
-//! lease. Reads do not.
+//! after a handover, and finds the work done.
 //!
-//! Left to other slices, and shaped to join this one: what the door asks (S4b
-//! calls [`Driver::open_session`] for a session it has not seen) and the
-//! timers (S7 suspends, saves, expires and moves sessions with
-//! [`Driver::suspend`], [`Driver::move_to`] and a delete).
+//! **The lease is checked immediately before each write** (design 19.9): the
+//! creates of an open (the template, the actor, the policy), each write of a
+//! repair and of bringing a policy to the file's rules, each delete, a
+//! suspend, a revert and a move. An open checks it after it takes the lock,
+//! and again before each write, so a lease lost while an open counts the
+//! sessions or reads a template stops it before it creates anything. Reads
+//! do not ask.
+//!
+//! What a check cannot exclude: the lease lapsing between the check and the
+//! call, or while a write is in flight. [`Leadership`] stops acting `margin`
+//! before the lease could run out, and the other replica takes it only after
+//! a whole `duration` without a renewal, so a write that passed its check is
+//! sent before the other replica may act. One still in flight can land
+//! after: the harm is bounded by one write for each operation in flight at
+//! the handover, and for the cap by one create for each agent, because a
+//! replica opens one session of an agent at a time under that agent's lock.
+//! The open that the other replica makes then finds `ALREADY_EXISTS`, and
+//! the next pass repairs a policy that is missing.
+//!
+//! What the door asks (design 6.4, 19.3, 19.10) comes through
+//! [`Driver::admit`], [`Driver::find_session`] and [`Driver::open_session`],
+//! with the caller made from the door's verified claims
+//! ([`crate::caller::VerifiedCaller`]). Left to other slices, and shaped to
+//! join this one: the authorisation server itself, and the timers (idle
+//! suspends, saves, expiry, the idle delete of candidate sessions, moves),
+//! which call [`Driver::suspend`], [`Driver::revert`], [`Driver::move_to`],
+//! [`Driver::candidate_sessions`] and [`Driver::delete_candidate`].
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
+use prost::Message;
 use tenir_record::Name;
-use tenir_record::agent::SessionVersion;
 use tenir_record::agent::template::{ActorTemplate, SESSION_DIR};
-use tenir_record::agent::{DriverFile, VersionTemplate};
+use tenir_record::agent::{Caller, DriverFile, SessionVersion, VersionTemplate, scenario_caller};
 use tenir_record::parse::FieldError;
 use tenir_substrate::ControlError;
 use tenir_substrate::control::{ActorExt, Control, Durability, ate};
 
 use crate::Error;
+use crate::ask::{self, Admitted, Ask, OpenError};
 use crate::config::said;
 use crate::convert::{self, same_files};
 use crate::leader::{Leadership, Lease};
-use crate::names::{Subject, actor_name, is_session_of};
+use crate::names::{Kind, Route, actor_name, agent_of, is_session_of, kind_of};
+
+/// How many sessions a pass brings to the file's rules at once
+/// ([`Driver::bring_reach`]): enough that 5,000 sessions at 10 ms a call
+/// take about 3 s of a 30 s pass, few enough that Substrate sees a bounded
+/// load from one team.
+pub const REACH_IN_FLIGHT: usize = 16;
 
 /// Whether something was made now or was there already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +98,11 @@ pub enum Unusable {
     /// Substrate holds a template under this name with other content. A
     /// template never changes, so the driver does not replace it.
     Differs { what: String },
+    /// The driver cannot write the template as Substrate's message: a value
+    /// Substrate's API cannot hold. The driver's read of the file refuses
+    /// such a template already, so this is a version this driver cannot use,
+    /// not a fault of the request.
+    Unconvertible { why: String },
     /// Substrate refused to create the template (`InvalidArgument` or
     /// `FailedPrecondition`), with its message. The file and Substrate
     /// disagree on what a template may hold; the next pass asks again.
@@ -86,6 +121,12 @@ impl fmt::Display for Unusable {
                 f,
                 "Agent Substrate holds another template under its name ({what}), and a template is never replaced"
             ),
+            Unusable::Unconvertible { why } => {
+                write!(
+                    f,
+                    "its template cannot be written for Agent Substrate: {why}"
+                )
+            }
             Unusable::Refused { message } => {
                 write!(f, "Agent Substrate refused its template: {message}")
             }
@@ -136,13 +177,105 @@ pub enum EgressOutcome {
     Unchanged,
 }
 
-/// A session, as opened.
+/// A whole session, as [`Driver::find_session`] finds it: its actor, which
+/// Substrate is not deleting, and its egress policy, equal to the agent's
+/// file's rules as a set. Only a whole session may be sent a request: the
+/// door must never forward to an actor without its policy, since nothing
+/// shows what Substrate does with one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Whole {
+    pub actor: ate::Actor,
+    pub kind: Kind,
+}
+
+/// A session, as [`Driver::open_session`] opened it: whole, like a
+/// [`Whole`] one, its actor there and its egress policy equal to the file's
+/// rules, or the open failed and left nothing half made that it could undo.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Opened {
     pub actor: ate::Actor,
+    pub kind: Kind,
     /// False when the session existed.
     pub created: bool,
     pub egress: EgressOutcome,
+}
+
+/// A candidate session, with what a later pass needs to decide whether it has
+/// been idle for 10 minutes (design 19.10). Substrate's times are the last
+/// changes it made; the requests in flight are the door's, which the driver
+/// keeps in memory in a later slice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandidateSession {
+    pub actor: ate::Actor,
+    /// The version whose template the actor names, when the file holds it.
+    pub version: Option<Name>,
+    pub created: Option<SystemTime>,
+    /// When Substrate last changed the actor: a create, a resume, a suspend.
+    pub changed: Option<SystemTime>,
+}
+
+/// What became of one session's egress policy in a pass (design 19.12).
+#[derive(Debug)]
+pub struct Reach {
+    pub actor: String,
+    /// What was done, or why it could not be.
+    pub outcome: Result<ReachOutcome, Error>,
+}
+
+/// What the pass did to one session's egress policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReachOutcome {
+    /// As the file says, or brought to it.
+    Policy(EgressOutcome),
+    /// A half-made session that never ran, whose policy Substrate refused:
+    /// removed, so that an open leaves a whole session or nothing (S1).
+    Removed,
+    /// The session went during the pass: an open undid it, or it was
+    /// deleted.
+    Gone,
+}
+
+/// What a delete came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deleted {
+    /// This call deleted it.
+    Now,
+    /// It was gone: a repeat after a lost answer finds it so, and so does a
+    /// delete that finds a later session under the same name, which it
+    /// leaves alone.
+    AlreadyGone,
+    /// Substrate took the delete and still holds the actor: a later pass
+    /// looks again.
+    Deleting,
+}
+
+/// What a suspend came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Suspended {
+    /// Suspended, or it was already.
+    Done(ate::Actor),
+    /// The session crashed, before the suspend or during it: Substrate's
+    /// answer is a crash, not a suspend. A later slice reverts it.
+    Crashed { actor: ate::Actor, message: String },
+    /// The session is between two states, such as `SUSPENDING` after a
+    /// suspend that failed on a worker that got `SIGTERM`: nothing was asked,
+    /// and a later pass looks again.
+    Later { state: String },
+}
+
+/// What a revert came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reverted {
+    /// Back at its last durable snapshot, suspended.
+    Done(ate::Actor),
+    /// It is suspended already, so the driver reverts nothing: a fresh
+    /// session, one reverted before (a retry after a lost answer), or one
+    /// suspended since. Substrate would refuse such a revert, or, while the
+    /// actor holds a node-local snapshot, throw that work away.
+    Nothing(ate::Actor),
+    /// The session is between two states (`SUSPENDING`, `RESUMING`,
+    /// `REVERTING`): no failure to count, and a later pass looks again.
+    Later { state: String },
 }
 
 /// A team's session driver.
@@ -150,6 +283,76 @@ pub struct Driver<L> {
     control: Control,
     atespace: String,
     leadership: Arc<Leadership<L>>,
+    /// The team's scenario account (design 19.10).
+    scenario: Option<Caller>,
+    /// One lock for each agent, held while a session of it is made, repaired
+    /// or undone. Only the replica that holds the lease opens sessions
+    /// (design 19.9), so a lock in this process makes the check of
+    /// `sessions.max` and the create one step.
+    opening: std::sync::Mutex<BTreeMap<Name, Arc<tokio::sync::Mutex<()>>>>,
+    /// Each agent's serving sessions, counted in memory, so that opening a
+    /// session does not list the atespace (S30e).
+    counts: std::sync::Mutex<Counts>,
+}
+
+/// The number of each agent's serving sessions, kept in memory so that an
+/// open checks `sessions.max` without listing the atespace's actors.
+///
+/// **The list is the source of truth.** A count is taken from a list the
+/// first time an agent opens a session in a term of the lease
+/// ([`Leadership::term`]): at start, and after any time this replica did not
+/// act, when the other replica may have opened or deleted sessions. Within a
+/// term only this replica changes the agent's sessions, each change under the
+/// agent's lock, and the count follows each create and delete it makes. A
+/// change whose outcome is unknown (an answer lost, a delete that Substrate
+/// still works on) forgets the agent's count, and the next open lists again.
+/// Every pass sets the counts again from its own list, unless a session was
+/// made or deleted while the pass listed, which would make that list stale.
+#[derive(Debug, Default)]
+struct Counts {
+    /// The term of the lease the counts hold for.
+    term: u64,
+    /// One more for each change of a count, so that a pass can tell whether
+    /// its list is older than a change.
+    changes: u64,
+    /// Serving sessions by agent.
+    held: BTreeMap<String, usize>,
+}
+
+/// What a pass read of the counts before it listed the actors: its list
+/// corrects the counts only if nothing changed meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountStamp {
+    term: u64,
+    changes: u64,
+}
+
+impl Counts {
+    /// The counts of `term`: those of an older term are dropped.
+    fn of(&mut self, term: u64) -> &mut Self {
+        if self.term != term {
+            self.term = term;
+            self.held.clear();
+            self.changes += 1;
+        }
+        self
+    }
+
+    /// One serving session more (`by` 1) or fewer (`by` -1) for `agent`,
+    /// when its count is known.
+    fn add(&mut self, term: u64, agent: &str, by: isize) {
+        let counts = self.of(term);
+        if let Some(n) = counts.held.get_mut(agent) {
+            *n = n.saturating_add_signed(by);
+        }
+        counts.changes += 1;
+    }
+
+    /// Forgets `agent`'s count: the next open lists.
+    fn forget(&mut self, agent: &str) {
+        self.held.remove(agent);
+        self.changes += 1;
+    }
 }
 
 impl<L: Lease> Driver<L> {
@@ -159,7 +362,88 @@ impl<L: Lease> Driver<L> {
             control,
             atespace: team.as_str().to_owned(),
             leadership,
+            scenario: scenario_caller(team),
+            opening: std::sync::Mutex::new(BTreeMap::new()),
+            counts: std::sync::Mutex::new(Counts::default()),
         }
+    }
+
+    fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What a pass reads before it lists the team's actors, to hand to
+    /// [`Driver::recount`] with that list.
+    pub fn count_stamp(&self) -> CountStamp {
+        let term = self.leadership.term();
+        let mut counts = self.counts();
+        let counts = counts.of(term);
+        CountStamp {
+            term,
+            changes: counts.changes,
+        }
+    }
+
+    /// Sets every agent's count of serving sessions from `actors`, the
+    /// team's, as a pass listed them after it read `stamp`. A list older than
+    /// a change the driver made since is not used: the counts it has follow
+    /// that change.
+    pub fn recount(&self, stamp: CountStamp, actors: &[ate::Actor]) {
+        let mut counts = self.counts();
+        if counts.term != stamp.term || counts.changes != stamp.changes {
+            return;
+        }
+        let mut held: BTreeMap<String, usize> = BTreeMap::new();
+        for actor in actors {
+            if let Some((agent, Kind::Serving)) = agent_of(actor.name()) {
+                *held.entry(agent.to_owned()).or_default() += 1;
+            }
+        }
+        for (agent, n) in counts.held.iter_mut() {
+            *n = held.get(agent).copied().unwrap_or(0);
+        }
+        for (agent, n) in held {
+            counts.held.entry(agent).or_insert(n);
+        }
+        counts.changes += 1;
+    }
+
+    /// `agent`'s serving sessions: from memory within a term, else from a
+    /// list of the atespace's actors, which then becomes the count. With the
+    /// agent's lock held.
+    async fn serving_count(&self, agent: &Name) -> Result<usize, Error> {
+        let term = self.leadership.term();
+        if let Some(n) = self.counts().of(term).held.get(agent.as_str()) {
+            return Ok(*n);
+        }
+        let changes = self.counts().of(term).changes;
+        let n = self
+            .control
+            .list_actors(&self.atespace)
+            .await?
+            .iter()
+            .filter(|a| kind_of(agent, a.name()) == Some(Kind::Serving))
+            .count();
+        let mut counts = self.counts();
+        let counts = counts.of(term);
+        // Nothing changed this agent's sessions while it listed: it holds the
+        // lock, and a change of term clears the counts.
+        if counts.changes == changes {
+            counts.held.insert(agent.as_str().to_owned(), n);
+        }
+        Ok(n)
+    }
+
+    /// The lock of `agent`'s sessions.
+    async fn lock(&self, agent: &Name) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self
+            .opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(agent.clone())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
     }
 
     pub fn atespace(&self) -> &str {
@@ -222,7 +506,10 @@ impl<L: Lease> Driver<L> {
                 atespace: atespace.clone(),
             }));
         }
-        let want = convert::template(&t.template).map_err(Error::Invalid)?;
+        let want = match convert::template(&t.template) {
+            Ok(want) => want,
+            Err(why) => return Ok(Err(Unusable::Unconvertible { why })),
+        };
         let same = |held: &ate::ActorTemplate| match convert::differs(&want, held) {
             None => Ok(Made::Existed),
             Some(what) => Err(Unusable::Differs { what }),
@@ -238,6 +525,7 @@ impl<L: Lease> Driver<L> {
             }
             Err(e) => return Err(e.into()),
         }
+        self.leadership.require()?;
         match self.control.create_template(&want).await {
             Ok(_) => Ok(Ok(Made::Created)),
             // Another request made it first.
@@ -294,7 +582,8 @@ impl<L: Lease> Driver<L> {
         Ok(t)
     }
 
-    /// The actors that are sessions of `agent`. A read: it needs no lease.
+    /// The actors that are sessions of `agent`, serving and candidate. A
+    /// read: it needs no lease.
     pub async fn sessions(&self, agent: &Name) -> Result<Vec<ate::Actor>, Error> {
         Ok(self
             .control
@@ -305,96 +594,455 @@ impl<L: Lease> Driver<L> {
             .collect())
     }
 
-    /// Opens the session of `subject`: its actor, which starts suspended, and
-    /// its egress policy. A session that exists is found and left as it is,
-    /// except that its egress policy is brought to what the agent's file
-    /// gives, or made if a crash lost it between the two calls. The door calls
-    /// it once for each session it has not seen, so the reads it makes are not
-    /// on the path of every request.
+    /// Every actor of the team's atespace, for a pass. A read.
+    pub async fn actors(&self) -> Result<Vec<ate::Actor>, Error> {
+        Ok(self.control.list_actors(&self.atespace).await?)
+    }
+
+    /// Admits a request, from the file alone and with no call: the rules of
+    /// [`crate::ask`], and the actor that serves it.
+    pub fn admit(&self, agent: &DriverFile, ask: &Ask<'_>) -> Result<Admitted, OpenError> {
+        let (subject, version) = ask::rules(agent, self.scenario.as_ref(), ask)?;
+        let actor = actor_name(&agent.agent, &subject, ask.route)?;
+        let kind = match ask.route {
+            Route::Serving => Kind::Serving,
+            Route::Candidate(_) => Kind::Candidate,
+        };
+        Ok(Admitted {
+            actor,
+            kind,
+            version,
+        })
+    }
+
+    /// The session a request is for, when Substrate holds it whole: its
+    /// actor, not being deleted, and its egress policy equal to the agent's
+    /// file's rules as a set. A session that is not whole (no policy yet, a
+    /// policy of other rules, an actor being deleted) is "not there yet",
+    /// `None`, like a session that does not exist: only
+    /// [`Driver::open_session`], which makes it whole or fails, may come
+    /// before the first request the door forwards to it.
     ///
-    /// A new session is refused when the agent is retiring, and when the
-    /// version that new sessions get cannot be used.
+    /// A read: it needs no lease, and makes nothing. Its cost is bounded:
+    /// at most two calls, `GetActor` and, when the actor is there,
+    /// `GetActorEgressPolicy`.
+    pub async fn find_session(
+        &self,
+        agent: &DriverFile,
+        ask: &Ask<'_>,
+    ) -> Result<Option<Whole>, OpenError> {
+        let admitted = self.admit(agent, ask)?;
+        let actor = match self
+            .control
+            .get_actor(&self.atespace, &admitted.actor)
+            .await
+        {
+            Ok(actor) if actor.state() == ate::ActorState::Deleting => return Ok(None),
+            Ok(actor) => actor,
+            Err(ControlError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(Error::from(e).into()),
+        };
+        let rules = convert::egress_rules(&agent.egress);
+        match self
+            .control
+            .get_egress_policy(&self.atespace, &admitted.actor)
+            .await
+        {
+            Ok(policy) if same_rules(&policy.rules, &rules) => Ok(Some(Whole {
+                actor,
+                kind: admitted.kind,
+            })),
+            Ok(_) | Err(ControlError::NotFound(_)) => Ok(None),
+            Err(e) => Err(Error::from(e).into()),
+        }
+    }
+
+    /// Opens the session a request is for, and returns it whole: its actor,
+    /// which starts suspended, and its egress policy equal to the file's
+    /// rules, or nothing (S1). It is the only call that may come before the
+    /// first request the door forwards to a session. A session that exists is found;
+    /// its egress policy is brought to the file's rules, or made if it is not
+    /// there, as after a driver that died between the two calls. The door
+    /// calls it once for each session it has not seen, so the reads it makes
+    /// are not on the path of every request.
+    ///
+    /// A new session is refused when the agent is retiring, when the version
+    /// it would get cannot be used, and, on the serving route, when the agent
+    /// has `sessions.max` serving sessions. Candidate sessions do not count
+    /// (design 19.10). The count is of what Substrate holds, and it and the
+    /// create are one step: the agent's lock is held from the count until the
+    /// session is whole or undone.
     pub async fn open_session(
         &self,
         agent: &DriverFile,
-        subject: &Subject<'_>,
-    ) -> Result<Opened, Error> {
+        ask: &Ask<'_>,
+    ) -> Result<Opened, OpenError> {
         self.leadership.require()?;
-        let name = actor_name(&agent.agent, subject)?;
-        match self.control.get_actor(&self.atespace, &name).await {
-            Ok(actor) => {
-                let egress = self.ensure_egress(agent, &name).await?;
-                return Ok(Opened {
-                    actor,
-                    created: false,
-                    egress,
-                });
-            }
-            Err(ControlError::NotFound(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-
-        if agent.retire {
-            return Err(Error::Retiring {
-                agent: agent.agent.as_str().to_owned(),
-            });
-        }
-        let max = agent.settings.sessions.max;
-        if self.sessions(&agent.agent).await?.len() >= usize::try_from(max).unwrap_or(usize::MAX) {
-            return Err(Error::SessionsFull {
-                agent: agent.agent.as_str().to_owned(),
-                max,
-            });
-        }
-        let template = self.ready(agent, &agent.settings.new_sessions).await?;
-        let (actor, created) = match self
+        let admitted = self.admit(agent, ask)?;
+        let rules = convert::egress_rules(&agent.egress);
+        // A session that is there and whole needs no lock.
+        let found = match self
             .control
-            .create_actor(&self.atespace, &name, &template.name)
+            .get_actor(&self.atespace, &admitted.actor)
             .await
         {
-            Ok(actor) => (actor, true),
-            // Another request for the same new session was first.
-            Err(ControlError::AlreadyExists(_)) => {
-                (self.control.get_actor(&self.atespace, &name).await?, false)
-            }
-            Err(e) => return Err(e.into()),
+            Ok(actor) => Some(not_deleting(actor)?),
+            Err(ControlError::NotFound(_)) => None,
+            Err(e) => return Err(Error::from(e).into()),
         };
-        let egress = self.ensure_egress(agent, &name).await?;
+        if let Some(actor) = &found
+            && let Some(egress) = self.bring_policy(&admitted.actor, &rules).await?
+        {
+            return Ok(Opened {
+                actor: actor.clone(),
+                kind: admitted.kind,
+                created: false,
+                egress,
+            });
+        }
+
+        let _held = self.lock(&agent.agent).await;
+        // The lease may have gone while this waited.
+        self.leadership.require()?;
+        let (actor, created) = match self
+            .control
+            .get_actor(&self.atespace, &admitted.actor)
+            .await
+        {
+            Ok(actor) => (not_deleting(actor)?, false),
+            Err(ControlError::NotFound(_)) => self.create(agent, &admitted).await?,
+            Err(e) => return Err(Error::from(e).into()),
+        };
+        let egress = self.complete(&actor, &rules).await?;
         Ok(Opened {
             actor,
+            kind: admitted.kind,
             created,
             egress,
         })
     }
 
-    /// Brings an actor's egress policy to the agent's rules, making it when
-    /// it is not there.
-    async fn ensure_egress(&self, agent: &DriverFile, actor: &str) -> Result<EgressOutcome, Error> {
-        let rules = convert::egress_rules(&agent.egress);
-        match self.control.get_egress_policy(&self.atespace, actor).await {
-            Ok(policy) if policy.rules == rules => return Ok(EgressOutcome::Unchanged),
-            Ok(_) => {
-                self.control
-                    .replace_egress_policy(&self.atespace, actor, &rules)
-                    .await?;
-                return Ok(EgressOutcome::Replaced);
+    /// Creates the actor of a new session, with the agent's lock held.
+    async fn create(
+        &self,
+        agent: &DriverFile,
+        admitted: &Admitted,
+    ) -> Result<(ate::Actor, bool), OpenError> {
+        if agent.retire {
+            return Err(OpenError::Retiring {
+                agent: agent.agent.as_str().to_owned(),
+            });
+        }
+        let term = self.leadership.term();
+        if admitted.kind == Kind::Serving {
+            let max = agent.settings.sessions.max;
+            let held = self.serving_count(&agent.agent).await?;
+            if held >= usize::try_from(max).unwrap_or(usize::MAX) {
+                return Err(OpenError::Full {
+                    agent: agent.agent.as_str().to_owned(),
+                    max,
+                });
             }
+        }
+        let template = self.ready(agent, &admitted.version).await?;
+        self.leadership.require()?;
+        let made = self
+            .control
+            .create_actor(&self.atespace, &admitted.actor, &template.name)
+            .await;
+        // The actor was not there when this looked, under the lock: a create
+        // that answers, or a repeat that finds it, made one session more. An
+        // answer that says neither leaves the count unknown.
+        if admitted.kind == Kind::Serving {
+            let mut counts = self.counts();
+            match &made {
+                Ok(_) | Err(ControlError::AlreadyExists(_)) => {
+                    counts.add(term, agent.agent.as_str(), 1)
+                }
+                Err(_) => counts.forget(agent.agent.as_str()),
+            }
+        }
+        match made {
+            Ok(actor) => Ok((actor, true)),
+            // A repeat of a create whose answer was lost, or the other
+            // replica's before a handover.
+            Err(ControlError::AlreadyExists(_)) => Ok((
+                self.control
+                    .get_actor(&self.atespace, &admitted.actor)
+                    .await
+                    .map_err(Error::from)?,
+                false,
+            )),
+            Err(e) => Err(Error::from(e).into()),
+        }
+    }
+
+    /// The policy of `actor` brought to `rules`, when it exists: `None` when
+    /// it does not, which only the agent's lock may repair.
+    async fn bring_policy(
+        &self,
+        actor: &str,
+        rules: &[ate::EgressRule],
+    ) -> Result<Option<EgressOutcome>, Error> {
+        match self.control.get_egress_policy(&self.atespace, actor).await {
+            Ok(policy) if same_rules(&policy.rules, rules) => Ok(Some(EgressOutcome::Unchanged)),
+            Ok(_) => {
+                self.leadership.require()?;
+                self.control
+                    .replace_egress_policy(&self.atespace, actor, rules)
+                    .await?;
+                Ok(Some(EgressOutcome::Replaced))
+            }
+            Err(ControlError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Makes a session whole, with the agent's lock held: its policy brought
+    /// to `rules`, or made. When the policy cannot be made and the session
+    /// never ran, the actor is deleted and the error returned: an open leaves
+    /// a whole session or nothing. A session that ran keeps its actor, and
+    /// the error is returned; the next pass tries again.
+    async fn complete(
+        &self,
+        actor: &ate::Actor,
+        rules: &[ate::EgressRule],
+    ) -> Result<EgressOutcome, Error> {
+        let name = actor.name();
+        if let Some(egress) = self.bring_policy(name, rules).await? {
+            return Ok(egress);
+        }
+        self.leadership.require()?;
+        let made = match self
+            .control
+            .create_egress_policy(&self.atespace, name, rules)
+            .await
+        {
+            Ok(_) => return Ok(EgressOutcome::Created),
+            Err(ControlError::AlreadyExists(_)) => match self.leadership.require() {
+                Ok(()) => {
+                    self.control
+                        .replace_egress_policy(&self.atespace, name, rules)
+                        .await
+                }
+                Err(e) => return Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match made {
+            Ok(_) => Ok(EgressOutcome::Replaced),
+            Err(e) => {
+                if never_ran(actor) {
+                    // If this fails too, the actor stays half made, and the
+                    // next open of the session or the next pass comes here
+                    // again.
+                    let _ = self.delete_session(actor).await;
+                }
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Brings every session's egress policy of `agent` to the file's rules,
+    /// compared as a set (design 19.12), so that a changed reach, a narrowed
+    /// one included, holds for every session, running or suspended, within
+    /// one pass. `actors` is the team's, as one pass lists them. A session
+    /// whose policy is missing is repaired, or removed when it never ran and
+    /// Substrate refuses the policy (S1). One session's failure does not stop
+    /// the others. The sessions are reported in the order of `actors`.
+    ///
+    /// At most [`REACH_IN_FLIGHT`] sessions are worked on at once, so that a
+    /// pass holds at a few thousand sessions. Each checks the lease before
+    /// each write. When the lease is lost, the pass starts no further
+    /// session: those it did not reach are left out of the report, and the
+    /// ones in flight report the lost lease.
+    ///
+    /// The cost, for `N` sessions: one `GetActorEgressPolicy` each, and for
+    /// each one that differs, a read and an `UpdateActorEgressPolicy`; for
+    /// each one missing, a `CreateActorEgressPolicy`. With the pass's one
+    /// `ListActors`, `N + 1` calls when nothing changed: at 5,000 sessions
+    /// and 10 ms a call, about 50 s one after another, and about 3 s with 16
+    /// in flight.
+    pub async fn bring_reach(&self, agent: &DriverFile, actors: &[ate::Actor]) -> Vec<Reach> {
+        use futures::StreamExt;
+
+        let rules = convert::egress_rules(&agent.egress);
+        let mut each = Vec::new();
+        for actor in actors {
+            if is_session_of(&agent.agent, actor.name()) {
+                each.push(self.reach_of(agent, actor, &rules));
+            }
+        }
+        futures::stream::iter(each)
+            .buffered(REACH_IN_FLIGHT)
+            .filter_map(std::future::ready)
+            .collect()
+            .await
+    }
+
+    /// One session's part of [`Driver::bring_reach`]: `None` when the lease
+    /// was lost before it started, so that a pass stops cleanly.
+    async fn reach_of(
+        &self,
+        agent: &DriverFile,
+        actor: &ate::Actor,
+        rules: &[ate::EgressRule],
+    ) -> Option<Reach> {
+        if !self.leadership.acting() {
+            return None;
+        }
+        Some(Reach {
+            actor: actor.name().to_owned(),
+            outcome: self.reach_one(agent, actor, rules).await,
+        })
+    }
+
+    async fn reach_one(
+        &self,
+        agent: &DriverFile,
+        actor: &ate::Actor,
+        rules: &[ate::EgressRule],
+    ) -> Result<ReachOutcome, Error> {
+        self.leadership.require()?;
+        if let Some(egress) = self.bring_policy(actor.name(), rules).await? {
+            return Ok(ReachOutcome::Policy(egress));
+        }
+        let _held = self.lock(&agent.agent).await;
+        self.leadership.require()?;
+        let actor = match self.control.get_actor(&self.atespace, actor.name()).await {
+            Ok(actor) => actor,
+            // An open undid it meanwhile.
+            Err(ControlError::NotFound(_)) => return Ok(ReachOutcome::Gone),
+            Err(e) => return Err(e.into()),
+        };
+        match self.complete(&actor, rules).await {
+            Ok(egress) => Ok(ReachOutcome::Policy(egress)),
+            Err(e) if never_ran(&actor) && refused(&e) => {
+                match self.control.get_actor(&self.atespace, actor.name()).await {
+                    Err(ControlError::NotFound(_)) => Ok(ReachOutcome::Removed),
+                    _ => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The candidate sessions of `agent`, with their versions and times. A
+    /// read. A later slice deletes any that has been idle for 10 minutes
+    /// (design 19.10), with [`Driver::delete_candidate`].
+    pub async fn candidate_sessions(
+        &self,
+        agent: &DriverFile,
+    ) -> Result<Vec<CandidateSession>, Error> {
+        Ok(self
+            .sessions(&agent.agent)
+            .await?
+            .into_iter()
+            .filter(|a| kind_of(&agent.agent, a.name()) == Some(Kind::Candidate))
+            .map(|actor| {
+                let meta = actor.metadata.as_ref();
+                CandidateSession {
+                    version: version_of(agent, &actor).map(|t| t.version.clone()),
+                    created: meta.and_then(|m| m.create_time.as_ref()).and_then(time),
+                    changed: meta.and_then(|m| m.update_time.as_ref()).and_then(time),
+                    actor,
+                }
+            })
+            .collect())
+    }
+
+    /// Deletes a candidate session, with its files and egress policy. A
+    /// serving session is refused without a call. It holds the agent's lock,
+    /// like every other change of that agent's sessions, and deletes the
+    /// actor it read, by its uid, and reads back what is left.
+    pub async fn delete_candidate(
+        &self,
+        agent: &DriverFile,
+        actor: &str,
+    ) -> Result<Deleted, Error> {
+        self.leadership.require()?;
+        if kind_of(&agent.agent, actor) != Some(Kind::Candidate) {
+            return Err(Error::NotACandidate {
+                agent: agent.agent.as_str().to_owned(),
+                actor: actor.to_owned(),
+            });
+        }
+        let _held = self.lock(&agent.agent).await;
+        let session = match self.control.get_actor(&self.atespace, actor).await {
+            Ok(session) => session,
+            Err(ControlError::NotFound(_)) => return Ok(Deleted::AlreadyGone),
+            Err(e) => return Err(e.into()),
+        };
+        self.delete_session(&session).await
+    }
+
+    /// Deletes `actor`, the session as it was read, with the agent's lock
+    /// held, and makes sure nothing of it is left:
+    ///
+    /// - **By its uid.** The delete names the uid that was read, so a repeat
+    ///   of it after a lost answer, or a delete that comes after a concurrent
+    ///   open made a new actor under the same name, leaves that actor alone.
+    ///   After a failed delete the driver reads the name: gone, or held by an
+    ///   actor of another uid, is "already gone"; the code of Substrate's
+    ///   refusal is not relied on.
+    /// - **Read back.** The proto says a delete takes the actor at once, with
+    ///   its egress policy; the driver does not rely on it. When the actor is
+    ///   still there afterwards (Substrate is still deleting it), the answer
+    ///   is [`Deleted::Deleting`], and the next pass looks again. When the
+    ///   actor is gone and a policy is still held under its name, that policy
+    ///   is deleted too, by its own uid, so that a later session under the
+    ///   name does not inherit it.
+    ///
+    /// The lease is checked before each write. Its cost: one `DeleteActor`,
+    /// one `GetActor`, one `GetActorEgressPolicy`, and a
+    /// `DeleteActorEgressPolicy` only for a policy left behind.
+    async fn delete_session(&self, actor: &ate::Actor) -> Result<Deleted, Error> {
+        let term = self.leadership.term();
+        let done = self.delete_whole(actor).await;
+        if let Some((agent, Kind::Serving)) = agent_of(actor.name()) {
+            let mut counts = self.counts();
+            match done {
+                Ok(Deleted::Now) => counts.add(term, agent, -1),
+                _ => counts.forget(agent),
+            }
+        }
+        done
+    }
+
+    /// [`Driver::delete_session`]'s calls.
+    async fn delete_whole(&self, actor: &ate::Actor) -> Result<Deleted, Error> {
+        let (name, uid) = (actor.name(), actor.uid());
+        self.leadership.require()?;
+        let deleted = match self.control.delete_actor(&self.atespace, name, uid).await {
+            Ok(_) => Deleted::Now,
+            Err(ControlError::NotFound(_)) => Deleted::AlreadyGone,
+            Err(e) => match self.control.get_actor(&self.atespace, name).await {
+                Err(ControlError::NotFound(_)) => Deleted::AlreadyGone,
+                Ok(now) if now.uid() != uid => Deleted::AlreadyGone,
+                _ => return Err(e.into()),
+            },
+        };
+        match self.control.get_actor(&self.atespace, name).await {
+            Ok(now) if now.uid() == uid => return Ok(Deleted::Deleting),
+            // A later session under the name: its policy is its own.
+            Ok(_) => return Ok(deleted),
             Err(ControlError::NotFound(_)) => {}
             Err(e) => return Err(e.into()),
         }
-        match self
-            .control
-            .create_egress_policy(&self.atespace, actor, &rules)
-            .await
-        {
-            Ok(_) => Ok(EgressOutcome::Created),
-            // Another request made it first.
-            Err(ControlError::AlreadyExists(_)) => {
-                self.control
-                    .replace_egress_policy(&self.atespace, actor, &rules)
-                    .await?;
-                Ok(EgressOutcome::Replaced)
+        match self.control.get_egress_policy(&self.atespace, name).await {
+            Ok(policy) => {
+                let policy_uid = policy.metadata.as_ref().map_or("", |m| m.uid.as_str());
+                self.leadership.require()?;
+                match self
+                    .control
+                    .delete_egress_policy(&self.atespace, name, policy_uid)
+                    .await
+                {
+                    Ok(_) | Err(ControlError::NotFound(_)) => Ok(deleted),
+                    Err(e) => Err(e.into()),
+                }
             }
+            Err(ControlError::NotFound(_)) => Ok(deleted),
             Err(e) => Err(e.into()),
         }
     }
@@ -418,31 +1066,101 @@ impl<L: Lease> Driver<L> {
     /// other content than the file's: what it keeps is what Substrate holds.
     /// A request in flight is cut, so callers suspend a session only when
     /// none is.
-    pub async fn suspend(&self, agent: &DriverFile, actor: &str) -> Result<ate::Actor, Error> {
+    ///
+    /// The session is read first. A suspended one is done, with no call: the
+    /// proto calls a suspend of a suspended actor a success, which no check
+    /// saw, and the driver does not rely on it. A crashed one is reported as
+    /// a crash, with no call; one between two states is left for a later
+    /// pass. When the suspend fails or its answer is a crashed actor, the
+    /// session is read again: a crash is reported as a crash, not as a
+    /// suspend, and a session left between two states (`SUSPENDING` after a
+    /// suspend on a worker that got `SIGTERM`, C6) as "look again later".
+    pub async fn suspend(&self, agent: &DriverFile, actor: &str) -> Result<Suspended, Error> {
         self.leadership.require()?;
         let session = self.session(agent, actor).await?;
+        match session.state() {
+            ate::ActorState::Crashed => return Ok(crashed(session)),
+            ate::ActorState::Suspended => return Ok(Suspended::Done(session)),
+            ate::ActorState::Running => {}
+            state => {
+                return Ok(Suspended::Later {
+                    state: state_text(state),
+                });
+            }
+        }
         let durability = self.durability(agent, &session).await;
-        Ok(self
+        self.leadership.require()?;
+        match self
             .control
             .suspend_actor(&self.atespace, actor, durability)
-            .await?)
+            .await
+        {
+            Ok(done) if done.state() == ate::ActorState::Crashed => Ok(crashed(done)),
+            Ok(done) => Ok(Suspended::Done(done)),
+            Err(e) => match self.control.get_actor(&self.atespace, actor).await {
+                Ok(now) if now.state() == ate::ActorState::Crashed => Ok(crashed(now)),
+                Ok(now) if between(now.state()) => Ok(Suspended::Later {
+                    state: state_text(now.state()),
+                }),
+                _ => Err(e.into()),
+            },
+        }
     }
 
-    /// Returns a crashed session to its last durable snapshot, suspended.
-    /// It needs no version, so a session whose template the file no longer
+    /// Returns a crashed session to its last durable snapshot, suspended. It
+    /// needs no version, so a session whose template the file no longer
     /// names is reverted too.
-    pub async fn revert(&self, agent: &DriverFile, actor: &str) -> Result<ate::Actor, Error> {
+    ///
+    /// The proto reverts a crashed or running actor, and a suspended one
+    /// only while it holds a node-local snapshot, which a revert throws away
+    /// for the last durable one. The driver reads the session first and
+    /// decides: a crashed or running one is reverted; a suspended one is
+    /// never reverted (a fresh session, a retry after a lost answer, or one
+    /// suspended since, whose node-local snapshot is work to keep); one
+    /// between two states is left for a later pass, and is no failure. Any
+    /// other state is an error that names it.
+    pub async fn revert(&self, agent: &DriverFile, actor: &str) -> Result<Reverted, Error> {
         self.leadership.require()?;
-        self.session(agent, actor).await?;
-        Ok(self.control.revert_actor(&self.atespace, actor).await?)
+        let session = self.session(agent, actor).await?;
+        match session.state() {
+            ate::ActorState::Crashed | ate::ActorState::Running => {}
+            ate::ActorState::Suspended => return Ok(Reverted::Nothing(session)),
+            state @ (ate::ActorState::Suspending
+            | ate::ActorState::Resuming
+            | ate::ActorState::Reverting) => {
+                return Ok(Reverted::Later {
+                    state: state_text(state),
+                });
+            }
+            state => {
+                return Err(Error::CannotRevert {
+                    actor: actor.to_owned(),
+                    state: state_text(state),
+                });
+            }
+        }
+        self.leadership.require()?;
+        match self.control.revert_actor(&self.atespace, actor).await {
+            Ok(done) => Ok(Reverted::Done(done)),
+            // The state moved between the read and the revert.
+            Err(e) => match self.control.get_actor(&self.atespace, actor).await {
+                Ok(now) if now.state() == ate::ActorState::Suspended => Ok(Reverted::Nothing(now)),
+                Ok(now) if between(now.state()) => Ok(Reverted::Later {
+                    state: state_text(now.state()),
+                }),
+                _ => Err(e.into()),
+            },
+        }
     }
 
     /// Points a suspended session at `version`'s template. Substrate keeps its
     /// durable directories and starts its processes again at the next
     /// resume (C8). It refuses unless the session is suspended and the
     /// template has the same volumes and the same volume mounts, and so does
-    /// the driver, before it asks: it compares the template the session has
-    /// in Substrate with the one the file holds for `version`.
+    /// the driver, before it asks and before it creates anything: it compares
+    /// the template the session has in Substrate with the one the file holds
+    /// for `version`, and only then makes sure Substrate holds the target
+    /// (S8: a refused move leaves nothing behind).
     pub async fn move_to(
         &self,
         agent: &DriverFile,
@@ -462,8 +1180,11 @@ impl<L: Lease> Driver<L> {
                 state: state_text(state),
             });
         }
-        let target = self.ready(agent, version).await?;
-        let want = convert::template(&target.template).map_err(Error::Invalid)?;
+        let want = convert::template(&target.template).map_err(|why| Error::VersionUnusable {
+            agent: agent.agent.as_str().to_owned(),
+            version: version.as_str().to_owned(),
+            why: Unusable::Unconvertible { why },
+        })?;
         let current = self
             .control
             .get_template(&self.atespace, session.template())
@@ -474,11 +1195,129 @@ impl<L: Lease> Driver<L> {
                 template: target.name.clone(),
             });
         }
+        let target = self.ready(agent, version).await?;
+        self.leadership.require()?;
         Ok(self
             .control
             .point_actor_at(&self.atespace, actor, &target.name)
             .await?)
     }
+}
+
+/// `actor`, unless Substrate is deleting it: a session being deleted is
+/// neither found nor opened, and a request for it tries again later.
+fn not_deleting(actor: ate::Actor) -> Result<ate::Actor, Error> {
+    if actor.state() == ate::ActorState::Deleting {
+        return Err(Error::Deleting {
+            actor: actor.name().to_owned(),
+        });
+    }
+    Ok(actor)
+}
+
+/// Whether a session is between two states: a later pass looks again.
+fn between(state: ate::ActorState) -> bool {
+    matches!(
+        state,
+        ate::ActorState::Suspending | ate::ActorState::Resuming | ate::ActorState::Reverting
+    )
+}
+
+/// A crashed session's report.
+fn crashed(actor: ate::Actor) -> Suspended {
+    let message = actor.crash_message().unwrap_or_default().to_owned();
+    Suspended::Crashed { actor, message }
+}
+
+/// Whether a session never ran: suspended, with no snapshot and no
+/// generation assigned. Its actor holds nothing of a caller's, so a session
+/// half made can be removed.
+fn never_ran(actor: &ate::Actor) -> bool {
+    actor.state() == ate::ActorState::Suspended
+        && actor
+            .status
+            .as_ref()
+            .is_none_or(|s| s.snapshots.is_empty() && s.last_assigned_generation == 0)
+}
+
+/// Whether Substrate refused what it was asked for good, rather than not
+/// answering.
+fn refused(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Substrate(ControlError::Invalid(_) | ControlError::FailedPrecondition(_))
+    )
+}
+
+/// Whether two lists of egress rules are the same set (design 19.12): the
+/// proto calls rules, and each rule's hostnames, ports and audiences, sets,
+/// and Substrate does not keep their order.
+pub fn same_rules(a: &[ate::EgressRule], b: &[ate::EgressRule]) -> bool {
+    fn set(rules: &[ate::EgressRule]) -> BTreeSet<Vec<u8>> {
+        rules.iter().map(|r| normal(r).encode_to_vec()).collect()
+    }
+    set(a) == set(b)
+}
+
+/// A rule with every set in it sorted and without repeats.
+fn normal(rule: &ate::EgressRule) -> ate::EgressRule {
+    fn sorted<T: Ord + Clone>(v: &[T]) -> Vec<T> {
+        let mut v = v.to_vec();
+        v.sort();
+        v.dedup();
+        v
+    }
+    fn ports(p: &Option<ate::Ports>) -> Option<ate::Ports> {
+        p.as_ref().map(|p| ate::Ports {
+            all: p.all,
+            numbers: sorted(&p.numbers),
+        })
+    }
+    fn effects(e: &Option<ate::HttpRuleEffects>) -> Option<ate::HttpRuleEffects> {
+        e.as_ref().map(|e| {
+            let mut headers: Vec<ate::CredentialHeader> = e
+                .replace_headers
+                .iter()
+                .map(|h| {
+                    let mut h = h.clone();
+                    if let Some(jwt) = &mut h.actor_jwt {
+                        jwt.audiences = sorted(&jwt.audiences);
+                    }
+                    h
+                })
+                .collect();
+            headers.sort_by_key(|h| h.encode_to_vec());
+            ate::HttpRuleEffects {
+                replace_headers: headers,
+            }
+        })
+    }
+    ate::EgressRule {
+        http: rule.http.as_ref().map(|r| ate::HttpRule {
+            hostnames: sorted(&r.hostnames),
+            ports: ports(&r.ports),
+            effects: effects(&r.effects),
+        }),
+        https: rule.https.as_ref().map(|r| ate::HttpsRule {
+            hostnames: sorted(&r.hostnames),
+            ports: ports(&r.ports),
+            effects: effects(&r.effects),
+        }),
+        tls_passthrough: rule
+            .tls_passthrough
+            .as_ref()
+            .map(|r| ate::TlsPassthroughRule {
+                hostnames: sorted(&r.hostnames),
+                ports: ports(&r.ports),
+            }),
+    }
+}
+
+/// A time of Substrate's.
+fn time(t: &prost_types::Timestamp) -> Option<SystemTime> {
+    let seconds = u64::try_from(t.seconds).ok()?;
+    let nanos = u32::try_from(t.nanos).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
 }
 
 impl<L: Lease> Driver<L> {
@@ -563,3 +1402,6 @@ fn state_text(state: ate::ActorState) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod safety;

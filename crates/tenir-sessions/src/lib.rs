@@ -7,6 +7,8 @@
 //!
 //! | Module | What it holds |
 //! | --- | --- |
+//! | [`caller`] | Who is asking: the caller the door's verified claims name |
+//! | [`ask`] | What the door asks, the rules, and the answer each failure is for |
 //! | [`names`] | The names of actors, and who an actor serves |
 //! | [`config`] | What the driver reads: the agent's ConfigMap, with the agent's file in it |
 //! | [`convert`] | The agent's file's template and egress rules as Substrate's messages |
@@ -19,16 +21,21 @@
 //!
 //! The rest of the driver joins this core without changing it:
 //!
-//! - **The door's answers** (slice S4b): servers for Envoy's external
-//!   authorisation and access log, which decide a request from its token and
-//!   call [`Driver::open_session`] for a session they have not seen. They
-//!   answer "not ready" while [`Leadership::acting`] is false.
-//! - **Lifecycle** (slice S7): idle suspension, saves, draining workers,
-//!   reverts after crashes, expiry and moving sessions to a new version,
-//!   timed on a clock the tests set. They call [`Driver::suspend`],
-//!   [`Driver::revert`] and [`Driver::move_to`], and need the delete and the
-//!   in-flight counts that S7 adds.
+//! - **The door's answers**: servers for Envoy's external authorisation and
+//!   access log. They make the caller from the door's verified claims
+//!   ([`VerifiedCaller::from_door`]), ask with an [`Ask`], and call
+//!   [`Driver::admit`], [`Driver::find_session`] and [`Driver::open_session`],
+//!   whose every failure says its answer ([`OpenError::answer`]). They answer
+//!   "not ready" while [`Leadership::acting`] is false.
+//! - **Lifecycle**: idle suspension, saves, draining workers, reverts after
+//!   crashes, expiry, the idle delete of candidate sessions and moving
+//!   sessions to a new version, timed on a clock the tests set. They call
+//!   [`Driver::suspend`], [`Driver::revert`], [`Driver::move_to`],
+//!   [`Driver::candidate_sessions`] and [`Driver::delete_candidate`], and
+//!   keep the in-flight counts.
 
+pub mod ask;
+pub mod caller;
 pub mod config;
 pub mod convert;
 pub mod driver;
@@ -40,8 +47,13 @@ pub mod service;
 #[cfg(test)]
 pub(crate) mod testing;
 
+pub use ask::{Admitted, Answer, Ask, BadRequest, OpenError, Refusal, Route};
+pub use caller::{ACTOR_CLAIMS, CallerKind, DoorClaims, Issuer, POD_CLAIMS, VerifiedCaller};
 pub use config::{AgentSource, ConfigMaps, Found, Loaded, Refused};
-pub use driver::{Driver, EgressOutcome, Made, Opened, TemplateOutcome, Unusable, Warning};
+pub use driver::{
+    CandidateSession, Deleted, Driver, EgressOutcome, Made, Opened, Reach, ReachOutcome, Reverted,
+    Suspended, TemplateOutcome, Unusable, Warning, Whole,
+};
 pub use error::Error;
 pub use leader::{KubeLease, Leadership, Lease, Role, Timing};
 pub use names::Subject;

@@ -154,17 +154,10 @@ fn run_of<'a>(template: &str, name: &'a str) -> Option<&'a str> {
 
 /// Whether a name's end is a run's id, so that another template whose name
 /// starts with this one's, such as a scenario's, is not taken for an
-/// earlier run.
+/// earlier run. The record holds the shape, which the session driver reads
+/// too (design 19.3).
 fn is_run_id(id: &str) -> bool {
-    let b = id.as_bytes();
-    b.len() == 20
-        && b[..8].iter().all(u8::is_ascii_digit)
-        && b[8] == b't'
-        && b[9..15].iter().all(u8::is_ascii_digit)
-        && b[15] == b'-'
-        && b[16..]
-            .iter()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+    actor::is_run_id(id)
 }
 
 /// A run's id: its start time and four hexadecimal digits, as
@@ -1398,6 +1391,10 @@ mod tests {
         assert_eq!(task.name, "nightly--x--20261120t070003-7f3a");
         // The workload of that actor is the text before the last `--`.
         assert_eq!(actor::workload_of(&task.name), Some("nightly--x"));
+        assert_eq!(
+            actor::made_by_tenir(&task.name),
+            Some(("nightly--x", actor::Made::Run))
+        );
         assert!(is_run_task("nightly--x", &task.name));
         // Not the run of the task `nightly`, which a read up to the first
         // `--` would have taken it for.
@@ -1430,6 +1427,12 @@ mod tests {
                 let actor = run.task_name();
                 assert_eq!(actor, format!("{name}--{suffix}-{id}"));
                 assert_eq!(actor::workload_of(&actor), Some(name), "{actor}");
+                // The session driver admits it as that workload's.
+                assert_eq!(
+                    actor::made_by_tenir(&actor).map(|(w, _)| w),
+                    Some(name),
+                    "{actor}"
+                );
             }
         }
         // The longest name that carries whole, with the longest suffix.

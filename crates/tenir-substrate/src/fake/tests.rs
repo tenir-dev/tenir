@@ -594,14 +594,13 @@ async fn c6_after_sigterm_a_plain_images_synchronous_suspend_fails_and_the_actor
     assert!(files.contains_key("saved") && !files.contains_key("unsaved"));
 }
 
-// The client retries `UNAVAILABLE`. After SIGTERM the first `SuspendActor`
-// answers `UNAVAILABLE` and leaves the actor `SUSPENDING`, so the retry meets
-// `SUSPENDING`. What Agent Substrate answers a suspend of a `SUSPENDING` actor
-// was not seen: the stand-in refuses it loudly (`UNIMPLEMENTED`), which the
-// client does not retry and returns as `Error::Other`. The driver sees that
-// error, not the `UNAVAILABLE` of the first call.
+// After SIGTERM the first `SuspendActor` answers `UNAVAILABLE` and leaves the
+// actor `SUSPENDING`. The client does not retry `UNAVAILABLE` on a suspend
+// (S17): a retry would meet `SUSPENDING`, which neither a trace nor the proto
+// says what Substrate answers, and which the stand-in refuses loudly. The
+// caller sees the first call's `UNAVAILABLE`, and the actor `SUSPENDING`.
 #[tokio::test]
-async fn c6_the_clients_retry_of_the_failed_suspend_meets_a_suspending_actor() {
+async fn c6_the_client_does_not_retry_the_failed_suspend_and_the_actor_is_suspending() {
     let r = rig_retrying(4).await;
     r.actor("a1").await;
     r.running("a1", "saved", KEEP).await;
@@ -614,13 +613,13 @@ async fn c6_the_clients_retry_of_the_failed_suspend_meets_a_suspending_actor() {
         .await
         .unwrap_err();
 
-    assert_eq!(r.fake.count("SuspendActor"), 2, "one retry");
-    let Error::Other { call, code, .. } = error else {
-        panic!("the retry did not end in the stand-in's refusal: {error}");
-    };
-    assert_eq!((call, code), ("SuspendActor", Code::Unimplemented));
+    assert_eq!(r.fake.count("SuspendActor"), 1, "no retry");
+    assert!(matches!(error, Error::Unavailable(_)), "{error}");
     assert_eq!(r.state("a1").await, ate::ActorState::Suspending);
-    assert_eq!(r.fake.take_refusals().len(), 1, "the retry's refusal");
+    assert!(
+        r.fake.refusals().is_empty(),
+        "nothing the stand-in does not model"
+    );
 }
 
 #[tokio::test]

@@ -14,10 +14,22 @@
 //! - **Identity.** A projected service account token for the API's audience,
 //!   sent as `authorization: Bearer`. The file is read again on every call,
 //!   because the kubelet rotates it.
-//! - **Retries.** What Substrate marks retryable: `ABORTED`, which it
-//!   returns when another write lands first ("retry", in the proto), and
-//!   `UNAVAILABLE`. Nothing else is retried: a timed out call may have
-//!   changed something, and the caller decides what to do about it.
+//! - **Retries, a choice for each call ([`Repeat`]).** `ABORTED`, which
+//!   Substrate returns when another write lands first ("retry", in the
+//!   proto), is retried on every call: the write did not land. `UNAVAILABLE`
+//!   may come after Substrate acted (a synchronous suspend on a worker that
+//!   got `SIGTERM` answers it and leaves the actor `SUSPENDING`, C6), so it
+//!   is retried only for a call that is safe to repeat: the reads, and the
+//!   writes that a repeat cannot take further (a named create, which a
+//!   repeat finds `ALREADY_EXISTS`; a full replacement of an actor's template
+//!   or egress rules, read and written again with the same content; a
+//!   delete with the uid that was read, which a repeat finds `NOT_FOUND`, or
+//!   finds a later object under the same name and leaves it alone).
+//!   `SuspendActor`, `ResumeActor` and `RevertActor` are not: each repeat
+//!   meets the state the first one left, and a revert's repeat could revert
+//!   a suspended actor that still holds a node-local snapshot. Nothing else is
+//!   retried: a timed out call may have changed something, and the caller
+//!   decides what to do about it.
 //! - **Timeouts.** Substrate's blocking calls are slow by design.
 //!   `ResumeActor` returns when the wakeup probe has answered, 8 s and more
 //!   at a small CPU limit (C1, C9), and a synchronous `SuspendActor` waits
@@ -106,10 +118,55 @@ impl Error {
         }
     }
 
-    /// Whether the same call may be made again: what Substrate marks
-    /// retryable.
+    /// Whether a call that is safe to repeat may be made again: what
+    /// Substrate marks retryable.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Error::Aborted(_) | Error::Unavailable(_))
+        self.is_retryable_for(Repeat::Safe)
+    }
+
+    /// Whether a call of the kind `repeat` may be made again after this
+    /// error: `ABORTED` always, `UNAVAILABLE` only when the call is safe to
+    /// repeat.
+    pub fn is_retryable_for(&self, repeat: Repeat) -> bool {
+        match self {
+            Error::Aborted(_) => true,
+            Error::Unavailable(_) => repeat == Repeat::Safe,
+            _ => false,
+        }
+    }
+}
+
+/// Whether a call may be made again after an answer that can come after
+/// Substrate acted (`UNAVAILABLE`). Each call of [`Control`] has its own, and
+/// [`repeat_of`] says which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repeat {
+    /// A read, or a write that a repeat cannot take further: retried on
+    /// `ABORTED` and `UNAVAILABLE`.
+    Safe,
+    /// A call whose repeat meets the state the first one left (`SuspendActor`,
+    /// `ResumeActor`, `RevertActor`): retried on `ABORTED` only, which the
+    /// proto asks for and which means the write did not land.
+    Once,
+}
+
+/// Whether the call named `call` (the proto's name, such as `"RevertActor"`)
+/// is safe to repeat after `UNAVAILABLE`, and why:
+///
+/// | Call | Repeat | Why |
+/// | --- | --- | --- |
+/// | `Get…`, `List…` | safe | a read |
+/// | `CreateActorTemplate`, `CreateActor`, `CreateActorEgressPolicy` | safe | named: a repeat after a lost answer finds `ALREADY_EXISTS`, which the caller reads as made |
+/// | `UpdateActor`, `UpdateActorEgressPolicy` | safe | the client reads the object and writes the same content again, with the uid and version it read |
+/// | `DeleteActor`, `DeleteActorEgressPolicy` | safe | with the uid that was read (`DeleteOptions.uid`): a repeat after a lost answer finds `NOT_FOUND`, which the caller reads as gone, or a later object under the same name, which the uid leaves alone |
+/// | `DeleteActorTemplate` | safe | a template never changes, so a later one under the same name is the same; a repeat finds `NOT_FOUND` |
+/// | `SuspendActor` | once | after `SIGTERM` the first call answers `UNAVAILABLE` and leaves the actor `SUSPENDING` (C6); the proto calls a suspend of a `SUSPENDED` actor a success, but not of one in between |
+/// | `ResumeActor` | once | with no worker room the answer is `UNAVAILABLE` (the router's 503, C10): a retry only waits again, and a repeat meets `RESUMING` |
+/// | `RevertActor` | once | the proto reverts a crashed or running actor, and a suspended one only while it holds a node-local snapshot: a repeat after a lost answer meets the `SUSPENDED` actor the first left, refused when the first cleared that snapshot, and reverted again, losing work, if one was left |
+pub fn repeat_of(call: &str) -> Repeat {
+    match call {
+        "SuspendActor" | "ResumeActor" | "RevertActor" => Repeat::Once,
+        _ => Repeat::Safe,
     }
 }
 
@@ -291,6 +348,9 @@ pub trait ActorExt {
     fn state(&self) -> ate::ActorState;
     /// Substrate's message for a crash.
     fn crash_message(&self) -> Option<&str>;
+    /// The uid Substrate gave it: a later actor under the same name has
+    /// another.
+    fn uid(&self) -> &str;
 }
 
 impl ActorExt for ate::Actor {
@@ -318,6 +378,10 @@ impl ActorExt for ate::Actor {
             .as_ref()
             .and_then(|s| s.crash.as_ref())
             .map(|c| c.message.as_str())
+    }
+
+    fn uid(&self) -> &str {
+        self.metadata.as_ref().map_or("", |m| m.uid.as_str())
     }
 }
 
@@ -356,8 +420,8 @@ impl Control {
         })
     }
 
-    /// One call, retried while Substrate marks its answer retryable, and
-    /// ended by `limit` for each attempt.
+    /// One call, retried while its answer is retryable for that call
+    /// ([`repeat_of`]), and ended by `limit` for each attempt.
     async fn call<T, F, Fut>(&self, call: &'static str, limit: Duration, f: F) -> Result<T, Error>
     where
         F: Fn(Inner) -> Fut,
@@ -371,7 +435,7 @@ impl Control {
                 Ok(Err(status)) => Error::from_status(call, status),
                 Err(_) => Error::Timeout { call, limit },
             };
-            if !error.is_retryable() || attempt >= self.retry.attempts {
+            if !error.is_retryable_for(repeat_of(call)) || attempt >= self.retry.attempts {
                 return Err(error);
             }
             tokio::time::sleep(self.retry.wait(attempt)).await;
@@ -537,12 +601,23 @@ impl Control {
         Ok(response.actor.unwrap_or_default())
     }
 
-    /// Deletes an actor, with its snapshots and its egress policy.
-    pub async fn delete_actor(&self, atespace: &str, name: &str) -> Result<ate::Actor, Error> {
+    /// Deletes the actor named `name` only while it is still the one whose
+    /// uid is `uid` (`DeleteOptions.uid`), with its snapshots and, the proto
+    /// says, its egress policy. A delete is repeated on `UNAVAILABLE`: if the
+    /// first try acted and a concurrent open made a new actor under the same
+    /// name, the repeat must not delete that one, and the uid keeps it safe.
+    /// An empty `uid` skips the check; the session driver always passes the
+    /// uid it read.
+    pub async fn delete_actor(
+        &self,
+        atespace: &str,
+        name: &str,
+        uid: &str,
+    ) -> Result<ate::Actor, Error> {
         self.call("DeleteActor", self.limits.call, |mut c| {
             let request = ate::DeleteActorRequest {
                 actor: Some(object(atespace, name)),
-                options: None,
+                options: precondition(uid),
             };
             async move { c.delete_actor(request).await }
         })
@@ -678,16 +753,20 @@ impl Control {
         .await
     }
 
+    /// Deletes an actor's egress policy only while it is still the one whose
+    /// uid is `uid`, as [`Control::delete_actor`] does; an empty `uid` skips
+    /// the check.
     pub async fn delete_egress_policy(
         &self,
         atespace: &str,
         actor: &str,
+        uid: &str,
     ) -> Result<ate::EgressPolicy, Error> {
         self.call("DeleteActorEgressPolicy", self.limits.call, |mut c| {
             let request = ate::DeleteActorEgressPolicyRequest {
                 actor: Some(object(atespace, actor)),
                 name: EGRESS_POLICY.to_owned(),
-                options: None,
+                options: precondition(uid),
             };
             async move { c.delete_actor_egress_policy(request).await }
         })
@@ -735,6 +814,14 @@ impl Control {
         )
         .await
     }
+}
+
+/// A delete's precondition: the uid that was read, or none when it is empty.
+fn precondition(uid: &str) -> Option<ate::DeleteOptions> {
+    (!uid.is_empty()).then(|| ate::DeleteOptions {
+        uid: uid.to_owned(),
+        version: 0,
+    })
 }
 
 #[cfg(test)]

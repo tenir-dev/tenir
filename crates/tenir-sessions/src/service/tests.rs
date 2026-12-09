@@ -15,7 +15,7 @@ use crate::driver::tests::{control_config, driver_of, rig};
 use crate::driver::{Made, Unusable};
 use crate::leader::Timing;
 use crate::leader::memory::{Memory, MemoryLease};
-use crate::testing::file;
+use crate::testing::{file, session};
 
 /// Agents that are given, as a ConfigMap read would give them.
 struct Fixed(Mutex<Loaded>);
@@ -180,7 +180,7 @@ async fn an_unreadable_file_after_a_good_one_leaves_the_agent_on_the_last_file()
     let served = service.agent(&Name::new("notes").unwrap()).unwrap();
     service
         .driver()
-        .open_session(&served, &crate::Subject::session(&c, "a").unwrap())
+        .open_session(&served, &session(&c, "a").ask())
         .await
         .unwrap();
     // It stays on the last file for as long as the fault lasts.
