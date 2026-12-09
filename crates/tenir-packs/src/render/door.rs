@@ -17,23 +17,53 @@
 //!
 //! 1. The door is the edge. Before a route is chosen, every header a caller
 //!    sent that begins with `ate-`, `x-envoy-` or `tenir-door-` is dropped
-//!    ([`CALLER_PREFIXES`]), a header name with an underscore is refused
-//!    (400), the caller's address is external, and the door makes its own
-//!    request id. A path is normalised, and an escaped slash refused (400).
-//! 2. The route marks the request with [`ROUTE_HEADER`], for the driver:
-//!    which agent, and whether it is the serving route or the candidate
-//!    route. Nothing in the door reads the mark back.
-//! 3. The token is checked against two issuers. Each issuer's claims go to
-//!    the driver under a key of its own, [`POD_CLAIMS`] and [`ACTOR_CLAIMS`].
-//! 4. The team's external authorisation filter, turned on by that team's
+//!    ([`CALLER_PREFIXES`]), and so is what a caller wrote of its own
+//!    address ([`CALLER_ADDRESS`]): the router and the agent get the door's
+//!    view of the caller's address alone. A header name with an underscore
+//!    is refused (400), the caller's address is external, and the door makes
+//!    its own request id. A path is normalised, and an escaped slash refused
+//!    (400). A query parameter `access_token` is dropped ([`TOKEN_QUERY`]).
+//! 2. The token is read from one place, `Authorization: Bearer <token>`, and
+//!    checked against two issuers. Each issuer's claims go to the driver
+//!    under a key of its own, [`POD_CLAIMS`] and [`ACTOR_CLAIMS`]. The door
+//!    removes the token once it is verified.
+//! 3. The team's external authorisation filter, turned on by that team's
 //!    routes alone, asks the team's session driver who the caller is and
-//!    which actor serves it. Its answer may set [`TARGET_HEADER`] and no
-//!    other request header: an answer that tries is refused (500).
-//! 5. The answer's `ate-target-actor` must name one actor of the route's own
+//!    which actor serves it. The route tells the driver which agent and
+//!    which of its routes, in the check's context ([`ROUTE_CONTEXT`]), which
+//!    is configuration: no header carries it. The driver gets no caller
+//!    credential: neither `authorization`, nor `proxy-authorization`, nor
+//!    `cookie` ([`KEPT_FROM_DRIVER`]). Its answer may set [`TARGET_HEADER`]
+//!    and no other request header: an answer that tries is refused (500).
+//! 4. The answer's `ate-target-actor` must name one actor of the route's own
 //!    team, or the request is refused (403).
-//! 6. The router, over mTLS with the door's pod certificate, resumes the
+//! 5. The router, over mTLS with the door's pod certificate, resumes the
 //!    actor. A path under `/_tenir` is never passed on, whatever the driver
-//!    answered: the driver answers those calls itself.
+//!    answered: the driver answers those calls itself. Neither the router
+//!    nor the agent gets a caller's `authorization` or `proxy-authorization`
+//!    ([`KEPT_FROM_UPSTREAM`]).
+//!
+//! No cookie passes the door, in either direction (design 19.5). Every
+//! team's agents are served from one host, [`HOST`], so a cookie that one
+//! team's agent or driver set would go, from a caller's cookie jar, to every
+//! other team's agent there. A caller's `cookie` goes before a route is
+//! chosen, so neither a driver nor an agent sees it, and the first filter,
+//! `strip_caller_headers`, which is the last to see an answer, drops `set-cookie`
+//! from every answer: an agent's, the headers a driver adds on an allowed
+//! request, a driver's refusal, and the door's own refusals. An agent tells
+//! a session by `Tenir-Session`, never by a cookie.
+//!
+//! What else a driver may set on the response is not held by the door: this
+//! Envoy's external authorisation, over gRPC, checks only that the response
+//! headers a driver sets are valid HTTP, and has no rule on their names. A
+//! driver is meant to set `Tenir-Session-Restored` on an allowed request
+//! (design 6.4) and, on a refusal, the status and a body. It could set
+//! another response header on an answer to its own team's callers, and so
+//! spoil its own team's requests. Through the door it reaches no other
+//! team's agent or callers: no cookie passes, and a `location` it sets on a
+//! refusal can only send the caller, with the caller's own token, to another
+//! path of the door, where the driver of that path's team decides, as it
+//! would on a request the caller made itself.
 //!
 //! The driver of the route's team sees every finished request that took one
 //! of its routes, through the gRPC access log. Which driver gets a line is
@@ -74,6 +104,9 @@ pub const AUDIENCE: &str = "https://agents.tenir-door.svc";
 /// The door's service account, whose pod certificate is its identity towards
 /// the router: `spiffe://cluster.local/ns/tenir-door/sa/door`.
 pub const ACCOUNT: &str = "door";
+/// The door's Deployment, whose pod runs Envoy and the key relay: the one
+/// workload outside the `tenir` component that runs Tenir's own image.
+pub const DEPLOYMENT: &str = "door";
 /// A team's session driver: the Service in the team's runs namespace.
 pub const DRIVER_SERVICE: &str = "session-driver";
 /// The one port of a driver (design 19.6): gRPC over TLS, for Envoy's
@@ -106,15 +139,48 @@ pub const ACTOR_CLAIMS: &str = "actor_claims";
 /// sets it, and only to an actor of the route's team; it is the one request
 /// header a driver's answer may set.
 pub const TARGET_HEADER: &str = "ate-target-actor";
-/// The header the door sets, from the route alone, on every request to an
-/// agent, for the driver: `<team>/<agent>` on the serving route,
-/// `<team>/<agent>/_candidate` on the candidate route. A caller's own value
-/// is dropped first, and a driver cannot set it. On the candidate route the
-/// version is the path's segment after `/<team>/<agent>/_candidate/`, which
-/// the route holds to the shape of a name. The driver reads both from the
-/// check, and its access log carries the header. Nothing in the door reads
-/// it back: the access log's destination comes from [`ROUTE_METADATA`].
-pub const ROUTE_HEADER: &str = "tenir-door-route";
+/// The key, in the external authorisation's context extensions, under which
+/// each route tells the driver which agent and which of its routes:
+/// `<team>/<agent>` on the serving route, `<team>/<agent>/_candidate` on the
+/// candidate route. It is the route's own configuration, which no request
+/// and no driver can change, and no header carries it: neither the router
+/// nor the agent sees it. The route's `name` is the same text, which the
+/// access log's entries carry as their route name. On the candidate route
+/// the version is the path's segment after `/<team>/<agent>/_candidate/`,
+/// which the route holds to the shape of a name.
+pub const ROUTE_CONTEXT: &str = "route";
+/// The query parameter that a token may come in by default
+/// (RFC 6750, 2.3). The door reads a token from `Authorization` alone, and
+/// drops this parameter before anything reads the query, so that a token
+/// sent there is neither a second way in nor passed on to the driver, the
+/// router or the agent.
+pub const TOKEN_QUERY: &str = "access_token";
+/// The request headers the driver never gets: a caller's credentials. The
+/// door hands the driver the claims it verified instead (design 19.5).
+pub const KEPT_FROM_DRIVER: &[&str] = &["authorization", "proxy-authorization", "cookie"];
+/// The request headers that neither the router nor the agent gets: a
+/// caller's credentials for the door, and its cookies, which the door drops
+/// before a route is chosen as well ([`COOKIE`]).
+pub const KEPT_FROM_UPSTREAM: &[&str] = &["authorization", "proxy-authorization", "cookie"];
+/// A caller's cookies, which the door drops before a route is chosen, so
+/// that neither a driver nor an agent sees them (design 19.5).
+pub const COOKIE: &str = "cookie";
+/// The answer's cookies, which the door drops from every answer, an agent's,
+/// a driver's and its own (design 19.5).
+pub const SET_COOKIE: &str = "set-cookie";
+/// What a caller may write of its own address, and of the door's host and
+/// port as it reached them, which the door drops before a route is chosen.
+/// The door is the edge: Envoy then sets `x-forwarded-for` to the address
+/// the caller connected from, and the router and the agent get that alone,
+/// and no `x-forwarded-host` or `x-forwarded-port`, which this Envoy adds
+/// only when asked to.
+pub const CALLER_ADDRESS: &[&str] = &[
+    "x-forwarded-for",
+    "forwarded",
+    "x-real-ip",
+    "x-forwarded-host",
+    "x-forwarded-port",
+];
 /// The prefixes of the request headers a caller may never send through the
 /// door: Agent Substrate's (`ate-`, the target among them), Envoy's own
 /// (`x-envoy-`: a timeout, a retry, an original path) and the door's own
@@ -198,10 +264,36 @@ pub const READY_PATH: &str = "/ready";
 /// keeper's namespace and nobody else. It serves its own routes, in the
 /// routes file, and nothing else:
 ///
-/// - `GET /routes/<version>` answers 200 when `<version>` is the version of
-///   the routes Envoy holds, [`Config::routes_version`], and 404 otherwise:
-///   a pod that kept old routes, or that has none after it restarted on a
-///   file Envoy refused, does not answer 200 for the rendered version.
+/// - `GET /routes/<version>` answers 200 only when this pod's Envoy holds
+///   the routes of `<version>`, the version of the three files a request
+///   depends on, [`Config::routes_version`], and the status listener and one
+///   cluster of the same version:
+///   - the listeners: the status listener writes the version into its
+///     header `tenir-door-status` on each of its requests;
+///   - the routes: the route for `/routes/<version>` takes a request only
+///     when that header holds the same version;
+///   - the clusters: that route goes to the cluster `routes-<version>`,
+///     which reaches this pod's readiness listener.
+///
+///   A pod that kept an older listener file answers 404, one that kept older
+///   routes 404, and one that kept older clusters 503 (no such cluster); a
+///   pod that restarted on a file Envoy refused has none of it.
+/// - `GET` [`STATUS_LOADED`], and that exact path alone, with no query,
+///   answers the version of the last listeners file and of the last
+///   clusters file that Envoy applied whole: Envoy's readouts
+///   `listener_manager.lds.version_text` and
+///   `cluster_manager.cds.version_text`, from its admin interface
+///   ([`ADMIN_SOCKET`]), through a route whose path is fixed, so that the
+///   status listener reads nothing else there. Each file carries its version
+///   as its `version_info`, and Envoy sets a readout only when it applied
+///   every resource of the file. It applies listeners and clusters one at a
+///   time, and keeps the rest of a file when it refuses one: a refused
+///   `door` listener, or a refused driver's cluster, leaves `/routes/` on the
+///   new version and this readout on the one before (CI's job `door`).
+///
+///   The keeper asks every pod behind [`STATUS_SERVICE`] both (the check
+///   `routesHeld`), and a pod holds the version only when it answers 200 on
+///   `/routes/<version>` and both readouts are the version.
 /// - `GET /keys/pod` and `GET /keys/actor` fetch each issuer's keys now,
 ///   through the clusters the token filter fetches them through.
 pub const STATUS_PORT: u16 = 8090;
@@ -210,13 +302,29 @@ pub const STATUS_SERVICE: &str = "door-status";
 pub const STATUS_ROUTES: &str = "/routes/";
 pub const STATUS_POD_KEYS: &str = "/keys/pod";
 pub const STATUS_ACTOR_KEYS: &str = "/keys/actor";
+/// The status listener's path for the versions of the listeners and the
+/// clusters that Envoy applied whole ([`STATUS_PORT`]).
+pub const STATUS_LOADED: &str = "/loaded";
+/// The readouts, in the answer on [`STATUS_LOADED`], of the version of the
+/// last listeners file and the last clusters file that Envoy applied whole,
+/// as `<readout>: "<version>"`, one a line.
+pub const LISTENERS_READOUT: &str = "listener_manager.lds.version_text";
+pub const CLUSTERS_READOUT: &str = "cluster_manager.cds.version_text";
+/// What the route for [`STATUS_LOADED`] asks Envoy's admin interface: its
+/// statistics whose names match `ds.version_text`, which are the two
+/// readouts alone (CI's job `door` reads the answer whole).
+const LOADED_ADMIN_PATH: &str = "/stats?filter=ds.version_text";
+/// The cluster that reaches Envoy's own admin interface, for
+/// [`STATUS_LOADED`] alone.
+const ADMIN_CLUSTER: &str = "admin";
 /// The header the status listener alone sets on its requests, before a
-/// route is chosen, which picks the status routes. The door's own listener
-/// drops it, with every `tenir-door-` header, before a route is chosen.
+/// route is chosen, to the version of its listener file: it picks the status
+/// routes. The door's own listener drops it, with every `tenir-door-`
+/// header, before a route is chosen.
 const STATUS_HEADER: &str = "tenir-door-status";
-/// The ConfigMap key that holds the version of the rendered routes, which
-/// the keeper's check `routes` reads from the cluster and asks the status
-/// listener for.
+/// The ConfigMap key that holds the version of the rendered files a request
+/// depends on (listeners, clusters and routes), which the keeper's check
+/// `routes` reads from the cluster and asks every door pod for.
 pub const ROUTES_VERSION_KEY: &str = "routes-version";
 
 /// Envoy's admin interface: a Unix socket in a volume that only Envoy's
@@ -242,7 +350,6 @@ const REGEX_PROGRAM_SIZE: u32 = 1000;
 
 /// The filters of the listener, by the names the routes use.
 const STRIP_FILTER: &str = "strip_caller_headers";
-const MARK_FILTER: &str = "mark_route";
 const TEAM_FILTER: &str = "hold_to_team";
 
 /// Where the pod mounts what the configuration reads.
@@ -400,15 +507,37 @@ pub struct Config {
 /// `issuer` the API server's issuer of service account tokens.
 pub fn config(agents: &[Agent], substrate: &str, issuer: &str) -> Config {
     let teams: BTreeSet<&Name> = agents.iter().map(|a| &a.team).collect();
-    let (routes, routes_version) = routes(agents, substrate);
+    // The three files a request depends on, each with its mark of
+    // `version` ([`STATUS_PORT`]).
+    let render = |version: &str| {
+        [
+            (
+                "lds.yaml",
+                yaml(&listeners(&teams, issuer, substrate, version)),
+            ),
+            ("cds.yaml", yaml(&clusters(&teams, substrate, version))),
+            ("rds.yaml", yaml(&routes(agents, substrate, version))),
+        ]
+    };
+    // The version is the SHA-256 of the three as rendered with an empty
+    // mark: any change of a listener, a cluster or a route changes it.
+    let routes_version: String = render("")
+        .iter()
+        .fold(Sha256::new(), |hash, (name, text)| {
+            hash.chain_update(name.as_bytes())
+                .chain_update([0])
+                .chain_update(text.as_bytes())
+                .chain_update([0])
+        })
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let mut files = BTreeMap::new();
     files.insert("bootstrap.yaml".to_owned(), yaml(&bootstrap()));
-    files.insert(
-        "lds.yaml".to_owned(),
-        yaml(&listeners(&teams, issuer, substrate)),
-    );
-    files.insert("cds.yaml".to_owned(), yaml(&clusters(&teams, substrate)));
-    files.insert("rds.yaml".to_owned(), yaml(&routes));
+    for (name, text) in render(&routes_version) {
+        files.insert(name.to_owned(), text);
+    }
     files.insert(ROUTES_VERSION_KEY.to_owned(), format!("{routes_version}\n"));
     files.insert(
         "sds-serving.yaml".to_owned(),
@@ -580,12 +709,17 @@ fn strip_caller_prefixes() -> Vec<Value> {
 }
 
 /// What the door's own listener drops before a route is chosen: the
-/// caller's steering headers, and the caller's request id, so that the
+/// caller's steering headers, the caller's request id, so that the
 /// connection manager makes the door's own (CI's job `door` saw a caller's
-/// `x-request-id` reach the router while the door only declined to keep it).
+/// `x-request-id` reach the router while the door only declined to keep it),
+/// what the caller wrote of its own address, so that the connection
+/// manager's `x-forwarded-for` holds the address the caller connected from
+/// and nothing else, and the caller's cookies.
 fn edge_mutations() -> Vec<Value> {
     let mut mutations = strip_caller_prefixes();
     mutations.push(json!({ "remove": "x-request-id" }));
+    mutations.extend(CALLER_ADDRESS.iter().map(|h| json!({ "remove": h })));
+    mutations.push(json!({ "remove": COOKIE }));
     mutations
 }
 
@@ -601,27 +735,39 @@ fn early_mutation(mutations: Vec<Value>) -> Value {
     }])
 }
 
-fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
+/// Where a token is read: `Authorization: Bearer <token>`, and nowhere else.
+/// Naming it turns off Envoy's other default place, the query parameter
+/// [`TOKEN_QUERY`]. With `forward` false, Envoy removes the header once the
+/// token is verified.
+fn bearer() -> Value {
+    json!([{ "name": "Authorization", "value_prefix": "Bearer " }])
+}
+
+/// A list of header names as Envoy matches them, each whole.
+fn names(headers: &[&str]) -> Value {
+    json!({ "patterns": headers.iter().map(|h| json!({ "exact": h })).collect::<Vec<_>>() })
+}
+
+fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &str) -> Value {
     let mut filters = vec![
         // Before a route is chosen the caller's headers went (the early
         // mutation of the connection manager). What the connection manager
         // itself added since, such as `x-envoy-external-address`, goes too,
         // so that nothing of the kind reaches the router.
+        // A token in the query is no way in, and goes nowhere: the
+        // parameter goes before the token filter reads the request.
+        // The first filter is the last to see an answer: it drops
+        // `set-cookie` from every answer, the agent's, the driver's, and the
+        // refusals of the filters after it.
         json!({
             "name": STRIP_FILTER,
             "typed_config": {
                 "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"),
-                "mutations": { "request_mutations": strip_caller_prefixes() },
-            },
-        }),
-        // The route says which agent, and which of its routes, for the
-        // driver: off unless a route turns it on with its own value.
-        json!({
-            "name": MARK_FILTER,
-            "disabled": true,
-            "typed_config": {
-                "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"),
-                "mutations": {},
+                "mutations": {
+                    "request_mutations": strip_caller_prefixes(),
+                    "query_parameter_mutations": [{ "remove": TOKEN_QUERY }],
+                    "response_mutations": [{ "remove": SET_COOKIE }],
+                },
             },
         }),
         json!({
@@ -635,6 +781,8 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
                     "kubernetes": {
                         "issuer": issuer,
                         "audiences": [AUDIENCE],
+                        "from_headers": bearer(),
+                        "forward": false,
                         "payload_in_metadata": POD_CLAIMS,
                         "remote_jwks": {
                             "http_uri": {
@@ -650,6 +798,8 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
                     "actor": {
                         "issuer": format!("https://idp.{substrate}.svc"),
                         "audiences": [AUDIENCE],
+                        "from_headers": bearer(),
+                        "forward": false,
                         "payload_in_metadata": ACTOR_CLAIMS,
                         "remote_jwks": {
                             "http_uri": {
@@ -684,12 +834,16 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
                 // Never a request without the driver's answer.
                 "failure_mode_allow": false,
                 "metadata_context_namespaces": [CLAIMS_NAMESPACE],
+                // The driver gets the verified claims, and no credential of
+                // the caller's.
+                "disallowed_headers": names(KEPT_FROM_DRIVER),
                 "status_on_error": { "code": "ServiceUnavailable" },
                 // A driver's answer may set `ate-target-actor` and no other
                 // request header, nor remove one: an answer that tries is
                 // refused, the request with it (500), never passed on
-                // without the header. Its headers for the caller's answer
-                // are not request headers, and stay the driver's.
+                // without the header. The response headers it sets, and the
+                // status and body of a refusal, are held by no rule: this
+                // Envoy has none for them over gRPC (the module's docs).
                 "validate_mutations": true,
                 "decoder_header_mutation_rules": {
                     "allow_expression": { "regex": literal(TARGET_HEADER) },
@@ -734,12 +888,17 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
                         "transport_api_version": "V3",
                         "grpc_service": { "envoy_grpc": { "cluster_name": driver_cluster(team) } },
                     },
-                    "additional_request_headers_to_log": ["tenir-session", TARGET_HEADER, ROUTE_HEADER],
+                    // The route's name says which agent and which route.
+                    "additional_request_headers_to_log": ["tenir-session", TARGET_HEADER],
                 },
             })
         })
         .collect();
     json!({
+        // The version of the file, which Envoy's readout
+        // `listener_manager.lds.version_text` takes once it applied every
+        // listener of it ([`STATUS_LOADED`]).
+        "version_info": version,
         "resources": [
             {
                 "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
@@ -791,7 +950,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
                 }],
             },
             ready_listener(),
-            status_listener(),
+            status_listener(version),
         ],
     })
 }
@@ -847,10 +1006,10 @@ fn ready_listener() -> Value {
 }
 
 /// The status listener, for the keeper. Its requests take the status routes
-/// of the routes file, and only those: it sets [`STATUS_HEADER`] before a
-/// route is chosen, and every status route requires it, while the door's
-/// own listener drops it.
-fn status_listener() -> Value {
+/// of the routes file, and only those: it sets [`STATUS_HEADER`] to the
+/// version of this file before a route is chosen, and every status route
+/// requires the header, while the door's own listener drops it.
+fn status_listener(version: &str) -> Value {
     json!({
         "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
         "name": "status",
@@ -863,7 +1022,7 @@ fn status_listener() -> Value {
                     "stat_prefix": "status",
                     "codec_type": "AUTO",
                     "early_header_mutation_extensions": early_mutation(vec![json!({ "append": {
-                        "header": { "key": STATUS_HEADER, "value": "on" },
+                        "header": { "key": STATUS_HEADER, "value": version },
                         "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
                     } })]),
                     "rds": { "route_config_name": "door_routes", "config_source": file_source("rds.yaml") },
@@ -921,7 +1080,14 @@ fn tls_cluster(name: &str, host: &str, port: u16, client: bool, http2: bool) -> 
     })
 }
 
-fn clusters(teams: &BTreeSet<&Name>, substrate: &str) -> Value {
+/// The cluster that marks the clusters file with its version: the route for
+/// `/routes/<version>` goes to it, and it reaches this pod's readiness
+/// listener, which answers from Envoy itself.
+fn version_cluster(version: &str) -> String {
+    format!("routes-{version}")
+}
+
+fn clusters(teams: &BTreeSet<&Name>, substrate: &str, version: &str) -> Value {
     let router = format!("atenet-router.{substrate}.svc");
     let idp = format!("idp.{substrate}.svc");
     let mut resources = vec![
@@ -943,6 +1109,34 @@ fn clusters(teams: &BTreeSet<&Name>, substrate: &str) -> Value {
                 ] }],
             },
         }),
+        // Envoy's own admin interface, on its socket, for the status
+        // listener's one route that reads the versions Envoy applied
+        // ([`STATUS_LOADED`]).
+        json!({
+            "@type": format!("{TYPE_URL}/envoy.config.cluster.v3.Cluster"),
+            "name": ADMIN_CLUSTER,
+            "type": "STATIC",
+            "connect_timeout": "2s",
+            "load_assignment": {
+                "cluster_name": ADMIN_CLUSTER,
+                "endpoints": [{ "lb_endpoints": [
+                    { "endpoint": { "address": { "pipe": { "path": ADMIN_SOCKET } } } },
+                ] }],
+            },
+        }),
+        // This file's mark of its version, for the status listener.
+        json!({
+            "@type": format!("{TYPE_URL}/envoy.config.cluster.v3.Cluster"),
+            "name": version_cluster(version),
+            "type": "STATIC",
+            "connect_timeout": "2s",
+            "load_assignment": {
+                "cluster_name": version_cluster(version),
+                "endpoints": [{ "lb_endpoints": [
+                    { "endpoint": { "address": { "socket_address": { "address": "127.0.0.1", "port_value": READY_PORT } } } },
+                ] }],
+            },
+        }),
     ];
     // A team's session driver answers the door's questions and receives its
     // access log, on its one port, with the door's certificate.
@@ -955,7 +1149,10 @@ fn clusters(teams: &BTreeSet<&Name>, substrate: &str) -> Value {
             true,
         ));
     }
-    json!({ "resources": resources })
+    // The version of the file, which Envoy's readout
+    // `cluster_manager.cds.version_text` takes once it applied every cluster
+    // of it ([`STATUS_LOADED`]).
+    json!({ "version_info": version, "resources": resources })
 }
 
 /// A route's own metadata: the team whose driver gets its access log, and
@@ -964,26 +1161,17 @@ fn route_metadata(team: &Name, route: &str) -> Value {
     json!({ "filter_metadata": { ROUTE_METADATA: { "team": team.as_str(), "route": route } } })
 }
 
-/// What an agent's route turns on: the mark that names the route, the team's
-/// authorisation filter, and the check that the driver's answer names an
+/// What an agent's route turns on: the team's authorisation filter, which
+/// tells the driver the route's `mark` in the check's context
+/// ([`ROUTE_CONTEXT`]), and the check that the driver's answer names an
 /// actor of `team`.
 fn agent_route_filters(team: &Name, mark: &str) -> Value {
     json!({
-        MARK_FILTER: {
-            "@type": format!("{TYPE_URL}/envoy.config.route.v3.FilterConfig"),
-            "config": {
-                "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute"),
-                "mutations": { "request_mutations": [{ "append": {
-                    "header": { "key": ROUTE_HEADER, "value": mark },
-                    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
-                } }] },
-            },
-        },
         authz_filter(team): {
             "@type": format!("{TYPE_URL}/envoy.config.route.v3.FilterConfig"),
             "config": {
                 "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute"),
-                "check_settings": {},
+                "check_settings": { "context_extensions": { ROUTE_CONTEXT: mark } },
             },
         },
         TEAM_FILTER: {
@@ -1049,6 +1237,7 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
     vec![
         // The driver's own calls on a candidate session: never passed on.
         json!({
+            "name": candidate,
             "match": regex_match(format!("{version}{reserved}")),
             "direct_response": refused,
             "metadata": route_metadata(team, "candidate"),
@@ -1057,6 +1246,7 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
         // A session on the version the path names, which the driver checks
         // the agent's file holds and only the scenario account may open.
         json!({
+            "name": candidate,
             "match": regex_match(format!("{version}.*")),
             "route": to_router(json!({
                 "regex_rewrite": { "pattern": { "regex": format!("^{version}") }, "substitution": "/" },
@@ -1072,6 +1262,7 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
         }),
         // The driver's own calls on a session: never passed on.
         json!({
+            "name": serving,
             "match": regex_match(format!("{base}{reserved}")),
             "direct_response": refused,
             "metadata": route_metadata(team, "serving"),
@@ -1079,6 +1270,7 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
         }),
         // The agent.
         json!({
+            "name": serving,
             "match": { "prefix": format!("/{team}/{}/", agent.name) },
             "route": to_router(json!({ "prefix_rewrite": "/" })),
             "metadata": route_metadata(team, "serving"),
@@ -1088,13 +1280,34 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
 }
 
 /// The status listener's routes, for `version`: they take a request only
-/// when [`STATUS_HEADER`] is on it, which the status listener alone sets.
+/// when [`STATUS_HEADER`] is on it, which the status listener alone sets,
+/// and the route for `/routes/<version>` only when the header holds that
+/// version: the listeners' mark meets the routes' own, and the route goes to
+/// the clusters' ([`STATUS_PORT`]).
 fn status_routes(version: &str, substrate: &str) -> Vec<Value> {
-    let on = || json!([{ "name": STATUS_HEADER, "string_match": { "exact": "on" } }]);
+    let on = || json!([{ "name": STATUS_HEADER, "present_match": true }]);
     vec![
         json!({
-            "match": { "path": format!("{STATUS_ROUTES}{version}"), "headers": on() },
-            "direct_response": { "status": 200, "body": { "inline_string": format!("{version}\n") } },
+            "match": {
+                "path": format!("{STATUS_ROUTES}{version}"),
+                "headers": [{ "name": STATUS_HEADER, "string_match": { "exact": version } }],
+            },
+            "route": { "cluster": version_cluster(version), "prefix_rewrite": READY_PATH, "timeout": "5s" },
+            "typed_per_filter_config": closed_route_filters(),
+        }),
+        // The versions Envoy applied whole: a GET of this exact path, with
+        // no query (`:path` holds the query), to one fixed path of the admin
+        // interface. No other path of the status listener reaches it.
+        json!({
+            "match": {
+                "path": STATUS_LOADED,
+                "headers": [
+                    { "name": STATUS_HEADER, "present_match": true },
+                    { "name": ":path", "string_match": { "exact": STATUS_LOADED } },
+                    { "name": ":method", "string_match": { "exact": "GET" } },
+                ],
+            },
+            "route": { "cluster": ADMIN_CLUSTER, "prefix_rewrite": LOADED_ADMIN_PATH, "timeout": "5s" },
             "typed_per_filter_config": closed_route_filters(),
         }),
         json!({
@@ -1121,29 +1334,27 @@ fn status_routes(version: &str, substrate: &str) -> Vec<Value> {
     ]
 }
 
-/// The door's routes, and their version: the SHA-256 of the agents' routes
-/// as rendered, which the status listener answers to.
-fn routes(agents: &[Agent], substrate: &str) -> (Value, String) {
-    let mut routes: Vec<Value> = agents.iter().flat_map(agent_routes).collect();
-    routes.push(json!({
+/// The door's routes, with the status routes of `version`.
+fn routes(agents: &[Agent], substrate: &str, version: &str) -> Value {
+    let mut all = status_routes(version, substrate);
+    all.extend(agents.iter().flat_map(agent_routes));
+    all.push(json!({
         "match": { "prefix": "/" },
         "direct_response": { "status": 404, "body": { "inline_string": "no such agent\n" } },
         "typed_per_filter_config": closed_route_filters(),
     }));
-    let version: String = Sha256::digest(yaml(&json!(routes)).as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let mut all = status_routes(&version, substrate);
-    all.extend(routes);
-    let config = json!({
+    json!({
+        "version_info": version,
         "resources": [{
             "@type": format!("{TYPE_URL}/envoy.config.route.v3.RouteConfiguration"),
             "name": "door_routes",
             "virtual_hosts": [{ "name": SERVICE, "domains": ["*"], "routes": all }],
+            // A caller's credentials for the door reach neither the router
+            // nor the agent: the token filter removes the token it
+            // verified, and this the rest, whatever a filter did before.
+            "request_headers_to_remove": KEPT_FROM_UPSTREAM,
         }],
-    });
-    (config, version)
+    })
 }
 
 /// A value as YAML, in one stable form, a long line staying one line.
@@ -1223,11 +1434,22 @@ mod tests {
     fn status_list(config: &Config) -> Vec<Value> {
         all_routes(config)
             .into_iter()
-            .filter(|r| {
-                r["match"]["headers"]
-                    == serde_json::json!([{ "name": STATUS_HEADER, "string_match": { "exact": "on" } }])
-            })
+            .filter(|r| r["match"]["headers"][0]["name"] == STATUS_HEADER)
             .collect()
+    }
+
+    /// What a route tells its team's driver of itself, in the check's
+    /// context.
+    fn mark(route: &Value) -> String {
+        let per = route["typed_per_filter_config"].as_object().unwrap();
+        let (_, authz) = per
+            .iter()
+            .find(|(k, _)| k.starts_with("ext_authz_"))
+            .unwrap_or_else(|| panic!("no driver asked: {route}"));
+        authz["config"]["check_settings"]["context_extensions"][ROUTE_CONTEXT]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     fn full(pattern: &str) -> regex::Regex {
@@ -1333,10 +1555,8 @@ mod tests {
                 assert_eq!(route["route"]["cluster"], "router", "{path}");
                 assert_eq!(route["route"]["timeout"], timeout);
                 assert_eq!(rewritten(route, &path), "/chat?x=1", "{path}");
-                let mark = &route["typed_per_filter_config"][MARK_FILTER]["config"]["mutations"]["request_mutations"]
-                    [0]["append"]["header"];
-                assert_eq!(mark["key"], ROUTE_HEADER);
-                assert_eq!(mark["value"], format!("{agent}/_candidate"));
+                assert_eq!(mark(route), format!("{agent}/_candidate"));
+                assert_eq!(route["name"], format!("{agent}/_candidate"));
                 // The version is the segment after the route's prefix.
                 let rest = path.strip_prefix(&format!("/{agent}/_candidate/")).unwrap();
                 assert_eq!(rest.split('/').next().unwrap(), version);
@@ -1435,12 +1655,12 @@ mod tests {
                 own["config"]["@type"],
                 "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute"
             );
-            let mark =
-                per[MARK_FILTER]["config"]["mutations"]["request_mutations"][0]["append"]["header"]
-                    ["value"]
-                    .as_str()
-                    .unwrap();
+            let mark = mark(route);
             assert!(mark.starts_with(&format!("{team}/")), "{mark}");
+            assert_eq!(
+                route["name"], mark,
+                "the access log carries the route's name"
+            );
             let held = full(&pattern);
             let other = if team == "growth" { "claims" } else { "growth" };
             assert!(held.is_match(&format!("{team}/release-helper--9c41f0d2")));
@@ -1491,16 +1711,14 @@ mod tests {
             order,
             [
                 STRIP_FILTER,
-                MARK_FILTER,
                 "envoy.filters.http.jwt_authn",
                 "ext_authz_claims",
                 "ext_authz_growth",
                 TEAM_FILTER,
                 "envoy.filters.http.router"
             ],
-            "the caller's headers go, the route marks, the token is checked, the driver is asked, its answer is held to the team, then the router"
+            "the caller's headers go, the token is checked, the driver is asked, its answer is held to the team, then the router"
         );
-        assert_eq!(named(&filters, MARK_FILTER)["disabled"], true);
         for team in ["claims", "growth"] {
             let filter = named(&filters, &format!("ext_authz_{team}"));
             assert_eq!(filter["disabled"], true);
@@ -1520,7 +1738,23 @@ mod tests {
                 "the driver sees the token's claims"
             );
             assert_eq!(authz["grpc_service"]["timeout"], DRIVER_ANSWER_TIMEOUT);
+            assert_eq!(
+                authz["disallowed_headers"],
+                serde_json::json!({ "patterns": [
+                    { "exact": "authorization" },
+                    { "exact": "proxy-authorization" },
+                    { "exact": "cookie" },
+                ] }),
+                "the driver gets no credential of the caller's"
+            );
+            assert!(authz.get("allowed_headers").is_none());
         }
+        // Neither the router nor the agent gets a caller's credentials for
+        // the door, or its cookies.
+        assert_eq!(
+            resources(&config, "rds.yaml")[0]["request_headers_to_remove"],
+            serde_json::json!(["authorization", "proxy-authorization", "cookie"])
+        );
         let manager = manager(&config);
         assert_eq!(manager["normalize_path"], true);
         assert_eq!(manager["merge_slashes"], true);
@@ -1549,6 +1783,17 @@ mod tests {
         );
         let mut early_dropped = dropped.as_array().unwrap().clone();
         early_dropped.push(serde_json::json!({ "remove": "x-request-id" }));
+        for address in [
+            "x-forwarded-for",
+            "forwarded",
+            "x-real-ip",
+            "x-forwarded-host",
+            "x-forwarded-port",
+        ] {
+            early_dropped.push(serde_json::json!({ "remove": address }));
+        }
+        // No cookie of the caller's reaches a driver or an agent.
+        early_dropped.push(serde_json::json!({ "remove": "cookie" }));
         assert_eq!(
             early[0]["typed_config"]["mutations"],
             serde_json::json!(early_dropped)
@@ -1568,13 +1813,26 @@ mod tests {
             dropped
         );
         assert_eq!(
+            strip["typed_config"]["mutations"]["query_parameter_mutations"],
+            serde_json::json!([{ "remove": "access_token" }]),
+            "a token in the query is dropped before the token filter reads the request"
+        );
+        // No cookie passes the door in an answer: the first filter is the
+        // last to see one, an agent's, a driver's or a refusal of a filter
+        // after it.
+        assert_eq!(
+            strip["typed_config"]["mutations"]["response_mutations"],
+            serde_json::json!([{ "remove": "set-cookie" }])
+        );
+        assert_eq!(
             named(&filters, "envoy.filters.http.router")["typed_config"]["suppress_envoy_headers"],
             true,
             "the router adds no x-envoy-* header of its own"
         );
         // Only a driver's answer sets the target: nothing in the door's
-        // files writes it, and only the route writes the mark.
+        // files writes it, and no header carries the route's mark.
         let rds = &config.files["rds.yaml"];
+        assert!(!rds.contains("tenir-door-route"), "{rds}");
         assert!(
             !rds.contains("key: ate-target-actor"),
             "no route sets the target"
@@ -1636,7 +1894,7 @@ mod tests {
             let allowed = full(rules["allow_expression"]["regex"].as_str().unwrap());
             assert!(allowed.is_match(TARGET_HEADER));
             for other in [
-                ROUTE_HEADER,
+                "tenir-door-route",
                 "tenir-door-status",
                 "x-envoy-original-path",
                 ":authority",
@@ -1673,10 +1931,17 @@ mod tests {
                 providers[provider]["audiences"],
                 serde_json::json!([AUDIENCE])
             );
-            assert!(
-                providers[provider].get("forward").is_none(),
-                "the token is not passed on to the agent"
+            assert_eq!(
+                providers[provider]["forward"], false,
+                "the token is removed once it is verified"
             );
+            assert_eq!(
+                providers[provider]["from_headers"],
+                serde_json::json!([{ "name": "Authorization", "value_prefix": "Bearer " }]),
+                "one place a token is read; not the query"
+            );
+            assert!(providers[provider].get("from_params").is_none());
+            assert!(providers[provider].get("from_cookies").is_none());
         }
         assert_eq!(
             providers["actor"]["remote_jwks"]["http_uri"]["uri"],
@@ -1726,8 +1991,10 @@ mod tests {
                 .iter()
                 .flat_map(|e| e["lb_endpoints"].as_array().unwrap())
                 .map(|e| {
-                    e["endpoint"]["address"]["socket_address"]["address"]
+                    let address = &e["endpoint"]["address"];
+                    address["socket_address"]["address"]
                         .as_str()
+                        .or_else(|| address["pipe"]["path"].as_str())
                         .unwrap()
                 })
                 .collect();
@@ -1849,7 +2116,7 @@ mod tests {
             );
             assert_eq!(
                 log["typed_config"]["additional_request_headers_to_log"],
-                serde_json::json!(["tenir-session", "ate-target-actor", "tenir-door-route"])
+                serde_json::json!(["tenir-session", "ate-target-actor"])
             );
         }
         // Every route that asks a team's driver carries that team; no other
@@ -1867,10 +2134,8 @@ mod tests {
                     let kind = route["metadata"]["filter_metadata"][ROUTE_METADATA]["route"]
                         .as_str()
                         .unwrap();
-                    let mark = per[MARK_FILTER]["config"]["mutations"]["request_mutations"][0]
-                        ["append"]["header"]["value"]
-                        .as_str()
-                        .unwrap();
+                    let mark = mark(&route);
+                    assert_eq!(route["name"], mark);
                     assert_eq!(
                         kind == "candidate",
                         mark.ends_with("/_candidate"),
@@ -1912,6 +2177,9 @@ mod tests {
     #[test]
     fn the_status_listener_answers_the_routes_version_and_each_issuer_s_keys() {
         let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let version = config.routes_version.clone();
+        assert_eq!(version.len(), 64);
+        assert_eq!(config.files[ROUTES_VERSION_KEY], format!("{version}\n"));
         let listeners = resources(&config, "lds.yaml");
         let status = named(&listeners, "status");
         assert_eq!(
@@ -1919,10 +2187,12 @@ mod tests {
             u64::from(STATUS_PORT)
         );
         let manager = &status["filter_chains"][0]["filters"][0]["typed_config"];
+        // The listeners' mark: the version, on every request of the status
+        // listener.
         assert_eq!(
             manager["early_header_mutation_extensions"][0]["typed_config"]["mutations"],
             serde_json::json!([{ "append": {
-                "header": { "key": "tenir-door-status", "value": "on" },
+                "header": { "key": "tenir-door-status", "value": version },
                 "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
             } }])
         );
@@ -1939,16 +2209,65 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["envoy.filters.http.router"]
         );
-        // The version is the routes' own, and the ConfigMap holds it.
-        assert_eq!(config.routes_version.len(), 64);
-        assert_eq!(
-            config.files[ROUTES_VERSION_KEY],
-            format!("{}\n", config.routes_version)
-        );
         let routes = status_list(&config);
-        assert_eq!(routes.len(), 4);
-        let at = format!("/routes/{}", config.routes_version);
-        assert_eq!(pick(&routes, &at)["direct_response"]["status"], 200);
+        assert_eq!(routes.len(), 5);
+        // The routes' mark: a route for this version, which takes the
+        // listeners' mark of this version alone, to the clusters' mark.
+        let at = format!("/routes/{version}");
+        let held = pick(&routes, &at);
+        assert_eq!(
+            held["match"]["headers"],
+            serde_json::json!([{ "name": "tenir-door-status", "string_match": { "exact": version } }])
+        );
+        assert_eq!(held["route"]["cluster"], format!("routes-{version}"));
+        assert_eq!(held["route"]["prefix_rewrite"], READY_PATH);
+        // The clusters' mark reaches the readiness listener, which answers
+        // from Envoy itself.
+        let clusters = resources(&config, "cds.yaml");
+        let marked = named(&clusters, &format!("routes-{version}"));
+        assert_eq!(
+            marked["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]["socket_address"],
+            serde_json::json!({ "address": "127.0.0.1", "port_value": READY_PORT })
+        );
+        // Each file holds its mark of this version, and of no other, and
+        // carries the version as its own, which Envoy's readout of the file
+        // takes once it applied all of it.
+        for name in ["lds.yaml", "cds.yaml", "rds.yaml"] {
+            assert!(config.files[name].contains(&version), "{name}");
+            assert_eq!(file(&config, name)["version_info"], version, "{name}");
+        }
+        // The versions Envoy applied whole: one exact path, a GET with no
+        // query, to one fixed path of Envoy's admin interface, on its socket.
+        let loaded = pick(&routes, STATUS_LOADED);
+        assert_eq!(
+            loaded["match"],
+            serde_json::json!({
+                "path": "/loaded",
+                "headers": [
+                    { "name": "tenir-door-status", "present_match": true },
+                    { "name": ":path", "string_match": { "exact": "/loaded" } },
+                    { "name": ":method", "string_match": { "exact": "GET" } },
+                ],
+            })
+        );
+        assert_eq!(loaded["route"]["cluster"], "admin");
+        assert_eq!(
+            loaded["route"]["prefix_rewrite"],
+            "/stats?filter=ds.version_text"
+        );
+        let admin = named(&clusters, "admin");
+        assert_eq!(
+            admin["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"],
+            serde_json::json!({ "pipe": { "path": ADMIN_SOCKET } })
+        );
+        assert_eq!(
+            all_routes(&config)
+                .iter()
+                .filter(|r| r["route"]["cluster"] == "admin")
+                .count(),
+            1,
+            "one route reaches the admin interface"
+        );
         assert_eq!(
             pick(&routes, "/routes/0000")["direct_response"]["status"],
             404
@@ -1965,8 +2284,13 @@ mod tests {
             .collect();
         assert_eq!(
             to,
-            [(STATUS_POD_KEYS, "key_relay"), (STATUS_ACTOR_KEYS, "idp")],
-            "the status listener reaches the two key fetches and nothing else"
+            [
+                (at.as_str(), format!("routes-{version}").as_str()),
+                (STATUS_LOADED, "admin"),
+                (STATUS_POD_KEYS, "key_relay"),
+                (STATUS_ACTOR_KEYS, "idp")
+            ],
+            "the status listener reaches its own readiness, the versions Envoy applied and the two key fetches, and nothing else"
         );
         assert_eq!(
             pick(&routes, "/growth/release-helper/x")["direct_response"]["status"],
@@ -1976,14 +2300,29 @@ mod tests {
         // Every status route comes before every agent's, and the door's own
         // listener drops the header before a route is chosen.
         let all = all_routes(&config);
-        assert!(all[..4].iter().all(|r| r["match"].get("headers").is_some()));
-        assert!(all[4..].iter().all(|r| r["match"].get("headers").is_none()));
-        // Another agent, another version.
+        assert!(all[..5].iter().all(|r| r["match"].get("headers").is_some()));
+        assert!(all[5..].iter().all(|r| r["match"].get("headers").is_none()));
+        // Another agent, another version; another issuer, too.
         let mut more = two();
         more.push(agent("growth", "third-agent", 30, &[]));
+        let other = super::config(&more, "ate-system", DEFAULT_ISSUER);
+        assert_ne!(version, other.routes_version);
+        // The door's own listener does not carry the version: an agent added
+        // to a team that has one drains no connection of the door.
+        assert_eq!(
+            named(&listeners, "door"),
+            named(&resources(&other, "lds.yaml"), "door"),
+            "an agent added changes no listener but the status listener"
+        );
         assert_ne!(
-            config.routes_version,
-            super::config(&more, "ate-system", DEFAULT_ISSUER).routes_version
+            version,
+            super::config(&two(), "ate-system", "https://other.example").routes_version,
+            "a listener's change is a new version"
+        );
+        assert_ne!(
+            version,
+            super::config(&two(), "ate-other", DEFAULT_ISSUER).routes_version,
+            "so is a cluster's"
         );
     }
 
@@ -2111,7 +2450,13 @@ mod tests {
             assert!(
                 path.starts_with("/etc/door")
                     || path.starts_with("/run/door/")
-                    || [READY_PATH, STATUS_POD_KEYS, STATUS_ACTOR_KEYS].contains(&path.as_str())
+                    || [
+                        READY_PATH,
+                        STATUS_POD_KEYS,
+                        STATUS_ACTOR_KEYS,
+                        STATUS_LOADED
+                    ]
+                    .contains(&path.as_str())
                     || path.starts_with(STATUS_ROUTES),
                 "{path} is not under what the pod mounts"
             );
@@ -2178,7 +2523,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 STRIP_FILTER,
-                MARK_FILTER,
                 "envoy.filters.http.jwt_authn",
                 TEAM_FILTER,
                 "envoy.filters.http.router"
@@ -2189,7 +2533,7 @@ mod tests {
         assert_eq!(routes[0]["direct_response"]["status"], 404);
         assert_eq!(
             status_list(&config).len(),
-            4,
+            5,
             "the status listener still answers"
         );
         let clusters = resources(&config, "cds.yaml");
@@ -2197,7 +2541,16 @@ mod tests {
             .iter()
             .map(|c| c["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["router", "idp", "key_relay"]);
+        assert_eq!(
+            names,
+            [
+                "router",
+                "idp",
+                "key_relay",
+                "admin",
+                format!("routes-{}", config.routes_version).as_str()
+            ]
+        );
         assert!(
             config.callers.is_empty(),
             "nobody may reach a door with no agent"
@@ -2241,13 +2594,25 @@ mod tests {
             assert!(text.ends_with('\n'), "{name}");
             let _: Value = serde_saphyr::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
-        // A new agent changes the routes, and the listener only if it brings a team.
+        // A new agent changes the routes, and of the listeners and the
+        // clusters only their marks of the version, unless it brings a
+        // team: the door's own listener and every other cluster stay as
+        // they were, so Envoy replaces neither.
         let mut more = two();
         more.push(agent("growth", "third-agent", 30, &[]));
         let c = config(&more, "ate-system", DEFAULT_ISSUER);
+        assert_ne!(a.routes_version, c.routes_version);
         assert_ne!(a.files["rds.yaml"], c.files["rds.yaml"]);
-        assert_eq!(a.files["lds.yaml"], c.files["lds.yaml"]);
-        assert_eq!(a.files["cds.yaml"], c.files["cds.yaml"]);
+        for (file, unmarked) in [("lds.yaml", "status"), ("cds.yaml", "routes-")] {
+            let rest = |config: &Config| -> Vec<Value> {
+                resources(config, file)
+                    .into_iter()
+                    .filter(|r| !r["name"].as_str().unwrap().starts_with(unmarked))
+                    .collect()
+            };
+            assert_eq!(rest(&a), rest(&c), "{file}");
+            assert_ne!(a.files[file], c.files[file], "{file} carries the version");
+        }
         assert_eq!(a.files["bootstrap.yaml"], c.files["bootstrap.yaml"]);
     }
 

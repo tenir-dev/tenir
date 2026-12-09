@@ -13,6 +13,7 @@ use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::core::v1::{
     ConfigMap, PersistentVolumeClaim, Pod, PodSpec, Service, ServiceAccount,
 };
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
@@ -27,7 +28,7 @@ use tenir_packs::model::WorkloadKind;
 use tenir_record::values::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::platform::{JobState, LiveObject, PoolState, Probe, RollState, Workload};
+use super::platform::{JobState, LiveObject, PodAddress, PoolState, Probe, RollState, Workload};
 
 /// The canary task: a command in AX's default task image.
 #[derive(Debug, Clone)]
@@ -64,6 +65,72 @@ pub struct KubeProbe {
 
 fn text(e: impl Display) -> String {
     e.to_string()
+}
+
+/// The HTTP status of a GET to `address` on `port`, with `host` as the
+/// request's host, or why no answer came within 5 seconds.
+async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<u16, String> {
+    let ask = async {
+        let mut stream = tokio::net::TcpStream::connect((address, port))
+            .await
+            .map_err(text)?;
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.map_err(text)?;
+        let mut head = [0u8; 64];
+        let read = stream.read(&mut head).await.map_err(text)?;
+        let line = String::from_utf8_lossy(&head[..read]).into_owned();
+        line.split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| format!("not an HTTP answer: {line:?}"))
+    };
+    tokio::time::timeout(Duration::from_secs(5), ask)
+        .await
+        .unwrap_or_else(|_| Err("no answer within 5 seconds".into()))
+}
+
+/// The label of an endpoint slice that names who made it, and the value the
+/// cluster's own endpoint slice controller writes.
+const MANAGED_BY: &str = "endpointslice.kubernetes.io/managed-by";
+const ENDPOINT_SLICE_CONTROLLER: &str = "endpointslice-controller.k8s.io";
+
+/// The largest answer [`get_body`] reads.
+const BODY_LIMIT: u64 = 64 * 1024;
+
+/// The HTTP status and the body, at most [`BODY_LIMIT`] bytes, of a GET to
+/// `address` on `port`, with `host` as the request's host, or why no answer
+/// came within 5 seconds. No proxy: the address is a pod's own.
+async fn get_body(
+    address: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<(u16, String), String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(text)?;
+    let ip: std::net::IpAddr = address
+        .parse()
+        .map_err(|e| format!("not a pod's address, {address}: {e}"))?;
+    let url = format!("http://{}{path}", std::net::SocketAddr::new(ip, port));
+    let mut answer = client
+        .get(&url)
+        .header(reqwest::header::HOST, format!("{host}:{port}"))
+        .send()
+        .await
+        .map_err(text)?;
+    let status = answer.status().as_u16();
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await.map_err(text)? {
+        body.extend_from_slice(&chunk);
+        if body.len() as u64 > BODY_LIMIT {
+            return Err(format!("an answer of more than {BODY_LIMIT} bytes"));
+        }
+    }
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
 fn images(spec: Option<&PodSpec>) -> Vec<String> {
@@ -576,24 +643,91 @@ impl Probe for KubeProbe {
         path: &str,
     ) -> Result<Result<u16, String>, String> {
         let host = format!("{service}.{namespace}.svc");
-        let ask = async {
-            let mut stream = tokio::net::TcpStream::connect((host.as_str(), port))
-                .await
-                .map_err(text)?;
-            let request =
-                format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
-            stream.write_all(request.as_bytes()).await.map_err(text)?;
-            let mut head = [0u8; 64];
-            let read = stream.read(&mut head).await.map_err(text)?;
-            let line = String::from_utf8_lossy(&head[..read]).into_owned();
-            line.split_whitespace()
-                .nth(1)
-                .and_then(|code| code.parse::<u16>().ok())
-                .ok_or_else(|| format!("not an HTTP answer: {line:?}"))
-        };
-        Ok(tokio::time::timeout(Duration::from_secs(5), ask)
+        Ok(get(&host, &host, port, path).await)
+    }
+
+    async fn endpoints(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> Result<Vec<PodAddress>, String> {
+        let Some(found) = self
+            .reader
+            .get_in::<Service>(namespace, service)
             .await
-            .unwrap_or_else(|_| Err("no answer within 5 seconds".into())))
+            .map_err(text)?
+        else {
+            return Ok(Vec::new());
+        };
+        // An endpoint slice names each port by the Service's port name, and
+        // holds the pods' own port behind it.
+        let Some(named) = found
+            .spec
+            .and_then(|spec| spec.ports)
+            .into_iter()
+            .flatten()
+            .find(|p| p.port == i32::from(port))
+            .map(|p| p.name.unwrap_or_default())
+        else {
+            return Ok(Vec::new());
+        };
+        let slices = self
+            .reader
+            .list_in::<EndpointSlice>(
+                namespace,
+                // The slices the cluster's own controller made from the
+                // Service's selector, and no other: anyone who may write a
+                // slice in the namespace could add an address to ask.
+                &ListParams::default().labels(&format!(
+                    "kubernetes.io/service-name={service},{MANAGED_BY}={ENDPOINT_SLICE_CONTROLLER}"
+                )),
+            )
+            .await
+            .map_err(text)?;
+        let mut pods = Vec::new();
+        for slice in slices.items {
+            let Some(target) = slice
+                .ports
+                .iter()
+                .flatten()
+                .find(|p| p.name.clone().unwrap_or_default() == named)
+                .and_then(|p| p.port)
+                .and_then(|p| u16::try_from(p).ok())
+            else {
+                continue;
+            };
+            for endpoint in slice.endpoints.into_iter().flatten() {
+                if endpoint
+                    .conditions
+                    .as_ref()
+                    .and_then(|c| c.terminating)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let pod = endpoint.target_ref.as_ref().and_then(|r| r.name.clone());
+                for address in endpoint.addresses {
+                    pods.push(PodAddress {
+                        pod: pod.clone().unwrap_or_else(|| address.clone()),
+                        address,
+                        port: target,
+                    });
+                }
+            }
+        }
+        pods.sort();
+        pods.dedup();
+        Ok(pods)
+    }
+
+    async fn http_at(
+        &self,
+        host: &str,
+        pod: &PodAddress,
+        path: &str,
+    ) -> Result<Result<(u16, String), String>, String> {
+        Ok(get_body(&pod.address, host, pod.port, path).await)
     }
 
     async fn job(&self, namespace: &str, name: &str) -> Result<Option<JobState>, String> {

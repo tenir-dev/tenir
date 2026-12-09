@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use tenir_keeper::checks::platform::{
-    JobState, LiveObject, PlatformChecks, PoolState, Probe, RollState, Workload,
+    JobState, LiveObject, PlatformChecks, PodAddress, PoolState, Probe, RollState, Workload,
 };
 use tenir_keeper::execute::Checker;
 use tenir_keeper::plan::{Inputs, plan};
@@ -80,10 +80,31 @@ struct Fake {
     sleeps: BTreeMap<String, i64>,
     /// The keys of the cluster's ConfigMaps, by namespace and name.
     config: BTreeMap<(String, String, String), String>,
-    /// The version of the routes the door's status listener holds: it
-    /// answers 200 on `/routes/<it>` alone.
-    held: Option<String>,
+    /// The pods behind the door's status Service.
+    pods: Vec<DoorPod>,
     asked: Mutex<Vec<String>>,
+}
+
+/// A pod of the door, with the version of the door's files it holds: it
+/// answers 200 on `/routes/<routes>` alone, and its Envoy's readouts of the
+/// listeners and clusters it applied whole on `/loaded`.
+#[derive(Clone)]
+struct DoorPod {
+    name: String,
+    routes: String,
+    listeners: String,
+    clusters: String,
+}
+
+impl DoorPod {
+    fn holding(name: &str, version: &str) -> Self {
+        DoorPod {
+            name: name.to_owned(),
+            routes: version.to_owned(),
+            listeners: version.to_owned(),
+            clusters: version.to_owned(),
+        }
+    }
 }
 
 impl Fake {
@@ -144,7 +165,7 @@ impl Fake {
             )],
             sleeps: BTreeMap::new(),
             config: BTreeMap::new(),
-            held: None,
+            pods: Vec::new(),
             asked: Mutex::new(Vec::new()),
         }
     }
@@ -193,13 +214,63 @@ impl Probe for Fake {
         path: &str,
     ) -> Result<Result<u16, String>, String> {
         let key = (namespace.to_owned(), service.to_owned());
+        let _ = path;
         Ok(if self.missing.contains(&key) {
             Err("connection refused".into())
-        } else if let (Some(version), Some(asked)) = (&self.held, path.strip_prefix("/routes/")) {
-            Ok(if asked == version { 200 } else { 404 })
         } else {
             Ok(200)
         })
+    }
+    async fn endpoints(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> Result<Vec<PodAddress>, String> {
+        if self.unreachable {
+            return Err("the API server did not answer".into());
+        }
+        assert_eq!(
+            (namespace, service, port),
+            ("tenir-door", "door-status", 8090)
+        );
+        Ok(self
+            .pods
+            .iter()
+            .enumerate()
+            .map(|(i, pod)| PodAddress {
+                pod: pod.name.clone(),
+                address: format!("10.0.0.{}", i + 1),
+                port: 8090,
+            })
+            .collect())
+    }
+    async fn http_at(
+        &self,
+        host: &str,
+        pod: &PodAddress,
+        path: &str,
+    ) -> Result<Result<(u16, String), String>, String> {
+        assert_eq!(host, "door-status.tenir-door.svc");
+        let held = self
+            .pods
+            .iter()
+            .find(|p| p.name == pod.pod)
+            .expect("a pod the endpoints named");
+        if path == "/loaded" {
+            return Ok(Ok((
+                200,
+                format!(
+                    "cluster_manager.cds.version_text: \"{}\"\nlistener_manager.lds.version_text: \"{}\"\n",
+                    held.clusters, held.listeners
+                ),
+            )));
+        }
+        Ok(Ok(if path.strip_prefix("/routes/") == Some(&held.routes) {
+            (200, "serving\n".to_owned())
+        } else {
+            (404, "not these routes\n".to_owned())
+        }))
     }
     async fn config_value(
         &self,
@@ -801,7 +872,10 @@ fn with_a_door(packs: &Index) -> (Snapshot, Fake) {
         ),
         format!("{version}\n"),
     );
-    fake.held = Some(version);
+    fake.pods = vec![
+        DoorPod::holding("door-7d9f-a", &version),
+        DoorPod::holding("door-7d9f-b", &version),
+    ];
     (record, fake)
 }
 
@@ -844,6 +918,110 @@ async fn another_image_beside_the_door_still_fails_its_versions_check() {
     );
 }
 
+/// Tenir's own image belongs in the keeper's Deployment and the door's, and
+/// nowhere else: in any other component's workload it is an image no pack
+/// pins, as it was before the door.
+#[tokio::test]
+async fn tenir_s_own_image_in_another_component_fails_its_versions_check() {
+    let packs = Index::builtin().unwrap();
+    let (record, mut fake) = with_a_door(&packs);
+    let tenir = tenir_packs::render::door::tenir_image(&record.platforms[&lab()], &packs);
+    fake.images
+        .get_mut(&("ate-system".to_owned(), "ate-controller".to_owned()))
+        .unwrap()
+        .push(tenir.clone());
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row
+        .iter()
+        .find(|r| r.name.ends_with("/versions") && r.result != CheckResult::Passed)
+        .unwrap_or_else(|| panic!("no versions check fails: {row:#?}"));
+    assert!(
+        found
+            .evidence
+            .contains(&format!("ate-system/ate-controller runs {tenir}")),
+        "{}: {}",
+        found.name,
+        found.evidence
+    );
+    for name in ["door/versions", "tenir/versions"] {
+        let found = row.iter().find(|r| r.name == name).unwrap();
+        assert_eq!(
+            found.result,
+            CheckResult::Passed,
+            "{name}: {}",
+            found.evidence
+        );
+    }
+}
+
+/// Any image in the door's pod but Envoy's, which the door pack pins, and
+/// Tenir's own fails `door/versions`, whatever it is.
+#[tokio::test]
+async fn any_other_image_in_the_door_s_pod_fails_its_versions_check() {
+    let packs = Index::builtin().unwrap();
+    let (record, mut fake) = with_a_door(&packs);
+    let other = "registry.example.com/acme/sidecar:1".to_owned();
+    fake.images
+        .get_mut(&("tenir-door".to_owned(), "door".to_owned()))
+        .unwrap()
+        .push(other.clone());
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/versions").unwrap();
+    assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
+    assert!(
+        found
+            .evidence
+            .contains(&format!("tenir-door/door runs {other}")),
+        "{}",
+        found.evidence
+    );
+}
+
+/// A look through the Service reaches one pod: the check asks each pod
+/// behind it, so one pod that kept older files, or has none, fails it
+/// whichever pod a look through the Service would have reached.
+#[tokio::test]
+async fn one_door_pod_that_kept_older_files_fails_the_routes_check() {
+    let packs = Index::builtin().unwrap();
+    let (record, mut fake) = with_a_door(&packs);
+    fake.pods[1].routes = "0".repeat(64);
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/routes").unwrap();
+    assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
+    assert!(
+        found.evidence.contains("1 of the 2 pods")
+            && found
+                .evidence
+                .contains("door-7d9f-b (10.0.0.2:8090/routes/")
+            && found.evidence.contains("answered 404")
+            && !found.evidence.contains("door-7d9f-a ("),
+        "{}",
+        found.evidence
+    );
+    // The same step's checks, looked at again, never pass on the other pod.
+    let (record, mut fake) = with_a_door(&packs);
+    fake.pods[0].routes = "0".repeat(64);
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/routes").unwrap();
+    assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
+    assert!(
+        found.evidence.contains("door-7d9f-a ("),
+        "{}",
+        found.evidence
+    );
+    // No pod behind the Service holds anything.
+    let (record, mut fake) = with_a_door(&packs);
+    fake.pods.clear();
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/routes").unwrap();
+    assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
+    assert!(
+        found.evidence.contains("no pod is behind"),
+        "{}",
+        found.evidence
+    );
+}
+
 #[tokio::test]
 async fn the_door_holds_the_routes_of_its_configmap_and_fetches_both_issuers_keys() {
     let packs = Index::builtin().unwrap();
@@ -861,14 +1039,28 @@ async fn the_door_holds_the_routes_of_its_configmap_and_fetches_both_issuers_key
             found.evidence
         );
     }
-    // Envoy kept older routes: the status listener answers 404 for these.
+    let found = row.iter().find(|r| r.name == "door/routes").unwrap();
+    assert!(
+        found.evidence.contains("each of the 2 pods")
+            && found.evidence.contains("door-7d9f-a, door-7d9f-b")
+            && found
+                .evidence
+                .contains("applied the listeners and clusters"),
+        "{}",
+        found.evidence
+    );
+    // Both pods kept older files: each answers 404 for these.
     let (record, mut fake) = with_a_door(&packs);
-    fake.held = Some("0".repeat(64));
+    for pod in &mut fake.pods {
+        pod.routes = "0".repeat(64);
+    }
     let row = checks(fake).platform(&record, &lab(), &packs).await;
     let found = row.iter().find(|r| r.name == "door/routes").unwrap();
     assert_eq!(found.result, CheckResult::Failed);
     assert!(
-        found.evidence.contains("answered 404") && found.evidence.contains("door-config"),
+        found.evidence.contains("2 of the 2 pods")
+            && found.evidence.contains("answered 404")
+            && found.evidence.contains("door-config"),
         "{}",
         found.evidence
     );
@@ -878,4 +1070,85 @@ async fn the_door_holds_the_routes_of_its_configmap_and_fetches_both_issuers_key
     let row = checks(fake).platform(&record, &lab(), &packs).await;
     let found = row.iter().find(|r| r.name == "door/routes").unwrap();
     assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
+}
+
+/// Envoy applies listeners and clusters one at a time, and keeps the rest of
+/// a file when it refuses one: a pod that holds the routes of the version
+/// but refused one listener, or one cluster, of its files still fails the
+/// check, which says which pod and which file is behind.
+#[tokio::test]
+async fn a_door_pod_that_refused_one_listener_or_one_cluster_fails_the_routes_check() {
+    let packs = Index::builtin().unwrap();
+    let before = "1".repeat(64);
+    for (file, readout) in [
+        ("listeners", "listener_manager.lds.version_text"),
+        ("clusters", "cluster_manager.cds.version_text"),
+    ] {
+        let (record, mut fake) = with_a_door(&packs);
+        let version = fake.pods[1].routes.clone();
+        if file == "listeners" {
+            fake.pods[1].listeners = before.clone();
+        } else {
+            fake.pods[1].clusters = before.clone();
+        }
+        let row = checks(fake).platform(&record, &lab(), &packs).await;
+        let found = row.iter().find(|r| r.name == "door/routes").unwrap();
+        assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
+        assert!(
+            found.evidence.contains("1 of the 2 pods")
+                && found.evidence.contains("door-7d9f-b (10.0.0.2:8090/loaded)")
+                && found.evidence.contains(&format!(
+                    "the last {file} file its Envoy applied whole is {before}, not {version} ({readout})"
+                ))
+                && !found.evidence.contains("door-7d9f-a ("),
+            "{file}: {}",
+            found.evidence
+        );
+    }
+    // A pod whose Envoy applied no file whole since it started.
+    let (record, mut fake) = with_a_door(&packs);
+    fake.pods[0].listeners = String::new();
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/routes").unwrap();
+    assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
+    assert!(
+        found.evidence.contains(
+            "door-7d9f-a (10.0.0.1:8090/loaded): its Envoy applied no listeners file whole"
+        ),
+        "{}",
+        found.evidence
+    );
+}
+
+/// A platform of tasks alone, with the keeper in the record: no door, and
+/// the keeper's own Deployment runs Tenir's own image, which no pack pins.
+/// `tenir/versions` passes on it.
+#[tokio::test]
+async fn tasks_alone_and_the_keeper_on_tenir_s_own_image_pass_the_versions_check() {
+    let packs = Index::builtin().unwrap();
+    let record = built_with(&packs, "lab", &["tenir"]);
+    let platform = &record.platforms[&lab()];
+    assert!(platform.component("door").is_none(), "no agent, no door");
+    assert!(
+        platform.component("tenir").is_some(),
+        "the keeper is in the record"
+    );
+    let tenir = tenir_packs::render::door::tenir_image(platform, &packs);
+    assert_eq!(
+        tenir, "ghcr.io/tenir-dev/tenir:0.3.0",
+        "the keeper's own image"
+    );
+    let mut fake = Fake::healthy(&packs);
+    fake.images
+        .insert(("tenir-system".into(), "tenir-keeper".into()), vec![tenir]);
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    assert!(
+        row.iter().all(|r| !r.name.starts_with("door/")),
+        "no door check: {row:#?}"
+    );
+    let found = row
+        .iter()
+        .find(|r| r.name == "tenir/versions")
+        .unwrap_or_else(|| panic!("no tenir/versions in {row:#?}"));
+    assert_eq!(found.result, CheckResult::Passed, "{}", found.evidence);
 }

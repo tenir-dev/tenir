@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tenir_packs::model::{PlatformCheck, PlatformCheckKind, Step, WorkloadKind};
+use tenir_packs::render::door;
 use tenir_packs::{Index, Pack, render};
 use tenir_record::changelog::{CheckRecord, CheckResult};
 use tenir_record::layout::RecordPath;
@@ -75,6 +76,16 @@ pub struct LiveObject {
     pub labels: BTreeMap<String, String>,
 }
 
+/// A pod behind a Service's port, as its endpoint names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PodAddress {
+    /// The pod's name, or its address when the endpoint names no pod.
+    pub pod: String,
+    pub address: String,
+    /// The pod's own port behind the Service's.
+    pub port: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolState {
     pub name: String,
@@ -124,6 +135,29 @@ pub trait Probe {
         port: u16,
         path: &str,
     ) -> impl Future<Output = Result<Result<u16, String>, String>> + Send;
+    /// Every pod behind a Service's port, from the endpoint slices that the
+    /// cluster's own endpoint slice controller made for it, but the ones
+    /// that are terminating; none when the Service is not there.
+    fn endpoints(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> impl Future<Output = Result<Vec<PodAddress>, String>> + Send {
+        let _ = (namespace, service, port);
+        async { Err("this probe reads no endpoints".to_owned()) }
+    }
+    /// The HTTP status and the body of a GET to one pod, with `host` as the
+    /// request's host, or why no answer came.
+    fn http_at(
+        &self,
+        host: &str,
+        pod: &PodAddress,
+        path: &str,
+    ) -> impl Future<Output = Result<Result<(u16, String), String>, String>> + Send {
+        let _ = (host, pod, path);
+        async { Err("this probe reaches no pod".to_owned()) }
+    }
     /// A key of a ConfigMap as the cluster has it, or nothing when the
     /// ConfigMap or the key is not there.
     fn config_value(
@@ -390,32 +424,24 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 service,
                 port,
                 path,
+                loaded,
                 config_map,
                 key,
             } => (
                 match self.probe.config_value(namespace, config_map, key).await {
                     Ok(Some(version)) if !version.trim().is_empty() => {
-                        let version = version.trim();
-                        let at = format!("{path}{version}");
-                        let url = format!("http://{service}.{namespace}.svc:{port}{at}");
-                        match self.probe.http(namespace, service, *port, &at).await {
-                            Ok(Ok(200)) => record(
-                                name,
-                                Passed,
-                                format!("{url} answered 200: it holds {config_map}'s {key}"),
-                            ),
-                            Ok(Ok(code)) => record(
-                                name,
-                                Failed,
-                                format!(
-                                    "{url} answered {code}: it does not hold {config_map}'s {key}, {version}"
-                                ),
-                            ),
-                            Ok(Err(why)) => {
-                                record(name, Failed, format!("{url} did not answer: {why}"))
-                            }
-                            Err(e) => record(name, Unknown, e),
-                        }
+                        self.held(
+                            name,
+                            namespace,
+                            service,
+                            *port,
+                            path,
+                            loaded,
+                            config_map,
+                            key,
+                            version.trim(),
+                        )
+                        .await
                     }
                     Ok(_) => record(
                         name,
@@ -509,6 +535,127 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         }
     }
 
+    /// Whether every pod behind a Service's port holds `version`: each
+    /// answers 200 on `<path><version>`, and its answer on `loaded` names
+    /// `version` for both of Envoy's readouts of the files it applied whole,
+    /// its listeners and its clusters. A look through the Service reaches
+    /// one pod, so each pod is asked at its own address; one pod that does
+    /// not hold the version fails the check, and the evidence says which pod
+    /// and which file of it is behind.
+    #[allow(clippy::too_many_arguments)]
+    async fn held(
+        &self,
+        name: String,
+        namespace: &str,
+        service: &str,
+        port: u16,
+        path: &str,
+        loaded: &str,
+        config_map: &str,
+        key: &str,
+        version: &str,
+    ) -> CheckRecord {
+        use CheckResult::{Failed, Passed, Unknown};
+        let at = format!("{path}{version}");
+        let behind = format!("Service {namespace}/{service}'s port {port}");
+        let pods = match self.probe.endpoints(namespace, service, port).await {
+            Ok(pods) => pods,
+            Err(e) => return record(name, Unknown, e),
+        };
+        if pods.is_empty() {
+            return record(
+                name,
+                Failed,
+                format!("no pod is behind {behind}, so none holds {config_map}'s {key}, {version}"),
+            );
+        }
+        let host = format!("{service}.{namespace}.svc");
+        let (mut holding, mut not, mut unknown) = (Vec::new(), Vec::new(), None);
+        for pod in &pods {
+            let at_pod = |path: &str| format!("{} ({}:{}{path})", pod.pod, pod.address, pod.port);
+            match self.probe.http_at(&host, pod, &at).await {
+                Ok(Ok((200, _))) => {}
+                Ok(Ok((code, _))) => {
+                    not.push(format!("{} answered {code}", at_pod(&at)));
+                    continue;
+                }
+                Ok(Err(why)) => {
+                    not.push(format!("{} did not answer: {why}", at_pod(&at)));
+                    continue;
+                }
+                Err(e) => {
+                    unknown = Some(e);
+                    continue;
+                }
+            }
+            let body = match self.probe.http_at(&host, pod, loaded).await {
+                Ok(Ok((200, body))) => body,
+                Ok(Ok((code, _))) => {
+                    not.push(format!("{} answered {code}", at_pod(loaded)));
+                    continue;
+                }
+                Ok(Err(why)) => {
+                    not.push(format!("{} did not answer: {why}", at_pod(loaded)));
+                    continue;
+                }
+                Err(e) => {
+                    unknown = Some(e);
+                    continue;
+                }
+            };
+            let files: Vec<String> = [
+                (door::LISTENERS_READOUT, "listeners"),
+                (door::CLUSTERS_READOUT, "clusters"),
+            ]
+            .into_iter()
+            .filter_map(|(readout, file)| match readout_value(&body, readout) {
+                Some(applied) if applied == version => None,
+                Some("") => Some(format!(
+                    "its Envoy applied no {file} file whole ({readout} is empty)"
+                )),
+                Some(applied) => Some(format!(
+                    "the last {file} file its Envoy applied whole is {applied}, not {version} ({readout})"
+                )),
+                None => Some(format!("its answer names no {readout}")),
+            })
+            .collect();
+            if files.is_empty() {
+                holding.push(pod.pod.clone());
+            } else {
+                not.push(format!("{}: {}", at_pod(loaded), files.join("; ")));
+            }
+        }
+        if !not.is_empty() {
+            record(
+                name,
+                Failed,
+                format!(
+                    "{} of the {} pods behind {behind} {} {config_map}'s {key}, {version}: {}",
+                    not.len(),
+                    pods.len(),
+                    if not.len() == 1 {
+                        "does not hold"
+                    } else {
+                        "do not hold"
+                    },
+                    not.join("; ")
+                ),
+            )
+        } else if let Some(e) = unknown {
+            record(name, Unknown, e)
+        } else {
+            record(
+                name,
+                Passed,
+                format!(
+                    "each of the {} pods behind {behind} answered 200 on {at}, and its Envoy applied the listeners and clusters of {version} whole ({loaded}): {} hold {config_map}'s {key}",
+                    pods.len(),
+                    holding.join(", ")
+                ),
+            )
+        }
+    }
+
     /// The platform row, for the cluster's platform as the record has it.
     /// A component under change is proved by its steps instead, and a Job or
     /// a roll of the worker pools proves only the step that ran it, so none
@@ -529,9 +676,10 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             .flat_map(|pack| pack.images.values())
             .filter_map(|image| digest(image.as_str()))
             .collect();
-        // Tenir's own image, which no pack pins: the keeper's Deployment and
-        // the door's key relay run it, as the platform's `tenir` component
-        // names it, and a Tenir release moves it.
+        // Tenir's own image, which no pack pins (the `tenir` pack has no
+        // `images`): a Tenir release moves it, as the platform's `tenir`
+        // component names it. It belongs in two places alone, and is taken
+        // as pinned there and nowhere else ([`runs_tenir`]).
         let tenir = tenir_packs::render::door::tenir_image(platform, packs);
         let mut out = Vec::new();
         let mut canary = None;
@@ -575,14 +723,18 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 found.name = format!("{}/{}", component.name, check.id);
                 out.push(found);
                 if let PlatformCheckKind::Ready {
-                    namespace, name, ..
+                    kind,
+                    namespace,
+                    name,
                 } = &check.check
                 {
+                    let own = runs_tenir(pack, *kind, name);
                     foreign.extend(
                         images
                             .into_iter()
                             .filter(|image| {
-                                *image != tenir && digest(image).is_none_or(|d| !pinned.contains(d))
+                                !(own && *image == tenir)
+                                    && digest(image).is_none_or(|d| !pinned.contains(d))
                             })
                             .map(|image| format!("{namespace}/{name} runs {image}")),
                     );
@@ -692,6 +844,29 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             record(name, CheckResult::Failed, evidence)
         }
     }
+}
+
+/// The value of one of Envoy's readouts in an answer of its statistics in
+/// text, a line `<readout>: "<value>"`; nothing when no line names it.
+fn readout_value<'a>(body: &'a str, readout: &str) -> Option<&'a str> {
+    body.lines().find_map(|line| {
+        let value = line.trim().strip_prefix(readout)?.strip_prefix(": ")?;
+        Some(value.trim_matches('"'))
+    })
+}
+
+/// Whether a workload that a pack's `ready` check names is one of the two
+/// places Tenir's own image belongs: a Deployment of the `tenir` component
+/// (the keeper), and the door's Deployment, whose key relay runs it (design
+/// 19.4). Tenir's image in any other component's workload is an image no
+/// pack pins, as any other image in the door's pod is.
+fn runs_tenir(pack: &Pack, kind: WorkloadKind, name: &str) -> bool {
+    kind == WorkloadKind::Deployment
+        && match pack.name.as_str() {
+            "tenir" => true,
+            "door" => name == tenir_packs::render::door::DEPLOYMENT,
+            _ => false,
+        }
 }
 
 fn versions(component: &Component, pack: &Pack, foreign: &[String]) -> CheckRecord {
