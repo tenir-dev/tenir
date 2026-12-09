@@ -3,21 +3,26 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Agent Substrate's pinned Envoy, the image of packs/door/pack.yaml, on the
-# door's files as Tenir renders them for the packs fixture with two agents,
-# in a container without a cluster. It shows which resources Envoy accepts
-# or rejects, and what a few requests get back.
+# door's files as Tenir renders them for the packs fixture with two agents
+# (teams claims and growth), in a container without a cluster, with
+# stand-ins for what the door talks to:
 #
-# The files come from the snapshot of the packs test `the_door_with_two_agents`,
-# which that test keeps equal to what the renderer writes. They are laid out
-# as the pod mounts the ConfigMap (a `..data` link), with self-signed
-# certificates in place of the signers' and a stand-in for the key relay.
-# Nothing here reaches a session driver, Agent Substrate's router or its
-# issuer: their names do not resolve, so a request that gets past the token
-# meets a driver that does not answer.
+# - a session driver for each team (.github/door/standin, `driver`): Envoy's
+#   external authorisation and access log service on one port, over TLS,
+#   answering each check as the request's header `x-test-answer` says;
+# - Agent Substrate's router (`router`), which echoes what reached it;
+# - Agent Substrate's issuer of actor tokens (`issuer`), and the key relay
+#   (a static file server on the pod's loopback address).
 #
-# Writes everything it saw to $OUT (default: $RUNNER_TEMP/door-envoy), and
-# exits non-zero when Envoy rejects a file or a request gets an answer other
-# than the one written below.
+# Each stand-in has the name the door's files call it by (the container's
+# /etc/hosts), its own loopback address, and a certificate of a CA made here,
+# which stands for the `servicedns` signer's trust bundle. The tokens are
+# minted here with keys made here.
+#
+# Each request below states the answer it must get, and what must or must not
+# reach the router and the drivers. Writes everything it saw to $OUT
+# (default: $RUNNER_TEMP/door-envoy), and exits non-zero when Envoy rejects a
+# file or anything is other than stated.
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -37,6 +42,12 @@ fail() {
   echo "FAILED: $*"
   failed=1
 }
+pids=()
+cleanup() {
+  for pid in "${pids[@]}"; do kill "${pid}" 2>/dev/null; done
+  docker rm -f door-envoy >/dev/null 2>&1
+}
+trap cleanup EXIT
 
 # The door's ConfigMap, from the snapshot, one file per key.
 awk '$0 == "=== platform/lab/system/door/config.yaml" { on = 1; next } /^=== / { on = 0 } on' \
@@ -53,21 +64,44 @@ done
 ln -s ..v1 "${cm}/..data"
 for name in "${names[@]}"; do ln -s "..data/${name}" "${cm}/${name}"; done
 cp -r "${cm}/..v1" "${out}/files"
+version=$(tr -d '[:space:]' <"${cm}/routes-version")
+echo "the routes' version: ${version}"
 
-# The pod's certificates, self-signed.
+# A CA for the `servicedns` and pod identity signers, and the certificates
+# it signs: the door's serving and client certificates, each driver's, the
+# router's and the issuer's.
+pki="${work}/pki"
+mkdir -p "${pki}"
+openssl ecparam -name prime256v1 -genkey -noout -out "${pki}/ca.key"
+openssl req -x509 -new -sha256 -key "${pki}/ca.key" -days 1 -out "${pki}/ca.pem" -subj /CN=door-test-ca \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
+leaf() {
+  local name="$1" san="$2"
+  openssl ecparam -name prime256v1 -genkey -noout -out "${pki}/${name}.key"
+  openssl req -new -sha256 -key "${pki}/${name}.key" -out "${pki}/${name}.csr" -subj "/CN=${name}" 2>/dev/null
+  printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth,clientAuth\n' "${san}" >"${pki}/${name}.ext"
+  openssl x509 -req -sha256 -in "${pki}/${name}.csr" -CA "${pki}/ca.pem" -CAkey "${pki}/ca.key" -CAcreateserial \
+    -days 1 -extfile "${pki}/${name}.ext" -out "${pki}/${name}.pem" 2>/dev/null
+}
+leaf serving DNS:agents.tenir-door.svc
+leaf client URI:spiffe://cluster.local/ns/tenir-door/sa/door
+leaf driver-claims DNS:session-driver.tenir-runs-claims.svc
+leaf driver-growth DNS:session-driver.tenir-runs-growth.svc
+leaf router DNS:atenet-router.ate-system.svc
+leaf issuer DNS:idp.ate-system.svc
 for part in serving client; do
   mkdir -p "${work}/${part}"
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "${work}/${part}/key.pem" -out "${work}/${part}/cert.pem" -subj /CN=door-test -days 1 \
-    -addext "subjectAltName=DNS:agents.tenir-door.svc" 2>/dev/null
-  cat "${work}/${part}/key.pem" "${work}/${part}/cert.pem" >"${work}/${part}/credential-bundle.pem"
+  cat "${pki}/${part}.key" "${pki}/${part}.pem" >"${work}/${part}/credential-bundle.pem"
 done
-mkdir -p "${work}/servicedns-ca"
-cp "${work}/serving/cert.pem" "${work}/servicedns-ca/trust-bundle.pem"
+mkdir -p "${work}/servicedns-ca" "${work}/admin"
+cp "${pki}/ca.pem" "${work}/servicedns-ca/trust-bundle.pem"
 chmod -R a+rX "${work}"
+chmod 0777 "${work}/admin"
 
 mounts=(-v "${cm}:/etc/door:ro" -v "${work}/serving:/run/door/serving:ro" -v "${work}/client:/run/door/client:ro"
-  -v "${work}/servicedns-ca:/run/door/servicedns-ca:ro")
+  -v "${work}/servicedns-ca:/run/door/servicedns-ca:ro" -v "${work}/admin:/run/door/admin")
+hosts=(--add-host session-driver.tenir-runs-claims.svc:127.0.0.2 --add-host session-driver.tenir-runs-growth.svc:127.0.0.3
+  --add-host atenet-router.ate-system.svc:127.0.0.4 --add-host idp.ate-system.svc:127.0.0.5)
 
 echo "== envoy --version"
 docker run --rm --entrypoint /usr/local/bin/envoy "${image}" --version
@@ -78,16 +112,14 @@ if ! docker run --rm "${mounts[@]}" --entrypoint /usr/local/bin/envoy "${image}"
   fail "envoy --mode validate refused the bootstrap"
 fi
 
-# A stand-in for the key relay: the API server's keys, on the pod's loopback
-# address, as `tenir key-relay` serves them. The key is made here, and so are
-# the tokens below.
+# The keys and tokens: the API server's (the key relay serves its keys) and
+# Agent Substrate's issuer's (the stand-in issuer serves its keys).
 issuer=$(yq '.resources[] | select(.name == "door") | .filter_chains[0].filters[0].typed_config.http_filters[] |
   select(.name == "envoy.filters.http.jwt_authn") | .typed_config.providers.kubernetes.issuer' "${cm}/lds.yaml")
 echo "the API server's issuer: ${issuer}"
-openssl genrsa -out "${work}/pod-key.pem" 2048 2>/dev/null
-openssl genrsa -out "${work}/other-key.pem" 2048 2>/dev/null
-mkdir -p "${work}/relay/k8s"
-python3 - "${work}/pod-key.pem" >"${work}/relay/k8s/jwks" <<'PY'
+for key in pod other actor; do openssl genrsa -out "${work}/${key}-key.pem" 2048 2>/dev/null; done
+jwks() {
+  python3 - "$1" <<'PY'
 import base64, json, subprocess, sys
 modulus = subprocess.run(["openssl", "rsa", "-in", sys.argv[1], "-noout", "-modulus"],
                          capture_output=True, text=True, check=True).stdout.strip().split("=", 1)[1]
@@ -95,43 +127,72 @@ b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 print(json.dumps({"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "door-test",
                             "n": b64(bytes.fromhex(modulus)), "e": "AQAB"}]}))
 PY
-python3 -m http.server 9002 --bind 127.0.0.1 --directory "${work}/relay" >"${out}/relay.log" 2>&1 &
-relay=$!
-trap 'kill "${relay}" 2>/dev/null' EXIT
-# A token signed with `key`, for `audience`, from the API server's issuer.
+}
+mkdir -p "${work}/relay/k8s"
+jwks "${work}/pod-key.pem" >"${work}/relay/k8s/jwks"
+jwks "${work}/actor-key.pem" >"${work}/actor-jwks.json"
+# A token signed with `key`, for `audience`, from `iss`, naming `sub`.
 token() {
-  python3 - "$1" "$2" "${issuer}" <<'PY'
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
 import base64, json, subprocess, sys, time
-key, audience, issuer = sys.argv[1:4]
+key, audience, issuer, subject = sys.argv[1:5]
 b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 now = int(time.time())
 head = b64(json.dumps({"alg": "RS256", "typ": "JWT", "kid": "door-test"}).encode())
-body = b64(json.dumps({"iss": issuer, "aud": [audience], "sub": "system:serviceaccount:helpdesk:portal",
+body = b64(json.dumps({"iss": issuer, "aud": [audience], "sub": subject,
                        "iat": now, "nbf": now, "exp": now + 600}).encode())
 signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key], input=f"{head}.{body}".encode(),
                            capture_output=True, check=True).stdout
 print(f"{head}.{body}.{b64(signature)}")
 PY
 }
-pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc)
-other_audience=$(token "${work}/pod-key.pem" api.ate-system.svc)
-other_key=$(token "${work}/other-key.pem" https://agents.tenir-door.svc)
+pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:helpdesk:portal)
+other_audience=$(token "${work}/pod-key.pem" api.ate-system.svc "${issuer}" system:serviceaccount:helpdesk:portal)
+other_key=$(token "${work}/other-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:helpdesk:portal)
+actor=$(token "${work}/actor-key.pem" https://agents.tenir-door.svc https://idp.ate-system.svc \
+  actor/growth/release-notes--1a2b3c)
+
+echo "== the stand-ins"
+(cd "${root}/.github/door/standin" && go build -o "${work}/standin" .) || { echo "the stand-ins do not build"; exit 1; }
+# The router and the issuer listen on 443, as their Services do.
+sudo sysctl -q net.ipv4.ip_unprivileged_port_start=0
+python3 -m http.server 9002 --bind 127.0.0.1 --directory "${work}/relay" >"${out}/relay.log" 2>&1 &
+pids+=($!)
+for team in claims growth; do
+  address=127.0.0.2
+  [[ "${team}" == growth ]] && address=127.0.0.3
+  mkdir -p "${out}/driver-${team}"
+  "${work}/standin" driver --listen "${address}:9001" --team "${team}" --cert "${pki}/driver-${team}.pem" \
+    --key "${pki}/driver-${team}.key" --ca "${pki}/ca.pem" --out "${out}/driver-${team}" \
+    >"${out}/driver-${team}/standin.log" 2>&1 &
+  pids+=($!)
+done
+mkdir -p "${out}/router"
+"${work}/standin" router --listen 127.0.0.4:443 --cert "${pki}/router.pem" --key "${pki}/router.key" \
+  --ca "${pki}/ca.pem" --out "${out}/router" >"${out}/router/standin.log" 2>&1 &
+pids+=($!)
+"${work}/standin" issuer --listen 127.0.0.5:443 --cert "${pki}/issuer.pem" --key "${pki}/issuer.key" \
+  --jwks "${work}/actor-jwks.json" >"${out}/issuer.log" 2>&1 &
+pids+=($!)
+touch "${out}/driver-claims/access.jsonl" "${out}/driver-growth/access.jsonl" "${out}/router/router.jsonl"
 
 echo "== run"
-docker run -d --name door-envoy --network host "${mounts[@]}" --entrypoint /usr/local/bin/envoy "${image}" \
+docker run -d --name door-envoy --network host --user 65532 "${hosts[@]}" "${mounts[@]}" \
+  --entrypoint /usr/local/bin/envoy "${image}" \
   -c /etc/door/bootstrap.yaml --log-level info --component-log-level config:debug,jwt:debug,ext_authz:debug,rbac:debug \
   >/dev/null
-admin() { curl -s "http://127.0.0.1:9901$1"; }
+admin() { sudo curl -s --unix-socket "${work}/admin/admin.sock" "http://localhost$1"; }
 for _ in $(seq 1 30); do
   [[ "$(admin /ready)" == "LIVE" ]] && break
   sleep 1
 done
 echo "server: $(admin /ready)"
+[[ "$(admin /ready)" == "LIVE" ]] || fail "Envoy is not live"
 
 echo "== what Envoy loaded"
 admin /stats | grep -E '^(listener_manager\.lds|cluster_manager\.cds|http\.[a-z_]+\.rds\.[a-z_]+)\.update_(success|rejected|failure)' |
   tee "${out}/updates.txt"
-for source in listener_manager.lds cluster_manager.cds http.door.rds.door_routes; do
+for source in listener_manager.lds cluster_manager.cds http.door.rds.door_routes http.status.rds.door_routes; do
   success=$(awk -F': ' -v k="${source}.update_success" '$1 == k { print $2 }' "${out}/updates.txt")
   rejected=$(awk -F': ' -v k="${source}.update_rejected" '$1 == k { print $2 }' "${out}/updates.txt")
   [[ "${success:-0}" -ge 1 ]] || fail "${source}: no update accepted"
@@ -139,56 +200,200 @@ for source in listener_manager.lds cluster_manager.cds http.door.rds.door_routes
 done
 echo "== listeners"
 admin /listeners | tee "${out}/listeners.txt"
-grep -q '^door::' "${out}/listeners.txt" || fail "no listener door"
-grep -q '^ready::' "${out}/listeners.txt" || fail "no listener ready"
+for listener in door ready status; do
+  grep -q "^${listener}::" "${out}/listeners.txt" || fail "no listener ${listener}"
+done
 admin /config_dump >"${out}/config_dump.json"
+# Wait for the drivers' clusters: their names resolve to the stand-ins.
+for _ in $(seq 1 20); do
+  healthy=$(admin /clusters | grep -cE '^driver_(claims|growth)::127\.0\.0\.[23]:9001::health_flags::healthy')
+  [[ "${healthy}" -eq 2 ]] && break
+  sleep 1
+done
+admin /clusters | grep -E '::(health_flags|cx_active)::' >"${out}/clusters.txt"
 
-# One request, and the status it must get.
+door=https://127.0.0.1:8443
+lines() { wc -l <"$1" | tr -d ' '; }
+routed() { lines "${out}/router/router.jsonl"; }
+logged() { lines "${out}/driver-$1/access.jsonl"; }
+
+# One request, the status it must get, and its body in ${work}/body.
 expect() {
   local want="$1" what="$2"
   shift 2
   local got
   got=$(curl -sk -o "${work}/body" -w '%{http_code}' "$@")
-  echo "${what}: ${got} $(head -c 200 "${work}/body" | tr '\n' ' ')"
+  echo "${what}: ${got} $(head -c 300 "${work}/body" | tr '\n' ' ')"
   [[ "${got}" == "${want}" ]] || fail "${what}: wanted ${want}, got ${got}"
 }
+# What the router echoed, by a jq expression, from ${work}/body.
+echoed() { jq -c "$1" "${work}/body" 2>/dev/null; }
+# A request that must reach no router: the router saw nothing more.
+nothing_routed() {
+  local before="$1" what="$2"
+  [[ "$(routed)" -eq "${before}" ]] || fail "${what}: the request reached the router"
+}
+# The request the router echoed has exactly this target, the route's mark,
+# the door's own name as its host, and nothing of the caller's.
+clean() {
+  local what="$1" target="$2" mark="$3"
+  [[ "$(echoed '.headers["ate-target-actor"]')" == "[\"${target}\"]" ]] ||
+    fail "${what}: the router got ate-target-actor $(echoed '.headers["ate-target-actor"]'), not ${target}"
+  [[ "$(echoed '.headers["tenir-door-route"]')" == "[\"${mark}\"]" ]] ||
+    fail "${what}: the router got the mark $(echoed '.headers["tenir-door-route"]'), not ${mark}"
+  [[ "$(echoed '.headers.host')" == '["agents.tenir-door.svc"]' ]] ||
+    fail "${what}: the router got host $(echoed '.headers.host')"
+  local steering
+  steering=$(echoed '[.headers | keys[] | select(startswith("x-envoy-")
+    or (startswith("ate-") and . != "ate-target-actor")
+    or (startswith("tenir-door-") and . != "tenir-door-route"))]')
+  [[ "${steering}" == "[]" ]] || fail "${what}: the router got ${steering}"
+}
+auth=(-H "Authorization: Bearer ${pod}")
 
-echo "== requests"
-expect 401 "an agent's path without a token" https://127.0.0.1:8443/growth/release-helper/whoami
-expect 401 "a path with no route, without a token (the token comes first)" https://127.0.0.1:8443/nowhere/
+echo "== tokens"
+expect 401 "an agent's path without a token" "${door}/growth/release-helper/whoami"
+expect 401 "a path with no route, without a token (the token comes first)" "${door}/nowhere/"
 expect 401 "a token that the API server's keys did not sign" -H "Authorization: Bearer ${other_key}" \
-  https://127.0.0.1:8443/growth/release-helper/whoami
+  "${door}/growth/release-helper/whoami"
 expect 403 "a token for another audience" -H "Authorization: Bearer ${other_audience}" \
-  https://127.0.0.1:8443/growth/release-helper/whoami
-# A pod's token passes with the keys the relay serves, and the request then
-# waits for a driver that does not answer: refused, never passed on.
-expect 503 "a pod's token, the keys from the relay, no driver" -H "Authorization: Bearer ${pod}" \
-  https://127.0.0.1:8443/growth/release-helper/whoami
-expect 503 "the candidate route, no driver" -H "Authorization: Bearer ${pod}" \
-  https://127.0.0.1:8443/growth/release-helper/_candidate/v1a2b3c4d/whoami
-expect 503 "a driver's own call, no driver" -H "Authorization: Bearer ${pod}" -X DELETE \
-  https://127.0.0.1:8443/growth/release-helper/_tenir/session
-expect 404 "a path with no route" -H "Authorization: Bearer ${pod}" https://127.0.0.1:8443/nowhere/
-expect 404 "a candidate path that names no version" -H "Authorization: Bearer ${pod}" \
-  https://127.0.0.1:8443/growth/release-helper/_candidate/V1/whoami
-expect 400 "an escaped slash" -H "Authorization: Bearer ${pod}" \
-  https://127.0.0.1:8443/growth/release-helper/a%2F_tenir/session
-# A caller's own target, mark and x-envoy-* headers are dropped before the
-# token is looked at; the answer stays the driver's.
-expect 503 "a caller's own target and mark" -H "Authorization: Bearer ${pod}" \
-  -H "ate-target-actor: growth/decoy" -H "tenir-door-route: claims/triage-helper" \
-  -H "x-envoy-upstream-rq-timeout-ms: 1" -H "x-envoy-original-path: /claims/triage-helper/" \
-  https://127.0.0.1:8443/growth/release-helper/whoami
-echo "== readiness"
-expect 200 "the API server's keys, from the relay" http://127.0.0.1:8081/ready/pod-keys
-expect 503 "Agent Substrate's keys, whose issuer is not here" http://127.0.0.1:8081/ready/actor-keys
-expect 404 "anything else on the readiness listener" http://127.0.0.1:8081/growth/release-helper/whoami
+  "${door}/growth/release-helper/whoami"
+expect 200 "an actor's token, Agent Substrate's issuer" -H "Authorization: Bearer ${actor}" \
+  "${door}/growth/release-helper/whoami"
+expect 404 "a path with no route" "${auth[@]}" "${door}/nowhere/"
 grep -q 'GET /k8s/jwks' "${out}/relay.log" || fail "Envoy never asked the relay for the API server's keys"
+grep -q '"pod_claims"' "${out}/driver-growth/checks.jsonl" ||
+  fail "the driver did not get the pod's claims under pod_claims"
+grep -q '"actor_claims"' "${out}/driver-growth/checks.jsonl" ||
+  fail "the driver did not get the actor's claims under actor_claims"
+
+echo "== the team check: the driver's answer is held to the route's team"
+expect 200 "growth's route, growth's driver names one of growth's actors" "${auth[@]}" -H "x-test-answer: own" \
+  "${door}/growth/release-helper/whoami"
+clean "growth's own actor" growth/release-helper--s1 growth/release-helper
+[[ "$(echoed .path)" == '"/whoami"' ]] || fail "the door did not strip the prefix: $(echoed .path)"
+expect 200 "claims' route, claims' driver names one of claims' actors" "${auth[@]}" -H "x-test-answer: own" \
+  "${door}/claims/triage-helper/whoami"
+clean "claims' own actor" claims/triage-helper--s1 claims/triage-helper
+for answer in other prefix two none; do
+  before=$(routed)
+  expect 403 "growth's route, growth's driver answers '${answer}'" "${auth[@]}" -H "x-test-answer: ${answer}" \
+    "${door}/growth/release-helper/whoami"
+  grep -q 'RBAC: access denied' "${work}/body" || fail "${answer}: not refused by the team check"
+  nothing_routed "${before}" "${answer}"
+done
+before=$(routed)
+expect 403 "the driver refuses" "${auth[@]}" -H "x-test-answer: deny" "${door}/growth/release-helper/whoami"
+grep -q 'denied by the driver' "${work}/body" || fail "deny: not the driver's refusal"
+nothing_routed "${before}" "deny"
+
+echo "== a caller cannot steer the door"
+steer=(-H "ate-target-actor: claims/triage-helper--x" -H "ate-other: 1" -H "tenir-door-route: claims/triage-helper"
+  -H "tenir-door-status: on" -H "x-envoy-original-path: /claims/triage-helper/whoami"
+  -H "x-envoy-upstream-rq-timeout-ms: 1" -H "x-envoy-internal: true" -H "x-request-id: chosen-by-the-caller"
+  -H "Host: atenet-router.ate-system.svc")
+expect 200 "a caller's own target, mark, ate-*, x-envoy-*, request id and host" "${auth[@]}" "${steer[@]}" \
+  -H "x-test-answer: own" "${door}/growth/release-helper/whoami"
+clean "the caller's headers" growth/release-helper--s1 growth/release-helper
+[[ "$(echoed '.headers["x-request-id"]')" != '["chosen-by-the-caller"]' ]] ||
+  fail "the caller's request id reached the router"
+[[ "$(echoed '.headers["x-request-id"] | length')" == 1 ]] || fail "the door made no request id"
+last_check=$(tail -n 1 "${out}/driver-growth/checks.jsonl")
+jq -e '.headers["tenir-door-route"] == "growth/release-helper" and (.headers["ate-target-actor"] == null)
+  and (.headers["ate-other"] == null) and (.headers["x-envoy-original-path"] == null)' <<<"${last_check}" >/dev/null ||
+  fail "the driver saw the caller's headers: ${last_check}"
+before=$(routed)
+expect 403 "a caller's own target, with a driver that sets none" "${auth[@]}" \
+  -H "ate-target-actor: growth/release-helper--s1" -H "x-test-answer: none" "${door}/growth/release-helper/whoami"
+nothing_routed "${before}" "the caller's own target"
+expect 400 "a header name with an underscore" "${auth[@]}" -H "x_test: 1" "${door}/growth/release-helper/whoami"
+
+echo "== a driver's answer may set ate-target-actor and nothing else"
+for answer in extra:x-envoy-original-path extra:tenir-door-route extra:x-other extra::authority extra:host \
+  remove:x-test-answer remove:authorization; do
+  before=$(routed)
+  expect 500 "the driver answers '${answer}'" "${auth[@]}" -H "x-test-answer: ${answer}" \
+    "${door}/growth/release-helper/whoami"
+  nothing_routed "${before}" "${answer}"
+done
+
+echo "== the candidate route"
+expect 200 "a session on a version" "${auth[@]}" -H "x-test-answer: own" \
+  "${door}/growth/release-helper/_candidate/v1a2b3c4d/whoami"
+clean "the candidate route" growth/release-helper--s1 growth/release-helper/_candidate
+[[ "$(echoed .path)" == '"/whoami"' ]] || fail "the candidate route did not strip its prefix: $(echoed .path)"
+expect 404 "a candidate path that names no version" "${auth[@]}" \
+  "${door}/growth/release-helper/_candidate/V1/whoami"
+
+echo "== paths under _tenir never reach the agent, whatever the driver answers"
+for spelled in "_tenir/session" "_tenir" "%5Ftenir/session" "%5ftenir/session" "_%74enir/session" \
+  "_%74%65%6e%69%72/session" "_TENIR/session" "x/%2e%2e/_tenir/session" "x/%2E%2E/_tenir/session" \
+  "x/../_tenir/session" "/_tenir/session" "_candidate/v1/_tenir/suspend" "_candidate/v1/%5Ftenir/suspend" \
+  "_candidate/v1//_tenir/suspend" "_candidate/v1/x/%2e%2e/_TENIR/suspend"; do
+  before=$(routed)
+  expect 502 "growth/release-helper/${spelled}, the driver allows it" "${auth[@]}" -H "x-test-answer: own" \
+    --path-as-is -X POST "${door}/growth/release-helper/${spelled}"
+  nothing_routed "${before}" "${spelled}"
+done
+expect 200 "_tenirx is the agent's" "${auth[@]}" -H "x-test-answer: own" "${door}/growth/release-helper/_tenirx"
+[[ "$(echoed .path)" == '"/_tenirx"' ]] || fail "_tenirx: $(echoed .path)"
+expect 400 "an escaped slash" "${auth[@]}" --path-as-is "${door}/growth/release-helper/a%2F_tenir/session"
+
+echo "== the access log goes to the route's team, by the route"
+sleep 3
+claims=$(logged claims)
+growth=$(logged growth)
+expect 400 "refused before a route: an escaped slash, with claims' mark and target" "${auth[@]}" \
+  -H "tenir-door-route: claims/triage-helper" -H "ate-target-actor: claims/triage-helper--s1" \
+  --path-as-is "${door}/claims/triage-helper/a%2Fb"
+expect 400 "refused before a route: an underscore, with growth's mark" "${auth[@]}" \
+  -H "tenir-door-route: growth/release-helper" -H "x_y: 1" "${door}/growth/release-helper/whoami"
+sleep 3
+[[ "$(logged claims)" -eq "${claims}" ]] || fail "claims' driver got the log of a request that had no route"
+[[ "$(logged growth)" -eq "${growth}" ]] || fail "growth's driver got the log of a request that had no route"
+expect 200 "growth's route" "${auth[@]}" -H "x-test-answer: own" "${door}/growth/release-helper/logged"
+expect 403 "growth's route, growth's driver names claims' actor" "${auth[@]}" -H "x-test-answer: other" \
+  -H "tenir-door-route: claims/triage-helper" "${door}/growth/release-helper/logged-other"
+sleep 3
+[[ "$(logged claims)" -eq "${claims}" ]] || fail "claims' driver got the log of a request on growth's route"
+[[ "$(logged growth)" -eq $((growth + 2)) ]] ||
+  fail "growth's driver got $(($(logged growth) - growth)) line(s) for its two requests, not 2"
+tail -n 2 "${out}/driver-growth/access.jsonl"
+expect 200 "claims' route" "${auth[@]}" -H "x-test-answer: own" "${door}/claims/triage-helper/logged"
+sleep 3
+[[ "$(logged claims)" -eq $((claims + 1)) ]] || fail "claims' driver did not get its route's log"
+[[ "$(logged growth)" -eq $((growth + 2)) ]] || fail "growth's driver got claims' log"
+
+echo "== the status listener, for the keeper"
+expect 200 "the routes Envoy holds" "http://127.0.0.1:8090/routes/${version}"
+[[ "$(tr -d '[:space:]' <"${work}/body")" == "${version}" ]] || fail "the status listener answered another version"
+expect 404 "another version" "http://127.0.0.1:8090/routes/0000000000000000"
+expect 200 "the API server's keys, through the relay" http://127.0.0.1:8090/keys/pod
+expect 200 "Agent Substrate's keys, from its issuer" http://127.0.0.1:8090/keys/actor
+before=$(routed)
+expect 404 "an agent, through the status listener" -H "x-test-answer: own" \
+  http://127.0.0.1:8090/growth/release-helper/whoami
+nothing_routed "${before}" "an agent through the status listener"
+expect 404 "the status routes, through the door's own listener" "${auth[@]}" -H "tenir-door-status: on" \
+  "${door}/routes/${version}"
+
+echo "== readiness and the admin interface"
+expect 200 "ready: Envoy serves" http://127.0.0.1:8081/ready
+expect 404 "anything else on the readiness listener" http://127.0.0.1:8081/growth/release-helper/whoami
+code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9901/ready)
+[[ "${code}" == "000" ]] || fail "Envoy's admin answers on the loopback port 9901: ${code}"
+echo "no admin on 127.0.0.1:9901 (${code}); admin socket: $(admin /ready)"
+
+echo "== what came in"
+for file in "${out}"/driver-*/access.jsonl "${out}"/driver-*/checks.jsonl "${out}/router/router.jsonl"; do
+  echo "${file#"${out}"/}: $(lines "${file}") line(s)"
+done
+admin /stats | grep -E '^http\.door\.(ext_authz|rbac)|^http\.door\.downstream_rq_[0-9]xx|ext_authz\.(ok|denied|error|invalid)' |
+  tee "${out}/stats.txt"
 
 echo "== envoy's log"
 docker logs door-envoy >"${out}/envoy-container.log" 2>&1
 grep -iE 'error|warn|reject|deprecat' "${out}/envoy-container.log" | head -n 60
-docker rm -f door-envoy >/dev/null
 
 if [[ "${failed}" -ne 0 ]]; then
   echo "the door's files or answers are not what Tenir expects"
