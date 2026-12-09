@@ -1,0 +1,95 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Refused: the durable directories are /data, /cache: not in the order of
+# their paths. The name matches the content, so only the order is wrong.
+# expect: templates[0].template.containers[0].volumeMounts | order of their paths
+# expect: templates[0].template.containers[0].volumeMounts | keeps
+
+agent: "release-helper"
+settings:
+  per: "session"
+  callers:
+    - "support/nightly-triage"
+    - "pod:support/helpdesk"
+  resumeWithin: "5s"
+  answerWithin: "2m"
+  suspendAfter: "10m"
+  sessions:
+    max: 200
+    expireAfter: "7d"
+  atOnce: 20
+  saveEvery: "1h"
+  versions:
+    - name: "v7c1d09aa"
+      image: "registry.example/agents/release-helper@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+      ready: "/healthz"
+      cpu: "1"
+      memory: "2Gi"
+      files:
+        - "/data"
+        - "/cache"
+  newSessions: "v7c1d09aa"
+templates:
+  - version: "v7c1d09aa"
+    name: "release-helper-409680c0"
+    template:
+      metadata:
+        atespace: "growth"
+        name: "release-helper-409680c0"
+      containers:
+        - name: "agent"
+          image: "registry.example/agents/release-helper@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          env:
+            - name: "PORT"
+              value: "80"
+            - name: "SSL_CERT_FILE"
+              value: "/run/ate/trust/bundle.pem"
+          wakeupProbe:
+            httpGet:
+              path: "/healthz"
+              port: 80
+            timeoutSeconds: 30
+          volumeMounts:
+            - name: "keep-0"
+              mountPath: "/data"
+            - name: "keep-1"
+              mountPath: "/cache"
+            - name: "trust"
+              mountPath: "/run/ate/trust"
+      volumes:
+        - name: "keep-0"
+          durableDir: {}
+        - name: "keep-1"
+          durableDir: {}
+        - name: "trust"
+          systemInfo:
+            dataSources:
+              - trustBundle:
+                  names:
+                    - "egress-mitm.ate.dev"
+                    - "system-roots.ate.dev"
+                  path: "bundle.pem"
+      snapshotConfig:
+        preferredFidelity: "SNAPSHOT_FIDELITY_VOLUMES"
+        goldenSnapshotConfig:
+          mode: "GOLDEN_SNAPSHOT_MODE_DISABLED"
+      resources:
+        limits:
+          cpuMillicores: 1000
+          memoryBytes: 2147483648
+egress:
+  - https:
+      hostnames:
+        - "api.openai.com"
+      effects:
+        replaceHeaders:
+          - header: "Authorization"
+            prefix: "Bearer "
+            credentialUri: "ate-secret://k8s.io/default/tenir-runs-growth/growth-openai/key"
+  - tlsPassthrough:
+      hostnames:
+        - "api.github.com"
+      ports:
+        numbers:
+          - 443

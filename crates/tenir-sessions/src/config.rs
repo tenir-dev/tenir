@@ -40,6 +40,7 @@ use k8s_openapi::api::core::v1::ConfigMap;
 use kube::api::ListParams;
 use serde::{Deserialize, Serialize};
 use tenir_cluster::Reader;
+pub use tenir_record::agent::EgressRule;
 use tenir_record::agent::SessionSettings;
 use tenir_record::parse::{Errors, FieldError, Validate};
 use tenir_record::{Name, from_yaml};
@@ -53,10 +54,6 @@ pub const AGENT_LABEL: &str = "tenir.dev/agent";
 
 /// The key of the ConfigMap's document.
 pub const DATA_KEY: &str = "agent.yaml";
-
-/// The shortest and longest an actor token's life may be: Substrate mints
-/// it for 5 to 60 minutes.
-const JWT_SECONDS: std::ops::RangeInclusive<i64> = 300..=3600;
 
 /// An agent as its ConfigMap holds it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,124 +69,54 @@ pub struct AgentConfig {
 impl AgentConfig {
     /// Substrate's rules for a session's egress policy.
     pub fn egress_rules(&self) -> Vec<ate::EgressRule> {
-        self.egress.iter().map(EgressRule::to_proto).collect()
+        self.egress.iter().map(to_proto).collect()
     }
 }
 
-/// One egress rule: a protocol, and the hosts it lets through.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub enum EgressRule {
-    /// Plain HTTP, which the gateway can put a credential into.
-    Http(HostRule),
-    /// HTTPS, which the gateway intercepts to put a credential or an actor
-    /// token into.
-    Https(HostRule),
-    /// TLS that the gateway passes through untouched, with no effects.
-    TlsPassthrough(HostRule),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct HostRule {
-    pub hostnames: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ports: Option<Ports>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effects: Option<Effects>,
-}
-
-/// All ports, or the listed ones.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Ports {
-    #[serde(default)]
-    pub all: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub numbers: Vec<u16>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Effects {
-    #[serde(default)]
-    pub replace_headers: Vec<ReplaceHeader>,
-}
-
-/// A header that the gateway fills in: with a credential from a Secret, or
-/// with a token about the actor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct ReplaceHeader {
-    pub header: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub prefix: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_uri: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor_jwt: Option<ActorJwt>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct ActorJwt {
-    pub audiences: Vec<String>,
-    pub expiration_seconds: i64,
-}
-
-impl EgressRule {
-    fn rule(&self) -> (&'static str, &HostRule) {
-        match self {
-            EgressRule::Http(r) => ("http", r),
-            EgressRule::Https(r) => ("https", r),
-            EgressRule::TlsPassthrough(r) => ("tlsPassthrough", r),
-        }
-    }
-
-    pub fn to_proto(&self) -> ate::EgressRule {
-        let (_, r) = self.rule();
-        let ports = r.ports.as_ref().map(|p| ate::Ports {
-            all: p.all.then_some(ate::AllPorts {}),
-            numbers: p.numbers.iter().map(|n| i32::from(*n)).collect(),
-        });
-        let effects = r.effects.as_ref().map(|e| ate::HttpRuleEffects {
-            replace_headers: e
-                .replace_headers
-                .iter()
-                .map(|h| ate::CredentialHeader {
-                    header: h.header.clone(),
-                    prefix: h.prefix.clone(),
-                    credential_uri: h.credential_uri.clone().unwrap_or_default(),
-                    actor_jwt: h.actor_jwt.as_ref().map(|j| ate::ActorJwtSource {
-                        audiences: j.audiences.clone(),
-                        expiration_seconds: j.expiration_seconds,
-                    }),
-                })
-                .collect(),
-        });
-        let hostnames = r.hostnames.clone();
-        match self {
-            EgressRule::Http(_) => ate::EgressRule {
-                http: Some(ate::HttpRule {
-                    hostnames,
-                    ports,
-                    effects,
+/// Substrate's own form of one egress rule.
+fn to_proto(rule: &EgressRule) -> ate::EgressRule {
+    let (_, r) = rule.kind_and_hosts();
+    let ports = r.ports.as_ref().map(|p| ate::Ports {
+        all: p.all.as_ref().map(|_| ate::AllPorts {}),
+        numbers: p.numbers.iter().map(|n| i32::from(*n)).collect(),
+    });
+    let effects = r.effects.as_ref().map(|e| ate::HttpRuleEffects {
+        replace_headers: e
+            .replace_headers
+            .iter()
+            .map(|h| ate::CredentialHeader {
+                header: h.header.clone(),
+                prefix: h.prefix.clone(),
+                credential_uri: h.credential_uri.clone().unwrap_or_default(),
+                actor_jwt: h.actor_jwt.as_ref().map(|j| ate::ActorJwtSource {
+                    audiences: j.audiences.clone(),
+                    expiration_seconds: j.expiration_seconds,
                 }),
-                ..ate::EgressRule::default()
-            },
-            EgressRule::Https(_) => ate::EgressRule {
-                https: Some(ate::HttpsRule {
-                    hostnames,
-                    ports,
-                    effects,
-                }),
-                ..ate::EgressRule::default()
-            },
-            EgressRule::TlsPassthrough(_) => ate::EgressRule {
-                tls_passthrough: Some(ate::TlsPassthroughRule { hostnames, ports }),
-                ..ate::EgressRule::default()
-            },
-        }
+            })
+            .collect(),
+    });
+    let hostnames = r.hostnames.clone();
+    match rule {
+        EgressRule::Http(_) => ate::EgressRule {
+            http: Some(ate::HttpRule {
+                hostnames,
+                ports,
+                effects,
+            }),
+            ..ate::EgressRule::default()
+        },
+        EgressRule::Https(_) => ate::EgressRule {
+            https: Some(ate::HttpsRule {
+                hostnames,
+                ports,
+                effects,
+            }),
+            ..ate::EgressRule::default()
+        },
+        EgressRule::TlsPassthrough(_) => ate::EgressRule {
+            tls_passthrough: Some(ate::TlsPassthroughRule { hostnames, ports }),
+            ..ate::EgressRule::default()
+        },
     }
 }
 
@@ -208,44 +135,7 @@ impl Validate for AgentConfig {
             );
         }
         for (i, rule) in self.egress.iter().enumerate() {
-            let (kind, r) = rule.rule();
-            let at = |field: &str| format!("egress[{i}].{kind}.{field}");
-            if r.hostnames.is_empty() || r.hostnames.iter().any(|h| h.is_empty()) {
-                errors.push(at("hostnames"), "name at least one host, and no empty one");
-            }
-            if let Some(p) = &r.ports
-                && p.all == !p.numbers.is_empty()
-            {
-                errors.push(at("ports"), "give either all: true or a list of numbers");
-            }
-            let headers = r.effects.as_ref().map_or(&[][..], |e| &e.replace_headers);
-            if matches!(rule, EgressRule::TlsPassthrough(_)) && r.effects.is_some() {
-                errors.push(at("effects"), "TLS passed through has no effects");
-            }
-            for (j, h) in headers.iter().enumerate() {
-                let field = format!("egress[{i}].{kind}.effects.replaceHeaders[{j}]");
-                if h.header.is_empty() {
-                    errors.push(format!("{field}.header"), "name the header");
-                }
-                match (&h.credential_uri, &h.actor_jwt) {
-                    (Some(_), None) | (None, Some(_)) => {}
-                    _ => errors.push(
-                        field.clone(),
-                        "give either credentialUri or actorJwt, not both and not neither",
-                    ),
-                }
-                if let Some(j) = &h.actor_jwt {
-                    if j.audiences.is_empty() {
-                        errors.push(format!("{field}.actorJwt.audiences"), "name an audience");
-                    }
-                    if !JWT_SECONDS.contains(&j.expiration_seconds) {
-                        errors.push(
-                            format!("{field}.actorJwt.expirationSeconds"),
-                            "a token lasts 300 to 3600 seconds",
-                        );
-                    }
-                }
-            }
+            rule.check(i, &mut errors);
         }
         errors.into_vec()
     }
@@ -425,7 +315,7 @@ egress:
           - { header: Authorization, prefix: "Bearer ", actorJwt: { audiences: ["https://agents.tenir-door.svc"], expirationSeconds: 900 } }
   - http: { hostnames: [plain.example], ports: { numbers: [8080] } }
   - tlsPassthrough: { hostnames: [api.github.com], ports: { numbers: [443] } }
-  - tlsPassthrough: { hostnames: ["*.example.org"], ports: { all: true } }
+  - tlsPassthrough: { hostnames: ["*.example.org"], ports: { all: {} } }
 "#,
         )
         .unwrap();
@@ -500,7 +390,7 @@ egress:
             "egress[0].https.hostnames",
         );
         bad(
-            "egress:\n  - https: { hostnames: [a.test], ports: { all: true, numbers: [1] } }\n",
+            "egress:\n  - https: { hostnames: [a.test], ports: { all: {}, numbers: [1] } }\n",
             "ports",
         );
         bad(
