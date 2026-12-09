@@ -442,7 +442,21 @@ where
                     .iter()
                     .map(|r| r.strip_prefix("upstream/").unwrap_or(r).to_owned())
                     .collect();
-                let checks: Vec<String> = step.checks.iter().map(ToString::to_string).collect();
+                // The checks this platform asks: a pack's check that waits for
+                // an agent (`when`) is not one of a platform without.
+                let filled =
+                    tenir_packs::render::checks(cluster, component, pack).unwrap_or_default();
+                let checks: Vec<String> = step
+                    .checks
+                    .iter()
+                    .filter(|id| {
+                        filled
+                            .iter()
+                            .find(|c| &c.id == *id)
+                            .is_none_or(|c| c.asked())
+                    })
+                    .map(ToString::to_string)
+                    .collect();
                 out.push_str(&format!(
                     "- **{} {}, {}:** a {} step, undone by {}. It applies {} ({objects} objects).{}",
                     component.name,

@@ -22,16 +22,19 @@ use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
 use tenir_githost::local::LocalHost;
 use tenir_githost::repo::Identity;
 use tenir_githost::{ChangeStatus, Files, Gate, GitHost, NewChange};
+use tenir_keeper::checks::platform::{
+    ArgsRolled, JobState, LiveObject, PlatformChecks, PoolState, Probe, RollState, Workload,
+};
 use tenir_keeper::execute::Checker;
 use tenir_keeper::plan::{Inputs, plan};
 use tenir_keeper::runs::{RunSummary, RunsError};
 use tenir_keeper::{GitDir, Keeper, Status, now};
-use tenir_packs::model::Step;
+use tenir_packs::model::{Step, WorkloadKind};
 use tenir_packs::render::{ArgoCd, render};
 use tenir_packs::{Index, Pack};
 use tenir_record::changelog::{CheckRecord, CheckResult, Outcome};
 use tenir_record::charter::WorkloadType;
-use tenir_record::platform::{Component, Platform};
+use tenir_record::platform::{Component, Parameter, Platform};
 use tenir_record::values::WorkloadRef;
 use tenir_record::{Name, Snapshot};
 
@@ -192,7 +195,7 @@ reach:
   hosts: [api.github.com]
 "#;
 
-type Keeps = Keeper<LocalHost, GitDir, Applies, Checks>;
+type Keeps<C = Checks> = Keeper<LocalHost, GitDir, Applies, C>;
 
 fn tree() -> Files {
     fn walk(root: &Path, dir: &Path, out: &mut Files) {
@@ -321,13 +324,13 @@ fn keeper_running(dir: &TempDir, files: &Files, runs: Running) -> Keeps {
 
 /// A keeper on a local host whose gate passes every change, with `runs`
 /// (none: it cannot list runs), `checks` and `applies` as its stand-ins.
-fn keeper_with(
+fn keeper_with<C>(
     dir: &TempDir,
     files: &Files,
     runs: Option<Running>,
-    checks: Checks,
+    checks: C,
     applies: Applies,
-) -> Keeps {
+) -> Keeps<C> {
     let host = LocalHost::create(
         dir.path(),
         files,
@@ -364,19 +367,19 @@ fn tasks(kind: WorkloadType) -> bool {
     kind == WorkloadType::Task
 }
 
-async fn head(keeper: &Keeps) -> Snapshot {
+async fn head(keeper: &Keeps<impl Checker + Sync>) -> Snapshot {
     let head = keeper.host.head().await.unwrap();
     let (record, errors) = Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
     assert!(errors.is_empty(), "{errors:#?}");
     record
 }
 
-async fn open(keeper: &Keeps) -> Vec<ChangeStatus> {
+async fn open(keeper: &Keeps<impl Checker + Sync>) -> Vec<ChangeStatus> {
     keeper.host.all_open_changes().await.unwrap()
 }
 
 /// The open pull request titled `title`.
-async fn titled(keeper: &Keeps, title: &str) -> ChangeStatus {
+async fn titled(keeper: &Keeps<impl Checker + Sync>, title: &str) -> ChangeStatus {
     let open = open(keeper).await;
     open.iter()
         .find(|c| c.title == title)
@@ -407,7 +410,7 @@ fn shown(keeper: &Keeps, branch: &str, path: &str) -> String {
 
 /// Ticks until the keeper opens a pull request, and gives its title. Its
 /// own pull requests merge, since the gate passes them.
-async fn next_opened(keeper: &Keeps) -> String {
+async fn next_opened(keeper: &Keeps<impl Checker + Sync>) -> String {
     for _ in 0..12 {
         match keeper.tick().await {
             Status::Opened { title, .. } => return title,
@@ -419,7 +422,7 @@ async fn next_opened(keeper: &Keeps) -> String {
 }
 
 /// A person's commit on main: what `files` change, merged at once.
-async fn person_commits(keeper: &Keeps, files: Files) {
+async fn person_commits(keeper: &Keeps<impl Checker + Sync>, files: Files) {
     let change = keeper
         .host
         .open_change_as(
@@ -479,7 +482,7 @@ fn holds(status: &Status) -> String {
 
 /// The pool's settings change, from its pause to its end, with no run in
 /// flight and the workers rolled: the titles it opens, in order.
-async fn through_the_pool(keeper: &Keeps) {
+async fn through_the_pool(keeper: &Keeps<impl Checker + Sync>) {
     for title in [
         "Change tenir-workers's settings: the pause step",
         "Change tenir-workers's settings: the pool step",
@@ -491,7 +494,7 @@ async fn through_the_pool(keeper: &Keeps) {
 
 /// Ticks until ops' decision about the step `step` is open, and answers it
 /// with `option` on main, as ops do.
-async fn answer(keeper: &Keeps, step: &str, option: &str) {
+async fn answer(keeper: &Keeps<impl Checker + Sync>, step: &str, option: &str) {
     let record = head(keeper).await;
     let (id, _) = record
         .decisions
@@ -761,6 +764,20 @@ async fn the_last_agent_s_changes_go_router_then_door_then_pool() {
         "{}",
         body(&dir, &pool)
     );
+    // What stays of the hook is said: the field on the Deployment, for how
+    // long a worker's end takes, and that the Role is gone with the Job.
+    for words in [
+        "with the Role goes the right to patch the workers' Deployment",
+        "The hook that the Job applied stays on atecontroller's Deployment, on purpose",
+        "It holds SIGTERM back 30 seconds.",
+        "each worker takes that long longer to end",
+    ] {
+        assert!(
+            body(&dir, &pool).contains(words),
+            "{words:?} in {}",
+            body(&dir, &pool)
+        );
+    }
 }
 
 /// Agents alone, then the first task: the pool grows for the runs without
@@ -1923,4 +1940,453 @@ async fn a_closed_decline_of_a_pool_change_says_the_schedules_stay_paused() {
         "{said}"
     );
     assert!(head(&keeper).await.platforms[&lab()].paused());
+}
+
+/// Ticks while nothing opens, and gives what the tick said each time.
+async fn waits(keeper: &Keeps<impl Checker + Sync>, ticks: usize) -> Vec<Status> {
+    let mut said = Vec::new();
+    for _ in 0..ticks {
+        let status = keeper.tick().await;
+        assert!(!matches!(&status, Status::Opened { .. }), "{status:?}");
+        said.push(status);
+    }
+    said
+}
+
+/// The door's identity on the router's list.
+const DOOR: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
+
+/// Agent Substrate's router as the cluster runs it: the list in its
+/// Deployment's template, the list each of its pods runs, and its roll.
+#[derive(Clone, Default)]
+struct Router {
+    template: String,
+    pods: Vec<(String, String)>,
+    rolling: Option<String>,
+}
+
+/// A cluster as the keeper's real platform checks see it, through their
+/// probe: every workload ready, every Job complete, the worker pool rolled
+/// with its hook, and Agent Substrate's router as a test sets it. Whether
+/// the router was asked at all is kept.
+#[derive(Clone, Default)]
+struct Cluster {
+    router: Arc<Mutex<Router>>,
+    asked: Arc<AtomicBool>,
+}
+
+impl Cluster {
+    /// The router's template and both its pods list `list`, its roll done.
+    fn router_runs(&self, list: &str) {
+        *self.router.lock().unwrap() = Router {
+            template: list.to_owned(),
+            pods: vec![
+                ("atenet-router-5c8d-a".into(), list.to_owned()),
+                ("atenet-router-5c8d-b".into(), list.to_owned()),
+            ],
+            rolling: None,
+        };
+    }
+
+    fn set_router(&self, change: impl FnOnce(&mut Router)) {
+        change(&mut self.router.lock().unwrap());
+    }
+}
+
+/// The router's container's arguments, with `list` as its allowed identities.
+fn router_args(list: &str) -> Vec<String> {
+    vec![
+        "router".into(),
+        format!("--ingress-allowed-spiffe-ids={list}"),
+    ]
+}
+
+impl Probe for Cluster {
+    async fn workload(
+        &self,
+        _: WorkloadKind,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<Workload>, String> {
+        Ok(Some(Workload {
+            wanted: 1,
+            ready: 1,
+            images: Vec::new(),
+            pre_stop_sleeps: BTreeMap::from([("worker".into(), 30)]),
+        }))
+    }
+    async fn missing_crds(&self, _: &[String]) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    async fn trust_bundles(&self, _: &str) -> Result<usize, String> {
+        Ok(1)
+    }
+    async fn http(&self, _: &str, _: &str, _: u16, _: &str) -> Result<Result<u16, String>, String> {
+        Ok(Ok(200))
+    }
+    async fn deployment_args(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        container: &str,
+    ) -> Result<Option<ArgsRolled>, String> {
+        assert_eq!(
+            (namespace, deployment, container),
+            ("ate-system", "atenet-router", "atenet-router")
+        );
+        self.asked.store(true, Ordering::SeqCst);
+        let router = self.router.lock().unwrap().clone();
+        Ok(Some(ArgsRolled {
+            template: Some(router_args(&router.template)),
+            pods: router
+                .pods
+                .iter()
+                .map(|(pod, list)| (pod.clone(), Some(router_args(list))))
+                .collect(),
+            rolling: router.rolling,
+            stalled: None,
+        }))
+    }
+    async fn job(&self, _: &str, _: &str) -> Result<Option<JobState>, String> {
+        Ok(Some(JobState::Complete))
+    }
+    async fn canary(&self) -> Result<Result<String, String>, String> {
+        Ok(Ok("the canary started".into()))
+    }
+    async fn objects(&self, _: &str) -> Result<Vec<LiveObject>, String> {
+        Ok(Vec::new())
+    }
+    async fn pools(&self, _: &str) -> Result<Vec<PoolState>, String> {
+        Ok(Vec::new())
+    }
+    async fn rolls(&self, _: &str) -> Result<Vec<(String, RollState)>, String> {
+        Ok(vec![(
+            "tenir-workers/tenir-workers".into(),
+            RollState::Done { workers: 2 },
+        )])
+    }
+}
+
+type Real = Keeps<PlatformChecks<Cluster>>;
+
+/// A keeper whose checker is the keeper's own platform checks, on `cluster`,
+/// each check looked at once.
+fn keeper_real(dir: &TempDir, files: &Files, cluster: &Cluster) -> Real {
+    let mut checks = PlatformChecks::new(cluster.clone());
+    checks.attempts = 1;
+    checks.pause = std::time::Duration::ZERO;
+    keeper_with(
+        dir,
+        files,
+        Some(Running::default()),
+        checks,
+        Applies::default(),
+    )
+}
+
+/// A parameter of Agent Substrate in the record: empty when it is not set.
+fn substrate_text(record: &Snapshot, name: &str) -> String {
+    match record.platforms[&lab()]
+        .component("agent-substrate")
+        .unwrap()
+        .parameters
+        .get(name)
+    {
+        Some(Parameter::Text(t)) => t.clone(),
+        None => String::new(),
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+/// What the ticks said while they waited, when they said why.
+fn applying(said: &[Status]) -> Vec<String> {
+    said.iter()
+        .filter_map(|s| match s {
+            Status::Applying { why, .. } => Some(why.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The last agent retires, the router's pods still list the door, and the
+/// keeper's real checks with the pack's real condition judge it. Agent
+/// Substrate's settings change merges: the record's router list no longer
+/// has the door, and the condition of `router-identities`
+/// (`globalViewers`) is empty, so no sweep asks it. The door's removal
+/// asks it all the same, and does not open while a router pod lists the
+/// door; it opens once none does and the roll is done.
+async fn last_agent_retires(cluster: &Cluster) -> (TempDir, Real, String) {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper_real(&dir, &record(tasks, false, built_for_all), cluster);
+    let with_door = substrate_text(&head(&keeper).await, "routerIdentities");
+    assert!(with_door.contains(DOOR), "{with_door}");
+    cluster.router_runs(&with_door);
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change agent-substrate's settings on lab"
+    );
+    (dir, keeper, with_door)
+}
+
+#[tokio::test]
+async fn the_door_s_removal_waits_until_no_router_pod_lists_it() {
+    let cluster = Cluster::default();
+    let (_dir, keeper, _) = last_agent_retires(&cluster).await;
+    let said = waits(&keeper, 6).await;
+    let record = head(&keeper).await;
+    let without = substrate_text(&record, "routerIdentities");
+    assert!(!without.contains(DOOR), "the settings merged: {without}");
+    assert_eq!(
+        substrate_text(&record, "globalViewers"),
+        "",
+        "the check's condition is empty now"
+    );
+    let why = applying(&said);
+    assert!(
+        !why.is_empty(),
+        "the status says what it waits for: {said:?}"
+    );
+    for why in &why {
+        assert!(
+            why.contains(
+                "the door's removal waits until agent-substrate's router no longer lists the door, for 60m from "
+            ) && why.contains(&format!("has {DOOR} more than rendered"))
+                && why.contains("pod atenet-router-5c8d-a's"),
+            "{why}"
+        );
+    }
+    assert!(record.platforms[&lab()].component("door").is_some());
+    assert!(
+        !open(&keeper)
+            .await
+            .iter()
+            .any(|c| c.title.starts_with("Remove door")),
+        "{:#?}",
+        open(&keeper).await
+    );
+    // The installer's Job takes the door off, and the roll is done.
+    cluster.router_runs(&without);
+    let removal = next_opened(&keeper).await;
+    assert!(removal.starts_with("Remove door"), "{removal}");
+}
+
+/// The same, with the router's Deployment already changed and an old pod
+/// still serving the door: the removal does not open until that pod is
+/// gone and the roll is done.
+#[tokio::test]
+async fn the_door_s_removal_waits_while_an_old_router_pod_still_lists_it() {
+    let cluster = Cluster::default();
+    let (_dir, keeper, with_door) = last_agent_retires(&cluster).await;
+    waits(&keeper, 2).await;
+    let without = substrate_text(&head(&keeper).await, "routerIdentities");
+    cluster.set_router(|r| {
+        r.template = without.clone();
+        r.pods = vec![
+            ("atenet-router-7f2a-a".into(), without.clone()),
+            ("atenet-router-5c8d-b".into(), with_door.clone()),
+        ];
+        r.rolling = Some("1 old pods are left".into());
+    });
+    let why = applying(&waits(&keeper, 4).await);
+    assert!(!why.is_empty());
+    for why in &why {
+        assert!(
+            why.contains("its roll is not done: 1 old pods are left")
+                && why.contains(&format!(
+                    "pod atenet-router-5c8d-b's --ingress-allowed-spiffe-ids has {DOOR} more than rendered"
+                ))
+                && !why.contains("atenet-router-7f2a-a"),
+            "{why}"
+        );
+    }
+    // Every pod listed is new, but the roll is not done: still no.
+    cluster.set_router(|r| {
+        r.pods = vec![
+            ("atenet-router-7f2a-a".into(), without.clone()),
+            ("atenet-router-7f2a-b".into(), without.clone()),
+        ];
+        r.rolling = Some("1 of 2 new pods are available".into());
+    });
+    let why = applying(&waits(&keeper, 2).await);
+    assert!(
+        why.iter()
+            .all(|w| w.contains("1 of 2 new pods are available")),
+        "{why:?}"
+    );
+    cluster.set_router(|r| r.rolling = None);
+    assert!(next_opened(&keeper).await.starts_with("Remove door"));
+}
+
+/// The first agent: the door's install waits until the router's template
+/// and every pod list the door, and opens then.
+#[tokio::test]
+async fn the_door_s_install_waits_until_every_router_pod_lists_it() {
+    let dir = TempDir::new().unwrap();
+    let cluster = Cluster::default();
+    let keeper = keeper_real(&dir, &record(all, false, built_for_tasks), &cluster);
+    let without = substrate_text(&head(&keeper).await, "routerIdentities");
+    assert!(!without.contains(DOOR));
+    cluster.router_runs(&without);
+    through_the_pool(&keeper).await;
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change agent-substrate's settings on lab"
+    );
+    let said = waits(&keeper, 6).await;
+    let with_door = substrate_text(&head(&keeper).await, "routerIdentities");
+    assert!(with_door.contains(DOOR));
+    let why = applying(&said);
+    assert!(
+        !why.is_empty()
+            && why.iter().all(|w| w.contains(
+                "the door's install waits until agent-substrate's router lists the door"
+            ) && w.contains(&format!(
+                "the template's --ingress-allowed-spiffe-ids lacks {DOOR}"
+            ))),
+        "{said:?}"
+    );
+    assert!(
+        head(&keeper).await.platforms[&lab()]
+            .component("door")
+            .is_none()
+    );
+    // The template lists it, one pod does not yet.
+    cluster.set_router(|r| {
+        r.template = with_door.clone();
+        r.pods = vec![
+            ("atenet-router-7f2a-a".into(), with_door.clone()),
+            ("atenet-router-5c8d-b".into(), without.clone()),
+        ];
+        r.rolling = Some("1 old pods are left".into());
+    });
+    let why = applying(&waits(&keeper, 3).await);
+    assert!(
+        !why.is_empty()
+            && why.iter().all(|w| w.contains(&format!(
+                "pod atenet-router-5c8d-b's --ingress-allowed-spiffe-ids lacks {DOOR}"
+            ))),
+        "{why:?}"
+    );
+    cluster.router_runs(&with_door);
+    assert!(next_opened(&keeper).await.starts_with("Install door "));
+}
+
+/// The wait has an end. Past it, the door's removal fails as a step that
+/// fails its checks does: a pull request records the change, its first step
+/// failed with the router's check as evidence, naming the pods that still
+/// list the door, and a decision asks ops. While it is open, the door's
+/// removal does not open; ops' `retry` waits for the router again.
+#[tokio::test]
+async fn the_door_s_change_fails_and_asks_ops_once_the_router_wait_passes_its_time() {
+    let cluster = Cluster::default();
+    let dir = TempDir::new().unwrap();
+    let mut keeper = keeper_real(&dir, &record(tasks, false, built_for_all), &cluster);
+    keeper.router_within = std::time::Duration::ZERO;
+    let with_door = substrate_text(&head(&keeper).await, "routerIdentities");
+    cluster.router_runs(&with_door);
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change agent-substrate's settings on lab"
+    );
+    let failed = next_opened(&keeper).await;
+    assert!(
+        failed.starts_with("Remove door") && failed.ends_with(": the router does not follow"),
+        "{failed}"
+    );
+    let change = titled(&keeper, &failed).await;
+    let said = body(&dir, &change);
+    assert!(
+        said.contains("The door's removal waited 0m")
+            && said.contains(&format!(
+                "pod atenet-router-5c8d-a's --ingress-allowed-spiffe-ids has {DOOR} more than rendered"
+            ))
+            && said.contains("Nothing of the door's removal reached the cluster"),
+        "{said}"
+    );
+    // It merges: the decision is open, the entry says the step failed and
+    // was undone, and the door stays.
+    let first = Index::builtin().unwrap().get("door").unwrap().steps.remove[0]
+        .id
+        .to_string();
+    let mut opened = Vec::new();
+    for _ in 0..4 {
+        opened.push(keeper.tick().await);
+    }
+    assert!(
+        !opened
+            .iter()
+            .any(|s| matches!(s, Status::Opened { title, .. } if title.starts_with("Remove door"))),
+        "{opened:?}"
+    );
+    let record = head(&keeper).await;
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.is_open() && d.cause.starts_with("check/door/"))
+        .unwrap_or_else(|| panic!("an open decision: {:#?}", record.decisions));
+    assert!(
+        decision.cause.ends_with(&format!("/{first}")),
+        "{}",
+        decision.cause
+    );
+    assert!(
+        decision
+            .question
+            .starts_with("The door's removal did not open: Agent Substrate's router did not come to list exactly what the record renders within 0m of ")
+            && decision.question.contains("atenet-router-5c8d-b"),
+        "{}",
+        decision.question
+    );
+    let options: Vec<&str> = decision.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(options, ["retry", "leave"]);
+    let entry = record
+        .changelog
+        .values()
+        .find(|e| e.summary.starts_with("Remove door"))
+        .unwrap();
+    assert_eq!(entry.outcome, Some(Outcome::Undone));
+    let step = &entry.steps[0];
+    assert_eq!(
+        step.result,
+        Some(tenir_record::changelog::StepResult::Failed)
+    );
+    assert!(step.revision.is_none(), "no revision carried it");
+    assert!(
+        step.checks
+            .iter()
+            .any(|c| c.name == "router-identities" && c.result != CheckResult::Passed)
+    );
+    assert!(record.platforms[&lab()].component("door").is_some());
+    // Ops answer `retry`: the wait starts again, from their answer.
+    answer(&keeper, &first, "retry").await;
+    keeper.router_within = tenir_keeper::ROUTER_WITHIN;
+    let why = applying(&waits(&keeper, 3).await);
+    assert!(
+        !why.is_empty()
+            && why
+                .iter()
+                .all(|w| w.contains("the door's removal waits until")),
+        "{why:?}"
+    );
+    let without = substrate_text(&head(&keeper).await, "routerIdentities");
+    cluster.router_runs(&without);
+    let removal = next_opened(&keeper).await;
+    assert!(
+        removal.starts_with("Remove door") && !removal.ends_with("does not follow"),
+        "{removal}"
+    );
+}
+
+/// A platform with tasks alone has no door, so its ticks never ask the
+/// router.
+#[tokio::test]
+async fn a_platform_with_tasks_alone_never_asks_the_router() {
+    let dir = TempDir::new().unwrap();
+    let cluster = Cluster::default();
+    let keeper = keeper_real(&dir, &record(tasks, false, built_for_tasks), &cluster);
+    for _ in 0..4 {
+        let status = keeper.tick().await;
+        assert!(!matches!(&status, Status::Applying { .. }), "{status:?}");
+    }
+    assert!(!cluster.asked.load(Ordering::SeqCst));
 }

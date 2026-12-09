@@ -50,6 +50,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         kube: KubeProbe {
             reader: reader.clone(),
             canary: Canary::new(String::new()),
+            substrate: None,
         },
         cluster,
     };

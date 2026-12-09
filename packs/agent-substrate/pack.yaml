@@ -179,12 +179,12 @@ steps:
       class: platform-install
       undo: revert
       renders: [install.yaml]
-      checks: [installed, api-server, controller, idp-server, router, egress, credential-provider, database, atelet, crds, trust-bundles]
+      checks: [installed, api-server, controller, idp-server, issuer-keys, router, router-identities, egress, credential-provider, database, atelet, crds, trust-bundles]
     - id: access-policy
       class: reach
       undo: revert
       renders: [access-policy.yaml, keeper-access.yaml]
-      checks: [access-policy]
+      checks: [access-policy, access-policies]
   # Upstream's upgrade runbook, docs/guides/upgrade.md: the certificates,
   # the node agent, the worker pools, then the control plane one part at a
   # time and the rest. The schedules pause before the pools roll. Every move,
@@ -233,7 +233,7 @@ steps:
       class: platform-upgrade
       undo: restore
       renders: [upgrade-network.yaml]
-      checks: [network-moved, router, egress]
+      checks: [network-moved, router, router-identities, egress]
     - id: sandbox-config
       class: platform-upgrade
       undo: restore
@@ -243,14 +243,14 @@ steps:
       class: platform-upgrade
       undo: restore
       renders: [upgrade-rest.yaml]
-      checks: [rest-moved, idp-server, credential-provider, database, crds]
+      checks: [rest-moved, idp-server, issuer-keys, credential-provider, database, crds]
     # Everything has moved, so the Jobs change nothing: the record alone
     # builds the platform at the new release again.
     - id: installer
       class: platform-upgrade
       undo: restore
       renders: [install.yaml, access-policy.yaml]
-      checks: [installed, access-policy]
+      checks: [installed, router-identities, access-policy, access-policies]
   remove:
     - id: uninstall
       class: platform-remove
@@ -324,3 +324,76 @@ checks:
   - id: uninstalled
     check:
       jobComplete: { namespace: tenir-install, name: agent-substrate-uninstall }
+  # What the installer's router step and the access Job did, looked at in
+  # the cluster and not only in their Jobs' ends. Each is asked only on a
+  # platform with agents: the condition below, written once (`&agents`) and
+  # used by the four (`*agents`), is empty until the record has an agent,
+  # and the pack model refuses one of these kinds of check without one.
+  #
+  # The router's allowed identities are an argument of its container, which
+  # the installer appends from `ingressAllowedSPIFFEIDs`
+  # (cmd/ate-setup/internal/steps/overlay.go in v1.0.1,
+  # patchAtenetRouterAllowedSPIFFEIDs): `--ingress-allowed-spiffe-ids=a,b`.
+  # The check passes when that list is the rendered one, none missing and
+  # none extra, in any order, in the Deployment's template and in every
+  # router pod that has not ended, and the Deployment's roll is done. The
+  # keeper asks it before a change of the door whatever this condition
+  # says, since the last agent's retirement empties it first.
+  - id: router-identities
+    when: &agents "{{ params.globalViewers }}"
+    check:
+      argumentList:
+        namespace: "{{ params.namespace }}"
+        deployment: atenet-router
+        container: atenet-router
+        flag: --ingress-allowed-spiffe-ids
+        values: "{{ params.routerIdentities }}"
+  # The access policies equal the ones access-policy.yaml renders: the same
+  # roles with the same set of members, in any order, for the global policy
+  # and for the policy of each team's atespace. The members are written as
+  # access-policy.yaml writes them, and as Agent Substrate holds them. Once
+  # the access Job has completed, a refusal of the keeper's read means its
+  # viewer grant is missing, and the check fails saying so.
+  - id: access-policies
+    when: *agents
+    check:
+      accessPolicies:
+        global:
+          - role: owner
+            members: "{% if params.globalOwners %}user:{{ params.globalOwners | split(',') | map('trim') | select | join(',user:') }}{% endif %}"
+          - role: viewer
+            members: "{% if params.globalViewers %}user:{{ params.globalViewers | split(',') | map('trim') | select | join(',user:') }}{% endif %}"
+        atespaces: "{{ params.agentTeams }}"
+        atespace:
+          - role: editor
+            members: "user:system:serviceaccount:tenir-runs-{atespace}:session-driver"
+        grantedBy: { namespace: tenir-install, name: agent-substrate-access-policy }
+  # The issuer answers, not only its Deployment: its keys can be fetched,
+  # which the door does to verify an actor's token, over TLS verified with
+  # Substrate's servicedns trust bundle as the only root (Service `idp`,
+  # port 443, upstream's manifests/ate-install/ate-idp-server.yaml).
+  - id: issuer-keys
+    when: *agents
+    check:
+      issuerKeys: { namespace: "{{ params.namespace }}", service: idp, port: 443, path: /openid/v1/jwks }
+  # The egress gateway's pod merges the `servicedns` trust bundle into its
+  # trust once, in its init container, when it starts (installer/base.patch).
+  # The installer makes the authority that bundle holds once, valid for a
+  # year (`caValidity`, cmd/ate-setup/internal/steps/create.go in v1.0.1),
+  # and keeps it on every rerun; an admin who rotates it publishes a new
+  # root to the same bundle (internal/localca), which the bundle's object
+  # takes at once. The pod keeps what it merged, so after a rotation the
+  # door's certificate, signed by the new root, is refused by the gateway,
+  # and an actor's call to the door fails until the pod restarts. This
+  # compares the time the init container ended with the time the live
+  # bundle's trust anchors were last written, and fails naming the pod. It
+  # detects; it restarts nothing, and nothing in Tenir does: ops restart the
+  # pod it names.
+  - id: egress-trust
+    when: *agents
+    check:
+      bundleMerged:
+        namespace: "{{ params.namespace }}"
+        selector: app=atenet-egress
+        initContainer: merge-upstream-ca
+        signer: servicedns.podcert.ate.dev/identity
