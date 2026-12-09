@@ -52,7 +52,7 @@ pub use caller::{ACTOR_CLAIMS, CallerKind, DoorClaims, Issuer, POD_CLAIMS, Verif
 pub use config::{AgentSource, ConfigMaps, Found, Loaded, Refused};
 pub use driver::{
     CandidateSession, Deleted, Driver, EgressOutcome, Made, Opened, Reach, ReachOutcome, Reverted,
-    Suspended, TemplateOutcome, Unusable, Warning,
+    Suspended, TemplateOutcome, Unusable, Warning, Whole,
 };
 pub use error::Error;
 pub use leader::{KubeLease, Leadership, Lease, Role, Timing};

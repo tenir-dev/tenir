@@ -143,7 +143,20 @@ pub enum EgressOutcome {
     Unchanged,
 }
 
-/// A session, as opened.
+/// A whole session, as [`Driver::find_session`] finds it: its actor, which
+/// Substrate is not deleting, and its egress policy, equal to the agent's
+/// file's rules as a set. Only a whole session may be sent a request: the
+/// door must never forward to an actor without its policy, since nothing
+/// shows what Substrate does with one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Whole {
+    pub actor: ate::Actor,
+    pub kind: Kind,
+}
+
+/// A session, as [`Driver::open_session`] opened it: whole, like a
+/// [`Whole`] one, its actor there and its egress policy equal to the file's
+/// rules, or the open failed and left nothing half made that it could undo.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Opened {
     pub actor: ate::Actor,
@@ -433,27 +446,52 @@ impl<L: Lease> Driver<L> {
         })
     }
 
-    /// The session a request is for, if Substrate holds it. A read: it needs
-    /// no lease, and makes nothing.
+    /// The session a request is for, when Substrate holds it whole: its
+    /// actor, not being deleted, and its egress policy equal to the agent's
+    /// file's rules as a set. A session that is not whole (no policy yet, a
+    /// policy of other rules, an actor being deleted) is "not there yet",
+    /// `None`, like a session that does not exist: only
+    /// [`Driver::open_session`], which makes it whole or fails, may come
+    /// before the first request the door forwards to it.
+    ///
+    /// A read: it needs no lease, and makes nothing. Its cost is bounded:
+    /// at most two calls, `GetActor` and, when the actor is there,
+    /// `GetActorEgressPolicy`.
     pub async fn find_session(
         &self,
         agent: &DriverFile,
         ask: &Ask<'_>,
-    ) -> Result<Option<ate::Actor>, OpenError> {
+    ) -> Result<Option<Whole>, OpenError> {
         let admitted = self.admit(agent, ask)?;
-        match self
+        let actor = match self
             .control
             .get_actor(&self.atespace, &admitted.actor)
             .await
         {
-            Ok(actor) => Ok(Some(actor)),
-            Err(ControlError::NotFound(_)) => Ok(None),
+            Ok(actor) if actor.state() == ate::ActorState::Deleting => return Ok(None),
+            Ok(actor) => actor,
+            Err(ControlError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(Error::from(e).into()),
+        };
+        let rules = convert::egress_rules(&agent.egress);
+        match self
+            .control
+            .get_egress_policy(&self.atespace, &admitted.actor)
+            .await
+        {
+            Ok(policy) if same_rules(&policy.rules, &rules) => Ok(Some(Whole {
+                actor,
+                kind: admitted.kind,
+            })),
+            Ok(_) | Err(ControlError::NotFound(_)) => Ok(None),
             Err(e) => Err(Error::from(e).into()),
         }
     }
 
-    /// Opens the session a request is for: its actor, which starts suspended,
-    /// and its egress policy, or nothing (S1). A session that exists is found;
+    /// Opens the session a request is for, and returns it whole: its actor,
+    /// which starts suspended, and its egress policy equal to the file's
+    /// rules, or nothing (S1). It is the only call that may come before the
+    /// first request the door forwards to a session. A session that exists is found;
     /// its egress policy is brought to the file's rules, or made if it is not
     /// there, as after a driver that died between the two calls. The door
     /// calls it once for each session it has not seen, so the reads it makes

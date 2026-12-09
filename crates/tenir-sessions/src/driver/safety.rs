@@ -496,6 +496,65 @@ async fn a_session_substrate_is_still_deleting_is_try_later_for_an_open() {
     assert_eq!(error.answer(), Answer::TryLater);
 }
 
+#[tokio::test]
+async fn find_session_finds_a_session_only_when_it_is_whole() {
+    let r = rig().await;
+    let agent = notes();
+    let asking = session(&nightly(), "a");
+    // Not there.
+    assert_eq!(
+        r.driver.find_session(&agent, &asking.ask()).await.unwrap(),
+        None
+    );
+    // Half made: its actor, and no policy. Not there yet.
+    let name = half_made(&r, &agent).await;
+    r.fake.forget_calls();
+    assert_eq!(
+        r.driver.find_session(&agent, &asking.ask()).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        r.fake.calls(),
+        ["GetActor", "GetActorEgressPolicy"],
+        "two calls at most"
+    );
+    // Opened: whole.
+    open(&r, &agent, &asking).await.unwrap();
+    let found = r
+        .driver
+        .find_session(&agent, &asking.ask())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.actor.name(), name);
+    assert_eq!(found.kind, Kind::Serving);
+    // A policy of other rules than the file's: not there yet, until an open
+    // or a pass brings it to them.
+    r.control
+        .replace_egress_policy(TEAM, &name, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        r.driver.find_session(&agent, &asking.ask()).await.unwrap(),
+        None
+    );
+    let reopened = open(&r, &agent, &asking).await.unwrap();
+    assert_eq!(reopened.egress, EgressOutcome::Replaced);
+    assert!(
+        r.driver
+            .find_session(&agent, &asking.ask())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Being deleted: not there.
+    r.fake.set_state(TEAM, &name, ate::ActorState::Deleting);
+    assert_eq!(
+        r.driver.find_session(&agent, &asking.ask()).await.unwrap(),
+        None
+    );
+}
+
 // ---- S4: the cap is one step ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
