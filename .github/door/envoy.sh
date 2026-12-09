@@ -78,6 +78,45 @@ if ! docker run --rm "${mounts[@]}" --entrypoint /usr/local/bin/envoy "${image}"
   fail "envoy --mode validate refused the bootstrap"
 fi
 
+# A stand-in for the key relay: the API server's keys, on the pod's loopback
+# address, as `tenir key-relay` serves them. The key is made here, and so are
+# the tokens below.
+issuer=$(yq '.resources[] | select(.name == "door") | .filter_chains[0].filters[0].typed_config.http_filters[] |
+  select(.name == "envoy.filters.http.jwt_authn") | .typed_config.providers.kubernetes.issuer' "${cm}/lds.yaml")
+echo "the API server's issuer: ${issuer}"
+openssl genrsa -out "${work}/pod-key.pem" 2048 2>/dev/null
+openssl genrsa -out "${work}/other-key.pem" 2048 2>/dev/null
+mkdir -p "${work}/relay/k8s"
+python3 - "${work}/pod-key.pem" >"${work}/relay/k8s/jwks" <<'PY'
+import base64, json, subprocess, sys
+modulus = subprocess.run(["openssl", "rsa", "-in", sys.argv[1], "-noout", "-modulus"],
+                         capture_output=True, text=True, check=True).stdout.strip().split("=", 1)[1]
+b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+print(json.dumps({"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "door-test",
+                            "n": b64(bytes.fromhex(modulus)), "e": "AQAB"}]}))
+PY
+python3 -m http.server 9002 --bind 127.0.0.1 --directory "${work}/relay" >"${out}/relay.log" 2>&1 &
+relay=$!
+trap 'kill "${relay}" 2>/dev/null' EXIT
+# A token signed with `key`, for `audience`, from the API server's issuer.
+token() {
+  python3 - "$1" "$2" "${issuer}" <<'PY'
+import base64, json, subprocess, sys, time
+key, audience, issuer = sys.argv[1:4]
+b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+now = int(time.time())
+head = b64(json.dumps({"alg": "RS256", "typ": "JWT", "kid": "door-test"}).encode())
+body = b64(json.dumps({"iss": issuer, "aud": [audience], "sub": "system:serviceaccount:helpdesk:portal",
+                       "iat": now, "nbf": now, "exp": now + 600}).encode())
+signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key], input=f"{head}.{body}".encode(),
+                           capture_output=True, check=True).stdout
+print(f"{head}.{body}.{b64(signature)}")
+PY
+}
+pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc)
+other_audience=$(token "${work}/pod-key.pem" api.ate-system.svc)
+other_key=$(token "${work}/other-key.pem" https://agents.tenir-door.svc)
+
 echo "== run"
 docker run -d --name door-envoy --network host "${mounts[@]}" --entrypoint /usr/local/bin/envoy "${image}" \
   -c /etc/door/bootstrap.yaml --log-level info --component-log-level config:debug,jwt:debug,ext_authz:debug,rbac:debug \
@@ -101,6 +140,7 @@ done
 echo "== listeners"
 admin /listeners | tee "${out}/listeners.txt"
 grep -q '^door::' "${out}/listeners.txt" || fail "no listener door"
+grep -q '^ready::' "${out}/listeners.txt" || fail "no listener ready"
 admin /config_dump >"${out}/config_dump.json"
 
 # One request, and the status it must get.
@@ -116,6 +156,34 @@ expect() {
 echo "== requests"
 expect 401 "an agent's path without a token" https://127.0.0.1:8443/growth/release-helper/whoami
 expect 401 "a path with no route, without a token (the token comes first)" https://127.0.0.1:8443/nowhere/
+expect 401 "a token that the API server's keys did not sign" -H "Authorization: Bearer ${other_key}" \
+  https://127.0.0.1:8443/growth/release-helper/whoami
+expect 403 "a token for another audience" -H "Authorization: Bearer ${other_audience}" \
+  https://127.0.0.1:8443/growth/release-helper/whoami
+# A pod's token passes with the keys the relay serves, and the request then
+# waits for a driver that does not answer: refused, never passed on.
+expect 503 "a pod's token, the keys from the relay, no driver" -H "Authorization: Bearer ${pod}" \
+  https://127.0.0.1:8443/growth/release-helper/whoami
+expect 503 "the candidate route, no driver" -H "Authorization: Bearer ${pod}" \
+  https://127.0.0.1:8443/growth/release-helper/_candidate/v1a2b3c4d/whoami
+expect 503 "a driver's own call, no driver" -H "Authorization: Bearer ${pod}" -X DELETE \
+  https://127.0.0.1:8443/growth/release-helper/_tenir/session
+expect 404 "a path with no route" -H "Authorization: Bearer ${pod}" https://127.0.0.1:8443/nowhere/
+expect 404 "a candidate path that names no version" -H "Authorization: Bearer ${pod}" \
+  https://127.0.0.1:8443/growth/release-helper/_candidate/V1/whoami
+expect 400 "an escaped slash" -H "Authorization: Bearer ${pod}" \
+  https://127.0.0.1:8443/growth/release-helper/a%2F_tenir/session
+# A caller's own target, mark and x-envoy-* headers are dropped before the
+# token is looked at; the answer stays the driver's.
+expect 503 "a caller's own target and mark" -H "Authorization: Bearer ${pod}" \
+  -H "ate-target-actor: growth/decoy" -H "tenir-door-route: claims/triage-helper" \
+  -H "x-envoy-upstream-rq-timeout-ms: 1" -H "x-envoy-original-path: /claims/triage-helper/" \
+  https://127.0.0.1:8443/growth/release-helper/whoami
+echo "== readiness"
+expect 200 "the API server's keys, from the relay" http://127.0.0.1:8081/ready/pod-keys
+expect 503 "Agent Substrate's keys, whose issuer is not here" http://127.0.0.1:8081/ready/actor-keys
+expect 404 "anything else on the readiness listener" http://127.0.0.1:8081/growth/release-helper/whoami
+grep -q 'GET /k8s/jwks' "${out}/relay.log" || fail "Envoy never asked the relay for the API server's keys"
 
 echo "== envoy's log"
 docker logs door-envoy >"${out}/envoy-container.log" 2>&1
