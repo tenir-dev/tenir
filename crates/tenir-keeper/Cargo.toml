@@ -20,7 +20,7 @@ jiff.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
 regex.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
 ring.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true

@@ -28,7 +28,10 @@ use tenir_packs::model::WorkloadKind;
 use tenir_record::values::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::platform::{JobState, LiveObject, PodAddress, PoolState, Probe, RollState, Workload};
+use super::platform::{
+    ArgsRolled, Bindings, InitState, JobState, LiveObject, PodAddress, PolicyRead, PoolState,
+    Probe, RollState, Workload,
+};
 
 /// The canary task: a command in AX's default task image.
 #[derive(Debug, Clone)]
@@ -61,6 +64,195 @@ impl Canary {
 pub struct KubeProbe {
     pub reader: Reader,
     pub canary: Canary,
+    /// Agent Substrate's API, as the keeper's pod reaches it: its token and
+    /// Substrate's `servicedns` trust bundle. Without it the policy checks
+    /// are unknown.
+    pub substrate: Option<tenir_substrate::control::Config>,
+}
+
+/// The arguments of a container of a pod template.
+fn container_arguments(spec: Option<&PodSpec>, container: &str) -> Option<Vec<String>> {
+    spec?
+        .containers
+        .iter()
+        .find(|c| c.name == container)
+        .map(|c| c.args.clone().unwrap_or_default())
+}
+
+/// The roles of an access policy of Agent Substrate, with their members.
+fn bindings(policy: &tenir_substrate::pb::substrate::ateapi::v1::AccessPolicy) -> Bindings {
+    policy
+        .bindings
+        .iter()
+        .map(|b| (b.role.clone(), b.members.clone()))
+        .collect()
+}
+
+/// How many keys a JSON Web Key Set holds, `{"keys": [...]}`: each key is
+/// an object with a `kty`, and a set with anything else in `keys` is none.
+fn key_count(body: &[u8]) -> Result<usize, String> {
+    let set: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("the answer is no JSON: {e}"))?;
+    let keys = set["keys"]
+        .as_array()
+        .ok_or_else(|| "the answer is no key set: it has no `keys`".to_owned())?;
+    if let Some(i) = keys
+        .iter()
+        .position(|k| !k["kty"].as_str().is_some_and(|t| !t.is_empty()))
+    {
+        return Err(format!(
+            "the answer is no key set: its key {i} is not an object with a `kty`"
+        ));
+    }
+    Ok(keys.len())
+}
+
+/// The most of an answer an issuer's key set may take: a key set is small,
+/// and a server that sends more is no issuer.
+const KEYS_AT_MOST: usize = 1 << 20;
+
+/// The body of an HTTPS GET whose server certificate must chain to the CAs
+/// in a PEM file, and to nothing else: no built-in or system root, no
+/// redirect followed, 5 seconds in all and 1 MiB at most.
+async fn https_get(ca_file: &std::path::Path, url: &str) -> Result<Vec<u8>, String> {
+    let pem = std::fs::read(ca_file).map_err(|e| format!("reading {}: {e}", ca_file.display()))?;
+    let roots = reqwest::Certificate::from_pem_bundle(&pem)
+        .map_err(|e| format!("{}: {e}", ca_file.display()))?;
+    if roots.is_empty() {
+        return Err(format!("{} holds no certificate", ca_file.display()));
+    }
+    let client = reqwest::Client::builder()
+        .tls_certs_only(roots)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(text)?;
+    let ask = async {
+        let mut answer = client
+            .get(url)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let status = answer.status();
+        if status != reqwest::StatusCode::OK {
+            return Err(format!("answered {}", status.as_u16()));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = answer.chunk().await.map_err(text)? {
+            if body.len() + chunk.len() > KEYS_AT_MOST {
+                return Err(format!("the answer is over {KEYS_AT_MOST} bytes"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    };
+    tokio::time::timeout(Duration::from_secs(5), ask)
+        .await
+        .unwrap_or_else(|_| Err("no answer within 5 seconds".into()))
+}
+
+/// The time the trust anchors of a ClusterTrustBundle were last written:
+/// the time of the managed fields entry that owns `spec.trustBundle`, or the
+/// bundle's creation when no entry does. Another writer's label or
+/// annotation has an entry of its own and moves nothing. The signer that
+/// owns the anchors writes its labels in the same entry, and upstream's
+/// signer controller writes only when its labels or its bundle differ
+/// (signercontroller.go in v1.0.1), so a change of its own labels moves the
+/// time too.
+fn anchors_written(meta: &ObjectMeta) -> Option<Timestamp> {
+    let owner = meta
+        .managed_fields
+        .iter()
+        .flatten()
+        .filter(|f| f.subresource.as_deref().unwrap_or_default().is_empty())
+        .filter(|f| {
+            f.fields_v1
+                .as_ref()
+                .is_some_and(|v| v.0["f:spec"]["f:trustBundle"].is_object())
+        })
+        .filter_map(|f| f.time.as_ref())
+        .max_by_key(|t| t.0);
+    owner
+        .or(meta.creation_timestamp.as_ref())
+        .and_then(|t| Timestamp::parse(&t.0.to_string()).ok())
+}
+
+/// How far a Deployment's roll is, as `kubectl rollout status` judges one:
+/// why it is not done, and what Kubernetes said if it passed its progress
+/// deadline.
+fn deployment_roll(deployment: &Deployment) -> (Option<String>, Option<String>) {
+    let spec = deployment.spec.clone().unwrap_or_default();
+    let status = deployment.status.clone().unwrap_or_default();
+    let stalled = status
+        .conditions
+        .iter()
+        .flatten()
+        .find(|c| {
+            c.type_ == "Progressing" && c.reason.as_deref() == Some("ProgressDeadlineExceeded")
+        })
+        .map(|c| {
+            c.message
+                .clone()
+                .unwrap_or_else(|| "ProgressDeadlineExceeded".into())
+        });
+    if status.observed_generation.unwrap_or(0) < deployment.metadata.generation.unwrap_or(0) {
+        return (
+            Some("Kubernetes has not looked at its new template yet".into()),
+            stalled,
+        );
+    }
+    let wanted = i64::from(spec.replicas.unwrap_or(1));
+    let count = |n: Option<i32>| i64::from(n.unwrap_or(0));
+    let updated = count(status.updated_replicas);
+    let old = count(status.replicas) - updated;
+    let available = count(status.available_replicas);
+    let rolling = if updated < wanted {
+        Some(format!("{updated} of {wanted} pods are new"))
+    } else if old > 0 {
+        Some(format!("{old} old pods are left"))
+    } else if available < wanted {
+        Some(format!("{available} of {wanted} new pods are available"))
+    } else {
+        None
+    };
+    (rolling, stalled)
+}
+
+/// The init container `container` of each pod that runs: one that ended
+/// (evicted, failed or finished) or is being deleted is left out.
+fn init_states(pods: &[Pod], container: &str) -> Vec<InitState> {
+    let at = |t: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Time| {
+        t.0.to_string().parse::<jiff::Timestamp>().ok()
+    };
+    pods.iter()
+        .filter(|p| p.metadata.deletion_timestamp.is_none() && !ended(p))
+        .map(|pod| InitState {
+            pod: pod.metadata.name.clone().unwrap_or_default(),
+            started: pod
+                .status
+                .as_ref()
+                .and_then(|s| s.start_time.as_ref())
+                .or(pod.metadata.creation_timestamp.as_ref())
+                .and_then(at),
+            ended: pod
+                .status
+                .iter()
+                .flat_map(|s| s.init_container_statuses.iter().flatten())
+                .find(|c| c.name == container)
+                .and_then(|c| c.state.as_ref()?.terminated.as_ref())
+                .and_then(|t| t.finished_at.as_ref())
+                .and_then(at),
+        })
+        .collect()
+}
+
+/// Whether a pod has ended: evicted, failed or finished.
+fn ended(pod: &Pod) -> bool {
+    matches!(
+        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Failed" | "Succeeded")
+    )
 }
 
 fn text(e: impl Display) -> String {
@@ -616,6 +808,142 @@ impl Probe for KubeProbe {
             .await
             .map_err(text)?;
         Ok(map.and_then(|m| m.data?.get(key).cloned()))
+    }
+
+    async fn deployment_args(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        container: &str,
+    ) -> Result<Option<ArgsRolled>, String> {
+        let Some(found) = self
+            .reader
+            .get_in::<Deployment>(namespace, deployment)
+            .await
+            .map_err(text)?
+        else {
+            return Ok(None);
+        };
+        let spec = found.spec.clone().unwrap_or_default();
+        let template = container_arguments(spec.template.spec.as_ref(), container);
+        let selector = spec
+            .selector
+            .match_labels
+            .iter()
+            .flatten()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // Its pods, by its `matchLabels`. One that selects by expressions
+        // alone has none listed here, and fails the check as one without
+        // pods: never a pass.
+        let pods = if selector.is_empty() {
+            Vec::new()
+        } else {
+            self.reader
+                .list_in::<Pod>(namespace, &ListParams::default().labels(&selector))
+                .await
+                .map_err(text)?
+                .items
+        };
+        let (rolling, stalled) = deployment_roll(&found);
+        Ok(Some(ArgsRolled {
+            template,
+            pods: pods
+                .iter()
+                .filter(|p| !ended(p))
+                .map(|p| {
+                    (
+                        p.metadata.name.clone().unwrap_or_default(),
+                        container_arguments(p.spec.as_ref(), container),
+                    )
+                })
+                .collect(),
+            rolling,
+            stalled,
+        }))
+    }
+
+    async fn access_policy(&self, atespace: Option<&str>) -> Result<PolicyRead, String> {
+        let config = self
+            .substrate
+            .as_ref()
+            .ok_or_else(|| "the keeper has no access to Agent Substrate's API".to_owned())?;
+        let control = tenir_substrate::Control::connect(config)
+            .await
+            .map_err(text)?;
+        let found = match atespace {
+            Some(name) => control.get_atespace_access_policy(name).await,
+            None => control.get_global_access_policy().await,
+        };
+        match found {
+            Ok(policy) => Ok(PolicyRead::Found(bindings(&policy))),
+            Err(tenir_substrate::ControlError::NotFound(_)) => Ok(PolicyRead::Missing),
+            Err(tenir_substrate::ControlError::PermissionDenied(why)) => {
+                Ok(PolicyRead::Refused(why))
+            }
+            Err(e) => Err(text(e)),
+        }
+    }
+
+    async fn issuer_keys(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+        path: &str,
+    ) -> Result<Result<usize, String>, String> {
+        let ca = self
+            .substrate
+            .as_ref()
+            .and_then(|c| c.tls.as_ref())
+            .map(|t| t.ca_file.clone())
+            .ok_or_else(|| "the keeper has no Agent Substrate trust bundle".to_owned())?;
+        if !ca.exists() {
+            return Err(format!("{} is not mounted", ca.display()));
+        }
+        let url = format!("https://{service}.{namespace}.svc:{port}{path}");
+        Ok(match https_get(&ca, &url).await {
+            Ok(body) => key_count(&body),
+            Err(why) => Err(why),
+        })
+    }
+
+    async fn init_finished(
+        &self,
+        namespace: &str,
+        selector: &str,
+        container: &str,
+    ) -> Result<Vec<InitState>, String> {
+        let pods = self
+            .reader
+            .list_in::<Pod>(namespace, &ListParams::default().labels(selector))
+            .await
+            .map_err(text)?;
+        Ok(init_states(&pods.items, container))
+    }
+
+    async fn bundle_changed(&self, signer: &str) -> Result<Option<jiff::Timestamp>, String> {
+        let resource = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind::gvk("certificates.k8s.io", "v1", "ClusterTrustBundle"),
+            "clustertrustbundles",
+        );
+        let list = self
+            .reader
+            .list_dynamic(
+                &resource,
+                None,
+                &ListParams::default().labels("podcert.ate.dev/canarying=live"),
+            )
+            .await
+            .map_err(text)?;
+        Ok(list
+            .items
+            .iter()
+            .filter(|b| b.data["spec"]["signerName"].as_str() == Some(signer))
+            .filter_map(|b| anchors_written(&b.metadata))
+            .map(|t| t.as_jiff())
+            .max())
     }
 
     async fn trust_bundles(&self, signer: &str) -> Result<usize, String> {
@@ -1370,6 +1698,199 @@ mod tests {
             ),
             RollState::Done { workers: 1 }
         );
+    }
+
+    #[test]
+    fn a_key_set_counts_its_keys_and_anything_else_says_what_it_was() {
+        assert_eq!(
+            key_count(br#"{"keys":[{"kty":"RSA","kid":"a"},{"kty":"EC","kid":"b"}]}"#),
+            Ok(2)
+        );
+        assert_eq!(key_count(br#"{"keys":[]}"#), Ok(0));
+        // A key is an object with a `kty`.
+        for body in [
+            r#"{"keys":[{}]}"#,
+            r#"{"keys":[{"kty":""}]}"#,
+            r#"{"keys":["a"]}"#,
+            r#"{"keys":[{"kty":"RSA"},{"kid":"b"}]}"#,
+        ] {
+            assert!(
+                key_count(body.as_bytes())
+                    .unwrap_err()
+                    .contains("not an object with a `kty`"),
+                "{body}"
+            );
+        }
+        assert!(key_count(b"<html>").unwrap_err().contains("no JSON"));
+        assert!(
+            key_count(br#"{"issuer":"x"}"#)
+                .unwrap_err()
+                .contains("no `keys`")
+        );
+    }
+
+    /// A roll is done only once Kubernetes looked at the template, every
+    /// replica is new and available, and no old one is left; past its
+    /// progress deadline it says so.
+    #[test]
+    fn a_router_s_roll_is_judged_as_kubectl_judges_one() {
+        let deployment = |status: serde_json::Value| -> Deployment {
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "name": "atenet-router", "generation": 3 },
+                "spec": {
+                    "replicas": 2,
+                    "selector": { "matchLabels": { "app": "atenet-router" } },
+                    "template": { "spec": { "containers": [] } }
+                },
+                "status": status
+            }))
+            .unwrap()
+        };
+        let done = serde_json::json!({
+            "observedGeneration": 3, "replicas": 2, "updatedReplicas": 2,
+            "readyReplicas": 2, "availableReplicas": 2
+        });
+        assert_eq!(deployment_roll(&deployment(done.clone())), (None, None));
+        let mut unseen = done.clone();
+        unseen["observedGeneration"] = 2.into();
+        assert!(
+            deployment_roll(&deployment(unseen))
+                .0
+                .unwrap()
+                .contains("not looked at")
+        );
+        let mut half = done.clone();
+        half["updatedReplicas"] = 1.into();
+        assert_eq!(
+            deployment_roll(&deployment(half)).0.as_deref(),
+            Some("1 of 2 pods are new")
+        );
+        let mut old = done.clone();
+        old["replicas"] = 3.into();
+        assert_eq!(
+            deployment_roll(&deployment(old)).0.as_deref(),
+            Some("1 old pods are left")
+        );
+        let mut unavailable = done.clone();
+        unavailable["availableReplicas"] = 1.into();
+        assert_eq!(
+            deployment_roll(&deployment(unavailable)).0.as_deref(),
+            Some("1 of 2 new pods are available")
+        );
+        let mut stalled = done;
+        stalled["updatedReplicas"] = 1.into();
+        stalled["conditions"] = serde_json::json!([{
+            "type": "Progressing", "status": "False",
+            "reason": "ProgressDeadlineExceeded",
+            "message": "ReplicaSet \"atenet-router-7f\" has timed out progressing."
+        }]);
+        let (rolling, stalled) = deployment_roll(&deployment(stalled));
+        assert!(rolling.is_some());
+        assert!(stalled.unwrap().contains("timed out progressing"));
+    }
+
+    /// An evicted or finished egress pod of an old ReplicaSet is no pod to
+    /// restart, and one being deleted is on its way out: both are left out.
+    #[test]
+    fn pods_that_ended_or_are_deleted_are_left_out_of_the_init_states() {
+        let pod = |name: &str, phase: &str, deleted: bool| -> Pod {
+            let mut meta = serde_json::json!({
+                "name": name, "creationTimestamp": "2026-12-01T00:00:00Z"
+            });
+            if deleted {
+                meta["deletionTimestamp"] = "2026-12-02T00:00:00Z".into();
+            }
+            serde_json::from_value(serde_json::json!({
+                "metadata": meta,
+                "status": {
+                    "phase": phase,
+                    "startTime": "2026-12-01T00:00:05Z",
+                    "initContainerStatuses": [{
+                        "name": "merge-upstream-ca", "ready": false, "restartCount": 0,
+                        "image": "x", "imageID": "",
+                        "state": { "terminated": {
+                            "exitCode": 0, "finishedAt": "2026-12-01T00:00:09Z"
+                        } }
+                    }]
+                }
+            }))
+            .unwrap()
+        };
+        let found = init_states(
+            &[
+                pod("running", "Running", false),
+                pod("evicted", "Failed", false),
+                pod("finished", "Succeeded", false),
+                pod("leaving", "Running", true),
+            ],
+            "merge-upstream-ca",
+        );
+        assert_eq!(
+            found,
+            [InitState {
+                pod: "running".into(),
+                started: Some("2026-12-01T00:00:05Z".parse().unwrap()),
+                ended: Some("2026-12-01T00:00:09Z".parse().unwrap()),
+            }]
+        );
+    }
+
+    /// Only the entry that owns the trust anchors moves a bundle's time:
+    /// another writer's label does not.
+    #[test]
+    fn only_the_writer_of_the_trust_anchors_moves_a_bundle_s_time() {
+        let meta: ObjectMeta = serde_json::from_value(serde_json::json!({
+            "name": "servicedns-primary-bundle",
+            "creationTimestamp": "2026-01-01T00:00:00Z",
+            "managedFields": [
+                {
+                    "manager": "podcertcontroller", "operation": "Update",
+                    "time": "2026-06-01T00:00:00Z", "fieldsType": "FieldsV1",
+                    "fieldsV1": { "f:metadata": { "f:labels": {} },
+                                  "f:spec": { "f:signerName": {}, "f:trustBundle": {} } }
+                },
+                {
+                    "manager": "kubectl-label", "operation": "Update",
+                    "time": "2026-09-01T00:00:00Z", "fieldsType": "FieldsV1",
+                    "fieldsV1": { "f:metadata": { "f:labels": { "f:team": {} } } }
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            anchors_written(&meta),
+            Timestamp::parse("2026-06-01T00:00:00Z").ok()
+        );
+        let created: ObjectMeta = serde_json::from_value(serde_json::json!({
+            "name": "b", "creationTimestamp": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            anchors_written(&created),
+            Timestamp::parse("2026-01-01T00:00:00Z").ok()
+        );
+    }
+
+    #[test]
+    fn a_container_s_arguments_are_found_by_its_name() {
+        let spec: PodSpec = serde_json::from_value(serde_json::json!({
+            "containers": [
+                { "name": "envoy", "args": ["--a"] },
+                { "name": "atenet-router", "args": ["router", "--ingress-allowed-spiffe-ids=x,y"] },
+                { "name": "bare" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            container_arguments(Some(&spec), "atenet-router"),
+            Some(vec![
+                "router".into(),
+                "--ingress-allowed-spiffe-ids=x,y".into()
+            ])
+        );
+        assert_eq!(container_arguments(Some(&spec), "bare"), Some(Vec::new()));
+        assert_eq!(container_arguments(Some(&spec), "other"), None);
+        assert_eq!(container_arguments(None, "bare"), None);
     }
 
     #[test]

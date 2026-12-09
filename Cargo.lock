@@ -3781,6 +3781,7 @@ dependencies = [
  "jiff 1.1.1",
  "k8s-openapi",
  "kube",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",
@@ -3807,6 +3808,7 @@ dependencies = [
  "tenir-substrate",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "toml",
  "wiremock",
 ]
@@ -4008,6 +4010,7 @@ name = "tenir-packs"
 version = "0.8.2"
 dependencies = [
  "insta",
+ "k8s-openapi",
  "minijinja",
  "regex",
  "serde",

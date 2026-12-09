@@ -27,7 +27,19 @@ spec:
     field for the hook, so a Job applies it to atecontroller's Deployment of
     the pool, which Argo CD does not own, server-side under Tenir's own field
     manager. atecontroller applies its own fields and leaves this one. Without
-    agents the parameter is empty and nothing is rendered. -#}
+    agents the parameter is empty and nothing is rendered.
+
+    The Role may patch that one Deployment, by name and with that one verb,
+    and read the Deployments of this namespace (the Job waits for it to
+    exist). It stays for as long as the pool has a hook, not only for the
+    first run: Argo CD runs the Job again whenever the hook's content
+    changes (a new `preStopSeconds`, a new image of kubectl), and a Job
+    with no Role could not apply it. When the last agent retires the pool
+    renders no hook, so the Job, the ConfigMap, the Role and the account
+    are pruned, and the right to patch the Deployment goes with them.
+    The field the Job applied stays on the Deployment, on purpose: taking
+    it off would restart every worker (cluster check C6b), and it does
+    nothing but make a worker's end `preStopSeconds` longer. -#}
 {%- if params.preStopSeconds %}
 ---
 apiVersion: v1

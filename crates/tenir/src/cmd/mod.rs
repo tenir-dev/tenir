@@ -15,6 +15,7 @@ pub mod forward;
 pub mod init;
 pub mod install;
 pub mod keeper;
+pub mod key_relay;
 pub mod login;
 pub mod on;
 pub mod onboard;
