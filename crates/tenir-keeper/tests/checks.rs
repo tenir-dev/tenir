@@ -30,6 +30,11 @@ fn built(packs: &Index) -> Snapshot {
 
 /// The same for another record tree, from an empty platform.
 fn built_from(packs: &Index, tree: &str) -> Snapshot {
+    built_with(packs, tree, &[])
+}
+
+/// The same, with the components that ops set the keeper up to carry.
+fn built_with(packs: &Index, tree: &str, also: &[&str]) -> Snapshot {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/records/trees")
         .join(tree);
@@ -43,7 +48,7 @@ fn built_from(packs: &Index, tree: &str) -> Snapshot {
         default_storage_class: Some("standard".into()),
         gitops_present: true,
         today: None,
-        also: Vec::new(),
+        also: also.iter().map(|a| (*a).to_owned()).collect(),
         registry_endpoints: Vec::new(),
         registry_read: false,
     };
@@ -73,6 +78,11 @@ struct Fake {
     rolls: Vec<(String, RollState)>,
     /// The native `preStop` sleeps of a worker's container, by container.
     sleeps: BTreeMap<String, i64>,
+    /// The keys of the cluster's ConfigMaps, by namespace and name.
+    config: BTreeMap<(String, String, String), String>,
+    /// The version of the routes the door's status listener holds: it
+    /// answers 200 on `/routes/<it>` alone.
+    held: Option<String>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -133,6 +143,8 @@ impl Fake {
                 RollState::Done { workers: 2 },
             )],
             sleeps: BTreeMap::new(),
+            config: BTreeMap::new(),
+            held: None,
             asked: Mutex::new(Vec::new()),
         }
     }
@@ -178,14 +190,30 @@ impl Probe for Fake {
         namespace: &str,
         service: &str,
         _: u16,
-        _: &str,
+        path: &str,
     ) -> Result<Result<u16, String>, String> {
         let key = (namespace.to_owned(), service.to_owned());
         Ok(if self.missing.contains(&key) {
             Err("connection refused".into())
+        } else if let (Some(version), Some(asked)) = (&self.held, path.strip_prefix("/routes/")) {
+            Ok(if asked == version { 200 } else { 404 })
         } else {
             Ok(200)
         })
+    }
+    async fn config_value(
+        &self,
+        namespace: &str,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<String>, String> {
+        if self.unreachable {
+            return Err("the API server did not answer".into());
+        }
+        Ok(self
+            .config
+            .get(&(namespace.to_owned(), name.to_owned(), key.to_owned()))
+            .cloned())
     }
     async fn job(&self, _: &str, _: &str) -> Result<Option<JobState>, String> {
         Ok(Some(self.job.clone()))
@@ -719,4 +747,135 @@ fn a_new_install_s_job_ends_within_the_time_its_step_has() {
         Duration::from_secs(limit) + Duration::from_secs(5 * 60) <= tenir_keeper::APPLY_WITHIN,
         "{limit}s leave the keeper no time to see the end"
     );
+}
+
+/// The lab record with an agent, and the keeper itself in the record, and a
+/// cluster that runs it all: the door with its key relay on Tenir's own
+/// image, the keeper on the same, and the door's routes held.
+fn with_a_door(packs: &Index) -> (Snapshot, Fake) {
+    let record = built_with(packs, "agents", &["tenir"]);
+    let platform = &record.platforms[&lab()];
+    assert!(
+        platform.component("door").is_some(),
+        "an agent brings the door"
+    );
+    let tenir = tenir_packs::render::door::tenir_image(platform, packs);
+    assert_eq!(
+        tenir, "ghcr.io/tenir-dev/tenir:0.3.0",
+        "the keeper's own image"
+    );
+    let door = record
+        .files
+        .get("platform/lab/system/door/door.yaml")
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .expect("the door's Deployment is rendered");
+    assert!(
+        door.contains(&format!("image: {tenir}")),
+        "the key relay runs Tenir's own image: {door}"
+    );
+    let config =
+        String::from_utf8_lossy(&record.files["platform/lab/system/door/config.yaml"]).into_owned();
+    // `routes-version: |`, then the version on the next line.
+    let mut lines = config.lines();
+    lines
+        .find(|l| l.trim().starts_with("routes-version:"))
+        .expect("the ConfigMap holds the routes' version");
+    let version = lines.next().unwrap().trim().to_owned();
+    assert_eq!(version.len(), 64, "{config}");
+    let mut fake = Fake::healthy(packs);
+    let envoy = packs.get("door").unwrap().images["envoy"]
+        .as_str()
+        .to_owned();
+    fake.images.insert(
+        ("tenir-door".into(), "door".into()),
+        vec![envoy, tenir.clone()],
+    );
+    fake.images
+        .insert(("tenir-system".into(), "tenir-keeper".into()), vec![tenir]);
+    fake.sleeps.insert("worker".into(), 30);
+    fake.config.insert(
+        (
+            "tenir-door".into(),
+            "door-config".into(),
+            "routes-version".into(),
+        ),
+        format!("{version}\n"),
+    );
+    fake.held = Some(version);
+    (record, fake)
+}
+
+#[tokio::test]
+async fn tenir_s_own_image_passes_the_versions_check_of_the_door_and_the_keeper() {
+    let packs = Index::builtin().unwrap();
+    let (record, fake) = with_a_door(&packs);
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    for name in ["door/versions", "tenir/versions", "door/ready"] {
+        let found = row
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("no {name} in {row:#?}"));
+        assert_eq!(
+            found.result,
+            CheckResult::Passed,
+            "{name}: {}",
+            found.evidence
+        );
+    }
+}
+
+#[tokio::test]
+async fn another_image_beside_the_door_still_fails_its_versions_check() {
+    let packs = Index::builtin().unwrap();
+    let (record, mut fake) = with_a_door(&packs);
+    let other = format!("ghcr.io/tenir-dev/tenir:0.2.0@sha256:{}", "b".repeat(64));
+    fake.images
+        .get_mut(&("tenir-door".to_owned(), "door".to_owned()))
+        .unwrap()[1] = other.clone();
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/versions").unwrap();
+    assert_eq!(found.result, CheckResult::Failed);
+    assert!(
+        found
+            .evidence
+            .contains(&format!("tenir-door/door runs {other}")),
+        "an old release's relay is not Tenir's own image: {}",
+        found.evidence
+    );
+}
+
+#[tokio::test]
+async fn the_door_holds_the_routes_of_its_configmap_and_fetches_both_issuers_keys() {
+    let packs = Index::builtin().unwrap();
+    let (record, fake) = with_a_door(&packs);
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    for name in ["door/routes", "door/pod-keys", "door/actor-keys"] {
+        let found = row
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("no {name} in {row:#?}"));
+        assert_eq!(
+            found.result,
+            CheckResult::Passed,
+            "{name}: {}",
+            found.evidence
+        );
+    }
+    // Envoy kept older routes: the status listener answers 404 for these.
+    let (record, mut fake) = with_a_door(&packs);
+    fake.held = Some("0".repeat(64));
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/routes").unwrap();
+    assert_eq!(found.result, CheckResult::Failed);
+    assert!(
+        found.evidence.contains("answered 404") && found.evidence.contains("door-config"),
+        "{}",
+        found.evidence
+    );
+    // No version in the ConfigMap: nothing to hold.
+    let (record, mut fake) = with_a_door(&packs);
+    fake.config.clear();
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/routes").unwrap();
+    assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
 }

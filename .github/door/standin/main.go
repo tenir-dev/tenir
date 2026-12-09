@@ -1,0 +1,278 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// Stand-ins for what the door talks to, for CI's job `door` alone: a team's
+// session driver, Agent Substrate's router and Agent Substrate's issuer of
+// actor tokens. None of them is Tenir's or Agent Substrate's code; each does
+// just enough for the job to see what the door sends and what it lets
+// through.
+//
+//	standin driver --listen 127.0.0.3:9001 --team growth --cert … --key … --ca … --out <dir>
+//	standin router --listen 127.0.0.4:443 --cert … --key … --ca … --out <dir>
+//	standin issuer --listen 127.0.0.5:443 --cert … --key … --jwks <file>
+//
+// The driver serves Envoy's external authorisation and its access log
+// service on one port, over TLS, and asks for the door's client
+// certificate, as a driver does (design 19.6). It answers each check as the
+// request's header `x-test-answer` tells it:
+//
+//	own              OK, ate-target-actor: <route's team>/<agent>--s1
+//	other            OK, ate-target-actor: <the other team>/<agent>--s1
+//	prefix           OK, ate-target-actor: <route's team>x/<agent>--s1
+//	two              OK, two ate-target-actor values of the route's team,
+//	                 the second appended
+//	none             OK, and no header
+//	extra:<name>     OK with own's header, and <name>: forged
+//	remove:<name>    OK with own's header, and <name> removed
+//	deny             denied, 403
+//
+// It writes each check it got to <out>/checks.jsonl and each access log
+// entry to <out>/access.jsonl, one JSON object a line.
+//
+// The router echoes, as JSON, the request it got: its method, path and
+// headers. It asks for the door's client certificate, and writes each
+// request to <out>/router.jsonl. The issuer serves a JWKS at
+// /openid/v1/jwks.
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	accesslog "github.com/envoyproxy/go-control-plane/envoy/service/accesslog/v3"
+	auth "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"google.golang.org/genproto/googleapis/rpc/code"
+	"google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		log.Fatal("usage: standin driver|router|issuer [flags]")
+	}
+	mode := os.Args[1]
+	flags := flag.NewFlagSet(mode, flag.ExitOnError)
+	listen := flags.String("listen", "", "address to listen on")
+	cert := flags.String("cert", "", "serving certificate (PEM)")
+	key := flags.String("key", "", "serving key (PEM)")
+	ca := flags.String("ca", "", "CA that signs the door's client certificate (PEM)")
+	team := flags.String("team", "", "the driver's team")
+	out := flags.String("out", "", "where to write what came in")
+	jwks := flags.String("jwks", "", "the issuer's key set")
+	if err := flags.Parse(os.Args[2:]); err != nil {
+		log.Fatal(err)
+	}
+	pair, err := tls.LoadX509KeyPair(*cert, *key)
+	if err != nil {
+		log.Fatal(err)
+	}
+	config := &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
+	if *ca != "" {
+		pem, err := os.ReadFile(*ca)
+		if err != nil {
+			log.Fatal(err)
+		}
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(pem)
+		config.ClientCAs = pool
+		config.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	switch mode {
+	case "driver":
+		driver(*listen, config, *team, *out)
+	case "router":
+		serve(*listen, config, router(*out))
+	case "issuer":
+		body, err := os.ReadFile(*jwks)
+		if err != nil {
+			log.Fatal(err)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/openid/v1/jwks", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("content-type", "application/json")
+			_, _ = w.Write(body)
+		})
+		serve(*listen, config, mux)
+	default:
+		log.Fatalf("no mode %q", mode)
+	}
+}
+
+func serve(listen string, config *tls.Config, handler http.Handler) {
+	server := &http.Server{Addr: listen, Handler: handler, TLSConfig: config}
+	log.Printf("serving on %s", listen)
+	log.Fatal(server.ListenAndServeTLS("", ""))
+}
+
+// lines appends JSON lines to a file, one writer at a time.
+type lines struct {
+	mu   sync.Mutex
+	path string
+}
+
+func (l *lines) write(v any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	defer f.Close()
+	text, _ := json.Marshal(v)
+	_, _ = f.Write(append(text, '\n'))
+}
+
+func router(out string) http.Handler {
+	seen := &lines{path: filepath.Join(out, "router.jsonl")}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers := map[string][]string{}
+		for name, values := range r.Header {
+			headers[strings.ToLower(name)] = values
+		}
+		headers["host"] = []string{r.Host}
+		_, _ = io.Copy(io.Discard, r.Body)
+		echo := map[string]any{"method": r.Method, "path": r.URL.RequestURI(), "headers": headers}
+		seen.write(echo)
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(echo)
+	})
+}
+
+type authServer struct {
+	auth.UnimplementedAuthorizationServer
+	team   string
+	checks *lines
+}
+
+func header(name, value string, appendAction core.HeaderValueOption_HeaderAppendAction) *core.HeaderValueOption {
+	return &core.HeaderValueOption{
+		Header:       &core.HeaderValue{Key: name, Value: value},
+		AppendAction: appendAction,
+	}
+}
+
+func (s *authServer) Check(_ context.Context, req *auth.CheckRequest) (*auth.CheckResponse, error) {
+	asked := req.GetAttributes().GetRequest().GetHttp()
+	headers := asked.GetHeaders()
+	metadata, _ := protojson.Marshal(req.GetAttributes().GetMetadataContext())
+	s.checks.write(map[string]any{
+		"team":     s.team,
+		"path":     asked.GetPath(),
+		"headers":  headers,
+		"metadata": json.RawMessage(metadata),
+	})
+	// The route's mark says which agent: <team>/<agent>[/_candidate].
+	mark := headers["tenir-door-route"]
+	agent := "agent"
+	if parts := strings.Split(mark, "/"); len(parts) >= 2 {
+		agent = parts[1]
+	}
+	other := "claims"
+	if s.team == "claims" {
+		other = "growth"
+	}
+	own := fmt.Sprintf("%s/%s--s1", s.team, agent)
+	set := header("ate-target-actor", own, core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)
+	ok := func(headers []*core.HeaderValueOption, remove []string) *auth.CheckResponse {
+		return &auth.CheckResponse{
+			Status: &status.Status{Code: int32(code.Code_OK)},
+			HttpResponse: &auth.CheckResponse_OkResponse{OkResponse: &auth.OkHttpResponse{
+				Headers:         headers,
+				HeadersToRemove: remove,
+			}},
+		}
+	}
+	answer := headers["x-test-answer"]
+	switch {
+	case answer == "" || answer == "own":
+		return ok([]*core.HeaderValueOption{set}, nil), nil
+	case answer == "other":
+		return ok([]*core.HeaderValueOption{header("ate-target-actor", fmt.Sprintf("%s/%s--s1", other, agent),
+			core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)}, nil), nil
+	case answer == "prefix":
+		return ok([]*core.HeaderValueOption{header("ate-target-actor", fmt.Sprintf("%sx/%s--s1", s.team, agent),
+			core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)}, nil), nil
+	case answer == "two":
+		// Envoy's external authorisation reads the old `append` field, not
+		// `append_action`: a second value set with append_action alone
+		// replaces the first.
+		second := header("ate-target-actor", fmt.Sprintf("%s/%s--s2", s.team, agent), core.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD)
+		second.Append = wrapperspb.Bool(true)
+		return ok([]*core.HeaderValueOption{set, second}, nil), nil
+	case answer == "none":
+		return ok(nil, nil), nil
+	case strings.HasPrefix(answer, "extra:"):
+		return ok([]*core.HeaderValueOption{set, header(strings.TrimPrefix(answer, "extra:"), "forged",
+			core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)}, nil), nil
+	case strings.HasPrefix(answer, "remove:"):
+		return ok([]*core.HeaderValueOption{set}, []string{strings.TrimPrefix(answer, "remove:")}), nil
+	default:
+		return &auth.CheckResponse{
+			Status: &status.Status{Code: int32(code.Code_PERMISSION_DENIED)},
+			HttpResponse: &auth.CheckResponse_DeniedResponse{DeniedResponse: &auth.DeniedHttpResponse{
+				Status: &typev3.HttpStatus{Code: typev3.StatusCode_Forbidden},
+				Body:   "denied by the driver\n",
+			}},
+		}, nil
+	}
+}
+
+type logServer struct {
+	accesslog.UnimplementedAccessLogServiceServer
+	team    string
+	entries *lines
+}
+
+func (s *logServer) StreamAccessLogs(stream accesslog.AccessLogService_StreamAccessLogsServer) error {
+	for {
+		message, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, entry := range message.GetHttpLogs().GetLogEntry() {
+			request := entry.GetRequest()
+			s.entries.write(map[string]any{
+				"team":    s.team,
+				"log":     message.GetIdentifier().GetLogName(),
+				"path":    request.GetPath(),
+				"status":  entry.GetResponse().GetResponseCode().GetValue(),
+				"headers": request.GetRequestHeaders(),
+				"route":   entry.GetCommonProperties().GetRouteName(),
+			})
+		}
+	}
+}
+
+func driver(listen string, config *tls.Config, team, out string) {
+	config.NextProtos = []string{"h2"}
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
+	auth.RegisterAuthorizationServer(server, &authServer{team: team, checks: &lines{path: filepath.Join(out, "checks.jsonl")}})
+	accesslog.RegisterAccessLogServiceServer(server, &logServer{team: team, entries: &lines{path: filepath.Join(out, "access.jsonl")}})
+	socket, err := net.Listen("tcp", listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("driver of %s on %s", team, listen)
+	log.Fatal(server.Serve(socket))
+}

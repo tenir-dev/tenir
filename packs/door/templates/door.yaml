@@ -25,6 +25,9 @@ spec:
         app.kubernetes.io/name: door
     spec:
       serviceAccountName: door
+      # No container gets the account's token unless it mounts it: only the
+      # key relay does, below. Envoy holds no token.
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -52,9 +55,18 @@ spec:
               drop: [ALL]
           ports:
             - { name: https, containerPort: 8443 }
+            - { name: ready, containerPort: 8081 }
+            - { name: status, containerPort: 8090 }
+          # Ready while Envoy serves: Envoy answers the probe itself. An
+          # issuer that cannot be reached for a moment does not take the pod
+          # out of the Service while its cached keys still verify tokens; the
+          # keeper's checks of the status listener say whether each issuer's
+          # keys can be fetched.
           readinessProbe:
-            tcpSocket: { port: 8443 }
-            periodSeconds: 2
+            httpGet: { path: /ready, port: 8081 }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
           lifecycle:
             preStop:
               sleep:
@@ -67,10 +79,37 @@ spec:
             - { name: serving, mountPath: /run/door/serving, readOnly: true }
             - { name: client, mountPath: /run/door/client, readOnly: true }
             - { name: servicedns-ca, mountPath: /run/door/servicedns-ca, readOnly: true }
+            # Envoy's admin socket, in a volume that no other container mounts.
+            - { name: admin, mountPath: /run/door/admin }
+        # The key relay: Tenir's image, the one the keeper's own Deployment
+        # runs, which reads the API server's signing keys with this pod's
+        # account and serves them to Envoy on the pod's loopback address, and
+        # does nothing else. It sees no request, and holds no certificate: the
+        # door's identity towards the router is mounted into Envoy alone. Its
+        # image and arguments come from crates/tenir-packs/src/render/door.rs
+        # (tenir_image, KEY_RELAY). It has no readiness probe: the door is
+        # ready while Envoy serves, and Envoy holds the keys it last fetched.
+        - name: key-relay
+          image: {{ door.relayImage }}
+          args: {{ door.relay | tojson }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 64Mi }
+          volumeMounts:
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
       volumes:
         - name: config
           configMap:
             name: door-config
+        - name: admin
+          emptyDir: {}
         # The serving certificate, for the names of the Service `agents`.
         - name: serving
           projected:
@@ -88,6 +127,19 @@ spec:
                   signerName: podidentity.podcert.ate.dev/identity
                   keyType: ECDSAP256
                   credentialBundlePath: credential-bundle.pem
+        # The account's token, for the API server's audience, and the
+        # cluster's CA: what the key relay reads the keys with, where a
+        # Kubernetes client looks for them.
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - { key: ca.crt, path: ca.crt }
         - name: servicedns-ca
           projected:
             sources:
@@ -119,3 +171,16 @@ spec:
     app.kubernetes.io/name: door
   ports:
     - { name: https, port: 443, targetPort: 8443 }
+---
+# The door's status, for the keeper's checks: the network policy admits the
+# keeper's namespace to it, and nobody else.
+apiVersion: v1
+kind: Service
+metadata:
+  name: door-status
+  namespace: {{ params.namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: door
+  ports:
+    - { name: status, port: 8090, targetPort: 8090 }

@@ -314,6 +314,7 @@ fn wait(check: &PlatformCheckKind) -> Option<String> {
             "until kubectl get clustertrustbundles -o jsonpath='{{.items[*].spec.signerName}}' | grep -qF '{signer}'; do sleep 5; done"
         )),
         PlatformCheckKind::Http { .. }
+        | PlatformCheckKind::RoutesHeld { .. }
         | PlatformCheckKind::PoolsRolled { .. }
         | PlatformCheckKind::PreStopSleep { .. }
         | PlatformCheckKind::CanaryTask => None,
