@@ -1924,7 +1924,11 @@ fn with_registry(case: &str, registry: &str) -> Generated {
     let dir = fixtures().join(case);
     let mut files = BTreeMap::new();
     for entry in walk(&dir) {
-        let path = entry.strip_prefix(&dir).unwrap().to_string_lossy().into_owned();
+        let path = entry
+            .strip_prefix(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let mut bytes = std::fs::read(&entry).unwrap();
         if path == "charter/lab.yaml" {
             let text = String::from_utf8(bytes).unwrap();
@@ -1934,14 +1938,16 @@ fn with_registry(case: &str, registry: &str) -> Generated {
                 .map(|l| format!("{l}\n"))
                 .unwrap_or_default();
             // A `mustReuse` left with nothing under it is an empty map.
-            let kept: Vec<String> = text.replace(&older, "").lines().map(str::to_owned).collect();
+            let kept: Vec<String> = text
+                .replace(&older, "")
+                .lines()
+                .map(str::to_owned)
+                .collect();
             let lines: Vec<String> = kept
                 .iter()
                 .enumerate()
                 .map(|(i, line)| {
-                    let empty = kept
-                        .get(i + 1)
-                        .is_none_or(|next| !next.starts_with(' '));
+                    let empty = kept.get(i + 1).is_none_or(|next| !next.starts_with(' '));
                     if line == "mustReuse:" && empty {
                         "mustReuse: {}".to_owned()
                     } else {
@@ -2075,7 +2081,10 @@ fn the_keeper_and_its_accounts_use_the_secrets_the_charter_names() {
         config(&named)["TENIR_REGISTRY_READ_SECRET"],
         "acme-registry-read"
     );
-    assert_eq!(read_volume(&named)["secret"]["secretName"], "acme-registry-read");
+    assert_eq!(
+        read_volume(&named)["secret"]["secretName"],
+        "acme-registry-read"
+    );
     assert_eq!(read_volume(&named)["secret"]["optional"], true);
     let named_on = pull_secrets(&named);
     assert!(
@@ -2112,7 +2121,10 @@ fn the_keeper_and_its_accounts_use_the_secrets_the_charter_names() {
         let tree = tree(charter);
         assert!(config(&tree).get("TENIR_REGISTRY_READ").is_none());
         assert!(config(&tree).get("TENIR_REGISTRY_READ_SECRET").is_none());
-        assert_eq!(read_volume(&tree)["secret"]["secretName"], "tenir-registry-read");
+        assert_eq!(
+            read_volume(&tree)["secret"]["secretName"],
+            "tenir-registry-read"
+        );
         assert!(pull_secrets(&tree).iter().all(Value::is_null));
     }
 }

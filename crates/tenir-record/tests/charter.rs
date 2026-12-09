@@ -94,7 +94,11 @@ fn the_registry_block_names_what_the_older_form_fixed() {
     assert_eq!(named.pull_secret(), Some("acme-registry-pull"));
     assert_eq!(
         named.named_secrets(),
-        ["acme-registry-push", "acme-registry-read", "acme-registry-pull"]
+        [
+            "acme-registry-push",
+            "acme-registry-read",
+            "acme-registry-pull"
+        ]
     );
 
     // Without a mirror, pack images come from where the release pins them,
