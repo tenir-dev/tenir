@@ -114,13 +114,15 @@ done
 test "$(docker inspect -f '{{json .Config.Healthcheck.Test}}' "${tag}-notes")" = '["CMD","/notes","healthcheck","/healthz"]'
 
 # On a stop it ends by itself and promptly: it traps no SIGTERM, and the
-# platform relies on that. Exit code 143 is 128 and SIGTERM; a process that
-# had to be killed after the timeout would show 137, and take the whole 30 s.
+# platform relies on that. Go's runtime ends a process that took SIGTERM with
+# no handler of its own with exit code 2 (a shell would show 143, 128 and
+# SIGTERM). A process that had to be killed after the timeout shows 137 and
+# takes the whole 30 s.
 began="$(date +%s)"
 docker stop -t 30 "${tag}-notes" >/dev/null
 took=$(( $(date +%s) - began ))
 code="$(docker inspect -f '{{.State.ExitCode}}' "${tag}-notes")"
-[[ "${code}" == 143 ]] || { echo "the notes agent exited with ${code} on a stop, not 143 (SIGTERM)" >&2; exit 1; }
+[[ "${code}" == 2 || "${code}" == 143 ]] || { echo "the notes agent exited with ${code} on a stop, not on SIGTERM (2 or 143)" >&2; exit 1; }
 (( took < 10 )) || { echo "the notes agent took ${took} s to end on a stop" >&2; exit 1; }
 docker rm "${tag}-notes" >/dev/null
 
