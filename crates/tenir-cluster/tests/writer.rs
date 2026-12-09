@@ -229,6 +229,62 @@ async fn takes_over_a_stale_lease_unless_it_loses_the_race() {
     }
 }
 
+/// A judged take compares no clock: another holder's lease is fresh or
+/// stale as the caller says, whatever its renewal time, and the caller is
+/// shown what changes with every write. A lease renewed, by its holder's
+/// clock, an hour ago is held while the caller says fresh; one renewed an
+/// hour from now is taken when the caller says stale.
+#[tokio::test]
+async fn a_judged_take_goes_by_the_caller_s_word_not_the_clocks() {
+    for (renewed, fresh, expected) in [
+        (
+            "2026-11-17T11:00:00Z",
+            true,
+            Taken::ByOther {
+                holder: "keeper-a".into(),
+            },
+        ),
+        ("2026-11-17T13:00:00Z", false, Taken::Held),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("{LEASES}/tenir-keeper")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(lease("keeper-a", renewed)))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("{LEASES}/tenir-keeper")))
+            .and(body_partial_json(json!({
+                "metadata": { "resourceVersion": "7" },
+                "spec": { "holderIdentity": "keeper-b", "leaseTransitions": 3 },
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(lease("keeper-b", "2026-11-17T12:00:00Z")),
+            )
+            .expect(u64::from(!fresh))
+            .mount(&server)
+            .await;
+        let writer = writer(&server).await;
+        let mut seen = None;
+        let taken = writer
+            .take_lease_judged(&config(), noon(), |s| {
+                seen = Some(s.clone());
+                fresh
+            })
+            .await
+            .unwrap();
+        assert_eq!(taken, expected, "renewed {renewed}");
+        assert_eq!(
+            seen,
+            Some(tenir_cluster::lease::Seen {
+                holder: "keeper-a".into(),
+                version: "7".into(),
+                duration: Duration::from_secs(30),
+            })
+        );
+    }
+}
+
 /// On a real cluster, with `TENIR_TEST_KUBECONFIG` naming its kubeconfig and
 /// the namespace `tenir-system` in it: a Job runs to its result, and a lease
 /// is held, refused to a second keeper and given back.

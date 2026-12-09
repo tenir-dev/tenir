@@ -24,6 +24,19 @@ pub struct LeaseConfig {
     pub duration: Duration,
 }
 
+/// Another holder's lease, as a replica read it, for a replica that judges
+/// for itself whether it is fresh ([`Writer::take_lease_judged`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    /// Who holds it.
+    pub holder: String,
+    /// What changes with every write of the lease, its renewals included:
+    /// its `resourceVersion`.
+    pub version: String,
+    /// How long it lasts without a renewal, as its holder wrote it.
+    pub duration: Duration,
+}
+
 /// What became of an attempt to take the lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Taken {
@@ -38,11 +51,68 @@ impl Writer {
     /// that its holder stopped renewing for longer than its duration is
     /// taken over.
     pub async fn take_lease(&self, config: &LeaseConfig, now: SystemTime) -> Result<Taken, Error> {
+        let at = Timestamp::try_from(now)
+            .map_err(|e| Error::Missing(format!("a time Kubernetes can hold: {e}")))?;
+        self.take_with(config, now, |_, spec| {
+            let held_for = spec
+                .lease_duration_seconds
+                .unwrap_or_else(|| seconds(config.duration));
+            spec.renew_time
+                .as_ref()
+                .map(|t| t.0)
+                .is_some_and(|renewed| {
+                    at.duration_since(renewed) < SignedDuration::from_secs(i64::from(held_for))
+                })
+        })
+        .await
+    }
+
+    /// Takes the lease, or renews it if this holder has it already, as
+    /// [`Writer::take_lease`] does, except that whether another holder's
+    /// lease is fresh is `fresh`'s to say, from what was read: no clock is
+    /// compared. A replica that judges by how long it has itself seen the
+    /// lease unchanged, on its own monotonic clock, is safe from a holder
+    /// whose clock is off (design 19.9). `now` is written as the renewal's
+    /// time, which nobody compares.
+    pub async fn take_lease_judged(
+        &self,
+        config: &LeaseConfig,
+        now: SystemTime,
+        fresh: impl FnOnce(&Seen) -> bool,
+    ) -> Result<Taken, Error> {
+        self.take_with(config, now, |current, spec| {
+            fresh(&Seen {
+                holder: spec.holder_identity.clone().unwrap_or_default(),
+                version: current
+                    .metadata
+                    .resource_version
+                    .clone()
+                    .unwrap_or_default(),
+                duration: Duration::from_secs(
+                    u64::try_from(
+                        spec.lease_duration_seconds
+                            .unwrap_or_else(|| seconds(config.duration)),
+                    )
+                    .unwrap_or(0),
+                ),
+            })
+        })
+        .await
+    }
+
+    /// The take of both: `fresh` says whether another holder's lease, as
+    /// read, still holds.
+    async fn take_with(
+        &self,
+        config: &LeaseConfig,
+        now: SystemTime,
+        fresh: impl FnOnce(&Lease, &LeaseSpec) -> bool,
+    ) -> Result<Taken, Error> {
         self.check(&config.namespace)?;
         let now = Timestamp::try_from(now)
             .map_err(|e| Error::Missing(format!("a time Kubernetes can hold: {e}")))?;
         let leases: Api<Lease> = Api::namespaced(self.client.clone(), &config.namespace);
-        let seconds = i32::try_from(config.duration.as_secs()).unwrap_or(i32::MAX);
+        let seconds = seconds(config.duration);
         let Some(current) = leases.get_opt(&config.name).await? else {
             let lease = Lease {
                 metadata: ObjectMeta {
@@ -66,12 +136,7 @@ impl Writer {
         let spec = current.spec.clone().unwrap_or_default();
         let holder = spec.holder_identity.clone().unwrap_or_default();
         let mine = holder == config.holder;
-        let renewed = spec.renew_time.as_ref().map(|t| t.0);
-        let held_for = spec.lease_duration_seconds.unwrap_or(seconds);
-        let fresh = renewed.is_some_and(|at| {
-            now.duration_since(at) < SignedDuration::from_secs(i64::from(held_for))
-        });
-        if !mine && !holder.is_empty() && fresh {
+        if !mine && !holder.is_empty() && fresh(&current, &spec) {
             return Ok(Taken::ByOther { holder });
         }
         let mut next = current.clone();
@@ -115,6 +180,11 @@ impl Writer {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+/// A duration in whole seconds, as a Lease holds it.
+fn seconds(duration: Duration) -> i32 {
+    i32::try_from(duration.as_secs()).unwrap_or(i32::MAX)
 }
 
 /// A write that lost a race to another keeper.
