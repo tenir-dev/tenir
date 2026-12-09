@@ -294,7 +294,7 @@ From this release the new workflow reads no workload's image, and the keeper che
 1. **Move the keeper first.** Let it move itself to this release, and check that it judges `main`: its Argo CD applications must keep a pin. If its log says `Argo CD's applications do not keep a pin yet`, do not go on: let the platform's next change bring the new applications. Where Tenir reuses your own Argo CD, apply them again from the record. The log must not say that line after the keeper starts again.
 2. **Give the keeper the registry's read credentials**, in the Secret `tenir-registry-read`, if the registry is private.
 3. **Replace the workflow**, as above. Until you do, a placement's check fails with a message that the sign-in cannot be read: the old workflow's container cannot read the runner's sign-in, and `tenir verify` no longer goes on without it.
-4. **Clean up the secret `TENIR_REGISTRY_AUTH`.** Onboarding may have put push credentials there when it got no `--registry-read-auth`. Replace them with read-only ones, or delete the secret if the workflow's own token can pull Tenir's image.
+4. **Clean up the secret `TENIR_REGISTRY_AUTH`.** The onboarding of 0.8.1 and earlier may have put push credentials there when it got no read-only file. Replace them with read-only ones, or delete the secret if the workflow's own token can pull Tenir's image.
 
 ## An upgrade on GKE
 

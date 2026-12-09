@@ -44,7 +44,7 @@ gh run download --repo tenir-dev/tenir --name tenir-images-0.8.1 --dir tenir-ima
 tenir copy-images --to registry.example.com/acme --registry-config push.json --from-layouts tenir-images
 ```
 
-Starting the workflow needs write access to `tenir-dev/tenir`, and `gh run download` needs a GitHub sign-in. Carry the folder to the machine that copies. `tenir onboard --images-from tenir-images` copies from the same folder in its step `images`. Every manifest and blob is checked against its digest as it is read.
+Starting the workflow needs write access to `tenir-dev/tenir`, and `gh run download` needs a GitHub sign-in. Carry the folder to the machine that copies, and copy from it into your mirror with `tenir copy-images --from-layouts tenir-images`. Every manifest and blob is checked against its digest as it is read.
 
 ## The acceptance run
 

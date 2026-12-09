@@ -12,9 +12,9 @@ To take each step yourself instead, follow [onboarding by hand](guides/onboardin
 | A Kubernetes cluster you may install on, as a context of your kubeconfig, with about 6 CPUs and 8 GiB of memory free | Tenir and the platform it builds run there. Any cluster is one: a cloud's, k3s, or kind, k3d or minikube on a laptop. The platform's own pods request about 5 CPUs and 5 GiB; [How the upstream projects behave](reference/upstream.md#agent-substrates-requests-as-tenir-installs-it) lists them. |
 | A default StorageClass that can make a 500 GiB volume and a 10 GiB one | Agent Substrate's bundled PostgreSQL claims 500 GiB, ReadWriteOnce, and AX's claims 10 GiB, both from the cluster's default StorageClass. A cloud's disk quota must allow them, or the volume is never made and the install fails. `tenir onboard --database-volume-size 100Gi` claims a smaller volume for Agent Substrate, and `--database-storage-class <class>` claims it from another StorageClass. Or make a StorageClass of a cheaper kind the default, or ask for a higher quota. |
 | A Linux kernel 6.7 or newer, or 6.6.23 or newer in the 6.6 series, on the cluster's nodes | Agent Substrate's image cache needs overlayfs's `lowerdir+` option |
-| A registry path, such as `ghcr.io/acme/agents`, that the cluster's nodes and pods can read, and a file of credentials that push to it | The cluster pulls every image it runs from it, and the keeper checks the images in it. The images that onboarding copies there take 4.6 GB. The file is a Docker configuration whose `auths` hold the credentials, or one line `<user>:<token>`. |
-| A read-only file for the same registry, on a free GitHub plan | The gate's workflow pulls Tenir's own image from your registry, and nothing else. The record's writers can read the credentials it does that with, so it gets this file through `--registry-read-auth`, not the push file. |
-| Nodes that read the registry themselves | Agent Substrate's `atelet` pulls sandbox images through the node's own credentials or anonymously, never through a pull secret: public images, GKE with Artifact Registry, or an image credential provider on each k3s node. When the registry asks the nodes to sign in, give `tenir onboard` the provider's two paths on the nodes, `--image-credential-provider-config` (its config file) and `--image-credential-provider-bin-dir` (its plugins' folder): on GKE, for example, `/etc/srv/kubernetes/cri_auth_config.yaml` and `/home/kubernetes/bin`. |
+| A registry path, such as `registry.example.com/acme/agents`, that the cluster's pods can reach, and a Secret in `tenir-system` that may push to it | Tenir pushes the images it builds there, each team's wrapped image and the sample's, and the keeper checks the images in it. You make the Secret, of type `kubernetes.io/dockerconfigjson`, from a Docker configuration whose `auths` hold the credentials you choose to give; onboarding names it, `tenir-registry-push` unless you give `--push-secret`, and waits for it. The pack images come from where the release pins them, or from a mirror of yours with `--mirror`, which you fill yourself, such as with `tenir copy-images --to <mirror>`: they take 4.6 GB. |
+| A read-only Docker configuration, when a registry asks for a sign-in | The gate's workflow on GitHub's runners pulls Tenir's own image, and nothing else, from where the release publishes it, which needs no sign-in. When that image, or your registry, asks for one, the step `gate` waits until you set the record's secret `TENIR_REGISTRY_AUTH` from this file, with the `gh secret set` command it prints. Give it read-only credentials: the record's writers can read them. |
+| Nodes that read the registry themselves | Agent Substrate's `atelet` pulls sandbox images through the node's own credentials or anonymously, never through a pull secret: for example public images, a cloud's registry that its nodes may read, or an image credential provider on each node. When the registry asks the nodes to sign in, give `tenir onboard` the provider's two paths on the nodes, `--image-credential-provider-config` (its config file) and `--image-credential-provider-bin-dir` (its plugins' folder): on GKE, for example, `/etc/srv/kubernetes/cri_auth_config.yaml` and `/home/kubernetes/bin`. |
 | A bucket for snapshots, and its credentials on the cluster | Agent Substrate keeps its snapshots there, through its object-store plugin, which speaks S3 and GCS. You give `tenir onboard` its settings, and make a Secret of its keys in `ate-system`, which onboarding names and waits for. Tenir has kept snapshots in an S3-compatible store; Agent Substrate's own GCS backend, which reaches a bucket with the pods' identity and no key, has not run with Tenir yet. [Tenir on GKE](guides/gke.md) shows how it is set up. |
 | [`gh`](https://cli.github.com/), signed in, with the scopes `repo`, `read:org` and `workflow` | Creates the record repository and its gate, as you. `gh auth login` gives the first two, and `gh auth refresh -h github.com -s workflow` adds the third. |
 | A GitHub account or organisation, on any plan | Holds the record. No paid plan and no runner of yours: the gate runs on GitHub's own runners, and the keeper enforces it on every account. Where the plan allows a ruleset on a private repository, onboarding adds one, so that GitHub enforces the gate too. |
@@ -23,7 +23,7 @@ On Google Kubernetes Engine, [Tenir on GKE](guides/gke.md) gives the tested clus
 
 `tenir onboard discover`, in step 2, reports what [`tenir preflight`](reference/cli.md#tenir-preflight) finds on the cluster, and reads the registry, and it says what to change. The step `preflight` of `tenir onboard` then checks each requirement, the settings for snapshots and their Secret too, and stops on one that is not met. It does not need the kernel's memory pressure counters (PSI), but without them Tenir does not learn that a run was killed for memory. Rancher Desktop's VM has them off; [onboarding by hand](guides/onboarding-by-hand.md#what-you-need) says how to see them.
 
-Nothing else: `tenir onboard` needs no Docker, Go, Rust, `kubectl`, `crane` or `jq`, and runs no runner of yours. You make the bucket's Secret yourself, with `kubectl` or any tool that writes a Secret.
+Nothing else: `tenir onboard` needs no Docker, Go, Rust, `kubectl`, `crane` or `jq`, and runs no runner of yours. You make the registry's and the bucket's Secrets yourself, with `kubectl` or any tool that writes a Secret.
 
 ## 1. Install Tenir
 
@@ -43,7 +43,15 @@ It reads the machine, GitHub, your cluster through the context and the registry,
 
 ## 3. Onboard
 
-For a bucket in an S3-compatible store, first put its keys in a Secret in `ate-system`, from a file of two lines, `AWS_ACCESS_KEY_ID=` and `AWS_SECRET_ACCESS_KEY=`. Write them as plain `NAME=value` lines, with no quotes and no `export`: `kubectl` keeps quotes in a value and refuses a line that starts with `export`.
+First put the registry's push credentials in a Secret in `tenir-system`, from a Docker configuration whose `auths` hold them, with the rights you choose to give:
+
+```bash
+kubectl --context <your-context> create namespace tenir-system
+kubectl --context <your-context> -n tenir-system create secret generic tenir-registry-push \
+  --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<Docker configuration>
+```
+
+For a bucket in an S3-compatible store, also put its keys in a Secret in `ate-system`, from a file of two lines, `AWS_ACCESS_KEY_ID=` and `AWS_SECRET_ACCESS_KEY=`. Write them as plain `NAME=value` lines, with no quotes and no `export`: `kubectl` keeps quotes in a value and refuses a line that starts with `export`.
 
 ```bash
 kubectl --context <your-context> create namespace ate-system
@@ -53,16 +61,16 @@ kubectl --context <your-context> -n ate-system create secret generic snapshot-ke
 Then give onboarding the bucket as Agent Substrate names it, and the Secret:
 
 ```bash
-tenir onboard --context <your-context> --registry <your-registry> --registry-auth <push file> \
+tenir onboard --context <your-context> --registry <your-registry> \
   --snapshot-setting storage.snapshotLocation=s3://<bucket>/ --snapshot-setting storage.bucketName=<bucket> \
   --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=<url> \
   --snapshot-plugin-env AWS_REGION=<region> --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true \
   --snapshot-secret snapshot-keys
 ```
 
-Tenir passes these on to Agent Substrate unchanged, and never reads the Secret. Without it, the step `preflight` prints the two `kubectl` commands and waits. Add `--registry-read-auth <read-only file>` on a free plan. Tenir copies its own images from `ghcr.io/tenir-dev` into your registry itself, with no sign-in. On a machine that cannot reach `ghcr.io`, add `--images-from <folder>`, a folder that holds the images as files, as [Releasing](contributing/releasing.md#tenirs-images-as-files) says. `--kubeconfig <file>` names a kubeconfig other than the default, and `--pull-secret` writes a pull secret for kubelet's pulls of Tenir's own images. [The reference](reference/cli.md#tenir-onboard) has every flag.
+Tenir passes these on to Agent Substrate unchanged, and never reads either Secret. Without one, the step `preflight` prints the `kubectl` commands that make it and waits. `--read-secret <name>` names another Secret that the keeper reads the registry with, `--pull-secret <name>` one that Tenir's service accounts name for kubelet's pulls of Tenir's own images, and `--mirror <path>` a mirror that every pack image is pulled from: you copy the images in, and onboarding checks that they are there. `--kubeconfig <file>` names a kubeconfig other than the default. [The reference](reference/cli.md#tenir-onboard) has every flag.
 
-It runs the plan's steps in order, and keeps the context, the registry and the settings for snapshots for the runs after. It copies the release's images into your registry before it tries the gate, since the gate's workflow pulls Tenir's own image from there. Before its first change on each side it asks once: before it installs Tenir on your cluster, and before it creates the record repository on GitHub. Later it asks twice more, in your name as ops: to approve the platform's first build, and to approve the sample task's placement, the two pull requests that the charter asks ops about. `--yes` answers the first two questions beforehand, and `--approve build,placement` the last two.
+It runs the plan's steps in order, and keeps the context, the registry, its Secrets' names and the settings for snapshots for the runs after. It pins Tenir's own image by its digest before it tries the gate, and with `--mirror` checks that the mirror holds every image the release runs; it copies nothing. Before its first change on each side it asks once: before it installs Tenir on your cluster, and before it creates the record repository on GitHub. Later it asks twice more, in your name as ops: to approve the platform's first build, and to approve the sample task's placement, the two pull requests that the charter asks ops about. `--yes` answers the first two questions beforehand, and `--approve build,placement` the last two.
 
 If a step stops, it says why. Run `tenir onboard` again once that is fixed: it goes on from the step after the last one done.
 
