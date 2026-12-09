@@ -64,6 +64,12 @@ struct Rig {
 /// A stand-in with one active worker `w1`, one template `t` (400m, 200 MiB,
 /// a kept directory) and the client that calls it once per call.
 async fn rig() -> Rig {
+    rig_retrying(1).await
+}
+
+/// The same, with a client that makes up to `attempts` calls where one is
+/// retryable (`UNAVAILABLE`, `ABORTED`).
+async fn rig_retrying(attempts: u32) -> Rig {
     let fake = Fake::new();
     let serving = fake.serve().await;
     let config = Config {
@@ -77,7 +83,7 @@ async fn rig() -> Rig {
             suspend: Duration::from_secs(5),
         },
         retry: Retry {
-            attempts: 1,
+            attempts,
             first: Duration::from_millis(1),
             longest: Duration::from_millis(1),
         },
@@ -190,9 +196,11 @@ async fn c4_a_memory_kill_is_crashed_at_once_with_its_message_and_time() {
     assert_eq!(crash.crash_time, stamp(r.fake.now()));
     let answer = r.fake.request(A, "m1");
     assert_eq!(answer.status, 503);
+    // The router's text, as run 13 `checks-b/c04.log` line 124 has it: a
+    // colon after `got`, none after `want`.
     assert_eq!(
         answer.message,
-        "actor growth/m1 unavailable: AssignWorker prerequisite not met for Actor: growth/m1 (got: ACTOR_STATE_CRASHED, want: ACTOR_STATE_SUSPENDED)"
+        "actor growth/m1 unavailable: AssignWorker prerequisite not met for Actor: growth/m1 (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)"
     );
     let reverted = r.control.revert_actor(A, "m1").await.unwrap();
     assert_eq!(reverted.state(), ate::ActorState::Suspended);
@@ -264,8 +272,10 @@ async fn proto_a_revert_after_an_asynchronous_suspend_goes_back_to_the_durable_s
     );
 }
 
-// C5: a synchronous suspend returns when the snapshot is durable; an
-// asynchronous one before.
+// C5: a synchronous suspend returns when the snapshot is durable (run 13
+// `checks-a/c05.log` lines 21 to 52: after generation 2, only generation 2 is
+// listed, `COMPLETED`); an asynchronous one before (lines 69 to 127:
+// generation 2 `COMPLETED` and generation 3 `PENDING`).
 
 #[tokio::test]
 async fn c5_a_synchronous_suspend_is_durable_and_an_asynchronous_one_is_pending_until_it_ends() {
@@ -281,6 +291,8 @@ async fn c5_a_synchronous_suspend_is_durable_and_an_asynchronous_one_is_pending_
         snapshot_states(&asynchronous),
         [(1, COMPLETED), (2, PENDING)]
     );
+    // A synchronous suspend replaced the older snapshot; an asynchronous one
+    // did not.
     assert_eq!(
         asynchronous
             .status
@@ -291,8 +303,11 @@ async fn c5_a_synchronous_suspend_is_durable_and_an_asynchronous_one_is_pending_
     );
 
     assert!(r.fake.finish_upload(A, "a1"));
+    // Run 13 `checks-a/c05.log` line 128: once the upload has ended, the
+    // older durable snapshot (generation 2 there) is still listed, in this
+    // order, both `COMPLETED`.
     let done = r.control.get_actor(A, "a1").await.unwrap();
-    assert_eq!(snapshot_states(&done), [(2, COMPLETED)]);
+    assert_eq!(snapshot_states(&done), [(1, COMPLETED), (2, COMPLETED)]);
     assert!(!r.fake.finish_upload(A, "a1"), "nothing is pending now");
 }
 
@@ -470,8 +485,15 @@ async fn c6_a_drained_worker_shows_draining_at_once_and_takes_no_new_actor() {
     assert_eq!(r.fake.request(A, "a2").worker.as_deref(), Some("w2"));
 }
 
+// After SIGTERM: run 13 `checks-c/c06.log` lines 28 to 42 and run 17
+// `checks-c/c06b.log` lines 43 to 57. The driver's synchronous suspend fails
+// `UNAVAILABLE`; the actor is `SUSPENDING` and a request gets the router's
+// text with `got: ACTOR_STATE_SUSPENDING`; `CRASHED` is seen only after the old
+// pod is gone, six seconds and more later (`c06.log` line 46: 6 s; `c06b.log`
+// line 54: 11.7 s).
 #[tokio::test]
-async fn c6_a_plain_image_dies_of_sigterm_and_its_synchronous_suspend_fails() {
+async fn c6_after_sigterm_a_plain_images_synchronous_suspend_fails_and_the_actor_is_suspending_until_its_pod_is_gone()
+ {
     let r = rig().await;
     r.fake
         .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
@@ -482,9 +504,9 @@ async fn c6_a_plain_image_dies_of_sigterm_and_its_synchronous_suspend_fails() {
     r.fake.drain_worker("w1");
     r.fake.sigterm_worker("w1");
 
-    // The actor stays RUNNING and its requests get the 503 of C4.
+    // Before the driver's suspend the actor still reads `RUNNING` (`c06.log`
+    // line 28, the state read). What a request gets in between was not seen.
     assert_eq!(r.state("a1").await, ate::ActorState::Running);
-    assert_eq!(r.fake.request(A, "a1").status, 503);
     let error = r
         .control
         .suspend_actor(A, "a1", Durability::Synchronous)
@@ -494,15 +516,78 @@ async fn c6_a_plain_image_dies_of_sigterm_and_its_synchronous_suspend_fails() {
         panic!("not unavailable: {error}");
     };
     assert!(text.contains("the worker is unavailable: connection error"));
-    assert_eq!(r.state("a1").await, ate::ActorState::Crashed);
 
-    // After a revert it resumes on another worker: `unsaved` is lost.
-    r.control.revert_actor(A, "a1").await.unwrap();
+    assert_eq!(r.state("a1").await, ate::ActorState::Suspending);
+    let answer = r.fake.request(A, "a1");
+    assert_eq!(answer.status, 503);
+    assert_eq!(
+        answer.message,
+        "actor growth/a1 unavailable: AssignWorker prerequisite not met for Actor: growth/a1 (got: ACTOR_STATE_SUSPENDING, want ACTOR_STATE_SUSPENDED)"
+    );
+    // The connection-termination text is C4's, for a process that exited: not
+    // C6's.
+    assert!(!answer.message.contains("connection termination"));
+    // PROTO: a revert accepts crashed or running actors, and suspended ones
+    // with a node-local snapshot: not a `SUSPENDING` one. The code is
+    // ASSUMED. What a suspend or a resume of it answers was not seen: refused
+    // loudly.
+    let refused = r.control.revert_actor(A, "a1").await.unwrap_err();
+    assert!(matches!(refused, Error::FailedPrecondition(_)), "{refused}");
+    for refused in [
+        r.control
+            .suspend_actor(A, "a1", Durability::Synchronous)
+            .await
+            .unwrap_err(),
+        r.control.resume_actor(A, "a1").await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(&refused, Error::Other { code: Code::Unimplemented, .. }),
+            "{refused}"
+        );
+    }
+    assert_eq!(r.state("a1").await, ate::ActorState::Suspending);
+
+    // The old pod is gone: `CRASHED`, and now a revert works.
+    r.fake.advance(Duration::from_secs(6));
     r.fake.remove_worker("w1");
+    assert_eq!(r.state("a1").await, ate::ActorState::Crashed);
+    assert_eq!(
+        r.fake.request(A, "a1").message,
+        "actor growth/a1 unavailable: AssignWorker prerequisite not met for Actor: growth/a1 (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)"
+    );
+    r.control.revert_actor(A, "a1").await.unwrap();
     let answer = r.fake.request(A, "a1");
     assert_eq!((answer.status, answer.worker.as_deref()), (200, Some("w2")));
     let files = r.fake.files(A, "a1");
     assert!(files.contains_key("saved") && !files.contains_key("unsaved"));
+}
+
+// The client retries `UNAVAILABLE`. After SIGTERM the first `SuspendActor`
+// answers `UNAVAILABLE` and leaves the actor `SUSPENDING`, so the retry meets
+// `SUSPENDING`. What Agent Substrate answers a suspend of a `SUSPENDING` actor
+// was not seen: the stand-in refuses it loudly (`UNIMPLEMENTED`), which the
+// client does not retry and returns as `Error::Other`. The driver sees that
+// error, not the `UNAVAILABLE` of the first call.
+#[tokio::test]
+async fn c6_the_clients_retry_of_the_failed_suspend_meets_a_suspending_actor() {
+    let r = rig_retrying(4).await;
+    r.actor("a1").await;
+    r.running("a1", "saved", KEEP).await;
+    r.fake.drain_worker("w1");
+    r.fake.sigterm_worker("w1");
+
+    let error = r
+        .control
+        .suspend_actor(A, "a1", Durability::Synchronous)
+        .await
+        .unwrap_err();
+
+    assert_eq!(r.fake.count("SuspendActor"), 2, "one retry");
+    let Error::Other { call, code, .. } = error else {
+        panic!("the retry did not end in the stand-in's refusal: {error}");
+    };
+    assert_eq!((call, code), ("SuspendActor", Code::Unimplemented));
+    assert_eq!(r.state("a1").await, ate::ActorState::Suspending);
 }
 
 #[tokio::test]
@@ -619,4 +704,54 @@ async fn s19_the_times_come_from_the_clock_the_test_sets() {
         crashed.status.unwrap().crash.unwrap().crash_time,
         stamp(start + Duration::from_secs(3600))
     );
+}
+
+// The node-local copy: the proto (`Snapshot.locality`). Run 13
+// `checks-a/c05.log` line 32 shows what was seen: a `SUSPENDED` actor's
+// `COMPLETED` snapshot carries a `locality`. A detach was never run.
+
+#[tokio::test]
+async fn proto_a_later_checkpoint_clears_the_older_snapshots_node_local_copy() {
+    let r = rig().await;
+    r.actor("a1").await;
+    r.running("a1", "f", b"1").await;
+    let first = r.suspend("a1", Durability::Synchronous).await;
+    assert_eq!(first.status.unwrap().snapshots[0].locality, "node-1");
+
+    r.running("a1", "f", b"2").await;
+    let second = r.suspend("a1", Durability::Asynchronous).await;
+    let localities: Vec<_> = second
+        .status
+        .unwrap()
+        .snapshots
+        .iter()
+        .map(|x| x.locality.clone())
+        .collect();
+    assert_eq!(localities, ["", "node-1"]);
+}
+
+#[tokio::test]
+async fn proto_after_a_detach_a_suspended_actor_is_at_its_durable_snapshot_and_a_revert_is_refused() {
+    let r = rig().await;
+    r.actor("a1").await;
+    r.running("a1", "saved", KEEP).await;
+    r.suspend("a1", Durability::Synchronous).await;
+
+    r.fake.detach(A, "a1");
+
+    let actor = r.control.get_actor(A, "a1").await.unwrap();
+    assert!(
+        actor
+            .status
+            .as_ref()
+            .unwrap()
+            .snapshots
+            .iter()
+            .all(|x| x.locality.is_empty())
+    );
+    let refused = r.control.revert_actor(A, "a1").await.unwrap_err();
+    assert!(matches!(refused, Error::FailedPrecondition(_)), "{refused}");
+    // It still resumes with its file, from the durable snapshot.
+    assert_eq!(r.fake.request(A, "a1").status, 200);
+    assert!(r.fake.files(A, "a1").contains_key("saved"));
 }

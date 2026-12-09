@@ -55,7 +55,7 @@
 //! above break actors and workers. What was called, and with which token, is
 //! read back with [`Fake::calls`] and [`Fake::tokens`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -155,7 +155,6 @@ struct State {
     templates: BTreeMap<Key, ate::ActorTemplate>,
     actors: BTreeMap<Key, ate::Actor>,
     rt: BTreeMap<Key, Rt>,
-    signalled: BTreeSet<String>,
     now: Option<SystemTime>,
     egress: BTreeMap<Key, ate::EgressPolicy>,
     workers: Vec<ate::Worker>,
@@ -428,10 +427,13 @@ fn crash(s: &mut State, k: &Key, message: &str) {
     sync_status(s, k);
 }
 
-/// The router's answer for an actor it cannot start (C4).
+/// The router's answer for an actor it cannot start. Character for
+/// character as the traces have it: run 13 `checks-b/c04.log` line 124,
+/// `checks-c/c06.log` lines 28 and 40, run 17 `c06b.log` line 57. There is a
+/// colon after `got` and none after `want`.
 fn not_suspended(k: &Key, state: ate::ActorState) -> String {
     format!(
-        "actor {}/{} unavailable: AssignWorker prerequisite not met for Actor: {}/{} (got: {}, want: ACTOR_STATE_SUSPENDED)",
+        "actor {}/{} unavailable: AssignWorker prerequisite not met for Actor: {}/{} (got: {}, want ACTOR_STATE_SUSPENDED)",
         k.0,
         k.1,
         k.0,
@@ -729,7 +731,6 @@ impl Fake {
     /// actor stays `RUNNING`.
     pub fn sigterm_worker(&self, name: &str) {
         let mut s = self.lock();
-        s.signalled.insert(name.to_owned());
         for rt in s.rt.values_mut() {
             if rt.worker.as_deref() == Some(name) && !rt.ignores_sigterm && rt.dead.is_none() {
                 rt.dead = Some(Dead::Sigterm);
@@ -750,7 +751,6 @@ impl Fake {
             crash(&mut s, &k, WORKER_GONE);
         }
         s.workers.retain(|w| worker_name(w) != name);
-        s.signalled.remove(name);
     }
 
     /// The worker as the API lists it, with what is allocated on it.
@@ -848,7 +848,8 @@ impl Fake {
     }
 
     /// The upload of the pending snapshot ends: it becomes the last durable
-    /// one (C5: it took 304 s). `false` if none was pending.
+    /// one, and the older durable snapshot stays listed (C5: it took 304 s,
+    /// run 13 `checks-a/c05.log` line 128). `false` if none was pending.
     pub fn finish_upload(&self, atespace: &str, name: &str) -> bool {
         let k = key(atespace, name);
         let mut s = self.lock();
@@ -858,13 +859,43 @@ impl Fake {
         let Some(pending) = rt.snaps.pop_if(|x| !x.durable) else {
             return false;
         };
-        rt.snaps.clear();
+        // The older durable snapshot stays: run 13 `checks-a/c05.log` line
+        // 128 lists generation 2 and generation 3, both `COMPLETED`, once the
+        // upload has ended.
         rt.snaps.push(Snap {
             durable: true,
             ..pending
         });
         sync_status(&mut s, &k);
         true
+    }
+
+    /// The node's copy of the actor's snapshots is detached: no snapshot of a
+    /// suspended actor has a `locality` any more, so a revert has nothing
+    /// node-local to go back from (PROTO, `Snapshot.locality`: "Detach,
+    /// revert, or a later checkpoint clears it"). No check saw a detach.
+    ///
+    /// # Panics
+    /// If the actor is not suspended, or its upload is still pending: the
+    /// pending snapshot exists only on the node, and what a detach does to it
+    /// was seen nowhere.
+    pub fn detach(&self, atespace: &str, name: &str) {
+        let k = key(atespace, name);
+        let mut s = self.lock();
+        let suspended = s
+            .actors
+            .get(&k)
+            .is_some_and(|a| state_of(a) == ate::ActorState::Suspended);
+        assert!(suspended, "actor {atespace}/{name} is not suspended");
+        let rt = s.rt.get_mut(&k).expect("an actor has a record");
+        assert!(
+            rt.snaps.iter().all(|x| x.durable),
+            "a detach with an upload pending is not modelled: no trace and no proto line says what it does"
+        );
+        for x in &mut rt.snaps {
+            x.locality.clear();
+        }
+        sync_status(&mut s, &k);
     }
 
     /// The upload of the pending snapshot fails: the snapshot is dropped and
@@ -929,6 +960,10 @@ impl Fake {
             },
             ate::ActorState::Running => {
                 let rt = s.rt.get(&k);
+                assert!(
+                    rt.is_none_or(|r| r.dead != Some(Dead::Sigterm)),
+                    "a request to an actor between SIGTERM and its failed suspend: the traces show no such request (C6's first sample already read SUSPENDING)"
+                );
                 if rt.is_some_and(|r| r.dead.is_some()) {
                     answer(
                         503,
@@ -1184,7 +1219,10 @@ impl Service for Fake {
         if new_template.1 != current.template() {
             if state_of(current) != ate::ActorState::Suspended {
                 return Err(Status::failed_precondition(
-                    "actor must be ACTOR_STATE_SUSPENDED to change its actor template",
+                    format!(
+                        "actor must be ACTOR_STATE_SUSPENDED to change its actor template (got: {})",
+                        state_of(current).as_str_name()
+                    ),
                 ));
             }
             let old = s
@@ -1202,7 +1240,7 @@ impl Service for Fake {
             }
             if mounts(old) != mounts(new) {
                 return Err(Status::failed_precondition(
-                    "volume mounts of the container differ between the current and the new actor template; volume mounts must be identical",
+                    "volume mounts of container \"agent\" differ between the current and the new actor template; volume mounts must be identical to repoint an actor",
                 ));
             }
         }
@@ -1241,12 +1279,20 @@ impl Service for Fake {
             ate::ActorState::Running => {
                 let rt = s.rt.get(&k).expect("an actor has a record");
                 match rt.dead {
-                    // C6: the worker's end killed the process, and the
-                    // checkpoint cannot reach the worker.
+                    // C6, C6b: the worker's end killed the process, and the
+                    // checkpoint cannot reach the worker. After the failed
+                    // suspend the actor is `SUSPENDING` (run 13
+                    // `checks-c/c06.log` lines 28 to 30, run 17 `c06b.log`
+                    // lines 43 to 57), not `CRASHED`: that comes only when
+                    // the old pod is gone ([`Fake::remove_worker`]), six
+                    // seconds and more later.
                     Some(Dead::Sigterm) => {
-                        crash(&mut s, &k, WORKER_GONE);
+                        let actor = s.actors.get_mut(&k).expect("read above");
+                        set_state(actor, ate::ActorState::Suspending);
+                        bump(&mut actor.metadata, at);
+                        sync_status(&mut s, &k);
                         return Err(Status::unavailable(
-                            "while calling atelet Checkpoint: rpc error: code = Unavailable desc = worker CheckpointWorkload: the worker is unavailable: connection error",
+                            "while calling atelet Checkpoint: rpc error: code = Unavailable desc = worker CheckpointWorkload: the worker is unavailable: connection error: desc = \"transport: Error while dialing: dial unix /var/lib/ate/workers/",
                         ));
                     }
                     Some(Dead::Exited) => {
@@ -1265,9 +1311,10 @@ impl Service for Fake {
                 if fidelity == ate::SnapshotFidelity::Volumes as i32 && !has_durable_dir(&template)
                 {
                     crash(&mut s, &k, "no durable-dir volumes found");
-                    return Err(Status::internal(
-                        "worker CheckpointWorkload: no durable-dir volumes found",
-                    ));
+                    return Err(Status::internal(format!(
+                        "internal server error: workflow failed at step CallAteletSuspend: actor {}/{} crashed: rpc error: code = Internal desc = while calling worker CheckpointWorkload: rpc error: code = Internal desc = no durable-dir volumes found",
+                        k.0, k.1
+                    )));
                 }
                 let uuid = Self::new_uid(&mut s);
                 let rt = s.rt.get_mut(&k).expect("read above");
@@ -1290,12 +1337,21 @@ impl Service for Fake {
                     template_uid,
                 };
                 if synchronous {
-                    // The new durable snapshot replaces the older ones.
+                    // The new durable snapshot replaces the older ones: after
+                    // generation 2, only generation 2 was listed (run 13
+                    // `checks-a/c05.log` lines 21 to 52).
                     rt.snaps.clear();
                 } else {
-                    // A newer pending snapshot supersedes an older one
-                    // (ASSUMED).
+                    // The older durable snapshot stays beside the new pending
+                    // one (`c05.log` lines 69 to 127: generation 2 `COMPLETED`
+                    // and generation 3 `PENDING`). A newer pending snapshot
+                    // supersedes an older pending one (ASSUMED). A later
+                    // checkpoint clears the older snapshots' node-local
+                    // copies (PROTO, `Snapshot.locality`).
                     rt.snaps.retain(|x| x.durable);
+                    for x in &mut rt.snaps {
+                        x.locality.clear();
+                    }
                 }
                 rt.snaps.push(snap);
                 rt.dead = None;
@@ -1304,6 +1360,19 @@ impl Service for Fake {
                 bump(&mut actor.metadata, at);
                 sync_status(&mut s, &k);
             }
+            // Not seen, and the proto says only what a running and a
+            // suspended actor get: refused loudly.
+            other @ (ate::ActorState::Suspending
+            | ate::ActorState::Resuming
+            | ate::ActorState::Reverting
+            | ate::ActorState::Deleting) => {
+                return Err(Status::unimplemented(format!(
+                    "the stand-in does not model a suspend of an actor that is {}: no trace and no proto line says what it answers",
+                    other.as_str_name()
+                )));
+            }
+            // ASSUMED: the code and the text; no check suspended a crashed
+            // actor.
             other => {
                 return Err(Status::failed_precondition(format!(
                     "actor is {other:?} and cannot be suspended"
@@ -1329,6 +1398,22 @@ impl Service for Fake {
             Err(Refusal::NoRoom) => {
                 return Err(Status::unavailable("no worker has room for the actor"));
             }
+            // Not seen: the router's text was (run 13 `checks-c/c06.log`
+            // line 28), the call's answer was not.
+            Err(Refusal::State(
+                state @ (ate::ActorState::Suspending
+                | ate::ActorState::Resuming
+                | ate::ActorState::Reverting
+                | ate::ActorState::Deleting),
+            )) => {
+                return Err(Status::unimplemented(format!(
+                    "the stand-in does not model a resume of an actor that is {}: no trace and no proto line says what the call answers",
+                    state.as_str_name()
+                )));
+            }
+            // ASSUMED: the code. The router's text for a crashed actor was
+            // seen (run 13 `checks-b/c04.log` line 124); the call's code was
+            // not.
             Err(Refusal::State(state)) => {
                 return Err(Status::failed_precondition(not_suspended(&k, state)));
             }
