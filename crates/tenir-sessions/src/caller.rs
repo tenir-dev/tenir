@@ -24,7 +24,11 @@
 //!   the text before the last `--` of the actor's name. The actor is admitted
 //!   only when its suffix has one of the shapes Tenir makes (a run's id, a
 //!   scenario's or a trial's run, a session's hash: [`tenir_record::actor`]).
-//!   Anything else is nobody. The shape also says which kind of actor calls
+//!   Anything else is nobody. The shape is not the whole guard: a task too
+//!   long to run under `--` whose own name ends in one of these shapes reads
+//!   as a run of a shorter name ([`tenir_record::actor::Made`]), and what
+//!   stops it is that only a workload that names `reach.agents` gets a token
+//!   for the door, and the gate caps such a workload's name (design 19.3). The shape also says which kind of actor calls
 //!   ([`CallerKind`]): admission goes by the workload, and the kind goes into
 //!   the hash of the session it reaches, so a proof never shares a session
 //!   with real runs.
@@ -340,6 +344,23 @@ mod tests {
                 "{actor}"
             );
         }
+    }
+
+    #[test]
+    fn a_long_task_whose_name_ends_in_a_scenario_s_shape_reads_as_another_task_s_scenario_run() {
+        // `<30 characters>--s1a2b3c` is too long to run under `--`, so it runs
+        // under one hyphen, and its actor reads as a scenario run of the task
+        // named by its first 30 characters. Design 19.3: the gate's cap on a
+        // task that reaches agents, and the token that only such a task
+        // carries to the door, stop it; this reading does not.
+        let shorter = "a".repeat(30);
+        let caller = VerifiedCaller::from_claims(
+            Issuer::Substrate,
+            &format!("actor/growth/{shorter}--s1a2b3c-20261120t070003-7f3a"),
+        )
+        .unwrap();
+        assert_eq!(caller.to_string(), format!("growth/{shorter}"));
+        assert_eq!(caller.kind(), CallerKind::ScenarioRun);
     }
 
     #[test]

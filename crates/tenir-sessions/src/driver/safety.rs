@@ -17,6 +17,7 @@ use tonic::Code;
 use super::tests::{Rig, caller, notes, notes_file, open_calls, rig, rig_on, template_of, v};
 use super::*;
 use crate::ask::{Answer, BadRequest, OpenError, Refusal};
+use crate::caller::{DoorClaims, VerifiedCaller};
 use crate::testing::{Asking, TEAM, agent_file, bare, from_actor, read, scenario, session, tenant};
 
 fn nightly() -> Caller {
@@ -59,6 +60,47 @@ async fn a_caller_the_agent_does_not_list_is_refused_without_a_call() {
     );
     assert_eq!(error.answer(), Answer::Refuse);
     assert_eq!(error.answer().status(), 403);
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+}
+
+#[tokio::test]
+async fn a_listed_workload_is_its_team_s_and_a_listed_pod_matches_whole() {
+    let r = rig().await;
+    let agent = notes();
+    r.fake.forget_calls();
+    let asking = |caller: VerifiedCaller| Asking {
+        caller,
+        route: Route::Serving,
+        session: Some("a".into()),
+        tenant: None,
+    };
+    // `support/nightly-triage` is listed; another team's workload of that
+    // name is not.
+    let other_team = from_actor("actor/growth/nightly-triage--20261120t070003-7f3a");
+    let error = open(&r, &agent, &asking(other_team)).await.unwrap_err();
+    assert!(
+        matches!(&error, OpenError::Refused(Refusal::NotACaller { caller, .. }) if caller == "growth/nightly-triage"),
+        "{error:?}"
+    );
+    // `pod:support/helpdesk` is listed; pods that almost match are not.
+    for subject in [
+        "system:serviceaccount:support:helpdesk2",
+        "system:serviceaccount:support:helpdes",
+        "system:serviceaccount:support-x:helpdesk",
+        "system:serviceaccount:suppor:helpdesk",
+        "system:serviceaccount:helpdesk:support",
+    ] {
+        let pod = VerifiedCaller::from_door(DoorClaims {
+            pod: Some(subject),
+            actor: None,
+        })
+        .unwrap();
+        let error = open(&r, &agent, &asking(pod)).await.unwrap_err();
+        assert!(
+            matches!(&error, OpenError::Refused(Refusal::NotACaller { .. })),
+            "{subject}: {error:?}"
+        );
+    }
     assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
 }
 

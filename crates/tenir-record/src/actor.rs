@@ -37,9 +37,13 @@ pub const LONGEST_RUN_SUFFIX: usize = 1 + 6 + 1 + RUN_ID_LEN;
 /// separator and the longest suffix. A task with a longer name still runs, as
 /// on `main`: a plain run whose name with `--` would pass 63 is named with one
 /// hyphen, and a scenario's or a trial's run with the workload's name cut.
-/// Such an actor holds no `--` that Tenir put there, so the door reads it as
-/// belonging to no workload, and it cannot call an agent: the gate refuses a
-/// task with such a name only when it reaches agents.
+/// Such an actor holds no `--` that Tenir put there. Mostly the door then
+/// reads it as belonging to no workload, but not always: a task whose own
+/// name ends in one of Tenir's suffix shapes reads as a run of the shorter
+/// name before its own `--` ([`Made`]). What keeps such a task from calling
+/// an agent is the gate, which refuses a task with such a name when it
+/// reaches agents, and the egress rule that carries a token to the door,
+/// which only a task that reaches agents gets (design 19.3).
 pub const WORKLOAD_NAME_MAX_FOR_RUNS: usize = Name::MAX - SEPARATOR.len() - LONGEST_RUN_SUFFIX;
 
 /// Hex digits of the hash that names an agent's session: 80 bits. A session
@@ -79,7 +83,16 @@ pub const TRIAL_NUMBER_DIGITS_MAX: usize = 6;
 /// The shapes of suffix that Tenir names actors with (design 19.3). The
 /// session driver admits an actor as a workload only when its suffix has one
 /// of them: a task whose own name holds `--` and runs under the one-hyphen
-/// name of `main` is then read as nobody.
+/// name of `main` is then mostly read as nobody.
+///
+/// Not always. A task whose own name ends in one of these shapes and is too
+/// long to run under `--`, such as `<30 characters>--s1a2b3c`, runs as
+/// `<30 characters>--s1a2b3c-<run id>`, which reads as a scenario run of the
+/// task named by its first 30 characters. The shape cannot tell them apart.
+/// What stops that task is not this reading but the gate and the token: only
+/// a workload that names `reach.agents` gets the egress rule that puts an
+/// actor's token into calls to the door, and the gate caps the name of such a
+/// workload, so that it always runs under `--` (design 19.3, 19.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Made {
     /// A run of a task: `<run id>`.
@@ -304,6 +317,28 @@ mod tests {
         let actor = format!("{task}-{ID}");
         assert_eq!(workload_of(&actor), Some("nightly"));
         assert_eq!(made_by_tenir(&actor), None);
+    }
+
+    #[test]
+    fn a_long_task_named_in_a_scenario_s_shape_reads_as_a_scenario_run_of_a_shorter_name() {
+        // A task of 39 characters, too long to run under `--` (33 at most),
+        // whose own name ends in a scenario run's shape. It runs under main's
+        // one-hyphen name, and the shape alone reads that as a scenario run of
+        // the task named by its first 30 characters: the shape cannot tell
+        // them apart. Design 19.3: what stops it is not this reading but the
+        // gate, which caps the name of a task that reaches agents so that it
+        // runs under `--`, and the egress rule that carries a token to the
+        // door, which only such a task gets. This task cannot be one.
+        let shorter = "a".repeat(30);
+        let task = format!("{shorter}--s1a2b3c");
+        assert_eq!(task.len(), 39);
+        assert!(task.len() > WORKLOAD_NAME_MAX_FOR_RUNS);
+        let actor = format!("{task}-{ID}");
+        assert!(actor.len() <= Name::MAX);
+        assert_eq!(
+            made_by_tenir(&actor),
+            Some((shorter.as_str(), Made::ScenarioRun))
+        );
     }
 
     #[test]
