@@ -39,5 +39,6 @@ A record describes the decision as the code holds it. When the code changes what
 | [0005](0005-one-release-one-set-of-pins.md) | One Tenir release carries one set of pins. | Accepted |
 | [0006](0006-outside-systems-through-adapters.md) | Outside systems are touched through adapters. | Accepted |
 | [0007](0007-truth-in-git-no-database.md) | Durable truth is in Git, and the keeper has no database. | Accepted |
+| [0015](0015-the-user-picks-the-storage-and-the-registry.md) | The user picks the storage and the registry, and Tenir uses them as given. | Accepted |
 
 The [architecture](../architecture.md) shows how these fit together, and the [security model](../security-model.md) lists what they hold and what they do not.
