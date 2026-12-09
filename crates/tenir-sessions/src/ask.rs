@@ -25,6 +25,13 @@
 //!    the candidate route the scenario account may name a tenant without
 //!    being in `tenantsFrom`: a candidate's actors are its version's own and
 //!    never reach a serving tenant's.
+//!
+//! Admission goes by the workload or the pod, whatever kind of actor of a
+//! workload calls: a task's scenario run is admitted as the task, so that a
+//! scenario can call the agents its task reaches. The actor it reaches does
+//! not: the caller's kind goes into the session's hash
+//! ([`crate::names::actor_name`]), so a proof never shares a session or a
+//! tenant with real runs (design 19.3).
 
 use std::fmt;
 
@@ -74,7 +81,20 @@ pub enum Refusal {
         "actor {actor} is no workload's: Tenir names a workload's actors <workload>--<run id, scenario run, trial run or session>"
     )]
     NotAWorkload { actor: String },
+    /// The door handed the driver claims under both issuers' keys: one
+    /// request carries one token.
+    #[error("the door handed over claims of both issuers, and a request carries one token")]
+    BothIssuers,
+    /// The door handed the driver no issuer's claims.
+    #[error(
+        "the door handed over no issuer's claims, and the driver admits only a verified caller"
+    )]
+    NoIssuer,
     /// The agent does not list the caller in `serve.callers`.
+    ///
+    /// Not settled here: this refusal tells a caller that the agent exists.
+    /// The authorisation server's pull request decides whether the door
+    /// answers an agent that does not exist the same way.
     #[error("{caller} is not among the callers of {agent}")]
     NotACaller { agent: String, caller: String },
     /// The caller names a tenant and is not in `serve.tenantsFrom`.
@@ -282,14 +302,14 @@ pub(crate) fn rules<'a>(
             let session = ask
                 .session
                 .ok_or_else(|| BadRequest::NoSession { agent: name() })?;
-            Subject::session(caller, session)?
+            Subject::session(ask.caller, session)?
         }
         Per::Tenant => {
             if ask.session.is_some() {
                 return Err(not_taken("Tenir-Session").into());
             }
             match ask.tenant {
-                None => Subject::caller_as_tenant(caller),
+                None => Subject::caller_as_tenant(ask.caller),
                 Some(tenant) => {
                     let trusted = is_scenario && matches!(ask.route, Route::Candidate(_));
                     if !trusted && !agent.settings.tenants_from.contains(caller) {
@@ -299,7 +319,7 @@ pub(crate) fn rules<'a>(
                         }
                         .into());
                     }
-                    Subject::tenant(caller, tenant)?
+                    Subject::tenant(ask.caller, tenant)?
                 }
             }
         }

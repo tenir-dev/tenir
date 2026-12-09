@@ -17,8 +17,7 @@ use tonic::Code;
 use super::tests::{Rig, caller, notes, notes_file, open_calls, rig, rig_on, template_of, v};
 use super::*;
 use crate::ask::{Answer, BadRequest, OpenError, Refusal};
-use crate::caller::{Issuer, VerifiedCaller};
-use crate::testing::{Asking, TEAM, agent_file, bare, read, scenario, session, tenant};
+use crate::testing::{Asking, TEAM, agent_file, bare, from_actor, read, scenario, session, tenant};
 
 fn nightly() -> Caller {
     caller("support/nightly-triage")
@@ -175,33 +174,151 @@ async fn the_scenario_account_calls_the_candidate_route_alone_and_nobody_else_do
 }
 
 #[tokio::test]
-async fn a_caller_comes_from_its_issuer_s_claims_whole() {
+async fn a_task_s_runs_share_a_session_and_its_proofs_never_reach_it() {
     let r = rig().await;
     let agent = notes();
-    // The nightly task's scenario run calls, as its actor.
-    let run = VerifiedCaller::from_claims(
-        Issuer::Substrate,
-        "actor/support/nightly-triage--s1f2e3d-20261120t070003-7f3a",
-    )
-    .unwrap();
-    let asking = Asking {
-        caller: run,
+    let asking = |subject: &str| Asking {
+        caller: from_actor(subject),
         route: Route::Serving,
         session: Some("a".into()),
         tenant: None,
     };
-    assert!(open(&r, &agent, &asking).await.unwrap().created);
-    // The same session of the same caller, whichever run asks.
-    let again = VerifiedCaller::from_claims(
-        Issuer::Substrate,
-        "actor/support/nightly-triage--20261121t070003-0001",
+    // A real run of the nightly task opens its session `a`.
+    let real = open(
+        &r,
+        &agent,
+        &asking("actor/support/nightly-triage--20261120t070003-7f3a"),
     )
+    .await
     .unwrap();
-    let asking = Asking {
-        caller: again,
-        ..asking
+    assert!(real.created);
+    // Another real run of the same task finds it: the session is the task's.
+    let again = open(
+        &r,
+        &agent,
+        &asking("actor/support/nightly-triage--20261121t070003-0001"),
+    )
+    .await
+    .unwrap();
+    assert!(!again.created);
+    assert_eq!(again.actor.name(), real.actor.name());
+    // A scenario run of the task is admitted as the task, and the same
+    // session name gives it an actor of its own (design 19.3): it cannot read
+    // or change what real runs keep.
+    let scenario_run = open(
+        &r,
+        &agent,
+        &asking("actor/support/nightly-triage--s1f2e3d-20261120t070003-7f3a"),
+    )
+    .await
+    .unwrap();
+    assert!(scenario_run.created);
+    assert_ne!(scenario_run.actor.name(), real.actor.name());
+    // Another scenario run of the task shares the scenario runs' session.
+    let scenario_again = open(
+        &r,
+        &agent,
+        &asking("actor/support/nightly-triage--s0a0b0c-20261121t070003-0001"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scenario_again.actor.name(), scenario_run.actor.name());
+    // A trial run is a proof of its own kind.
+    let trial = open(
+        &r,
+        &agent,
+        &asking("actor/support/nightly-triage--t214-20261120t070003-7f3a"),
+    )
+    .await
+    .unwrap();
+    assert!(trial.created);
+    assert_ne!(trial.actor.name(), real.actor.name());
+    assert_ne!(trial.actor.name(), scenario_run.actor.name());
+    assert_eq!(r.fake.actors(TEAM).len(), 3);
+}
+
+#[tokio::test]
+async fn an_agent_calling_from_a_candidate_session_is_apart_from_its_serving_sessions() {
+    let r = rig().await;
+    let mut f = notes_file();
+    f.settings.callers.push(caller("support/digest"));
+    let agent = read(&f);
+    let asking = |subject: &str| Asking {
+        caller: from_actor(subject),
+        route: Route::Serving,
+        session: Some("a".into()),
+        tenant: None,
     };
-    assert!(!open(&r, &agent, &asking).await.unwrap().created);
+    let serving = open(
+        &r,
+        &agent,
+        &asking("actor/support/digest--0123456789abcdef0123"),
+    )
+    .await
+    .unwrap();
+    let other_serving = open(
+        &r,
+        &agent,
+        &asking("actor/support/digest--fedcba98765432100123"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(other_serving.actor.name(), serving.actor.name());
+    let candidate = open(
+        &r,
+        &agent,
+        &asking("actor/support/digest--p0123456789abcdef0123"),
+    )
+    .await
+    .unwrap();
+    assert!(candidate.created);
+    assert_ne!(candidate.actor.name(), serving.actor.name());
+}
+
+#[tokio::test]
+async fn a_proof_names_a_tenant_of_its_own_kind_and_never_a_serving_one() {
+    let r = rig().await;
+    let mut f = notes_file();
+    f.settings.per = Per::Tenant;
+    f.settings.tenants_from = vec![nightly(), caller("pod:support/helpdesk")];
+    let agent = read(&f);
+    let named = |subject: &str, tenant: Option<&str>| Asking {
+        caller: from_actor(subject),
+        route: Route::Serving,
+        session: None,
+        tenant: tenant.map(Into::into),
+    };
+    let run = "actor/support/nightly-triage--20261120t070003-7f3a";
+    let scenario_run = "actor/support/nightly-triage--s1f2e3d-20261120t070003-7f3a";
+    // The tenant `acme`, as a real run and a trusted pod name it: one actor.
+    let acme = open(&r, &agent, &named(run, Some("acme"))).await.unwrap();
+    let by_pod = open(&r, &agent, &tenant(&caller("pod:support/helpdesk"), "acme"))
+        .await
+        .unwrap();
+    assert_eq!(by_pod.actor.name(), acme.actor.name());
+    // A scenario run that names `acme` reaches the scenario runs' `acme`.
+    let proof = open(&r, &agent, &named(scenario_run, Some("acme")))
+        .await
+        .unwrap();
+    assert!(proof.created);
+    assert_ne!(proof.actor.name(), acme.actor.name());
+    // A trial run's `acme` is apart from both.
+    let trial = open(
+        &r,
+        &agent,
+        &named(
+            "actor/support/nightly-triage--t214-20261120t070003-7f3a",
+            Some("acme"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_ne!(trial.actor.name(), acme.actor.name());
+    assert_ne!(trial.actor.name(), proof.actor.name());
+    // As its own tenant, a scenario run is not the task's real runs.
+    let own = open(&r, &agent, &named(run, None)).await.unwrap();
+    let proof_own = open(&r, &agent, &named(scenario_run, None)).await.unwrap();
+    assert_ne!(own.actor.name(), proof_own.actor.name());
 }
 
 // ---- S15: candidate sessions ----

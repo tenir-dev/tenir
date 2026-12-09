@@ -19,9 +19,10 @@
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
 use tenir_record::actor::{self, CANDIDATE_MARK, Made, SESSION_HASH_LEN};
-use tenir_record::agent::{AGENT_NAME_MAX, Caller};
+use tenir_record::agent::AGENT_NAME_MAX;
 
 use crate::Error;
+use crate::caller::{CallerKind, VerifiedCaller};
 
 /// Hex digits of an actor's hash: 80 bits, the record's
 /// [`SESSION_HASH_LEN`].
@@ -44,48 +45,58 @@ const _: () = assert!(AGENT_NAME_MAX + 2 + 1 + ACTOR_HASH <= Name::MAX);
 
 const SESSION_NAME_MAX: usize = 64;
 
-/// Who an actor serves.
+/// Who an actor serves. Each holds the verified caller that asks, with its
+/// kind: a proof (a scenario run, a trial run, a candidate session) reaches
+/// actors apart from those of real runs and serving sessions (design 19.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subject<'a> {
     /// A session of an agent that serves per session: the caller and the
-    /// name it gave in `Tenir-Session`. A session belongs to its caller, so
-    /// another caller with the same name gets another actor.
+    /// name it gave in `Tenir-Session`. A session belongs to its caller and
+    /// its caller's kind, so another caller with the same name, or a
+    /// scenario run of the same task, gets another actor.
     Session {
-        caller: &'a Caller,
+        caller: &'a VerifiedCaller,
         session: &'a str,
     },
     /// An agent that serves per tenant, and a caller that names no tenant:
-    /// each caller is its own tenant.
-    CallerAsTenant { caller: &'a Caller },
+    /// each caller is its own tenant, and each kind of it its own: a
+    /// scenario run of a task is not the tenant its real runs are.
+    CallerAsTenant { caller: &'a VerifiedCaller },
     /// An agent that serves per tenant, with the tenant that a trusted
     /// caller named in `Tenir-Tenant`, and that caller, so that `tenantsFrom`
     /// can be held. It is a different subject from a caller, even when the
     /// text is the same, and every trusted caller that names the same tenant
-    /// reaches one actor: the hash leaves the caller out.
-    Tenant { caller: &'a Caller, tenant: &'a str },
+    /// reaches one actor: the hash leaves the caller out. A proof's tenant is
+    /// its kind's: every scenario run that names `acme` reaches one actor,
+    /// every trial run another, every candidate session a third, and none of
+    /// them the serving tenant `acme` that real callers reach.
+    Tenant {
+        caller: &'a VerifiedCaller,
+        tenant: &'a str,
+    },
 }
 
 impl<'a> Subject<'a> {
-    pub fn session(caller: &'a Caller, session: &'a str) -> Result<Self, Error> {
+    pub fn session(caller: &'a VerifiedCaller, session: &'a str) -> Result<Self, Error> {
         Ok(Self::Session {
             caller,
             session: check(session)?,
         })
     }
 
-    pub fn tenant(caller: &'a Caller, tenant: &'a str) -> Result<Self, Error> {
+    pub fn tenant(caller: &'a VerifiedCaller, tenant: &'a str) -> Result<Self, Error> {
         Ok(Self::Tenant {
             caller,
             tenant: check(tenant)?,
         })
     }
 
-    pub fn caller_as_tenant(caller: &'a Caller) -> Self {
+    pub fn caller_as_tenant(caller: &'a VerifiedCaller) -> Self {
         Self::CallerAsTenant { caller }
     }
 
     /// The caller that asks.
-    pub fn caller(&self) -> &'a Caller {
+    pub fn caller(&self) -> &'a VerifiedCaller {
         match self {
             Subject::Session { caller, .. }
             | Subject::CallerAsTenant { caller }
@@ -174,21 +185,41 @@ pub fn actor_name(agent: &Name, subject: &Subject<'_>, route: &Route) -> Result<
             .field(agent.as_str().as_bytes())
             .field(version.as_str().as_bytes()),
     };
+    // The caller's kind is in every hash (design 19.3): a proof never
+    // shares a session with real runs. A named tenant leaves the caller out,
+    // so that every trusted caller that names it reaches one actor, and
+    // keeps whether the caller is a proof, and which kind.
     let hash = match subject {
         Subject::Session { caller, session } => fields
             .field(b"session")
+            .field(caller.kind().tag().as_bytes())
             .field(caller.to_string().as_bytes())
             .field(session.as_bytes()),
         Subject::CallerAsTenant { caller } => fields
             .field(b"caller-as-tenant")
+            .field(caller.kind().tag().as_bytes())
             .field(caller.to_string().as_bytes()),
-        Subject::Tenant { tenant, .. } => fields.field(b"tenant").field(tenant.as_bytes()),
+        Subject::Tenant { caller, tenant } => fields
+            .field(b"tenant")
+            .field(tenant_realm(caller.kind()).as_bytes())
+            .field(tenant.as_bytes()),
     }
     .hex(ACTOR_HASH);
     Ok(match route {
         Route::Serving => format!("{agent}--{hash}"),
         Route::Candidate(_) => format!("{agent}--{CANDIDATE_MARK}{hash}"),
     })
+}
+
+/// Whose tenants a caller of `kind` reaches when it names one: real callers
+/// (a run, a serving session, a pod) share the serving tenants, and each kind
+/// of proof has tenants of its own.
+fn tenant_realm(kind: CallerKind) -> &'static str {
+    if kind.is_proof() {
+        kind.tag()
+    } else {
+        "serving"
+    }
 }
 
 /// The agent that an actor's name says it belongs to, and which kind of
@@ -220,8 +251,9 @@ mod tests {
 
     const S: Route = Route::Serving;
 
-    fn caller(text: &str) -> Caller {
-        Caller::parse(text).unwrap()
+    /// `text`, as a real run of a workload or a pod calls.
+    fn caller(text: &str) -> VerifiedCaller {
+        crate::testing::verified(&tenir_record::agent::Caller::parse(text).unwrap())
     }
 
     fn agent(text: &str) -> Name {
@@ -244,7 +276,7 @@ mod tests {
             name,
             actor_name(&a, &Subject::session(&c, "7f3a").unwrap(), &S).unwrap()
         );
-        assert_eq!(name, "release-helper--edbd655f25ce1938acaf");
+        assert_eq!(name, "release-helper--355cdb553fb3876df1aa");
         assert_eq!(agent_of(&name), Some(("release-helper", Kind::Serving)));
         assert!(is_session_of(&a, &name));
         assert!(!is_session_of(&agent("other"), &name));
@@ -400,7 +432,10 @@ mod tests {
         assert_ne!(&on_v3["notes--p".len()..], &serving["notes--".len()..]);
         // The longest agent's candidate name fits.
         let longest = agent(&"a".repeat(AGENT_NAME_MAX));
-        assert_eq!(actor_name(&longest, &subject, &v3).unwrap().len(), Name::MAX);
+        assert_eq!(
+            actor_name(&longest, &subject, &v3).unwrap().len(),
+            Name::MAX
+        );
     }
 
     #[test]
@@ -416,9 +451,17 @@ mod tests {
         let subject = Subject::session(&c, "7f3a").unwrap();
         let serving = actor_name(&agent("release-helper"), &subject, &S).unwrap();
         assert_eq!(serving.len(), "release-helper--".len() + 20, "{serving}");
-        let candidate =
-            actor_name(&agent("release-helper"), &subject, &Route::Candidate(agent("v2"))).unwrap();
-        assert_eq!(candidate.len(), "release-helper--p".len() + 20, "{candidate}");
+        let candidate = actor_name(
+            &agent("release-helper"),
+            &subject,
+            &Route::Candidate(agent("v2")),
+        )
+        .unwrap();
+        assert_eq!(
+            candidate.len(),
+            "release-helper--p".len() + 20,
+            "{candidate}"
+        );
         // A name of the first build's 12 digits is no session.
         assert_eq!(agent_of("release-helper--edbd655f25ce"), None);
         assert_eq!(agent_of("release-helper--pedbd655f25ce"), None);

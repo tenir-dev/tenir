@@ -734,7 +734,11 @@ async fn a_replica_that_does_not_hold_the_lease_changes_nothing() {
     );
     refused(
         standby
-            .move_to(&agent, "notes--0123456789abcdef0123", &Name::new("v2").unwrap())
+            .move_to(
+                &agent,
+                "notes--0123456789abcdef0123",
+                &Name::new("v2").unwrap(),
+            )
             .await
             .unwrap_err(),
     );

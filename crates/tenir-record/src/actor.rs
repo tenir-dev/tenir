@@ -63,9 +63,8 @@ pub const SESSION_SUFFIX_MAX: usize = 1 + SESSION_HASH_LEN;
 
 // The longest agent's candidate session fits in a Kubernetes name: 40, `--`,
 // `p` and 20 hexadecimal digits are 63.
-const _: () = assert!(
-    crate::agent::AGENT_NAME_MAX + SEPARATOR.len() + SESSION_SUFFIX_MAX <= Name::MAX
-);
+const _: () =
+    assert!(crate::agent::AGENT_NAME_MAX + SEPARATOR.len() + SESSION_SUFFIX_MAX <= Name::MAX);
 
 /// What begins the suffix of a candidate session (design 19.10), before its
 /// hash: `<agent>--p<hash>`. It is no hex digit, so a candidate session and a
@@ -206,7 +205,11 @@ mod tests {
                 "my-nightly-job",
                 "s1f2e3d-20261120t070003-7f3a",
             ),
-            ("digest-bot--4be1a3c5d7e90f1a2b3c", "digest-bot", "4be1a3c5d7e90f1a2b3c"),
+            (
+                "digest-bot--4be1a3c5d7e90f1a2b3c",
+                "digest-bot",
+                "4be1a3c5d7e90f1a2b3c",
+            ),
         ] {
             assert_eq!(split(actor), Some((workload, suffix)), "{actor}");
             assert_eq!(workload_of(actor), Some(workload));
@@ -312,9 +315,15 @@ mod tests {
         let hash = "0".repeat(SESSION_HASH_LEN);
         let candidate = name(&agent, &format!("{CANDIDATE_MARK}{hash}")).unwrap();
         assert_eq!(candidate.len(), 63);
-        assert_eq!(made_by_tenir(&candidate), Some((agent.as_str(), Made::CandidateSession)));
+        assert_eq!(
+            made_by_tenir(&candidate),
+            Some((agent.as_str(), Made::CandidateSession))
+        );
         let serving = name(&agent, &hash).unwrap();
-        assert_eq!(made_by_tenir(&serving), Some((agent.as_str(), Made::Session)));
+        assert_eq!(
+            made_by_tenir(&serving),
+            Some((agent.as_str(), Made::Session))
+        );
         // A session's suffix is shorter than a run's longest, so the limit of
         // a workload's name for runs is not the agents' limit.
         assert!(SESSION_SUFFIX_MAX < LONGEST_RUN_SUFFIX);

@@ -18,7 +18,7 @@ use tenir_record::agent::{
 use tenir_record::values::{Duration, ImageRef, Quantity};
 
 use crate::ask::{Ask, Route};
-use crate::caller::{Issuer, VerifiedCaller};
+use crate::caller::{DoorClaims, VerifiedCaller};
 use crate::config::{self, AGENT_LABEL, DATA_KEY};
 
 /// The team of the tests, which is its atespace.
@@ -193,15 +193,24 @@ impl Asking {
 /// the actor of one of its runs, a pod through its service account.
 pub(crate) fn verified(caller: &Caller) -> VerifiedCaller {
     match caller {
-        Caller::Workload(w) => VerifiedCaller::from_claims(
-            Issuer::Substrate,
-            &format!("actor/{}/{}--20261120t070003-7f3a", w.team, w.name),
-        ),
-        Caller::Pod { namespace, account } => VerifiedCaller::from_claims(
-            Issuer::ApiServer,
-            &format!("system:serviceaccount:{namespace}:{account}"),
-        ),
+        Caller::Workload(w) => from_actor(&format!(
+            "actor/{}/{}--20261120t070003-7f3a",
+            w.team, w.name
+        )),
+        Caller::Pod { namespace, account } => VerifiedCaller::from_door(DoorClaims {
+            pod: Some(&format!("system:serviceaccount:{namespace}:{account}")),
+            actor: None,
+        })
+        .unwrap(),
     }
+}
+
+/// The caller that an actor's subject, `actor/<team>/<actor>`, names.
+pub(crate) fn from_actor(subject: &str) -> VerifiedCaller {
+    VerifiedCaller::from_door(DoorClaims {
+        pod: None,
+        actor: Some(subject),
+    })
     .unwrap()
 }
 

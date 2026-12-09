@@ -23,7 +23,7 @@
 //!
 //! - **The door's answers**: servers for Envoy's external authorisation and
 //!   access log. They make the caller from the door's verified claims
-//!   ([`VerifiedCaller::from_claims`]), ask with an [`Ask`], and call
+//!   ([`VerifiedCaller::from_door`]), ask with an [`Ask`], and call
 //!   [`Driver::admit`], [`Driver::find_session`] and [`Driver::open_session`],
 //!   whose every failure says its answer ([`OpenError::answer`]). They answer
 //!   "not ready" while [`Leadership::acting`] is false.
@@ -48,7 +48,7 @@ pub mod service;
 pub(crate) mod testing;
 
 pub use ask::{Admitted, Answer, Ask, BadRequest, OpenError, Refusal, Route};
-pub use caller::{ACTOR_CLAIMS, Issuer, POD_CLAIMS, VerifiedCaller};
+pub use caller::{ACTOR_CLAIMS, CallerKind, DoorClaims, Issuer, POD_CLAIMS, VerifiedCaller};
 pub use config::{AgentSource, ConfigMaps, Found, Loaded, Refused};
 pub use driver::{
     CandidateSession, Deleted, Driver, EgressOutcome, Made, Opened, Reach, ReachOutcome, Reverted,
