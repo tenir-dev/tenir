@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 
+use tenir_record::actor::WORKLOAD_NAME_MAX_FOR_RUNS;
 use tenir_record::agent::{AGENT_NAME_MAX, ANSWER_LIMIT_SECONDS, Caller, RESUME_LIMIT_SECONDS};
 use tenir_record::charter::{Authority, Charter, Sandbox};
 use tenir_record::decision::Crew;
@@ -324,7 +325,11 @@ impl Judge<'_> {
                 missing.join(", ")
             ));
         }
-        if let Some(why) = self.misplaced(w, dir) {
+        let resize = matches!(
+            &c.change,
+            Change::WorkloadChanged { fields, .. } if fields.iter().all(|f| f == "allocation")
+        );
+        if let Some(why) = self.misplaced(w, dir, resize) {
             return refused(why);
         }
         if matches!(c.change, Change::WorkloadDeclared { .. }) && charter.is_held() {
@@ -387,10 +392,14 @@ impl Judge<'_> {
     /// caller or retire the agent on its own: an entry in another workload's
     /// `reach.agents` that this leaves dangling is refused when that workload
     /// next changes.
+    ///
+    /// `resize` is whether the change touches the allocation alone, as the
+    /// keeper's own resize does (design 19.8).
     fn misplaced(
         &self,
         w: &WorkloadRef,
         dir: &tenir_record::snapshot::WorkloadDir,
+        resize: bool,
     ) -> Option<String> {
         let workload = &dir.workload;
         for (name, scenario) in &dir.scenarios {
@@ -401,7 +410,22 @@ impl Judge<'_> {
                 ));
             }
         }
-        if let Some(why) = self.agent_reach(w, workload) {
+        if workload.is_agent() && !workload.reach.repositories.is_empty() {
+            return Some(
+                "an agent names reach.repositories, and the first version checks no repository out for an agent: remove it, or a reach that does nothing misleads"
+                    .to_owned(),
+            );
+        }
+        if !workload.is_agent()
+            && !workload.reach.agents.is_empty()
+            && w.name.as_str().len() > WORKLOAD_NAME_MAX_FOR_RUNS
+        {
+            return Some(format!(
+                "it may reach agents, and its name has {} characters where its runs carry at most {WORKLOAD_NAME_MAX_FOR_RUNS} whole: the actor of a scenario or trial run is named <task>--<suffix> in at most 63, an agent tells the task by the name before the last \"--\", and a name is never cut. Shorten the name, or remove reach.agents",
+                w.name.as_str().len()
+            ));
+        }
+        if let Some(why) = self.agent_reach(w, workload, resize) {
             return Some(why);
         }
         let serve = workload.serve.as_ref()?;
@@ -431,20 +455,36 @@ impl Judge<'_> {
         if serve.move_everyone
             && let Some(before) = self.base.workloads.get(w).map(|b| &b.workload)
             && before.is_agent()
-            && !same_files(before.kept_files(), workload.kept_files())
         {
-            return Some(format!(
-                "it is marked move everyone, but keeps {} where the version it replaces keeps {}: a session moves only to a version that keeps the same files",
-                listed(workload.kept_files()),
-                listed(before.kept_files())
-            ));
+            if !same_files(before.kept_files(), workload.kept_files()) {
+                return Some(format!(
+                    "it is marked move everyone, but keeps {} where the version it replaces keeps {}: a session moves only to a version that keeps the same files",
+                    listed(workload.kept_files()),
+                    listed(before.kept_files())
+                ));
+            }
+            // The mark holds for the version it came with and no later one.
+            if before.serve.as_ref().is_some_and(|s| s.move_everyone)
+                && !before.same_session_version(workload)
+            {
+                return Some(
+                    "it is still marked move everyone, a mark that came with the version it replaces and holds for that version alone: remove moveEveryone from this version, which then moves nobody, or mark it again in a version of its own"
+                        .to_owned(),
+                );
+            }
         }
         None
     }
 
     /// The agents the workload reaches: each of them is an agent in the
     /// record that lists this workload among its callers.
-    fn agent_reach(&self, w: &WorkloadRef, workload: &Workload) -> Option<String> {
+    ///
+    /// A `resize` (a change of the allocation alone) passes an entry whose
+    /// agent no longer lists the workload: the agent's team revoked it, and
+    /// the keeper's own resize of the caller would be refused each time. An
+    /// agent that is gone, or is no agent, or is only declared, still
+    /// refuses it.
+    fn agent_reach(&self, w: &WorkloadRef, workload: &Workload, resize: bool) -> Option<String> {
         let me = Caller::Workload(w.clone());
         for named in &workload.reach.agents {
             let Some(agent) = self.head.workloads.get(named) else {
@@ -467,7 +507,7 @@ impl Judge<'_> {
                 .serve
                 .as_ref()
                 .is_some_and(|serve| serve.callers.contains(&me));
-            if !lists {
+            if !lists && !resize {
                 return Some(format!(
                     "it may reach agent {named}, which does not list {w} among its callers: remove it from reach.agents, or ask its team to list {w} again"
                 ));
@@ -810,16 +850,26 @@ fn beyond_charter(
         match charter.team_allocation(team) {
             None => out.push((ChangeClass::Allocation, format!("{team} has no allocation"))),
             Some(share) => {
+                // An agent's `atOnce` counts sessions, which are not runs: the
+                // charter's limit on runs at once counts a team's runs, and
+                // only a task is one (design 19.8).
+                let agent = workload.is_agent();
                 let runs = u128::from(a.at_once);
                 if a.cpu.millis() * runs > share.cpu.millis()
                     || a.memory.millis() * runs > share.memory.millis()
-                    || a.at_once > share.at_once
+                    || (!agent && a.at_once > share.at_once)
                 {
                     out.push((
                         ChangeClass::Allocation,
                         format!(
-                            "{} runs of {} CPU and {} exceed {team}'s allocation of {} CPU, {} and {} runs at once",
-                            a.at_once, a.cpu, a.memory, share.cpu, share.memory, share.at_once
+                            "{} {} of {} CPU and {} exceed {team}'s allocation of {} CPU, {} and {} runs at once",
+                            a.at_once,
+                            if agent { "sessions" } else { "runs" },
+                            a.cpu,
+                            a.memory,
+                            share.cpu,
+                            share.memory,
+                            share.at_once
                         ),
                     ));
                 } else {
@@ -835,12 +885,14 @@ fn beyond_charter(
                     let memory = held(|o| o.memory.millis()) + a.memory.millis() * runs;
                     // Summed in 64 bits: each is a u32, and a team may hold
                     // many that are large.
+                    // Only tasks count as runs at once.
                     let at_once: u64 = others
                         .iter()
+                        .filter(|o| !o.is_agent())
                         .filter_map(|o| o.allocation.as_ref())
                         .map(|o| u64::from(o.at_once))
                         .sum::<u64>()
-                        + u64::from(a.at_once);
+                        + if agent { 0 } else { u64::from(a.at_once) };
                     if cpu > share.cpu.millis()
                         || memory > share.memory.millis()
                         || at_once > u64::from(share.at_once)

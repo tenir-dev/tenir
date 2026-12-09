@@ -1,4 +1,4 @@
-# Two agents that each allow three billion sessions at once, and a third that allows one: the team's runs at once, summed, do not fit 32 bits, and the third goes to ops as it should.
+# Two agents that each allow three billion sessions at once, and a third that allows one: their CPU and memory, summed, do not fit 32 bits, and the third goes to ops as it should. Sessions are not runs, so the sum of the runs at once no longer holds it.
 base: agents
 author: alice
 approvals: []
@@ -15,4 +15,4 @@ expect:
   - change: workload growth/digest-c declared
     outcome: needs
     from: [ops]
-    why: "6000000012 runs at once, beyond growth's allocation"
+    why: "6000006001m CPU, 6000012289Mi and 1 runs at once, beyond growth's allocation"
