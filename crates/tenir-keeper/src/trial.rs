@@ -162,6 +162,15 @@ pub fn trial_name(declaration: &Declaration) -> String {
     format!("{}{end}", short.trim_end_matches('-'))
 }
 
+/// What follows the workload's name and `--` in the actor of a trial's run,
+/// before the run's id: `t` and the declaration's pull request's number. The
+/// actor is `<workload>--t<number>-<run id>`, the workload's name whole
+/// (design 19.3); the trial's own name, which is cut, names its gateway and
+/// workspace and no actor.
+pub fn actor_suffix(declaration: &Declaration) -> String {
+    format!("t{}", declaration.change.number)
+}
+
 fn kind(job: &Job) -> Option<&str> {
     job.metadata
         .labels
@@ -748,6 +757,7 @@ pub fn trial_job(spec: &TrialJob<'_>) -> Job {
                         "args": [
                             "run-driver",
                             "--workload", spec.declaration.workload.to_string(),
+                            "--actor-suffix", actor_suffix(spec.declaration),
                             "--deadline", format!("{}s", spec.deadline),
                             "--ax", spec.settings.job_ax,
                             "--pool-namespace", spec.pool_namespace,

@@ -1,0 +1,7 @@
+# release-helper's version is marked move everyone. A later version changes the image alone and still carries the mark: the mark came with the version before, so it is refused.
+base: agents-marked
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/release-helper changed: image", outcome: refused, why: "still marked move everyone" }

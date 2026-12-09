@@ -98,7 +98,7 @@ pub struct Workload {
     pub allocation: Option<WorkloadAllocation>,
     /// What Tenir must ask the owner before changing. Without it, a task
     /// asks about its image, model, tools, hosts and repositories, and an
-    /// agent about those and its agents and callers.
+    /// agent about its image, model, tools, hosts, agents and callers.
     #[serde(default = "AskFirst::defaults")]
     #[schemars(transform = without_default)]
     pub ask_first: Vec<AskFirst>,
@@ -222,7 +222,9 @@ pub struct Serve {
     pub sessions: Option<Sessions>,
     /// Marks this version "move everyone": each session moves to it at its
     /// next suspend, instead of finishing on the version it started on. It
-    /// keeps the same files as the version it replaces.
+    /// keeps the same files as the version it replaces. The mark holds for
+    /// the version it came with and for no later one: a later version that
+    /// carries it still is refused, and one without it moves nobody.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub move_everyone: bool,
 }
@@ -334,13 +336,21 @@ impl AskFirst {
     }
 
     /// What a workload of this type asks about when its file does not say:
-    /// a task's, and for an agent the agents it may call and its callers too.
+    /// a task's, and for an agent the list of design section 4: image,
+    /// model, tools, hosts, agents and callers. An agent has no
+    /// `repositories`: the first version checks none out for it.
     pub fn defaults_for(kind: WorkloadType) -> Vec<AskFirst> {
-        let mut asks = Self::defaults();
-        if kind == WorkloadType::Agent {
-            asks.extend([AskFirst::Agents, AskFirst::Callers]);
+        match kind {
+            WorkloadType::Task => Self::defaults(),
+            WorkloadType::Agent => vec![
+                AskFirst::Image,
+                AskFirst::Model,
+                AskFirst::Tools,
+                AskFirst::Hosts,
+                AskFirst::Agents,
+                AskFirst::Callers,
+            ],
         }
-        asks
     }
 }
 
@@ -571,6 +581,15 @@ impl Workload {
                 {
                     missing.push("a resume time");
                 }
+                // Without a ready path a template has no wakeup probe, and
+                // Substrate sends requests before the agent listens.
+                if self
+                    .serve
+                    .as_ref()
+                    .is_none_or(|serve| serve.ready.is_none())
+                {
+                    missing.push("a ready path (serve.ready)");
+                }
                 // An agent that nobody may call serves nobody, and its
                 // session settings are refused.
                 if self
@@ -604,6 +623,30 @@ impl Workload {
 
     pub fn is_agent(&self) -> bool {
         self.workload_type == WorkloadType::Agent
+    }
+
+    /// Whether `other` would become the same session version as this one:
+    /// the same image, ready path, CPU and memory limits and kept
+    /// directories, which are what an agent's template holds. A change that
+    /// leaves them alone, such as a resize of `atOnce` or a new caller, is
+    /// no new version.
+    pub fn same_session_version(&self, other: &Workload) -> bool {
+        let limits = |w: &Workload| {
+            w.allocation
+                .as_ref()
+                .map(|a| (a.cpu.clone(), a.memory.clone()))
+        };
+        let ready = |w: &Workload| w.serve.as_ref().and_then(|s| s.ready.clone());
+        let files = |w: &Workload| {
+            w.kept_files()
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        self.image == other.image
+            && ready(self) == ready(other)
+            && limits(self) == limits(other)
+            && files(self) == files(other)
     }
 
     /// The directories the workload keeps, in the order written.
@@ -743,6 +786,21 @@ mod tests {
     }
 
     #[test]
+    fn two_quantities_of_one_amount_are_one_session_version() {
+        let image = format!("ghcr.io/acme/agent@{DIGEST}");
+        let with = |cpu: &str, at_once: u32| {
+            workload(
+                &format!("allocation: {{ cpu: \"{cpu}\", memory: 2Gi, atOnce: {at_once} }}\n"),
+                &image,
+            )
+        };
+        // `500m` and `0.5` are the same amount, and a resize of `atOnce` is
+        // no new version.
+        assert!(with("500m", 1).same_session_version(&with("0.5", 3)));
+        assert!(!with("500m", 1).same_session_version(&with("1", 1)));
+    }
+
+    #[test]
     fn completeness_follows_from_the_content() {
         let pinned = format!("ghcr.io/acme/agent@{DIGEST}");
         let filled = "run: { finishWithin: 10m }\nallocation: { cpu: 1, memory: 2Gi, atOnce: 1 }\n";
@@ -826,9 +884,9 @@ mod tests {
     #[test]
     fn an_agent_is_complete_with_a_resume_time_and_an_allocation_and_needs_no_finish_time() {
         let pinned = format!("ghcr.io/acme/agent@{DIGEST}");
-        let serves = "serve: { callers: [support/triage], resumeWithin: 5s }\n";
+        let serves = "serve: { callers: [support/triage], resumeWithin: 5s, ready: /healthz }\n";
         let allocation = "allocation: { cpu: 500m, memory: 1Gi, atOnce: 10 }\n";
-        let cases: [(&str, String, usize, Completeness); 6] = [
+        let cases: [(&str, String, usize, Completeness); 7] = [
             (
                 "a tag",
                 "ghcr.io/acme/agent:1.0".into(),
@@ -843,11 +901,17 @@ mod tests {
             ),
             (
                 "no callers",
-                format!("serve: {{ resumeWithin: 5s }}\n{allocation}"),
+                format!("serve: {{ resumeWithin: 5s, ready: /healthz }}\n{allocation}"),
                 0,
                 Completeness::Declared,
             ),
             ("no allocation", serves.into(), 0, Completeness::Declared),
+            (
+                "no ready path",
+                format!("serve: {{ callers: [support/triage], resumeWithin: 5s }}\n{allocation}"),
+                0,
+                Completeness::Declared,
+            ),
             (
                 "filled in, no scenarios",
                 format!("{serves}{allocation}"),
@@ -879,10 +943,18 @@ mod tests {
         let bare = agent("", &pinned);
         assert_eq!(
             bare.missing(0),
-            vec!["an allocation", "a resume time", "a caller"],
+            vec![
+                "an allocation",
+                "a resume time",
+                "a ready path (serve.ready)",
+                "a caller"
+            ],
             "a finish time is a task's"
         );
-        let nobody = agent("serve: { callers: [], resumeWithin: 5s }\n", &pinned);
+        let nobody = agent(
+            "serve: { callers: [], resumeWithin: 5s, ready: /healthz }\n",
+            &pinned,
+        );
         assert_eq!(nobody.missing(0), vec!["an allocation", "a caller"]);
         let task = workload("", &pinned);
         assert_eq!(task.missing(0), vec!["an allocation", "a finish time"]);
@@ -975,11 +1047,11 @@ mod tests {
                 AskFirst::Model,
                 AskFirst::Tools,
                 AskFirst::Hosts,
-                AskFirst::Repositories,
                 AskFirst::Agents,
                 AskFirst::Callers,
             ]
         );
+        assert!(!w.ask_first.contains(&AskFirst::Repositories));
         assert_eq!(w.ask_first, AskFirst::defaults_for(WorkloadType::Agent));
         // Said in the file, it is what the file says, even nothing.
         assert_eq!(

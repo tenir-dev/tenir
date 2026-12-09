@@ -1,0 +1,7 @@
+# The marked version of release-helper changes its allocation alone, as the keeper's resize does: it is the same version, and the mark stays.
+base: agents-marked
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: allocation", outcome: allowed, why: "team growth: alice is the author" }
