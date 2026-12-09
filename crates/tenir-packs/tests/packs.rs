@@ -305,8 +305,8 @@ fn the_door_s_files_hold_a_route_for_each_agent() {
     let all = routes["resources"][0]["virtual_hosts"][0]["routes"]
         .as_array()
         .unwrap();
-    assert!(all[..4].iter().all(|r| r["match"]["headers"].is_array()));
-    let list: Vec<Value> = all[4..].to_vec();
+    assert!(all[..5].iter().all(|r| r["match"]["headers"].is_array()));
+    let list: Vec<Value> = all[5..].to_vec();
     let version = data["routes-version"].as_str().unwrap().trim();
     assert_eq!(all[0]["match"]["path"], format!("/routes/{version}"));
     // Each agent's serving route, and its candidate and reserved routes
@@ -556,6 +556,7 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
             "service": door::STATUS_SERVICE,
             "port": door::STATUS_PORT,
             "path": door::STATUS_ROUTES,
+            "loaded": door::STATUS_LOADED,
             "configMap": "door-config",
             "key": door::ROUTES_VERSION_KEY,
         } })
@@ -2688,6 +2689,126 @@ fn pack_images_come_from_the_mirror_alone() {
     );
     assert_eq!(image(&mirrored), image(&rendered("ax/built")));
     assert!(image(&mirrored).starts_with("localhost:5001/tenir/ax-server:"));
+}
+
+/// A platform with a door, under a charter that names its registry with the
+/// `registry` block. Tenir writes no Secret in any namespace; Tenir's own
+/// accounts in `tenir-system` name the charter's pull secret, and the door's
+/// key relay runs the image the keeper runs.
+///
+/// The door's account, in `tenir-door`, names the charter's pull Secret too
+/// (design 19.6): the key relay runs Tenir's image. Tenir copies no Secret
+/// there; the user makes it in `tenir-door` as in Tenir's own namespace.
+/// Without a pull Secret in the charter, the account names none.
+#[test]
+fn the_door_s_account_names_the_charter_s_pull_secret_and_tenir_writes_no_secret() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let tenir = packs.get("tenir").expect("the tenir pack");
+    let system = |pull: Option<&str>| -> Vec<(String, Value)> {
+        let charter = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/records/charters/valid/lab.yaml"),
+        )
+        .unwrap()
+        .replace("  registry: ghcr.io/acme/agents\n", "");
+        let charter = format!(
+            "{charter}registry:\n  wraps: registry.example.com/acme/agents\n  pushSecret: acme-registry-push\n{}",
+            pull.map(|p| format!("  pullSecret: {p}\n"))
+                .unwrap_or_default()
+        );
+        let dir = fixtures().join("door");
+        let mut files = BTreeMap::new();
+        for entry in walk(&dir) {
+            let path = entry
+                .strip_prefix(&dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let mut bytes = std::fs::read(&entry).unwrap();
+            if path == "platform/lab/platform.yaml" {
+                let text = String::from_utf8(bytes).unwrap();
+                bytes = format!(
+                    "{text}  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git, image: \"registry.example.com/acme/tenir@sha256:{}\" }}\n    reason: Tenir keeps this cluster.\n",
+                    tenir.pin.version(),
+                    "c".repeat(64)
+                )
+                .into_bytes();
+            }
+            files.insert(path, bytes);
+        }
+        files.insert("charter/lab.yaml".to_owned(), charter.into_bytes());
+        let (record, errors) = Snapshot::from_files(files);
+        assert!(errors.is_empty(), "{errors:#?}");
+        let tree = render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap();
+        tree.files
+            .keys()
+            .map(ToString::to_string)
+            .filter(|p| p.starts_with("platform/lab/system/") && p.ends_with(".yaml"))
+            .flat_map(|p| objects(&tree, &p).into_iter().map(move |o| (p.clone(), o)))
+            .collect()
+    };
+    let accounts = |system: &[(String, Value)], prefix: &str| -> Vec<Value> {
+        system
+            .iter()
+            .filter(|(p, o)| p.starts_with(prefix) && o["kind"] == "ServiceAccount")
+            .map(|(_, o)| o.clone())
+            .collect()
+    };
+    let named = system(Some("acme-registry-pull"));
+    for (path, object) in &named {
+        assert_ne!(object["kind"], "Secret", "{path} renders a Secret");
+    }
+    let tenir_accounts = accounts(&named, "platform/lab/system/tenir/");
+    assert!(!tenir_accounts.is_empty());
+    for account in tenir_accounts {
+        assert_eq!(
+            account["imagePullSecrets"],
+            serde_json::json!([{ "name": "acme-registry-pull" }]),
+            "{account}"
+        );
+    }
+    let door = accounts(&named, "platform/lab/system/door/");
+    assert_eq!(door.len(), 1);
+    assert_eq!(door[0]["metadata"]["namespace"], "tenir-door");
+    assert_eq!(
+        door[0]["imagePullSecrets"],
+        serde_json::json!([{ "name": "acme-registry-pull" }]),
+        "the door's account names the charter's pull Secret, which the user makes in tenir-door: {}",
+        door[0]
+    );
+    let deployment = named
+        .iter()
+        .find(|(p, o)| p.ends_with("/door/door.yaml") && o["kind"] == "Deployment")
+        .map(|(_, o)| o)
+        .unwrap();
+    assert_eq!(
+        deployment["spec"]["template"]["spec"]["serviceAccountName"],
+        "door"
+    );
+    let relay = deployment["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "key-relay")
+        .unwrap();
+    assert_eq!(
+        relay["image"],
+        format!("registry.example.com/acme/tenir@sha256:{}", "c".repeat(64)),
+        "the key relay runs the image the keeper runs"
+    );
+    // No pull Secret in the charter: the door's account names none, and no
+    // Secret is written either.
+    let unnamed = system(None);
+    for (path, object) in &unnamed {
+        assert_ne!(object["kind"], "Secret", "{path} renders a Secret");
+    }
+    let door = accounts(&unnamed, "platform/lab/system/door/");
+    assert_eq!(door.len(), 1);
+    assert!(
+        door[0].get("imagePullSecrets").is_none(),
+        "no pull Secret in the charter, none on the door's account: {}",
+        door[0]
+    );
 }
 
 /// The keeper reads the registry with the Secret the charter names, and
