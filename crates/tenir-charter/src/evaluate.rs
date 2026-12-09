@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 use tenir_record::actor::WORKLOAD_NAME_MAX_FOR_RUNS;
 use tenir_record::agent::egress::{HOSTNAMES_MAX, rule_hostnames};
 use tenir_record::agent::template::{
-    IMAGE_CHARS_MAX, KEPT_DIRS_MAX, READY_PATH_CHARS_MAX, VOLUMES_MAX, cpu_millicores, memory_bytes,
+    ENV_CERT_FILE, ENV_NAME_CHARS_MAX, ENV_PORT, IMAGE_CHARS_MAX, KEPT_DIRS_MAX,
+    READY_PATH_CHARS_MAX, VOLUMES_MAX, cpu_millicores, memory_bytes,
 };
 use tenir_record::agent::{
     AGENT_NAME_MAX, ANSWER_LIMIT_SECONDS, Caller, RESUME_LIMIT_SECONDS, TEAM_NAME_MAX,
@@ -1022,12 +1023,25 @@ fn agent_render_limits(w: &WorkloadRef, workload: &Workload, charter: &Charter) 
         ));
     }
     // The model's host is a rule of its own, as the renderer builds them.
-    let injected = workload
+    let credential = workload
         .reach
         .model
         .as_ref()
-        .and_then(|m| charter.credentials.get(m))
-        .map(|c| c.host.as_str());
+        .and_then(|m| charter.credentials.get(m));
+    if let Some(variable) = credential.and_then(|c| c.env.as_deref()) {
+        if variable == ENV_PORT || variable == ENV_CERT_FILE {
+            return Some(format!(
+                "the model's credential reads its key from {variable}, which the platform sets for every agent: name another variable in the charter's credential, or reach another model"
+            ));
+        }
+        if variable.len() > ENV_NAME_CHARS_MAX {
+            return Some(format!(
+                "the model's credential names a variable of {} characters, and an agent's template holds a variable name of at most {ENV_NAME_CHARS_MAX}: name a shorter variable in the charter's credential, or reach another model",
+                variable.len()
+            ));
+        }
+    }
+    let injected = credential.map(|c| c.host.as_str());
     let hosts: BTreeSet<&str> = workload
         .reach
         .hosts

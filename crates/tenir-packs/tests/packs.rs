@@ -1569,6 +1569,49 @@ fn a_scheduled_workload_and_one_on_demand() {
     );
 }
 
+/// A task's render lists each host name once. `x.ns.svc` and
+/// `x.ns.svc.cluster.local` are one host, and Substrate refuses a policy that
+/// repeats a name. A task with no repeat renders exactly as its snapshot
+/// (`a_scheduled_workload_and_one_on_demand`) shows.
+#[test]
+fn a_task_that_names_one_host_twice_has_each_name_listed_once() {
+    let (mut record, errors) = Snapshot::from_dir(&fixtures().join("workloads")).expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    let platform = record
+        .platforms
+        .get_mut(&Name::new("lab").unwrap())
+        .unwrap();
+    let placed = platform
+        .workloads
+        .iter_mut()
+        .find(|p| p.workload.name.as_str() == "release-notes")
+        .expect("the fixture's release-notes task");
+    for host in ["x.ns.svc", "x.ns.svc.cluster.local"] {
+        placed.reach.hosts.push(host.parse().unwrap());
+    }
+    let packs = Index::builtin().unwrap();
+    let tree = render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).expect("renders");
+    let gateway = objects(&tree, "platform/lab/ax/gateways/growth-release-notes.yaml");
+    let names: Vec<&str> = gateway[0]["spec"]["egress"][1]["https"]["hostnames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names.iter().filter(|n| n.starts_with("x.ns.svc")).count(),
+        2,
+        "{names:?}"
+    );
+    let unique: std::collections::BTreeSet<&&str> = names.iter().collect();
+    assert_eq!(
+        unique.len(),
+        names.len(),
+        "a name is listed twice: {names:?}"
+    );
+    assert!(names.contains(&"x.ns.svc") && names.contains(&"x.ns.svc.cluster.local"));
+}
+
 #[test]
 fn a_workload_whose_credential_the_charter_does_not_define() {
     let (mut record, errors) = Snapshot::from_dir(&fixtures().join("workloads")).expect("readable");

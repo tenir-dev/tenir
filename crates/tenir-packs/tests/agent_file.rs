@@ -289,14 +289,33 @@ fn a_memory_limit_is_whole_bytes_above_zero_and_never_rounded() {
         ("2Gi", 2_147_483_648),
         ("1500M", 1_500_000_000),
         ("512Mi", 536_870_912),
-        ("1", 1),
-        ("1000m", 1),
-        ("0.5Ki", 512),
+        ("1Mi", 1_048_576),
+        ("1048576", 1_048_576),
     ] {
         assert_eq!(memory_bytes(&quantity(memory)), Ok(bytes), "{memory}");
     }
     let half = memory_bytes(&quantity("500m")).unwrap_err();
     assert!(half.contains("did you mean 500Mi"), "{half}");
+    for m in ["2000m", "1000m", "2000000000000m"] {
+        let why = memory_bytes(&quantity(m)).unwrap_err();
+        assert!(why.contains("m suffix"), "{m}: {why}");
+    }
+    let two = memory_bytes(&quantity("2000m")).unwrap_err();
+    assert!(two.contains("did you mean 2000Mi"), "{two}");
+    let forgot = memory_bytes(&quantity("512")).unwrap_err();
+    assert!(
+        forgot.contains("512 bytes") && forgot.contains("did you mean 512Mi"),
+        "{forgot}"
+    );
+    let small = memory_bytes(&quantity("0.5Ki")).unwrap_err();
+    assert!(
+        small.contains("at least 1 MiB") && !small.contains("did you mean"),
+        "{small}"
+    );
+    assert!(
+        memory_bytes(&quantity("1048575")).is_err(),
+        "one byte under 1 MiB"
+    );
     let more = memory_bytes(&quantity("1.5")).unwrap_err();
     assert!(more.contains("whole number of bytes"), "{more}");
     assert!(

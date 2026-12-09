@@ -1,0 +1,11 @@
+# A team whose name has exactly 52 characters has a namespace, tenir-runs-<team>, of 63: the
+# most that a Kubernetes name allows. The gate does not refuse its agent for the name: it waits for ops, as
+# any agent of a team that the base charter does not have does, where the 53-character case is
+# refused.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: allocations, people", outcome: needs, from: [ops], why: "only ops change the charter" }
+  - { change: workload tttttttttttttttttttttttttttttttttttttttttttttttttttt/digest-bot declared, outcome: needs, from: ["team tttttttttttttttttttttttttttttttttttttttttttttttttttt", ops, ops, ops], why: "is not a team in the charter" }
