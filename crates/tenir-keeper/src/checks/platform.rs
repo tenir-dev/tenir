@@ -75,6 +75,16 @@ pub struct LiveObject {
     pub labels: BTreeMap<String, String>,
 }
 
+/// A pod behind a Service's port, as its endpoint names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PodAddress {
+    /// The pod's name, or its address when the endpoint names no pod.
+    pub pod: String,
+    pub address: String,
+    /// The pod's own port behind the Service's.
+    pub port: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolState {
     pub name: String,
@@ -124,6 +134,28 @@ pub trait Probe {
         port: u16,
         path: &str,
     ) -> impl Future<Output = Result<Result<u16, String>, String>> + Send;
+    /// Every pod behind a Service's port, from its endpoints, but the ones
+    /// that are terminating; none when the Service is not there.
+    fn endpoints(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> impl Future<Output = Result<Vec<PodAddress>, String>> + Send {
+        let _ = (namespace, service, port);
+        async { Err("this probe reads no endpoints".to_owned()) }
+    }
+    /// The HTTP status of a GET to one pod, with `host` as the request's
+    /// host, or why no answer came.
+    fn http_at(
+        &self,
+        host: &str,
+        pod: &PodAddress,
+        path: &str,
+    ) -> impl Future<Output = Result<Result<u16, String>, String>> + Send {
+        let _ = (host, pod, path);
+        async { Err("this probe reaches no pod".to_owned()) }
+    }
     /// A key of a ConfigMap as the cluster has it, or nothing when the
     /// ConfigMap or the key is not there.
     fn config_value(
@@ -395,27 +427,17 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             } => (
                 match self.probe.config_value(namespace, config_map, key).await {
                     Ok(Some(version)) if !version.trim().is_empty() => {
-                        let version = version.trim();
-                        let at = format!("{path}{version}");
-                        let url = format!("http://{service}.{namespace}.svc:{port}{at}");
-                        match self.probe.http(namespace, service, *port, &at).await {
-                            Ok(Ok(200)) => record(
-                                name,
-                                Passed,
-                                format!("{url} answered 200: it holds {config_map}'s {key}"),
-                            ),
-                            Ok(Ok(code)) => record(
-                                name,
-                                Failed,
-                                format!(
-                                    "{url} answered {code}: it does not hold {config_map}'s {key}, {version}"
-                                ),
-                            ),
-                            Ok(Err(why)) => {
-                                record(name, Failed, format!("{url} did not answer: {why}"))
-                            }
-                            Err(e) => record(name, Unknown, e),
-                        }
+                        self.held(
+                            name,
+                            namespace,
+                            service,
+                            *port,
+                            path,
+                            config_map,
+                            key,
+                            version.trim(),
+                        )
+                        .await
                     }
                     Ok(_) => record(
                         name,
@@ -506,6 +528,78 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 },
                 Vec::new(),
             ),
+        }
+    }
+
+    /// Whether every pod behind a Service's port holds `version`: each
+    /// answers 200 on `<path><version>`. A look through the Service reaches
+    /// one pod, so each pod is asked at its own address; one pod that does
+    /// not answer 200 fails the check.
+    #[allow(clippy::too_many_arguments)]
+    async fn held(
+        &self,
+        name: String,
+        namespace: &str,
+        service: &str,
+        port: u16,
+        path: &str,
+        config_map: &str,
+        key: &str,
+        version: &str,
+    ) -> CheckRecord {
+        use CheckResult::{Failed, Passed, Unknown};
+        let at = format!("{path}{version}");
+        let behind = format!("Service {namespace}/{service}'s port {port}");
+        let pods = match self.probe.endpoints(namespace, service, port).await {
+            Ok(pods) => pods,
+            Err(e) => return record(name, Unknown, e),
+        };
+        if pods.is_empty() {
+            return record(
+                name,
+                Failed,
+                format!("no pod is behind {behind}, so none holds {config_map}'s {key}, {version}"),
+            );
+        }
+        let host = format!("{service}.{namespace}.svc");
+        let (mut holding, mut not, mut unknown) = (Vec::new(), Vec::new(), None);
+        for pod in &pods {
+            let at_pod = format!("{} ({}:{}{at})", pod.pod, pod.address, pod.port);
+            match self.probe.http_at(&host, pod, &at).await {
+                Ok(Ok(200)) => holding.push(pod.pod.clone()),
+                Ok(Ok(code)) => not.push(format!("{at_pod} answered {code}")),
+                Ok(Err(why)) => not.push(format!("{at_pod} did not answer: {why}")),
+                Err(e) => unknown = Some(e),
+            }
+        }
+        if !not.is_empty() {
+            record(
+                name,
+                Failed,
+                format!(
+                    "{} of the {} pods behind {behind} {} {config_map}'s {key}, {version}: {}",
+                    not.len(),
+                    pods.len(),
+                    if not.len() == 1 {
+                        "does not hold"
+                    } else {
+                        "do not hold"
+                    },
+                    not.join("; ")
+                ),
+            )
+        } else if let Some(e) = unknown {
+            record(name, Unknown, e)
+        } else {
+            record(
+                name,
+                Passed,
+                format!(
+                    "each of the {} pods behind {behind} answered 200 on {at}: {} hold {config_map}'s {key}",
+                    pods.len(),
+                    holding.join(", ")
+                ),
+            )
         }
     }
 
