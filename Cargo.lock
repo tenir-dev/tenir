@@ -4050,6 +4050,7 @@ dependencies = [
 name = "tenir-sessions"
 version = "0.8.2"
 dependencies = [
+ "futures",
  "k8s-openapi",
  "kube",
  "prost",

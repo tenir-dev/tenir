@@ -70,7 +70,13 @@ use crate::ask::{self, Admitted, Ask, OpenError};
 use crate::config::said;
 use crate::convert::{self, same_files};
 use crate::leader::{Leadership, Lease};
-use crate::names::{Kind, Route, actor_name, is_session_of, kind_of};
+use crate::names::{Kind, Route, actor_name, agent_of, is_session_of, kind_of};
+
+/// How many sessions a pass brings to the file's rules at once
+/// ([`Driver::bring_reach`]): enough that 5,000 sessions at 10 ms a call
+/// take about 3 s of a 30 s pass, few enough that Substrate sees a bounded
+/// load from one team.
+pub const REACH_IN_FLIGHT: usize = 16;
 
 /// Whether something was made now or was there already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +278,69 @@ pub struct Driver<L> {
     /// (design 19.9), so a lock in this process makes the check of
     /// `sessions.max` and the create one step.
     opening: std::sync::Mutex<BTreeMap<Name, Arc<tokio::sync::Mutex<()>>>>,
+    /// Each agent's serving sessions, counted in memory, so that opening a
+    /// session does not list the atespace (S30e).
+    counts: std::sync::Mutex<Counts>,
+}
+
+/// The number of each agent's serving sessions, kept in memory so that an
+/// open checks `sessions.max` without listing the atespace's actors.
+///
+/// **The list is the source of truth.** A count is taken from a list the
+/// first time an agent opens a session in a term of the lease
+/// ([`Leadership::term`]): at start, and after any time this replica did not
+/// act, when the other replica may have opened or deleted sessions. Within a
+/// term only this replica changes the agent's sessions, each change under the
+/// agent's lock, and the count follows each create and delete it makes. A
+/// change whose outcome is unknown (an answer lost, a delete that Substrate
+/// still works on) forgets the agent's count, and the next open lists again.
+/// Every pass sets the counts again from its own list, unless a session was
+/// made or deleted while the pass listed, which would make that list stale.
+#[derive(Debug, Default)]
+struct Counts {
+    /// The term of the lease the counts hold for.
+    term: u64,
+    /// One more for each change of a count, so that a pass can tell whether
+    /// its list is older than a change.
+    changes: u64,
+    /// Serving sessions by agent.
+    held: BTreeMap<String, usize>,
+}
+
+/// What a pass read of the counts before it listed the actors: its list
+/// corrects the counts only if nothing changed meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountStamp {
+    term: u64,
+    changes: u64,
+}
+
+impl Counts {
+    /// The counts of `term`: those of an older term are dropped.
+    fn of(&mut self, term: u64) -> &mut Self {
+        if self.term != term {
+            self.term = term;
+            self.held.clear();
+            self.changes += 1;
+        }
+        self
+    }
+
+    /// One serving session more (`by` 1) or fewer (`by` -1) for `agent`,
+    /// when its count is known.
+    fn add(&mut self, term: u64, agent: &str, by: isize) {
+        let counts = self.of(term);
+        if let Some(n) = counts.held.get_mut(agent) {
+            *n = n.saturating_add_signed(by);
+        }
+        counts.changes += 1;
+    }
+
+    /// Forgets `agent`'s count: the next open lists.
+    fn forget(&mut self, agent: &str) {
+        self.held.remove(agent);
+        self.changes += 1;
+    }
 }
 
 impl<L: Lease> Driver<L> {
@@ -283,7 +352,74 @@ impl<L: Lease> Driver<L> {
             leadership,
             scenario: scenario_caller(team),
             opening: std::sync::Mutex::new(BTreeMap::new()),
+            counts: std::sync::Mutex::new(Counts::default()),
         }
+    }
+
+    fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What a pass reads before it lists the team's actors, to hand to
+    /// [`Driver::recount`] with that list.
+    pub fn count_stamp(&self) -> CountStamp {
+        let term = self.leadership.term();
+        let mut counts = self.counts();
+        let counts = counts.of(term);
+        CountStamp {
+            term,
+            changes: counts.changes,
+        }
+    }
+
+    /// Sets every agent's count of serving sessions from `actors`, the
+    /// team's, as a pass listed them after it read `stamp`. A list older than
+    /// a change the driver made since is not used: the counts it has follow
+    /// that change.
+    pub fn recount(&self, stamp: CountStamp, actors: &[ate::Actor]) {
+        let mut counts = self.counts();
+        if counts.term != stamp.term || counts.changes != stamp.changes {
+            return;
+        }
+        let mut held: BTreeMap<String, usize> = BTreeMap::new();
+        for actor in actors {
+            if let Some((agent, Kind::Serving)) = agent_of(actor.name()) {
+                *held.entry(agent.to_owned()).or_default() += 1;
+            }
+        }
+        for (agent, n) in counts.held.iter_mut() {
+            *n = held.get(agent).copied().unwrap_or(0);
+        }
+        for (agent, n) in held {
+            counts.held.entry(agent).or_insert(n);
+        }
+        counts.changes += 1;
+    }
+
+    /// `agent`'s serving sessions: from memory within a term, else from a
+    /// list of the atespace's actors, which then becomes the count. With the
+    /// agent's lock held.
+    async fn serving_count(&self, agent: &Name) -> Result<usize, Error> {
+        let term = self.leadership.term();
+        if let Some(n) = self.counts().of(term).held.get(agent.as_str()) {
+            return Ok(*n);
+        }
+        let changes = self.counts().of(term).changes;
+        let n = self
+            .control
+            .list_actors(&self.atespace)
+            .await?
+            .iter()
+            .filter(|a| kind_of(agent, a.name()) == Some(Kind::Serving))
+            .count();
+        let mut counts = self.counts();
+        let counts = counts.of(term);
+        // Nothing changed this agent's sessions while it listed: it holds the
+        // lock, and a change of term clears the counts.
+        if counts.changes == changes {
+            counts.held.insert(agent.as_str().to_owned(), n);
+        }
+        Ok(n)
     }
 
     /// The lock of `agent`'s sessions.
@@ -582,16 +718,10 @@ impl<L: Lease> Driver<L> {
                 agent: agent.agent.as_str().to_owned(),
             });
         }
+        let term = self.leadership.term();
         if admitted.kind == Kind::Serving {
             let max = agent.settings.sessions.max;
-            let held = self
-                .control
-                .list_actors(&self.atespace)
-                .await
-                .map_err(Error::from)?
-                .iter()
-                .filter(|a| kind_of(&agent.agent, a.name()) == Some(Kind::Serving))
-                .count();
+            let held = self.serving_count(&agent.agent).await?;
             if held >= usize::try_from(max).unwrap_or(usize::MAX) {
                 return Err(OpenError::Full {
                     agent: agent.agent.as_str().to_owned(),
@@ -601,11 +731,23 @@ impl<L: Lease> Driver<L> {
         }
         let template = self.ready(agent, &admitted.version).await?;
         self.leadership.require()?;
-        match self
+        let made = self
             .control
             .create_actor(&self.atespace, &admitted.actor, &template.name)
-            .await
-        {
+            .await;
+        // The actor was not there when this looked, under the lock: a create
+        // that answers, or a repeat that finds it, made one session more. An
+        // answer that says neither leaves the count unknown.
+        if admitted.kind == Kind::Serving {
+            let mut counts = self.counts();
+            match &made {
+                Ok(_) | Err(ControlError::AlreadyExists(_)) => {
+                    counts.add(term, agent.agent.as_str(), 1)
+                }
+                Err(_) => counts.forget(agent.agent.as_str()),
+            }
+        }
+        match made {
             Ok(actor) => Ok((actor, true)),
             // A repeat of a create whose answer was lost, or the other
             // replica's before a handover.
@@ -692,50 +834,82 @@ impl<L: Lease> Driver<L> {
     /// one pass. `actors` is the team's, as one pass lists them. A session
     /// whose policy is missing is repaired, or removed when it never ran and
     /// Substrate refuses the policy (S1). One session's failure does not stop
-    /// the others.
+    /// the others. The sessions are reported in the order of `actors`.
+    ///
+    /// At most [`REACH_IN_FLIGHT`] sessions are worked on at once, so that a
+    /// pass holds at a few thousand sessions. Each checks the lease before
+    /// each write. When the lease is lost, the pass starts no further
+    /// session: those it did not reach are left out of the report, and the
+    /// ones in flight report the lost lease.
     ///
     /// The cost, for `N` sessions: one `GetActorEgressPolicy` each, and for
     /// each one that differs, a read and an `UpdateActorEgressPolicy`; for
     /// each one missing, a `CreateActorEgressPolicy`. With the pass's one
-    /// `ListActors`, `N + 1` calls when nothing changed.
+    /// `ListActors`, `N + 1` calls when nothing changed: at 5,000 sessions
+    /// and 10 ms a call, about 50 s one after another, and about 3 s with 16
+    /// in flight.
     pub async fn bring_reach(&self, agent: &DriverFile, actors: &[ate::Actor]) -> Vec<Reach> {
+        use futures::StreamExt;
+
         let rules = convert::egress_rules(&agent.egress);
-        let mut done = Vec::new();
-        for actor in actors
-            .iter()
-            .filter(|a| is_session_of(&agent.agent, a.name()))
-        {
-            let outcome = async {
-                self.leadership.require()?;
-                if let Some(egress) = self.bring_policy(actor.name(), &rules).await? {
-                    return Ok(ReachOutcome::Policy(egress));
-                }
-                let _held = self.lock(&agent.agent).await;
-                self.leadership.require()?;
-                let actor = match self.control.get_actor(&self.atespace, actor.name()).await {
-                    Ok(actor) => actor,
-                    // An open undid it meanwhile.
-                    Err(ControlError::NotFound(_)) => return Ok(ReachOutcome::Gone),
-                    Err(e) => return Err(e.into()),
-                };
-                match self.complete(&actor, &rules).await {
-                    Ok(egress) => Ok(ReachOutcome::Policy(egress)),
-                    Err(e) if never_ran(&actor) && refused(&e) => {
-                        match self.control.get_actor(&self.atespace, actor.name()).await {
-                            Err(ControlError::NotFound(_)) => Ok(ReachOutcome::Removed),
-                            _ => Err(e),
-                        }
-                    }
-                    Err(e) => Err(e),
+        let mut each = Vec::new();
+        for actor in actors {
+            if is_session_of(&agent.agent, actor.name()) {
+                each.push(self.reach_of(agent, actor, &rules));
+            }
+        }
+        futures::stream::iter(each)
+            .buffered(REACH_IN_FLIGHT)
+            .filter_map(std::future::ready)
+            .collect()
+            .await
+    }
+
+    /// One session's part of [`Driver::bring_reach`]: `None` when the lease
+    /// was lost before it started, so that a pass stops cleanly.
+    async fn reach_of(
+        &self,
+        agent: &DriverFile,
+        actor: &ate::Actor,
+        rules: &[ate::EgressRule],
+    ) -> Option<Reach> {
+        if !self.leadership.acting() {
+            return None;
+        }
+        Some(Reach {
+            actor: actor.name().to_owned(),
+            outcome: self.reach_one(agent, actor, rules).await,
+        })
+    }
+
+    async fn reach_one(
+        &self,
+        agent: &DriverFile,
+        actor: &ate::Actor,
+        rules: &[ate::EgressRule],
+    ) -> Result<ReachOutcome, Error> {
+        self.leadership.require()?;
+        if let Some(egress) = self.bring_policy(actor.name(), rules).await? {
+            return Ok(ReachOutcome::Policy(egress));
+        }
+        let _held = self.lock(&agent.agent).await;
+        self.leadership.require()?;
+        let actor = match self.control.get_actor(&self.atespace, actor.name()).await {
+            Ok(actor) => actor,
+            // An open undid it meanwhile.
+            Err(ControlError::NotFound(_)) => return Ok(ReachOutcome::Gone),
+            Err(e) => return Err(e.into()),
+        };
+        match self.complete(&actor, rules).await {
+            Ok(egress) => Ok(ReachOutcome::Policy(egress)),
+            Err(e) if never_ran(&actor) && refused(&e) => {
+                match self.control.get_actor(&self.atespace, actor.name()).await {
+                    Err(ControlError::NotFound(_)) => Ok(ReachOutcome::Removed),
+                    _ => Err(e),
                 }
             }
-            .await;
-            done.push(Reach {
-                actor: actor.name().to_owned(),
-                outcome,
-            });
+            Err(e) => Err(e),
         }
-        done
     }
 
     /// The candidate sessions of `agent`, with their versions and times. A
@@ -808,6 +982,20 @@ impl<L: Lease> Driver<L> {
     /// one `GetActor`, one `GetActorEgressPolicy`, and a
     /// `DeleteActorEgressPolicy` only for a policy left behind.
     async fn delete_session(&self, actor: &ate::Actor) -> Result<Deleted, Error> {
+        let term = self.leadership.term();
+        let done = self.delete_whole(actor).await;
+        if let Some((agent, Kind::Serving)) = agent_of(actor.name()) {
+            let mut counts = self.counts();
+            match done {
+                Ok(Deleted::Now) => counts.add(term, agent, -1),
+                _ => counts.forget(agent),
+            }
+        }
+        done
+    }
+
+    /// [`Driver::delete_session`]'s calls.
+    async fn delete_whole(&self, actor: &ate::Actor) -> Result<Deleted, Error> {
         let (name, uid) = (actor.name(), actor.uid());
         self.leadership.require()?;
         let deleted = match self.control.delete_actor(&self.atespace, name, uid).await {

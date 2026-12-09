@@ -15,7 +15,10 @@
 //! `GetActorEgressPolicy` for each session. Only a session whose policy
 //! differs costs two calls more (a read and an `UpdateActorEgressPolicy`),
 //! and one whose policy is missing one more (`CreateActorEgressPolicy`). So
-//! `V + N + 1` calls when nothing changed.
+//! `V + N + 1` calls when nothing changed. The sessions' reads run with at
+//! most [`crate::driver::REACH_IN_FLIGHT`] in flight: at 5,000 sessions and
+//! 10 ms a call, a pass takes about 3 s, where one read after another took
+//! about 50 s, past the half minute between passes.
 //!
 //! A pass changes nothing that is already as the files say, so it can run
 //! as often as it likes and after any handover.
@@ -214,8 +217,13 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             agents: Vec::new(),
             refused,
         };
-        // One list of the team's actors for the pass.
+        // One list of the team's actors for the pass, which also corrects
+        // the counts of serving sessions the driver keeps in memory.
+        let stamp = self.driver.count_stamp();
         let actors = self.driver.actors().await.map_err(|e| e.to_string());
+        if let Ok(actors) = &actors {
+            self.driver.recount(stamp, actors);
+        }
         for (config_map, file, from_last_file) in served {
             // The lease may have run out during the pass.
             if !self.leadership().acting() {
@@ -235,6 +243,10 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 templates,
                 reach,
             });
+        }
+        // The lease may have run out during the last agent's reach.
+        if !self.leadership().acting() {
+            tick.leading = false;
         }
         Ok(tick)
     }

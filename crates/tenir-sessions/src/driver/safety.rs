@@ -611,6 +611,51 @@ async fn a_lease_lost_while_an_open_counts_creates_nothing() {
     assert!(r.fake.actors(TEAM).is_empty());
 }
 
+#[tokio::test]
+async fn a_new_session_is_counted_in_memory_and_the_list_is_the_truth_after_a_lease_change() {
+    let r = rig().await;
+    let agent = file_with_max(2);
+    open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    assert_eq!(r.fake.count("ListActors"), 1);
+    // Within the term, the next open counts in memory.
+    open(&r, &agent, &session(&nightly(), "b")).await.unwrap();
+    assert_eq!(r.fake.count("ListActors"), 1);
+    let error = open(&r, &agent, &session(&nightly(), "c"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, OpenError::Full { max: 2, .. }), "{error:?}");
+    assert_eq!(r.fake.count("ListActors"), 1);
+    // A session deleted behind the driver's back (by hand): the count is
+    // stale until a pass lists the actors.
+    let b = r.fake.actors(TEAM)[1].clone();
+    r.control
+        .delete_actor(TEAM, b.name(), b.uid())
+        .await
+        .unwrap();
+    let stamp = r.driver.count_stamp();
+    let actors = r.driver.actors().await.unwrap();
+    r.driver.recount(stamp, &actors);
+    open(&r, &agent, &session(&nightly(), "c")).await.unwrap();
+    // A pass whose list is older than a change does not correct the counts.
+    let stamp = r.driver.count_stamp();
+    let before = r.driver.actors().await.unwrap();
+    let c = r.fake.actors(TEAM)[0].clone();
+    r.control
+        .delete_actor(TEAM, c.name(), c.uid())
+        .await
+        .unwrap();
+    open(&r, &agent, &session(&nightly(), "d"))
+        .await
+        .unwrap_err();
+    r.driver.recount(stamp, &before);
+    // After a time without the lease, the next open lists again.
+    let lists = r.fake.count("ListActors");
+    r.driver.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    open(&r, &agent, &session(&nightly(), "d")).await.unwrap();
+    assert_eq!(r.fake.count("ListActors"), lists + 1);
+}
+
 // ---- S1: no actor left behind ----
 
 #[tokio::test]
@@ -814,6 +859,71 @@ async fn a_changed_reach_reaches_every_session_in_one_pass_narrowed_or_widened()
     assert_eq!(r.fake.count("ListActors"), 1);
     assert_eq!(r.fake.count("GetActorEgressPolicy"), 2);
     assert_eq!(r.fake.calls().len(), 3, "{:?}", r.fake.calls());
+}
+
+/// `n` sessions of `agent`, opened.
+async fn sessions_of(r: &Rig, agent: &DriverFile, n: usize) {
+    for i in 0..n {
+        open(r, agent, &session(&nightly(), &format!("s{i}")))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_reads_the_policies_with_a_bounded_number_in_flight() {
+    let r = rig().await;
+    let agent = file_with_max(100);
+    sessions_of(&r, &agent, 48).await;
+    // 48 reads of 50 ms: 2.4 s one after another, 150 ms 16 at a time.
+    r.fake
+        .delay("GetActorEgressPolicy", Duration::from_millis(50));
+    let actors = r.driver.actors().await.unwrap();
+    let started = std::time::Instant::now();
+    let done = r.driver.bring_reach(&agent, &actors).await;
+    let took = started.elapsed();
+    assert_eq!(done.len(), 48);
+    assert!(
+        done.iter().all(|d| matches!(
+            d.outcome,
+            Ok(ReachOutcome::Policy(EgressOutcome::Unchanged))
+        )),
+        "{done:?}"
+    );
+    assert!(took < Duration::from_millis(1200), "{took:?}");
+    // Reported in the order of the list.
+    let names: Vec<&str> = done.iter().map(|d| d.actor.as_str()).collect();
+    let listed: Vec<&str> = actors.iter().map(|a| a.name()).collect();
+    assert_eq!(names, listed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_stops_cleanly_when_the_lease_is_lost() {
+    let r = rig().await;
+    let agent = file_with_max(100);
+    sessions_of(&r, &agent, 48).await;
+    let file = {
+        let mut f = notes_file();
+        f.settings.sessions.max = 100;
+        f.egress.clear();
+        read(&f)
+    };
+    r.fake
+        .delay("GetActorEgressPolicy", Duration::from_millis(100));
+    let actors = r.driver.actors().await.unwrap();
+    let (done, ()) = tokio::join!(r.driver.bring_reach(&file, &actors), async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        r.driver.leadership().give_back().await.unwrap();
+    });
+    // The sessions in flight report the lost lease; no further one starts,
+    // and no policy was changed.
+    assert_eq!(done.len(), REACH_IN_FLIGHT, "{done:?}");
+    assert!(
+        done.iter()
+            .all(|d| matches!(d.outcome, Err(Error::NotLeader { .. }))),
+        "{done:?}"
+    );
+    assert_eq!(r.fake.count("UpdateActorEgressPolicy"), 0);
 }
 
 #[tokio::test]
