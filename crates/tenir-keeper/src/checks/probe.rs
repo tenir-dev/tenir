@@ -440,6 +440,20 @@ impl Probe for KubeProbe {
         Ok(missing)
     }
 
+    async fn config_value(
+        &self,
+        namespace: &str,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<String>, String> {
+        let map = self
+            .reader
+            .get_in::<ConfigMap>(namespace, name)
+            .await
+            .map_err(text)?;
+        Ok(map.and_then(|m| m.data?.get(key).cloned()))
+    }
+
     async fn trust_bundles(&self, signer: &str) -> Result<usize, String> {
         let resource = ApiResource::from_gvk_with_plural(
             &GroupVersionKind::gvk("certificates.k8s.io", "v1", "ClusterTrustBundle"),
