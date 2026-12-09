@@ -46,6 +46,9 @@ pub(crate) fn control_config(uri: &str) -> Config {
 /// A driver of team `growth` that holds the lease.
 pub(crate) async fn rig() -> Rig {
     let fake = Fake::new();
+    // The tests stand in for the router with `resume_actor`, which needs a
+    // worker with room (C10).
+    fake.add_worker("w1", tenir_substrate::control::ate::WorkerState::Active);
     let serving = fake.serve().await;
     let control = Control::connect(&control_config(&serving.uri))
         .await
