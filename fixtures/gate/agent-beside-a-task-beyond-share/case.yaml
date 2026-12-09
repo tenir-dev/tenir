@@ -1,4 +1,4 @@
-# Seven sessions fit claims' share alone, but not beside escalations: CPU and memory both overflow.
+# Seven sessions fit claims' share alone, but not beside escalations: CPU and memory both overflow (the sessions are not counted as runs at once).
 base: agents
 author: carol
 approvals: []
@@ -7,4 +7,4 @@ expect:
   - change: workload claims/triage-helper declared
     outcome: needs
     from: [ops]
-    why: "with claims's other workloads it takes 4500m CPU, 9216Mi and 8 runs at once, beyond claims's allocation of 4 CPU, 8Gi and 8 runs at once"
+    why: "with claims's other workloads it takes 4500m CPU, 9216Mi, beyond claims's allocation of 4 CPU, 8Gi"

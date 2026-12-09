@@ -15,7 +15,7 @@
       ]
     },
     "askFirst": {
-      "description": "What Tenir must ask the owner before changing. Without it, a task\nasks about its image, model, tools, hosts and repositories, and an\nagent about those and its agents and callers.",
+      "description": "What Tenir must ask the owner before changing. Without it, a task\nasks about its image, model, tools, hosts and repositories, and an\nagent about its image, model, tools, hosts, agents and callers.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/AskFirst"
@@ -267,7 +267,7 @@
           }
         },
         "moveEveryone": {
-          "description": "Marks this version \"move everyone\": each session moves to it at its\nnext suspend, instead of finishing on the version it started on. It\nkeeps the same files as the version it replaces.",
+          "description": "Marks this version \"move everyone\": each session moves to it at its\nnext suspend, instead of finishing on the version it started on. It\nkeeps the same files as the version it replaces. The mark holds for\nthe version it came with and for no later one: a later version that\ncarries it still is refused, and one without it moves nobody.",
           "type": "boolean"
         },
         "per": {

@@ -287,7 +287,7 @@ One of: `task` or `agent`.
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `allocation` | `WorkloadAllocation` | no | What one run of a task, or one running session of an agent, may use, out of the team's allocation. |
-| `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. Without it, a task asks about its image, model, tools, hosts and repositories, and an agent about those and its agents and callers. |
+| `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. Without it, a task asks about its image, model, tools, hosts and repositories, and an agent about its image, model, tools, hosts, agents and callers. |
 | `image` | `ImageRef` | yes | The image. A declaration may name a tag; an accepted workload is pinned by digest. |
 | `keep` | `Keep` | no | What each session of an agent keeps. Only an agent has it. |
 | `kind` | `WorkloadKind` | yes |  |
@@ -394,7 +394,7 @@ How an agent is called and kept running. Without `per`, one actor serves each se
 | --- | --- | --- | --- |
 | `answerWithin` | `Duration` | no | How long one answer may take, at most 5 minutes. |
 | `callers` | list of `Caller` | no | Who may call: `team/name` for a Tenir task or agent, or `pod:namespace/account` for a pod's service account. |
-| `moveEveryone` | boolean | no | Marks this version "move everyone": each session moves to it at its next suspend, instead of finishing on the version it started on. It keeps the same files as the version it replaces. |
+| `moveEveryone` | boolean | no | Marks this version "move everyone": each session moves to it at its next suspend, instead of finishing on the version it started on. It keeps the same files as the version it replaces. The mark holds for the version it came with and for no later one: a later version that carries it still is refused, and one without it moves nobody. |
 | `per` | `Per` | no | `session`: one actor for each caller and `Tenir-Session` value. `tenant`: one actor for each tenant. |
 | `ready` | `UrlPath` | no | The path that answers 200 when the agent can take requests. |
 | `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. |
