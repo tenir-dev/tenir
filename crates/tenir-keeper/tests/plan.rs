@@ -376,37 +376,202 @@ fn a_record_with_both_installs_all_four_in_the_order_of_their_needs() {
     assert_eq!(names, ["agent-substrate", "tenir-workers", "ax", "door"]);
 }
 
-#[test]
-fn the_door_comes_with_the_first_agent_and_ax_with_the_first_task() {
-    let packs = Index::builtin().unwrap();
-    // A platform of tasks, which then gets an agent: the door is the one
-    // component to install.
-    let built = plan(
-        &with_platform(record(), Vec::new()),
-        &lab(),
-        &packs,
-        &inputs(true),
-    );
-    let components: Vec<_> = built
-        .components
+const AX: &str = "spiffe://cluster.local/ns/ax-system/sa/ax-server";
+const KEEPER: &str = "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper";
+const DOOR: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
+
+/// What a plan installs, as `platform.yaml` holds it once done.
+fn components_of(plan: &tenir_keeper::plan::Plan) -> Vec<tenir_record::platform::Component> {
+    plan.components
         .iter()
         .map(|c| c.component.clone())
-        .collect();
-    let mut with_agent = with_platform(agents_record(), components.clone());
-    let wanted = plan(&with_agent, &lab(), &packs, &inputs(true));
+        .collect()
+}
+
+/// A plan's settings changes: each component, the parameters it changes
+/// with their new values and classes, and the steps that run again with
+/// theirs.
+type Changed = (String, Option<Parameter>, ChangeClass);
+type Ran = (String, ChangeClass, UndoKind);
+fn settings(plan: &tenir_keeper::plan::Plan) -> Vec<(String, Vec<Changed>, Vec<Ran>)> {
+    plan.settings
+        .iter()
+        .map(|s| {
+            (
+                s.component.name.to_string(),
+                s.changes
+                    .iter()
+                    .map(|c| (c.parameter.clone(), c.to.clone(), c.class))
+                    .collect(),
+                s.steps
+                    .iter()
+                    .map(|step| (step.id.clone(), step.class, step.undo))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn changed(parameter: &str, to: Option<Parameter>, class: ChangeClass) -> Changed {
+    (parameter.to_owned(), to, class)
+}
+
+fn ran(step: &str, class: ChangeClass) -> Ran {
+    (step.to_owned(), class, UndoKind::Revert)
+}
+
+/// The record with the plan's settings changes and components applied, as
+/// once they have merged and their changes are done.
+fn applied(mut record: Snapshot, plan: &tenir_keeper::plan::Plan) -> Snapshot {
+    let mut platform: Platform = record.platforms[&lab()].clone();
+    for done in plan
+        .settings
+        .iter()
+        .map(|s| &s.component)
+        .chain(plan.components.iter().map(|p| &p.component))
+    {
+        platform.components.retain(|c| c.name != done.name);
+    }
+    for s in &plan.settings {
+        platform.components.push(s.component.clone());
+    }
+    for p in &plan.components {
+        if p.phase != Phase::Remove {
+            platform.components.push(p.component.clone());
+        }
+    }
+    record.platforms.insert(lab(), platform);
+    record
+}
+
+fn number(parameters: &BTreeMap<String, Parameter>, name: &str) -> i64 {
+    match &parameters[name] {
+        Parameter::Number(n) => *n,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+/// The `agents` tree with its tasks alone.
+fn tasks_only() -> Snapshot {
+    let mut record = with_platform(agents_record(), Vec::new());
+    record
+        .workloads
+        .retain(|_, dir| dir.workload.workload_type == WorkloadType::Task);
+    record
+}
+
+#[test]
+fn a_platform_with_tasks_gets_its_first_agent() {
+    let packs = Index::builtin().unwrap();
+    let built = components_of(&plan(&tasks_only(), &lab(), &packs, &inputs(true)));
+    let record = with_platform(agents_record(), built);
+    let wanted = plan(&record, &lab(), &packs, &inputs(true));
+    // The door's install, and the settings it needs from what is there.
     assert_eq!(
         installs(&wanted),
         [("door".to_owned(), Phase::Install, owned(&["door"]))]
     );
-    // A platform of agents, which then gets a task: AX is the one.
-    let agents = plan(&agents_only(), &lab(), &packs, &inputs(true));
-    let components: Vec<_> = agents
-        .components
-        .iter()
-        .map(|c| c.component.clone())
-        .collect();
-    with_agent = with_platform(agents_record(), components);
-    let wanted = plan(&with_agent, &lab(), &packs, &inputs(true));
+    let fresh = plan(
+        &with_platform(agents_record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    );
+    assert_eq!(
+        settings(&wanted),
+        [
+            (
+                "agent-substrate".to_owned(),
+                vec![
+                    changed(
+                        "routerIdentities",
+                        Some(text(&format!("{AX},{KEEPER},{DOOR}"))),
+                        ChangeClass::Reach
+                    ),
+                    changed(
+                        "globalViewers",
+                        Some(text("system:serviceaccount:tenir-system:tenir-keeper")),
+                        ChangeClass::Reach
+                    ),
+                    changed("agentTeams", Some(text("growth")), ChangeClass::Reach),
+                ],
+                vec![
+                    ran("install", ChangeClass::Reach),
+                    ran("access-policy", ChangeClass::Reach)
+                ],
+            ),
+            (
+                "tenir-workers".to_owned(),
+                vec![
+                    changed(
+                        "preStopSeconds",
+                        Some(text("30")),
+                        ChangeClass::PlatformPatch
+                    ),
+                    changed(
+                        "size",
+                        Some(Parameter::Number(number(&pool(&fresh), "size"))),
+                        ChangeClass::Allocation
+                    ),
+                ],
+                vec![ran("pool", ChangeClass::Allocation)],
+            ),
+        ],
+        "the router lists the door, the team gets its atespace, the keeper views, and the pool drains and grows"
+    );
+    // What a platform built with the agent has, the one built before it
+    // gets: the same parameters, and the rest as it was installed.
+    for s in &wanted.settings {
+        let with = fresh
+            .components
+            .iter()
+            .find(|p| p.component.name == s.component.name)
+            .unwrap();
+        for c in &s.changes {
+            assert_eq!(
+                s.component.parameters.get(&c.parameter),
+                with.component.parameters.get(&c.parameter),
+                "{}",
+                c.parameter
+            );
+        }
+        assert_eq!(s.component.version, with.component.version);
+    }
+    let substrate = &wanted.settings[0].component.parameters;
+    assert_eq!(
+        substrate["tryAgain"],
+        Parameter::Flag(true),
+        "what the install set stays"
+    );
+    for words in [
+        "Its router lets the door reach every actor.",
+        "Team growth gets an atespace of its own",
+        "The keeper's account, system:serviceaccount:tenir-system:tenir-keeper, becomes a viewer of all of Agent Substrate",
+        "Each worker holds SIGTERM back 30 seconds",
+        "The worker pool goes from ",
+    ] {
+        assert!(
+            wanted.summary.iter().any(|l| l.contains(words)),
+            "{words:?} in {:#?}",
+            wanted.summary
+        );
+    }
+    // Once they have merged and the door is in, nothing is left to do.
+    let again = plan(&applied(record, &wanted), &lab(), &packs, &inputs(true));
+    assert!(
+        again.is_empty(),
+        "{:#?} {:#?}",
+        again.components,
+        again.settings
+    );
+}
+
+#[test]
+fn a_platform_with_agents_only_gets_its_first_task() {
+    let packs = Index::builtin().unwrap();
+    let built = components_of(&plan(&agents_only(), &lab(), &packs, &inputs(true)));
+    let record = with_platform(agents_record(), built);
+    let wanted = plan(&record, &lab(), &packs, &inputs(true));
     assert_eq!(
         installs(&wanted),
         [(
@@ -415,6 +580,256 @@ fn the_door_comes_with_the_first_agent_and_ax_with_the_first_task() {
             owned(&["database", "server"])
         )]
     );
+    let all = settings(&wanted);
+    assert_eq!(
+        all[0],
+        (
+            "agent-substrate".to_owned(),
+            vec![
+                changed(
+                    "routerIdentities",
+                    Some(text(&format!("{AX},{KEEPER},{DOOR}"))),
+                    ChangeClass::Reach
+                ),
+                changed(
+                    "globalOwners",
+                    Some(text("system:serviceaccount:ax-system:ax-server")),
+                    ChangeClass::Reach
+                ),
+            ],
+            vec![
+                ran("install", ChangeClass::Reach),
+                ran("access-policy", ChangeClass::Reach)
+            ],
+        ),
+        "AX's server joins the router's list and owns Agent Substrate"
+    );
+    // The tasks' runs join the pool's sum.
+    assert_eq!(all.len(), 2, "{all:#?}");
+    let (name, changes, steps) = &all[1];
+    assert_eq!(name, "tenir-workers");
+    assert_eq!(changes[0].0, "size");
+    assert!(
+        changes
+            .iter()
+            .all(|(p, _, class)| p != "preStopSeconds" && *class == ChangeClass::Allocation),
+        "{changes:#?}"
+    );
+    assert_eq!(steps, &[ran("pool", ChangeClass::Allocation)]);
+    for words in [
+        "Its router lets AX's server run commands in tasks that have debug on.",
+        "AX's server becomes a global owner of Agent Substrate",
+    ] {
+        assert!(
+            wanted.summary.iter().any(|l| l.contains(words)),
+            "{words:?} in {:#?}",
+            wanted.summary
+        );
+    }
+    let again = plan(&applied(record, &wanted), &lab(), &packs, &inputs(true));
+    assert!(
+        again.is_empty(),
+        "{:#?} {:#?}",
+        again.components,
+        again.settings
+    );
+}
+
+#[test]
+fn a_second_team_gets_its_first_agent() {
+    let packs = Index::builtin().unwrap();
+    let built = components_of(&plan(
+        &with_platform(agents_record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    ));
+    let mut record = with_platform(agents_record(), built);
+    let helper = record.workloads
+        [&tenir_record::values::WorkloadRef::parse("growth/release-helper").unwrap()]
+        .clone();
+    record.workloads.insert(
+        tenir_record::values::WorkloadRef::parse("claims/helper").unwrap(),
+        helper,
+    );
+    let wanted = plan(&record, &lab(), &packs, &inputs(true));
+    assert!(wanted.components.is_empty(), "{:#?}", wanted.components);
+    let all = settings(&wanted);
+    assert_eq!(
+        all[0],
+        (
+            "agent-substrate".to_owned(),
+            vec![changed(
+                "agentTeams",
+                Some(text("claims,growth")),
+                ChangeClass::Reach
+            )],
+            vec![ran("access-policy", ChangeClass::Reach)],
+        ),
+        "the team's atespace, with its session driver as editor, and nothing else"
+    );
+    assert_eq!(
+        all[1],
+        (
+            "tenir-workers".to_owned(),
+            vec![changed(
+                "size",
+                Some(Parameter::Number(
+                    number(&pool_of(&record.platforms[&lab()]), "size") + 10
+                )),
+                ChangeClass::Allocation
+            )],
+            vec![ran("pool", ChangeClass::Allocation)],
+        ),
+        "the new agent's ten sessions"
+    );
+    assert!(
+        wanted.summary.iter().any(|l| l.contains(
+            "Team claims gets an atespace of its own, where its session driver, system:serviceaccount:tenir-runs-claims:session-driver, is the one editor"
+        )),
+        "{:#?}",
+        wanted.summary
+    );
+}
+
+#[test]
+fn the_last_agent_retires() {
+    let packs = Index::builtin().unwrap();
+    let built = components_of(&plan(
+        &with_platform(agents_record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    ));
+    let mut record = with_platform(agents_record(), built);
+    record
+        .workloads
+        .retain(|_, dir| dir.workload.workload_type == WorkloadType::Task);
+    let wanted = plan(&record, &lab(), &packs, &inputs(true));
+    // The door's removal is proposed, as the charter's rule for removals
+    // says.
+    assert_eq!(
+        installs(&wanted),
+        [("door".to_owned(), Phase::Remove, owned(&["door"]))]
+    );
+    let fresh = plan(&tasks_only(), &lab(), &packs, &inputs(true));
+    assert_eq!(
+        settings(&wanted),
+        [
+            (
+                "agent-substrate".to_owned(),
+                vec![
+                    changed(
+                        "routerIdentities",
+                        Some(text(&format!("{AX},{KEEPER}"))),
+                        ChangeClass::Reach
+                    ),
+                    changed("globalViewers", None, ChangeClass::Reach),
+                    changed("agentTeams", None, ChangeClass::Reach),
+                ],
+                vec![
+                    ran("install", ChangeClass::Reach),
+                    ran("access-policy", ChangeClass::Reach)
+                ],
+            ),
+            (
+                "tenir-workers".to_owned(),
+                vec![
+                    changed("preStopSeconds", None, ChangeClass::PlatformPatch),
+                    changed(
+                        "size",
+                        Some(Parameter::Number(number(&pool(&fresh), "size"))),
+                        ChangeClass::Allocation
+                    ),
+                ],
+                vec![ran("pool", ChangeClass::Allocation)],
+            ),
+        ],
+        "the door leaves the router's list, and the pool loses the hook and the sessions' workers"
+    );
+    // Once done, the platform holds exactly what a task-only record gives.
+    let done = applied(record, &wanted);
+    for c in &fresh.components {
+        let found = done.platforms[&lab()]
+            .component(c.component.name.as_str())
+            .unwrap();
+        let without_try = |p: &BTreeMap<String, Parameter>| {
+            let mut p = p.clone();
+            p.remove("tryAgain");
+            p
+        };
+        assert_eq!(
+            without_try(&found.parameters),
+            without_try(&c.component.parameters),
+            "{}",
+            c.component.name
+        );
+    }
+    for words in [
+        "Its router no longer lets the door reach any actor.",
+        "no longer reads all of Agent Substrate",
+        "Team growth's atespace stays",
+        "The pack renders no drain hook any more",
+    ] {
+        assert!(
+            wanted.summary.iter().any(|l| l.contains(words)),
+            "{words:?} in {:#?}",
+            wanted.summary
+        );
+    }
+    let again = plan(&done, &lab(), &packs, &inputs(true));
+    assert!(
+        again.is_empty(),
+        "{:#?} {:#?}",
+        again.components,
+        again.settings
+    );
+}
+
+#[test]
+fn a_task_only_record_on_a_current_platform_plans_nothing() {
+    let packs = Index::builtin().unwrap();
+    // As a first build left it.
+    for record in [with_platform(record(), Vec::new()), tasks_only()] {
+        let built = components_of(&plan(&record, &lab(), &packs, &inputs(true)));
+        let again = plan(&with_platform(record, built), &lab(), &packs, &inputs(true));
+        assert!(
+            again.is_empty(),
+            "{:#?} {:#?}",
+            again.components,
+            again.settings
+        );
+        assert!(again.summary.is_empty(), "{:#?}", again.summary);
+    }
+    // Built with one task, before a second was accepted: the size the
+    // tasks would give changes, and `main` plans nothing for it.
+    let mut one = tasks_only();
+    let first = tenir_record::values::WorkloadRef::parse("growth/release-notes").unwrap();
+    one.workloads.retain(|w, _| *w == first);
+    let built = components_of(&plan(&one, &lab(), &packs, &inputs(true)));
+    let now = with_platform(tasks_only(), built);
+    let fresh = plan(&tasks_only(), &lab(), &packs, &inputs(true));
+    assert_ne!(
+        number(&pool_of(&now.platforms[&lab()]), "size"),
+        number(&pool(&fresh), "size"),
+        "the tasks accepted since the build size the pool otherwise"
+    );
+    let again = plan(&now, &lab(), &packs, &inputs(true));
+    assert!(
+        again.is_empty(),
+        "{:#?} {:#?}",
+        again.components,
+        again.settings
+    );
+}
+
+/// The worker pool's parameters in `platform.yaml`.
+fn pool_of(platform: &Platform) -> BTreeMap<String, Parameter> {
+    platform
+        .component("tenir-workers")
+        .expect("the worker pool is installed")
+        .parameters
+        .clone()
 }
 
 #[test]

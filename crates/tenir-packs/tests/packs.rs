@@ -175,6 +175,28 @@ fn a_platform_with_agents_only_has_no_owner_binding_to_write() {
         ]),
         "AX's server is not an owner of a platform that has no AX"
     );
+    // Yet the installer and the access Job still have an owner to act as:
+    // the installer's account is the install's bootstrap owner whatever
+    // globalOwners says, and the access Job runs as that account. So the Job
+    // still makes the team's atespace and writes its policy (register P8).
+    let (install, _) = settings(&tree);
+    assert_eq!(
+        install.get("ateapi.authz.bootstrapOwners").as_deref(),
+        Some("system:serviceaccount:tenir-install:agent-substrate-installer")
+    );
+    let job = &documents[1];
+    assert_eq!(job["kind"], "Job");
+    assert_eq!(
+        job["spec"]["template"]["spec"]["serviceAccountName"],
+        "agent-substrate-installer"
+    );
+    let script = job["spec"]["template"]["spec"]["containers"][0]["args"][0]
+        .as_str()
+        .unwrap();
+    assert!(
+        script.contains("ate create atespace \"${team}\""),
+        "{script}"
+    );
 }
 
 /// The Deployment of the door in a tree.
