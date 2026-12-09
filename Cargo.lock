@@ -867,7 +867,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ecc2cf2521b1ad228da5c87b135855eb146b4aed7a2da389afc682c540e5d515"
 dependencies = [
  "chrono",
- "jiff 1.0.3",
+ "jiff 1.1.1",
  "serde",
 ]
 
@@ -1443,9 +1443,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -1792,12 +1792,12 @@ dependencies = [
 
 [[package]]
 name = "jiff"
-version = "1.0.3"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
- "jiff-core 1.0.2",
- "jiff-static 1.0.3",
+ "jiff-core 1.1.1",
+ "jiff-static 1.1.1",
  "jiff-tzdb-platform",
  "js-sys",
  "log",
@@ -1819,9 +1819,9 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.0.2"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
 dependencies = [
  "log",
 ]
@@ -1840,11 +1840,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "1.0.3"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
 dependencies = [
- "jiff-core 1.0.2",
+ "jiff-core 1.1.1",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -2013,9 +2013,9 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 
 [[package]]
 name = "kube"
-version = "5.2.0"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f95e1a9107878bef32cfbe2e5e084584db832c9616df9981adc4673f9fb1c853"
+checksum = "80838aff27ae31537a5f7ace71cb4e1e775b204e47ecedda689430cf71064a7e"
 dependencies = [
  "k8s-openapi",
  "kube-client",
@@ -2024,9 +2024,9 @@ dependencies = [
 
 [[package]]
 name = "kube-client"
-version = "5.2.0"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "703ee17477c86501627e83492895c06ab6fc2c55a319bb2fbc582ccae739ba67"
+checksum = "ea04e294f96ee1e769da75b406c09876fa8d1308b92783ec41de0f0ad0bff3b5"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2062,15 +2062,16 @@ dependencies = [
 
 [[package]]
 name = "kube-core"
-version = "5.2.0"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5e9a9aa533b2f4106ac1ac45e168bb452325eb9e918d57335444f60bef34ffc"
+checksum = "219eef5af57a0a471a9d9ceb284210ecf6ad22136f65c6c856d28aeff8b57b84"
 dependencies = [
  "derive_more",
  "form_urlencoded",
  "http",
  "jiff 0.2.46",
  "k8s-openapi",
+ "percent-encoding",
  "serde",
  "serde-value",
  "serde_json",
@@ -2452,7 +2453,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-timeout",
  "hyper-util",
- "jiff 1.0.3",
+ "jiff 1.1.1",
  "percent-encoding",
  "pin-project",
  "reqwest",
@@ -3134,9 +3135,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -3656,7 +3657,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -3672,7 +3673,7 @@ dependencies = [
  "clap",
  "futures",
  "insta",
- "jiff 1.0.3",
+ "jiff 1.1.1",
  "k8s-openapi",
  "kube",
  "reqwest",
@@ -3707,7 +3708,7 @@ name = "tenir-api"
 version = "0.8.1"
 dependencies = [
  "anyhow",
- "jiff 1.0.3",
+ "jiff 1.1.1",
  "reqwest",
  "serde",
  "serde-saphyr",
@@ -3761,7 +3762,7 @@ dependencies = [
  "futures",
  "http",
  "insta",
- "jiff 1.0.3",
+ "jiff 1.1.1",
  "k8s-openapi",
  "kube",
  "rustls",
@@ -3783,7 +3784,7 @@ dependencies = [
  "base64 0.23.1",
  "futures",
  "insta",
- "jiff 1.0.3",
+ "jiff 1.1.1",
  "minijinja",
  "regex",
  "reqwest",
@@ -3844,7 +3845,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "insta",
- "jiff 1.0.3",
+ "jiff 1.1.1",
  "k8s-openapi",
  "kube",
  "regex",
@@ -3916,7 +3917,7 @@ name = "tenir-record"
 version = "0.8.1"
 dependencies = [
  "croner",
- "jiff 1.0.3",
+ "jiff 1.1.1",
  "regex",
  "schemars",
  "serde",
@@ -3943,7 +3944,7 @@ dependencies = [
  "anyhow",
  "futures",
  "insta",
- "jiff 1.0.3",
+ "jiff 1.1.1",
  "reqwest",
  "rustls",
  "serde",
@@ -3986,7 +3987,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "futures",
- "jiff 1.0.3",
+ "jiff 1.1.1",
  "k8s-openapi",
  "kube",
  "reqwest",
