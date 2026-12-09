@@ -1571,6 +1571,18 @@ outcome: declined
     }
 }
 
+/// The ids of the pool's settings entries on the record, oldest first.
+fn pool_entries(record: &Snapshot) -> Vec<(String, &tenir_record::ChangelogEntry)> {
+    let mut found: Vec<_> = record
+        .changelog
+        .iter()
+        .filter(|((_, id), _)| id.as_str().starts_with("settings-tenir-workers-"))
+        .map(|((_, id), entry)| (id.to_string(), entry))
+        .collect();
+    found.sort_by_key(|(_, entry)| entry.opened_at.as_jiff());
+    found
+}
+
 /// The pool's settings change that the plan asks on `record`, also while
 /// the pool is under that change.
 fn pool_asked(record: &Snapshot) -> tenir_keeper::plan::Settings {
@@ -1664,5 +1676,83 @@ async fn a_left_pause_holds_its_values_and_says_so_until_the_record_asks_others(
         again.change.branch.ends_with(&format!("{other}-pause")),
         "{}",
         again.change.branch
+    );
+}
+
+/// A workload accepted during the pause's wait moves the values that the
+/// pool step brings. Ops close that pull request: the record declines what
+/// it brought, not what the pause was opened for, so the next ticks hold
+/// the plan rather than open a new pause for the same values.
+#[tokio::test]
+async fn a_decline_is_recorded_against_what_the_closed_pull_request_brought() {
+    let dir = TempDir::new().unwrap();
+    let running = Running::default();
+    *running.0.lock().unwrap() = true;
+    let keeper = keeper_running(&dir, &record(all, false, built_for_tasks), running.clone());
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let paused_for = pool_asked(&head(&keeper).await).stem();
+    let mut accepted = false;
+    let title = loop {
+        match keeper.tick().await {
+            Status::Checking { step, .. } if step == "pause" => {
+                if !accepted {
+                    person_commits(&keeper, second_team(&head(&keeper).await)).await;
+                    accepted = true;
+                }
+                *running.0.lock().unwrap() = false;
+            }
+            Status::Opened { title, .. } => break title,
+            Status::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+    };
+    assert!(accepted);
+    assert_eq!(title, "Change tenir-workers's settings: the pool step");
+    let brought = pool_asked(&head(&keeper).await).stem();
+    assert_ne!(
+        brought, paused_for,
+        "the second agent moved the pool's size"
+    );
+    let pool = titled(&keeper, &title).await;
+    keeper.host.close(&pool.change).unwrap();
+    let said = holds(&keeper.tick().await);
+    assert!(
+        said.contains("The decline's pull request lifts that pause when it merges."),
+        "{said}"
+    );
+    let declined = titled(&keeper, "Change tenir-workers's settings: declined").await;
+    assert!(
+        shown(
+            &keeper,
+            &declined.change.branch,
+            &format!("changelog/lab/{brought}.yaml")
+        )
+        .contains("outcome: declined"),
+        "the decline is recorded against what #{} brought",
+        pool.change.number
+    );
+    opens_nothing(&keeper, 4, "the values ops declined are asked").await;
+    let record = head(&keeper).await;
+    assert!(!record.platforms[&lab()].paused(), "the pause is lifted");
+    assert!(tenir_keeper::execute::declined(&record, &lab(), &brought));
+    assert!(!tenir_keeper::execute::declined(
+        &record,
+        &lab(),
+        &paused_for
+    ));
+    let entries = pool_entries(&record);
+    let results: Vec<(&str, Option<Outcome>)> = entries
+        .iter()
+        .map(|(id, entry)| (id.as_str(), entry.outcome))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            (paused_for.as_str(), Some(Outcome::Undone)),
+            (brought.as_str(), Some(Outcome::Declined)),
+        ]
     );
 }

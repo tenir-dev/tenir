@@ -2622,7 +2622,7 @@ where
             changelog::settings_opened(settings, &record.charters[&self.cluster], &first, now());
         let holds = plan::held_words(settings, &plan.components);
         let status = self
-            .record_decline(record, platform, id, entry, &first.id, closed)
+            .record_decline(record, platform, (id, entry), None, &first.id, closed)
             .await?;
         Ok(match status {
             Status::Declined {
@@ -3367,20 +3367,21 @@ where
         closed: ChangeStatus,
     ) -> Result<Status, Error> {
         let entry = changelog::opened(planned, &record.charters[&self.cluster], first, now());
-        self.record_decline(record, platform, id, entry, &first.id, closed)
+        self.record_decline(record, platform, (id, entry), None, &first.id, closed)
             .await
     }
 
     /// Records the decline of a change whose changelog entry, opened at its
     /// step `first`, would be `entry`: a pull request of its own that holds
-    /// only that entry, declined. A component's change and a settings
-    /// change are declined the same way.
+    /// only that entry, declined, and `closes`, another entry that ends with
+    /// it, if any. A component's change and a settings change are declined
+    /// the same way.
     async fn record_decline(
         &self,
         record: &Snapshot,
         platform: &Platform,
-        id: Id,
-        mut entry: ChangelogEntry,
+        (id, mut entry): (Id, ChangelogEntry),
+        closes: Option<(Id, ChangelogEntry)>,
         first: &str,
         closed: ChangeStatus,
     ) -> Result<Status, Error> {
@@ -3423,7 +3424,7 @@ where
             Transition {
                 platform: platform.clone(),
                 entry: (id, entry),
-                closes: None,
+                closes,
                 decision: None,
                 branch,
                 title: summary,
@@ -3617,8 +3618,11 @@ where
                 slot.change = None;
             }
             let words = self.paused_words(record, change).await;
+            let (decline, closes) = self
+                .declined_as_brought(record, component, step, &closed, (id.clone(), entry))
+                .await?;
             let status = self
-                .record_decline(record, &next, id.clone(), entry, step.id.as_str(), closed)
+                .record_decline(record, &next, decline, closes, step.id.as_str(), closed)
                 .await?;
             return Ok(match status {
                 Status::Declined {
@@ -3668,6 +3672,70 @@ where
             },
         )
         .await
+    }
+
+    /// The decline of a paused settings change's pull request that brings
+    /// its settings, `closed`, recorded against what that pull request
+    /// brought: the settings the record asked at its base. The pause's
+    /// entry, `paused`, was opened for the values the record asked then; a
+    /// workload accepted during the wait may have moved them. If it did, the
+    /// decline is an entry of its own, with the stem of what ops declined,
+    /// and the pause's entry ends undone, its step declined, in the same
+    /// pull request: so the plan holds what ops saw and closed, and does not
+    /// ask it again under a new stem.
+    async fn declined_as_brought(
+        &self,
+        record: &Snapshot,
+        component: &Component,
+        step: &Step,
+        closed: &ChangeStatus,
+        paused: (Id, ChangelogEntry),
+    ) -> Result<((Id, ChangelogEntry), Option<(Id, ChangelogEntry)>), Error> {
+        let at_base = if closed.base.0.is_empty() {
+            None
+        } else {
+            Some(self.source.record(&closed.base).await?.0)
+        };
+        let Some(brought) = plan::settings_for(
+            at_base.as_ref().unwrap_or(record),
+            &self.cluster,
+            &self.packs,
+            &self.inputs_now(),
+            component.name.as_str(),
+        ) else {
+            return Ok((paused, None));
+        };
+        let (id, mut entry) = paused;
+        if execute::of_stem(id.as_str(), &brought.stem()) {
+            return Ok(((id, entry), None));
+        }
+        let planned = PlannedStep {
+            id: step.id.to_string(),
+            class: step.class,
+            undo: step.undo,
+        };
+        let at = entry
+            .steps
+            .iter()
+            .rev()
+            .find(|s| s.id == step.id)
+            .map_or_else(now, |s| s.started_at);
+        changelog::finish(
+            &mut entry,
+            step.id.as_str(),
+            StepResult::Declined,
+            Vec::new(),
+            "",
+            at,
+        );
+        if let Some(declined) = entry.steps.iter_mut().rev().find(|s| s.id == step.id) {
+            declined.revision = None;
+        }
+        changelog::close(&mut entry, Outcome::Undone);
+        let decline =
+            changelog::settings_opened(&brought, &record.charters[&self.cluster], &planned, at);
+        let decline_id = execute::entry_id(record, &self.cluster, &brought.stem());
+        Ok(((decline_id, decline), Some((id, entry))))
     }
 
     /// The branch of a change's step: the changelog entry's name with the

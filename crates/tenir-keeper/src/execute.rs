@@ -190,14 +190,19 @@ pub fn declined_as<'r>(record: &'r Snapshot, cluster: &Name, stem: &str) -> Opti
     let found = record.changelog.iter().find(|((c, id), entry)| {
         c == cluster
             && entry.outcome == Some(tenir_record::changelog::Outcome::Declined)
-            && (id.as_str() == stem
-                || id
-                    .as_str()
-                    .strip_prefix(stem)
-                    .and_then(|rest| rest.strip_prefix('-'))
-                    .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit())))
+            && of_stem(id.as_str(), stem)
     });
     found.map(|((_, id), _)| id)
+}
+
+/// Whether the changelog entry `id` is one of a change with this stem: the
+/// stem itself, or `<stem>-<n>` for a later episode of the same change.
+pub fn of_stem(id: &str, stem: &str) -> bool {
+    id == stem
+        || id
+            .strip_prefix(stem)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Whether a failed step of `planned` may take the cluster's whole tree back
