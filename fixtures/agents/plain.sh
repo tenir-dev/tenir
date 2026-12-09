@@ -97,7 +97,7 @@ test "$(curl -s -o /dev/null -w '%{http_code}' "${notes_url}/nothing-here")" = 4
 
 # The process inside runs as the user the image names: the real uid of every
 # process in the container, as the host lists them, not the image's label.
-uids="$(docker top "${tag}-notes" -eo uid | tail -n +2 | tr -d ' ' | sort -u)"
+uids="$(docker top "${tag}-notes" -eo pid,uid | awk 'NR > 1 { print $2 }' | sort -u)"
 [[ "${uids}" == '10001' ]] || { echo "the notes agent runs as uid(s): ${uids}" >&2; exit 1; }
 
 # The container becomes healthy by its own health check, which asks the ready
