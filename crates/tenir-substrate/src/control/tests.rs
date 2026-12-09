@@ -419,7 +419,9 @@ async fn workers_and_access_policies_are_read() {
         .iter()
         .map(|w| {
             (
-                w.metadata.as_ref().unwrap().name.as_str(),
+                // The API names a worker by its pod's UID; the pod's name is
+                // what the test gave.
+                w.worker_pod.as_str(),
                 w.status.as_ref().unwrap().state,
             )
         })

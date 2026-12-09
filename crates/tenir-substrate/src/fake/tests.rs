@@ -1,9 +1,10 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The stand-in's own behaviours, each named for the cluster check it follows
-//! (`docs/aegis/work/2026-12-05-agent-services/20-cluster-checks.md`). A
-//! behaviour that the proto describes and no check saw says so.
+//! The stand-in's own behaviours, each named for where it comes from: a cluster
+//! check (`c4_…`, from `docs/aegis/work/2026-12-05-agent-services/20-cluster-checks.md`
+//! and its traces), the proto (`proto_…`), or the stand-in's own choice
+//! (`assumed_…`). The table at the top of `fake.rs` says which is which.
 
 use std::time::Duration;
 
@@ -227,8 +228,8 @@ async fn c4_a_killed_sandbox_is_crashed_at_once_and_a_revert_loses_unsaved_files
     assert!(files.contains_key("saved") && !files.contains_key("unsaved"));
 }
 
-// Reverts of a suspended actor: the proto (S5). C4 saw reverts of running and
-// crashed actors only.
+// Reverts of a suspended actor: the proto's comment on `RevertActor`. C4 saw
+// reverts of running and crashed actors only.
 
 #[tokio::test]
 async fn proto_a_revert_of_a_suspended_actor_with_nothing_local_is_refused() {
@@ -434,6 +435,8 @@ async fn c10_two_fit_the_third_gets_no_room_and_a_suspend_makes_room() {
         "actor growth/a3 unavailable: no worker has room for the actor"
     );
     assert_eq!(r.state("a3").await, ate::ActorState::Suspended);
+    // ASSUMED: the call's code. The router's 503 was seen (run 13
+    // `checks-b/c10.log` line 29); `ResumeActor` without room was not.
     let refused = r.control.resume_actor(A, "a3").await.unwrap_err();
     assert!(matches!(refused, Error::Unavailable(_)), "{refused}");
 
@@ -442,8 +445,10 @@ async fn c10_two_fit_the_third_gets_no_room_and_a_suspend_makes_room() {
     assert_eq!((served.status, served.worker.as_deref()), (200, Some("w1")));
 }
 
+// From the proto (`WorkerResources.actors`): C10 filled the CPU and the memory,
+// not the count.
 #[tokio::test]
-async fn c10_the_workers_actor_count_bounds_placement_too() {
+async fn proto_the_workers_actor_count_bounds_placement_too() {
     let r = rig().await;
     r.fake
         .add_worker_sized("w2", ate::WorkerState::Active, 100_000, 100 << 30, 1);
@@ -541,7 +546,13 @@ async fn c6_after_sigterm_a_plain_images_synchronous_suspend_fails_and_the_actor
         r.control.resume_actor(A, "a1").await.unwrap_err(),
     ] {
         assert!(
-            matches!(&refused, Error::Other { code: Code::Unimplemented, .. }),
+            matches!(
+                &refused,
+                Error::Other {
+                    code: Code::Unimplemented,
+                    ..
+                }
+            ),
             "{refused}"
         );
     }
@@ -659,10 +670,13 @@ async fn c6_a_worker_removed_without_warning_crashes_its_actors_at_once() {
     assert!(files.contains_key("saved") && !files.contains_key("unsaved"));
 }
 
-// A resume (what the router does).
+// A resume through `ResumeActor`. C6 resumed through the router; C9 saw the
+// call itself answer ok (run 13 `checks-a/c09.log` lines 15 to 19), and the
+// proto says what it returns.
 
 #[tokio::test]
-async fn c6_a_resume_restores_the_files_of_the_latest_snapshot_and_assigns_a_worker() {
+async fn c9_and_proto_a_resume_call_restores_the_files_of_the_latest_snapshot_and_assigns_a_worker()
+{
     let r = rig().await;
     r.actor("a1").await;
     let resumed = r.control.resume_actor(A, "a1").await.unwrap();
@@ -681,10 +695,10 @@ async fn c6_a_resume_restores_the_files_of_the_latest_snapshot_and_assigns_a_wor
     );
 }
 
-// The clock.
+// The clock: the stand-in's own choice, so that tests can compare times.
 
 #[tokio::test]
-async fn s19_the_times_come_from_the_clock_the_test_sets() {
+async fn assumed_the_times_come_from_the_clock_the_test_sets() {
     let r = rig().await;
     let start = r.fake.now();
     assert_eq!(start, SystemTime::UNIX_EPOCH + Duration::from_secs(START));
@@ -731,7 +745,8 @@ async fn proto_a_later_checkpoint_clears_the_older_snapshots_node_local_copy() {
 }
 
 #[tokio::test]
-async fn proto_after_a_detach_a_suspended_actor_is_at_its_durable_snapshot_and_a_revert_is_refused() {
+async fn proto_after_a_detach_a_suspended_actor_is_at_its_durable_snapshot_and_a_revert_is_refused()
+{
     let r = rig().await;
     r.actor("a1").await;
     r.running("a1", "saved", KEEP).await;
@@ -754,4 +769,77 @@ async fn proto_after_a_detach_a_suspended_actor_is_at_its_durable_snapshot_and_a
     // It still resumes with its file, from the durable snapshot.
     assert_eq!(r.fake.request(A, "a1").status, 200);
     assert!(r.fake.files(A, "a1").contains_key("saved"));
+}
+
+// Placement. C10 saw that a worker's limits bound it; C11 saw which worker an
+// actor got when several had room, and it was not first-fit (run 13
+// `checks-a/c11.log` lines 29 to 33). The stand-in's default is deterministic,
+// and a test that cares chooses.
+
+#[tokio::test]
+async fn c11_a_test_chooses_the_worker_an_actor_lands_on() {
+    let r = rig().await;
+    r.fake
+        .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
+    for n in ["a1", "a2"] {
+        r.actor(n).await;
+    }
+    r.fake.place_on(A, "a1", "w2");
+    r.fake.place_on(A, "a2", "w1");
+
+    assert_eq!(r.fake.request(A, "a1").worker.as_deref(), Some("w2"));
+    assert_eq!(r.fake.request(A, "a2").worker.as_deref(), Some("w1"));
+
+    // A chosen worker with no room leaves the actor suspended, and the choice
+    // is used up.
+    r.actor("a3").await;
+    r.fake.place_on(A, "a3", "nowhere");
+    assert_eq!(r.fake.request(A, "a3").status, 503);
+    assert_eq!(r.state("a3").await, ate::ActorState::Suspended);
+    assert_eq!(r.fake.request(A, "a3").status, 200);
+}
+
+// A failed resume: C1's control image (run 13 `checks-a/c01.log` lines 253 to
+// 264) never answered its wakeup probe, and the actor ended `CRASHED`. The
+// design's lifecycle has a row for it.
+
+#[tokio::test]
+async fn c1_a_resume_that_fails_leaves_the_actor_crashed_and_a_revert_recovers_it() {
+    let r = rig().await;
+    r.actor("a1").await;
+    r.running("a1", "saved", KEEP).await;
+    r.suspend("a1", Durability::Synchronous).await;
+    r.fake.fail_next_resume(A, "a1");
+
+    let answer = r.fake.request(A, "a1");
+
+    assert_eq!(answer.status, 503);
+    assert_eq!(r.state("a1").await, ate::ActorState::Crashed);
+    assert_eq!(r.fake.worker("w1").unwrap().status.unwrap().allocated, None);
+    r.control.revert_actor(A, "a1").await.unwrap();
+    assert_eq!(r.fake.request(A, "a1").status, 200);
+    assert!(r.fake.files(A, "a1").contains_key("saved"));
+}
+
+// What a worker looks like: run 13 `checks-b/c10-workers-empty.json` (no
+// `allocated` on an empty worker) and `c04-e1-after.yaml` lines 50 to 57 (the
+// worker's name is its pod's UID, not the pod's name).
+
+#[tokio::test]
+async fn c10_an_empty_worker_has_no_allocated_and_its_name_is_its_pods_uid() {
+    let r = rig().await;
+    let empty = r.control.list_workers().await.unwrap().remove(0);
+    assert_eq!(empty.status.as_ref().unwrap().allocated, None);
+    assert_ne!(empty.metadata.as_ref().unwrap().name, empty.worker_pod);
+    assert_eq!(empty.metadata.as_ref().unwrap().name, empty.worker_pod_uid);
+
+    r.actor("a1").await;
+    let served = r.fake.request(A, "a1");
+    let running = r.control.get_actor(A, "a1").await.unwrap();
+    let assignment = running.status.unwrap().worker_assignment.unwrap();
+    assert_eq!(assignment.worker.unwrap().name, empty.worker_pod_uid);
+    assert_eq!(assignment.worker_pod, "w1");
+    assert_eq!(served.worker.as_deref(), Some("w1"));
+    let busy = r.control.list_workers().await.unwrap().remove(0);
+    assert_eq!(busy.status.unwrap().allocated.unwrap().actors, 1);
 }
