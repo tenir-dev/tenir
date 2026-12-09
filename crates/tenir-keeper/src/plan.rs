@@ -331,7 +331,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         wanted.push((
             "door",
             "Agents are served through the door.",
-            BTreeMap::new(),
+            BTreeMap::from([("tenirImage".to_owned(), text(&inputs.keeper_image))]),
         ));
     }
     for name in &inputs.also {
