@@ -162,6 +162,13 @@ pub struct PinNote {
     pub until: Option<Date>,
 }
 
+/// How the changelog entry of a settings change begins: a change of an
+/// installed component's parameters at the version it is at. One that
+/// restarts the worker pool's workers while tasks run goes, under a change
+/// marker, through the pack's upgrade step without moving the version, so
+/// that the schedules pause and the runs end first.
+pub const SETTINGS_ENTRY: &str = "settings-";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InChange {
@@ -293,7 +300,13 @@ impl Validate for Platform {
                     (Phase::Upgrade, None) => {
                         errors.push(at, "an upgrade names the version it moves to");
                     }
-                    (Phase::Upgrade, Some(target)) if *target == c.version => {
+                    // A settings change that pauses the schedules goes
+                    // through the pack's upgrade step at the version the
+                    // component is at; any other upgrade moves it.
+                    (Phase::Upgrade, Some(target))
+                        if *target == c.version
+                            && !change.entry.as_str().starts_with(SETTINGS_ENTRY) =>
+                    {
                         errors.push(at, "a change moves the component to another version");
                     }
                     (Phase::Install | Phase::Remove, Some(_)) => {

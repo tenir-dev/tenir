@@ -40,11 +40,13 @@ parameters:
   # that the session drivers suspend its sessions first (cluster check C6b).
   # Empty without agents: the Deployment then keeps no hook, and a worker ends
   # as soon as its processes do. Every worker takes this long longer to end,
-  # and a roll of the pool takes it once more for each worker.
+  # and a roll of the pool takes it once more for each worker. A new value
+  # restarts every worker and gives the hook's Job a Role that may patch the
+  # workers' Deployment: a platform-upgrade, as a move of the pool is.
   - name: preStopSeconds
     from: workloads.agents
     default: ""
-    change: { class: platform-patch, undo: revert }
+    change: { class: platform-upgrade, undo: revert }
 moves:
   patch: { class: platform-patch, undo: revert }
   other: { class: platform-upgrade, undo: restore }

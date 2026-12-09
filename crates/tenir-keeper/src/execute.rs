@@ -220,9 +220,16 @@ pub fn goes_back_whole(planned: &crate::plan::Planned) -> bool {
 /// other changes name their kind first, such as `place/` or `repair/`.
 pub fn of_a_component(entry: &str) -> bool {
     !entry.contains('/')
-        && ["install-", "upgrade-", "remove-", "adopt-", "build-"]
-            .iter()
-            .any(|verb| entry.starts_with(verb))
+        && [
+            "install-",
+            "upgrade-",
+            "remove-",
+            "adopt-",
+            "build-",
+            crate::plan::SETTINGS,
+        ]
+        .iter()
+        .any(|verb| entry.starts_with(verb))
 }
 
 /// The stem of a planned change's changelog entry ids.

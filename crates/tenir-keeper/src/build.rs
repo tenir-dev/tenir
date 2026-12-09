@@ -158,7 +158,9 @@ where
         // by step, until another release's build.
         if execute::declined(record, &self.cluster, &stem) {
             let title = format!("Build the platform on {}", self.cluster);
-            let line = self.recorded_decline(record, &stem, None, &title).await;
+            let line = self
+                .recorded_decline(record, &stem, None, &title, None)
+                .await;
             return Ok(Some(Status::Declined {
                 title,
                 change: line.number,

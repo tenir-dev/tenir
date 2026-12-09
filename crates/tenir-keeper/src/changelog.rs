@@ -11,7 +11,7 @@ use tenir_record::platform::Phase;
 use tenir_record::values::Timestamp;
 use tenir_record::{ChangeClass, ChangelogEntry, Charter, Name, UndoKind, Version};
 
-use crate::plan::{Planned, PlannedStep};
+use crate::plan::{Planned, PlannedStep, Settings};
 
 /// The class of a whole change: an install, or the strictest of its steps.
 pub fn class_of(planned: &Planned) -> ChangeClass {
@@ -73,6 +73,46 @@ pub fn opened(
             authority,
         },
         workloads: planned.component.workloads.clone(),
+        opened_at: now,
+        steps: vec![started(first, now)],
+        approvals: Vec::new(),
+        outcome: None,
+    }
+}
+
+/// The entry of a settings change, opened at `first`: its class is the
+/// strictest of its parameters', and of the pack's step it goes through
+/// when it pauses the schedules.
+pub fn settings_opened(
+    settings: &Settings,
+    charter: &Charter,
+    first: &PlannedStep,
+    now: Timestamp,
+) -> ChangelogEntry {
+    let class = settings.class().max(first.class);
+    let undo = settings.undo().max(first.undo);
+    let authority = class
+        .authority_class()
+        .and_then(|c| charter.authority.get(&c).copied())
+        .unwrap_or(Authority::Ask);
+    ChangelogEntry {
+        kind: ChangelogKind::ChangelogEntry,
+        version: Version::V1alpha1,
+        summary: format!("Change {}'s settings", settings.component.name),
+        reason: settings.component.reason.clone(),
+        class,
+        undo,
+        rule: Rule {
+            field: format!(
+                "authority.{}",
+                serde_json::to_value(class)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            ),
+            authority,
+        },
+        workloads: settings.component.workloads.clone(),
         opened_at: now,
         steps: vec![started(first, now)],
         approvals: Vec::new(),
