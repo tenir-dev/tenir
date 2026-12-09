@@ -1,0 +1,370 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// A sample agent for Tenir's tests: an HTTP server that keeps notes in a
+// directory. It uses nothing outside Go's standard library, so it is one
+// small static binary that starts in milliseconds even under a small CPU
+// limit. See the README.
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	maxNote     = 1 << 20 // bytes in one note
+	maxSlowSecs = 300
+)
+
+// store is the notes directory. Two processes must not share one: nothing
+// here locks it, and their notes would interleave and number each other's
+// notes twice.
+type store struct {
+	dir string
+
+	mu    sync.Mutex
+	file  *os.File
+	notes []string
+
+	id     string
+	starts int
+	began  time.Time
+}
+
+// openStore starts a process against dir: it makes the directory, reads the
+// notes a previous process left, drops a last line that was torn, reads or
+// makes the id, and counts this start.
+func openStore(dir string) (*store, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	s := &store{dir: dir, began: time.Now()}
+
+	notes, good, err := readNotes(filepath.Join(dir, "notes.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	s.notes = notes
+	f, err := os.OpenFile(filepath.Join(dir, "notes.jsonl"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	// A torn last line is cut off, so that the next note does not join it.
+	if err := f.Truncate(good); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	s.file = f
+
+	if raw, err := os.ReadFile(filepath.Join(dir, "id")); err == nil && len(strings.TrimSpace(string(raw))) == 32 {
+		s.id = strings.TrimSpace(string(raw))
+	} else {
+		var b [16]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return nil, err
+		}
+		s.id = hex.EncodeToString(b[:])
+		if err := replaceFile(filepath.Join(dir, "id"), []byte(s.id+"\n")); err != nil {
+			return nil, err
+		}
+	}
+
+	if raw, err := os.ReadFile(filepath.Join(dir, "starts")); err == nil {
+		s.starts, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+	}
+	s.starts++
+	if err := replaceFile(filepath.Join(dir, "starts"), []byte(strconv.Itoa(s.starts)+"\n")); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// readNotes returns the notes of the file and the length of its good part:
+// every line that ends in a newline and holds a JSON string. The first line
+// that does not ends the good part, and what follows it is not read.
+func readNotes(path string) ([]string, int64, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	var notes []string
+	var good int64
+	r := bufio.NewReader(f)
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil { // io.EOF with or without a partial line, or a read error
+			if errors.Is(err, io.EOF) {
+				return notes, good, nil
+			}
+			return nil, 0, err
+		}
+		var note string
+		if json.Unmarshal(line, &note) != nil {
+			return notes, good, nil
+		}
+		notes = append(notes, note)
+		good += int64(len(line))
+	}
+}
+
+// replaceFile writes a small file whole or not at all, and makes it
+// durable.
+func replaceFile(path string, data []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// add appends a note, durably, and returns its number (the first is 1).
+func (s *store) add(note string) (int, error) {
+	line, err := json.Marshal(note)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.file.Write(append(line, '\n')); err != nil {
+		return 0, err
+	}
+	if err := s.file.Sync(); err != nil {
+		return 0, err
+	}
+	s.notes = append(s.notes, note)
+	return len(s.notes), nil
+}
+
+func (s *store) all() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string{}, s.notes...)
+}
+
+func (s *store) get(n int) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n < 1 || n > len(s.notes) {
+		return "", false
+	}
+	return s.notes[n-1], true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func methods(w http.ResponseWriter, r *http.Request, allowed ...string) bool {
+	for _, m := range allowed {
+		if r.Method == m {
+			return true
+		}
+	}
+	w.Header().Set("Allow", strings.Join(allowed, ", "))
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	return false
+}
+
+// handler answers the paths of the README. It reads nothing from a
+// request's headers.
+func (s *store) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if methods(w, r, "GET") {
+			fmt.Fprintln(w, "ok")
+		}
+	})
+	mux.HandleFunc("/notes", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxNote))
+			if err != nil {
+				http.Error(w, "the note is too large or unreadable", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if !utf8.Valid(body) {
+				http.Error(w, "a note is text", http.StatusBadRequest)
+				return
+			}
+			n, err := s.add(string(body))
+			if err != nil {
+				log.Printf("a note was not kept: %v", err)
+				http.Error(w, "the note was not kept", http.StatusInternalServerError)
+				return
+			}
+			writeJSON(w, http.StatusCreated, map[string]int{"n": n})
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, s.all())
+		default:
+			methods(w, r, "GET", "POST")
+		}
+	})
+	mux.HandleFunc("/notes/", func(w http.ResponseWriter, r *http.Request) {
+		if !methods(w, r, "GET") {
+			return
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/notes/"))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		note, ok := s.get(n)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"n": n, "note": note})
+	})
+	mux.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) {
+		if !methods(w, r, "GET") {
+			return
+		}
+		host, _ := os.Hostname()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":             s.id,
+			"starts":         s.starts,
+			"uptime_seconds": time.Since(s.began).Seconds(),
+			"hostname":       host,
+		})
+	})
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		if !methods(w, r, "GET") {
+			return
+		}
+		secs, err := strconv.Atoi(r.URL.Query().Get("seconds"))
+		if err != nil || secs < 0 {
+			http.Error(w, "seconds is a whole number", http.StatusBadRequest)
+			return
+		}
+		secs = min(secs, maxSlowSecs)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		flush := func() {
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+		flush()
+		for i := 1; i <= secs; i++ {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(time.Second):
+			}
+			fmt.Fprintf(w, "second %d of %d\n", i, secs)
+			flush()
+		}
+	})
+	// Anything else is a 404 for GET and POST, and a 405 for other methods.
+	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			methods(w, r, "GET", "POST")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	return root
+}
+
+// healthcheck is the image's HEALTHCHECK: the image has no shell and no
+// curl.
+func healthcheck(port string) int {
+	c := http.Client{Timeout: 3 * time.Second}
+	resp, err := c.Get("http://127.0.0.1:" + port + "/healthz")
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}
+
+func env(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// serve listens on addr, then takes requests until the listener closes. ready
+// gets the address once the listener is open.
+func serve(dir, addr string, ready func(net.Addr)) error {
+	s, err := openStore(dir)
+	if err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	if ready != nil {
+		ready(ln.Addr())
+	}
+	srv := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
+	return srv.Serve(ln)
+}
+
+func main() {
+	port := env("PORT", "80")
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(healthcheck(port))
+	}
+	dir := env("NOTES_DIR", "/data")
+	if err := serve(dir, ":"+port, func(a net.Addr) {
+		log.Printf("notes serves http on %s, keeps its notes in %s", a, dir)
+	}); err != nil {
+		log.Fatal(err)
+	}
+}

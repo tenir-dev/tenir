@@ -112,8 +112,8 @@ jobs:
       - name: The pack workflows' own scripts
         run: python3 .github/pack-substrate/test_pin.py -v
 
-  # The two sample agents and the model stand-in build and run as plain
-  # containers.
+  # The sample agents and the model stand-in build and run as plain
+  # containers, and the notes agent's own tests run. Nothing is pushed.
   samples:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -121,6 +121,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: fixtures/agents/notes/go.mod
+          cache: false
+      - name: The notes agent's tests
+        working-directory: fixtures/agents/notes
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
       - run: fixtures/agents/plain.sh
 
   # Agent Substrate's pinned Envoy loads the door's files as Tenir renders

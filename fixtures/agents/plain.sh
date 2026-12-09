@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
-# Builds the two sample agents and the model stand-in, and runs them as
-# plain containers: the echo agent with a goal, and the chat agent against
-# the stand-in, once with the key the stand-in expects and once with
-# another. CI runs it; so can anyone with Docker.
+# Builds the sample agents and the model stand-in, and runs them as plain
+# containers: the echo agent with a goal, the chat agent against the
+# stand-in, once with the key the stand-in expects and once with another,
+# and the notes agent, which must keep its notes across a restart. CI runs
+# it; so can anyone with Docker.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,15 +14,17 @@ tag="tenir-sample-$$"
 network="${tag}-net"
 
 cleanup() {
-  docker rm -f "${tag}-standin" >/dev/null 2>&1 || true
+  docker rm -f "${tag}-standin" "${tag}-notes" >/dev/null 2>&1 || true
+  docker volume rm "${tag}-data" >/dev/null 2>&1 || true
   docker network rm "${network}" >/dev/null 2>&1 || true
-  docker rmi "${tag}-echo" "${tag}-chat" "${tag}-standin" >/dev/null 2>&1 || true
+  docker rmi "${tag}-echo" "${tag}-chat" "${tag}-standin" "${tag}-notes" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
 docker build --quiet -t "${tag}-echo" "${fixtures}/agents/echo" >/dev/null
 docker build --quiet -t "${tag}-chat" "${fixtures}/agents/chat" >/dev/null
 docker build --quiet -t "${tag}-standin" "${fixtures}/model-standin" >/dev/null
+docker build --quiet -t "${tag}-notes" "${fixtures}/agents/notes" >/dev/null
 
 echo "echo agent:"
 out="$(docker run --rm -e TENIR_GOAL="Write the release notes" "${tag}-echo")"
@@ -61,4 +64,41 @@ log="$(docker logs "${tag}-standin" 2>&1)"
 echo "${log}"
 grep -q 'POST /v1/chat/completions 200 key=expected' <<<"${log}"
 grep -q 'POST /v1/chat/completions 401 key=unexpected' <<<"${log}"
-echo "all three run as plain containers"
+# The notes agent runs as the image says: non-root, a read-only root file
+# system, and its notes in a volume, which a second container reuses.
+notes_up() {
+  docker run -d --name "${tag}-notes" --read-only -v "${tag}-data:/data" \
+    -p 127.0.0.1::80 "${tag}-notes" >/dev/null
+  local ports
+  ports="$(docker port "${tag}-notes" 80/tcp)"
+  notes_url="http://${ports%%$'\n'*}"
+  for _ in $(seq 1 50); do
+    if curl -fsS "${notes_url}/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "the notes agent did not answer on /healthz" >&2
+  docker logs "${tag}-notes" >&2
+  return 1
+}
+
+echo "notes agent, first start:"
+notes_up
+[[ "$(curl -fsS -X POST --data 'first note' "${notes_url}/notes")" == '{"n":1}' ]]
+who="$(curl -fsS "${notes_url}/whoami")"
+id1="$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' <<<"${who}")"
+test -n "${id1}"
+[[ "${who}" == *'"starts":1'* ]]
+test "$(docker inspect -f '{{.Config.User}}' "${tag}-notes")" = "10001:10001"
+test "$(curl -s -o /dev/null -w '%{http_code}' "${notes_url}/nothing-here")" = 404
+docker stop "${tag}-notes" >/dev/null
+docker rm "${tag}-notes" >/dev/null
+
+echo "notes agent, restarted on the same volume:"
+notes_up
+[[ "$(curl -fsS "${notes_url}/notes")" == '["first note"]' ]]
+who="$(curl -fsS "${notes_url}/whoami")"
+[[ "${who}" == *"\"id\":\"${id1}\""* ]]
+[[ "${who}" == *'"starts":2'* ]]
+echo "all four run as plain containers"
