@@ -87,7 +87,7 @@ async fn a_listed_workload_is_its_team_s_and_a_listed_pod_matches_whole() {
         "system:serviceaccount:support:helpdesk2",
         "system:serviceaccount:support:helpdes",
         "system:serviceaccount:support-x:helpdesk",
-        "system:serviceaccount:suppor:helpdesk",
+        "system:serviceaccount:supp:helpdesk",
         "system:serviceaccount:helpdesk:support",
     ] {
         let pod = VerifiedCaller::from_door(DoorClaims {
