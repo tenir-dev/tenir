@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "adk-agent"
-version = "2.3.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24e216ce9361811c6f9737aaca0a71bc84bd5f78f6ea855c8ea0f3a561181f8d"
+checksum = "19fbe3fc17cbeadc3b244220d626d8a4b96c69e17275af17afcbd0dba65b8657"
 dependencies = [
  "adk-core",
  "adk-telemetry",
@@ -27,17 +27,18 @@ dependencies = [
 
 [[package]]
 name = "adk-anthropic"
-version = "2.3.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06cda86c7d6f9597b263209a8c5d5bef4e8e54016544cb91e5aa946fd7c633d9"
+checksum = "c60ebd1ad2f13ed6622baa4b10afd1f85e49dc835f0f0e9c1004c96aa93135e4"
 dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures",
  "hex",
  "hmac",
+ "httpdate",
  "regex",
- "reqwest 0.12.28",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -49,31 +50,82 @@ dependencies = [
 
 [[package]]
 name = "adk-core"
-version = "2.3.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "892f30b3b10c28340a748c3142d0b1c7ad02b4500356c5ca80b8f6481a618ea4"
+checksum = "8a0e6f02fa2402231c31edbd492fa72b124948d2e1030751cf19f2ce79ada932"
 dependencies = [
  "async-trait",
  "chrono",
  "futures",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "adk-devtools"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c7813a7047a6b9c2866e380b60ca58532ffacf12b96bebc6a155eb764dc1927"
+dependencies = [
+ "adk-core",
+ "adk-sandbox",
+ "async-trait",
+ "glob",
+ "libc",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "walkdir",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "adk-managed"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3fc3eb439f37fcbd20b4fa585f0d313bf8cd25610f23bb4fd2f0def89c579cb4"
+dependencies = [
+ "adk-agent",
+ "adk-core",
+ "adk-devtools",
+ "adk-model",
+ "adk-runner",
+ "adk-sandbox",
+ "adk-session",
+ "adk-tool",
+ "async-stream",
+ "async-trait",
+ "chrono",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "adk-model"
-version = "2.3.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "719d5c9867218440e64c9b2b7df20444e40c2d34ddf9208cc46bcb54eacfd6ff"
+checksum = "5465436843690159c42dbd357d3decb3f4aab24d629e8bde1680d17c5a195946"
 dependencies = [
  "adk-anthropic",
  "adk-core",
  "adk-telemetry",
- "anyhow",
  "async-openai",
  "async-stream",
  "async-trait",
@@ -81,8 +133,8 @@ dependencies = [
  "chrono",
  "futures",
  "http",
- "reqwest 0.12.28",
- "reqwest 0.13.5",
+ "httpdate",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -92,14 +144,15 @@ dependencies = [
 
 [[package]]
 name = "adk-runner"
-version = "2.3.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f359e6760f53e27d35d70a15b469eb4401341e6a96897d564262f59524b597ad"
+checksum = "6b568e961dabf8e837f2d21febd22f3291085c4b7f867f9436408f6f3bbb8986"
 dependencies = [
  "adk-core",
  "adk-session",
  "async-stream",
  "async-trait",
+ "chrono",
  "futures",
  "serde",
  "serde_json",
@@ -112,12 +165,13 @@ dependencies = [
 
 [[package]]
 name = "adk-rust"
-version = "2.3.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "505a83604d4e5919b011cdb59c0aa93ec40bec86ea86e3b2930c32a122408a52"
+checksum = "d5c9d590e42ee50040bfe977e014c98e0bff24f2024f8064d96f25155c93d59b"
 dependencies = [
  "adk-agent",
  "adk-core",
+ "adk-managed",
  "adk-model",
  "adk-runner",
  "adk-session",
@@ -133,9 +187,9 @@ dependencies = [
 
 [[package]]
 name = "adk-rust-macros"
-version = "2.3.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80496bc8ef5002dd4207fb4fdf3f0aa95981ccb4ac8376f840c38460c909bf31"
+checksum = "98119d9c3aa02110c411ea9297b9329859f23c9b793f3816ae03740f5443057f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -143,10 +197,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "adk-session"
-version = "2.3.0"
+name = "adk-sandbox"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "631237f2080e4921009a4dbfd920e18e04dafc277de85e690c1682690ba9009b"
+checksum = "7c626c85958b901b47b3e7cc35a46dd4b88db036b7b2aca7e348f0141a56627b"
+dependencies = [
+ "adk-core",
+ "async-trait",
+ "find-msvc-tools",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "adk-session"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b09d103f1f59056ad36d03fcaefcdaa402d7fa54f529de86ef74e1d692263c6"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -159,9 +232,9 @@ dependencies = [
 
 [[package]]
 name = "adk-telemetry"
-version = "2.3.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e075f0cdf10076fb13b4ecd78486cca1572f0465da5f6e0770e8f7093ece028"
+checksum = "fc1f38228791a710cc2d39c0bdd1688512cc194a9042d468006d4902a69a242f"
 dependencies = [
  "thiserror",
  "tracing",
@@ -170,16 +243,18 @@ dependencies = [
 
 [[package]]
 name = "adk-tool"
-version = "2.3.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a393eb0b5b0e92d1e2b7026d713cbcf9d2488656ba70ddcbaa0723b916ee09b"
+checksum = "4b0def1d8290d82ce9a2c6ec6f7f752bafa07de8dfb2869504f2a771012ea1d7"
 dependencies = [
  "adk-core",
  "adk-rust-macros",
+ "adk-sandbox",
  "adk-telemetry",
  "async-trait",
  "base64 0.22.1",
  "futures",
+ "jsonschema",
  "schemars",
  "serde",
  "serde_json",
@@ -342,7 +417,7 @@ dependencies = [
  "futures",
  "getrandom 0.3.4",
  "rand 0.9.5",
- "reqwest 0.13.5",
+ "reqwest",
  "secrecy",
  "serde",
  "serde_json",
@@ -1283,6 +1358,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "glob"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "granit-parser"
@@ -2318,7 +2399,7 @@ dependencies = [
  "oci-spec",
  "olpc-cjson",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2372,7 +2453,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "secrecy",
  "serde",
@@ -2967,48 +3048,6 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
-version = "0.12.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-core",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "js-sys",
- "log",
- "mime_guess",
- "percent-encoding",
- "pin-project-lite",
- "quinn",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sync_wrapper",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tower",
- "tower-http 0.6.11",
- "tower-service",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-streams 0.4.2",
- "web-sys",
-]
-
-[[package]]
-name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
@@ -3045,7 +3084,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm-streams 0.5.0",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -3634,7 +3673,7 @@ dependencies = [
  "jiff 1.0.3",
  "k8s-openapi",
  "kube",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde-saphyr",
@@ -3667,7 +3706,7 @@ version = "0.8.1"
 dependencies = [
  "anyhow",
  "jiff 1.0.3",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -3745,7 +3784,7 @@ dependencies = [
  "jiff 1.0.3",
  "minijinja",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "ring",
  "serde",
  "serde_json",
@@ -3807,7 +3846,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "ring",
  "rustls",
  "serde",
@@ -3903,7 +3942,7 @@ dependencies = [
  "futures",
  "insta",
  "jiff 1.0.3",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -3948,7 +3987,7 @@ dependencies = [
  "jiff 1.0.3",
  "k8s-openapi",
  "kube",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde-saphyr",
  "serde_json",
@@ -4088,6 +4127,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -4617,19 +4657,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "wasm-streams"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
-dependencies = [
- "futures-util",
- "js-sys",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]
