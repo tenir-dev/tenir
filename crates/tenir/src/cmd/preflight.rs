@@ -185,14 +185,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
         )?,
     };
     let pool = charter.as_ref().map(pool_of);
-    // Where snapshots go: the charter's, in either form, or the flags'.
-    let storage = match &charter {
-        Some(charter) => charter.snapshot_storage.clone(),
-        None => args
-            .snapshot_storage
-            .storage()?
-            .map(SnapshotStorage::Settings),
-    };
+    let storage = storage_of(charter.as_ref(), &args.snapshot_storage)?;
     let judging = Judging {
         volume: volume.as_ref(),
         pool: pool.as_ref(),
@@ -221,6 +214,17 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    })
+}
+
+/// Where snapshots go: the charter's, in either form, or else the flags'.
+fn storage_of(
+    charter: Option<&Charter>,
+    flags: &SnapshotStorageArgs,
+) -> anyhow::Result<Option<SnapshotStorage>> {
+    Ok(match charter {
+        Some(charter) => charter.snapshot_storage.clone(),
+        None => flags.storage()?.map(SnapshotStorage::Settings),
     })
 }
 
@@ -708,4 +712,46 @@ fn described(components: &[Component], none: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn charter(storage: &str) -> Charter {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/records/trees/lab/charter/lab.yaml"),
+        )
+        .expect("the lab's charter");
+        tenir_record::parse::from_yaml(&format!("{text}{storage}")).expect("a charter")
+    }
+
+    /// The charter's snapshotStorage, in either form, is what preflight
+    /// judges; without a charter, the flags.
+    #[test]
+    fn the_charter_s_snapshot_storage_is_judged_in_either_form() {
+        let none = SnapshotStorageArgs::default();
+        let old = charter(
+            "snapshotStorage: { endpoint: https://objects.example.com, bucket: acme-snapshots }\n",
+        );
+        let storage = storage_of(Some(&old), &none).unwrap().expect("the bucket");
+        assert_eq!(storage.secret(), Some("ate-snapshot-store-keys"));
+        assert_eq!(storage.location().as_deref(), Some("s3://acme-snapshots/"));
+        let new = charter(
+            "snapshotStorage: { settings: { storage.snapshotLocation: \"s3://acme/\" }, secret: acme-keys }\n",
+        );
+        let storage = storage_of(Some(&new), &none)
+            .unwrap()
+            .expect("the settings");
+        assert_eq!(storage.secret(), Some("acme-keys"));
+        assert_eq!(storage.location().as_deref(), Some("s3://acme/"));
+        let flags = SnapshotStorageArgs {
+            snapshot_setting: vec!["storage.snapshotLocation=s3://flags/".into()],
+            ..SnapshotStorageArgs::default()
+        };
+        let storage = storage_of(None, &flags).unwrap().expect("the flags'");
+        assert_eq!(storage.location().as_deref(), Some("s3://flags/"));
+        assert_eq!(storage_of(None, &none).unwrap(), None);
+    }
 }

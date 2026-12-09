@@ -703,7 +703,8 @@ fn snapshot_storage(observed: &Observations) -> (Status, String) {
             Status::Unknown,
             "nothing is given for snapshots: give Agent Substrate's storage settings, \
              storage.snapshotLocation at least (--snapshot-setting), and the Secret its \
-             object-store plugin reads, if any (--snapshot-secret)"
+             object-store plugin reads, if any (--snapshot-secret), or a charter that \
+             names them (--charter)"
                 .to_owned(),
         );
     };
@@ -711,7 +712,7 @@ fn snapshot_storage(observed: &Observations) -> (Status, String) {
         return (
             Status::NotMet,
             "storage.snapshotLocation is not given: Agent Substrate keeps snapshots under it, \
-             such as s3://<bucket>/ or gs://<bucket>/"
+             such as <scheme>://<bucket>/"
                 .to_owned(),
         );
     };

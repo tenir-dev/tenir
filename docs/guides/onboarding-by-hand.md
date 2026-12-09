@@ -11,7 +11,7 @@ This page does by hand, one step after another, what `tenir onboard` does in the
 | A Kubernetes cluster | One you may install on, as a context of your kubeconfig, with about 6 CPUs and 8 GiB of memory free; any provider's, or kind, k3d or minikube on a laptop | Tenir and the platform it builds run there. |
 | A registry, and a file of credentials that push to it | A path, such as `ghcr.io/acme/agents`, that the cluster's nodes can read themselves: public images, GKE with Artifact Registry, or an image credential provider on each k3s node. The file is a Docker configuration whose `auths` hold the credentials, or one line `<user>:<token>`. | The cluster pulls every image it runs from it, and the keeper checks the images in it. Agent Substrate's `atelet` pulls the sandboxes' images through the node's own credentials or anonymously, never through a pull secret. |
 | A read-only file for the same registry | The same forms. Optional on a paid plan; on a free one, give it. | The keeper reads the registry with it, and the gate's workflow pulls Tenir's own image with it, and nothing else. Without it the push file serves, and the record's writers can read that. |
-| A bucket for snapshots, and its credentials | A bucket that Agent Substrate's object-store plugin reaches, through S3 or GCS. Its keys go in a Secret you make in `ate-system`. On GKE, Agent Substrate's GCS backend would use the pods' identity instead, with no key; that path has not run with Tenir yet. | Agent Substrate keeps its snapshots there |
+| A bucket for snapshots, and its credentials | A bucket in a store that Agent Substrate's object-store plugin speaks, as [its operator guide](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/guides/operator-install.md#snapshot-storage) lists. Its keys go in a Secret you make in `ate-system`; a store that the plugin reaches with the pods' own identity needs none. | Agent Substrate keeps its snapshots there |
 | A tool that builds a Dockerfile, such as Podman | Any recent release | Builds the sample agent. `tenir onboard` needs none: it makes the image itself. |
 | A Linux kernel on the cluster's nodes | 6.7 or newer, or 6.6.23 or newer in the 6.6 series | Agent Substrate's image cache needs overlayfs's `lowerdir+` option. `uname -r` on a node shows it; on a laptop, `docker run --rm alpine uname -r` does. |
 | A default StorageClass | One that can make a 10 GiB volume for AX's PostgreSQL and one for Agent Substrate's, both ReadWriteOnce. Agent Substrate's is 500 GiB unless the charter's `databaseVolume` names another size or StorageClass. | A cloud's disk quota must allow them, or the volume is never made and the install fails: give `tenir preflight` and `tenir init` a smaller `--database-volume-size` or another `--database-storage-class`, make a StorageClass of a cheaper kind the default, or ask for a higher quota. Agent Substrate makes its volume once, on the platform's first build, so choose before then. `tenir preflight` names the class and its provisioner. |
@@ -31,7 +31,7 @@ The examples use these names; replace them with yours:
 | `acme/record` | Your record repository on GitHub |
 | `lab` | The cluster's name in the record; its kubectl context is `lab-context` |
 | `registry.example.com/acme` | Your registry path. Its files are `~/registry-push.json` and `~/registry-read.json`. |
-| `acme-snapshots` | Your bucket, in an S3-compatible store at `https://fsn1.your-objectstorage.com` in the region `fsn1`; its keys are in `~/snapshot-keys.env`, and go in the Secret `acme-snapshot-keys` |
+| `acme-snapshots` | Your bucket, in an S3-compatible store at `https://objects.example.com` in the region `us-east-1`; its keys are in `~/snapshot-keys.env`, and go in the Secret `acme-snapshot-keys` |
 | `avery` | Your GitHub login, as ops |
 | `alice`, `bob` | The GitHub logins of team `growth`. One person may be both ops and in a team: to follow this page alone, use your own login for `avery` and write `growth: [<your login>]`. |
 
@@ -83,7 +83,7 @@ kubectl --context lab-context create namespace ate-system
 kubectl --context lab-context -n ate-system create secret generic acme-snapshot-keys --from-env-file=$HOME/snapshot-keys.env
 ```
 
-The key needs no more rights than you choose to give it: one that may read and write that bucket alone is enough. On GKE, Agent Substrate's GCS backend uses the pods' identity and needs no Secret, though that path has not run with Tenir yet: [Tenir on GKE](gke.md#snapshots-on-gcs) shows how it is set up.
+The key needs no more rights than you choose to give it: one that may read and write that bucket alone is enough. A store that the plugin reaches with the pods' own identity needs no Secret: [Tenir on GKE](gke.md#snapshots-on-gcs) shows one way.
 
 The cluster's nodes pull the images of sandboxes themselves: Agent Substrate's `atelet` uses the node's own credentials, or none, and never a pull secret. So the nodes must be able to read the registry: it holds public images, or the cluster is GKE with Artifact Registry, or each k3s node runs an image credential provider plugin. When the registry asks the nodes to sign in, give `tenir init` the provider's two paths on the nodes in step 4: `--image-credential-provider-config` is its config file and `--image-credential-provider-bin-dir` its plugins' folder. On GKE, for example, they are `/etc/srv/kubernetes/cri_auth_config.yaml` and `/home/kubernetes/bin`.
 
@@ -117,8 +117,8 @@ gh repo create acme/record --private --clone
 cd record
 tenir init --cluster lab --ops avery --from-preflight ../preflight.json \
   --snapshot-setting storage.snapshotLocation=s3://acme-snapshots/ --snapshot-setting storage.bucketName=acme-snapshots \
-  --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=https://fsn1.your-objectstorage.com \
-  --snapshot-plugin-env AWS_REGION=fsn1 --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true \
+  --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=https://objects.example.com \
+  --snapshot-plugin-env AWS_REGION=us-east-1 --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true \
   --snapshot-secret acme-snapshot-keys
 ```
 

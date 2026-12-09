@@ -800,7 +800,7 @@ fn storage_flags(location: &str) -> Vec<String> {
         "--snapshot-plugin-env",
         "ATE_STORAGE_BACKEND=s3",
         "--snapshot-plugin-env",
-        "AWS_ENDPOINT_URL=https://fsn1.your-objectstorage.com",
+        "AWS_ENDPOINT_URL=https://objects.example.com",
         "--snapshot-secret",
         SNAPSHOT_SECRET,
     ]
@@ -843,7 +843,7 @@ async fn the_settings_for_snapshots_are_judged_and_kept_and_the_secret_read_by_i
             "settings": { "storage.snapshotLocation": "s3://snapshots/" },
             "plugin": {
                 "ATE_STORAGE_BACKEND": "s3",
-                "AWS_ENDPOINT_URL": "https://fsn1.your-objectstorage.com",
+                "AWS_ENDPOINT_URL": "https://objects.example.com",
             },
             "secret": SNAPSHOT_SECRET,
         }),
@@ -946,9 +946,9 @@ fn as_0_8_0_left_it(own: &Own, recorded: bool) {
     let path = own.host.machine.path("tenir/onboard/tenir.json");
     let mut state = own.host.state();
     state["chosen"]["snapshot"] = json!({
-        "endpoint": "https://fsn1.your-objectstorage.com",
+        "endpoint": "https://objects.example.com",
         "bucket": "acme-snapshots",
-        "region": "fsn1",
+        "region": "us-east-1",
         "keys": "/home/alice/snapshot-keys.env",
     });
     if recorded {
@@ -966,11 +966,11 @@ async fn a_bucket_kept_by_0_8_0_stops_onboarding_with_what_to_give_instead() {
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     let said = both(&output);
     for line in [
-        "keeps the bucket acme-snapshots at https://fsn1.your-objectstorage.com and its keys' file /home/alice/snapshot-keys.env, which this release no longer reads",
+        "keeps the bucket acme-snapshots at https://objects.example.com and its keys' file /home/alice/snapshot-keys.env, which this release no longer reads",
         &format!(
             "kubectl --context {CONTEXT} -n ate-system create secret generic snapshot-keys --from-env-file=/home/alice/snapshot-keys.env"
         ),
-        "tenir onboard --snapshot-setting storage.snapshotLocation=s3://acme-snapshots/ --snapshot-setting storage.bucketName=acme-snapshots --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=https://fsn1.your-objectstorage.com --snapshot-plugin-env AWS_REGION=fsn1 --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true --snapshot-secret snapshot-keys",
+        "tenir onboard --snapshot-setting storage.snapshotLocation=s3://acme-snapshots/ --snapshot-setting storage.bucketName=acme-snapshots --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 --snapshot-plugin-env AWS_ENDPOINT_URL=https://objects.example.com --snapshot-plugin-env AWS_REGION=us-east-1 --snapshot-plugin-env AWS_S3_USE_PATH_STYLE=true --snapshot-secret snapshot-keys",
     ] {
         assert!(said.contains(line), "{line}\n{said}");
     }

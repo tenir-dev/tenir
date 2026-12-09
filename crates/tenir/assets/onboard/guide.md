@@ -49,7 +49,7 @@ Then show the plan: every step until the task is kept. Tenir does a step itself 
 Ask the person, in one message:
 
 - the context of the cluster Tenir is installed on (`--context`, and `--kubeconfig` when it is not in their usual kubeconfig), and the registry the cluster pulls from (`--registry`);
-- the bucket where Agent Substrate keeps snapshots, as Agent Substrate's own settings: `--snapshot-setting storage.snapshotLocation=<location>`, such as `s3://<bucket>/` or `gs://<bucket>/`, and the other settings their store needs, `--snapshot-plugin-env` for the object-store plugin's variables, and `--snapshot-secret` for the Secret of its keys. The person makes that Secret in `ate-system` themselves, with the commands that the step `preflight` prints: never handle its keys;
+- the bucket where Agent Substrate keeps snapshots, as Agent Substrate's own settings: `--snapshot-setting storage.snapshotLocation=<location>`, such as `s3://<bucket>/`, and the other settings their store needs, `--snapshot-plugin-env` for the object-store plugin's variables, and `--snapshot-secret` for the Secret of its keys. The person makes that Secret in `ate-system` themselves, with the commands that the step `preflight` prints: never handle its keys;
 - each choice, with its default: the repository's owner (`--owner`), its name (`--repository`), the cluster's name in the record (`--cluster`) and the first team (`--team`);
 - whether they agree to `--yes`, after you say what it creates, as the rules say;
 - whether they agree to `--approve build,placement`, to one of the two, or to neither. Without it, Tenir stops at each of those pull requests, and the person approves it on GitHub.

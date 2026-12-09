@@ -141,15 +141,15 @@ pub struct Options {
     pub registry_endpoint: Option<String>,
     /// One of Agent Substrate's storage settings, KEY=VALUE, under the
     /// installer's own name: `storage.snapshotLocation`, which is needed,
-    /// such as `s3://acme-snapshots/` or `gs://acme-snapshots/`, the other
+    /// such as `s3://acme-snapshots/`, the other
     /// `storage.*` settings, and `gcp.projectID`. The charter passes them on
     /// in `snapshotStorage`. Repeat it for each. Default: the ones chosen
     /// before.
     #[arg(long = "snapshot-setting", global = true, value_name = "KEY=VALUE")]
     pub snapshot_setting: Vec<String>,
     /// One variable of the object-store plugin's environment, NAME=VALUE,
-    /// such as `ATE_STORAGE_BACKEND=s3`. The plugin speaks S3 and GCS;
-    /// without any, GCS. Repeat it for each. Default: the ones chosen before.
+    /// such as `ATE_STORAGE_BACKEND=s3`. Without any, the plugin's default
+    /// backend. Repeat it for each. Default: the ones chosen before.
     #[arg(long = "snapshot-plugin-env", global = true, value_name = "NAME=VALUE")]
     pub snapshot_plugin_env: Vec<String>,
     /// A Secret you make in ate-system, whose keys become the plugin's
@@ -776,7 +776,7 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         apps_kept,
         made: resolved.state.as_ref().and_then(|s| s.record.as_ref()),
     };
-    // Either the settings, or the bucket that a charter of 0.8.0 or 0.8.1 or 0.8.1 names.
+    // Either the settings, or the bucket that a charter of 0.8.0 or 0.8.1 names.
     let storage = resolved
         .snapshot
         .clone()

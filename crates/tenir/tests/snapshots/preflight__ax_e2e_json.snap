@@ -49,7 +49,7 @@ expression: report
     {
       "id": "snapshot-storage",
       "pack": "agent-substrate",
-      "reason": "nothing is given for snapshots: give Agent Substrate's storage settings, storage.snapshotLocation at least (--snapshot-setting), and the Secret its object-store plugin reads, if any (--snapshot-secret)",
+      "reason": "nothing is given for snapshots: give Agent Substrate's storage settings, storage.snapshotLocation at least (--snapshot-setting), and the Secret its object-store plugin reads, if any (--snapshot-secret), or a charter that names them (--charter)",
       "source": "Agent Substrate v1.0.1, docs/guides/operator-install.md, Settings: storage.*. Tenir, docs/reference/upstream.md, Snapshot storage",
       "status": "unknown"
     },

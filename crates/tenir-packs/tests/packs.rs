@@ -135,8 +135,8 @@ fn agent_substrate_passes_the_settings_on() {
         store["data"],
         serde_json::json!({
             "ATE_STORAGE_BACKEND": "s3",
-            "AWS_ENDPOINT_URL": "https://fsn1.your-objectstorage.com",
-            "AWS_REGION": "fsn1",
+            "AWS_ENDPOINT_URL": "https://objects.example.com",
+            "AWS_REGION": "us-east-1",
             "AWS_S3_USE_PATH_STYLE": "true",
         })
     );
@@ -198,7 +198,7 @@ fn a_setting_passed_on_writes_no_yaml() {
             "snapshotPlugin".into(),
             Parameter::Map(BTreeMap::from([(
                 "AWS_REGION".into(),
-                "fsn1\nkind: Secret".into(),
+                "us-east-1\nkind: Secret".into(),
             )])),
         );
     });
@@ -283,7 +283,7 @@ fn a_setting_passed_on_writes_no_yaml() {
     let why = refused(&|p| {
         p.insert(
             "snapshotPlugin".into(),
-            Parameter::Map(BTreeMap::from([("AWS-REGION".into(), "fsn1".into())])),
+            Parameter::Map(BTreeMap::from([("AWS-REGION".into(), "us-east-1".into())])),
         );
     });
     assert!(
