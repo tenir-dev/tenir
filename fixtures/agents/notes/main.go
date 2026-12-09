@@ -29,8 +29,26 @@ import (
 
 const (
 	maxNote     = 1 << 20 // bytes in one note
+	maxNotes    = 10000   // notes the store holds: every start reads them all
 	maxSlowSecs = 300
 )
+
+var (
+	// errFull is a store that holds maxNotes notes.
+	errFull = errors.New("the store holds the most notes it takes")
+	// errBroken is a store whose file could not be put back after a failed
+	// write: what is on disk may no longer be what the notes say.
+	errBroken = errors.New("the store's file is in an unknown state")
+)
+
+// notesFile is what the store needs of its file, so that a test can make a
+// write or a sync fail on demand.
+type notesFile interface {
+	io.Writer
+	Sync() error
+	Truncate(size int64) error
+	Close() error
+}
 
 // store is the notes directory. Two processes must not share one: nothing
 // here locks it, and their notes would interleave and number each other's
@@ -38,9 +56,11 @@ const (
 type store struct {
 	dir string
 
-	mu    sync.Mutex
-	file  *os.File
-	notes []string
+	mu     sync.Mutex
+	file   notesFile
+	size   int64 // the file's length: the good part, and what add has kept since
+	notes  []string
+	broken bool
 
 	id     string
 	starts int
@@ -75,6 +95,7 @@ func openStore(dir string) (*store, error) {
 		return nil, err
 	}
 	s.file = f
+	s.size = good
 
 	if raw, err := os.ReadFile(filepath.Join(dir, "id")); err == nil && len(strings.TrimSpace(string(raw))) == 32 {
 		s.id = strings.TrimSpace(string(raw))
@@ -165,22 +186,51 @@ func syncDir(dir string) error {
 	return d.Sync()
 }
 
-// add appends a note, durably, and returns its number (the first is 1).
+// add appends a note, durably, and returns its number (the first is 1). A
+// write or a sync that fails leaves nothing behind: the file is cut back to
+// the length it had, so that no torn line is there for the next note to join,
+// and a line that reached the disk is not there while the notes in memory
+// lack it. When the file cannot be cut back, the store is broken, and every
+// later add answers errBroken.
 func (s *store) add(note string) (int, error) {
 	line, err := json.Marshal(note)
 	if err != nil {
 		return 0, err
 	}
+	line = append(line, '\n')
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.file.Write(append(line, '\n')); err != nil {
+	if s.broken {
+		return 0, errBroken
+	}
+	if len(s.notes) >= maxNotes {
+		return 0, errFull
+	}
+	err = writeSynced(s.file, line)
+	if err != nil {
+		if terr := s.file.Truncate(s.size); terr != nil {
+			s.broken = true
+			log.Printf("the store is broken: a note was not kept (%v) and the file was not cut back (%v)", err, terr)
+		}
 		return 0, err
 	}
-	if err := s.file.Sync(); err != nil {
-		return 0, err
-	}
+	s.size += int64(len(line))
 	s.notes = append(s.notes, note)
 	return len(s.notes), nil
+}
+
+func writeSynced(f notesFile, line []byte) error {
+	if _, err := f.Write(line); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// healthy is false once the store is broken.
+func (s *store) healthy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.broken
 }
 
 func (s *store) all() []string {
@@ -221,6 +271,10 @@ func (s *store) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if methods(w, r, "GET") {
+			if !s.healthy() {
+				http.Error(w, "the notes file is in an unknown state", http.StatusServiceUnavailable)
+				return
+			}
 			fmt.Fprintln(w, "ok")
 		}
 	})
@@ -237,7 +291,14 @@ func (s *store) handler() http.Handler {
 				return
 			}
 			n, err := s.add(string(body))
-			if err != nil {
+			switch {
+			case errors.Is(err, errFull):
+				http.Error(w, fmt.Sprintf("the store holds %d notes, the most it takes", maxNotes), http.StatusInsufficientStorage)
+				return
+			case errors.Is(err, errBroken):
+				http.Error(w, "the notes file is in an unknown state: no note is taken", http.StatusServiceUnavailable)
+				return
+			case err != nil:
 				log.Printf("a note was not kept: %v", err)
 				http.Error(w, "the note was not kept", http.StatusInternalServerError)
 				return
@@ -317,10 +378,10 @@ func (s *store) handler() http.Handler {
 }
 
 // healthcheck is the image's HEALTHCHECK: the image has no shell and no
-// curl.
-func healthcheck(port string) int {
+// curl. It asks the ready path, which the image's command names.
+func healthcheck(port, path string) int {
 	c := http.Client{Timeout: 3 * time.Second}
-	resp, err := c.Get("http://127.0.0.1:" + port + "/healthz")
+	resp, err := c.Get("http://127.0.0.1:" + port + path)
 	if err != nil {
 		return 1
 	}
@@ -359,7 +420,11 @@ func serve(dir, addr string, ready func(net.Addr)) error {
 func main() {
 	port := env("PORT", "80")
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		os.Exit(healthcheck(port))
+		path := "/healthz"
+		if len(os.Args) > 2 {
+			path = os.Args[2]
+		}
+		os.Exit(healthcheck(port, path))
 	}
 	dir := env("NOTES_DIR", "/data")
 	if err := serve(dir, ":"+port, func(a net.Addr) {
