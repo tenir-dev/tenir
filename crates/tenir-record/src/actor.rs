@@ -361,7 +361,7 @@ mod tests {
         );
         // A session's suffix is shorter than a run's longest, so the limit of
         // a workload's name for runs is not the agents' limit.
-        assert!(SESSION_SUFFIX_MAX < LONGEST_RUN_SUFFIX);
+        const { assert!(SESSION_SUFFIX_MAX < LONGEST_RUN_SUFFIX) };
     }
 
     #[test]
