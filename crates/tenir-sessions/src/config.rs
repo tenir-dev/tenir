@@ -77,7 +77,7 @@ impl AgentConfig {
 fn to_proto(rule: &EgressRule) -> ate::EgressRule {
     let (_, r) = rule.kind_and_hosts();
     let ports = r.ports.as_ref().map(|p| ate::Ports {
-        all: p.all.then_some(ate::AllPorts {}),
+        all: p.all.as_ref().map(|_| ate::AllPorts {}),
         numbers: p.numbers.iter().map(|n| i32::from(*n)).collect(),
     });
     let effects = r.effects.as_ref().map(|e| ate::HttpRuleEffects {
@@ -315,7 +315,7 @@ egress:
           - { header: Authorization, prefix: "Bearer ", actorJwt: { audiences: ["https://agents.tenir-door.svc"], expirationSeconds: 900 } }
   - http: { hostnames: [plain.example], ports: { numbers: [8080] } }
   - tlsPassthrough: { hostnames: [api.github.com], ports: { numbers: [443] } }
-  - tlsPassthrough: { hostnames: ["*.example.org"], ports: { all: true } }
+  - tlsPassthrough: { hostnames: ["*.example.org"], ports: { all: {} } }
 "#,
         )
         .unwrap();
@@ -390,7 +390,7 @@ egress:
             "egress[0].https.hostnames",
         );
         bad(
-            "egress:\n  - https: { hostnames: [a.test], ports: { all: true, numbers: [1] } }\n",
+            "egress:\n  - https: { hostnames: [a.test], ports: { all: {}, numbers: [1] } }\n",
             "ports",
         );
         bad(

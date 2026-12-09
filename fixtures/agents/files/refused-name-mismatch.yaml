@@ -1,7 +1,7 @@
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Refused: the template's content changed after it was named.
+# Refused: the template's content changed after it was named (env PORT).
 # expect: templates[0].name | content gives
 # expect: templates[0].template.metadata.name | content gives
 
@@ -36,7 +36,7 @@ templates:
           image: "registry.example/agents/notes@sha256:1111111111111111111111111111111111111111111111111111111111111111"
           env:
             - name: "PORT"
-              value: "80"
+              value: "81"
             - name: "SSL_CERT_FILE"
               value: "/run/ate/trust/bundle.pem"
           wakeupProbe:
@@ -66,5 +66,5 @@ templates:
           mode: "GOLDEN_SNAPSHOT_MODE_DISABLED"
       resources:
         limits:
-          cpuMillicores: 2000
+          cpuMillicores: 500
           memoryBytes: 536870912

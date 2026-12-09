@@ -41,15 +41,21 @@ pub struct HostRule {
     pub effects: Option<Effects>,
 }
 
-/// All ports, or the listed ones.
+/// All ports, or the listed ones. As in Substrate's API (`Ports` in
+/// `ateapi.proto`), "all ports" is the empty message `all: {}`, not a flag.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Ports {
-    #[serde(default)]
-    pub all: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<AllPorts>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub numbers: Vec<u16>,
 }
+
+/// Every port. It has no fields (`AllPorts` in `ateapi.proto`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllPorts {}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -98,9 +104,9 @@ impl EgressRule {
             errors.push(at("hostnames"), "name at least one host, and no empty one");
         }
         if let Some(p) = &r.ports
-            && p.all == !p.numbers.is_empty()
+            && p.all.is_some() == !p.numbers.is_empty()
         {
-            errors.push(at("ports"), "give either all: true or a list of numbers");
+            errors.push(at("ports"), "give either all: {} or a list of numbers");
         }
         let headers = r.effects.as_ref().map_or(&[][..], |e| &e.replace_headers);
         if matches!(self, EgressRule::TlsPassthrough(_)) && r.effects.is_some() {

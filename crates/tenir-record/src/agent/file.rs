@@ -17,22 +17,35 @@
 //! retire: true                    # only when the agent is retiring
 //! ```
 //!
-//! A reader ignores a field it does not know, at the top of the file and in
-//! `settings`, so a driver one release behind the renderer still reads the
-//! file while a release rolls. A template and an egress rule are strict: the
+//! # Two ways of reading it
+//!
+//! * **Strict**: [`AgentFile::read`], or [`crate::from_yaml`] with this type.
+//!   The renderer, the gate and the tests read this way. Any fault in any
+//!   template refuses the whole file, and so does any fault in the checks of
+//!   [`AgentFile`]'s [`Validate`] (a template against its version, and so on).
+//! * **The driver's**: [`AgentFile::read_for_driver`]. It returns a
+//!   [`DriverFile`] with a verdict for each version in `settings.versions`:
+//!   the usable template, or the reasons that version cannot be used. A
+//!   template that cannot be read whole (a field, a value or a shape this
+//!   release does not know), or whose name differs from the one worked out
+//!   again from its content, costs that version alone. The driver creates
+//!   nothing for it and serves the others.
+//!
+//! In both, the parts outside the templates are judged the same: at the top
+//! of the file and in `settings`, a field this release does not know is
+//! ignored, so a driver one release behind the renderer still reads the file
+//! while a release rolls. The egress rules are strict and fail the whole file:
+//! ignoring an unknown effect would let a session reach more than the record
+//! said. Inside a template every type refuses an unknown field, because the
 //! driver must create exactly what was rendered.
 
 use serde::{Deserialize, Serialize};
 
-use super::SessionSettings;
 use super::egress::EgressRule;
 use super::template::{ActorTemplate, CONTAINER, SESSION_DIR, TRUST_DIR, TRUST_VOLUME};
+use super::{AGENT_NAME_MAX, SessionSettings, SessionVersion};
 use crate::name::Name;
-use crate::parse::{Errors, FieldError, Validate};
-
-/// The longest an agent's name may be here, so that an actor's name,
-/// `<agent>--<12 hex>`, fits in the 63 characters of a Kubernetes name.
-pub const ACTOR_AGENT_NAME_MAX: usize = Name::MAX - 2 - 12;
+use crate::parse::{Errors, FieldError, Validate, yaml_value};
 
 /// What `agent.yaml` holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,28 +76,229 @@ pub struct VersionTemplate {
 }
 
 impl AgentFile {
+    /// The strict read, for the renderer, the gate and tests: one fault
+    /// anywhere refuses the whole file. See the module's text.
+    pub fn read(text: &str) -> Result<Self, Vec<FieldError>> {
+        crate::from_yaml(text)
+    }
+
+    /// The driver's read: the parts outside the templates are judged as in
+    /// [`AgentFile::read`] (a fault there refuses the file), and each
+    /// version's template is read on its own and whole. A template that
+    /// cannot be read, or whose name differs from the one worked out again
+    /// from its content, costs that version alone: its [`DriverVersion`]
+    /// holds the reasons instead of the template.
+    ///
+    /// The driver's read does not run the checks of a template against its
+    /// version (image, kept directories, limits, ready path): the driver
+    /// creates what the file holds, and the renderer and the gate have
+    /// already held it to its version.
+    pub fn read_for_driver(text: &str) -> Result<DriverFile, Vec<FieldError>> {
+        let value = yaml_value(text).map_err(|e| vec![e])?;
+        let raw: RawFile = serde_path_to_error::deserialize(value).map_err(|e| {
+            let field = e.path().to_string();
+            let field = if field == "." { String::new() } else { field };
+            vec![FieldError::new(field, e.inner().to_string())]
+        })?;
+        let mut errors = Errors::default();
+        check_outside(&raw.agent, &raw.settings, &raw.egress, &mut errors);
+        let errors = errors.into_vec();
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+
+        let mut versions = Vec::new();
+        for (j, v) in raw.settings.versions.iter().enumerate() {
+            let entries: Vec<usize> = (0..raw.templates.len())
+                .filter(|i| version_of(&raw.templates[*i]) == Some(v.name.as_str()))
+                .collect();
+            let template = match entries.as_slice() {
+                [] => Err(vec![FieldError::new(
+                    format!("settings.versions[{j}]"),
+                    format!("{} has no template", v.name),
+                )]),
+                [i] => read_entry(&raw.agent, *i, &raw.templates[*i]),
+                [_, second, ..] => Err(vec![FieldError::new(
+                    format!("templates[{second}].version"),
+                    format!("{} has more than one template", v.name),
+                )]),
+            };
+            versions.push(DriverVersion {
+                version: v.name.clone(),
+                template,
+            });
+        }
+        let stray = raw
+            .templates
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                !version_of(t)
+                    .is_some_and(|n| raw.settings.versions.iter().any(|v| v.name.as_str() == n))
+            })
+            .map(|(i, _)| {
+                FieldError::new(
+                    format!("templates[{i}]"),
+                    "is for no version in settings.versions: ignored",
+                )
+            })
+            .collect();
+        Ok(DriverFile {
+            agent: raw.agent,
+            settings: raw.settings,
+            egress: raw.egress,
+            retire: raw.retire,
+            versions,
+            stray,
+        })
+    }
+
     /// The template of `version`, if the file holds one.
     pub fn template_of(&self, version: &Name) -> Option<&VersionTemplate> {
         self.templates.iter().find(|t| &t.version == version)
     }
 }
 
+/// The file as the driver first reads it: every template still a plain
+/// value, to be read one by one.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawFile {
+    agent: Name,
+    settings: SessionSettings,
+    templates: Vec<serde_json::Value>,
+    #[serde(default)]
+    egress: Vec<EgressRule>,
+    #[serde(default)]
+    retire: bool,
+}
+
+/// The version that a template entry names, if it names one.
+fn version_of(entry: &serde_json::Value) -> Option<&str> {
+    entry.get("version")?.as_str()
+}
+
+/// One template entry, read whole and checked against its own content. `i`
+/// is its place in `templates`.
+fn read_entry(
+    agent: &Name,
+    i: usize,
+    entry: &serde_json::Value,
+) -> Result<VersionTemplate, Vec<FieldError>> {
+    let at = format!("templates[{i}]");
+    let t: VersionTemplate = serde_path_to_error::deserialize(entry.clone()).map_err(|e| {
+        let path = e.path().to_string();
+        let field = if path == "." {
+            at.clone()
+        } else {
+            format!("{at}.{path}")
+        };
+        vec![FieldError::new(field, e.inner().to_string())]
+    })?;
+    let mut errors = Errors::default();
+    check_names(agent, i, &t, &mut errors);
+    let mut errors = errors.into_vec();
+    errors.extend(t.template.bound_errors(&format!("{at}.template")));
+    if errors.is_empty() {
+        Ok(t)
+    } else {
+        Err(errors)
+    }
+}
+
+/// What the driver got from a file: everything outside the templates, and a
+/// verdict for each version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DriverFile {
+    pub agent: Name,
+    pub settings: SessionSettings,
+    pub egress: Vec<EgressRule>,
+    pub retire: bool,
+    /// One for each version in `settings.versions`, in its order.
+    pub versions: Vec<DriverVersion>,
+    /// Template entries that name no version of `settings.versions`, or no
+    /// readable one. They cost nothing; the driver may write an Event.
+    pub stray: Vec<FieldError>,
+}
+
+/// The verdict on one version's template.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DriverVersion {
+    pub version: Name,
+    /// The usable template, or why this version cannot be used. Each error's
+    /// field is a path in the file.
+    pub template: Result<VersionTemplate, Vec<FieldError>>,
+}
+
+impl DriverFile {
+    /// The usable template of `version`.
+    pub fn usable(&self, version: &Name) -> Option<&VersionTemplate> {
+        self.versions
+            .iter()
+            .find(|v| &v.version == version)?
+            .template
+            .as_ref()
+            .ok()
+    }
+}
+
+/// What is wrong outside the templates, in the strict read and the driver's
+/// alike.
+fn check_outside(
+    agent: &Name,
+    settings: &SessionSettings,
+    egress: &[EgressRule],
+    errors: &mut Errors,
+) {
+    for e in settings.validate() {
+        errors.push(format!("settings.{}", e.field), e.message);
+    }
+    if agent.as_str().contains("--") || agent.as_str().len() > AGENT_NAME_MAX {
+        errors.push(
+            "agent",
+            format!(
+                "an agent's name has no '--' and at most {AGENT_NAME_MAX} characters, so that its sessions' actors have names"
+            ),
+        );
+    }
+    for (i, rule) in egress.iter().enumerate() {
+        rule.check(i, errors);
+    }
+}
+
+/// A template's name, and the name inside it, against the one worked out from
+/// its content.
+fn check_names(agent: &Name, i: usize, t: &VersionTemplate, errors: &mut Errors) {
+    let at = |field: &str| format!("templates[{i}].{field}");
+    let expected = t.template.name_for(agent);
+    if t.name != expected {
+        errors.push(
+            at("name"),
+            format!("is {} and the template's content gives {expected}", t.name),
+        );
+    }
+    if t.template.metadata.name != expected {
+        errors.push(
+            at("template.metadata.name"),
+            format!(
+                "is {:?} and the template's content gives {expected}",
+                t.template.metadata.name
+            ),
+        );
+    }
+}
+
 impl Validate for AgentFile {
     fn validate(&self) -> Vec<FieldError> {
         let mut errors = Errors::default();
-        for e in self.settings.validate() {
-            errors.push(format!("settings.{}", e.field), e.message);
-        }
-        if self.agent.as_str().contains("--") || self.agent.as_str().len() > ACTOR_AGENT_NAME_MAX {
-            errors.push(
-                "agent",
-                format!(
-                    "an agent's name has no '--' and at most {ACTOR_AGENT_NAME_MAX} characters, so that its sessions' actors have names"
-                ),
-            );
-        }
-        for (i, rule) in self.egress.iter().enumerate() {
-            rule.check(i, &mut errors);
+        check_outside(&self.agent, &self.settings, &self.egress, &mut errors);
+        for (j, v) in self.settings.versions.iter().enumerate() {
+            if v.ready.is_none() {
+                errors.push(
+                    format!("settings.versions[{j}].ready"),
+                    "name the ready path: an agent's template always has a wakeup probe",
+                );
+            }
         }
 
         let mut seen: Vec<&Name> = Vec::new();
@@ -121,24 +335,33 @@ fn check_template(
     file: &AgentFile,
     i: usize,
     t: &VersionTemplate,
-    version: &super::SessionVersion,
+    version: &SessionVersion,
     errors: &mut Errors,
 ) {
     let at = |field: &str| format!("templates[{i}].{field}");
     let template = &t.template;
-    let expected = template.name_for(&file.agent);
-    if t.name != expected {
+    check_names(&file.agent, i, t, errors);
+    errors.extend(template.bound_errors(&at("template")));
+    let limits = &template.resources.limits;
+    if u128::from(limits.cpu_millicores) != version.cpu.millis() {
         errors.push(
-            at("name"),
-            format!("is {} and the template's content gives {expected}", t.name),
+            at("template.resources.limits.cpuMillicores"),
+            format!(
+                "is {} and version {} has cpu {}",
+                limits.cpu_millicores,
+                version.name,
+                version.cpu.as_str()
+            ),
         );
     }
-    if template.metadata.name != expected {
+    if u128::from(limits.memory_bytes) != version.memory.millis() / 1000 {
         errors.push(
-            at("template.metadata.name"),
+            at("template.resources.limits.memoryBytes"),
             format!(
-                "is {:?} and the template's content gives {expected}",
-                template.metadata.name
+                "is {} and version {} has memory {}",
+                limits.memory_bytes,
+                version.name,
+                version.memory.as_str()
             ),
         );
     }
@@ -157,6 +380,19 @@ fn check_template(
         errors.push(
             at("template.containers[0].name"),
             format!("the container is named {CONTAINER}"),
+        );
+    }
+    if let Some(ready) = &version.ready
+        && container.wakeup_probe.http_get.path != ready.as_str()
+    {
+        errors.push(
+            at("template.containers[0].wakeupProbe.httpGet.path"),
+            format!(
+                "is {:?} and version {} is ready at {}",
+                container.wakeup_probe.http_get.path,
+                version.name,
+                ready.as_str()
+            ),
         );
     }
     if container.image != version.image.as_str() {

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::name::Name;
+use crate::parse::{Errors, FieldError};
 
 /// Hex digits of a template's hash in its name.
 pub const TEMPLATE_HASH_DIGITS: usize = 8;
@@ -31,6 +32,14 @@ pub const TRUST_VOLUME: &str = "trust";
 
 /// The name of the template's one container.
 pub const CONTAINER: &str = "agent";
+
+/// The largest a limit may be: Substrate's API holds `cpuMillicores` and
+/// `memoryBytes` as `int64`.
+pub const LIMIT_MAX: u64 = i64::MAX as u64;
+
+/// The largest a probe's timeout may be: `timeoutSeconds` is an `int32` in
+/// Substrate's API.
+pub const PROBE_SECONDS_MAX: u32 = i32::MAX as u32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -184,6 +193,33 @@ impl ActorTemplate {
         let digest = Sha256::digest(json.as_bytes());
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         format!("{agent}-{}", &hex[..TEMPLATE_HASH_DIGITS])
+    }
+
+    /// The values that Substrate's API cannot hold: a limit above `int64` or a
+    /// probe timeout above `int32`. `at` is the field path of the template.
+    pub fn bound_errors(&self, at: &str) -> Vec<FieldError> {
+        let mut errors = Errors::default();
+        let limits = &self.resources.limits;
+        for (field, value) in [
+            ("cpuMillicores", limits.cpu_millicores),
+            ("memoryBytes", limits.memory_bytes),
+        ] {
+            if value > LIMIT_MAX {
+                errors.push(
+                    format!("{at}.resources.limits.{field}"),
+                    format!("at most {LIMIT_MAX}, which Substrate's API (int64) holds"),
+                );
+            }
+        }
+        for (i, c) in self.containers.iter().enumerate() {
+            if c.wakeup_probe.timeout_seconds > PROBE_SECONDS_MAX {
+                errors.push(
+                    format!("{at}.containers[{i}].wakeupProbe.timeoutSeconds"),
+                    format!("at most {PROBE_SECONDS_MAX}, which Substrate's API (int32) holds"),
+                );
+            }
+        }
+        errors.into_vec()
     }
 
     /// The mount paths of the durable directories, in the order of their
