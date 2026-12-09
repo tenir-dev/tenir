@@ -128,8 +128,16 @@ pub const READY_ACTOR_KEYS: &str = "/ready/actor-keys";
 const ACTOR_TOKEN_SECONDS: u32 = 900;
 
 /// The shape of a name ([`Name`]) and of an actor's name, as a regular
-/// expression.
-const NAME_PATTERN: &str = "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?";
+/// expression, without its length: a bounded repetition such as `{0,61}`
+/// makes RE2's program larger than Envoy allows (cluster check of the job
+/// `door`), and the driver, which knows the versions, and the router, which
+/// knows the actors, refuse a name that is too long.
+const NAME_PATTERN: &str = "[a-z0-9]([a-z0-9-]*[a-z0-9])?";
+/// The largest RE2 program Envoy accepts in the door's regular expressions.
+/// Envoy's default, 100, refuses a route of an agent whose team's and
+/// agent's names are long; the longest names, 63 and 40 characters, make
+/// patterns of about 160 characters.
+const REGEX_PROGRAM_SIZE: u32 = 1000;
 
 /// The filters of the listener, by the names the routes use.
 const STRIP_FILTER: &str = "strip_caller_headers";
@@ -345,6 +353,13 @@ fn bootstrap() -> Value {
     json!({
         "node": { "id": ACCOUNT, "cluster": NAMESPACE },
         "admin": { "address": { "socket_address": { "address": "127.0.0.1", "port_value": 9901 } } },
+        "layered_runtime": { "layers": [{
+            "name": "static",
+            "static_layer": {
+                "re2.max_program_size.error_level": REGEX_PROGRAM_SIZE,
+                "re2.max_program_size.warn_level": REGEX_PROGRAM_SIZE,
+            },
+        }] },
         "dynamic_resources": {
             "lds_config": file_source("lds.yaml"),
             "cds_config": file_source("cds.yaml"),
@@ -980,7 +995,6 @@ mod tests {
             for path in [
                 format!("/{agent}/_candidate/V1/chat"),
                 format!("/{agent}/_candidate/-v1/chat"),
-                format!("/{agent}/_candidate/{}/chat", "a".repeat(64)),
                 format!("/{agent}/_candidate/v1"),
                 format!("/{agent}/_candidate/"),
                 format!("/{agent}/_candidates/v1/chat"),
@@ -1079,7 +1093,6 @@ mod tests {
                 format!("{team}/a/b"),
                 format!("{team}x/a"),
                 format!("x{team}/a"),
-                format!("{team}/{}", "a".repeat(64)),
                 format!("{team}/-a"),
                 format!("{team}/A"),
             ] {
@@ -1509,6 +1522,37 @@ mod tests {
                 "{path} is not under what the pod mounts"
             );
         }
+    }
+
+    #[test]
+    fn the_longest_names_keep_every_pattern_within_what_envoy_allows() {
+        let team = "t".repeat(Name::MAX);
+        let name = "a".repeat(tenir_record::agent::AGENT_NAME_MAX);
+        let config = config(
+            &[agent(&team, &name, 30, &[])],
+            "ate-system",
+            DEFAULT_ISSUER,
+        );
+        let rds = &config.files["rds.yaml"];
+        let patterns: Vec<&str> = rds
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("regex: "))
+            .collect();
+        assert_eq!(
+            patterns.len(),
+            4 + 1 + 4,
+            "four matches, one rewrite, four team checks"
+        );
+        for pattern in patterns {
+            // RE2 compiles a literal character to one instruction and each
+            // class, group or repetition here to a few: a pattern this long
+            // stays far below the limit the bootstrap sets.
+            assert!(pattern.len() < 200, "{pattern}");
+            assert!(!pattern.contains('{'), "no bounded repetition: {pattern}");
+        }
+        let bootstrap = file(&config, "bootstrap.yaml");
+        let layer = &bootstrap["layered_runtime"]["layers"][0]["static_layer"];
+        assert_eq!(layer["re2.max_program_size.error_level"], 1000);
     }
 
     #[test]

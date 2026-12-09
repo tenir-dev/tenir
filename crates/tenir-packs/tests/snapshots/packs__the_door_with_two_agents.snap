@@ -26,6 +26,12 @@ data:
           watched_directory:
             path: /etc/door
         resource_api_version: V3
+    layered_runtime:
+      layers:
+      - name: static
+        static_layer:
+          re2.max_program_size.error_level: 1000
+          re2.max_program_size.warn_level: 1000
     node:
       cluster: tenir-door
       id: door
@@ -414,7 +420,7 @@ data:
             status: 502
           match:
             safe_regex:
-              regex: /claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/(_|%5[Ff])tenir.*
+              regex: /claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/(_|%5[Ff])tenir.*
           typed_per_filter_config:
             ext_authz_claims:
               "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
@@ -433,7 +439,7 @@ data:
                           name: ate-target-actor
                           string_match:
                             safe_regex:
-                              regex: claims/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?
+                              regex: claims/[a-z0-9]([a-z0-9-]*[a-z0-9])?
                       principals:
                       - any: true
             mark_route:
@@ -449,12 +455,12 @@ data:
                         value: claims/triage-helper/_candidate
         - match:
             safe_regex:
-              regex: /claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/.*
+              regex: /claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/.*
           route:
             cluster: router
             regex_rewrite:
               pattern:
-                regex: ^/claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/
+                regex: ^/claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/
               substitution: /
             timeout: 30s
           typed_per_filter_config:
@@ -475,7 +481,7 @@ data:
                           name: ate-target-actor
                           string_match:
                             safe_regex:
-                              regex: claims/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?
+                              regex: claims/[a-z0-9]([a-z0-9-]*[a-z0-9])?
                       principals:
                       - any: true
             mark_route:
@@ -526,7 +532,7 @@ data:
                           name: ate-target-actor
                           string_match:
                             safe_regex:
-                              regex: claims/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?
+                              regex: claims/[a-z0-9]([a-z0-9-]*[a-z0-9])?
                       principals:
                       - any: true
             mark_route:
@@ -564,7 +570,7 @@ data:
                           name: ate-target-actor
                           string_match:
                             safe_regex:
-                              regex: claims/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?
+                              regex: claims/[a-z0-9]([a-z0-9-]*[a-z0-9])?
                       principals:
                       - any: true
             mark_route:
@@ -585,7 +591,7 @@ data:
             status: 502
           match:
             safe_regex:
-              regex: /growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/(_|%5[Ff])tenir.*
+              regex: /growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/(_|%5[Ff])tenir.*
           typed_per_filter_config:
             ext_authz_growth:
               "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
@@ -604,7 +610,7 @@ data:
                           name: ate-target-actor
                           string_match:
                             safe_regex:
-                              regex: growth/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?
+                              regex: growth/[a-z0-9]([a-z0-9-]*[a-z0-9])?
                       principals:
                       - any: true
             mark_route:
@@ -620,12 +626,12 @@ data:
                         value: growth/release-helper/_candidate
         - match:
             safe_regex:
-              regex: /growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/.*
+              regex: /growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/.*
           route:
             cluster: router
             regex_rewrite:
               pattern:
-                regex: ^/growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/
+                regex: ^/growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/
               substitution: /
             timeout: 120s
           typed_per_filter_config:
@@ -646,7 +652,7 @@ data:
                           name: ate-target-actor
                           string_match:
                             safe_regex:
-                              regex: growth/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?
+                              regex: growth/[a-z0-9]([a-z0-9-]*[a-z0-9])?
                       principals:
                       - any: true
             mark_route:
@@ -697,7 +703,7 @@ data:
                           name: ate-target-actor
                           string_match:
                             safe_regex:
-                              regex: growth/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?
+                              regex: growth/[a-z0-9]([a-z0-9-]*[a-z0-9])?
                       principals:
                       - any: true
             mark_route:
@@ -735,7 +741,7 @@ data:
                           name: ate-target-actor
                           string_match:
                             safe_regex:
-                              regex: growth/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?
+                              regex: growth/[a-z0-9]([a-z0-9-]*[a-z0-9])?
                       principals:
                       - any: true
             mark_route:

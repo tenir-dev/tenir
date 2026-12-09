@@ -327,8 +327,8 @@ fn the_door_s_files_hold_a_route_for_each_agent() {
     assert_eq!(
         candidates,
         [
-            "/claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/.*",
-            "/growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/.*"
+            "/claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/.*",
+            "/growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/.*"
         ]
     );
     // Who may reach the door: Agent Substrate's namespace, the teams' runs and
