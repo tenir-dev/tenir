@@ -22,9 +22,26 @@
 //!
 //! The driver keeps nothing of its own: it asks Substrate for what exists, so
 //! every operation can be run again, by this replica or by the other one
-//! after a handover, and finds the work done. Every operation that changes
-//! Substrate first asks the [`Leadership`] whether this replica holds the
-//! lease. Reads do not.
+//! after a handover, and finds the work done.
+//!
+//! **The lease is checked immediately before each write** (design 19.9): the
+//! creates of an open (the template, the actor, the policy), each write of a
+//! repair and of bringing a policy to the file's rules, each delete, a
+//! suspend, a revert and a move. An open checks it after it takes the lock,
+//! and again before each write, so a lease lost while an open counts the
+//! sessions or reads a template stops it before it creates anything. Reads
+//! do not ask.
+//!
+//! What a check cannot exclude: the lease lapsing between the check and the
+//! call, or while a write is in flight. [`Leadership`] stops acting `margin`
+//! before the lease could run out, and the other replica takes it only after
+//! a whole `duration` without a renewal, so a write that passed its check is
+//! sent before the other replica may act. One still in flight can land
+//! after: the harm is bounded by one write for each operation in flight at
+//! the handover, and for the cap by one create for each agent, because a
+//! replica opens one session of an agent at a time under that agent's lock.
+//! The open that the other replica makes then finds `ALREADY_EXISTS`, and
+//! the next pass repairs a policy that is missing.
 //!
 //! What the door asks (design 6.4, 19.3, 19.10) comes through
 //! [`Driver::admit`], [`Driver::find_session`] and [`Driver::open_session`],
@@ -357,6 +374,7 @@ impl<L: Lease> Driver<L> {
             }
             Err(e) => return Err(e.into()),
         }
+        self.leadership.require()?;
         match self.control.create_template(&want).await {
             Ok(_) => Ok(Ok(Made::Created)),
             // Another request made it first.
@@ -582,6 +600,7 @@ impl<L: Lease> Driver<L> {
             }
         }
         let template = self.ready(agent, &admitted.version).await?;
+        self.leadership.require()?;
         match self
             .control
             .create_actor(&self.atespace, &admitted.actor, &template.name)
@@ -643,11 +662,14 @@ impl<L: Lease> Driver<L> {
             .await
         {
             Ok(_) => return Ok(EgressOutcome::Created),
-            Err(ControlError::AlreadyExists(_)) => {
-                self.control
-                    .replace_egress_policy(&self.atespace, name, rules)
-                    .await
-            }
+            Err(ControlError::AlreadyExists(_)) => match self.leadership.require() {
+                Ok(()) => {
+                    self.control
+                        .replace_egress_policy(&self.atespace, name, rules)
+                        .await
+                }
+                Err(e) => return Err(e),
+            },
             Err(e) => Err(e),
         };
         match made {
@@ -903,6 +925,7 @@ impl<L: Lease> Driver<L> {
                 });
             }
         }
+        self.leadership.require()?;
         match self.control.revert_actor(&self.atespace, actor).await {
             Ok(done) => Ok(Reverted::Done(done)),
             // The state moved between the read and the revert.

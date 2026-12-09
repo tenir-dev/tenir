@@ -590,6 +590,27 @@ async fn concurrent_opens_do_not_go_over_the_cap() {
     assert_eq!(r.fake.actors(TEAM).len(), 3);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_lost_while_an_open_counts_creates_nothing() {
+    let r = rig().await;
+    let agent = notes();
+    // The count is slow; the lease goes while it runs.
+    r.fake.delay("ListActors", Duration::from_millis(200));
+    let asking = session(&nightly(), "a");
+    let (opened, ()) = tokio::join!(open(&r, &agent, &asking), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        r.driver.leadership().give_back().await.unwrap();
+    });
+    let error = opened.unwrap_err();
+    assert!(
+        matches!(&error, OpenError::Later(Error::NotLeader { .. })),
+        "{error:?}"
+    );
+    assert_eq!(r.fake.count("ListActors"), 1, "{:?}", r.fake.calls());
+    assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
+    assert!(r.fake.actors(TEAM).is_empty());
+}
+
 // ---- S1: no actor left behind ----
 
 #[tokio::test]
