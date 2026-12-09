@@ -396,7 +396,9 @@ fn the_door_s_arguments_parse_whole_with_the_command_s_own_parser() {
 /// During a Tenir self-update the relay's container gets the new image with
 /// the arguments the previous release rendered. Each command line a release
 /// wrote is kept here, and parses into the same settings: add a line for a
-/// release that writes a new one, and never change or remove one.
+/// release that writes a new one, and never change or remove one. The
+/// renderer's own arguments must be one of them, so a change of `KEY_RELAY`
+/// that adds no line here fails this test.
 #[test]
 fn every_released_command_line_still_parses() {
     let released: &[&[&str]] = &[
@@ -421,6 +423,11 @@ fn every_released_command_line_still_parses() {
             "https://kubernetes.default.svc.cluster.local",
         ],
     ];
+    let rendered = tenir_packs::render::door::key_relay_args(ISSUER);
+    assert!(
+        released.iter().any(|args| *args == rendered.as_slice()),
+        "the renderer writes {rendered:?}, which is no released command line here: add it, and keep the others"
+    );
     for args in released {
         let parsed = parse(args.iter().copied()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         let settings = parsed.settings().unwrap();
@@ -484,6 +491,86 @@ fn what_would_leave_the_pod_or_go_without_tls_is_refused_at_start() {
         starting(&["--every", "1m", "--keep", "1h"]).unwrap().keep,
         Duration::from_secs(3600)
     );
+}
+
+/// What would serve nothing, serve for part of each fetch's span, panic on
+/// the clock or send the pod's token to two servers is refused at start,
+/// each with its reason. The renderer's own arguments still parse whole.
+#[test]
+fn keep_every_and_the_two_urls_are_held_at_start() {
+    let refused = |extra: &[&str], want: &str| {
+        let error = starting(extra).unwrap_err().to_string();
+        assert!(error.contains(want), "{extra:?}: {error}");
+    };
+    // --keep of zero: nothing would ever be served.
+    refused(&["--keep", "0s"], "--keep: more than nothing");
+    // --keep shorter than --every: served for 10 minutes of each hour.
+    refused(
+        &["--every", "1h", "--keep", "600s"],
+        "--keep 600s is shorter than --every 3600s",
+    );
+    refused(&["--keep", "59s"], "shorter than --every 60s");
+    // So large that the clock's arithmetic would overflow, and past the
+    // bounds besides.
+    let huge = format!("{}s", u64::MAX);
+    refused(
+        &["--every", &huge],
+        "--every 18446744073709551615s: at most 3600s",
+    );
+    refused(
+        &["--keep", &huge],
+        "--keep 18446744073709551615s: at most 86400s",
+    );
+    refused(&["--every", "61m"], "at most 3600s");
+    refused(&["--keep", "25h"], "at most 86400s");
+    assert!(
+        parse([
+            "key-relay",
+            "--issuer",
+            ISSUER,
+            "--every",
+            &format!("{}h", u64::MAX)
+        ])
+        .is_err(),
+        "too long to parse"
+    );
+    // The bounds themselves are taken, and --keep equal to --every.
+    let longest = starting(&["--every", "1h", "--keep", "24h"]).unwrap();
+    assert_eq!((longest.every, longest.keep), (MAX_EVERY, MAX_KEEP));
+    starting(&["--every", "60s", "--keep", "60s"]).unwrap();
+
+    // The two URLs: one server, by scheme, host and port.
+    let jwks = "https://kubernetes.default.svc/openid/v1/jwks";
+    let discovery = "https://kubernetes.default.svc/.well-known/openid-configuration";
+    for (jwks, discovery) in [
+        ("https://keys.elsewhere.example/openid/v1/jwks", discovery),
+        (
+            jwks,
+            "https://kubernetes.default.svc.cluster.local/.well-known/openid-configuration",
+        ),
+        (
+            "https://kubernetes.default.svc:6443/openid/v1/jwks",
+            discovery,
+        ),
+        (jwks, "https://10.96.0.1/.well-known/openid-configuration"),
+    ] {
+        refused(
+            &["--jwks-url", jwks, "--discovery-url", discovery],
+            "name two servers",
+        );
+    }
+    // The default port written out is the same server.
+    starting(&[
+        "--jwks-url",
+        "https://kubernetes.default.svc:443/openid/v1/jwks",
+        "--discovery-url",
+        discovery,
+    ])
+    .unwrap();
+
+    // The renderer's arguments pass every check.
+    let rendered = parse(tenir_packs::render::door::key_relay_args(ISSUER)).unwrap();
+    rendered.settings().unwrap();
 }
 
 /// A good fetch: the discovery document's issuer is the door's, the key set
@@ -720,6 +807,21 @@ async fn an_answer_it_will_not_serve_is_not_served() {
             Reply::json("{\"keys\":[\"one\"]}"),
             "not a JSON object",
         ),
+        (
+            JWKS_PATH,
+            Reply::json("{\"keys\":[{}]}"),
+            "a key with no `kty`",
+        ),
+        (
+            JWKS_PATH,
+            Reply::json("{\"keys\":[{\"kty\":\"\"}]}"),
+            "a key with no `kty`",
+        ),
+        (
+            JWKS_PATH,
+            Reply::json("{\"keys\":[{\"kty\":\"RSA\"},{\"kid\":\"x\"}]}"),
+            "a key with no `kty`",
+        ),
         (JWKS_PATH, Reply::status(500, KEYS), "answered 500"),
         (JWKS_PATH, Reply::status(401, TOKEN), "answered 401"),
         (DISCOVERY_PATH, Reply::json("{}"), "names no issuer"),
@@ -749,14 +851,15 @@ async fn an_answer_it_will_not_serve_is_not_served() {
     assert!(matches!(relay.answer(t0 + KEEP), Answer::Unavailable(_)));
 
     // The endless answer was not read to its end: the stand-in could not
-    // write it all.
+    // write it all. (The large one, whose length was said, may not have been
+    // written whole either, when its client went first.)
     for _ in 0..200 {
         if f.api.unfinished() > 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(f.api.unfinished(), 1);
+    assert!(f.api.unfinished() >= 1, "{}", f.api.unfinished());
 }
 
 /// No redirect is followed, from either URL: the token goes to
@@ -961,6 +1064,7 @@ async fn a_stuck_client_stalls_nothing_and_the_relay_stops_when_told() {
         connections: 2,
         head_bytes: 1024,
         time: Duration::from_millis(500),
+        accept_failing: Duration::from_secs(30),
     };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -1037,4 +1141,100 @@ async fn a_stuck_client_stalls_nothing_and_the_relay_stops_when_told() {
         TcpStream::connect(address).await.is_err(),
         "the port is closed"
     );
+}
+
+/// A fetch that is stuck in its file reads holds a thread, and serving goes
+/// on beside it: serving is a task of its own. The CA here is a named pipe
+/// that nobody writes until the end, so the first fetch waits in its read.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_stuck_reading_its_files_does_not_hold_the_listener() {
+    let f = Fixture::new().await;
+    let pipe = f.dir.path().join("ca-pipe");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let settings = Settings {
+        listen: address,
+        path: "/k8s/jwks".to_owned(),
+        source: Source {
+            ca_file: pipe.clone(),
+            ..f.source.clone()
+        },
+        every: Duration::from_secs(60),
+        keep: KEEP,
+        limits: LIMITS,
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(relay(
+        settings,
+        listener,
+        async {
+            let _ = stopped.await;
+        },
+        |_| {},
+    ));
+    // The fetch is in its read of the pipe.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, _, body) =
+        tokio::time::timeout(Duration::from_secs(5), request(address, &get("/k8s/jwks")))
+            .await
+            .expect("answered while the fetch is stuck in its read");
+    assert_eq!(status, 503, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        String::from_utf8_lossy(&body).contains("no key set fetched yet"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    // Let the read end, then stop.
+    let ca = f.pki.ca.clone();
+    tokio::task::spawn_blocking(move || std::fs::write(pipe, ca))
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("stopped")
+        .unwrap()
+        .unwrap();
+}
+
+/// `accept` failing now and then is said once and waited out; failing for
+/// the limit with none accepted between ends the relay with the reason.
+#[test]
+fn an_accept_that_fails_for_good_ends_the_relay() {
+    let limit = Duration::from_secs(30);
+    let error = std::io::Error::other("too many open files");
+    let t0 = Instant::now();
+    let mut failing = Failing::new(limit);
+    assert!(failing.failed(&error, t0).unwrap(), "the first is said");
+    assert!(!failing.failed(&error, t0 + Duration::from_secs(1)).unwrap());
+    assert!(
+        !failing
+            .failed(&error, t0 + Duration::from_secs(29))
+            .unwrap()
+    );
+    // One accepted: a new run.
+    failing.accepted();
+    let t1 = t0 + Duration::from_secs(40);
+    assert!(failing.failed(&error, t1).unwrap(), "a new run is said");
+    assert!(
+        !failing
+            .failed(&error, t1 + Duration::from_secs(29))
+            .unwrap()
+    );
+    let ended = failing
+        .failed(&error, t1 + Duration::from_secs(30))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        ended,
+        "accepting a connection has failed for 30s, with none accepted: too many open files"
+    );
+    assert_eq!(LIMITS.accept_failing, limit);
 }
