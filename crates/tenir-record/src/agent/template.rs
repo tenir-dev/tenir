@@ -33,13 +33,26 @@ pub const TRUST_VOLUME: &str = "trust";
 /// The name of the template's one container.
 pub const CONTAINER: &str = "agent";
 
-/// The largest a limit may be: Substrate's API holds `cpuMillicores` and
-/// `memoryBytes` as `int64`.
-pub const LIMIT_MAX: u64 = i64::MAX as u64;
+// The bounds below are those `ateapi.proto` states for each field of the
+// template (its `+k8s:maximum`, `+k8s:minimum`, `+k8s:maxItems` and
+// `+k8s:maxLength`), so that both reads of the file refuse what Substrate
+// would refuse.
 
-/// The largest a probe's timeout may be: `timeoutSeconds` is an `int32` in
-/// Substrate's API.
-pub const PROBE_SECONDS_MAX: u32 = i32::MAX as u32;
+/// The most CPU a template may ask for: `Resources.cpu_millicores` has
+/// `+k8s:maximum=999999`, "less than 1000 cores".
+pub const CPU_MILLICORES_MAX: u64 = 999_999;
+
+/// The most memory a template may ask for: `Resources.memory_bytes` has no
+/// maximum in the proto, and is an `int64`.
+pub const MEMORY_BYTES_MAX: u64 = i64::MAX as u64;
+
+/// The shortest a probe's timeout may be: `WakeupProbe.timeout_seconds` has
+/// `+k8s:minimum=1`.
+pub const PROBE_SECONDS_MIN: u32 = 1;
+
+/// The longest a probe's timeout may be: `WakeupProbe.timeout_seconds` has
+/// `+k8s:maximum=3600`.
+pub const PROBE_SECONDS_MAX: u32 = 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -195,28 +208,110 @@ impl ActorTemplate {
         format!("{agent}-{}", &hex[..TEMPLATE_HASH_DIGITS])
     }
 
-    /// The values that Substrate's API cannot hold: a limit above `int64` or a
-    /// probe timeout above `int32`. `at` is the field path of the template.
+    /// The values that Substrate's API refuses, by the bounds that
+    /// `ateapi.proto` states for each field. `at` is the field path of the
+    /// template.
     pub fn bound_errors(&self, at: &str) -> Vec<FieldError> {
         let mut errors = Errors::default();
         let limits = &self.resources.limits;
-        for (field, value) in [
-            ("cpuMillicores", limits.cpu_millicores),
-            ("memoryBytes", limits.memory_bytes),
-        ] {
-            if value > LIMIT_MAX {
-                errors.push(
-                    format!("{at}.resources.limits.{field}"),
-                    format!("at most {LIMIT_MAX}, which Substrate's API (int64) holds"),
+        if limits.cpu_millicores > CPU_MILLICORES_MAX {
+            errors.push(
+                format!("{at}.resources.limits.cpuMillicores"),
+                format!("at most {CPU_MILLICORES_MAX}, as Substrate's API accepts"),
+            );
+        }
+        if limits.memory_bytes > MEMORY_BYTES_MAX {
+            errors.push(
+                format!("{at}.resources.limits.memoryBytes"),
+                format!("at most {MEMORY_BYTES_MAX}, which Substrate's API (int64) holds"),
+            );
+        }
+        let e = &mut errors;
+        most(
+            e,
+            format!("{at}.containers"),
+            self.containers.len(),
+            10,
+            "containers",
+        );
+        most(
+            e,
+            format!("{at}.volumes"),
+            self.volumes.len(),
+            32,
+            "volumes",
+        );
+        for (i, c) in self.containers.iter().enumerate() {
+            let at = format!("{at}.containers[{i}]");
+            most(e, format!("{at}.image"), c.image.len(), 512, "characters");
+            most(e, format!("{at}.env"), c.env.len(), 32, "variables");
+            for (j, v) in c.env.iter().enumerate() {
+                most(
+                    e,
+                    format!("{at}.env[{j}].name"),
+                    v.name.len(),
+                    256,
+                    "characters",
+                );
+                let value = v.value.len();
+                most(
+                    e,
+                    format!("{at}.env[{j}].value"),
+                    value,
+                    32768,
+                    "characters",
+                );
+            }
+            let probe = &c.wakeup_probe;
+            if !(PROBE_SECONDS_MIN..=PROBE_SECONDS_MAX).contains(&probe.timeout_seconds) {
+                e.push(
+                    format!("{at}.wakeupProbe.timeoutSeconds"),
+                    format!(
+                        "from {PROBE_SECONDS_MIN} to {PROBE_SECONDS_MAX}, as Substrate's API accepts"
+                    ),
+                );
+            }
+            let path = probe.http_get.path.len();
+            most(
+                e,
+                format!("{at}.wakeupProbe.httpGet.path"),
+                path,
+                1024,
+                "characters",
+            );
+            if probe.http_get.port == 0 {
+                e.push(
+                    format!("{at}.wakeupProbe.httpGet.port"),
+                    "from 1 to 65535, as Substrate's API accepts",
+                );
+            }
+            let mounts = c.volume_mounts.len();
+            most(e, format!("{at}.volumeMounts"), mounts, 32, "mounts");
+            for (j, m) in c.volume_mounts.iter().enumerate() {
+                let path = m.mount_path.len();
+                most(
+                    e,
+                    format!("{at}.volumeMounts[{j}].mountPath"),
+                    path,
+                    4096,
+                    "characters",
                 );
             }
         }
-        for (i, c) in self.containers.iter().enumerate() {
-            if c.wakeup_probe.timeout_seconds > PROBE_SECONDS_MAX {
-                errors.push(
-                    format!("{at}.containers[{i}].wakeupProbe.timeoutSeconds"),
-                    format!("at most {PROBE_SECONDS_MAX}, which Substrate's API (int32) holds"),
-                );
+        for (i, v) in self.volumes.iter().enumerate() {
+            let Some(info) = &v.system_info else {
+                continue;
+            };
+            let at = format!("{at}.volumes[{i}].systemInfo.dataSources");
+            most(e, at.clone(), info.data_sources.len(), 8, "data sources");
+            for (j, d) in info.data_sources.iter().enumerate() {
+                let at = format!("{at}[{j}].trustBundle");
+                let b = &d.trust_bundle;
+                most(e, format!("{at}.names"), b.names.len(), 8, "names");
+                for (k, n) in b.names.iter().enumerate() {
+                    most(e, format!("{at}.names[{k}]"), n.len(), 253, "characters");
+                }
+                most(e, format!("{at}.path"), b.path.len(), 255, "characters");
             }
         }
         errors.into_vec()
@@ -239,5 +334,16 @@ impl ActorTemplate {
                     .map(|m| m.mount_path.as_str())
             })
             .collect()
+    }
+}
+
+/// A list or a text longer than `ateapi.proto` lets the field be: its
+/// `+k8s:maxItems` or `+k8s:maxLength`.
+fn most(errors: &mut Errors, field: String, count: usize, max: usize, what: &str) {
+    if count > max {
+        errors.push(
+            field,
+            format!("at most {max} {what}, as Substrate's API accepts"),
+        );
     }
 }

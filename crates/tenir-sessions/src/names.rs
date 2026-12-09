@@ -1,19 +1,17 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The names of what the driver makes in Substrate (spec section 5).
+//! The names of the actors the driver makes in Substrate (design section 5).
 //!
 //! An actor is `<agent>--<hash>`. The hash is of the caller and session, or
 //! of the tenant, so a name reveals neither. An agent's name has no `--`, so
-//! the agent of an actor is what comes before the first `--`. A template is
-//! `<agent>-<hash>`, and the hash is of its content, because a template
-//! cannot change: another content is another name.
-
-use std::collections::BTreeSet;
+//! the agent of an actor is what comes before the first `--`. A template's
+//! name is not made here: the renderer writes it into the agent's file
+//! (design section 19.2).
 
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
-use tenir_record::agent::Caller;
+use tenir_record::agent::{AGENT_NAME_MAX, Caller};
 
 use crate::Error;
 
@@ -22,12 +20,9 @@ use crate::Error;
 /// files, so this is as long as a 63 character name leaves room for.
 pub const ACTOR_HASH: usize = 12;
 
-/// Hex digits of a template's hash.
-pub const TEMPLATE_HASH: usize = 8;
-
-/// The longest agent name whose actors' names fit in a DNS label (63
-/// characters, which Substrate's names follow): `<agent>--<hash>`.
-pub const AGENT_NAME_MAX: usize = Name::MAX - 2 - ACTOR_HASH;
+// The longest agent name leaves room for `--` and the hash in a DNS label
+// (63 characters, which Substrate's names follow).
+const _: () = assert!(AGENT_NAME_MAX + 2 + ACTOR_HASH <= Name::MAX);
 
 const SESSION_NAME_MAX: usize = 64;
 
@@ -154,30 +149,6 @@ pub fn is_session_of(agent: &Name, actor: &str) -> bool {
     agent_of(actor) == Some(agent.as_str())
 }
 
-/// The name of the template whose content is `content`, the encoding of the
-/// template without its name, for the version `version` of `agent`.
-pub fn template_name(agent: &Name, version: &Name, content: &[u8]) -> String {
-    let hash = Fields::new("tenir.dev/template/v1")
-        .field(agent.as_str().as_bytes())
-        .field(version.as_str().as_bytes())
-        .field(content)
-        .hex(TEMPLATE_HASH);
-    format!("{agent}-{hash}")
-}
-
-/// The kept directories in the order that numbers their volumes: sorted, so
-/// that two versions that keep the same directories have the same volumes
-/// and the same volume mounts (C8), however their files list them.
-pub fn kept_in_order<'a>(
-    dirs: impl IntoIterator<Item = &'a tenir_record::agent::KeptDir>,
-) -> Vec<&'a str> {
-    dirs.into_iter()
-        .map(|d| d.as_str())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,13 +263,16 @@ mod tests {
     fn an_agent_whose_actors_would_not_fit_is_refused() {
         let c = caller("support/nightly-triage");
         let subject = Subject::session(&c, "x").unwrap();
+        // The record's one limit (G7), and no other.
+        assert_eq!(AGENT_NAME_MAX, 40);
         let longest = agent(&"a".repeat(AGENT_NAME_MAX));
         let name = actor_name(&longest, &subject).unwrap();
-        assert_eq!(name.len(), Name::MAX, "{name}");
+        assert_eq!(name.len(), AGENT_NAME_MAX + 2 + ACTOR_HASH, "{name}");
+        assert!(name.len() <= Name::MAX);
         let too_long = agent(&"a".repeat(AGENT_NAME_MAX + 1));
         assert!(matches!(
             actor_name(&too_long, &subject),
-            Err(Error::NameTooLong { max: 49, .. })
+            Err(Error::NameTooLong { max: 40, .. })
         ));
         // The gate keeps `--` out of an agent's name; a name that has it is
         // refused here too, because the agent of an actor is read off it.
@@ -317,28 +291,5 @@ mod tests {
         // An AX task is named for its workload and a run id with one hyphen
         // (C12), which is not a session of anything.
         assert_eq!(agent_of("nightly-20261206t030200-7f3c"), None);
-    }
-
-    #[test]
-    fn a_template_is_named_for_its_content() {
-        let (a, v) = (agent("notes"), agent("v1"));
-        let one = template_name(&a, &v, b"content");
-        assert!(one.starts_with("notes-"), "{one}");
-        assert_eq!(one.len(), "notes-".len() + TEMPLATE_HASH);
-        assert_eq!(one, template_name(&a, &v, b"content"));
-        assert_ne!(one, template_name(&a, &v, b"content2"));
-        assert_ne!(one, template_name(&a, &agent("v2"), b"content"));
-        assert_ne!(one, template_name(&agent("todos"), &v, b"content"));
-    }
-
-    #[test]
-    fn kept_directories_are_numbered_in_a_fixed_order() {
-        use tenir_record::agent::KeptDir;
-        let dirs = |texts: &[&str]| -> Vec<KeptDir> {
-            texts.iter().map(|t| KeptDir::parse(t).unwrap()).collect()
-        };
-        let (a, b) = (dirs(&["/data", "/cache"]), dirs(&["/cache", "/data"]));
-        assert_eq!(kept_in_order(&a), ["/cache", "/data"]);
-        assert_eq!(kept_in_order(&a), kept_in_order(&b));
     }
 }
