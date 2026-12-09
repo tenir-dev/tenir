@@ -7,7 +7,13 @@
 use std::collections::BTreeSet;
 
 use tenir_record::actor::WORKLOAD_NAME_MAX_FOR_RUNS;
-use tenir_record::agent::{AGENT_NAME_MAX, ANSWER_LIMIT_SECONDS, Caller, RESUME_LIMIT_SECONDS};
+use tenir_record::agent::egress::{HOSTNAMES_MAX, rule_hostnames};
+use tenir_record::agent::template::{
+    IMAGE_CHARS_MAX, KEPT_DIRS_MAX, READY_PATH_CHARS_MAX, VOLUMES_MAX, cpu_millicores, memory_bytes,
+};
+use tenir_record::agent::{
+    AGENT_NAME_MAX, ANSWER_LIMIT_SECONDS, Caller, RESUME_LIMIT_SECONDS, TEAM_NAME_MAX,
+};
 use tenir_record::charter::{Authority, Charter, Sandbox};
 use tenir_record::decision::Crew;
 use tenir_record::snapshot::{RecordError, Snapshot};
@@ -330,6 +336,9 @@ impl Judge<'_> {
             Change::WorkloadChanged { fields, .. } if fields.iter().all(|f| f == "allocation")
         );
         if let Some(why) = self.misplaced(w, dir, resize) {
+            return refused(why);
+        }
+        if let Some(why) = agent_render_limits(w, workload, charter) {
             return refused(why);
         }
         if matches!(c.change, Change::WorkloadDeclared { .. }) && charter.is_held() {
@@ -962,6 +971,73 @@ fn beyond_charter(
 fn article(kind: &str) -> String {
     let an = kind.starts_with(['a', 'e', 'i', 'o', 'u']);
     format!("{} {kind}", if an { "an" } else { "a" })
+}
+
+/// What an agent's file could not hold, which the renderer would refuse after
+/// the gate accepted it: each limit comes from the constant that the record's
+/// own checks of the template hold it to, so that the gate and the render
+/// refuse the same agents. A task is not judged here.
+fn agent_render_limits(w: &WorkloadRef, workload: &Workload, charter: &Charter) -> Option<String> {
+    if !workload.is_agent() {
+        return None;
+    }
+    if let Some(allocation) = &workload.allocation {
+        if let Err(why) = memory_bytes(&allocation.memory) {
+            return Some(format!("allocation.memory: {why}"));
+        }
+        if let Err(why) = cpu_millicores(&allocation.cpu) {
+            return Some(format!("allocation.cpu: {why}"));
+        }
+    }
+    let team = w.team.as_str();
+    if team.len() > TEAM_NAME_MAX {
+        return Some(format!(
+            "the team's name has {} characters, and its namespace tenir-runs-<team> must stay within the 63 that a Kubernetes name allows: a team's name is at most {TEAM_NAME_MAX} characters",
+            team.len()
+        ));
+    }
+    let image = workload.image.as_str();
+    if image.len() > IMAGE_CHARS_MAX {
+        return Some(format!(
+            "the image reference has {} characters, and Agent Substrate's API accepts at most {IMAGE_CHARS_MAX}",
+            image.len()
+        ));
+    }
+    if let Some(ready) = workload.serve.as_ref().and_then(|s| s.ready.as_ref())
+        && ready.as_str().len() > READY_PATH_CHARS_MAX
+    {
+        return Some(format!(
+            "serve.ready has {} characters, and the wakeup probe's path is at most {READY_PATH_CHARS_MAX} in Agent Substrate's API",
+            ready.as_str().len()
+        ));
+    }
+    let kept = workload.kept_files().len();
+    if kept > KEPT_DIRS_MAX {
+        return Some(format!(
+            "keep.files has {kept} directories, and a template has at most {VOLUMES_MAX} volumes, one of them Substrate's trust bundle: keep at most {KEPT_DIRS_MAX}"
+        ));
+    }
+    // The model's host is a rule of its own, as the renderer builds them.
+    let injected = workload
+        .reach
+        .model
+        .as_ref()
+        .and_then(|m| charter.credentials.get(m))
+        .map(|c| c.host.as_str());
+    let hosts: BTreeSet<&str> = workload
+        .reach
+        .hosts
+        .iter()
+        .map(|h| h.as_str())
+        .filter(|h| Some(*h) != injected)
+        .collect();
+    let names = rule_hostnames(hosts.iter().copied()).len();
+    if names > HOSTNAMES_MAX {
+        return Some(format!(
+            "reach.hosts makes {names} host names once each .svc host is listed with its .cluster.local name, and one rule of Agent Substrate's egress policy holds at most {HOSTNAMES_MAX}"
+        ));
+    }
+    None
 }
 
 fn same_files(a: &[tenir_record::agent::KeptDir], b: &[tenir_record::agent::KeptDir]) -> bool {

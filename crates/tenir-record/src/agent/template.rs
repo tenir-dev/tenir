@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::name::Name;
 use crate::parse::{Errors, FieldError};
+use crate::values::Quantity;
 
 /// Hex digits of a template's hash in its name.
 pub const TEMPLATE_HASH_DIGITS: usize = 8;
@@ -45,6 +46,35 @@ pub const CPU_MILLICORES_MAX: u64 = 999_999;
 /// The most memory a template may ask for: `Resources.memory_bytes` has no
 /// maximum in the proto, and is an `int64`.
 pub const MEMORY_BYTES_MAX: u64 = i64::MAX as u64;
+
+/// The most characters of a container's image reference:
+/// `Container.image` has `+k8s:maxLength=512`.
+pub const IMAGE_CHARS_MAX: usize = 512;
+
+/// The most characters of the wakeup probe's path:
+/// `HTTPGetAction.path` has `+k8s:maxLength=1024`.
+pub const READY_PATH_CHARS_MAX: usize = 1024;
+
+/// The most volumes a template may have: `+k8s:maxItems=32`.
+pub const VOLUMES_MAX: usize = 32;
+
+/// The most directories an agent may keep: every template also has the trust
+/// bundle's volume, so one of the [`VOLUMES_MAX`] is not for a directory.
+pub const KEPT_DIRS_MAX: usize = VOLUMES_MAX - 1;
+
+/// The most environment variables a container may have: `+k8s:maxItems=32`.
+pub const ENV_VARS_MAX: usize = 32;
+
+/// The environment variable that carries the port an agent serves on.
+pub const ENV_PORT: &str = "PORT";
+
+/// The environment variable that points at Substrate's trust bundle.
+pub const ENV_CERT_FILE: &str = "SSL_CERT_FILE";
+
+/// The value of a model credential's variable, in a task's render and in an
+/// agent's template alike: the workload then sends the credential's header,
+/// and the egress gateway replaces its value with the real key.
+pub const CREDENTIAL_PLACEHOLDER: &str = "placeholder";
 
 /// The shortest a probe's timeout may be: `WakeupProbe.timeout_seconds` has
 /// `+k8s:minimum=1`.
@@ -238,13 +268,25 @@ impl ActorTemplate {
             e,
             format!("{at}.volumes"),
             self.volumes.len(),
-            32,
+            VOLUMES_MAX,
             "volumes",
         );
         for (i, c) in self.containers.iter().enumerate() {
             let at = format!("{at}.containers[{i}]");
-            most(e, format!("{at}.image"), c.image.len(), 512, "characters");
-            most(e, format!("{at}.env"), c.env.len(), 32, "variables");
+            most(
+                e,
+                format!("{at}.image"),
+                c.image.len(),
+                IMAGE_CHARS_MAX,
+                "characters",
+            );
+            most(
+                e,
+                format!("{at}.env"),
+                c.env.len(),
+                ENV_VARS_MAX,
+                "variables",
+            );
             for (j, v) in c.env.iter().enumerate() {
                 most(
                     e,
@@ -276,7 +318,7 @@ impl ActorTemplate {
                 e,
                 format!("{at}.wakeupProbe.httpGet.path"),
                 path,
-                1024,
+                READY_PATH_CHARS_MAX,
                 "characters",
             );
             if probe.http_get.port == 0 {
@@ -286,7 +328,13 @@ impl ActorTemplate {
                 );
             }
             let mounts = c.volume_mounts.len();
-            most(e, format!("{at}.volumeMounts"), mounts, 32, "mounts");
+            most(
+                e,
+                format!("{at}.volumeMounts"),
+                mounts,
+                VOLUMES_MAX,
+                "mounts",
+            );
             for (j, m) in c.volume_mounts.iter().enumerate() {
                 let path = m.mount_path.len();
                 most(
@@ -334,6 +382,52 @@ impl ActorTemplate {
                     .map(|m| m.mount_path.as_str())
             })
             .collect()
+    }
+}
+
+/// The CPU limit of a template, in millicores, from the version's
+/// quantity: more than zero (Substrate reads 0 as no limit) and within the
+/// API's maximum. A quantity has whole millicores by its own parse, so this
+/// never rounds.
+pub fn cpu_millicores(cpu: &Quantity) -> Result<u64, String> {
+    match u64::try_from(cpu.millis()) {
+        Ok(0) => Err(format!(
+            "cpu {} is no CPU, and Agent Substrate reads 0 as no limit: give more than zero",
+            cpu.as_str()
+        )),
+        Ok(m) if m <= CPU_MILLICORES_MAX => Ok(m),
+        _ => Err(format!(
+            "cpu {} is more than the {CPU_MILLICORES_MAX} millicores that Substrate's API accepts",
+            cpu.as_str()
+        )),
+    }
+}
+
+/// The memory limit of a template, in bytes, from the version's quantity:
+/// a whole number of bytes, more than zero (Substrate reads 0 as no limit),
+/// and within the API's maximum. It never rounds: `500m` is 500 thousandths
+/// of a byte, which no limit can be.
+pub fn memory_bytes(memory: &Quantity) -> Result<u64, String> {
+    let text = memory.as_str();
+    let millis = memory.millis();
+    if !millis.is_multiple_of(1000) {
+        let hint = text
+            .strip_suffix('m')
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .map(|n| format!(". {text} is {n} thousandths of a byte: did you mean {n}Mi?"))
+            .unwrap_or_default();
+        return Err(format!(
+            "memory {text} is not a whole number of bytes, and an agent's memory limit is a whole number of bytes, above zero{hint}"
+        ));
+    }
+    match u64::try_from(millis / 1000) {
+        Ok(0) => Err(format!(
+            "memory {text} is no memory, and Agent Substrate reads 0 as no limit: give more than zero bytes"
+        )),
+        Ok(b) if b <= MEMORY_BYTES_MAX => Ok(b),
+        _ => Err(format!(
+            "memory {text} is more than the {MEMORY_BYTES_MAX} bytes that Substrate's API holds"
+        )),
     }
 }
 

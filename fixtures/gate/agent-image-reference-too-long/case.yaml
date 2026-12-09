@@ -1,0 +1,8 @@
+# An image reference of 513 characters is more than a template's container takes (512): the
+# gate refuses it now, not when the file is rendered.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "the image reference has 513 characters" }

@@ -42,7 +42,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::egress::EgressRule;
-use super::template::{ActorTemplate, CONTAINER, SESSION_DIR, TRUST_DIR, TRUST_VOLUME};
+use super::template::{
+    ActorTemplate, CONTAINER, CREDENTIAL_PLACEHOLDER, ENV_CERT_FILE, ENV_PORT, EnvVar, SESSION_DIR,
+    TRUST_DIR, TRUST_VOLUME, cpu_millicores, memory_bytes,
+};
 use super::{AGENT_NAME_MAX, SessionSettings, SessionVersion};
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate, yaml_value};
@@ -358,6 +361,70 @@ impl Validate for AgentFile {
     }
 }
 
+/// A template's environment, which this read can judge without the charter.
+///
+/// The rule: the variables are sorted by name, so that two renders of one
+/// content have one name, and none is listed twice. `PORT` and
+/// `SSL_CERT_FILE` are there. Beside them there may be one variable more, the
+/// one that the charter's credential names for the workload's model: this read
+/// cannot see the charter, so it takes any name of the shape of an
+/// environment variable (a letter or `_`, then letters, digits and `_`), but
+/// its value must be the placeholder that a task's render gives the same
+/// variable, and never a real value. Anything else is refused.
+fn check_env(env: &[EnvVar], at: &str, errors: &mut Errors) {
+    if !env.windows(2).all(|w| w[0].name < w[1].name) {
+        errors.push(
+            at,
+            "list the variables sorted by name, each once, so that a content has one name",
+        );
+    }
+    for need in [ENV_PORT, ENV_CERT_FILE] {
+        if !env.iter().any(|v| v.name == need) {
+            errors.push(at, format!("set {need}"));
+        }
+    }
+    let others: Vec<(usize, &EnvVar)> = env
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.name != ENV_PORT && v.name != ENV_CERT_FILE)
+        .collect();
+    if others.len() > 1 {
+        errors.push(
+            at,
+            format!(
+                "besides {ENV_PORT} and {ENV_CERT_FILE}, a template has at most one variable: the model credential's"
+            ),
+        );
+    }
+    for (i, v) in others {
+        let shape = v
+            .name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && v.name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !shape {
+            errors.push(
+                format!("{at}[{i}].name"),
+                format!(
+                    "{:?} is not the name of an environment variable: only {ENV_PORT}, {ENV_CERT_FILE} and a credential's variable are set",
+                    v.name
+                ),
+            );
+        }
+        if v.value != CREDENTIAL_PLACEHOLDER {
+            errors.push(
+                format!("{at}[{i}].value"),
+                format!(
+                    "a credential's variable holds {CREDENTIAL_PLACEHOLDER:?} and never the key"
+                ),
+            );
+        }
+    }
+}
+
 fn check_template(
     file: &AgentFile,
     i: usize,
@@ -370,8 +437,9 @@ fn check_template(
     check_names(&file.agent, i, t, errors);
     errors.extend(template.bound_errors(&at("template")));
     let limits = &template.resources.limits;
-    if u128::from(limits.cpu_millicores) != version.cpu.millis() {
-        errors.push(
+    match cpu_millicores(&version.cpu) {
+        Err(why) => errors.push(at("template.resources.limits.cpuMillicores"), why),
+        Ok(want) if limits.cpu_millicores != want => errors.push(
             at("template.resources.limits.cpuMillicores"),
             format!(
                 "is {} and version {} has cpu {}",
@@ -379,10 +447,12 @@ fn check_template(
                 version.name,
                 version.cpu.as_str()
             ),
-        );
+        ),
+        Ok(_) => {}
     }
-    if u128::from(limits.memory_bytes) != version.memory.millis() / 1000 {
-        errors.push(
+    match memory_bytes(&version.memory) {
+        Err(why) => errors.push(at("template.resources.limits.memoryBytes"), why),
+        Ok(want) if limits.memory_bytes != want => errors.push(
             at("template.resources.limits.memoryBytes"),
             format!(
                 "is {} and version {} has memory {}",
@@ -390,7 +460,8 @@ fn check_template(
                 version.name,
                 version.memory.as_str()
             ),
-        );
+        ),
+        Ok(_) => {}
     }
     if template.metadata.atespace.is_empty() {
         errors.push(at("template.metadata.atespace"), "name the atespace");
@@ -409,6 +480,7 @@ fn check_template(
             format!("the container is named {CONTAINER}"),
         );
     }
+    check_env(&container.env, &at("template.containers[0].env"), errors);
     if let Some(ready) = &version.ready
         && container.wakeup_probe.http_get.path != ready.as_str()
     {

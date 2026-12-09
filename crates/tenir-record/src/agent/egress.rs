@@ -31,6 +31,37 @@ pub enum EgressRule {
     TlsPassthrough(HostRule),
 }
 
+/// The most host names in one rule: `hostnames` has `+k8s:maxItems=256` in
+/// `ateapi.proto`, and `+k8s:listType=set`, so a name may not repeat.
+pub const HOSTNAMES_MAX: usize = 256;
+
+/// The names a sandbox looks a host up by. Its resolver tries a Service's
+/// short name with the cluster's search domains first, and the sandbox's DNS
+/// relay forwards only the names that a rule lists, so a `.svc` host is
+/// listed with its `.cluster.local` name too, as AX's own tests list their
+/// echo server.
+pub fn lookup_names(host: &str) -> Vec<String> {
+    let mut names = vec![host.to_owned()];
+    if host.ends_with(".svc") {
+        names.push(format!("{host}.cluster.local"));
+    }
+    names
+}
+
+/// The host names of one rule for `hosts`: each host with its lookup names,
+/// and no name twice, since Substrate takes the names as a set and refuses a
+/// policy that repeats one. `x.ns.svc` and `x.ns.svc.cluster.local` both
+/// name the second. Names keep the order of their first appearance.
+pub fn rule_hostnames<'a>(hosts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in hosts.into_iter().flat_map(lookup_names) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HostRule {
@@ -102,6 +133,19 @@ impl EgressRule {
         let at = |field: &str| format!("egress[{i}].{kind}.{field}");
         if r.hostnames.is_empty() || r.hostnames.iter().any(|h| h.is_empty()) {
             errors.push(at("hostnames"), "name at least one host, and no empty one");
+        }
+        if r.hostnames.len() > HOSTNAMES_MAX {
+            errors.push(
+                at("hostnames"),
+                format!("at most {HOSTNAMES_MAX} host names, as Substrate's API accepts"),
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(twice) = r.hostnames.iter().find(|h| !seen.insert(h.as_str())) {
+            errors.push(
+                at("hostnames"),
+                format!("{twice} is listed twice, and Substrate takes the names as a set"),
+            );
         }
         if let Some(p) = &r.ports
             && p.all.is_some() == !p.numbers.is_empty()

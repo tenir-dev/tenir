@@ -23,21 +23,23 @@ use serde_json::{Map, Value, json};
 use tenir_record::agent::egress::{Effects, HostRule, Ports, ReplaceHeader};
 use tenir_record::agent::file::{AGENT_LABEL, DATA_KEY};
 use tenir_record::agent::template::{
-    CONTAINER, CPU_MILLICORES_MAX, Container, DataSource, DurableDir, EnvVar, GoldenSnapshotConfig,
-    GoldenSnapshotMode, HttpGet, Limits, MEMORY_BYTES_MAX, ResourceRequirements, SnapshotConfig,
-    SnapshotFidelity, SystemInfo, TemplateMetadata, TrustBundle, Volume, VolumeMount, WakeupProbe,
+    CONTAINER, Container, DataSource, DurableDir, ENV_CERT_FILE, ENV_PORT, EnvVar,
+    GoldenSnapshotConfig, GoldenSnapshotMode, HttpGet, Limits, ResourceRequirements,
+    SnapshotConfig, SnapshotFidelity, SystemInfo, TemplateMetadata, TrustBundle, Volume,
+    VolumeMount, WakeupProbe, cpu_millicores, memory_bytes,
 };
 use tenir_record::agent::{
-    ActorTemplate, AgentFile, EgressRule, SessionSettings, SessionVersion, VersionTemplate,
+    ActorTemplate, AgentFile, EgressRule, SessionSettings, SessionVersion, TEAM_NAME_MAX,
+    VersionTemplate,
 };
-use tenir_record::charter::Charter;
+use tenir_record::charter::{Charter, Credential};
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::Workload;
 use tenir_record::{Name, Validate};
 
 pub use tenir_record::agent::template::{SESSION_DIR, TRUST_DIR, TRUST_VOLUME};
 
-use super::workload::{lookup_names, runs_namespace};
+use super::workload::{credential_env, rule_hostnames, runs_namespace};
 use super::{door, yaml};
 
 /// The port an agent serves on: the router sends every request to port 80.
@@ -70,10 +72,17 @@ pub fn durable_dirs(version: &SessionVersion) -> Vec<String> {
 
 /// The template of `version` of `agent`, in the atespace of `team`, with its
 /// name. It is the only place that builds one.
+///
+/// `model` is the credential of the model the workload reaches, if it does.
+/// When the credential names an environment variable, the template sets it to
+/// the placeholder that a task's render gives it (design section 5). The
+/// variables are in one order, sorted by name, which the record's strict read
+/// holds the file to.
 pub fn actor_template(
     team: &Name,
     agent: &Name,
     version: &SessionVersion,
+    model: Option<&Credential>,
 ) -> Result<ActorTemplate, String> {
     let ready = version.ready.as_ref().ok_or_else(|| {
         format!(
@@ -81,12 +90,26 @@ pub fn actor_template(
             version.name
         )
     })?;
-    let limit = |what: &str, value: u128, max: u64| {
-        u64::try_from(value)
-            .ok()
-            .filter(|v| *v <= max)
-            .ok_or_else(|| format!("version {}: the {what} limit is too large", version.name))
-    };
+    let cpu = cpu_millicores(&version.cpu).map_err(|e| format!("version {}: {e}", version.name))?;
+    let memory =
+        memory_bytes(&version.memory).map_err(|e| format!("version {}: {e}", version.name))?;
+    let mut env = vec![
+        EnvVar {
+            name: ENV_PORT.to_owned(),
+            value: PORT.to_string(),
+        },
+        EnvVar {
+            name: ENV_CERT_FILE.to_owned(),
+            value: format!("{TRUST_DIR}/bundle.pem"),
+        },
+    ];
+    if let Some((name, value)) = model.and_then(credential_env) {
+        env.push(EnvVar {
+            name,
+            value: value.to_owned(),
+        });
+    }
+    env.sort_by(|a, b| a.name.cmp(&b.name));
     let dirs = durable_dirs(version);
     let mut volumes = Vec::new();
     let mut mounts = Vec::new();
@@ -128,16 +151,7 @@ pub fn actor_template(
         containers: vec![Container {
             name: CONTAINER.to_owned(),
             image: version.image.as_str().to_owned(),
-            env: vec![
-                EnvVar {
-                    name: "PORT".to_owned(),
-                    value: PORT.to_string(),
-                },
-                EnvVar {
-                    name: "SSL_CERT_FILE".to_owned(),
-                    value: format!("{TRUST_DIR}/bundle.pem"),
-                },
-            ],
+            env,
             wakeup_probe: WakeupProbe {
                 http_get: HttpGet {
                     path: ready.as_str().to_owned(),
@@ -156,8 +170,8 @@ pub fn actor_template(
         },
         resources: ResourceRequirements {
             limits: Limits {
-                cpu_millicores: limit("cpu", version.cpu.millis(), CPU_MILLICORES_MAX)?,
-                memory_bytes: limit("memory", version.memory.millis() / 1000, MEMORY_BYTES_MAX)?,
+                cpu_millicores: cpu,
+                memory_bytes: memory,
             },
         },
     };
@@ -192,7 +206,7 @@ pub fn egress_rules(
         })?;
         injected = Some(credential.host.as_str());
         rules.push(EgressRule::Https(HostRule {
-            hostnames: lookup_names(credential.host.as_str()),
+            hostnames: rule_hostnames([credential.host.as_str()]),
             ports: None,
             effects: Some(Effects {
                 replace_headers: vec![ReplaceHeader {
@@ -218,7 +232,7 @@ pub fn egress_rules(
     hosts.dedup();
     if !hosts.is_empty() {
         rules.push(EgressRule::TlsPassthrough(HostRule {
-            hostnames: hosts.iter().flat_map(|h| lookup_names(h)).collect(),
+            hostnames: rule_hostnames(hosts.iter().copied()),
             ports: Some(Ports {
                 all: None,
                 numbers: vec![HOST_PORT],
@@ -255,10 +269,19 @@ pub fn agent_file(
     retire: bool,
 ) -> Result<AgentFile, Vec<String>> {
     let (team, agent) = (&workload_ref.team, &workload_ref.name);
+    team_fits(team).map_err(|e| vec![e])?;
     let settings = SessionSettings::of(workload, versions, new_sessions).map_err(|e| vec![e])?;
+    let model = match &workload.reach.model {
+        Some(model) => Some(charter.credentials.get(model).ok_or_else(|| {
+            vec![format!(
+                "reach.model names {model}, which the charter's credentials do not define"
+            )]
+        })?),
+        None => None,
+    };
     let mut templates = Vec::new();
     for version in &settings.versions {
-        let template = actor_template(team, agent, version).map_err(|e| vec![e])?;
+        let template = actor_template(team, agent, version, model).map_err(|e| vec![e])?;
         templates.push(VersionTemplate {
             version: version.name.clone(),
             name: template.metadata.name.clone(),
@@ -280,10 +303,22 @@ pub fn agent_file(
     }
 }
 
+/// A team's name that `tenir-runs-<team>` can be made of: a task's render
+/// holds to the same limit.
+fn team_fits(team: &Name) -> Result<(), String> {
+    if team.as_str().len() > TEAM_NAME_MAX {
+        return Err(format!(
+            "the team's name is longer than {TEAM_NAME_MAX} characters, so its namespace's, tenir-runs-<team>, would be longer than 63"
+        ));
+    }
+    Ok(())
+}
+
 /// The ConfigMap of design 19.1: named after the agent, in the team's runs
 /// namespace, labelled with the agent's name, holding the file as
 /// `agent.yaml`.
 pub fn config_map(team: &Name, file: &AgentFile) -> Result<Map<String, Value>, String> {
+    team_fits(team)?;
     let text = serde_saphyr::to_string(file).map_err(|e| e.to_string())?;
     let Value::Object(object) = json!({
         "apiVersion": "v1",
