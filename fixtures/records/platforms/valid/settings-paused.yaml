@@ -12,4 +12,4 @@ components:
     version: v1.0.1
     parameters: { size: 2, workerCpu: "1", workerMemory: 2Gi }
     reason: The accepted workloads' runs, and AX's canary task.
-    change: { phase: upgrade, target: v1.0.1, step: pool, entry: settings-tenir-workers-0123456789abcdef, paused: true, from: 1111111111111111111111111111111111111111 }
+    change: { phase: upgrade, target: v1.0.1, step: pool, entry: settings-tenir-workers-0123456789abcdef, paused: true, from: "1111111111111111111111111111111111111111" }
