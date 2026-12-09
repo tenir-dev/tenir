@@ -3781,6 +3781,7 @@ dependencies = [
  "jiff 1.1.1",
  "k8s-openapi",
  "kube",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",
@@ -3806,6 +3807,7 @@ dependencies = [
  "tenir-substrate",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "toml",
  "wiremock",
 ]

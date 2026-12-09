@@ -11,8 +11,13 @@
 #   external authorisation and access log service on one port, over TLS,
 #   answering each check as the request's header `x-test-answer` says;
 # - Agent Substrate's router (`router`), which echoes what reached it;
-# - Agent Substrate's issuer of actor tokens (`issuer`), and the key relay
-#   (a static file server on the pod's loopback address).
+# - Agent Substrate's issuer of actor tokens (`issuer`);
+# - the API server's discovery document and key set (`apiserver`), which the
+#   real key relay, `tenir key-relay` as the door renders it, fetches with a
+#   test token and serves to Envoy on the loopback address, as in the pod.
+#
+# The relay is the binary at $TENIR (default: target/debug/tenir), built by
+# the job before this script runs.
 #
 # Each stand-in has the name the door's files call it by (the container's
 # /etc/hosts), its own loopback address, and a certificate of a CA made here,
@@ -128,8 +133,8 @@ print(json.dumps({"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "
                             "n": b64(bytes.fromhex(modulus)), "e": "AQAB"}]}))
 PY
 }
-mkdir -p "${work}/relay/k8s"
-jwks "${work}/pod-key.pem" >"${work}/relay/k8s/jwks"
+mkdir -p "${work}/apiserver" "${work}/sa"
+jwks "${work}/pod-key.pem" >"${work}/apiserver/jwks.json"
 jwks "${work}/actor-key.pem" >"${work}/actor-jwks.json"
 # A token signed with `key`, for `audience`, from `iss`, naming `sub`.
 token() {
@@ -157,8 +162,70 @@ echo "== the stand-ins"
 (cd "${root}/.github/door/standin" && go build -o "${work}/standin" .) || { echo "the stand-ins do not build"; exit 1; }
 # The router and the issuer listen on 443, as their Services do.
 sudo sysctl -q net.ipv4.ip_unprivileged_port_start=0
-python3 -m http.server 9002 --bind 127.0.0.1 --directory "${work}/relay" >"${out}/relay.log" 2>&1 &
-pids+=($!)
+
+# The API server's stand-in, at the name the relay's rendered arguments call
+# it by, with a certificate of the cluster's own CA (another CA than the
+# servicedns one); and the pod's projected token and CA, as the relay reads
+# them.
+echo "127.0.0.6 kubernetes.default.svc" | sudo tee -a /etc/hosts >/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "${pki}/cluster-ca.key"
+openssl req -x509 -new -sha256 -key "${pki}/cluster-ca.key" -days 1 -out "${work}/sa/ca.crt" -subj /CN=cluster-ca \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "${pki}/apiserver.key"
+openssl req -new -sha256 -key "${pki}/apiserver.key" -out "${pki}/apiserver.csr" -subj /CN=kube-apiserver 2>/dev/null
+printf 'subjectAltName=DNS:kubernetes.default.svc\nextendedKeyUsage=serverAuth\n' >"${pki}/apiserver.ext"
+openssl x509 -req -sha256 -in "${pki}/apiserver.csr" -CA "${work}/sa/ca.crt" -CAkey "${pki}/cluster-ca.key" \
+  -CAcreateserial -days 1 -extfile "${pki}/apiserver.ext" -out "${pki}/apiserver.pem" 2>/dev/null
+discovery() {
+  jq -cn --arg issuer "$1" '{issuer: $issuer, jwks_uri: "https://kubernetes.default.svc/openid/v1/jwks"}' \
+    >"${work}/apiserver/discovery.json"
+}
+discovery "${issuer}"
+sa_token="door-projected-token-one"
+printf '%s' "${sa_token}" >"${work}/sa/token"
+mkdir -p "${out}/apiserver"
+touch "${out}/apiserver/apiserver.jsonl"
+apiserver() {
+  "${work}/standin" apiserver --listen 127.0.0.6:443 --cert "${pki}/apiserver.pem" --key "${pki}/apiserver.key" \
+    --jwks "${work}/apiserver/jwks.json" --discovery "${work}/apiserver/discovery.json" --out "${out}/apiserver" \
+    >>"${out}/apiserver/standin.log" 2>&1 &
+  apiserver_pid=$!
+  pids+=("${apiserver_pid}")
+}
+apiserver
+
+# The key relay, with the arguments the door's Deployment gives it in the
+# snapshot, but for --every, 2s rather than 60s so that the job sees its
+# fetches, and the token's and CA's files, which the pod mounts where the
+# defaults point.
+tenir="${TENIR:-${root}/target/debug/tenir}"
+[[ -x "${tenir}" ]] || { echo "no tenir binary at ${tenir}"; exit 1; }
+awk '$0 == "=== platform/lab/system/door/door.yaml" { on = 1; next } /^=== / { on = 0 } on' \
+  "${snapshot}" >"${work}/door.yaml"
+mapfile -t rendered < <(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] |
+  select(.name == "key-relay") | .args[]' "${work}/door.yaml")
+echo "the relay's rendered arguments: ${rendered[*]}"
+[[ "${rendered[0]:-}" == key-relay ]] || { echo "no key relay in the snapshot's door"; exit 1; }
+relay_args=()
+for ((i = 0; i < ${#rendered[@]}; i++)); do
+  relay_args+=("${rendered[i]}")
+  if [[ "${rendered[i]}" == --every ]]; then
+    relay_args+=(2s)
+    i=$((i + 1))
+  fi
+done
+[[ " ${relay_args[*]} " == *" --issuer ${issuer} "* ]] ||
+  { echo "the relay's --issuer is not the issuer the door's token filter checks, ${issuer}"; exit 1; }
+relay_args+=(--token-file "${work}/sa/token" --ca-file "${work}/sa/ca.crt")
+echo "== tenir key-relay"
+"${tenir}" "${relay_args[@]}" >"${out}/relay.log" 2>&1 &
+relay_pid=$!
+pids+=("${relay_pid}")
+for _ in $(seq 1 30); do
+  [[ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9002/k8s/jwks)" == 200 ]] && break
+  sleep 1
+done
+cat "${out}/relay.log"
 for team in claims growth; do
   address=127.0.0.2
   [[ "${team}" == growth ]] && address=127.0.0.3
@@ -300,7 +367,9 @@ expect 403 "a token for another audience" -H "Authorization: Bearer ${other_audi
 expect 200 "an actor's token, Agent Substrate's issuer" -H "Authorization: Bearer ${actor}" \
   "${door}/growth/release-helper/whoami"
 expect 404 "a path with no route" "${auth[@]}" "${door}/nowhere/"
-grep -q 'GET /k8s/jwks' "${out}/relay.log" || fail "Envoy never asked the relay for the API server's keys"
+from_relay=$(admin /stats | awk -F': ' '$1 == "cluster.key_relay.upstream_rq_200" { print $2 }')
+echo "Envoy's answers of 200 from the key relay: ${from_relay:-none}"
+[[ "${from_relay:-0}" -ge 1 ]] || fail "Envoy never got the API server's keys from the key relay"
 
 echo "== the team check: the driver's answer is held to the route's team"
 expect 200 "growth's route, growth's driver names one of growth's actors" "${auth[@]}" -H "x-test-answer: own" \
@@ -668,6 +737,93 @@ for name in pod second actor other_audience other_key; do
   done
 done
 echo "searched ${out} for the five tokens and their signatures"
+
+echo "== the key relay"
+# What the stand-in API server got: the relay's requests, with the pod's
+# token, to the two URLs and nothing else.
+fetched_with() { jq -r --arg t "Bearer $1" 'select(.authorization == $t) | .path' "${out}/apiserver/apiserver.jsonl" | sort -u | tr '\n' ' '; }
+echo "the API server got, with the pod's token: $(fetched_with "${sa_token}")"
+[[ "$(fetched_with "${sa_token}")" == "/.well-known/openid-configuration /openid/v1/jwks " ]] ||
+  fail "the relay did not fetch the discovery document and the key set with the pod's token"
+jq -e -s 'all(.[]; .method == "GET" and (.path == "/.well-known/openid-configuration" or .path == "/openid/v1/jwks"))' \
+  "${out}/apiserver/apiserver.jsonl" >/dev/null || fail "the relay sent the API server something else"
+expect 200 "the relay, GET /k8s/jwks" http://127.0.0.1:9002/k8s/jwks
+cmp -s "${work}/body" "${work}/apiserver/jwks.json" || fail "the relay did not serve the bytes the API server sent"
+expect 404 "the relay, GET /k8s/jwks with a query" "http://127.0.0.1:9002/k8s/jwks?x=1"
+expect 404 "the relay, another path" http://127.0.0.1:9002/openid/v1/jwks
+expect 404 "the relay, a POST" -X POST http://127.0.0.1:9002/k8s/jwks
+refused=$("${tenir}" key-relay --issuer "${issuer}" --listen 0.0.0.0:9003 2>&1)
+code=$?
+echo "the relay on 0.0.0.0: exit ${code}, ${refused}"
+[[ "${code}" -ne 0 && "${refused}" == *"not a loopback address"* ]] || fail "the relay started on 0.0.0.0"
+# The kubelet rotates the token: the next fetch sends the new one.
+sa_token_two="door-projected-token-two"
+printf '%s' "${sa_token_two}" >"${work}/sa/token"
+for _ in $(seq 1 15); do
+  [[ -n "$(fetched_with "${sa_token_two}")" ]] && break
+  sleep 1
+done
+echo "the API server got, with the rotated token: $(fetched_with "${sa_token_two}")"
+[[ -n "$(fetched_with "${sa_token_two}")" ]] || fail "the relay did not read the rotated token"
+# Waits until the relay's log says `$1`, for 20 seconds at most.
+relay_says() {
+  for _ in $(seq 1 20); do
+    grep -qF -- "$1" "${out}/relay.log" && return 0
+    sleep 1
+  done
+  return 1
+}
+
+echo "-- the stand-in API server goes away"
+kill "${apiserver_pid}"
+wait "${apiserver_pid}" 2>/dev/null
+relay_says "serving the last good key set" || fail "the relay did not say it serves the last good set"
+grep -F "serving the last good key set" "${out}/relay.log"
+expect 200 "the API server's keys through the relay, the API server gone" http://127.0.0.1:8090/keys/pod
+cmp -s "${work}/body" "${work}/apiserver/jwks.json" || fail "the relay did not serve the last good set"
+expect 200 "a pod's token, the API server gone" "${auth[@]}" -H "x-test-answer: own" \
+  "${door}/growth/release-helper/whoami"
+
+echo "-- the discovery document names another issuer"
+discovery https://issuer.elsewhere.example
+apiserver
+relay_says "names the issuer https://issuer.elsewhere.example" || fail "the relay did not see the other issuer"
+grep -F "names the issuer https://issuer.elsewhere.example" "${out}/relay.log"
+expect 503 "/keys/pod, the discovery document names another issuer" http://127.0.0.1:8090/keys/pod
+expect 503 "the relay, the discovery document names another issuer" http://127.0.0.1:9002/k8s/jwks
+
+echo "-- the issuer returns"
+serving_lines=$(grep -cF "serving the API server's key set" "${out}/relay.log")
+discovery "${issuer}"
+for _ in $(seq 1 20); do
+  [[ "$(grep -cF "serving the API server's key set" "${out}/relay.log")" -gt "${serving_lines}" ]] && break
+  sleep 1
+done
+expect 200 "/keys/pod, the issuer back" http://127.0.0.1:8090/keys/pod
+
+echo "-- what the relay said"
+cat "${out}/relay.log"
+fetches=$(jq -s 'map(select(.path == "/openid/v1/jwks")) | length' "${out}/apiserver/apiserver.jsonl")
+echo "the relay fetched the key set ${fetches} times and said $(wc -l <"${out}/relay.log" | tr -d ' ') line(s)"
+[[ "$(wc -l <"${out}/relay.log")" -lt "${fetches}" ]] || fail "the relay logs a line a fetch, not a line a change"
+for value in "${sa_token}" "${sa_token_two}"; do
+  if grep -qF -- "${value}" "${out}/relay.log"; then fail "the relay logged the pod's token"; fi
+done
+
+echo "-- SIGTERM"
+kill -TERM "${relay_pid}"
+for _ in $(seq 1 10); do
+  kill -0 "${relay_pid}" 2>/dev/null || break
+  sleep 1
+done
+if kill -0 "${relay_pid}" 2>/dev/null; then
+  fail "the relay did not stop on SIGTERM"
+else
+  wait "${relay_pid}"
+  code=$?
+  echo "the relay stopped on SIGTERM, exit ${code}: $(tail -n 1 "${out}/relay.log")"
+  [[ "${code}" -eq 0 ]] || fail "the relay exited ${code} on SIGTERM"
+fi
 
 echo "== what came in"
 for file in "${out}"/driver-*/access.jsonl "${out}"/driver-*/checks.jsonl "${out}/router/router.jsonl"; do
