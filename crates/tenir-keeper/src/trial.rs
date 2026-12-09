@@ -219,6 +219,15 @@ fn short_hash(text: &str) -> String {
         .collect()
 }
 
+/// The trial's unstructured output is for the card, not for parsing. Redact
+/// the complete text before selecting lines (a credential can span lines).
+pub(crate) fn no_result_note(log: &str) -> String {
+    let text = tenir_secrets::filter(log).text;
+    let tail: Vec<_> = text.lines().rev().take(10).collect();
+    let excerpt = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+    format!("The trial wrote no result:\n\n```text\n{excerpt}\n```")
+}
+
 impl ClusterTrials {
     async fn jobs(&self, declaration: &Declaration) -> Result<Vec<Job>, String> {
         let params = ListParams::default().labels(&format!(
@@ -434,12 +443,7 @@ impl ClusterTrials {
             .and_then(|value| serde_json::from_value::<RunResult>(value).ok());
         if result.is_none() {
             let log = self.log(trial).await;
-            let tail: Vec<&str> = log.lines().rev().take(10).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            notes.push(format!(
-                "The trial wrote no result:\n\n```text\n{}\n```",
-                tail.join("\n")
-            ));
+            notes.push(no_result_note(&log));
         }
         Progress::Done(Box::new(Found {
             inspection: Some(wrapped.inspection),

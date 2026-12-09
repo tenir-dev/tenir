@@ -122,7 +122,8 @@ pub fn result(log: &str) -> Result<Wrapped, String> {
     log.find('{')
         .and_then(|start| serde_json::from_str(log[start..].trim_end()).ok())
         .ok_or_else(|| {
-            let tail: Vec<&str> = log.lines().rev().take(5).collect();
+            let text = tenir_secrets::filter(log).text;
+            let tail: Vec<&str> = text.lines().rev().take(5).collect();
             tail.into_iter().rev().collect::<Vec<_>>().join("\n")
         })
 }

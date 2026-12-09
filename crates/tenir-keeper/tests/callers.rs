@@ -99,7 +99,7 @@ impl Runs for Two {
             "outcome": "exited", "exitCode": 1, "exitCodeFrom": "the task's own log",
             "readyAfterSeconds": 1.2, "ranForSeconds": 41.7, "cpuSeconds": 3.1,
             "peakMemoryBytes": 314572800u64, "usageComplete": true, "refusedHosts": [],
-            "scenario": null,
+            "scenario": null, "detail": format!("driver failed: {}", planted()),
             "logTail": format!("writing the release notes\n{}the next line stays\n", planted()),
         }))
         .unwrap();
@@ -154,7 +154,7 @@ async fn keeper() -> (Router, Arc<Two>) {
                 address: ConsoleAddress::parse("https://tenir.example.com").unwrap(),
                 act_for_people: false,
             }),
-            workloads: Vec::new(),
+            workloads: vec![serde_json::from_value(json!({"workload":"growth/release-notes","state":"unmet","because":format!("previous failure: {}", planted())})).unwrap()],
             components: Vec::new(),
             moves: Vec::new(),
             decisions: Vec::new(),
@@ -243,9 +243,54 @@ async fn a_matter_passes_the_secret_filter() {
 }
 
 #[tokio::test]
+async fn public_responses_filter_nested_results_even_when_the_source_is_unfiltered() {
+    let (app, _) = keeper().await;
+    for route in ["runs", "workloads"] {
+        let (status, body) = call(
+            &app,
+            "GET",
+            &format!("/{route}/growth/release-notes"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let runs = if route == "workloads" {
+            assert!(
+                body["workload"]["because"]
+                    .as_str()
+                    .unwrap()
+                    .contains("[REDACTED_SECRET:")
+            );
+            &body["runs"]
+        } else {
+            &body
+        };
+        let result = &runs[1]["result"];
+        assert_eq!(result["exitCode"], 1);
+        let tail = result["logTail"].as_str().unwrap();
+        assert!(
+            tail.starts_with("writing the release notes\n")
+                && tail.ends_with("the next line stays\n")
+        );
+        assert!(
+            result["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("driver failed:")
+        );
+        for secret in secrets() {
+            for field in ["logTail", "detail"] {
+                assert!(!result[field].as_str().unwrap().contains(&secret));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_run_s_log_comes_through_the_filter_and_only_to_the_console() {
     let (app, runs) = keeper().await;
-    for token in [None, Some(SLACK), Some(AGENT)] {
+    for token in [None, Some(SLACK), Some(AGENT), Some("wrong")] {
         let (status, _) = call(
             &app,
             "GET",
@@ -329,7 +374,7 @@ async fn the_record_holds_what_the_pages_show_and_no_generated_tree() {
         );
     }
     assert!(!files.contains_key("README.md"));
-    for token in [None, Some(SLACK), Some(AGENT)] {
+    for token in [None, Some(SLACK), Some(AGENT), Some("wrong")] {
         let (status, _) = call(&app, "GET", "/record", token, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
     }

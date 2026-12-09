@@ -234,3 +234,51 @@ fn where_each_recorded_failure_started() {
         );
     }
 }
+
+#[test]
+fn a_repair_records_useful_redacted_evidence_before_cutting_the_line() {
+    let key = concat!("ghp_", "aB3dE5fG7hJ9kL2mN4pQ6rS8tU1vW3xY5zA7");
+    let line = format!(
+        "error: 503 at https://load.test: {} token={key} failed",
+        "x".repeat(128)
+    );
+    let placed = placed("notes", "");
+    let check = run(&placed, "exited", Some(1), &[], &line);
+    let when = at("2026-11-18T14:24:27Z");
+    let diagnosis = diagnose(&Clues {
+        run: &check,
+        placed: &placed,
+        model_host: None,
+        failed_at: when,
+        last_good_at: None,
+        changelog: &[],
+        platform: &[],
+        others: &[],
+    });
+    assert_eq!(
+        diagnosis.origin,
+        Origin::Outside {
+            host: "load.test".into()
+        }
+    );
+    let charter = tenir_record::parse::from_yaml(include_str!(
+        "../../../fixtures/records/charters/valid/lab.yaml"
+    ))
+    .unwrap();
+    let entry = tenir_keeper::repair::entry(
+        &tenir_keeper::repair::Repair::RunAgain { attempt: 1 },
+        &check,
+        &diagnosis,
+        &charter,
+        when,
+    );
+    let text = serde_saphyr::to_string(&entry).unwrap();
+    assert!(
+        text.contains("error: 503") && text.contains("REDACTED_SECRET"),
+        "{text}"
+    );
+    assert!(
+        !text.contains(&key[..12]),
+        "even the prefix must be absent: {text}"
+    );
+}

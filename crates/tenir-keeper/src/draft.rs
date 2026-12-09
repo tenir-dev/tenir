@@ -495,16 +495,15 @@ pub fn card(card: &Card<'_>) -> String {
             }
             measured.push(format!("{:.1} CPU seconds", r.cpu_seconds));
             measured.push(format!("peak {} MiB", r.peak_memory_bytes.div_ceil(MIB)));
-            match (r.exit_code, &r.detail) {
-                (Some(code), _) => measured.push(format!("exit code {code}")),
-                (None, Some(detail)) => measured.push(format!("no exit code: {detail}")),
-                (None, None) => measured.push(format!("no exit code: {:?}", r.outcome)),
+            match r.exit_code {
+                Some(code) => measured.push(format!("exit code {code}")),
+                None => measured.push(format!("no exit code: {:?}", r.outcome)),
             }
             let _ = writeln!(out, "Measured:        {}", measured.join(", "));
             let refused = if r.refused_hosts.is_empty() {
                 "none that the egress gateway logged".to_owned()
             } else {
-                r.refused_hosts.join(", ")
+                tenir_secrets::filter(&r.refused_hosts.join(", ")).text
             };
             let _ = writeln!(out, "Refused hosts:   {refused}");
         }
@@ -536,7 +535,7 @@ pub fn card(card: &Card<'_>) -> String {
         );
     }
     for note in &card.found.notes {
-        let _ = writeln!(out, "\n{note}");
+        let _ = writeln!(out, "\n{}", tenir_secrets::filter(note).text);
     }
     if let Some(words) = card.words {
         out.push_str(words);
@@ -726,23 +725,32 @@ mod tests {
             "Kx9mP2nQ8rT4vW7yZ3cF6hJ1lN5sA9bD2eG5kM8pR1tX4zB7"
         );
         result.log_tail = format!("started\nANTHROPIC_API_KEY={key}\ndone");
-        let found = Found {
-            result: Some(result),
-            ..Found::default()
-        };
-        let workload = WorkloadRef::parse("growth/notes").unwrap();
-        let text = card(&Card {
-            workload: &workload,
-            completed: &completed,
-            found: &found,
-            charter: &charter,
-            scenarios: &[],
-            needs_ops: &[],
-            words: None,
-            drafted: &tenir_githost::drafted::Draft::default(),
-        });
-        assert!(!text.contains(key), "{text}");
-        assert!(text.contains("started"), "{text}");
+        let fallback = crate::trial::no_result_note(&result.log_tail);
+        for found in [
+            Found {
+                result: Some(result),
+                ..Found::default()
+            },
+            Found {
+                notes: vec![fallback],
+                ..Found::default()
+            },
+        ] {
+            let workload = WorkloadRef::parse("growth/notes").unwrap();
+            let text = card(&Card {
+                workload: &workload,
+                completed: &completed,
+                found: &found,
+                charter: &charter,
+                scenarios: &[],
+                needs_ops: &[],
+                words: None,
+                drafted: &tenir_githost::drafted::Draft::default(),
+            });
+            assert!(!text.contains(key), "{text}");
+            assert!(text.contains("started"), "{text}");
+            assert!(text.contains("done") && text.contains("[REDACTED_SECRET:"));
+        }
     }
 
     /// The trial's log and the engine's words go into the card before

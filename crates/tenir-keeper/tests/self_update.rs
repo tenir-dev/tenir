@@ -119,12 +119,15 @@ fn newer() -> Index {
     index
 }
 
+// The installed release predates keeper ingress. Its image step must not
+// need to know about a file introduced by the incoming release.
+fn older() -> Index {
+    let pack = include_str!("../../../packs/tenir/pack.yaml").replace("keeper-ingress.yaml, ", "");
+    Index::builtin_with([("tenir/pack.yaml".to_owned(), pack)]).unwrap()
+}
+
 fn packs_for(release: &str) -> Index {
-    if release == next() {
-        newer()
-    } else {
-        Index::builtin().unwrap()
-    }
+    if release == next() { newer() } else { older() }
 }
 
 /// The gate as `tenir verify` runs it, with the packs of the newer of the
@@ -189,15 +192,10 @@ fn built() -> Files {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/built");
     let mut files = BTreeMap::new();
     walk(&root, &root, &mut files);
+    files.remove("platform/lab/system/tenir/keeper-ingress.yaml");
     let (record, errors) = Snapshot::from_files(files.clone());
     assert!(errors.is_empty(), "{errors:#?}");
-    let tree = render(
-        &record,
-        &Name::new("lab").unwrap(),
-        &Index::builtin().unwrap(),
-        &ArgoCd,
-    )
-    .unwrap();
+    let tree = render(&record, &Name::new("lab").unwrap(), &older(), &ArgoCd).unwrap();
     for (path, bytes) in tree.files {
         files.insert(path.to_string(), bytes);
     }
@@ -280,7 +278,7 @@ async fn tenir_moves_itself_and_the_new_release_continues_from_the_changelog_ent
     let dir = TempDir::new().unwrap();
     let lab = Name::new("lab").unwrap();
     let host = LocalHost::create(dir.path(), &built(), "tenir[bot]", identity(), gate()).unwrap();
-    let old = keeper(host, Index::builtin().unwrap(), OLD_IMAGE, false);
+    let old = keeper(host, older(), OLD_IMAGE, false);
     let (opened, waits) = drive(&old).await;
     let ours = format!("v{}", env!("CARGO_PKG_VERSION"));
     assert!(
@@ -297,6 +295,8 @@ async fn tenir_moves_itself_and_the_new_release_continues_from_the_changelog_ent
         "the old keeper leaves the rest to the new one: {waits:?}"
     );
     let moving = head(&old).await;
+    let policy = "platform/lab/system/tenir/keeper-ingress.yaml";
+    assert!(!moving.files.contains_key(policy));
     let tenir = moving.platforms[&lab].component("tenir").unwrap();
     assert_eq!(tenir.version, ours, "the image step is the old release's");
     assert_eq!(
@@ -335,6 +335,7 @@ async fn tenir_moves_itself_and_the_new_release_continues_from_the_changelog_ent
         "{opened:#?}"
     );
     let moved = head(&new).await;
+    assert!(String::from_utf8_lossy(&moved.files[policy]).contains("kind: NetworkPolicy"));
     let platform = &moved.platforms[&lab];
     let tenir = platform.component("tenir").unwrap();
     assert_eq!(tenir.version, format!("v{}", next()));
@@ -356,7 +357,7 @@ async fn a_new_release_that_does_not_start_is_reverted_by_the_old_one_with_one_d
     let dir = TempDir::new().unwrap();
     let lab = Name::new("lab").unwrap();
     let host = LocalHost::create(dir.path(), &built(), "tenir[bot]", identity(), gate()).unwrap();
-    let old = keeper(host, Index::builtin().unwrap(), OLD_IMAGE, true);
+    let old = keeper(host, older(), OLD_IMAGE, true);
     let (opened, _) = drive(&old).await;
     assert!(
         opened
@@ -388,7 +389,7 @@ async fn a_move_whose_new_keeper_never_becomes_ready_is_undone_by_the_old_one() 
     let dir = TempDir::new().unwrap();
     let lab = Name::new("lab").unwrap();
     let host = LocalHost::create(dir.path(), &built(), "tenir[bot]", identity(), gate()).unwrap();
-    let mut old = keeper(host, Index::builtin().unwrap(), OLD_IMAGE, false);
+    let mut old = keeper(host, older(), OLD_IMAGE, false);
     // Healthy until the move opens.
     let mut opened = Vec::new();
     for _ in 0..40 {

@@ -1304,6 +1304,68 @@ fn the_keeper_mounts_agent_substrate_s_certificate_once_agent_substrate_is_insta
     );
 }
 
+#[test]
+fn keeper_ingress_allows_only_the_expected_peer_port_pairs() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let tenir = packs.get("tenir").expect("the tenir pack");
+    let charter = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/charters/valid/lab.yaml"),
+    )
+    .unwrap();
+    let platform = format!(
+        "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.4.0\ncomponents:\n  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ namespace: custom-tenir, recordRepository: https://github.com/acme/record.git }}\n    reason: Tenir keeps this cluster.\n",
+        tenir.pin.version()
+    );
+    let tree = |extra: &str| {
+        let (record, errors) = Snapshot::from_files(
+            [
+                (
+                    "charter/lab.yaml".to_owned(),
+                    format!("{charter}{extra}").into_bytes(),
+                ),
+                (
+                    "platform/lab/platform.yaml".to_owned(),
+                    platform.clone().into_bytes(),
+                ),
+            ]
+            .into(),
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+        render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap()
+    };
+    let slack = "slack:\n  channels: [C0123456789]\n";
+    let console = "console:\n  address: https://tenir.example.com\n";
+    let named =
+        |name| serde_json::json!({"podSelector":{"matchLabels":{"app.kubernetes.io/name":name}}});
+    let engine = serde_json::json!({"podSelector":{"matchExpressions":[{"key":"tenir.dev/engine-job","operator":"Exists"}]}});
+    for (extra, http) in [
+        ("".to_owned(), vec![]),
+        (slack.into(), vec![named("tenir-slack")]),
+        (console.into(), vec![named("tenir-console")]),
+        (
+            format!("{slack}{console}"),
+            vec![named("tenir-slack"), named("tenir-console")],
+        ),
+    ] {
+        let mut rules = Vec::new();
+        if !http.is_empty() {
+            rules.push(serde_json::json!({"from":http,"ports":[{"protocol":"TCP","port":8080}]}));
+        }
+        rules.push(serde_json::json!({"from":[named("tenir-agent"),engine],"ports":[{"protocol":"TCP","port":8081}]}));
+        let tree = tree(&extra);
+        let docs = objects(&tree, "platform/lab/system/tenir/keeper-ingress.yaml");
+        assert_eq!(docs.len(), 1);
+        let policy = &docs[0];
+        assert_eq!(policy["kind"], "NetworkPolicy");
+        assert_eq!(policy["metadata"]["namespace"], "custom-tenir");
+        assert_eq!(
+            policy["spec"],
+            serde_json::json!({"podSelector":named("tenir-keeper")["podSelector"],"policyTypes":["Ingress"],"ingress":rules})
+        );
+    }
+}
+
 /// The tokens by which the Slack process, the console, the agent and the
 /// keeper know each other follow the charter: the Job `tenir-chat-tokens`
 /// makes the agent's always, Slack's with the slack entry and the console's
