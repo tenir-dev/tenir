@@ -828,6 +828,7 @@ fn pki(names: &[&str]) -> (String, String, String) {
 /// server name it is told, and trusts nothing else.
 #[tokio::test]
 async fn the_api_is_verified_against_the_trust_bundle_with_the_service_name() {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (ca, certificate, key) = pki(&["api.ate-system.svc"]);
     let (other_ca, ..) = pki(&["api.ate-system.svc"]);
