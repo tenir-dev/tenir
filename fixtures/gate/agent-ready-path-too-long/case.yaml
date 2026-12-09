@@ -1,0 +1,8 @@
+# A ready path of 1,025 characters is allowed in the record (2,048) but not in the template's
+# wakeup probe (1,024): the gate refuses it now, not when the file is rendered.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "serve.ready has 1025 characters" }

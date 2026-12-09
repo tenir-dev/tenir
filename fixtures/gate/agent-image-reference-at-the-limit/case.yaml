@@ -1,0 +1,7 @@
+# An image reference of 512 characters is the longest that a template takes, and passes.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: workload growth/digest-bot declared, outcome: allowed, why: "team growth: alice is the author" }

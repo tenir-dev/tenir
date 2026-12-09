@@ -1,0 +1,9 @@
+# 128 in-cluster hosts are 256 host names once each is listed with its .cluster.local name,
+# the most that one rule takes. They are not among the charter's hosts, so the change goes to
+# ops.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: needs, from: [ops], why: "beyond growth's reach" }
