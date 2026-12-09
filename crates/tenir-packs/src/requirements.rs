@@ -209,9 +209,12 @@ pub fn evaluate(
 /// the worker pool's workers request. `pool` is the pool that the charter's
 /// allocations make room for ([`crate::sizing::charter_pool`]). Without a
 /// charter, the pool is counted at its least, one worker for AX's canary,
-/// and the reason says that the allocations add more.
+/// and the reason says that the allocations add more. The packs named in
+/// `there` are on the cluster already: their pods' requests are among those
+/// the nodes hold, so their rooms are left out, and the reason says so.
 pub fn platform_room<'a>(
     packs: impl IntoIterator<Item = &'a Pack>,
+    there: &[&str],
     pool: Option<&PoolSize>,
     observed: &Observations,
 ) -> Finding {
@@ -219,11 +222,16 @@ pub fn platform_room<'a>(
     let mut memory_bytes = 0;
     let mut parts = Vec::new();
     let mut sources: Vec<&str> = Vec::new();
+    let mut left_out = Vec::new();
     for pack in packs {
         for requirement in &pack.requires {
             let Check::Room { cpu: c, memory: m } = &requirement.check else {
                 continue;
             };
+            if there.contains(&pack.name.as_str()) {
+                left_out.push(pack.name.to_string());
+                continue;
+            }
             let (c, m) = (c.millis(), m.millis() / 1000);
             cpu_millis += c;
             memory_bytes += m;
@@ -257,11 +265,16 @@ pub fn platform_room<'a>(
     if !sources.contains(&PLATFORM_SOURCE) {
         sources.push(PLATFORM_SOURCE);
     }
+    let besides = match left_out.as_slice() {
+        [] => String::new(),
+        [one] => format!(" besides {one}, which is there already"),
+        several => format!(" besides {}, which are there already", listed(several)),
+    };
     let needs = format!(
-        "the platform needs {} and {}: {}",
+        "the platform needs {} and {}{besides}: {}",
         cpu(cpu_millis),
         memory(memory_bytes),
-        listed(&parts)
+        listed_parts(&parts)
     );
     let (status, mut reason) = room(cpu_millis, memory_bytes, &needs, observed);
     if pool.is_none() {
@@ -279,8 +292,18 @@ pub fn platform_room<'a>(
     }
 }
 
+/// Parts that each hold an "and" of their own: `a`, `a, and b`, or `a, b,
+/// and c`.
+pub(crate) fn listed_parts(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
+}
+
 /// `a`, `a and b`, or `a, b, and c`.
-pub(crate) fn listed(parts: &[String]) -> String {
+fn listed(parts: &[String]) -> String {
     match parts {
         [] => String::new(),
         [one] => one.clone(),
@@ -485,6 +508,7 @@ fn default_storage_class(claim: Option<&Claim>, observed: &Observations) -> (Sta
     if let Some(Claim {
         size,
         storage_class: Some(name),
+        ..
     }) = claim
     {
         let Some(class) = classes.iter().find(|c| &c.name == name) else {
@@ -500,7 +524,13 @@ fn default_storage_class(claim: Option<&Claim>, observed: &Observations) -> (Sta
             format!(
                 "A volume of {size} will be claimed from {name} (provisioner {}): {}",
                 class.provisioner,
-                quota(size, "name a StorageClass of a cheaper kind")
+                quota(
+                    size,
+                    &[
+                        SMALLER,
+                        "name a StorageClass of a cheaper kind with --database-storage-class",
+                    ]
+                )
             ),
         );
     }
@@ -516,7 +546,12 @@ fn default_storage_class(claim: Option<&Claim>, observed: &Observations) -> (Sta
         .map(|c| c.name.as_str())
         .collect::<Vec<_>>()
         .join(" and ");
-    let Some(Claim { size, .. }) = claim else {
+    let Some(Claim {
+        size,
+        from_parameters,
+        ..
+    }) = claim
+    else {
         return (Status::Met, format!("{names} is the default StorageClass"));
     };
     // Only a default class is read: whether the cloud's disk quota allows the
@@ -526,21 +561,38 @@ fn default_storage_class(claim: Option<&Claim>, observed: &Observations) -> (Sta
         .map(|c| format!("{} (provisioner {})", c.name, c.provisioner))
         .collect::<Vec<_>>()
         .join(" and ");
+    let cheaper_default = "make a StorageClass of a cheaper kind the default";
+    // A fixed size, such as AX's, has no smaller volume to claim.
+    let ways: &[&str] = if *from_parameters {
+        &[
+            SMALLER,
+            "claim it from a StorageClass of a cheaper kind with --database-storage-class",
+            cheaper_default,
+        ]
+    } else {
+        &[cheaper_default]
+    };
     (
         Status::Met,
         format!(
             "{names} is the default StorageClass. A volume of {size} will be claimed from {from}: {}",
-            quota(size, "make a StorageClass of a cheaper kind the default")
+            quota(size, ways)
         ),
     )
 }
 
-/// What a cloud's disk quota must allow, and what to do when it does not.
-fn quota(size: &str, cheaper: &str) -> String {
+/// The way to claim a smaller volume. Only Agent Substrate's database volume
+/// is claimed through parameters, and the charter's `databaseVolume`, which
+/// these flags write, sets them.
+const SMALLER: &str = "claim a smaller volume with --database-volume-size";
+
+/// What a cloud's disk quota must allow, and the `ways` to do without a
+/// higher quota when it does not.
+fn quota(size: &str, ways: &[&str]) -> String {
     format!(
         "on a cloud, its disk quota must allow {size}, or the volume is never made and the \
-         install fails. If it does not, claim a smaller volume, {cheaper}, or ask for a \
-         higher quota"
+         install fails. If it does not, {}, or ask for a higher quota",
+        ways.join(", ")
     )
 }
 
@@ -601,10 +653,14 @@ fn cpu(millis: u128) -> String {
 fn memory(bytes: u128) -> String {
     const MIB: u128 = 1 << 20;
     const GIB: u128 = 1 << 30;
-    if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
-    } else {
+    let gib = bytes as f64 / GIB as f64;
+    if bytes < GIB {
         format!("{} MiB", bytes / MIB)
+    } else if bytes.is_multiple_of(GIB / 4) && !bytes.is_multiple_of(GIB / 2) {
+        // A quarter shows as it is: 2304Mi is 2.25 GiB, not 2.2.
+        format!("{gib:.2} GiB")
+    } else {
+        format!("{gib:.1} GiB")
     }
 }
 
@@ -720,10 +776,21 @@ mod tests {
         judge(&check, None, observed)
     }
 
+    /// A volume that the pack's parameters set, as Agent Substrate's.
     fn claim(size: &str, storage_class: Option<&str>) -> Claim {
         Claim {
             size: size.to_owned(),
             storage_class: storage_class.map(str::to_owned),
+            from_parameters: true,
+        }
+    }
+
+    /// A volume of a fixed size, as AX's.
+    fn fixed(size: &str) -> Claim {
+        Claim {
+            size: size.to_owned(),
+            storage_class: None,
+            from_parameters: false,
         }
     }
 
@@ -973,13 +1040,28 @@ mod tests {
             "premium-rwo is the default StorageClass",
             "A volume of 500Gi will be claimed from premium-rwo (provisioner pd.csi.storage.gke.io)",
             "disk quota must allow 500Gi",
-            "claim a smaller volume",
-            "a StorageClass of a cheaper kind the default",
+            "claim a smaller volume with --database-volume-size",
+            "claim it from a StorageClass of a cheaper kind with --database-storage-class",
+            "make a StorageClass of a cheaper kind the default",
             "a higher quota",
         ] {
             assert!(why.contains(words), "{words:?} is not in {why:?}");
         }
         assert!(!why.contains("budget-ssd"), "{why}");
+        // A fixed size has no smaller volume to claim, and no flag sets it.
+        let (status, why_fixed) =
+            judge(&Check::DefaultStorageClass, Some(&fixed("10Gi")), &observed);
+        assert_eq!(status, Status::Met);
+        assert!(
+            why_fixed.ends_with(
+                "disk quota must allow 10Gi, or the volume is never made and the install fails. \
+                 If it does not, make a StorageClass of a cheaper kind the default, or ask for a \
+                 higher quota"
+            ),
+            "{why_fixed}"
+        );
+        assert!(!why_fixed.contains("smaller"), "{why_fixed}");
+        assert!(!why_fixed.contains("--database"), "{why_fixed}");
         // Without a size, the words are the short ones.
         let (_, short) = judge(&Check::DefaultStorageClass, None, &observed);
         assert_eq!(short, "premium-rwo is the default StorageClass");
@@ -1020,7 +1102,8 @@ mod tests {
         for words in [
             "A volume of 100Gi will be claimed from budget-ssd (provisioner pd.csi.storage.gke.io)",
             "disk quota must allow 100Gi",
-            "name a StorageClass of a cheaper kind",
+            "claim a smaller volume with --database-volume-size",
+            "name a StorageClass of a cheaper kind with --database-storage-class",
         ] {
             assert!(why.contains(words), "{words:?} is not in {why:?}");
         }
@@ -1189,7 +1272,7 @@ mod tests {
     }
 
     /// The worker pool of `tenir onboard`'s charter: three workers of 750m
-    /// and 768Mi.
+    /// and 1Gi.
     fn onboard_pool() -> PoolSize {
         let share = |cpu: &str, memory: &str| tenir_record::charter::Allocation {
             cpu: quantity(cpu),
@@ -1201,13 +1284,13 @@ mod tests {
     }
 
     /// The platform's room adds up every pack's and the worker pool's: 4950m
-    /// and about 5 GiB with `tenir onboard`'s charter. A cluster with 4 CPUs
+    /// and about 5.7 GiB with `tenir onboard`'s charter. A cluster with 4 CPUs
     /// free had room for Agent Substrate alone, and not for the platform.
     #[test]
     fn the_platform_s_room_on_an_ample_and_a_short_cluster() {
         let packs = release();
         let pool = onboard_pool();
-        let ample = platform_room(&packs, Some(&pool), &free(12_000, 16 << 10));
+        let ample = platform_room(&packs, &[], Some(&pool), &free(12_000, 16 << 10));
         assert_eq!(
             (
                 ample.pack.as_str(),
@@ -1220,15 +1303,15 @@ mod tests {
             (ample.status, ample.reason.as_str()),
             (
                 Status::Met,
-                "12 CPU and 16.0 GiB are free, the platform needs 4950m CPU and 5.0 GiB: \
+                "12 CPU and 16.0 GiB are free, the platform needs 4950m CPU and 5.7 GiB: \
                  2310m CPU and 1.8 GiB for agent-substrate, 200m CPU and 384 MiB for ax, \
-                 190m CPU and 576 MiB for tenir, and 2250m CPU and 2.2 GiB for the worker pool, \
-                 3 workers of 750m CPU and 768 MiB, as the charter's allocations size it"
+                 190m CPU and 576 MiB for tenir, and 2250m CPU and 3.0 GiB for the worker pool, \
+                 3 workers of 750m CPU and 1.0 GiB, as the charter's allocations size it"
             )
         );
 
         let short = free(4_000, 16 << 10);
-        let judged = platform_room(&packs, Some(&pool), &short);
+        let judged = platform_room(&packs, &[], Some(&pool), &short);
         assert_eq!(judged.status, Status::NotMet, "{}", judged.reason);
         assert!(
             judged
@@ -1247,10 +1330,10 @@ mod tests {
             "Agent Substrate alone fits"
         );
 
-        let memory_short = platform_room(&packs, Some(&pool), &free(12_000, 4 << 10));
+        let memory_short = platform_room(&packs, &[], Some(&pool), &free(12_000, 4 << 10));
         assert_eq!(memory_short.status, Status::NotMet, "too little memory");
 
-        let unread = platform_room(&packs, Some(&pool), &Observations::default());
+        let unread = platform_room(&packs, &[], Some(&pool), &Observations::default());
         assert_eq!(unread.status, Status::Unknown);
         assert!(
             unread.reason.contains("the platform needs 4950m CPU"),
@@ -1263,7 +1346,7 @@ mod tests {
     /// reason says that the allocations add more.
     #[test]
     fn without_a_charter_the_pool_is_counted_at_its_least() {
-        let judged = platform_room(&release(), None, &free(4_000, 16 << 10));
+        let judged = platform_room(&release(), &[], None, &free(4_000, 16 << 10));
         assert_eq!(judged.status, Status::Met, "{}", judged.reason);
         for words in [
             "the platform needs 3200m CPU and 3.2 GiB",
@@ -1277,9 +1360,53 @@ mod tests {
             );
         }
         assert_eq!(
-            platform_room(&release(), None, &free(3_000, 16 << 10)).status,
+            platform_room(&release(), &[], None, &free(3_000, 16 << 10)).status,
             Status::NotMet
         );
+    }
+
+    /// The packs already on the cluster are left out: their pods' requests
+    /// are among those the nodes hold already, and counting them again
+    /// would refuse a cluster where the rest fits.
+    #[test]
+    fn the_packs_already_there_are_left_out() {
+        let packs = release();
+        let pool = onboard_pool();
+        let observed = free(2_500, 4 << 10);
+        let judged = platform_room(&packs, &["agent-substrate", "ax"], Some(&pool), &observed);
+        assert_eq!(
+            (judged.status, judged.reason.as_str()),
+            (
+                Status::Met,
+                "2500m CPU and 4.0 GiB are free, the platform needs 2440m CPU and 3.6 GiB \
+                 besides agent-substrate and ax, which are there already: \
+                 190m CPU and 576 MiB for tenir, and 2250m CPU and 3.0 GiB for the worker pool, \
+                 3 workers of 750m CPU and 1.0 GiB, as the charter's allocations size it"
+            )
+        );
+        assert_eq!(
+            platform_room(&packs, &[], Some(&pool), &observed).status,
+            Status::NotMet,
+            "counted twice"
+        );
+        let one = platform_room(&packs, &["ax"], Some(&pool), &observed);
+        assert!(
+            one.reason
+                .contains("besides ax, which is there already: 2310m CPU"),
+            "{}",
+            one.reason
+        );
+    }
+
+    /// A quarter of a GiB shows as it is; anything else to a tenth.
+    #[test]
+    fn memory_shows_a_quarter_as_it_is() {
+        assert_eq!(memory(2304 << 20), "2.25 GiB");
+        assert_eq!(memory(3328 << 20), "3.25 GiB");
+        assert_eq!(memory(1536 << 20), "1.5 GiB");
+        assert_eq!(memory(3 << 30), "3.0 GiB");
+        assert_eq!(memory(5856 << 20), "5.7 GiB");
+        assert_eq!(memory(768 << 20), "768 MiB");
     }
 
     /// Each source is named once.
@@ -1290,7 +1417,7 @@ mod tests {
             "other",
             &format!("requires:\n{}", room_of("1", "1Gi", "Other, README.md")),
         ));
-        let judged = platform_room(&packs, None, &free(12_000, 16 << 10));
+        let judged = platform_room(&packs, &[], None, &free(12_000, 16 << 10));
         assert_eq!(judged.source, format!("{ROOMS}. Other, README.md"));
         assert!(
             judged.reason.contains("1 CPU and 1.0 GiB for other"),
