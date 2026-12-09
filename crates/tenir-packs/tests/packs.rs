@@ -305,8 +305,8 @@ fn the_door_s_files_hold_a_route_for_each_agent() {
     let all = routes["resources"][0]["virtual_hosts"][0]["routes"]
         .as_array()
         .unwrap();
-    assert!(all[..4].iter().all(|r| r["match"]["headers"].is_array()));
-    let list: Vec<Value> = all[4..].to_vec();
+    assert!(all[..5].iter().all(|r| r["match"]["headers"].is_array()));
+    let list: Vec<Value> = all[5..].to_vec();
     let version = data["routes-version"].as_str().unwrap().trim();
     assert_eq!(all[0]["match"]["path"], format!("/routes/{version}"));
     // Each agent's serving route, and its candidate and reserved routes
@@ -556,6 +556,7 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
             "service": door::STATUS_SERVICE,
             "port": door::STATUS_PORT,
             "path": door::STATUS_ROUTES,
+            "loaded": door::STATUS_LOADED,
             "configMap": "door-config",
             "key": door::ROUTES_VERSION_KEY,
         } })

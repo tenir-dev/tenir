@@ -73,13 +73,16 @@ checks:
       ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: door }
   # Every pod's Envoy holds the files of the applied ConfigMap that a request
   # depends on: its listeners, clusters and routes. The version in the
-  # ConfigMap covers the three, and each file carries a mark of it, so a
-  # pod's status listener, which admits the keeper's namespace alone,
-  # answers 200 on /routes/<version> only when its Envoy loaded all three
-  # (crates/tenir-packs/src/render/door.rs, STATUS_PORT). The keeper asks
-  # each pod behind the Service door-status at its own address, from the
-  # Service's endpoints, which its cluster-wide read already covers: one pod
-  # that kept an older file, or has none after a restart on a file Envoy
+  # ConfigMap covers the three. A pod's status listener, which admits the
+  # keeper's namespace alone, answers 200 on /routes/<version> only when its
+  # Envoy holds the routes, the status listener and one cluster of that
+  # version, and answers on /loaded the version of the last listeners file
+  # and the last clusters file its Envoy applied whole, with no listener or
+  # cluster refused (crates/tenir-packs/src/render/door.rs, STATUS_PORT).
+  # The keeper asks each pod behind the Service door-status at its own
+  # address, from the Service's endpoints, which its cluster-wide read
+  # already covers: one pod that kept an older file, refused one listener or
+  # cluster of the new one, or has none after a restart on a file Envoy
   # refused, fails the check.
   - id: routes
     check:
@@ -88,6 +91,7 @@ checks:
         service: door-status
         port: 8090
         path: /routes/
+        loaded: /loaded
         configMap: door-config
         key: routes-version
   # Each issuer's signing keys can be fetched now: the API server's through

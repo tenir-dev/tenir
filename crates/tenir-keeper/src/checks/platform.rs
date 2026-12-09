@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tenir_packs::model::{PlatformCheck, PlatformCheckKind, Step, WorkloadKind};
+use tenir_packs::render::door;
 use tenir_packs::{Index, Pack, render};
 use tenir_record::changelog::{CheckRecord, CheckResult};
 use tenir_record::layout::RecordPath;
@@ -134,7 +135,8 @@ pub trait Probe {
         port: u16,
         path: &str,
     ) -> impl Future<Output = Result<Result<u16, String>, String>> + Send;
-    /// Every pod behind a Service's port, from its endpoints, but the ones
+    /// Every pod behind a Service's port, from the endpoint slices that the
+    /// cluster's own endpoint slice controller made for it, but the ones
     /// that are terminating; none when the Service is not there.
     fn endpoints(
         &self,
@@ -145,14 +147,14 @@ pub trait Probe {
         let _ = (namespace, service, port);
         async { Err("this probe reads no endpoints".to_owned()) }
     }
-    /// The HTTP status of a GET to one pod, with `host` as the request's
-    /// host, or why no answer came.
+    /// The HTTP status and the body of a GET to one pod, with `host` as the
+    /// request's host, or why no answer came.
     fn http_at(
         &self,
         host: &str,
         pod: &PodAddress,
         path: &str,
-    ) -> impl Future<Output = Result<Result<u16, String>, String>> + Send {
+    ) -> impl Future<Output = Result<Result<(u16, String), String>, String>> + Send {
         let _ = (host, pod, path);
         async { Err("this probe reaches no pod".to_owned()) }
     }
@@ -422,6 +424,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 service,
                 port,
                 path,
+                loaded,
                 config_map,
                 key,
             } => (
@@ -433,6 +436,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                             service,
                             *port,
                             path,
+                            loaded,
                             config_map,
                             key,
                             version.trim(),
@@ -532,9 +536,12 @@ impl<P: Probe + Sync> PlatformChecks<P> {
     }
 
     /// Whether every pod behind a Service's port holds `version`: each
-    /// answers 200 on `<path><version>`. A look through the Service reaches
+    /// answers 200 on `<path><version>`, and its answer on `loaded` names
+    /// `version` for both of Envoy's readouts of the files it applied whole,
+    /// its listeners and its clusters. A look through the Service reaches
     /// one pod, so each pod is asked at its own address; one pod that does
-    /// not answer 200 fails the check.
+    /// not hold the version fails the check, and the evidence says which pod
+    /// and which file of it is behind.
     #[allow(clippy::too_many_arguments)]
     async fn held(
         &self,
@@ -543,6 +550,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         service: &str,
         port: u16,
         path: &str,
+        loaded: &str,
         config_map: &str,
         key: &str,
         version: &str,
@@ -564,12 +572,57 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         let host = format!("{service}.{namespace}.svc");
         let (mut holding, mut not, mut unknown) = (Vec::new(), Vec::new(), None);
         for pod in &pods {
-            let at_pod = format!("{} ({}:{}{at})", pod.pod, pod.address, pod.port);
+            let at_pod = |path: &str| format!("{} ({}:{}{path})", pod.pod, pod.address, pod.port);
             match self.probe.http_at(&host, pod, &at).await {
-                Ok(Ok(200)) => holding.push(pod.pod.clone()),
-                Ok(Ok(code)) => not.push(format!("{at_pod} answered {code}")),
-                Ok(Err(why)) => not.push(format!("{at_pod} did not answer: {why}")),
-                Err(e) => unknown = Some(e),
+                Ok(Ok((200, _))) => {}
+                Ok(Ok((code, _))) => {
+                    not.push(format!("{} answered {code}", at_pod(&at)));
+                    continue;
+                }
+                Ok(Err(why)) => {
+                    not.push(format!("{} did not answer: {why}", at_pod(&at)));
+                    continue;
+                }
+                Err(e) => {
+                    unknown = Some(e);
+                    continue;
+                }
+            }
+            let body = match self.probe.http_at(&host, pod, loaded).await {
+                Ok(Ok((200, body))) => body,
+                Ok(Ok((code, _))) => {
+                    not.push(format!("{} answered {code}", at_pod(loaded)));
+                    continue;
+                }
+                Ok(Err(why)) => {
+                    not.push(format!("{} did not answer: {why}", at_pod(loaded)));
+                    continue;
+                }
+                Err(e) => {
+                    unknown = Some(e);
+                    continue;
+                }
+            };
+            let files: Vec<String> = [
+                (door::LISTENERS_READOUT, "listeners"),
+                (door::CLUSTERS_READOUT, "clusters"),
+            ]
+            .into_iter()
+            .filter_map(|(readout, file)| match readout_value(&body, readout) {
+                Some(applied) if applied == version => None,
+                Some("") => Some(format!(
+                    "its Envoy applied no {file} file whole ({readout} is empty)"
+                )),
+                Some(applied) => Some(format!(
+                    "the last {file} file its Envoy applied whole is {applied}, not {version} ({readout})"
+                )),
+                None => Some(format!("its answer names no {readout}")),
+            })
+            .collect();
+            if files.is_empty() {
+                holding.push(pod.pod.clone());
+            } else {
+                not.push(format!("{}: {}", at_pod(loaded), files.join("; ")));
             }
         }
         if !not.is_empty() {
@@ -595,7 +648,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 name,
                 Passed,
                 format!(
-                    "each of the {} pods behind {behind} answered 200 on {at}: {} hold {config_map}'s {key}",
+                    "each of the {} pods behind {behind} answered 200 on {at}, and its Envoy applied the listeners and clusters of {version} whole ({loaded}): {} hold {config_map}'s {key}",
                     pods.len(),
                     holding.join(", ")
                 ),
@@ -791,6 +844,15 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             record(name, CheckResult::Failed, evidence)
         }
     }
+}
+
+/// The value of one of Envoy's readouts in an answer of its statistics in
+/// text, a line `<readout>: "<value>"`; nothing when no line names it.
+fn readout_value<'a>(body: &'a str, readout: &str) -> Option<&'a str> {
+    body.lines().find_map(|line| {
+        let value = line.trim().strip_prefix(readout)?.strip_prefix(": ")?;
+        Some(value.trim_matches('"'))
+    })
 }
 
 /// Whether a workload that a pack's `ready` check names is one of the two

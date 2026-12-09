@@ -297,16 +297,23 @@ pub enum PlatformCheckKind {
         path: String,
     },
     /// Every pod behind a service's port holds the version a ConfigMap
-    /// names: each answers 200 on `<path><version>`, asked at its own
-    /// address, where the version is the ConfigMap's `key` as the cluster has
-    /// it, without the whitespace around it. The door's status listener
-    /// answers so only when its Envoy holds the door's listeners, clusters
-    /// and routes of that version.
+    /// names, where the version is the ConfigMap's `key` as the cluster has
+    /// it, without the whitespace around it. Each pod is asked at its own
+    /// address, and holds the version when it answers 200 on
+    /// `<path><version>` and its answer on `loaded` names the version for
+    /// both of Envoy's readouts of the files it applied whole, its listeners
+    /// and its clusters. The door's status listener answers so only when its
+    /// Envoy holds the door's listeners, clusters and routes of that version,
+    /// a listener or a cluster that Envoy refused alone included.
     RoutesHeld {
         namespace: String,
         service: String,
         port: u16,
         path: String,
+        /// The path that answers Envoy's readouts
+        /// `listener_manager.lds.version_text` and
+        /// `cluster_manager.cds.version_text`, as `<readout>: "<version>"`.
+        loaded: String,
         #[serde(rename = "configMap")]
         config_map: String,
         key: String,

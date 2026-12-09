@@ -90,6 +90,49 @@ async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<u16, St
         .unwrap_or_else(|_| Err("no answer within 5 seconds".into()))
 }
 
+/// The label of an endpoint slice that names who made it, and the value the
+/// cluster's own endpoint slice controller writes.
+const MANAGED_BY: &str = "endpointslice.kubernetes.io/managed-by";
+const ENDPOINT_SLICE_CONTROLLER: &str = "endpointslice-controller.k8s.io";
+
+/// The largest answer [`get_body`] reads.
+const BODY_LIMIT: u64 = 64 * 1024;
+
+/// The HTTP status and the body, at most [`BODY_LIMIT`] bytes, of a GET to
+/// `address` on `port`, with `host` as the request's host, or why no answer
+/// came within 5 seconds. No proxy: the address is a pod's own.
+async fn get_body(
+    address: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<(u16, String), String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(text)?;
+    let ip: std::net::IpAddr = address
+        .parse()
+        .map_err(|e| format!("not a pod's address, {address}: {e}"))?;
+    let url = format!("http://{}{path}", std::net::SocketAddr::new(ip, port));
+    let mut answer = client
+        .get(&url)
+        .header(reqwest::header::HOST, format!("{host}:{port}"))
+        .send()
+        .await
+        .map_err(text)?;
+    let status = answer.status().as_u16();
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await.map_err(text)? {
+        body.extend_from_slice(&chunk);
+        if body.len() as u64 > BODY_LIMIT {
+            return Err(format!("an answer of more than {BODY_LIMIT} bytes"));
+        }
+    }
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
 fn images(spec: Option<&PodSpec>) -> Vec<String> {
     spec.map(|spec| {
         spec.init_containers
@@ -633,7 +676,12 @@ impl Probe for KubeProbe {
             .reader
             .list_in::<EndpointSlice>(
                 namespace,
-                &ListParams::default().labels(&format!("kubernetes.io/service-name={service}")),
+                // The slices the cluster's own controller made from the
+                // Service's selector, and no other: anyone who may write a
+                // slice in the namespace could add an address to ask.
+                &ListParams::default().labels(&format!(
+                    "kubernetes.io/service-name={service},{MANAGED_BY}={ENDPOINT_SLICE_CONTROLLER}"
+                )),
             )
             .await
             .map_err(text)?;
@@ -678,8 +726,8 @@ impl Probe for KubeProbe {
         host: &str,
         pod: &PodAddress,
         path: &str,
-    ) -> Result<Result<u16, String>, String> {
-        Ok(get(&pod.address, host, pod.port, path).await)
+    ) -> Result<Result<(u16, String), String>, String> {
+        Ok(get_body(&pod.address, host, pod.port, path).await)
     }
 
     async fn job(&self, namespace: &str, name: &str) -> Result<Option<JobState>, String> {

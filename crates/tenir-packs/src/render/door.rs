@@ -240,10 +240,9 @@ pub const READY_PATH: &str = "/ready";
 /// routes file, and nothing else:
 ///
 /// - `GET /routes/<version>` answers 200 only when this pod's Envoy holds
-///   the listeners, the clusters and the routes of `<version>`, the version
-///   of the three files a request depends on, [`Config::routes_version`].
-///   Each file carries its own mark of the version, so Envoy answers 200
-///   only when it loaded all three:
+///   the routes of `<version>`, the version of the three files a request
+///   depends on, [`Config::routes_version`], and the status listener and one
+///   cluster of the same version:
 ///   - the listeners: the status listener writes the version into its
 ///     header `tenir-door-status` on each of its requests;
 ///   - the routes: the route for `/routes/<version>` takes a request only
@@ -253,8 +252,23 @@ pub const READY_PATH: &str = "/ready";
 ///
 ///   A pod that kept an older listener file answers 404, one that kept older
 ///   routes 404, and one that kept older clusters 503 (no such cluster); a
-///   pod that restarted on a file Envoy refused has none of it. The keeper
-///   asks every pod behind [`STATUS_SERVICE`] (the check `routesHeld`).
+///   pod that restarted on a file Envoy refused has none of it.
+/// - `GET` [`STATUS_LOADED`], and that exact path alone, with no query,
+///   answers the version of the last listeners file and of the last
+///   clusters file that Envoy applied whole: Envoy's readouts
+///   `listener_manager.lds.version_text` and
+///   `cluster_manager.cds.version_text`, from its admin interface
+///   ([`ADMIN_SOCKET`]), through a route whose path is fixed, so that the
+///   status listener reads nothing else there. Each file carries its version
+///   as its `version_info`, and Envoy sets a readout only when it applied
+///   every resource of the file. It applies listeners and clusters one at a
+///   time, and keeps the rest of a file when it refuses one: a refused
+///   `door` listener, or a refused driver's cluster, leaves `/routes/` on the
+///   new version and this readout on the one before (CI's job `door`).
+///
+///   The keeper asks every pod behind [`STATUS_SERVICE`] both (the check
+///   `routesHeld`), and a pod holds the version only when it answers 200 on
+///   `/routes/<version>` and both readouts are the version.
 /// - `GET /keys/pod` and `GET /keys/actor` fetch each issuer's keys now,
 ///   through the clusters the token filter fetches them through.
 pub const STATUS_PORT: u16 = 8090;
@@ -263,6 +277,21 @@ pub const STATUS_SERVICE: &str = "door-status";
 pub const STATUS_ROUTES: &str = "/routes/";
 pub const STATUS_POD_KEYS: &str = "/keys/pod";
 pub const STATUS_ACTOR_KEYS: &str = "/keys/actor";
+/// The status listener's path for the versions of the listeners and the
+/// clusters that Envoy applied whole ([`STATUS_PORT`]).
+pub const STATUS_LOADED: &str = "/loaded";
+/// The readouts, in the answer on [`STATUS_LOADED`], of the version of the
+/// last listeners file and the last clusters file that Envoy applied whole,
+/// as `<readout>: "<version>"`, one a line.
+pub const LISTENERS_READOUT: &str = "listener_manager.lds.version_text";
+pub const CLUSTERS_READOUT: &str = "cluster_manager.cds.version_text";
+/// What the route for [`STATUS_LOADED`] asks Envoy's admin interface: its
+/// statistics whose names match `ds.version_text`, which are the two
+/// readouts alone (CI's job `door` reads the answer whole).
+const LOADED_ADMIN_PATH: &str = "/stats?filter=ds.version_text";
+/// The cluster that reaches Envoy's own admin interface, for
+/// [`STATUS_LOADED`] alone.
+const ADMIN_CLUSTER: &str = "admin";
 /// The header the status listener alone sets on its requests, before a
 /// route is chosen, to the version of its listener file: it picks the status
 /// routes. The door's own listener drops it, with every `tenir-door-`
@@ -836,6 +865,10 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
         })
         .collect();
     json!({
+        // The version of the file, which Envoy's readout
+        // `listener_manager.lds.version_text` takes once it applied every
+        // listener of it ([`STATUS_LOADED`]).
+        "version_info": version,
         "resources": [
             {
                 "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
@@ -1046,6 +1079,21 @@ fn clusters(teams: &BTreeSet<&Name>, substrate: &str, version: &str) -> Value {
                 ] }],
             },
         }),
+        // Envoy's own admin interface, on its socket, for the status
+        // listener's one route that reads the versions Envoy applied
+        // ([`STATUS_LOADED`]).
+        json!({
+            "@type": format!("{TYPE_URL}/envoy.config.cluster.v3.Cluster"),
+            "name": ADMIN_CLUSTER,
+            "type": "STATIC",
+            "connect_timeout": "2s",
+            "load_assignment": {
+                "cluster_name": ADMIN_CLUSTER,
+                "endpoints": [{ "lb_endpoints": [
+                    { "endpoint": { "address": { "pipe": { "path": ADMIN_SOCKET } } } },
+                ] }],
+            },
+        }),
         // This file's mark of its version, for the status listener.
         json!({
             "@type": format!("{TYPE_URL}/envoy.config.cluster.v3.Cluster"),
@@ -1071,7 +1119,10 @@ fn clusters(teams: &BTreeSet<&Name>, substrate: &str, version: &str) -> Value {
             true,
         ));
     }
-    json!({ "resources": resources })
+    // The version of the file, which Envoy's readout
+    // `cluster_manager.cds.version_text` takes once it applied every cluster
+    // of it ([`STATUS_LOADED`]).
+    json!({ "version_info": version, "resources": resources })
 }
 
 /// A route's own metadata: the team whose driver gets its access log, and
@@ -1214,6 +1265,21 @@ fn status_routes(version: &str, substrate: &str) -> Vec<Value> {
             "route": { "cluster": version_cluster(version), "prefix_rewrite": READY_PATH, "timeout": "5s" },
             "typed_per_filter_config": closed_route_filters(),
         }),
+        // The versions Envoy applied whole: a GET of this exact path, with
+        // no query (`:path` holds the query), to one fixed path of the admin
+        // interface. No other path of the status listener reaches it.
+        json!({
+            "match": {
+                "path": STATUS_LOADED,
+                "headers": [
+                    { "name": STATUS_HEADER, "present_match": true },
+                    { "name": ":path", "string_match": { "exact": STATUS_LOADED } },
+                    { "name": ":method", "string_match": { "exact": "GET" } },
+                ],
+            },
+            "route": { "cluster": ADMIN_CLUSTER, "prefix_rewrite": LOADED_ADMIN_PATH, "timeout": "5s" },
+            "typed_per_filter_config": closed_route_filters(),
+        }),
         json!({
             "match": { "path": STATUS_POD_KEYS, "headers": on() },
             "route": { "cluster": "key_relay", "prefix_rewrite": KEY_RELAY_PATH, "timeout": "5s" },
@@ -1248,6 +1314,7 @@ fn routes(agents: &[Agent], substrate: &str, version: &str) -> Value {
         "typed_per_filter_config": closed_route_filters(),
     }));
     json!({
+        "version_info": version,
         "resources": [{
             "@type": format!("{TYPE_URL}/envoy.config.route.v3.RouteConfiguration"),
             "name": "door_routes",
@@ -1879,8 +1946,10 @@ mod tests {
                 .iter()
                 .flat_map(|e| e["lb_endpoints"].as_array().unwrap())
                 .map(|e| {
-                    e["endpoint"]["address"]["socket_address"]["address"]
+                    let address = &e["endpoint"]["address"];
+                    address["socket_address"]["address"]
                         .as_str()
+                        .or_else(|| address["pipe"]["path"].as_str())
                         .unwrap()
                 })
                 .collect();
@@ -2096,7 +2165,7 @@ mod tests {
             ["envoy.filters.http.router"]
         );
         let routes = status_list(&config);
-        assert_eq!(routes.len(), 4);
+        assert_eq!(routes.len(), 5);
         // The routes' mark: a route for this version, which takes the
         // listeners' mark of this version alone, to the clusters' mark.
         let at = format!("/routes/{version}");
@@ -2115,10 +2184,45 @@ mod tests {
             marked["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]["socket_address"],
             serde_json::json!({ "address": "127.0.0.1", "port_value": READY_PORT })
         );
-        // Each file holds its mark of this version, and of no other.
-        for file in ["lds.yaml", "cds.yaml", "rds.yaml"] {
-            assert!(config.files[file].contains(&version), "{file}");
+        // Each file holds its mark of this version, and of no other, and
+        // carries the version as its own, which Envoy's readout of the file
+        // takes once it applied all of it.
+        for name in ["lds.yaml", "cds.yaml", "rds.yaml"] {
+            assert!(config.files[name].contains(&version), "{name}");
+            assert_eq!(file(&config, name)["version_info"], version, "{name}");
         }
+        // The versions Envoy applied whole: one exact path, a GET with no
+        // query, to one fixed path of Envoy's admin interface, on its socket.
+        let loaded = pick(&routes, STATUS_LOADED);
+        assert_eq!(
+            loaded["match"],
+            serde_json::json!({
+                "path": "/loaded",
+                "headers": [
+                    { "name": "tenir-door-status", "present_match": true },
+                    { "name": ":path", "string_match": { "exact": "/loaded" } },
+                    { "name": ":method", "string_match": { "exact": "GET" } },
+                ],
+            })
+        );
+        assert_eq!(loaded["route"]["cluster"], "admin");
+        assert_eq!(
+            loaded["route"]["prefix_rewrite"],
+            "/stats?filter=ds.version_text"
+        );
+        let admin = named(&clusters, "admin");
+        assert_eq!(
+            admin["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"],
+            serde_json::json!({ "pipe": { "path": ADMIN_SOCKET } })
+        );
+        assert_eq!(
+            all_routes(&config)
+                .iter()
+                .filter(|r| r["route"]["cluster"] == "admin")
+                .count(),
+            1,
+            "one route reaches the admin interface"
+        );
         assert_eq!(
             pick(&routes, "/routes/0000")["direct_response"]["status"],
             404
@@ -2137,10 +2241,11 @@ mod tests {
             to,
             [
                 (at.as_str(), format!("routes-{version}").as_str()),
+                (STATUS_LOADED, "admin"),
                 (STATUS_POD_KEYS, "key_relay"),
                 (STATUS_ACTOR_KEYS, "idp")
             ],
-            "the status listener reaches its own readiness and the two key fetches, and nothing else"
+            "the status listener reaches its own readiness, the versions Envoy applied and the two key fetches, and nothing else"
         );
         assert_eq!(
             pick(&routes, "/growth/release-helper/x")["direct_response"]["status"],
@@ -2150,14 +2255,19 @@ mod tests {
         // Every status route comes before every agent's, and the door's own
         // listener drops the header before a route is chosen.
         let all = all_routes(&config);
-        assert!(all[..4].iter().all(|r| r["match"].get("headers").is_some()));
-        assert!(all[4..].iter().all(|r| r["match"].get("headers").is_none()));
+        assert!(all[..5].iter().all(|r| r["match"].get("headers").is_some()));
+        assert!(all[5..].iter().all(|r| r["match"].get("headers").is_none()));
         // Another agent, another version; another issuer, too.
         let mut more = two();
         more.push(agent("growth", "third-agent", 30, &[]));
-        assert_ne!(
-            version,
-            super::config(&more, "ate-system", DEFAULT_ISSUER).routes_version
+        let other = super::config(&more, "ate-system", DEFAULT_ISSUER);
+        assert_ne!(version, other.routes_version);
+        // The door's own listener does not carry the version: an agent added
+        // to a team that has one drains no connection of the door.
+        assert_eq!(
+            named(&listeners, "door"),
+            named(&resources(&other, "lds.yaml"), "door"),
+            "an agent added changes no listener but the status listener"
         );
         assert_ne!(
             version,
@@ -2295,7 +2405,8 @@ mod tests {
             assert!(
                 path.starts_with("/etc/door")
                     || path.starts_with("/run/door/")
-                    || [READY_PATH, STATUS_POD_KEYS, STATUS_ACTOR_KEYS].contains(&path.as_str())
+                    || [READY_PATH, STATUS_POD_KEYS, STATUS_ACTOR_KEYS, STATUS_LOADED]
+                        .contains(&path.as_str())
                     || path.starts_with(STATUS_ROUTES),
                 "{path} is not under what the pod mounts"
             );
@@ -2372,7 +2483,7 @@ mod tests {
         assert_eq!(routes[0]["direct_response"]["status"], 404);
         assert_eq!(
             status_list(&config).len(),
-            4,
+            5,
             "the status listener still answers"
         );
         let clusters = resources(&config, "cds.yaml");
@@ -2386,6 +2497,7 @@ mod tests {
                 "router",
                 "idp",
                 "key_relay",
+                "admin",
                 format!("routes-{}", config.routes_version).as_str()
             ]
         );

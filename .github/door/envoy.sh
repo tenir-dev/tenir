@@ -202,6 +202,13 @@ for source in listener_manager.lds cluster_manager.cds http.door.rds.door_routes
   [[ "${success:-0}" -ge 1 ]] || fail "${source}: no update accepted"
   [[ "${rejected:-0}" -eq 0 ]] || fail "${source}: ${rejected} update(s) rejected"
 done
+# Each file's version_info, which the readouts take once Envoy applied the
+# whole file.
+for readout in listener_manager.lds.version_text cluster_manager.cds.version_text; do
+  applied=$(admin /stats | awk -F': ' -v k="${readout}" '$1 == k { gsub(/"/, "", $2); print $2 }')
+  echo "${readout}: ${applied}"
+  [[ "${applied}" == "${version}" ]] || fail "${readout} is ${applied}, not the files' version ${version}"
+done
 echo "== listeners"
 admin /listeners | tee "${out}/listeners.txt"
 for listener in door ready status; do
@@ -444,10 +451,45 @@ sleep 3
 [[ "$(logged growth)" -eq $((growth + 2)) ]] || fail "growth's driver got claims' log"
 
 echo "== the status listener, for the keeper"
+# The keeper's check `routes`, for this one pod: it passes only when the pod
+# answers 200 on /routes/<version>, and its answer on /loaded names the
+# version for both readouts, the listeners and the clusters Envoy applied
+# whole (crates/tenir-keeper/src/checks/platform.rs, `held`).
+readout() { awk -F': ' -v k="$1" '$1 == k { gsub(/"/, "", $2); print $2 }' "$2"; }
+routes_check() {
+  local want="$1" code loaded lds cds
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8090/routes/${want}")
+  loaded=$(curl -s -o "${work}/loaded" -w '%{http_code}' http://127.0.0.1:8090/loaded)
+  lds=$(readout listener_manager.lds.version_text "${work}/loaded")
+  cds=$(readout cluster_manager.cds.version_text "${work}/loaded")
+  echo "the routes check, for ${want:0:12}…: /routes answered ${code}; /loaded answered ${loaded}," \
+    "the listeners applied whole ${lds:0:12}…, the clusters ${cds:0:12}…"
+  [[ "${code}" == 200 && "${loaded}" == 200 && "${lds}" == "${want}" && "${cds}" == "${want}" ]]
+}
 expect 200 "the listeners, clusters and routes Envoy holds" "http://127.0.0.1:8090/routes/${version}"
 expect 200 "a caller's own mark, which the status listener overwrites with its own" -H "tenir-door-status: 0000" \
   "http://127.0.0.1:8090/routes/${version}"
 expect 404 "another version" "http://127.0.0.1:8090/routes/0000000000000000"
+# The versions of the listeners and clusters Envoy applied whole: the two
+# readouts, each this version, and nothing else of Envoy's statistics.
+expect 200 "the versions Envoy applied whole" http://127.0.0.1:8090/loaded
+cp "${work}/body" "${out}/loaded.txt"
+[[ "$(readout listener_manager.lds.version_text "${work}/body")" == "${version}" ]] ||
+  fail "/loaded: the listeners applied whole are not ${version}"
+[[ "$(readout cluster_manager.cds.version_text "${work}/body")" == "${version}" ]] ||
+  fail "/loaded: the clusters applied whole are not ${version}"
+[[ "$(grep -c . "${work}/body")" -eq 2 ]] || fail "/loaded answers more than the two readouts"
+routes_check "${version}" || fail "the files as rendered: the routes check fails"
+# Nothing else of Envoy's admin interface is readable on the status port:
+# one exact path, a GET with no query.
+for path in /loaded?filter=. "/loaded?" /loaded/ /Loaded //loaded /loaded%3Ffilter=. /stats "/stats?filter=." \
+  /config_dump /clusters /listeners /server_info /ready /admin/config_dump; do
+  expect 404 "the status port, ${path}" --path-as-is "http://127.0.0.1:8090${path}"
+  grep -q 'version_text\|config_dump\|"@type"' "${work}/body" && fail "${path}: the status port answered Envoy's admin"
+done
+expect 404 "the status port, a POST to /loaded" -X POST http://127.0.0.1:8090/loaded
+expect 404 "the status port, a HEAD of /loaded" -I http://127.0.0.1:8090/loaded
+expect 404 "/loaded, through the door's own listener" "${auth[@]}" "${door}/loaded"
 expect 200 "the API server's keys, through the relay" http://127.0.0.1:8090/keys/pod
 expect 200 "Agent Substrate's keys, from its issuer" http://127.0.0.1:8090/keys/actor
 before=$(routed)
@@ -495,14 +537,6 @@ release() {
   echo "-- ${next:0:12}…, ${file:-nothing} changed by ${change:-nothing}:"
   admin /stats | grep -E '^(listener_manager\.lds|cluster_manager\.cds|http\.door\.rds\.door_routes)\.update_(success|rejected|failure)' |
     tee -a "${out}/updates-stale.txt"
-}
-# The keeper's check `routes`, for this one pod: it passes only when the pod
-# answers 200 on /routes/<version>.
-routes_check() {
-  local want="$1" code
-  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8090/routes/${want}")
-  echo "the routes check, for ${want:0:12}…: /routes answered ${code}"
-  [[ "${code}" == 200 ]]
 }
 # A file Envoy cannot parse: its first resource's name is a map, which no
 # resource reads. (A field Envoy does not know would not do: it takes a
