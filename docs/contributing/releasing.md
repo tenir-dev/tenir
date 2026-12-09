@@ -39,8 +39,8 @@ Tenir's images, its own and those its packs build, are public packages on `ghcr.
 For a machine that cannot reach `ghcr.io`, the workflow `.github/workflows/release-images.yml`, started by hand, exports them as files. It makes one artifact, `tenir-images-<version>`, that holds Tenir's own image of a release and every image the packs pin at the commit it runs on, each an OCI layout in a folder of its own with a `REFERENCE` file that names it. The artifact is kept for 90 days. Start the workflow on the release's tag, or on `main` for main's pins, with the version whose image it takes; it defaults to the workspace's version:
 
 ```bash
-gh workflow run release-images.yml --repo tenir-dev/tenir --ref v0.8.1 -f release=0.8.1
-gh run download --repo tenir-dev/tenir --name tenir-images-0.8.1 --dir tenir-images
+gh workflow run release-images.yml --repo tenir-dev/tenir --ref v0.8.2 -f release=0.8.2
+gh run download --repo tenir-dev/tenir --name tenir-images-0.8.2 --dir tenir-images
 tenir copy-images --to registry.example.com/acme --registry-config push.json --from-layouts tenir-images
 ```
 

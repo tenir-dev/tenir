@@ -2,8 +2,8 @@
 
 This record explains why Tenir takes the snapshot store and the registry as the user's configuration, used with the user's own credentials, instead of choosing a kind of either. It is for contributors who change the charter, onboarding, preflight or a pack's settings.
 
-- **Status:** Proposed
-- **Date:** 2026-12-06 (proposed)
+- **Status:** Accepted
+- **Date:** 2026-12-06 (proposed), 2026-12-09 (accepted)
 
 ## Context
 
