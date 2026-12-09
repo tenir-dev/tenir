@@ -28,8 +28,9 @@
 //!   the usable template, or the reasons that version cannot be used. A
 //!   template that cannot be read whole (a field, a value or a shape this
 //!   release does not know), or whose name differs from the one worked out
-//!   again from its content, costs that version alone. The driver creates
-//!   nothing for it and serves the others.
+//!   again from its content, or that breaks a rule needing neither the
+//!   charter nor the version (its environment, limits above zero), costs that
+//!   version alone. The driver creates nothing for it and serves the others.
 //!
 //! In both, the parts outside the templates are judged the same: at the top
 //! of the file and in `settings`, a field this release does not know is
@@ -43,8 +44,8 @@ use serde::{Deserialize, Serialize};
 
 use super::egress::EgressRule;
 use super::template::{
-    ActorTemplate, CONTAINER, CREDENTIAL_PLACEHOLDER, ENV_CERT_FILE, ENV_PORT, EnvVar, SESSION_DIR,
-    TRUST_DIR, TRUST_VOLUME, cpu_millicores, memory_bytes,
+    AGENT_PORT, ActorTemplate, CONTAINER, CREDENTIAL_PLACEHOLDER, ENV_CERT_FILE, ENV_PORT, EnvVar,
+    SESSION_DIR, TRUST_DIR, TRUST_VOLUME, cert_file, cpu_millicores, memory_bytes,
 };
 use super::{AGENT_NAME_MAX, SessionSettings, SessionVersion};
 use crate::name::Name;
@@ -98,6 +99,12 @@ impl AgentFile {
     /// cannot be read, or whose name differs from the one worked out again
     /// from its content, costs that version alone: its [`DriverVersion`]
     /// holds the reasons instead of the template.
+    ///
+    /// It runs the rules of a template that need neither the charter nor the
+    /// version: the environment's (`PORT` and `SSL_CERT_FILE` with their
+    /// values, at most one more variable, which holds the placeholder and
+    /// never a key) and limits above zero. A template that breaks one costs
+    /// its version alone, as one that cannot be read does.
     ///
     /// The driver's read does not run the checks of a template against its
     /// version (image, kept directories, limits, ready path): the driver
@@ -223,6 +230,7 @@ fn read_entry(
     })?;
     let mut errors = Errors::default();
     check_names(agent, i, &t, &mut errors);
+    check_own_rules(&t.template, &format!("{at}.template"), &mut errors);
     let mut errors = errors.into_vec();
     errors.extend(t.template.bound_errors(&format!("{at}.template")));
     if errors.is_empty() {
@@ -304,6 +312,30 @@ fn check_outside(
     }
 }
 
+/// The rules of a template that need neither the charter nor its version,
+/// which the driver's read runs too (design 19.1): a template that breaks one
+/// costs its version alone there. Every container's environment follows
+/// [`check_env`], and the limits are above zero. The strict read checks the
+/// limits against the version, which holds them above zero.
+fn check_own_rules(t: &ActorTemplate, at: &str, errors: &mut Errors) {
+    for (n, c) in t.containers.iter().enumerate() {
+        check_env(&c.env, &format!("{at}.containers[{n}].env"), errors);
+    }
+    let limits = &t.resources.limits;
+    if limits.cpu_millicores == 0 {
+        errors.push(
+            format!("{at}.resources.limits.cpuMillicores"),
+            "is 0: a session needs some CPU",
+        );
+    }
+    if limits.memory_bytes == 0 {
+        errors.push(
+            format!("{at}.resources.limits.memoryBytes"),
+            "is 0: a session needs some memory",
+        );
+    }
+}
+
 /// A template's name, and the name inside it, against the one worked out from
 /// its content.
 fn check_names(agent: &Name, i: usize, t: &VersionTemplate, errors: &mut Errors) {
@@ -364,8 +396,9 @@ impl Validate for AgentFile {
 /// A template's environment, which this read can judge without the charter.
 ///
 /// The rule: the variables are sorted by name, so that two renders of one
-/// content have one name, and none is listed twice. `PORT` and
-/// `SSL_CERT_FILE` are there. Beside them there may be one variable more, the
+/// content have one name, and none is listed twice. `PORT` is there and is
+/// [`AGENT_PORT`], and `SSL_CERT_FILE` is there and names the trust bundle's
+/// file. Beside them there may be one variable more, the
 /// one that the charter's credential names for the workload's model: this read
 /// cannot see the charter, so it takes any name of the shape of an
 /// environment variable (a letter or `_`, then letters, digits and `_`), but
@@ -378,9 +411,23 @@ fn check_env(env: &[EnvVar], at: &str, errors: &mut Errors) {
             "list the variables sorted by name, each once, so that a content has one name",
         );
     }
-    for need in [ENV_PORT, ENV_CERT_FILE] {
-        if !env.iter().any(|v| v.name == need) {
-            errors.push(at, format!("set {need}"));
+    let port = AGENT_PORT.to_string();
+    let bundle = cert_file();
+    for (need, value, why) in [
+        (
+            ENV_PORT,
+            port.as_str(),
+            "the port the router and the wakeup probe reach the agent on",
+        ),
+        (ENV_CERT_FILE, bundle.as_str(), "Substrate's trust bundle"),
+    ] {
+        match env.iter().position(|v| v.name == need) {
+            None => errors.push(at, format!("set {need}")),
+            Some(i) if env[i].value != value => errors.push(
+                format!("{at}[{i}].value"),
+                format!("{need} is {value:?}, {why}, and not {:?}", env[i].value),
+            ),
+            Some(_) => {}
         }
     }
     let others: Vec<(usize, &EnvVar)> = env

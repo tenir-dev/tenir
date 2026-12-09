@@ -838,3 +838,121 @@ fn a_template_s_limits_are_what_the_version_holds_whole_and_above_zero() {
             .any(|e| e.field.ends_with("limits.cpuMillicores"))
     );
 }
+
+// ---- the template's own rules, in the driver's read too (T15) ----
+
+/// `release-helper` with `change` made to its second template, named again
+/// from its content, as a writer of the ConfigMap could.
+fn second_changed(change: impl FnOnce(&mut tenir_record::agent::ActorTemplate)) -> String {
+    let mut f: AgentFile = from_yaml(&file("release-helper")).unwrap();
+    change(&mut f.templates[1].template);
+    serde_json::to_string(&named(f)).unwrap()
+}
+
+#[test]
+fn the_driver_s_read_runs_the_template_s_own_rules_and_the_version_alone_pays() {
+    let at = "templates[1].template";
+    let env_at = format!("{at}.containers[0].env");
+    let cases: Vec<(
+        &str,
+        String,
+        Box<dyn Fn(&mut tenir_record::agent::ActorTemplate)>,
+    )> = vec![
+        (
+            "a real key in a variable",
+            format!("{env_at}[2].value"),
+            Box::new(|t| {
+                let env = &mut t.containers[0].env;
+                env.push(env_var("TOKEN", "sk-live"));
+                env.sort_by(|a, b| a.name.cmp(&b.name));
+            }),
+        ),
+        (
+            "another trust bundle",
+            format!("{env_at}[1].value"),
+            Box::new(|t| set(t, "SSL_CERT_FILE", "/etc/ssl/mine.pem")),
+        ),
+        (
+            "another port",
+            format!("{env_at}[0].value"),
+            Box::new(|t| set(t, "PORT", "8080")),
+        ),
+        (
+            "no memory",
+            format!("{at}.resources.limits.memoryBytes"),
+            Box::new(|t| t.resources.limits.memory_bytes = 0),
+        ),
+        (
+            "no CPU",
+            format!("{at}.resources.limits.cpuMillicores"),
+            Box::new(|t| t.resources.limits.cpu_millicores = 0),
+        ),
+    ];
+    for (what, field, change) in cases {
+        let text = second_changed(change);
+        let read = AgentFile::read_for_driver(&text).unwrap_or_else(|e| panic!("{what}: {e:#?}"));
+        assert!(read.versions[0].template.is_ok(), "{what}");
+        let why = read.versions[1].template.as_ref().unwrap_err();
+        assert!(
+            why.iter().any(|e| e.field == field),
+            "{what}: wanted {field}, got {why:#?}"
+        );
+        // The strict read refuses the whole file for it.
+        let strict = AgentFile::read(&text).map(|_| ()).unwrap_err();
+        assert!(
+            strict.iter().any(|e| e.field == field),
+            "{what} strict: {strict:#?}"
+        );
+    }
+}
+
+#[test]
+fn port_and_the_trust_bundle_hold_their_values_in_both_reads() {
+    let text = second_changed(|t| {
+        set(t, "PORT", "81");
+        set(t, "SSL_CERT_FILE", "/run/ate/trust/other.pem");
+    });
+    for (how, errors) in [
+        ("strict", AgentFile::read(&text).map(|_| ()).unwrap_err()),
+        (
+            "driver",
+            AgentFile::read_for_driver(&text).unwrap().versions[1]
+                .template
+                .clone()
+                .unwrap_err(),
+        ),
+    ] {
+        assert!(
+            has(
+                &errors,
+                "templates[1].template.containers[0].env[0].value",
+                "PORT is \"80\""
+            ),
+            "{how}: {errors:#?}"
+        );
+        assert!(
+            has(
+                &errors,
+                "templates[1].template.containers[0].env[1].value",
+                "SSL_CERT_FILE is \"/run/ate/trust/bundle.pem\""
+            ),
+            "{how}: {errors:#?}"
+        );
+    }
+}
+
+fn env_var(name: &str, value: &str) -> EnvVar {
+    EnvVar {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+fn set(t: &mut tenir_record::agent::ActorTemplate, name: &str, value: &str) {
+    t.containers[0]
+        .env
+        .iter_mut()
+        .find(|v| v.name == name)
+        .unwrap_or_else(|| panic!("no {name}"))
+        .value = value.to_owned();
+}

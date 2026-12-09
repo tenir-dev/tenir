@@ -31,6 +31,18 @@ pub const TRUST_DIR: &str = "/run/ate/trust";
 /// The name of the trust bundle's volume.
 pub const TRUST_VOLUME: &str = "trust";
 
+/// The file of the trust bundle in [`TRUST_DIR`].
+pub const TRUST_FILE: &str = "bundle.pem";
+
+/// The port an agent serves on, which `PORT` tells it: the router and the
+/// wakeup probe reach it there.
+pub const AGENT_PORT: u16 = 80;
+
+/// What `SSL_CERT_FILE` holds: the trust bundle's file.
+pub fn cert_file() -> String {
+    format!("{TRUST_DIR}/{TRUST_FILE}")
+}
+
 /// The name of the template's one container.
 pub const CONTAINER: &str = "agent";
 
