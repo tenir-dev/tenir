@@ -222,7 +222,7 @@ impl OpenError {
 impl From<Error> for OpenError {
     fn from(e: Error) -> Self {
         match e {
-            Error::NotLeader { .. } => OpenError::Later(e),
+            Error::NotLeader { .. } | Error::Deleting { .. } => OpenError::Later(e),
             Error::Substrate(
                 ControlError::Unavailable(_)
                 | ControlError::Aborted(_)

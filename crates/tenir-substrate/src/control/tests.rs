@@ -241,7 +241,20 @@ async fn an_actor_goes_through_its_states() {
     assert_eq!(listed.len(), 1);
     assert!(r.control.list_actors("another").await.unwrap().is_empty());
 
-    r.control.delete_actor(ATESPACE, "notes--a1").await.unwrap();
+    let uid = reverted.uid().to_owned();
+    assert!(!uid.is_empty());
+    // A uid that is not the actor's removes nothing.
+    assert!(
+        r.control
+            .delete_actor(ATESPACE, "notes--a1", "another-uid")
+            .await
+            .is_err()
+    );
+    assert!(r.control.get_actor(ATESPACE, "notes--a1").await.is_ok());
+    r.control
+        .delete_actor(ATESPACE, "notes--a1", &uid)
+        .await
+        .unwrap();
     assert!(matches!(
         r.control.get_actor(ATESPACE, "notes--a1").await,
         Err(Error::NotFound(_))
@@ -393,8 +406,15 @@ async fn an_egress_policy_is_created_read_replaced_and_deleted() {
         .unwrap();
     assert_eq!(got.rules, rules("api.openai.com"));
 
+    let policy_uid = got.metadata.as_ref().unwrap().uid.clone();
+    assert!(
+        r.control
+            .delete_egress_policy(ATESPACE, "notes--a1", "another-uid")
+            .await
+            .is_err()
+    );
     r.control
-        .delete_egress_policy(ATESPACE, "notes--a1")
+        .delete_egress_policy(ATESPACE, "notes--a1", &policy_uid)
         .await
         .unwrap();
     assert!(matches!(

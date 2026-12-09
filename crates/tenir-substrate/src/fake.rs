@@ -52,6 +52,7 @@
 //! | A request to a running actor on a `DRAINING` worker is answered 200, and [`Fake::drain_worker`] leaves its actors alone | nothing: no trace has a request in that window | ASSUMED |
 //! | After [`Fake::sigterm_worker`] a process that does not ignore `SIGTERM` is dead, and the actor reads `RUNNING` until its synchronous suspend fails `UNAVAILABLE` (atelet's text); the actor is then `SUSPENDING` and a request gets `(got: ACTOR_STATE_SUSPENDING, want ACTOR_STATE_SUSPENDED)`; it is `CRASHED` only when the test removes the worker (the old pod is gone, six seconds and more later); one that ignores `SIGTERM` ([`Fake::ignore_sigterm`]), or one suspended before the signal (the `preStop` hook), is suspended and resumes elsewhere with every file | C6 (`13/checks-c/c06.log:28-30` the `SUSPENDING` reads; `:34` the plain image's failed suspend; `:45-111` the other images: the `log` and `wrapped` ones suspended, `:57,103`, the `exit` one failed like the plain one, `:80`), C6b (`17/checks-c/c06b.log:43,54,57` the run without the hook, the old pod gone +11.7 s; `:99-139` the runs with the `preStop` hook, suspended before the signal) | SEEN. Not seen: what a request gets between the signal and the failed suspend (the stand-in refuses it loudly); the crash message when the old pod goes (ASSUMED: the worker-gone text); that an asynchronous suspend fails the same (ASSUMED) |
 //! | A worker removed without warning ([`Fake::remove_worker`]) crashes its actors at once: `worker pod went away while hosting the actor`; a revert and a request resume them on another worker with the last durable files | C6, killed (`13/checks-c/c06.log:121-139`) | SEEN |
+//! | A delete with a uid or a version that is not the object's (`DeleteOptions`: a later actor or policy under the same name) is refused and removes nothing | the proto (`DeleteOptions`: "delete only if the resource still has this uid") | PROTO; ASSUMED: the code `FAILED_PRECONDITION` and the text. The driver reads the actor after any failed delete and does not depend on the code |
 //! | `DeleteActor` removes an actor at once, in any state, with its egress policy | C9 (`13/checks-a/c09.log:27`: `DeleteActor` answered ok in 17 ms), C7 (`13/checks-b/c07.log:95`); the proto (`DeleteActor`: a running actor's workload is terminated and its worker released before the record is removed) | SEEN that a call answered ok. PROTO for a running actor. ASSUMED: the removal is at once in every state, with no `DELETING` step in between |
 //! | The router ([`Fake::request`]) answers `404 actor <atespace>/<name> not found` for an actor that does not exist | nothing: no trace has the text | ASSUMED: the status and the text |
 //! | A template cannot be deleted while actors point at it | nothing | ASSUMED: the code and the text |
@@ -106,6 +107,34 @@ const SANDBOX_KILLED: &str = "gVisor sandbox exited";
 const WORKER_GONE: &str = "worker pod went away while hosting the actor";
 /// What a request gets while the process of a running actor is gone (C4).
 const CONNECTION_TERMINATION: &str = "upstream connect error or disconnect/reset before headers. reset reason: connection termination";
+
+/// A delete's preconditions (`DeleteOptions`): the uid and the version the
+/// caller read, each checked when it is given. A delete of a later object
+/// under the same name is refused, and removes nothing.
+fn precondition(
+    options: &Option<ate::DeleteOptions>,
+    held: &Option<ate::ResourceMetadata>,
+    what: &str,
+    k: &Key,
+) -> Result<(), Status> {
+    let Some(options) = options else {
+        return Ok(());
+    };
+    let held = held.clone().unwrap_or_default();
+    if !options.uid.is_empty() && options.uid != held.uid {
+        return Err(Status::failed_precondition(format!(
+            "{what} {}/{} has uid {}, not {}",
+            k.0, k.1, held.uid, options.uid
+        )));
+    }
+    if options.version != 0 && options.version != held.version {
+        return Err(Status::failed_precondition(format!(
+            "{what} {}/{} is at version {}, not {}",
+            k.0, k.1, held.version, options.version
+        )));
+    }
+    Ok(())
+}
 
 /// The state's record of a running actor, for the tests that break it.
 fn running<'a>(s: &'a mut State, k: &Key) -> &'a mut Rt {
@@ -1685,7 +1714,9 @@ impl Service for Fake {
         self.enter("DeleteActor", &request).await?;
         let k = reference(&request.get_ref().actor)?;
         let mut s = self.lock();
-        let actor = s.actors.remove(&k).ok_or_else(|| not_found("actor", &k))?;
+        let held = s.actors.get(&k).ok_or_else(|| not_found("actor", &k))?;
+        precondition(&request.get_ref().options, &held.metadata, "actor", &k)?;
+        let actor = s.actors.remove(&k).expect("read above");
         s.rt.remove(&k);
         s.egress.remove(&k);
         Ok(Response::new(actor))
@@ -1781,10 +1812,12 @@ impl Service for Fake {
         let k = reference(&r.actor)?;
         check_policy_name(&r.name)?;
         let mut s = self.lock();
-        s.egress
-            .remove(&k)
-            .map(Response::new)
-            .ok_or_else(|| not_found("egress policy of actor", &k))
+        let held = s
+            .egress
+            .get(&k)
+            .ok_or_else(|| not_found("egress policy of actor", &k))?;
+        precondition(&r.options, &held.metadata, "egress policy of actor", &k)?;
+        Ok(Response::new(s.egress.remove(&k).expect("read above")))
     }
 
     async fn list_workers(

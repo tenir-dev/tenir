@@ -333,7 +333,10 @@ async fn an_egress_policy_that_changed_or_was_lost_is_brought_back_when_the_sess
     );
 
     // A crash between the actor and its policy leaves an actor without one.
-    r.control.delete_egress_policy(TEAM, &name).await.unwrap();
+    r.control
+        .delete_egress_policy(TEAM, &name, "")
+        .await
+        .unwrap();
     let healed = r.driver.open_session(&agent, &subject.ask()).await.unwrap();
     assert_eq!(
         (healed.created, healed.egress),

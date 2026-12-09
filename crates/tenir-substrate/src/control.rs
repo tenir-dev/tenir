@@ -23,10 +23,11 @@
 //!   writes that a repeat cannot take further (a named create, which a
 //!   repeat finds `ALREADY_EXISTS`; a full replacement of an actor's template
 //!   or egress rules, read and written again with the same content; a
-//!   delete, which a repeat finds `NOT_FOUND`). `SuspendActor`,
-//!   `ResumeActor` and `RevertActor` are not: the proto checks no state on a
-//!   revert, so a repeat after a lost answer is refused, and a repeated
-//!   suspend or resume meets the state the first one left. Nothing else is
+//!   delete with the uid that was read, which a repeat finds `NOT_FOUND`, or
+//!   finds a later object under the same name and leaves it alone).
+//!   `SuspendActor`, `ResumeActor` and `RevertActor` are not: each repeat
+//!   meets the state the first one left, and a revert's repeat could revert
+//!   a suspended actor that still holds a node-local snapshot. Nothing else is
 //!   retried: a timed out call may have changed something, and the caller
 //!   decides what to do about it.
 //! - **Timeouts.** Substrate's blocking calls are slow by design.
@@ -157,10 +158,11 @@ pub enum Repeat {
 /// | `Get…`, `List…` | safe | a read |
 /// | `CreateActorTemplate`, `CreateActor`, `CreateActorEgressPolicy` | safe | named: a repeat after a lost answer finds `ALREADY_EXISTS`, which the caller reads as made |
 /// | `UpdateActor`, `UpdateActorEgressPolicy` | safe | the client reads the object and writes the same content again, with the uid and version it read |
-/// | `DeleteActor`, `DeleteActorTemplate`, `DeleteActorEgressPolicy` | safe | a repeat after a lost answer finds `NOT_FOUND`, which the caller reads as gone |
+/// | `DeleteActor`, `DeleteActorEgressPolicy` | safe | with the uid that was read (`DeleteOptions.uid`): a repeat after a lost answer finds `NOT_FOUND`, which the caller reads as gone, or a later object under the same name, which the uid leaves alone |
+/// | `DeleteActorTemplate` | safe | a template never changes, so a later one under the same name is the same; a repeat finds `NOT_FOUND` |
 /// | `SuspendActor` | once | after `SIGTERM` the first call answers `UNAVAILABLE` and leaves the actor `SUSPENDING` (C6); the proto calls a suspend of a `SUSPENDED` actor a success, but not of one in between |
 /// | `ResumeActor` | once | with no worker room the answer is `UNAVAILABLE` (the router's 503, C10): a retry only waits again, and a repeat meets `RESUMING` |
-/// | `RevertActor` | once | the proto checks no state: a repeat after a lost answer meets a reverted actor, which has nothing to revert |
+/// | `RevertActor` | once | the proto reverts a crashed or running actor, and a suspended one only while it holds a node-local snapshot: a repeat after a lost answer meets the `SUSPENDED` actor the first left, refused when the first cleared that snapshot, and reverted again, losing work, if one was left |
 pub fn repeat_of(call: &str) -> Repeat {
     match call {
         "SuspendActor" | "ResumeActor" | "RevertActor" => Repeat::Once,
@@ -346,6 +348,9 @@ pub trait ActorExt {
     fn state(&self) -> ate::ActorState;
     /// Substrate's message for a crash.
     fn crash_message(&self) -> Option<&str>;
+    /// The uid Substrate gave it: a later actor under the same name has
+    /// another.
+    fn uid(&self) -> &str;
 }
 
 impl ActorExt for ate::Actor {
@@ -373,6 +378,10 @@ impl ActorExt for ate::Actor {
             .as_ref()
             .and_then(|s| s.crash.as_ref())
             .map(|c| c.message.as_str())
+    }
+
+    fn uid(&self) -> &str {
+        self.metadata.as_ref().map_or("", |m| m.uid.as_str())
     }
 }
 
@@ -592,12 +601,23 @@ impl Control {
         Ok(response.actor.unwrap_or_default())
     }
 
-    /// Deletes an actor, with its snapshots and its egress policy.
-    pub async fn delete_actor(&self, atespace: &str, name: &str) -> Result<ate::Actor, Error> {
+    /// Deletes the actor named `name` only while it is still the one whose
+    /// uid is `uid` (`DeleteOptions.uid`), with its snapshots and, the proto
+    /// says, its egress policy. A delete is repeated on `UNAVAILABLE`: if the
+    /// first try acted and a concurrent open made a new actor under the same
+    /// name, the repeat must not delete that one, and the uid keeps it safe.
+    /// An empty `uid` skips the check; the session driver always passes the
+    /// uid it read.
+    pub async fn delete_actor(
+        &self,
+        atespace: &str,
+        name: &str,
+        uid: &str,
+    ) -> Result<ate::Actor, Error> {
         self.call("DeleteActor", self.limits.call, |mut c| {
             let request = ate::DeleteActorRequest {
                 actor: Some(object(atespace, name)),
-                options: None,
+                options: precondition(uid),
             };
             async move { c.delete_actor(request).await }
         })
@@ -733,16 +753,20 @@ impl Control {
         .await
     }
 
+    /// Deletes an actor's egress policy only while it is still the one whose
+    /// uid is `uid`, as [`Control::delete_actor`] does; an empty `uid` skips
+    /// the check.
     pub async fn delete_egress_policy(
         &self,
         atespace: &str,
         actor: &str,
+        uid: &str,
     ) -> Result<ate::EgressPolicy, Error> {
         self.call("DeleteActorEgressPolicy", self.limits.call, |mut c| {
             let request = ate::DeleteActorEgressPolicyRequest {
                 actor: Some(object(atespace, actor)),
                 name: EGRESS_POLICY.to_owned(),
-                options: None,
+                options: precondition(uid),
             };
             async move { c.delete_actor_egress_policy(request).await }
         })
@@ -790,6 +814,14 @@ impl Control {
         )
         .await
     }
+}
+
+/// A delete's precondition: the uid that was read, or none when it is empty.
+fn precondition(uid: &str) -> Option<ate::DeleteOptions> {
+    (!uid.is_empty()).then(|| ate::DeleteOptions {
+        uid: uid.to_owned(),
+        version: 0,
+    })
 }
 
 #[cfg(test)]

@@ -62,6 +62,10 @@ pub enum Error {
     /// The agent already has as many sessions as its settings allow.
     #[error("{agent} has {max} sessions, which is as many as its settings allow")]
     SessionsFull { agent: String, max: u32 },
+    /// Substrate is deleting the session's actor: a request for it waits
+    /// until it is gone, and then opens a new one.
+    #[error("session {actor} is being deleted")]
+    Deleting { actor: String },
     /// What the driver was asked cannot be made into Substrate's objects.
     #[error("{0}")]
     Invalid(String),

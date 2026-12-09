@@ -449,6 +449,53 @@ async fn candidate_sessions_are_listed_with_their_versions_and_deleted_alone() {
     assert_eq!(r.fake.actors(TEAM).len(), 1);
 }
 
+#[tokio::test]
+async fn a_delete_names_the_actor_it_read_and_leaves_a_later_one_alone() {
+    let r = rig().await;
+    let agent = notes();
+    let asking = session(&scenario(), "s1").on("v2");
+    let first = open(&r, &agent, &asking).await.unwrap().actor;
+    // The session goes, and a concurrent open makes it again under the same
+    // name: a new actor, with another uid.
+    r.control
+        .delete_actor(TEAM, first.name(), first.uid())
+        .await
+        .unwrap();
+    let again = open(&r, &agent, &asking).await.unwrap().actor;
+    assert_eq!(again.name(), first.name());
+    assert_ne!(again.uid(), first.uid());
+    // A delete of the session as first read, as a repeat after a lost answer
+    // would send it, removes nothing.
+    let _held = r.driver.lock(&agent.agent).await;
+    assert_eq!(
+        r.driver.delete_session(&first).await.unwrap(),
+        Deleted::AlreadyGone
+    );
+    drop(_held);
+    let held = r.fake.actor(TEAM, again.name()).unwrap();
+    assert_eq!(held.uid(), again.uid());
+    assert!(r.fake.egress(TEAM, again.name()).is_some());
+    // The delete went with the uid it read.
+    assert_eq!(r.fake.count("DeleteActor"), 2);
+}
+
+#[tokio::test]
+async fn a_session_substrate_is_still_deleting_is_try_later_for_an_open() {
+    let r = rig().await;
+    let agent = notes();
+    let opened = open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    r.fake
+        .set_state(TEAM, opened.actor.name(), ate::ActorState::Deleting);
+    let error = open(&r, &agent, &session(&nightly(), "a"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, OpenError::Later(Error::Deleting { .. })),
+        "{error:?}"
+    );
+    assert_eq!(error.answer(), Answer::TryLater);
+}
+
 // ---- S4: the cap is one step ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

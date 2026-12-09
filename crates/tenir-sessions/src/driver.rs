@@ -193,8 +193,13 @@ pub enum ReachOutcome {
 pub enum Deleted {
     /// This call deleted it.
     Now,
-    /// It was gone: a repeat after a lost answer finds it so.
+    /// It was gone: a repeat after a lost answer finds it so, and so does a
+    /// delete that finds a later session under the same name, which it
+    /// leaves alone.
     AlreadyGone,
+    /// Substrate took the delete and still holds the actor: a later pass
+    /// looks again.
+    Deleting,
 }
 
 /// What a suspend came to.
@@ -474,7 +479,7 @@ impl<L: Lease> Driver<L> {
             .get_actor(&self.atespace, &admitted.actor)
             .await
         {
-            Ok(actor) => Some(actor),
+            Ok(actor) => Some(not_deleting(actor)?),
             Err(ControlError::NotFound(_)) => None,
             Err(e) => return Err(Error::from(e).into()),
         };
@@ -497,7 +502,7 @@ impl<L: Lease> Driver<L> {
             .get_actor(&self.atespace, &admitted.actor)
             .await
         {
-            Ok(actor) => (actor, false),
+            Ok(actor) => (not_deleting(actor)?, false),
             Err(ControlError::NotFound(_)) => self.create(agent, &admitted).await?,
             Err(e) => return Err(Error::from(e).into()),
         };
@@ -614,7 +619,7 @@ impl<L: Lease> Driver<L> {
                     // If this fails too, the actor stays half made, and the
                     // next open of the session or the next pass comes here
                     // again.
-                    let _ = self.control.delete_actor(&self.atespace, name).await;
+                    let _ = self.delete_session(actor).await;
                 }
                 Err(e.into())
             }
@@ -698,7 +703,9 @@ impl<L: Lease> Driver<L> {
     }
 
     /// Deletes a candidate session, with its files and egress policy. A
-    /// serving session is refused without a call.
+    /// serving session is refused without a call. It holds the agent's lock,
+    /// like every other change of that agent's sessions, and deletes the
+    /// actor it read, by its uid ([`Driver::delete_session`]).
     pub async fn delete_candidate(
         &self,
         agent: &DriverFile,
@@ -711,9 +718,68 @@ impl<L: Lease> Driver<L> {
                 actor: actor.to_owned(),
             });
         }
-        match self.control.delete_actor(&self.atespace, actor).await {
-            Ok(_) => Ok(Deleted::Now),
-            Err(ControlError::NotFound(_)) => Ok(Deleted::AlreadyGone),
+        let _held = self.lock(&agent.agent).await;
+        let session = match self.control.get_actor(&self.atespace, actor).await {
+            Ok(session) => session,
+            Err(ControlError::NotFound(_)) => return Ok(Deleted::AlreadyGone),
+            Err(e) => return Err(e.into()),
+        };
+        self.delete_session(&session).await
+    }
+
+    /// Deletes `actor`, the session as it was read, with the agent's lock
+    /// held, and makes sure nothing of it is left:
+    ///
+    /// - **By its uid.** The delete names the uid that was read, so a repeat
+    ///   of it after a lost answer, or a delete that comes after a concurrent
+    ///   open made a new actor under the same name, leaves that actor alone.
+    ///   After a failed delete the driver reads the name: gone, or held by an
+    ///   actor of another uid, is "already gone"; the code of Substrate's
+    ///   refusal is not relied on.
+    /// - **Read back.** The proto says a delete takes the actor at once, with
+    ///   its egress policy; the driver does not rely on it. When the actor is
+    ///   still there afterwards (Substrate is still deleting it), the answer
+    ///   is [`Deleted::Deleting`], and the next pass looks again. When the
+    ///   actor is gone and a policy is still held under its name, that policy
+    ///   is deleted too, by its own uid, so that a later session under the
+    ///   name does not inherit it.
+    ///
+    /// The lease is checked before each write. Its cost: one `DeleteActor`,
+    /// one `GetActor`, one `GetActorEgressPolicy`, and a
+    /// `DeleteActorEgressPolicy` only for a policy left behind.
+    async fn delete_session(&self, actor: &ate::Actor) -> Result<Deleted, Error> {
+        let (name, uid) = (actor.name(), actor.uid());
+        self.leadership.require()?;
+        let deleted = match self.control.delete_actor(&self.atespace, name, uid).await {
+            Ok(_) => Deleted::Now,
+            Err(ControlError::NotFound(_)) => Deleted::AlreadyGone,
+            Err(e) => match self.control.get_actor(&self.atespace, name).await {
+                Err(ControlError::NotFound(_)) => Deleted::AlreadyGone,
+                Ok(now) if now.uid() != uid => Deleted::AlreadyGone,
+                _ => return Err(e.into()),
+            },
+        };
+        match self.control.get_actor(&self.atespace, name).await {
+            Ok(now) if now.uid() == uid => return Ok(Deleted::Deleting),
+            // A later session under the name: its policy is its own.
+            Ok(_) => return Ok(deleted),
+            Err(ControlError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        match self.control.get_egress_policy(&self.atespace, name).await {
+            Ok(policy) => {
+                let policy_uid = policy.metadata.as_ref().map_or("", |m| m.uid.as_str());
+                self.leadership.require()?;
+                match self
+                    .control
+                    .delete_egress_policy(&self.atespace, name, policy_uid)
+                    .await
+                {
+                    Ok(_) | Err(ControlError::NotFound(_)) => Ok(deleted),
+                    Err(e) => Err(e.into()),
+                }
+            }
+            Err(ControlError::NotFound(_)) => Ok(deleted),
             Err(e) => Err(e.into()),
         }
     }
@@ -866,6 +932,17 @@ impl<L: Lease> Driver<L> {
             .point_actor_at(&self.atespace, actor, &target.name)
             .await?)
     }
+}
+
+/// `actor`, unless Substrate is deleting it: a session being deleted is
+/// neither found nor opened, and a request for it tries again later.
+fn not_deleting(actor: ate::Actor) -> Result<ate::Actor, Error> {
+    if actor.state() == ate::ActorState::Deleting {
+        return Err(Error::Deleting {
+            actor: actor.name().to_owned(),
+        });
+    }
+    Ok(actor)
 }
 
 /// A crashed session's report.
