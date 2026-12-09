@@ -550,6 +550,48 @@ async fn unavailable_and_aborted_are_retried_until_they_clear() {
 }
 
 #[tokio::test]
+async fn unavailable_is_not_retried_for_a_suspend_a_resume_or_a_revert() {
+    // S17: each may have acted before its answer was lost, and a repeat meets
+    // the state it left. ABORTED, which means the write did not land, is.
+    for call in ["SuspendActor", "ResumeActor", "RevertActor"] {
+        assert_eq!(repeat_of(call), Repeat::Once, "{call}");
+        for (code, calls) in [(Code::Unavailable, 1), (Code::Aborted, 2)] {
+            let r = rig().await;
+            r.fake.fail(call, code, "no", 1);
+            let got = match call {
+                "SuspendActor" => r
+                    .control
+                    .suspend_actor(ATESPACE, "a", Durability::Synchronous)
+                    .await
+                    .map(|_| ()),
+                "ResumeActor" => r.control.resume_actor(ATESPACE, "a").await.map(|_| ()),
+                _ => r.control.revert_actor(ATESPACE, "a").await.map(|_| ()),
+            };
+            assert_eq!(r.fake.count(call), calls, "{call} {code:?}: {got:?}");
+            if code == Code::Unavailable {
+                assert!(matches!(got, Err(Error::Unavailable(_))), "{call}: {got:?}");
+            }
+        }
+    }
+    for call in [
+        "GetActor",
+        "ListActors",
+        "CreateActor",
+        "UpdateActor",
+        "DeleteActor",
+        "CreateActorTemplate",
+        "UpdateActorEgressPolicy",
+        "DeleteActorEgressPolicy",
+    ] {
+        assert_eq!(repeat_of(call), Repeat::Safe, "{call}");
+    }
+    let unavailable = Error::Unavailable("x".into());
+    assert!(unavailable.is_retryable_for(Repeat::Safe));
+    assert!(!unavailable.is_retryable_for(Repeat::Once));
+    assert!(Error::Aborted("x".into()).is_retryable_for(Repeat::Once));
+}
+
+#[tokio::test]
 async fn retries_stop_at_the_attempts_and_wait_between() {
     let r = rig_with(|c| {
         c.retry = Retry {
