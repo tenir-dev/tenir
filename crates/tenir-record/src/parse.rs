@@ -61,7 +61,7 @@ pub fn from_yaml<T: DeserializeOwned + Validate>(text: &str) -> Result<T, Vec<Fi
     }
 }
 
-fn yaml_value(text: &str) -> Result<serde_json::Value, FieldError> {
+pub(crate) fn yaml_value(text: &str) -> Result<serde_json::Value, FieldError> {
     serde_saphyr::from_str(text).map_err(|e| FieldError::new("", format!("not valid YAML: {e}")))
 }
 
@@ -72,6 +72,10 @@ pub struct Errors(Vec<FieldError>);
 impl Errors {
     pub fn push(&mut self, field: impl Into<String>, message: impl Into<String>) {
         self.0.push(FieldError::new(field, message));
+    }
+
+    pub fn extend(&mut self, more: impl IntoIterator<Item = FieldError>) {
+        self.0.extend(more);
     }
 
     pub fn into_vec(self) -> Vec<FieldError> {

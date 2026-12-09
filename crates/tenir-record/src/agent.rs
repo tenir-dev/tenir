@@ -30,6 +30,20 @@
 //! newSessions: v7c1d09aa
 //! ```
 
+// The modules are public, so that the renderer can build a template and the
+// driver can name every part of one; the names that most callers need are
+// re-exported here, the rest are reached through their module, as in
+// `agent::template::Container`.
+pub mod egress;
+pub mod file;
+pub mod template;
+
+pub use egress::{
+    ActorJwt, AllPorts, Effects, EgressRule, HostRule, JWT_SECONDS, Ports, ReplaceHeader,
+};
+pub use file::{AgentFile, DriverFile, DriverVersion, VersionTemplate};
+pub use template::ActorTemplate;
+
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -326,7 +340,7 @@ string_type!(
 /// How many sessions of an agent exist and how long an idle one is kept,
 /// with the spec's defaults filled in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct SessionLimits {
     /// The most sessions that may exist, running or suspended.
     pub max: u32,
@@ -338,7 +352,7 @@ pub struct SessionLimits {
 /// One accepted image of an agent, which becomes one immutable actor
 /// template: its name carries a hash of the content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct SessionVersion {
     /// The version's name, which the template's name carries.
     pub name: Name,
@@ -384,10 +398,13 @@ impl SessionVersion {
     }
 }
 
-/// What the team's session driver reads about one agent. The renderer writes
-/// it into the agent's ConfigMap; nothing else decides it.
+/// What the team's session driver reads about one agent. A field this type
+/// does not know is ignored, so that a driver one release behind the renderer
+/// still reads it (design 19.1); no file that people write holds this type.
+/// The renderer writes it into the agent's ConfigMap; nothing else decides
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct SessionSettings {
     /// One actor for each session, or for each tenant.
     pub per: Per,
