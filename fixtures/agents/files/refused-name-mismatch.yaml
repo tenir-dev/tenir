@@ -1,0 +1,70 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Refused: the template's content changed after it was named.
+# expect: templates[0].name | content gives
+# expect: templates[0].template.metadata.name | content gives
+
+agent: "notes"
+settings:
+  per: "session"
+  callers:
+    - "growth/web"
+  resumeWithin: "5s"
+  answerWithin: "2m"
+  suspendAfter: "10m"
+  sessions:
+    max: 200
+    expireAfter: "7d"
+  atOnce: 20
+  versions:
+    - name: "v1"
+      image: "registry.example/agents/notes@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      ready: "/healthz"
+      cpu: "500m"
+      memory: "512Mi"
+  newSessions: "v1"
+templates:
+  - version: "v1"
+    name: "notes-6c3848a9"
+    template:
+      metadata:
+        atespace: "growth"
+        name: "notes-6c3848a9"
+      containers:
+        - name: "agent"
+          image: "registry.example/agents/notes@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          env:
+            - name: "PORT"
+              value: "80"
+            - name: "SSL_CERT_FILE"
+              value: "/run/ate/trust/bundle.pem"
+          wakeupProbe:
+            httpGet:
+              path: "/healthz"
+              port: 80
+            timeoutSeconds: 30
+          volumeMounts:
+            - name: "keep-0"
+              mountPath: "/var/lib/tenir/session"
+            - name: "trust"
+              mountPath: "/run/ate/trust"
+      volumes:
+        - name: "keep-0"
+          durableDir: {}
+        - name: "trust"
+          systemInfo:
+            dataSources:
+              - trustBundle:
+                  names:
+                    - "egress-mitm.ate.dev"
+                    - "system-roots.ate.dev"
+                  path: "bundle.pem"
+      snapshotConfig:
+        preferredFidelity: "SNAPSHOT_FIDELITY_VOLUMES"
+        goldenSnapshotConfig:
+          mode: "GOLDEN_SNAPSHOT_MODE_DISABLED"
+      resources:
+        limits:
+          cpuMillicores: 2000
+          memoryBytes: 536870912
