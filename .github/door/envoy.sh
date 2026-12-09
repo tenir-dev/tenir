@@ -147,6 +147,7 @@ print(f"{head}.{body}.{b64(signature)}")
 PY
 }
 pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:helpdesk:portal)
+second=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:helpdesk:other)
 other_audience=$(token "${work}/pod-key.pem" api.ate-system.svc "${issuer}" system:serviceaccount:helpdesk:portal)
 other_key=$(token "${work}/other-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:helpdesk:portal)
 actor=$(token "${work}/actor-key.pem" https://agents.tenir-door.svc https://idp.ate-system.svc \
@@ -236,21 +237,27 @@ nothing_routed() {
   local before="$1" what="$2"
   [[ "$(routed)" -eq "${before}" ]] || fail "${what}: the request reached the router"
 }
-# The request the router echoed has exactly this target, the route's mark,
-# the door's own name as its host, and nothing of the caller's.
+# The request the router echoed has exactly this target, the door's own
+# name as its host, the door's view of the caller's address alone, and
+# nothing of the caller's steering or credentials for the door; and the
+# driver of the route's team was told the route, `mark`, in the check's
+# context, which no header carries.
 clean() {
   local what="$1" target="$2" mark="$3"
   [[ "$(echoed '.headers["ate-target-actor"]')" == "[\"${target}\"]" ]] ||
     fail "${what}: the router got ate-target-actor $(echoed '.headers["ate-target-actor"]'), not ${target}"
-  [[ "$(echoed '.headers["tenir-door-route"]')" == "[\"${mark}\"]" ]] ||
-    fail "${what}: the router got the mark $(echoed '.headers["tenir-door-route"]'), not ${mark}"
   [[ "$(echoed '.headers.host')" == '["agents.tenir-door.svc"]' ]] ||
     fail "${what}: the router got host $(echoed '.headers.host')"
   local steering
   steering=$(echoed '[.headers | keys[] | select(startswith("x-envoy-")
-    or (startswith("ate-") and . != "ate-target-actor")
-    or (startswith("tenir-door-") and . != "tenir-door-route"))]')
+    or (startswith("ate-") and . != "ate-target-actor") or startswith("tenir-door-")
+    or . == "authorization" or . == "proxy-authorization" or . == "forwarded" or . == "x-real-ip")]')
   [[ "${steering}" == "[]" ]] || fail "${what}: the router got ${steering}"
+  [[ "$(echoed '.headers["x-forwarded-for"]')" == '["127.0.0.1"]' ]] ||
+    fail "${what}: the router got x-forwarded-for $(echoed '.headers["x-forwarded-for"]'), not the door's view alone"
+  local asked
+  asked=$(tail -n 1 "${out}/driver-${target%%/*}/checks.jsonl" | jq -c '.context')
+  [[ "${asked}" == "{\"route\":\"${mark}\"}" ]] || fail "${what}: the driver was told the route ${asked}, not ${mark}"
 }
 auth=(-H "Authorization: Bearer ${pod}")
 
@@ -278,7 +285,7 @@ grep -q '"pod_claims"' "${out}/driver-growth/checks.jsonl" ||
   fail "the driver did not get the pod's claims under pod_claims"
 grep -q '"actor_claims"' "${out}/driver-growth/checks.jsonl" ||
   fail "the driver did not get the actor's claims under actor_claims"
-for answer in other prefix two none; do
+for answer in other prefix two none empty upper space slash dot; do
   before=$(routed)
   expect 403 "growth's route, growth's driver answers '${answer}'" "${auth[@]}" -H "x-test-answer: ${answer}" \
     "${door}/growth/release-helper/whoami"
@@ -292,19 +299,21 @@ nothing_routed "${before}" "deny"
 
 echo "== a caller cannot steer the door"
 steer=(-H "ate-target-actor: claims/triage-helper--x" -H "ate-other: 1" -H "tenir-door-route: claims/triage-helper"
-  -H "tenir-door-status: on" -H "x-envoy-original-path: /claims/triage-helper/whoami"
+  -H "tenir-door-status: ${version}" -H "x-envoy-original-path: /claims/triage-helper/whoami"
   -H "x-envoy-upstream-rq-timeout-ms: 1" -H "x-envoy-internal: true" -H "x-request-id: chosen-by-the-caller"
-  -H "Host: atenet-router.ate-system.svc")
-expect 200 "a caller's own target, mark, ate-*, x-envoy-*, request id and host" "${auth[@]}" "${steer[@]}" \
+  -H "Host: atenet-router.ate-system.svc" -H "X-Forwarded-For: 203.0.113.7, 10.0.0.1"
+  -H "Forwarded: for=203.0.113.7" -H "X-Real-IP: 203.0.113.7")
+expect 200 "a caller's own target, mark, ate-*, x-envoy-*, request id, host and address" "${auth[@]}" "${steer[@]}" \
   -H "x-test-answer: own" "${door}/growth/release-helper/whoami"
 clean "the caller's headers" growth/release-helper--s1 growth/release-helper
 [[ "$(echoed '.headers["x-request-id"]')" != '["chosen-by-the-caller"]' ]] ||
   fail "the caller's request id reached the router"
 [[ "$(echoed '.headers["x-request-id"] | length')" == 1 ]] || fail "the door made no request id"
 last_check=$(tail -n 1 "${out}/driver-growth/checks.jsonl")
-jq -e '.headers["tenir-door-route"] == "growth/release-helper" and (.headers["ate-target-actor"] == null)
-  and (.headers["ate-other"] == null) and (.headers["x-envoy-original-path"] == null)' <<<"${last_check}" >/dev/null ||
-  fail "the driver saw the caller's headers: ${last_check}"
+jq -e '.context.route == "growth/release-helper" and (.headers["tenir-door-route"] == null)
+  and (.headers["ate-target-actor"] == null) and (.headers["ate-other"] == null)
+  and (.headers["x-envoy-original-path"] == null) and (.headers["x-forwarded-for"] == "127.0.0.1")' \
+  <<<"${last_check}" >/dev/null || fail "the driver saw the caller's headers: ${last_check}"
 before=$(routed)
 expect 403 "a caller's own target, with a driver that sets none" "${auth[@]}" \
   -H "ate-target-actor: growth/release-helper--s1" -H "x-test-answer: none" "${door}/growth/release-helper/whoami"
@@ -319,6 +328,69 @@ for answer in extra:x-envoy-original-path extra:tenir-door-route extra:x-other e
     "${door}/growth/release-helper/whoami"
   nothing_routed "${before}" "${answer}"
 done
+
+echo "== a caller's token goes no further than the door"
+# What the door renders for it: one place a token is read, the verified
+# token removed, no credential to a driver, none to the router or the agent.
+yq -o=json '.' "${cm}/lds.yaml" >"${work}/lds.json"
+yq -o=json '.' "${cm}/rds.yaml" >"${work}/rds.json"
+for provider in kubernetes actor; do
+  jq -e --arg p "${provider}" '.resources[] | select(.name == "door") | .filter_chains[0].filters[0].typed_config.http_filters[]
+    | select(.name == "envoy.filters.http.jwt_authn") | .typed_config.providers[$p]
+    | .forward == false and .from_headers == [{"name": "Authorization", "value_prefix": "Bearer "}]
+      and .from_params == null and .from_cookies == null' "${work}/lds.json" >/dev/null ||
+    fail "the ${provider} token provider reads a token elsewhere than Authorization, or passes it on"
+done
+for team in claims growth; do
+  jq -e --arg f "ext_authz_${team}" '.resources[] | select(.name == "door") | .filter_chains[0].filters[0].typed_config.http_filters[]
+    | select(.name == $f) | .typed_config.disallowed_headers.patterns
+    | map(.exact) == ["authorization", "proxy-authorization", "cookie"]' "${work}/lds.json" >/dev/null ||
+    fail "${team}'s driver is not kept from the caller's credentials"
+done
+jq -e '.resources[0].request_headers_to_remove == ["authorization", "proxy-authorization"]' "${work}/rds.json" >/dev/null ||
+  fail "the routes do not keep the caller's credentials from the router"
+# And what Envoy does with it.
+expect 200 "a valid token" "${auth[@]}" -H "x-test-answer: own" "${door}/growth/release-helper/whoami"
+clean "a valid token" growth/release-helper--s1 growth/release-helper
+expect 200 "a valid token, and a second in the query" "${auth[@]}" -H "x-test-answer: own" \
+  "${door}/growth/release-helper/whoami?x=1&access_token=${second}"
+clean "a second token in the query" growth/release-helper--s1 growth/release-helper
+[[ "$(echoed .path)" == '"/whoami?x=1"' ]] || fail "the query's token reached the router: $(echoed .path)"
+tail -n 1 "${out}/driver-growth/checks.jsonl" | jq -e '(.path | contains("access_token") | not)
+  and (.query | contains("access_token") | not)' >/dev/null || fail "the query's token reached the driver"
+before=$(routed)
+expect 401 "a token in the query alone" -H "x-test-answer: own" \
+  "${door}/growth/release-helper/whoami?access_token=${pod}"
+nothing_routed "${before}" "a token in the query alone"
+expect 200 "a valid token, and a cookie" "${auth[@]}" -H "Cookie: notes=kept-for-the-agent" -H "x-test-answer: own" \
+  "${door}/growth/release-helper/whoami"
+clean "a cookie" growth/release-helper--s1 growth/release-helper
+[[ "$(echoed '.headers.cookie')" == '["notes=kept-for-the-agent"]' ]] ||
+  fail "the caller's cookie did not reach the agent: $(echoed '.headers.cookie')"
+tail -n 1 "${out}/driver-growth/checks.jsonl" | jq -e '.headers.cookie == null' >/dev/null ||
+  fail "the driver got the caller's cookie"
+expect 200 "a valid token, and proxy-authorization" "${auth[@]}" -H "Proxy-Authorization: Bearer ${second}" \
+  -H "x-test-answer: own" "${door}/claims/triage-helper/whoami"
+clean "proxy-authorization" claims/triage-helper--s1 claims/triage-helper
+tail -n 1 "${out}/driver-claims/checks.jsonl" | jq -e '.headers.authorization == null
+  and .headers["proxy-authorization"] == null' >/dev/null || fail "the driver got the caller's credentials"
+expect 200 "an actor's token" -H "Authorization: Bearer ${actor}" -H "x-test-answer: own" \
+  "${door}/growth/release-helper/whoami"
+clean "an actor's token" growth/release-helper--s1 growth/release-helper
+sleep 3
+for name in pod second actor other_audience other_key; do
+  value="${!name}"
+  for file in "${out}"/driver-*/checks.jsonl "${out}"/driver-*/access.jsonl "${out}/router/router.jsonl"; do
+    if grep -qF -e "${value}" -e "${value##*.}" "${file}"; then
+      fail "the token ${name}, or its signature, is in ${file#"${out}"/}"
+    fi
+  done
+done
+
+echo "== what a driver may set on the response (no rule holds it in this Envoy)"
+expect 200 "the driver adds set-cookie to its answer" "${auth[@]}" -H "x-test-answer: respond:set-cookie" \
+  -D "${work}/head" "${door}/growth/release-helper/whoami"
+echo "the caller got: $(grep -i '^set-cookie' "${work}/head" | tr -d '\r')"
 
 echo "== the candidate route"
 expect 200 "a session on a version" "${auth[@]}" -H "x-test-answer: own" \
@@ -368,8 +440,9 @@ sleep 3
 [[ "$(logged growth)" -eq $((growth + 2)) ]] || fail "growth's driver got claims' log"
 
 echo "== the status listener, for the keeper"
-expect 200 "the routes Envoy holds" "http://127.0.0.1:8090/routes/${version}"
-[[ "$(tr -d '[:space:]' <"${work}/body")" == "${version}" ]] || fail "the status listener answered another version"
+expect 200 "the listeners, clusters and routes Envoy holds" "http://127.0.0.1:8090/routes/${version}"
+expect 200 "a caller's own mark, which the status listener overwrites with its own" -H "tenir-door-status: 0000" \
+  "http://127.0.0.1:8090/routes/${version}"
 expect 404 "another version" "http://127.0.0.1:8090/routes/0000000000000000"
 expect 200 "the API server's keys, through the relay" http://127.0.0.1:8090/keys/pod
 expect 200 "Agent Substrate's keys, from its issuer" http://127.0.0.1:8090/keys/actor
@@ -386,6 +459,51 @@ expect 404 "anything else on the readiness listener" http://127.0.0.1:8081/growt
 code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9901/ready)
 [[ "${code}" == "000" ]] || fail "Envoy's admin answers on the loopback port 9901: ${code}"
 echo "no admin on 127.0.0.1:9901 (${code}); admin socket: $(admin /ready)"
+
+echo "== a pod that did not load the door's files answers as stale"
+# A new version of the door's files, as the kubelet writes a ConfigMap: a
+# directory of its own, then ..data moved onto it in one step. The files
+# are the rendered ones with the new version for the old; `broken` names the
+# one Envoy must refuse (a field it does not know).
+counters() {
+  admin /stats | awk -F': ' '/^(listener_manager\.lds|cluster_manager\.cds|http\.door\.rds\.door_routes)\.update_(success|rejected|failure): / { n += $2 } END { print n + 0 }'
+}
+release() {
+  local next="$1" broken="$2" dir="${cm}/..${1:0:12}" before
+  before=$(counters)
+  mkdir -p "${dir}"
+  for name in "${names[@]}"; do sed "s/${version}/${next}/g" "${cm}/..v1/${name}" >"${dir}/${name}"; done
+  [[ -z "${broken}" ]] || yq -i '.resources[0].not_a_field = 1' "${dir}/${broken}"
+  chmod -R a+rX "${dir}"
+  ln -sfn "$(basename "${dir}")" "${cm}/..data_tmp" && mv -Tf "${cm}/..data_tmp" "${cm}/..data"
+  # Each of the three sources takes the new files or refuses them.
+  for _ in $(seq 1 30); do
+    [[ "$(counters)" -ge $((before + 3)) ]] && break
+    sleep 1
+  done
+  # A listener that changed is replaced once its routes are in.
+  sleep 2
+  echo "-- ${next:0:12}…, ${broken:-nothing} refused:"
+  admin /stats | grep -E '^(listener_manager\.lds|cluster_manager\.cds|http\.door\.rds\.door_routes)\.update_(success|rejected)' |
+    tee -a "${out}/updates-stale.txt"
+}
+next=$(printf '%s cds' "${version}" | sha256sum | cut -c1-64)
+release "${next}" cds.yaml
+expect 503 "listeners and routes of the new version, its clusters refused" "http://127.0.0.1:8090/routes/${next}"
+expect 404 "the version before, whose listeners and routes went" "http://127.0.0.1:8090/routes/${version}"
+good=$(printf '%s good' "${version}" | sha256sum | cut -c1-64)
+release "${good}" ""
+expect 200 "every file of a new version loaded" "http://127.0.0.1:8090/routes/${good}"
+next=$(printf '%s lds' "${version}" | sha256sum | cut -c1-64)
+release "${next}" lds.yaml
+expect 404 "clusters and routes of the new version, its listeners refused" "http://127.0.0.1:8090/routes/${next}"
+next=$(printf '%s rds' "${version}" | sha256sum | cut -c1-64)
+release "${next}" rds.yaml
+expect 404 "listeners and clusters of the new version, its routes refused" "http://127.0.0.1:8090/routes/${next}"
+for source in listener_manager.lds cluster_manager.cds http.door.rds.door_routes; do
+  rejected=$(awk -F': ' -v k="${source}.update_rejected" '$1 == k { v = $2 } END { print v + 0 }' "${out}/updates-stale.txt")
+  [[ "${rejected}" -ge 1 ]] || fail "${source}: Envoy did not refuse the broken file"
+done
 
 echo "== what came in"
 for file in "${out}"/driver-*/access.jsonl "${out}"/driver-*/checks.jsonl "${out}/router/router.jsonl"; do
