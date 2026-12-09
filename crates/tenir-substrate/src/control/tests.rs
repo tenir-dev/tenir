@@ -193,6 +193,7 @@ async fn a_template_that_substrate_refuses_is_invalid() {
 #[tokio::test]
 async fn an_actor_goes_through_its_states() {
     let r = rig().await;
+    r.fake.add_worker("w1", ate::WorkerState::Active);
     r.control
         .create_template(&template("notes-1", &["/data"]))
         .await
@@ -231,7 +232,7 @@ async fn an_actor_goes_through_its_states() {
         .set_state(ATESPACE, "notes--a1", ate::ActorState::Crashed);
     let crashed = r.control.get_actor(ATESPACE, "notes--a1").await.unwrap();
     assert_eq!(crashed.state(), ate::ActorState::Crashed);
-    assert_eq!(crashed.crash_message(), Some("the sandbox was killed"));
+    assert_eq!(crashed.crash_message(), Some("gVisor sandbox exited"));
     let reverted = r.control.revert_actor(ATESPACE, "notes--a1").await.unwrap();
     assert_eq!(reverted.state(), ate::ActorState::Suspended);
     assert_eq!(reverted.crash_message(), None);
@@ -255,6 +256,7 @@ async fn an_actor_goes_through_its_states() {
 async fn an_actor_without_a_durable_directory_cannot_be_suspended() {
     // C1: its synchronous suspend fails and the actor ends crashed.
     let r = rig().await;
+    r.fake.add_worker("w1", ate::WorkerState::Active);
     r.control
         .create_template(&template("bare-1", &[]))
         .await
@@ -280,6 +282,7 @@ async fn an_actor_without_a_durable_directory_cannot_be_suspended() {
 #[tokio::test]
 async fn an_actor_is_pointed_at_another_template_only_when_suspended_and_alike() {
     let r = rig().await;
+    r.fake.add_worker("w1", ate::WorkerState::Active);
     for name in ["notes-1", "notes-2"] {
         r.control
             .create_template(&template(name, &["/data"]))
@@ -416,7 +419,9 @@ async fn workers_and_access_policies_are_read() {
         .iter()
         .map(|w| {
             (
-                w.metadata.as_ref().unwrap().name.as_str(),
+                // The API names a worker by its pod's UID; the pod's name is
+                // what the test gave.
+                w.worker_pod.as_str(),
                 w.status.as_ref().unwrap().state,
             )
         })
@@ -624,6 +629,7 @@ async fn each_class_of_call_has_its_own_limit() {
         c.limits.suspend = Duration::from_secs(5);
     })
     .await;
+    r.fake.add_worker("w1", ate::WorkerState::Active);
     r.control
         .create_template(&template("notes-1", &["/data"]))
         .await
