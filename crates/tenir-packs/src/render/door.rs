@@ -47,8 +47,8 @@
 //! team's agents are served from one host, [`HOST`], so a cookie that one
 //! team's agent or driver set would go, from a caller's cookie jar, to every
 //! other team's agent there. A caller's `cookie` goes before a route is
-//! chosen, so neither a driver nor an agent sees it, and the first filter
-//! ([`STRIP_FILTER`]), which is the last to see an answer, drops `set-cookie`
+//! chosen, so neither a driver nor an agent sees it, and the first filter,
+//! `strip_caller_headers`, which is the last to see an answer, drops `set-cookie`
 //! from every answer: an agent's, the headers a driver adds on an allowed
 //! request, a driver's refusal, and the door's own refusals. An agent tells
 //! a session by `Tenir-Session`, never by a cookie.
