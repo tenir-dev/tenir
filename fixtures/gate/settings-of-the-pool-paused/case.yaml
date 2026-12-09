@@ -1,0 +1,12 @@
+# The first pull request of Tenir's settings change of the worker pool that
+# restarts its workers while tasks run: the pool is under change at its
+# upgrade step `pool`, at the version it is at, with the schedules paused.
+# The keeper writes this marker alone at the same version, and the gate
+# judges it as the pool's upgrade step, which the charter asks ops for.
+base: built
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: component lab/tenir-workers at step pool of its upgrade, outcome: needs, from: [ops], class: platform-upgrade, why: authority.platform-upgrade is ask }
+  - { change: changelog lab/settings-tenir-workers-0123456789abcdef added, outcome: allowed }

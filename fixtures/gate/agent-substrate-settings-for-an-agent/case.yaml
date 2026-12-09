@@ -1,0 +1,15 @@
+# Tenir's settings change of Agent Substrate for a platform's first agent: the
+# router lists the door, team growth gets its atespace with its session driver
+# as editor, and the keeper becomes a global viewer. Each is a change of who
+# may reach what, `reach`, which the charter asks ops for. The installer's and
+# the access policy's files are what their sources render to.
+base: built
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "component lab/agent-substrate reconfigured: agentTeams", outcome: needs, from: [ops], class: reach, why: authority.reach is ask }
+  - { change: "component lab/agent-substrate reconfigured: globalViewers", outcome: needs, from: [ops], class: reach, why: authority.reach is ask }
+  - { change: "component lab/agent-substrate reconfigured: routerIdentities", outcome: needs, from: [ops], class: reach, why: authority.reach is ask }
+  - { change: generated platform/lab/system/agent-substrate/access-policy.yaml changed, outcome: allowed, why: what its sources render to }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml changed, outcome: allowed, why: what its sources render to }

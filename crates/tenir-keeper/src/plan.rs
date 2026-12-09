@@ -117,16 +117,57 @@ pub struct Settings {
     /// The pack's install steps that render a changed parameter, in the
     /// pack's order, each with the strictest class and undo among them.
     pub steps: Vec<PlannedStep>,
+    /// Whether the change restarts or removes workers: a new drain hook or
+    /// worker size changes the workers' pod template, and a smaller pool
+    /// removes workers. A worker that ends passes SIGTERM to its runs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restarts: bool,
+    /// Whether the change goes as the pool's upgrade step does for tasks:
+    /// it restarts or removes workers while the record has tasks, so the
+    /// schedules pause and the runs in flight end before it reaches the
+    /// cluster, and the schedules go on once the workers are ready.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pauses: bool,
+    /// Whether the change waits for the plan's removals: the pool loses its
+    /// drain hook only once the router has dropped the door and the door
+    /// has gone (design 19.7).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub after_removals: bool,
+}
+
+/// How the changelog entry of a settings change begins, and so the branches
+/// of its pull requests.
+pub const SETTINGS: &str = tenir_record::platform::SETTINGS_ENTRY;
+
+/// The step of a paused settings change in which the schedules are paused
+/// and Tenir waits for the runs in flight, before the new settings reach the
+/// cluster. Its marker stays at the pack's own step, which the gate knows.
+pub const PAUSE_STEP: &str = "pause";
+
+/// Whether `settings` opens before the plan's changes of components: every
+/// settings change does, but the one that takes the pool's hook off, which
+/// waits for the plan's removals.
+pub fn goes_now(settings: &Settings, plan: &Plan) -> bool {
+    !settings.after_removals || !plan.components.iter().any(|p| p.phase == Phase::Remove)
+}
+
+/// Whether a changelog entry's id names a settings change.
+pub fn is_settings(entry: &str) -> bool {
+    entry.starts_with(SETTINGS)
 }
 
 impl Settings {
-    /// The branch of its pull request: one for each component and set of
-    /// values, so that closing one declines those values alone.
-    pub fn branch(&self, prefix: &str) -> String {
+    /// The stem of its changelog entry and its branch: one for each
+    /// component, and for each change from the values in `platform.yaml` to
+    /// the values the workloads ask, so that closing one declines that
+    /// change alone. The same values asked from other ones are asked again.
+    pub fn stem(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         for change in &self.changes {
             hash.update(change.parameter.as_bytes());
+            hash.update([0]);
+            hash.update(format!("{:?}", change.from).as_bytes());
             hash.update([0]);
             hash.update(format!("{:?}", change.to).as_bytes());
             hash.update([0]);
@@ -135,7 +176,33 @@ impl Settings {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        format!("{prefix}settings/{}-{hex}", self.component.name)
+        format!("{SETTINGS}{}-{hex}", self.component.name)
+    }
+
+    /// The branch of its first pull request.
+    pub fn branch(&self, prefix: &str) -> String {
+        format!("{prefix}{}", self.stem())
+    }
+
+    /// The last of its parameters' classes in `ChangeClass`'s declaration
+    /// order: a label for its changelog entry, not a judgement of which is
+    /// stricter, since classes have no such order. The gate judges each
+    /// parameter by its own class.
+    pub fn class(&self) -> ChangeClass {
+        self.changes
+            .iter()
+            .map(|c| c.class)
+            .max()
+            .unwrap_or(ChangeClass::PlatformPatch)
+    }
+
+    /// The hardest undo among its parameters'.
+    pub fn undo(&self) -> UndoKind {
+        self.changes
+            .iter()
+            .map(|c| c.undo)
+            .max()
+            .unwrap_or(UndoKind::Revert)
     }
 }
 
@@ -154,6 +221,10 @@ pub struct Plan {
     pub summary: Vec<String>,
     /// What the charter's pins hold back, and why.
     pub blocked: Vec<String>,
+    /// By component, what ops declined before of the values its upgrade
+    /// brings, for the upgrade's words for ops.
+    #[serde(skip)]
+    pub declined_before: BTreeMap<String, String>,
 }
 
 impl Plan {
@@ -376,6 +447,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     let mut components = Vec::new();
     let mut settings = Vec::new();
     let mut blocked = Vec::new();
+    let mut declined_before = BTreeMap::new();
     for (pack_name, reason, mut parameters) in wanted {
         let Some(pack) = packs.get(pack_name) else {
             continue;
@@ -386,6 +458,11 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         let pin = pin_of(charter, pack_name, inputs);
         let (phase, steps): (Phase, Vec<&tenir_packs::model::Step>) = match existing {
             None => {
+                if compare
+                    && let Some(words) = declined_install_words(record, cluster, name.as_str())
+                {
+                    declined_before.insert(name.to_string(), words);
+                }
                 // A new install's Job may be tried again. An upgrade drops
                 // this: the Job then runs at its last step alone, on what has
                 // moved already.
@@ -396,8 +473,15 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             }
             Some(found) if found.version == version && found.change.is_none() => {
                 if compare
-                    && let Some(change) =
-                        settings_of(record, packs, pack, found, reason, &parameters)
+                    && let Some(change) = settings_of(
+                        record,
+                        packs,
+                        pack,
+                        found,
+                        reason,
+                        &parameters,
+                        Workloads { tasks, agents },
+                    )
                 {
                     settings.push(change);
                 }
@@ -407,6 +491,26 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             // The release that plans an upgrade is the one it moves to, so the
             // steps that the release moved from renders are not its own.
             Some(found) => {
+                // A settings change that ops declined leaves the plan once the
+                // component is no longer at this release's version, and its
+                // upgrade then brings those values: it says so.
+                if compare
+                    && let Some(change) = settings_of(
+                        record,
+                        packs,
+                        pack,
+                        found,
+                        reason,
+                        &parameters,
+                        Workloads { tasks, agents },
+                    )
+                    && let Some(id) = crate::execute::declined_as(record, cluster, &change.stem())
+                {
+                    declined_before.insert(
+                        name.to_string(),
+                        declined_words(&change, &format!("changelog/{cluster}/{id}.yaml")),
+                    );
+                }
                 // What ops set themselves, a parameter that nothing fills,
                 // moves with the component.
                 for parameter in pack.parameters.iter().filter(|p| p.from.is_none()) {
@@ -498,12 +602,21 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             mirror::copies(packs, &target, registry)
         })
         .unwrap_or_default();
-    // Settings come before what is installed on them, in the order of the
-    // packs' needs.
+    // Settings come before what is installed on them, and grants come last
+    // (design 19.7): the worker pool's change first, then Agent
+    // Substrate's, then the install that needs them, so that ops who decline
+    // the pool's change have granted nothing yet. The pool's change that
+    // takes its drain hook off waits for the plan's removals instead: the
+    // router drops the door, then the door goes, then the pool loses its
+    // hook.
     settings.sort_by_key(|s: &Settings| {
-        packs
-            .get(s.component.pack.as_str())
-            .map_or(0, |p| p.pin.needs.len())
+        (
+            s.after_removals,
+            s.component.pack.as_str() != tenir_packs::index::WORKER_POOL,
+            packs
+                .get(s.component.pack.as_str())
+                .map_or(0, |p| p.pin.needs.len()),
+        )
     });
     let mut summary = settings.iter().flat_map(settings_words).collect::<Vec<_>>();
     summary.extend(self::summary(&components, packs, &size));
@@ -513,13 +626,42 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         settings,
         summary,
         blocked,
+        declined_before,
     }
+}
+
+/// The settings change the workloads ask of `component`, as if no change
+/// were under way on it: what a paused settings change brings once the runs
+/// in flight have ended.
+pub fn settings_for(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    inputs: &Inputs,
+    component: &str,
+) -> Option<Settings> {
+    let mut record = record.clone();
+    let platform = record.platforms.get_mut(cluster)?;
+    for c in &mut platform.components {
+        if c.name.as_str() == component {
+            c.change = None;
+        }
+    }
+    plan(&record, cluster, packs, inputs)
+        .settings
+        .into_iter()
+        .find(|s| s.component.name.as_str() == component)
 }
 
 /// The parameters a settings change compares, by pack: those the workload
 /// types decide. Nothing else changes at the same version, as on `main`.
-fn compared(pack: &str) -> &'static [&'static str] {
+/// Without an agent, the pool's size is left as it is, as on `main`: a
+/// record of tasks alone on a platform that still carries an agent's
+/// settings only takes those settings off, and does not resize its pool for
+/// each task it gains.
+fn compared(pack: &str, agents: bool) -> &'static [&'static str] {
     match pack {
+        "worker-pool" if !agents => &["preStopSeconds"],
         "agent-substrate" => &[
             "routerIdentities",
             "globalOwners",
@@ -558,6 +700,43 @@ fn had_agents(platform: &tenir_record::Platform) -> bool {
     })
 }
 
+/// Which workload types the record has accepted.
+#[derive(Debug, Clone, Copy)]
+struct Workloads {
+    tasks: bool,
+    agents: bool,
+}
+
+/// A number from a parameter, written as a number or as text.
+fn count(value: Option<&Parameter>) -> Option<i64> {
+    match value? {
+        Parameter::Number(n) => Some(*n),
+        Parameter::Text(t) => t.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Whether a change of the worker pool's settings restarts or removes
+/// workers. Agent Substrate v1.0.1's atecontroller copies the WorkerPool's
+/// `template.resources` into the pod template of its Deployment
+/// (`cmd/atecontroller/internal/controllers/workerpool_apply.go`), so a new
+/// worker size rolls every worker; the drain hook's Job patches that pod
+/// template, so a new hook rolls them too; a smaller `size` lowers the
+/// Deployment's replicas, and Kubernetes ends the workers it picks. A
+/// larger pool only adds workers, and a hook taken out of the record stays
+/// on the Deployment, so neither restarts any.
+fn restarts(changes: &[Setting]) -> bool {
+    changes.iter().any(|c| match c.parameter.as_str() {
+        "preStopSeconds" => c.to.is_some(),
+        "workerCpu" | "workerMemory" => true,
+        "size" => match (count(c.from.as_ref()), count(c.to.as_ref())) {
+            (Some(from), Some(to)) => to < from,
+            _ => true,
+        },
+        _ => false,
+    })
+}
+
 /// The settings change of `found`, installed at this release's version,
 /// towards `wanted`: nothing when the compared parameters are the same.
 fn settings_of(
@@ -567,8 +746,9 @@ fn settings_of(
     found: &Component,
     reason: &str,
     wanted: &BTreeMap<String, Parameter>,
+    workloads: Workloads,
 ) -> Option<Settings> {
-    let changes: Vec<Setting> = compared(pack.name.as_str())
+    let changes: Vec<Setting> = compared(pack.name.as_str(), workloads.agents)
         .iter()
         .filter_map(|name| {
             let (from, to) = (
@@ -626,10 +806,19 @@ fn settings_of(
             })
         })
         .collect();
+    let pool = pack.name.as_str() == tenir_packs::index::WORKER_POOL;
+    let restarts = pool && restarts(&changes);
+    let after_removals = pool
+        && changes
+            .iter()
+            .any(|c| c.parameter == "preStopSeconds" && c.to.is_none());
     Some(Settings {
         component,
         changes,
         steps,
+        restarts,
+        pauses: restarts && workloads.tasks,
+        after_removals,
     })
 }
 
@@ -657,6 +846,27 @@ fn entries(value: Option<&Parameter>) -> BTreeSet<String> {
     }
 }
 
+/// Who an identity on the router's list is, in words.
+fn identity(id: &str) -> String {
+    match id {
+        DOOR_IDENTITY => "the door".to_owned(),
+        id if id.ends_with("/sa/ax-server") => "AX's server".to_owned(),
+        id if id.ends_with("/sa/tenir-keeper") => "the keeper".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// A parameter's value as text, empty when absent.
+fn plain(value: Option<&Parameter>) -> String {
+    value
+        .map(|p| match p {
+            Parameter::Text(t) => t.clone(),
+            Parameter::Number(n) => n.to_string(),
+            other => format!("{other:?}"),
+        })
+        .unwrap_or_default()
+}
+
 /// A settings change in words for ops: what changes, what runs again, and
 /// what it lets whom do.
 pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
@@ -680,12 +890,17 @@ pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
             format!("Its {} steps run again.", steps.join(" and "))
         }
     )];
-    let identity = |id: &str| match id {
-        DOOR_IDENTITY => "the door".to_owned(),
-        id if id.ends_with("/sa/ax-server") => "AX's server".to_owned(),
-        id if id.ends_with("/sa/tenir-keeper") => "the keeper".to_owned(),
-        other => other.to_owned(),
-    };
+    // The installer's Job is the whole deploy of Agent Substrate.
+    if component.pack.as_str() == "agent-substrate" && steps.contains(&"install") {
+        lines.push(format!(
+            "Its install step is the installer's whole deploy of Agent Substrate, run again as cluster-admin with the new settings. Tenir does not wait for it: look at the Job agent-substrate-install in tenir-install once Argo CD has applied the change.{}",
+            if component.parameters.get(TRY_AGAIN) == Some(&Parameter::Flag(true)) {
+                " A run that fails is tried again twice."
+            } else {
+                " This platform was installed without tryAgain, so a run that fails is not tried again, and the keeper's next change does not wait for it."
+            }
+        ));
+    }
     let mut pool = false;
     for change in &settings.changes {
         let (from, to) = (entries(change.from.as_ref()), entries(change.to.as_ref()));
@@ -695,17 +910,16 @@ pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
             "routerIdentities" => {
                 for id in added {
                     lines.push(match identity(id).as_str() {
-                        "the door" => "Its router lets the door reach every actor.".into(),
+                        "the door" => "Its router lets the door reach every actor. The router admits the door before the door is installed: the door's install comes next, and nothing else of the plan opens before it. If ops decline the door's install, the door's identity stays on the router's list with no door behind it, and whoever can create the account door in tenir-door could reach every actor, until the agents retire or ops take this change back.".into(),
                         "AX's server" => {
-                            "Its router lets AX's server run commands in tasks that have debug on."
-                                .into()
+                            "Its router lets AX's server run commands in tasks that have debug on. AX's install, if the plan has it, comes next.".into()
                         }
                         who => format!("Its router admits {who}."),
                     });
                 }
                 for id in gone {
                     lines.push(match identity(id).as_str() {
-                        "the door" => "Its router no longer lets the door reach any actor.".into(),
+                        "the door" => "Its router no longer lets the door reach any actor. The door's removal comes after this change, so that no identity on the router's list is left without its component.".into(),
                         who => format!("Its router no longer admits {who}."),
                     });
                 }
@@ -746,7 +960,7 @@ pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
                 }
                 for team in gone {
                     lines.push(format!(
-                        "The access Job no longer writes team {team}'s access policy. Team {team}'s atespace stays as it is: Tenir deletes none."
+                        "The access Job no longer writes team {team}'s access policy. Team {team}'s atespace stays as it is, with its access policy, which still names its session driver's account, system:serviceaccount:tenir-runs-{team}:session-driver, as editor: Tenir deletes neither, and ops delete them if they want them gone."
                     ));
                 }
             }
@@ -754,7 +968,7 @@ pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
                 Some(Parameter::Text(seconds)) => format!(
                     "Each worker holds SIGTERM back {seconds} seconds when its pod ends, so that the session drivers suspend its sessions first. A Job applies the hook to atecontroller's Deployment of the pool, with a Role that may patch that Deployment alone."
                 ),
-                _ => "The pack renders no drain hook any more: its Job, ConfigMap, Role and account leave the record. The hook that the Job applied stays on atecontroller's Deployment: nothing removes it yet.".into(),
+                _ => "The pack renders no drain hook any more: its Job, ConfigMap, Role and account leave the record. The hook that the Job applied stays on atecontroller's Deployment: nothing removes it yet, and no worker restarts.".into(),
             }),
             _ => pool = true,
         }
@@ -763,24 +977,20 @@ pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
         // A value before or after the change: the component's own where it
         // does not change.
         let size = |after: bool, name: &str| -> String {
-            settings
-                .changes
-                .iter()
-                .find(|c| c.parameter == name)
-                .and_then(|c| {
-                    if after {
-                        c.to.as_ref()
-                    } else {
-                        c.from.as_ref()
-                    }
-                })
-                .or_else(|| component.parameters.get(name))
-                .map(|p| match p {
-                    Parameter::Text(t) => t.clone(),
-                    Parameter::Number(n) => n.to_string(),
-                    other => format!("{other:?}"),
-                })
-                .unwrap_or_default()
+            plain(
+                settings
+                    .changes
+                    .iter()
+                    .find(|c| c.parameter == name)
+                    .and_then(|c| {
+                        if after {
+                            c.to.as_ref()
+                        } else {
+                            c.from.as_ref()
+                        }
+                    })
+                    .or_else(|| component.parameters.get(name)),
+            )
         };
         let (before, after) = (false, true);
         lines.push(format!(
@@ -793,7 +1003,156 @@ pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
             size(after, "workerMemory"),
         ));
     }
+    if settings.restarts {
+        let rolls = settings.changes.iter().any(|c| {
+            matches!(c.parameter.as_str(), "workerCpu" | "workerMemory")
+                || (c.parameter == "preStopSeconds" && c.to.is_some())
+        });
+        lines.push(if rolls {
+            "Every worker restarts: the change is in the workers' pod template, so atecontroller's Deployment replaces them, a tenth of them at a time, once Argo CD has applied it. A worker that ends passes SIGTERM to the runs and sessions on it.".to_owned()
+        } else {
+            "The pool has fewer workers: the Deployment ends the ones Kubernetes picks, once Argo CD has applied the change. A worker that ends passes SIGTERM to the runs and sessions on it.".to_owned()
+        });
+        lines.push(if settings.pauses {
+            "So the change goes as the pool's upgrade step does for tasks: this pull request pauses every task's schedule, Tenir waits for the runs in flight to end, the next pull request brings the new settings, and the schedules go on only once every worker is the new one. If ops close that next pull request, or the change fails, the pause is lifted again or said in the status, never left without a word.".to_owned()
+        } else {
+            "The record has no task, so no run is cut and no schedule pauses.".to_owned()
+        });
+        let hooked = settings
+            .changes
+            .iter()
+            .find(|c| c.parameter == "preStopSeconds")
+            .map_or_else(
+                || filled(component.parameters.get("preStopSeconds")).is_some(),
+                |c| c.from.is_some(),
+            );
+        lines.push(if hooked {
+            "Sessions are not paused: each worker holds SIGTERM back while its team's session driver suspends the sessions on it, and the next request resumes each on another worker.".to_owned()
+        } else {
+            "No session runs on the workers yet: the door is installed after this change, so no session is cut.".to_owned()
+        });
+    }
     lines
+}
+
+/// The words for ops of an upgrade that brings the values of `change`,
+/// which ops declined in the settings change whose entry is `file`.
+fn declined_words(change: &Settings, file: &str) -> String {
+    let values: Vec<String> = change
+        .changes
+        .iter()
+        .map(|c| {
+            let from = plain(c.from.as_ref());
+            let to = plain(c.to.as_ref());
+            format!(
+                "`{}` {} to {}",
+                c.parameter,
+                if from.is_empty() { "(none)" } else { &from },
+                if to.is_empty() { "(none)" } else { &to }
+            )
+        })
+        .collect();
+    format!(
+        "Ops declined these values of {name} before, and the record holds that decline, in {file}: {}. This upgrade brings them all the same: the decline held the plan only while {name} stayed at the version it was declined at.",
+        values.join("; "),
+        name = change.component.name
+    )
+}
+
+/// The words for ops of an install of `component` when the record holds a
+/// declined settings change of it: the decline's entry does not keep its
+/// values, so the install is not compared with them, and says so.
+fn declined_install_words(record: &Snapshot, cluster: &Name, component: &str) -> Option<String> {
+    let prefix = format!("{SETTINGS}{component}-");
+    let files: Vec<String> = record
+        .changelog
+        .iter()
+        .filter(|((c, id), entry)| {
+            c == cluster
+                && id.as_str().starts_with(&prefix)
+                && entry.outcome == Some(tenir_record::changelog::Outcome::Declined)
+        })
+        .map(|((_, id), _)| format!("changelog/{cluster}/{id}.yaml"))
+        .collect();
+    (!files.is_empty()).then(|| {
+        format!(
+            "Ops declined a settings change of {component} before, and the record holds that decline, in {}. This install brings the parameters the workloads ask now, and Tenir does not compare them with the declined ones.",
+            files.join(", ")
+        )
+    })
+}
+
+/// Why the plan waits on a declined settings change, and what waits: one
+/// sentence for the status, from the values the change would bring.
+pub(crate) fn held_words(settings: &Settings, waiting: &[Planned]) -> String {
+    let mut why = Vec::new();
+    for change in &settings.changes {
+        let (from, to) = (entries(change.from.as_ref()), entries(change.to.as_ref()));
+        match change.parameter.as_str() {
+            "routerIdentities" => {
+                for id in to.difference(&from) {
+                    why.push(format!("the router would not admit {}", identity(id)));
+                }
+                for id in from.difference(&to) {
+                    why.push(format!("{} would stay on the router's list", identity(id)));
+                }
+            }
+            "globalOwners" if !to.is_empty() => {
+                why.push("AX's server would own nothing of Agent Substrate".into());
+            }
+            "globalViewers" if !to.is_empty() => {
+                why.push("the keeper could not read Agent Substrate's state".into());
+            }
+            "agentTeams" => {
+                for team in to.difference(&from) {
+                    why.push(format!(
+                        "team {team} would have no atespace for its session driver"
+                    ));
+                }
+                for team in from.difference(&to) {
+                    why.push(format!(
+                        "team {team}'s access policy would still be written"
+                    ));
+                }
+            }
+            "preStopSeconds" if change.to.is_some() => why
+                .push("the workers would end without holding SIGTERM back for the sessions".into()),
+            "preStopSeconds" => why.push("the drain hook's Job and Role would stay".into()),
+            "size" | "workerCpu" | "workerMemory" => {
+                why.push("the pool would not have the room the workloads need".into());
+            }
+            _ => {}
+        }
+    }
+    why.dedup();
+    let changes: Vec<String> = waiting
+        .iter()
+        .map(|p| {
+            let verb = match p.phase {
+                Phase::Install => "install",
+                Phase::Upgrade => "move to",
+                Phase::Remove => "removal",
+            };
+            match p.phase {
+                Phase::Upgrade => format!("{}'s {verb} {}", p.component.name, p.component.version),
+                _ => format!("{}'s {verb}", p.component.name),
+            }
+        })
+        .collect();
+    let what = if changes.is_empty() {
+        "Every change of the plan waits on it".to_owned()
+    } else {
+        format!(
+            "{} {} on it, with every other change of the plan",
+            changes.join(", "),
+            if changes.len() == 1 { "waits" } else { "wait" }
+        )
+    };
+    if why.is_empty() {
+        format!("{what}.")
+    } else {
+        format!("{what}: without it, {}.", why.join("; "))
+    }
 }
 
 /// The teams with an accepted agent, by name: a workload of the type agent
