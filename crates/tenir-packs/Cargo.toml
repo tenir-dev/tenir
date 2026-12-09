@@ -14,7 +14,6 @@ homepage.workspace = true
 readme.workspace = true
 
 [dependencies]
-# Agent Substrate's access-policy.yaml defines a macro.
 minijinja = { workspace = true, features = ["macros"] }
 serde.workspace = true
 serde-saphyr.workspace = true
