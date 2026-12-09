@@ -98,8 +98,9 @@ impl AgentFile {
     ///
     /// The driver's read does not run the checks of a template against its
     /// version (image, kept directories, limits, ready path): the driver
-    /// creates what the file holds, and the renderer and the gate have
-    /// already held it to its version.
+    /// creates what the file holds, takes what a version keeps, runs and may
+    /// use from its template, and the renderer and the gate have already held
+    /// the template to its version.
     pub fn read_for_driver(text: &str) -> Result<DriverFile, Vec<FieldError>> {
         let value = yaml_value(text).map_err(|e| vec![e])?;
         let raw: RawFile = serde_path_to_error::deserialize(value).map_err(|e| {
@@ -119,19 +120,29 @@ impl AgentFile {
             let entries: Vec<usize> = (0..raw.templates.len())
                 .filter(|i| version_of(&raw.templates[*i]) == Some(v.name.as_str()))
                 .collect();
-            let template = match entries.as_slice() {
-                [] => Err(vec![FieldError::new(
-                    format!("settings.versions[{j}]"),
-                    format!("{} has no template", v.name),
-                )]),
-                [i] => read_entry(&raw.agent, *i, &raw.templates[*i]),
-                [_, second, ..] => Err(vec![FieldError::new(
-                    format!("templates[{second}].version"),
-                    format!("{} has more than one template", v.name),
-                )]),
+            let (name, template) = match entries.as_slice() {
+                [] => (
+                    None,
+                    Err(vec![FieldError::new(
+                        format!("settings.versions[{j}]"),
+                        format!("{} has no template", v.name),
+                    )]),
+                ),
+                [i] => (
+                    name_of(&raw.templates[*i]).map(str::to_owned),
+                    read_entry(&raw.agent, *i, &raw.templates[*i]),
+                ),
+                [_, second, ..] => (
+                    None,
+                    Err(vec![FieldError::new(
+                        format!("templates[{second}].version"),
+                        format!("{} has more than one template", v.name),
+                    )]),
+                ),
             };
             versions.push(DriverVersion {
                 version: v.name.clone(),
+                name,
                 template,
             });
         }
@@ -185,6 +196,11 @@ fn version_of(entry: &serde_json::Value) -> Option<&str> {
     entry.get("version")?.as_str()
 }
 
+/// The template's name that an entry gives, if it gives one.
+fn name_of(entry: &serde_json::Value) -> Option<&str> {
+    entry.get("name")?.as_str()
+}
+
 /// One template entry, read whole and checked against its own content. `i`
 /// is its place in `templates`.
 fn read_entry(
@@ -232,6 +248,10 @@ pub struct DriverFile {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DriverVersion {
     pub version: Name,
+    /// The template's name as the version's entry gives it, usable or not,
+    /// so that a report can name the template. None when the version has no
+    /// entry, more than one, or an entry without a name.
+    pub name: Option<String>,
     /// The usable template, or why this version cannot be used. Each error's
     /// field is a path in the file.
     pub template: Result<VersionTemplate, Vec<FieldError>>,
@@ -268,6 +288,14 @@ fn check_outside(
             ),
         );
     }
+    for (j, v) in settings.versions.iter().enumerate() {
+        if v.ready.is_none() {
+            errors.push(
+                format!("settings.versions[{j}].ready"),
+                "name the ready path: an agent's template always has a wakeup probe",
+            );
+        }
+    }
     for (i, rule) in egress.iter().enumerate() {
         rule.check(i, errors);
     }
@@ -299,14 +327,6 @@ impl Validate for AgentFile {
     fn validate(&self) -> Vec<FieldError> {
         let mut errors = Errors::default();
         check_outside(&self.agent, &self.settings, &self.egress, &mut errors);
-        for (j, v) in self.settings.versions.iter().enumerate() {
-            if v.ready.is_none() {
-                errors.push(
-                    format!("settings.versions[{j}].ready"),
-                    "name the ready path: an agent's template always has a wakeup probe",
-                );
-            }
-        }
 
         let mut seen: Vec<&Name> = Vec::new();
         for (i, t) in self.templates.iter().enumerate() {
