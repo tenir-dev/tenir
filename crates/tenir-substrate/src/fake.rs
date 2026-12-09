@@ -54,7 +54,7 @@
 //! | A worker removed without warning ([`Fake::remove_worker`]) crashes its actors at once: `worker pod went away while hosting the actor`; a revert and a request resume them on another worker with the last durable files | C6, killed (`13/checks-c/c06.log:121-139`) | SEEN |
 //! | A delete with a uid or a version that is not the object's (`DeleteOptions`: a later actor or policy under the same name) is refused and removes nothing | the proto (`DeleteOptions`: "delete only if the resource still has this uid") | PROTO; ASSUMED: the code `FAILED_PRECONDITION` and the text. The driver reads the actor after any failed delete and does not depend on the code |
 //! | A slow delete ([`Fake::delete_slowly`]): `DeleteActor` answers, and the actor reads `DELETING` until the stand-in's clock has moved on by the time set; then it goes, with its egress policy | the proto (`ActorState.DELETING`); no check saw an actor in that state | PROTO for the state; ASSUMED: how long it lasts, that the call answers before the actor goes, and that a repeat of the delete answers as the first did |
-//! | A delete that leaves the egress policy behind ([`Fake::delete_leaves_policy`]): the actor goes and its policy stays, held under the actor's name, until it is deleted by its own uid; a create of a policy under that name is `ALREADY_EXISTS` | nothing: the proto says the policy goes with the actor | ASSUMED, all of it: a case the session driver must survive, not one seen |
+//! | A delete that leaves the egress policy behind ([`Fake::delete_leaves_policy`]): the actor goes and its policy stays, held under the actor's name, until it is deleted by its own uid (a delete of it that sends no uid is refused `FAILED_PRECONDITION`, so a test sees the uid was sent); a create of a policy under that name is `ALREADY_EXISTS` | nothing: the proto says the policy goes with the actor | ASSUMED, all of it: a case the session driver must survive, not one seen |
 //! | `DeleteActor` removes an actor at once, in any state, with its egress policy | C9 (`13/checks-a/c09.log:27`: `DeleteActor` answered ok in 17 ms), C7 (`13/checks-b/c07.log:95`); the proto (`DeleteActor`: a running actor's workload is terminated and its worker released before the record is removed) | SEEN that a call answered ok. PROTO for a running actor. ASSUMED: the removal is at once in every state, with no `DELETING` step in between, and the policy goes with it. The session driver does not rely on either: it reads the actor after a delete (one still there is "deleting", and an open of it waits), and deletes a policy left behind |
 //! | The router ([`Fake::request`]) answers `404 actor <atespace>/<name> not found` for an actor that does not exist | nothing: no trace has the text | ASSUMED: the status and the text |
 //! | A template cannot be deleted while actors point at it | nothing | ASSUMED: the code and the text |
@@ -237,6 +237,12 @@ struct State {
     deleting: BTreeMap<Key, SystemTime>,
     /// Whether a delete leaves the actor's egress policy behind.
     leave_policy: bool,
+    /// The policies a delete left behind, which are deleted only by their
+    /// own uid.
+    left_behind: BTreeSet<Key>,
+    /// The uid each `DeleteActorEgressPolicy` sent, in order: empty when it
+    /// sent none.
+    policy_deletes: Vec<String>,
     page_size: usize,
     require_token: Option<String>,
 }
@@ -367,6 +373,8 @@ fn finish_deletes(s: &mut State) {
         s.rt.remove(&k);
         if !s.leave_policy {
             s.egress.remove(&k);
+        } else if s.egress.contains_key(&k) {
+            s.left_behind.insert(k.clone());
         }
     }
 }
@@ -803,6 +811,12 @@ impl Fake {
             .in_flight
             .get(method)
             .map_or(0, |(_, most)| *most)
+    }
+
+    /// The uid that each `DeleteActorEgressPolicy` sent, in order: empty
+    /// when it sent none.
+    pub fn policy_deletes(&self) -> Vec<String> {
+        self.lock().policy_deletes.clone()
     }
 
     /// How many calls of `method` are in the server now.
@@ -1816,6 +1830,8 @@ impl Service for Fake {
         s.rt.remove(&k);
         if !s.leave_policy {
             s.egress.remove(&k);
+        } else if s.egress.contains_key(&k) {
+            s.left_behind.insert(k.clone());
         }
         Ok(Response::new(actor))
     }
@@ -1910,11 +1926,24 @@ impl Service for Fake {
         let k = reference(&r.actor)?;
         check_policy_name(&r.name)?;
         let mut s = self.lock();
+        let uid = r
+            .options
+            .as_ref()
+            .map(|o| o.uid.clone())
+            .unwrap_or_default();
+        s.policy_deletes.push(uid.clone());
         let held = s
             .egress
             .get(&k)
             .ok_or_else(|| not_found("egress policy of actor", &k))?;
+        if uid.is_empty() && s.left_behind.contains(&k) {
+            return Err(Status::failed_precondition(format!(
+                "the egress policy of actor {}/{} was left behind by a delete, and is deleted only by its own uid",
+                k.0, k.1
+            )));
+        }
         precondition(&r.options, &held.metadata, "egress policy of actor", &k)?;
+        s.left_behind.remove(&k);
         Ok(Response::new(s.egress.remove(&k).expect("read above")))
     }
 

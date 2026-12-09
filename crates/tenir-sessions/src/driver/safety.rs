@@ -791,8 +791,10 @@ async fn a_delete_that_races_a_pass_leaves_the_count_true() {
         open(&r, &agent, &session(&nightly(), "b")).await.unwrap();
         assert_eq!(held(&r), Some(2));
         let b = r.fake.actors(TEAM)[1].clone();
-        // The delete's read-back waits, so the pass runs in between.
-        r.fake.delay("GetActor", Duration::from_millis(300));
+        // The delete's read-back waits, so the pass runs in between: a
+        // second, in real time (the stand-in's server is real), wide enough
+        // that a slow runner still lists while it waits.
+        r.fake.delay("GetActor", Duration::from_secs(1));
         let early = stamp_first.then(|| r.driver.count_stamp());
         let pass = async {
             while r.fake.count("DeleteActor") == 0 {
@@ -801,6 +803,10 @@ async fn a_delete_that_races_a_pass_leaves_the_count_true() {
             let stamp = early.unwrap_or_else(|| r.driver.count_stamp());
             let listed = r.driver.actors().await.unwrap();
             assert_eq!(listed.len(), 1, "the delete has landed");
+            // The race is run, not skipped: the delete is still under way
+            // (its read-back waits), so its own end has not moved the count.
+            assert_eq!(r.fake.in_server("GetActor"), 1, "the read-back waits");
+            assert_eq!(held(&r), Some(2));
             r.driver.recount(stamp, &listed);
         };
         let (deleted, ()) = tokio::join!(r.driver.delete_session(&b), pass);
@@ -813,6 +819,61 @@ async fn a_delete_that_races_a_pass_leaves_the_count_true() {
             .unwrap_err();
         assert!(matches!(error, OpenError::Full { max: 2, .. }), "{error:?}");
     }
+}
+
+/// S35 a: an open whose future is dropped between the start of its counted
+/// create and its end (the door's check times out and drops its handler)
+/// does not leave the change under way for good: the next pass corrects the
+/// agent's count. Here a session is deleted behind the driver's back while
+/// the count says 2: the pass's list says 1, and is used.
+#[tokio::test]
+async fn an_open_dropped_in_the_middle_of_its_create_leaves_the_count_correctable() {
+    let r = rig().await;
+    let agent = file_with_max(3);
+    open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    open(&r, &agent, &session(&nightly(), "b")).await.unwrap();
+    assert_eq!(held(&r), Some(2));
+    // The create waits in the server; the open is dropped while it waits.
+    r.fake.delay("CreateActor", Duration::from_secs(30));
+    let asking = session(&nightly(), "c");
+    let dropped = tokio::time::timeout(Duration::from_secs(10), async {
+        let opening = open(&r, &agent, &asking);
+        tokio::pin!(opening);
+        loop {
+            tokio::select! {
+                opened = &mut opening => panic!("the open ended: {opened:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {
+                    if r.fake.in_server("CreateActor") == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        // `opening` is dropped here, between the start and the end.
+    })
+    .await;
+    assert!(dropped.is_ok(), "the create reached the server");
+    r.fake.delay("CreateActor", Duration::ZERO);
+    assert_eq!(held(&r), None, "an outcome nobody knows forgets the count");
+    // Behind the driver's back, one session goes.
+    let b = r.fake.actors(TEAM)[1].clone();
+    r.control
+        .delete_actor(TEAM, b.name(), b.uid())
+        .await
+        .unwrap();
+    // The next pass lists and corrects the count.
+    let stamp = r.driver.count_stamp();
+    let listed = r.driver.actors().await.unwrap();
+    assert_eq!(listed.len(), 1, "the dropped create made nothing");
+    r.driver.recount(stamp, &listed);
+    assert_eq!(held(&r), Some(1));
+    // And the cap holds by it: two more open, the next is refused.
+    open(&r, &agent, &session(&nightly(), "c")).await.unwrap();
+    open(&r, &agent, &session(&nightly(), "d")).await.unwrap();
+    let error = open(&r, &agent, &session(&nightly(), "e"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, OpenError::Full { max: 3, .. }), "{error:?}");
 }
 
 /// S33 c: a delete that Substrate has taken and still works on. The stand-in
@@ -860,9 +921,13 @@ async fn a_policy_a_delete_leaves_behind_is_deleted_by_its_uid() {
     let agent = file_with_max(2);
     open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
     let a = r.fake.actors(TEAM)[0].clone();
+    let policy_uid = r.fake.egress(TEAM, a.name()).unwrap().metadata.unwrap().uid;
+    assert!(!policy_uid.is_empty());
     r.fake.delete_leaves_policy(true);
     assert_eq!(r.driver.delete_session(&a).await.unwrap(), Deleted::Now);
-    assert_eq!(r.fake.count("DeleteActorEgressPolicy"), 1);
+    // The policy's own uid was sent, the one it had before the delete (the
+    // stand-in refuses a delete of a policy left behind that sends none).
+    assert_eq!(r.fake.policy_deletes(), [policy_uid]);
     assert!(r.fake.egress(TEAM, a.name()).is_none(), "nothing is left");
     assert_eq!(held(&r), Some(0));
     // A later session under the name gets a policy of its own.
@@ -1089,10 +1154,12 @@ async fn a_pass_reads_the_policies_with_a_bounded_number_in_flight() {
     let r = rig().await;
     let agent = file_with_max(100);
     sessions_of(&r, &agent, 48).await;
-    // 48 reads that each wait 200 ms in the server, which counts how many
-    // are in it at once (S33 c: by counting, not by timing).
-    r.fake
-        .delay("GetActorEgressPolicy", Duration::from_millis(200));
+    // 48 reads that each wait a second in the server, which counts how many
+    // are in it at once (S33 c: by counting, not by timing). The second is
+    // real time (the stand-in's server is real, so tokio's clock cannot be
+    // paused): wide enough that 16 arrive while the first waits, on a slow
+    // runner too.
+    r.fake.delay("GetActorEgressPolicy", Duration::from_secs(1));
     let actors = r.driver.actors().await.unwrap();
     let done = r.driver.bring_reach(&agent, &actors).await;
     assert_eq!(done.len(), 48);

@@ -1061,11 +1061,25 @@ async fn assumed_a_delete_can_leave_the_egress_policy_behind() {
         r.control.create_egress_policy(A, "a", &[]).await,
         Err(Error::AlreadyExists(_))
     ));
+    // It goes by its own uid alone: a delete that sends none is refused,
+    // and one that sends another's is too.
+    assert!(matches!(
+        r.control.delete_egress_policy(A, "a", "").await,
+        Err(Error::FailedPrecondition(_))
+    ));
+    assert!(matches!(
+        r.control.delete_egress_policy(A, "a", "not-its-uid").await,
+        Err(Error::FailedPrecondition(_))
+    ));
     let policy_uid = left.metadata.as_ref().unwrap().uid.clone();
     r.control
         .delete_egress_policy(A, "a", &policy_uid)
         .await
         .unwrap();
+    assert_eq!(
+        r.fake.policy_deletes(),
+        ["", "not-its-uid", policy_uid.as_str()]
+    );
     r.control.create_egress_policy(A, "a", &[]).await.unwrap();
 }
 

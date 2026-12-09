@@ -42,14 +42,22 @@
 //!
 //! What that bounds. [`Leadership`] stops acting `margin` before the lease
 //! could run out, and the other replica takes it only after it has seen the
-//! lease unchanged for a whole `duration`; so no write is *sent* after the
-//! other replica may act. What a check cannot undo is a write Substrate
-//! already received: giving a call up resets its stream, and Substrate may
-//! still carry it out, during the margin or after. So the harm is bounded by
-//! the writes in flight at the moment this replica stopped acting, one for
-//! each operation then under way, and for the cap by one create for each
-//! agent, because a replica opens one session of an agent at a time under
-//! that agent's lock. What the next leader finds: a create that landed finds
+//! lease unchanged for a whole `duration`, each on its own monotonic clock.
+//! A pause of the process or its container is counted by that clock. A
+//! suspend of the whole node is not, and a replica that wakes from one finds
+//! its wall clock ahead of its monotonic clock: by more than the margin, and
+//! it treats its lease as lapsed until its next renewal answers. So no write
+//! *passes its check* after the other replica may act. What is left is a
+//! stall between the check and the bytes leaving, longer than the margin: a
+//! thread not scheduled, or the node suspended, at that moment. The write
+//! then leaves late, one for each call that was between the two, however
+//! late it is. What a check cannot undo either is a write Substrate already
+//! received: giving a call up resets its stream, and Substrate may still
+//! carry it out, during the margin or after. So the harm is bounded by the
+//! writes in flight at the moment this replica stopped acting, one for each
+//! operation then under way, and for the cap by one create for each agent,
+//! because a replica opens one session of an agent at a time under that
+//! agent's lock. What the next leader finds: a create that landed finds
 //! `ALREADY_EXISTS` at its own open, and its count lists afresh in its new
 //! term; a policy write that landed late is brought back to the file's rules
 //! by its passes; a suspend that went on is `SUSPENDED`, or `SUSPENDING`,
@@ -343,6 +351,51 @@ struct Counts {
     marked: BTreeMap<String, u64>,
     /// Each agent's counted creates and deletes under way.
     pending: BTreeMap<String, usize>,
+}
+
+/// A counted create or delete of one of an agent's sessions, under way: it
+/// is marked when this is made ([`Counts::start`]) and ends when this is
+/// dropped ([`Counts::end`]), with the outcome [`Counting::ends`] gave, or as
+/// an outcome nobody knows. So a create or delete whose future is dropped
+/// half-way (the door's check times out and drops its handler) forgets the
+/// agent's count, and the next pass or open lists it again; it never leaves
+/// the change under way for the life of the process, which would keep every
+/// pass from correcting the count (S35 a).
+struct Counting<'a> {
+    counts: &'a std::sync::Mutex<Counts>,
+    term: u64,
+    agent: String,
+    by: Option<isize>,
+}
+
+impl<'a> Counting<'a> {
+    fn start(counts: &'a std::sync::Mutex<Counts>, term: u64, agent: &str) -> Self {
+        counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .start(agent);
+        Self {
+            counts,
+            term,
+            agent: agent.to_owned(),
+            by: None,
+        }
+    }
+
+    /// The change ends: one serving session more (`Some(1)`), fewer
+    /// (`Some(-1)`), or nobody knows (`None`).
+    fn ends(mut self, by: Option<isize>) {
+        self.by = by;
+    }
+}
+
+impl Drop for Counting<'_> {
+    fn drop(&mut self) {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .end(self.term, &self.agent, self.by);
+    }
 }
 
 /// What a pass read of the counts before it listed the actors: its list
@@ -806,10 +859,8 @@ impl<L: Lease> Driver<L> {
         }
         let template = self.ready(agent, &admitted.version).await?;
         self.leadership.require()?;
-        let counted = admitted.kind == Kind::Serving;
-        if counted {
-            self.counts().start(agent.agent.as_str());
-        }
+        let counting = (admitted.kind == Kind::Serving)
+            .then(|| Counting::start(&self.counts, term, agent.agent.as_str()));
         let made = self
             .control
             .create_actor(&self.atespace, &admitted.actor, &template.name)
@@ -817,12 +868,11 @@ impl<L: Lease> Driver<L> {
         // The actor was not there when this looked, under the lock: a create
         // that answers, or a repeat that finds it, made one session more. An
         // answer that says neither leaves the count unknown.
-        if counted {
-            let by = match &made {
+        if let Some(counting) = counting {
+            counting.ends(match &made {
                 Ok(_) | Err(ControlError::AlreadyExists(_)) => Some(1),
                 Err(_) => None,
-            };
-            self.counts().end(term, agent.agent.as_str(), by);
+            });
         }
         match made {
             Ok(actor) => Ok((actor, true)),
@@ -1071,16 +1121,13 @@ impl<L: Lease> Driver<L> {
             Some((agent, Kind::Serving)) => Some(agent),
             _ => None,
         };
-        if let Some(agent) = counted {
-            self.counts().start(agent);
-        }
+        let counting = counted.map(|agent| Counting::start(&self.counts, term, agent));
         let done = self.delete_whole(actor).await;
-        if let Some(agent) = counted {
-            let by = match done {
+        if let Some(counting) = counting {
+            counting.ends(match done {
                 Ok(Deleted::Now) => Some(-1),
                 _ => None,
-            };
-            self.counts().end(term, agent, by);
+            });
         }
         done
     }

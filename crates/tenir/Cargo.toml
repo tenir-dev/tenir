@@ -29,6 +29,7 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+socket2.workspace = true
 tenir-ax.workspace = true
 tenir-charter.workspace = true
 tenir-chat.workspace = true
@@ -45,7 +46,7 @@ tenir-sessions.workspace = true
 tenir-slack.workspace = true
 tenir-substrate.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "process", "signal", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "signal", "sync", "time"] }
 
 [dev-dependencies]
 wiremock.workspace = true

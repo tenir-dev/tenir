@@ -157,11 +157,42 @@ impl Writer {
         )
     }
 
-    /// Gives the lease back, if this holder has it.
+    /// Gives the lease back, if this holder has it. A hand-back that meets
+    /// another write of the lease (a conflict) is taken as done: the keeper's
+    /// own, which [`Writer::hand_back_lease`] does not change.
     pub async fn release_lease(&self, config: &LeaseConfig) -> Result<(), Error> {
-        self.check(&config.namespace)?;
+        match self.release_once(config).await {
+            Ok(_) | Err(Released::Conflict(_)) => Ok(()),
+            Err(Released::Failed(e)) => Err(e),
+        }
+    }
+
+    /// Gives the lease back, if this holder has it, and says it is done only
+    /// when the lease is no longer this holder's. A hand-back that meets
+    /// another write (a renewal of this holder's that was still on its way,
+    /// which commits between the hand-back's read and its write) reads the
+    /// lease again and tries once more; a second conflict is an error, the
+    /// API's 409.
+    pub async fn hand_back_lease(&self, config: &LeaseConfig) -> Result<(), Error> {
+        match self.release_once(config).await {
+            Ok(()) => Ok(()),
+            Err(Released::Failed(e)) => Err(e),
+            Err(Released::Conflict(_)) => match self.release_once(config).await {
+                Ok(()) => Ok(()),
+                Err(Released::Failed(e) | Released::Conflict(e)) => Err(e),
+            },
+        }
+    }
+
+    /// One read and one write of a hand-back.
+    async fn release_once(&self, config: &LeaseConfig) -> Result<(), Released> {
+        self.check(&config.namespace).map_err(Released::Failed)?;
         let leases: Api<Lease> = Api::namespaced(self.client.clone(), &config.namespace);
-        let Some(mut current) = leases.get_opt(&config.name).await? else {
+        let Some(mut current) = leases
+            .get_opt(&config.name)
+            .await
+            .map_err(|e| Released::Failed(e.into()))?
+        else {
             return Ok(());
         };
         let Some(spec) = current.spec.as_mut() else {
@@ -176,10 +207,19 @@ impl Writer {
             .await
         {
             Ok(_) => Ok(()),
-            Err(kube::Error::Api(status)) if status.code == 409 => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(e) if matches!(&e, kube::Error::Api(status) if status.code == 409) => {
+                Err(Released::Conflict(e.into()))
+            }
+            Err(e) => Err(Released::Failed(e.into())),
         }
     }
+}
+
+/// Why one hand-back did not go through.
+enum Released {
+    /// Another write of the lease came between its read and its write.
+    Conflict(Error),
+    Failed(Error),
 }
 
 /// A duration in whole seconds, as a Lease holds it.

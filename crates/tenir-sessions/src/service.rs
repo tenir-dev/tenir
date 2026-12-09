@@ -37,9 +37,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::FutureExt;
 use tenir_record::Name;
 use tenir_record::agent::DriverFile;
 
@@ -263,6 +265,9 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
     /// ([`Leadership::stop`]); the pass is dropped; then the lease is given
     /// back, within `renew_every`, so that the other replica takes it at its
     /// next look, a second later.
+    ///
+    /// **A pass that panics** is handled as a stop: the replica stops acting,
+    /// hands the lease back, and then the panic goes on.
     pub async fn run(
         &self,
         every: Duration,
@@ -279,28 +284,38 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             on_lease_error,
         );
         let passes = async {
-            tokio::pin!(stop);
-            tokio::select! {
-                biased;
-                () = &mut stop => {}
-                () = self.leadership().first_look() => loop {
-                    tokio::select! {
-                        biased;
-                        () = &mut stop => break,
-                        tick = self.tick() => on_tick(tick),
-                    }
-                    tokio::select! {
-                        biased;
-                        () = &mut stop => break,
-                        () = tokio::time::sleep(every) => {}
-                    }
-                },
-            }
+            // A pass that panics stops the replica as a stop does, so that
+            // the lease is still handed back; the panic goes on after.
+            let passed = AssertUnwindSafe(async {
+                tokio::pin!(stop);
+                tokio::select! {
+                    biased;
+                    () = &mut stop => {}
+                    () = self.leadership().first_look() => loop {
+                        tokio::select! {
+                            biased;
+                            () = &mut stop => break,
+                            tick = self.tick() => on_tick(tick),
+                        }
+                        tokio::select! {
+                            biased;
+                            () = &mut stop => break,
+                            () = tokio::time::sleep(every) => {}
+                        }
+                    },
+                }
+            })
+            .catch_unwind()
+            .await;
             // The pass in flight, if any, was dropped above.
             self.leadership().stop();
             let _ = stopping.send(true);
+            passed
         };
-        tokio::join!(lease, passes);
+        let ((), passed) = tokio::join!(lease, passes);
+        if let Err(panic) = passed {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
