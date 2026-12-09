@@ -782,6 +782,20 @@ async fn the_last_agent_s_changes_go_router_then_door_then_pool() {
         "{}",
         body(&dir, &pool)
     );
+    // What stays of the hook is said: the field on the Deployment, for how
+    // long a worker's end takes, and that the Role is gone with the Job.
+    for words in [
+        "with the Role goes the right to patch the workers' Deployment",
+        "The hook that the Job applied stays on atecontroller's Deployment, on purpose",
+        "It holds SIGTERM back 30 seconds.",
+        "each worker takes that long longer to end",
+    ] {
+        assert!(
+            body(&dir, &pool).contains(words),
+            "{words:?} in {}",
+            body(&dir, &pool)
+        );
+    }
 }
 
 /// Agents alone, then the first task: the pool grows for the runs without

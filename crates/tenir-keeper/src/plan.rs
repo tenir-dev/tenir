@@ -968,7 +968,14 @@ pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
                 Some(Parameter::Text(seconds)) => format!(
                     "Each worker holds SIGTERM back {seconds} seconds when its pod ends, so that the session drivers suspend its sessions first. A Job applies the hook to atecontroller's Deployment of the pool, with a Role that may patch that Deployment alone."
                 ),
-                _ => "The pack renders no drain hook any more: its Job, ConfigMap, Role and account leave the record. The hook that the Job applied stays on atecontroller's Deployment: nothing removes it yet, and no worker restarts.".into(),
+                _ => format!(
+                    "The pack renders no drain hook any more: its Job, ConfigMap, Role and account leave the record, and with the Role goes the right to patch the workers' Deployment. The hook that the Job applied stays on atecontroller's Deployment, on purpose: taking it off would restart every worker, and atecontroller's Deployment is not Argo CD's to prune. No worker restarts. {} Until the pool's Deployment is made again, each worker takes that long longer to end; the hook does nothing else. When an agent returns, the Job applies it again.",
+                    match &change.from {
+                        Some(Parameter::Text(seconds)) =>
+                            format!("It holds SIGTERM back {seconds} seconds."),
+                        _ => "It holds SIGTERM back as it did.".to_owned(),
+                    }
+                ),
             }),
             _ => pool = true,
         }
