@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use tenir_packs::render::agent::{
     SESSION_DIR, actor_template, agent_file, config_map, egress_rules,
 };
+use tenir_packs::render::runs_namespace;
 use tenir_record::agent::egress::EgressRule;
+use tenir_record::agent::template::{cpu_millicores, memory_bytes};
 use tenir_record::agent::{AgentFile, KeptDir, SessionVersion, UrlPath};
 use tenir_record::charter::Credential;
 use tenir_record::values::{ImageRef, Quantity, WorkloadRef};
@@ -40,7 +42,7 @@ fn version(name_: &str, image: &str, cpu: &str, files: &[&str]) -> SessionVersio
 }
 
 fn template_of(v: &SessionVersion) -> tenir_record::agent::ActorTemplate {
-    actor_template(&name("growth"), &name("release-helper"), v).unwrap()
+    actor_template(&name("growth"), &name("release-helper"), v, None).unwrap()
 }
 
 #[test]
@@ -102,7 +104,7 @@ fn a_changed_input_changes_the_name_and_the_same_input_the_same_bytes() {
     ready.ready = Some(UrlPath::parse("/up").unwrap());
     assert_ne!(template_of(&ready).metadata.name, one.metadata.name);
     // The team's atespace is in the content.
-    let other_team = actor_template(&name("claims"), &name("release-helper"), &base).unwrap();
+    let other_team = actor_template(&name("claims"), &name("release-helper"), &base, None).unwrap();
     assert_ne!(other_team.metadata.name, one.metadata.name);
 }
 
@@ -110,7 +112,7 @@ fn a_changed_input_changes_the_name_and_the_same_input_the_same_bytes() {
 fn a_version_without_a_ready_path_has_no_template() {
     let mut v = version("v1", "a", "1", &[]);
     v.ready = None;
-    assert!(actor_template(&name("growth"), &name("a"), &v).is_err());
+    assert!(actor_template(&name("growth"), &name("a"), &v, None).is_err());
 }
 
 fn charter_with_credential(snapshot: &Snapshot) -> tenir_record::Charter {
@@ -264,4 +266,188 @@ fn the_model_and_the_hosts_become_rules_in_a_stable_order() {
     );
     workload.reach.hosts.reverse();
     assert_eq!(rules(&workload, &snapshot), got);
+}
+
+fn quantity(text: &str) -> Quantity {
+    Quantity::parse(text).unwrap()
+}
+
+#[test]
+fn a_cpu_limit_is_whole_millicores_above_zero() {
+    for (cpu, millicores) in [("1", 1000), ("500m", 500), ("0.5", 500), ("1m", 1)] {
+        assert_eq!(cpu_millicores(&quantity(cpu)), Ok(millicores), "{cpu}");
+    }
+    for cpu in ["0", "0m", "1000"] {
+        let why = cpu_millicores(&quantity(cpu)).unwrap_err();
+        assert!(why.contains(cpu), "{why}");
+    }
+}
+
+#[test]
+fn a_memory_limit_is_whole_bytes_above_zero_and_never_rounded() {
+    for (memory, bytes) in [
+        ("2Gi", 2_147_483_648),
+        ("1500M", 1_500_000_000),
+        ("512Mi", 536_870_912),
+        ("1", 1),
+        ("1000m", 1),
+        ("0.5Ki", 512),
+    ] {
+        assert_eq!(memory_bytes(&quantity(memory)), Ok(bytes), "{memory}");
+    }
+    let half = memory_bytes(&quantity("500m")).unwrap_err();
+    assert!(half.contains("did you mean 500Mi"), "{half}");
+    let more = memory_bytes(&quantity("1.5")).unwrap_err();
+    assert!(more.contains("whole number of bytes"), "{more}");
+    assert!(
+        !more.contains("did you mean"),
+        "no hint for what is not an m"
+    );
+    for zero in ["0", "0Mi"] {
+        let why = memory_bytes(&quantity(zero)).unwrap_err();
+        assert!(why.contains("reads 0 as no limit"), "{why}");
+    }
+    assert!(memory_bytes(&quantity("9Ei")).is_err(), "beyond an int64");
+}
+
+#[test]
+fn a_version_with_a_fraction_of_a_byte_has_no_template() {
+    for memory in ["500m", "1.5"] {
+        let mut v = version("v1", "a", "1", &[]);
+        v.memory = quantity(memory);
+        let why = actor_template(&name("growth"), &name("a"), &v, None).unwrap_err();
+        assert!(why.contains("whole number of bytes"), "{memory}: {why}");
+    }
+}
+
+fn credential(env: Option<&str>) -> Credential {
+    serde_json::from_value(serde_json::json!({ "host": "api.openai.com", "env": env })).unwrap()
+}
+
+fn env_of(t: &tenir_record::agent::ActorTemplate) -> Vec<(&str, &str)> {
+    t.containers[0]
+        .env
+        .iter()
+        .map(|v| (v.name.as_str(), v.value.as_str()))
+        .collect()
+}
+
+#[test]
+fn an_agent_with_a_model_gets_the_credentials_variable_as_a_placeholder() {
+    let v = version("v1", "a", "1", &[]);
+    let team = name("growth");
+    let agent = name("release-helper");
+    let plain = actor_template(&team, &agent, &v, None).unwrap();
+    assert_eq!(
+        env_of(&plain),
+        [
+            ("PORT", "80"),
+            ("SSL_CERT_FILE", "/run/ate/trust/bundle.pem")
+        ]
+    );
+    // A credential with no variable changes nothing.
+    let none = actor_template(&team, &agent, &v, Some(&credential(None))).unwrap();
+    assert_eq!(none, plain);
+
+    let key = credential(Some("OPENAI_API_KEY"));
+    let with = actor_template(&team, &agent, &v, Some(&key)).unwrap();
+    assert_eq!(
+        env_of(&with),
+        [
+            ("OPENAI_API_KEY", "placeholder"),
+            ("PORT", "80"),
+            ("SSL_CERT_FILE", "/run/ate/trust/bundle.pem")
+        ]
+    );
+    // Sorted by name, wherever the variable falls.
+    let late = actor_template(&team, &agent, &v, Some(&credential(Some("TOKEN")))).unwrap();
+    assert_eq!(late.containers[0].env.last().unwrap().name, "TOKEN");
+    assert_ne!(with.metadata.name, plain.metadata.name);
+    // The variable is in the name: two agents that differ in it differ.
+    let other = actor_template(
+        &team,
+        &agent,
+        &v,
+        Some(&credential(Some("ANTHROPIC_API_KEY"))),
+    )
+    .unwrap();
+    assert_ne!(with.metadata.name, other.metadata.name);
+    assert!(with.bound_errors("t").is_empty());
+}
+
+#[test]
+fn the_same_placeholder_as_a_task_s_render_and_the_file_passes_both_reads() {
+    let snapshot = tree();
+    let mut charter = charter_with_credential(&snapshot);
+    charter
+        .credentials
+        .get_mut(&name("growth-openai"))
+        .unwrap()
+        .env = Some("OPENAI_API_KEY".to_owned());
+    let (reference, workload) = release_helper(&snapshot);
+    let v = only_version(&workload);
+    let file = agent_file(
+        &reference,
+        &workload,
+        vec![v.clone()],
+        v.name,
+        &charter,
+        false,
+    )
+    .unwrap();
+    let t = &file.templates[0].template;
+    assert_eq!(env_of(t)[0], ("OPENAI_API_KEY", "placeholder"));
+    let text = serde_saphyr::to_string(&file).unwrap();
+    assert!(AgentFile::read(&text).is_ok());
+    assert!(AgentFile::read_for_driver(&text).unwrap().stray.is_empty());
+    // Without a model in the workload, no variable.
+    let mut no_model = workload.clone();
+    no_model.reach.model = None;
+    let v = only_version(&no_model);
+    let file = agent_file(
+        &reference,
+        &no_model,
+        vec![v.clone()],
+        v.name,
+        &charter,
+        false,
+    )
+    .unwrap();
+    assert_eq!(env_of(&file.templates[0].template).len(), 2);
+}
+
+#[test]
+fn hosts_that_name_one_host_twice_are_listed_once() {
+    let snapshot = tree();
+    let (_, mut workload) = release_helper(&snapshot);
+    workload.reach.hosts = ["x.ns.svc", "x.ns.svc.cluster.local", "a.example.com"]
+        .iter()
+        .map(|h| h.parse().unwrap())
+        .collect();
+    let json = serde_json::to_value(rules(&workload, &snapshot)).unwrap();
+    assert_eq!(
+        json[1]["tlsPassthrough"]["hostnames"],
+        serde_json::json!(["a.example.com", "x.ns.svc", "x.ns.svc.cluster.local"])
+    );
+}
+
+#[test]
+fn a_team_whose_namespace_would_be_too_long_has_no_file() {
+    let snapshot = tree();
+    let charter = charter_with_credential(&snapshot);
+    let (mut reference, workload) = release_helper(&snapshot);
+    reference.team = name(&"t".repeat(53));
+    let v = only_version(&workload);
+    let errors = agent_file(
+        &reference,
+        &workload,
+        vec![v.clone()],
+        v.name,
+        &charter,
+        false,
+    )
+    .unwrap_err();
+    assert!(errors[0].contains("52 characters"), "{errors:?}");
+    let ok = name(&"t".repeat(52));
+    assert!(runs_namespace(&ok).len() <= 63);
 }
