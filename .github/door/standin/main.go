@@ -13,20 +13,35 @@
 //
 // The driver serves Envoy's external authorisation and its access log
 // service on one port, over TLS, and asks for the door's client
-// certificate, as a driver does (design 19.6). It answers each check as the
-// request's header `x-test-answer` tells it:
+// certificate, as a driver does (design 19.6). It learns which agent and
+// which route from the check's context extension `route`, which the door's
+// route sets, and answers each check as the request's header
+// `x-test-answer` tells it:
 //
 //	own              OK, ate-target-actor: <route's team>/<agent>--s1
 //	other            OK, ate-target-actor: <the other team>/<agent>--s1
 //	prefix           OK, ate-target-actor: <route's team>x/<agent>--s1
 //	two              OK, two ate-target-actor values of the route's team,
 //	                 the second appended
+//	empty            OK, ate-target-actor: <route's team>/
+//	upper            OK, ate-target-actor: <route's team>/<Agent>--s1
+//	space            OK, ate-target-actor: <route's team>/<agent>--s1 and a
+//	                 trailing space
+//	slash            OK, ate-target-actor: <route's team>/<agent>/x--s1
+//	dot              OK, ate-target-actor: <route's team>/<agent>.x--s1
 //	none             OK, and no header
 //	extra:<name>     OK with own's header, and <name>: forged
 //	remove:<name>    OK with own's header, and <name> removed
+//	respond:<name>   OK with own's header, and the response header
+//	                 <name>: forged-by-the-driver
 //	deny             denied, 403
 //
-// It writes each check it got to <out>/checks.jsonl and each access log
+// A request with the header `x-test-set-cookie` has its driver's answer,
+// whatever it is, add the response header `set-cookie: from-the-driver=1`,
+// and the router's answer `set-cookie: from-the-agent=1`.
+//
+// It writes each check it got to <out>/checks.jsonl, with the request's
+// headers, path, context extensions and metadata, and each access log
 // entry to <out>/access.jsonl, one JSON object a line.
 //
 // The router echoes, as JSON, the request it got: its method, path and
@@ -150,6 +165,10 @@ func router(out string) http.Handler {
 		headers["host"] = []string{r.Host}
 		_, _ = io.Copy(io.Discard, r.Body)
 		echo := map[string]any{"method": r.Method, "path": r.URL.RequestURI(), "headers": headers}
+		if r.Header.Get("x-test-set-cookie") != "" {
+			w.Header().Set("set-cookie", "from-the-agent=1")
+			echo["set-cookie"] = "from-the-agent=1"
+		}
 		seen.write(echo)
 		w.Header().Set("content-type", "application/json")
 		_ = json.NewEncoder(w).Encode(echo)
@@ -169,18 +188,35 @@ func header(name, value string, appendAction core.HeaderValueOption_HeaderAppend
 	}
 }
 
-func (s *authServer) Check(_ context.Context, req *auth.CheckRequest) (*auth.CheckResponse, error) {
+func (s *authServer) Check(ctx context.Context, req *auth.CheckRequest) (*auth.CheckResponse, error) {
+	response, err := s.answer(ctx, req)
+	if err != nil || req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-set-cookie"] == "" {
+		return response, err
+	}
+	cookie := header("set-cookie", "from-the-driver=1", core.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD)
+	if allowed := response.GetOkResponse(); allowed != nil {
+		allowed.ResponseHeadersToAdd = append(allowed.ResponseHeadersToAdd, cookie)
+	} else if denied := response.GetDeniedResponse(); denied != nil {
+		denied.Headers = append(denied.Headers, cookie)
+	}
+	return response, nil
+}
+
+func (s *authServer) answer(_ context.Context, req *auth.CheckRequest) (*auth.CheckResponse, error) {
 	asked := req.GetAttributes().GetRequest().GetHttp()
 	headers := asked.GetHeaders()
 	metadata, _ := protojson.Marshal(req.GetAttributes().GetMetadataContext())
+	context := req.GetAttributes().GetContextExtensions()
 	s.checks.write(map[string]any{
 		"team":     s.team,
 		"path":     asked.GetPath(),
+		"query":    asked.GetQuery(),
 		"headers":  headers,
+		"context":  context,
 		"metadata": json.RawMessage(metadata),
 	})
-	// The route's mark says which agent: <team>/<agent>[/_candidate].
-	mark := headers["tenir-door-route"]
+	// The route says which agent: <team>/<agent>[/_candidate].
+	mark := context["route"]
 	agent := "agent"
 	if parts := strings.Split(mark, "/"); len(parts) >= 2 {
 		agent = parts[1]
@@ -217,8 +253,24 @@ func (s *authServer) Check(_ context.Context, req *auth.CheckRequest) (*auth.Che
 		second := header("ate-target-actor", fmt.Sprintf("%s/%s--s2", s.team, agent), core.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD)
 		second.Append = wrapperspb.Bool(true)
 		return ok([]*core.HeaderValueOption{set, second}, nil), nil
+	case answer == "empty", answer == "upper", answer == "space", answer == "slash", answer == "dot":
+		value := map[string]string{
+			"empty": s.team + "/",
+			"upper": fmt.Sprintf("%s/%s--s1", s.team, strings.ToUpper(agent[:1])+agent[1:]),
+			"space": fmt.Sprintf("%s/%s--s1 ", s.team, agent),
+			"slash": fmt.Sprintf("%s/%s/x--s1", s.team, agent),
+			"dot":   fmt.Sprintf("%s/%s.x--s1", s.team, agent),
+		}[answer]
+		return ok([]*core.HeaderValueOption{header("ate-target-actor", value,
+			core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)}, nil), nil
 	case answer == "none":
 		return ok(nil, nil), nil
+	case strings.HasPrefix(answer, "respond:"):
+		response := ok([]*core.HeaderValueOption{set}, nil)
+		response.GetOkResponse().ResponseHeadersToAdd = []*core.HeaderValueOption{header(
+			strings.TrimPrefix(answer, "respond:"), "forged-by-the-driver",
+			core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)}
+		return response, nil
 	case strings.HasPrefix(answer, "extra:"):
 		return ok([]*core.HeaderValueOption{set, header(strings.TrimPrefix(answer, "extra:"), "forged",
 			core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)}, nil), nil

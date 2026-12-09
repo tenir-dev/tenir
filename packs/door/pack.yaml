@@ -55,9 +55,9 @@ steps:
       # door. `ready` then says that both pods are ready: Envoy serves. The
       # pods do not roll when only the routes change: Envoy reloads them once
       # the kubelet writes the ConfigMap, and keeps the routes it had when it
-      # rejects a file. `routes` says that Envoy holds the routes of the
-      # ConfigMap that is applied, and the two key checks that each issuer's
-      # keys can be fetched now. That this release's Envoy takes the files
+      # rejects a file. `routes` says that every pod's Envoy holds the
+      # listeners, clusters and routes of the ConfigMap that is applied, and
+      # the two key checks that each issuer's keys can be fetched now. That this release's Envoy takes the files
       # Tenir renders is what CI's job `door` shows.
       renders: [door.yaml, config.yaml, network-policy.yaml]
       checks: [ready, routes, pod-keys, actor-keys]
@@ -71,11 +71,19 @@ checks:
   - id: ready
     check:
       ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: door }
-  # Envoy holds the routes of the applied ConfigMap: the door's status
-  # listener, which admits the keeper's namespace alone, answers 200 on
-  # /routes/<version> for the version the ConfigMap holds, and 404 for any
-  # other. A pod that kept old routes, or has none after a restart on a file
-  # Envoy refused, fails it. Each look reaches one pod, through the Service.
+  # Every pod's Envoy holds the files of the applied ConfigMap that a request
+  # depends on: its listeners, clusters and routes. The version in the
+  # ConfigMap covers the three. A pod's status listener, which admits the
+  # keeper's namespace alone, answers 200 on /routes/<version> only when its
+  # Envoy holds the routes, the status listener and one cluster of that
+  # version, and answers on /loaded the version of the last listeners file
+  # and the last clusters file its Envoy applied whole, with no listener or
+  # cluster refused (crates/tenir-packs/src/render/door.rs, STATUS_PORT).
+  # The keeper asks each pod behind the Service door-status at its own
+  # address, from the Service's endpoints, which its cluster-wide read
+  # already covers: one pod that kept an older file, refused one listener or
+  # cluster of the new one, or has none after a restart on a file Envoy
+  # refused, fails the check.
   - id: routes
     check:
       routesHeld:
@@ -83,6 +91,7 @@ checks:
         service: door-status
         port: 8090
         path: /routes/
+        loaded: /loaded
         configMap: door-config
         key: routes-version
   # Each issuer's signing keys can be fetched now: the API server's through

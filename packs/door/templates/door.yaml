@@ -2,6 +2,14 @@
     SPDX-License-Identifier: Apache-2.0 -#}
 apiVersion: v1
 kind: ServiceAccount
+{%- if registry.pullSecret %}
+# The pull Secret the charter names for Tenir's image, which the key relay
+# runs (design 19.6). Tenir writes no Secret and copies none: the user makes
+# it in this namespace, as in Tenir's own. The kubelet looks it up by name on
+# each pull, so a pod that started before it was there pulls once it is.
+imagePullSecrets:
+  - name: {{ registry.pullSecret }}
+{%- endif %}
 metadata:
   name: door
   namespace: {{ params.namespace }}
