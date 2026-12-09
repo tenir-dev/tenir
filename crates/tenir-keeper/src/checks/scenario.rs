@@ -131,19 +131,35 @@ fn cut(text: &str) -> String {
     }
 }
 
-/// A short, stable tag for a workload's scenario: task names are made of
-/// it, and must stay apart from the workload's own runs.
-fn tag(workload: &WorkloadRef, scenario: &Name) -> String {
+/// A short, stable hash of a workload's scenario.
+fn hash(workload: &WorkloadRef, scenario: &Name) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     for byte in format!("{workload}/{scenario}").bytes() {
         hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
     }
+    hash & 0x00ff_ffff
+}
+
+/// What follows the workload's name and `--` in the actor of a scenario's
+/// run, before the run's id: `s` and six hexadecimal digits. The actor is
+/// `<workload>--s<hash>-<run id>`, the workload's name whole, so that the door
+/// tells the calling workload and keeps it apart from the workload's own runs
+/// (design 19.3).
+pub fn suffix(workload: &WorkloadRef, scenario: &Name) -> String {
+    format!("s{:06x}", hash(workload, scenario))
+}
+
+/// The name a scenario's task had before its actors were named
+/// `<workload>--<suffix>`: the workload's name cut to 30 characters, `-s` and
+/// the hash. The scenario's template and workspace still carry it, and so do
+/// the tasks that runs left under the old naming.
+fn tag(workload: &WorkloadRef, scenario: &Name) -> String {
     let name = workload.name.as_str();
     let short = &name[..name.len().min(30)];
     format!(
         "{}-s{:06x}",
         short.trim_end_matches('-'),
-        hash & 0x00ff_ffff
+        hash(workload, scenario)
     )
 }
 
@@ -570,6 +586,7 @@ pub async fn run_plan(
             plan.deadline,
         );
         spec.scenario = Some(plan.scenario.to_string());
+        spec.suffix = Some(suffix(&plan.workload, &plan.scenario));
         spec.now = now;
         let (result, checked) =
             run::drive_with(ax, logs, &spec, after.as_ref().map(|a| a as &dyn AfterExit)).await;
@@ -985,5 +1002,21 @@ mod tests {
             name: Name::new("n".repeat(42)).unwrap(),
         };
         assert!(tag(&long, &Name::new("weekly").unwrap()).len() <= 42);
+    }
+
+    #[test]
+    fn a_scenario_s_suffix_is_one_a_name_may_end_in() {
+        let workload = WorkloadRef {
+            team: Name::new("growth").unwrap(),
+            name: Name::new("nightly--x").unwrap(),
+        };
+        let a = suffix(&workload, &Name::new("weekly").unwrap());
+        let b = suffix(&workload, &Name::new("monthly").unwrap());
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 7);
+        assert!(tenir_record::actor::is_suffix(&format!(
+            "{a}-20261120t070003-7f3a"
+        )));
+        assert!(tag(&workload, &Name::new("weekly").unwrap()).ends_with(&a));
     }
 }

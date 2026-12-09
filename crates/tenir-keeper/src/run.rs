@@ -21,6 +21,8 @@ use kube::api::{Api, ListParams, LogParams};
 use serde::{Deserialize, Serialize};
 use tenir_ax::{AxApi, Task, TaskRef, TaskState};
 use tenir_packs::model::ExitRecord;
+use tenir_record::Name;
+use tenir_record::actor;
 pub use tenir_substrate::guest::Ran;
 use tenir_substrate::{
     ActorRef, ExitLines, ExitSpec, LogLine, actor_lines, exit_lines, output, usage,
@@ -38,8 +40,9 @@ pub use tenir_packs::render::TaskTemplate;
 /// What a run's id follows in its task's name: two hyphens. AX names the
 /// actor after the task, and the actor token that egress mints for it has the
 /// subject `actor/<team>/<task>`. The door tells the calling workload by the
-/// first `--`, which is why an agent's name may not hold one.
-const SEPARATOR: &str = "--";
+/// text before the last `--` (`tenir_record::actor`), so a task's own name may
+/// hold one: `nightly--x` runs as `nightly--x--<run id>`.
+const SEPARATOR: &str = tenir_record::actor::SEPARATOR;
 
 /// What runs that started before the door wrote [`SEPARATOR`] have between
 /// the workload's name and the run's id: one hyphen. Their drivers and the
@@ -98,6 +101,25 @@ fn is_other_run(template: &TaskTemplate, name: &str, run: &str) -> bool {
     run_of(&template.name, name).is_some_and(|id| id != run)
 }
 
+/// The name of the actor of a run that is not the workload's own, a
+/// scenario's or a trial's, up to its id: `<workload>--<suffix>`, with the
+/// workload's name whole. When that and the run's id do not fit the 63 of a
+/// Kubernetes name, the name is not cut under its `--`: the workload's name is
+/// cut and its hyphens run together, so that no `--` is left and the door
+/// reads an actor that belongs to no workload and refuses it.
+fn actor_stem(workload: &str, suffix: &str) -> String {
+    let whole = format!("{workload}{SEPARATOR}{suffix}");
+    if whole.len() + 1 + actor::RUN_ID_LEN <= Name::MAX {
+        return whole;
+    }
+    let room = Name::MAX - 1 - actor::RUN_ID_LEN - 1 - suffix.len();
+    let mut cut = workload[..workload.len().min(room)].to_owned();
+    while cut.contains(SEPARATOR) {
+        cut = cut.replace(SEPARATOR, "-");
+    }
+    format!("{}-{suffix}", cut.trim_matches('-'))
+}
+
 /// Whether `name` is the task of a run from the template named `template`,
 /// under the current name or the legacy one.
 pub fn is_run_task(template: &str, name: &str) -> bool {
@@ -106,12 +128,19 @@ pub fn is_run_task(template: &str, name: &str) -> bool {
 
 /// The run id that ends `name`, when `name` is the template's name, a
 /// separator and a run id. Neither separator makes the other ambiguous: the
-/// id has a fixed length, and a name does not end in a hyphen.
+/// id has a fixed length, and a name does not end in a hyphen. The current
+/// name is read as the door reads it, the workload being the text before the
+/// last `--`; the legacy one, written before, by its prefix.
 fn run_of<'a>(template: &str, name: &'a str) -> Option<&'a str> {
+    if let Some((workload, id)) = actor::split(name)
+        && workload == template
+        && is_run_id(id)
+    {
+        return Some(id);
+    }
     let rest = name.strip_prefix(template)?;
-    [SEPARATOR, LEGACY_SEPARATOR]
-        .into_iter()
-        .find_map(|separator| rest.strip_prefix(separator).filter(|id| is_run_id(id)))
+    rest.strip_prefix(LEGACY_SEPARATOR)
+        .filter(|id| is_run_id(id))
 }
 
 /// Whether a name's end is a run's id, so that another template whose name
@@ -206,6 +235,11 @@ pub struct Run {
     pub silent_after: Duration,
     /// The scenario this run is for, when it is one.
     pub scenario: Option<String>,
+    /// For a run that is not the workload's own, a scenario's or a trial's:
+    /// what follows the workload's name and `--` in its actor's name, before
+    /// the run's id, such as `s1f2e3d` or `t214`. Without it, the actor is
+    /// named `<workload>--<run id>`.
+    pub suffix: Option<String>,
     /// The time of day, against which the worker's log lines are measured.
     pub now: fn() -> jiff::Timestamp,
 }
@@ -229,8 +263,37 @@ impl Run {
             lost_after: 10,
             silent_after: Duration::from_secs(120),
             scenario: None,
+            suffix: None,
             now: jiff::Timestamp::now,
         }
+    }
+
+    /// The workload's name, without its team.
+    fn workload_name(&self) -> &str {
+        self.workload.rsplit('/').next().unwrap_or(&self.workload)
+    }
+
+    /// The name of the run's task, which AX also gives to its actor:
+    /// `<workload>--<run id>`, or `<workload>--<suffix>-<run id>` for a
+    /// scenario's or a trial's run. Every one is `<workload>--<suffix>`, the
+    /// workload's name whole (`tenir_record::actor`).
+    pub fn task_name(&self) -> String {
+        match &self.suffix {
+            None => task_name(&self.template.name, &self.id),
+            Some(suffix) => format!("{}-{}", actor_stem(self.workload_name(), suffix), self.id),
+        }
+    }
+
+    /// Whether `name` is the task of another run of the same family: the
+    /// workload's own, or the scenario's or trial's, under the current name or
+    /// the legacy one.
+    fn is_other_run(&self, name: &str) -> bool {
+        is_other_run(&self.template, name, &self.id)
+            || self.suffix.as_ref().is_some_and(|suffix| {
+                name.strip_prefix(&actor_stem(self.workload_name(), suffix))
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(|id| is_run_id(id) && id != self.id)
+            })
     }
 }
 
@@ -379,10 +442,7 @@ pub async fn drive_with(
     let atespace = &run.template.atespace;
     match ax.list_tasks(atespace).await {
         Ok(names) => {
-            for name in names
-                .into_iter()
-                .filter(|n| is_other_run(&run.template, n, &run.id))
-            {
+            for name in names.into_iter().filter(|n| run.is_other_run(n)) {
                 if let Err(e) = ax
                     .delete_task(&TaskRef {
                         atespace: atespace.clone(),
@@ -397,7 +457,9 @@ pub async fn drive_with(
         Err(e) => result.note(format!("listing the tasks earlier runs left: {e}")),
     }
 
-    let task = match ax.create_task(&task(&run.template, &run.id)).await {
+    let mut spec = task(&run.template, &run.id);
+    spec.name = run.task_name();
+    let task = match ax.create_task(&spec).await {
         Ok(task) => task,
         Err(e) => {
             result.note(format!("creating the task: {e}"));
@@ -1218,6 +1280,106 @@ mod tests {
         // The legacy name of a run is the other names' current form.
         let [current, legacy] = task_names("release-notes-1a2b", "20261120t070003-7f3a");
         assert_eq!((current.as_str(), legacy.as_str()), (new, old));
+    }
+
+    #[test]
+    fn a_task_whose_own_name_holds_a_double_hyphen_is_read_back_by_the_last_one() {
+        let mut t = template();
+        t.name = "nightly--x".into();
+        let task = task(&t, "20261120t070003-7f3a");
+        assert_eq!(task.name, "nightly--x--20261120t070003-7f3a");
+        // The workload of that actor is the text before the last `--`.
+        assert_eq!(actor::workload_of(&task.name), Some("nightly--x"));
+        assert!(is_run_task("nightly--x", &task.name));
+        // Not the run of the task `nightly`, which a read up to the first
+        // `--` would have taken it for.
+        assert!(!is_run_task("nightly", &task.name));
+        // The legacy name of that task's run is still its own.
+        assert!(is_run_task("nightly--x", "nightly--x-20261120t070003-7f3a"));
+        assert!(!is_run_task("nightly", "nightly--x-20261120t070003-7f3a"));
+    }
+
+    #[test]
+    fn a_scenario_s_and_a_trial_s_actor_is_the_workload_s_name_whole_and_a_suffix() {
+        let id = "20261120t070003-7f3a";
+        let named = |workload: &str, suffix: &str| {
+            let mut run = Run::new(workload, id, template(), exit(), Duration::from_secs(1));
+            run.suffix = Some(suffix.into());
+            run
+        };
+        for (workload, name) in [
+            ("growth/release-notes", "release-notes"),
+            ("growth/nightly--x", "nightly--x"),
+            // Past the 30 characters that a scenario's name was cut to.
+            (
+                "growth/weekly-digest-of-everything-team",
+                "weekly-digest-of-everything-team",
+            ),
+            ("growth/w", "w"),
+        ] {
+            for suffix in ["s1f2e3d", "t214"] {
+                let run = named(workload, suffix);
+                let actor = run.task_name();
+                assert_eq!(actor, format!("{name}--{suffix}-{id}"));
+                assert_eq!(actor::workload_of(&actor), Some(name), "{actor}");
+            }
+        }
+        // The longest name that carries whole, with the longest suffix.
+        let widest = "w".repeat(actor::WORKLOAD_NAME_MAX_FOR_RUNS);
+        let actor = named(&format!("growth/{widest}"), "s1f2e3d").task_name();
+        assert_eq!(actor.len(), 63);
+        assert_eq!(actor::workload_of(&actor), Some(widest.as_str()));
+    }
+
+    #[test]
+    fn a_name_too_long_to_carry_whole_is_not_cut_under_a_double_hyphen() {
+        let id = "20261120t070003-7f3a";
+        // 40 characters, and a double hyphen near where a cut would fall.
+        let name = "abcdefghijklmnopqrstuvwxyz0123--abcdefgh";
+        let mut run = Run::new(
+            &format!("growth/{name}"),
+            id,
+            template(),
+            exit(),
+            Duration::from_secs(1),
+        );
+        run.suffix = Some("s1f2e3d".into());
+        let actor = run.task_name();
+        assert!(actor.len() <= 63, "{actor}");
+        assert!(actor.ends_with(&format!("-s1f2e3d-{id}")), "{actor}");
+        // No `--`: the door reads an actor that belongs to no workload, not
+        // one of another.
+        assert!(!actor.contains("--"), "{actor}");
+        assert_eq!(actor::workload_of(&actor), None);
+        // The next run of the scenario finds this one's leftovers.
+        assert!(run.is_other_run(&actor.replace(id, "20261120t060000-0001")));
+        assert!(!run.is_other_run(&actor));
+    }
+
+    #[test]
+    fn an_earlier_scenario_run_is_found_under_the_new_name_and_the_old() {
+        let id = "20261120t070003-7f3a";
+        let mut t = template();
+        t.name = "release-notes-1a2b-s1f2e3d".into();
+        let mut run = Run::new(
+            "growth/release-notes-1a2b",
+            id,
+            t,
+            exit(),
+            Duration::from_secs(1),
+        );
+        run.suffix = Some("s1f2e3d".into());
+        for (name, other) in [
+            ("release-notes-1a2b--s1f2e3d-20261120t060000-0001", true),
+            ("release-notes-1a2b-s1f2e3d--20261120t060000-0001", true),
+            ("release-notes-1a2b-s1f2e3d-20261120t060000-0001", true),
+            ("release-notes-1a2b--s1f2e3d-20261120t070003-7f3a", false),
+            // Another scenario's, and the workload's own run.
+            ("release-notes-1a2b--s9999999-20261120t060000-0001", false),
+            ("release-notes-1a2b--20261120t060000-0001", false),
+        ] {
+            assert_eq!(run.is_other_run(name), other, "{name}");
+        }
     }
 
     #[test]
