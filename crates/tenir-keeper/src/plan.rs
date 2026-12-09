@@ -119,6 +119,26 @@ pub struct Settings {
     pub steps: Vec<PlannedStep>,
 }
 
+impl Settings {
+    /// The branch of its pull request: one for each component and set of
+    /// values, so that closing one declines those values alone.
+    pub fn branch(&self, prefix: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for change in &self.changes {
+            hash.update(change.parameter.as_bytes());
+            hash.update([0]);
+            hash.update(format!("{:?}", change.to).as_bytes());
+            hash.update([0]);
+        }
+        let hex: String = hash.finalize()[..6]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("{prefix}settings/{}-{hex}", self.component.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
@@ -347,7 +367,11 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     }
 
     let platform = record.platforms.get(cluster);
+    // Settings are compared only where agents are or were: a task-only
+    // platform plans what it always did.
+    let compare = agents || platform.is_some_and(had_agents);
     let mut components = Vec::new();
+    let mut settings = Vec::new();
     let mut blocked = Vec::new();
     for (pack_name, reason, mut parameters) in wanted {
         let Some(pack) = packs.get(pack_name) else {
@@ -367,7 +391,15 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
                 }
                 (Phase::Install, pack.steps.install.iter().collect())
             }
-            Some(found) if found.version == version && found.change.is_none() => continue,
+            Some(found) if found.version == version && found.change.is_none() => {
+                if compare
+                    && let Some(change) =
+                        settings_of(record, packs, pack, found, reason, &parameters)
+                {
+                    settings.push(change);
+                }
+                continue;
+            }
             Some(found) if found.change.is_some() => continue,
             // The release that plans an upgrade is the one it moves to, so the
             // steps that the release moved from renders are not its own.
@@ -464,14 +496,302 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             mirror::copies(packs, &target, registry)
         })
         .unwrap_or_default();
-    let summary = summary(&components, packs, &size);
+    // Settings come before what is installed on them, in the order of the
+    // packs' needs.
+    settings.sort_by_key(|s: &Settings| {
+        packs
+            .get(s.component.pack.as_str())
+            .map_or(0, |p| p.pin.needs.len())
+    });
+    let mut summary = settings.iter().flat_map(settings_words).collect::<Vec<_>>();
+    summary.extend(self::summary(&components, packs, &size));
     Plan {
         copies,
         components,
-        settings: Vec::new(),
+        settings,
         summary,
         blocked,
     }
+}
+
+/// The parameters a settings change compares, by pack: those the workload
+/// types decide. Nothing else changes at the same version, as on `main`.
+fn compared(pack: &str) -> &'static [&'static str] {
+    match pack {
+        "agent-substrate" => &[
+            "routerIdentities",
+            "globalOwners",
+            "globalViewers",
+            "agentTeams",
+        ],
+        "worker-pool" => &["preStopSeconds", "size", "workerCpu", "workerMemory"],
+        _ => &[],
+    }
+}
+
+/// A parameter's value, absent when it is empty, as the templates take it.
+fn filled(value: Option<&Parameter>) -> Option<&Parameter> {
+    value.filter(|v| !matches!(v, Parameter::Text(t) if t.is_empty()))
+}
+
+/// Whether `platform.yaml` carries an agent's settings: the door, the
+/// door's identity on the router's list, a team's atespace, the keeper as a
+/// viewer, or the workers' drain hook.
+fn had_agents(platform: &tenir_record::Platform) -> bool {
+    platform.components.iter().any(|c| {
+        let has = |name: &str| filled(c.parameters.get(name)).is_some();
+        match c.pack.as_str() {
+            "door" => true,
+            "agent-substrate" => {
+                has("agentTeams")
+                    || has("globalViewers")
+                    || matches!(
+                        c.parameters.get("routerIdentities"),
+                        Some(Parameter::Text(t)) if t.split(',').any(|i| i.trim() == DOOR_IDENTITY)
+                    )
+            }
+            "worker-pool" => has("preStopSeconds"),
+            _ => false,
+        }
+    })
+}
+
+/// The settings change of `found`, installed at this release's version,
+/// towards `wanted`: nothing when the compared parameters are the same.
+fn settings_of(
+    record: &Snapshot,
+    packs: &Index,
+    pack: &Pack,
+    found: &Component,
+    reason: &str,
+    wanted: &BTreeMap<String, Parameter>,
+) -> Option<Settings> {
+    let changes: Vec<Setting> = compared(pack.name.as_str())
+        .iter()
+        .filter_map(|name| {
+            let (from, to) = (
+                filled(found.parameters.get(*name)),
+                filled(wanted.get(*name)),
+            );
+            let declared = pack.parameters.iter().find(|p| p.name == *name)?;
+            let change = declared.change?;
+            (from != to).then(|| Setting {
+                parameter: (*name).to_owned(),
+                from: from.cloned(),
+                to: to.cloned(),
+                class: change.class,
+                undo: change.undo,
+            })
+        })
+        .collect();
+    if changes.is_empty() {
+        return None;
+    }
+    let mut component = found.clone();
+    for change in &changes {
+        match wanted.get(&change.parameter) {
+            Some(value) => component
+                .parameters
+                .insert(change.parameter.clone(), value.clone()),
+            None => component.parameters.remove(&change.parameter),
+        };
+    }
+    component.reason = reason.to_owned();
+    component.workloads = record.workloads.keys().cloned().collect();
+    // A step runs again when a template it renders uses a changed
+    // parameter. Files under `upstream/` are taken as they are.
+    let steps = pack
+        .steps
+        .install
+        .iter()
+        .filter_map(|step| {
+            let (undo, class) = changes
+                .iter()
+                .filter(|c| {
+                    step.renders.iter().any(|entry| {
+                        !entry.starts_with("upstream/")
+                            && packs
+                                .file(pack.name.as_str(), &format!("templates/{entry}"))
+                                .is_some_and(|text| uses(text, &c.parameter))
+                    })
+                })
+                .map(|c| (c.undo, c.class))
+                .max()?;
+            Some(PlannedStep {
+                id: step.id.to_string(),
+                class,
+                undo,
+            })
+        })
+        .collect();
+    Some(Settings {
+        component,
+        changes,
+        steps,
+    })
+}
+
+/// Whether a template reads `params.<name>`, and not a longer name.
+fn uses(template: &str, name: &str) -> bool {
+    let needle = format!("params.{name}");
+    template.match_indices(&needle).any(|(at, _)| {
+        !template[at + needle.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// A comma-separated list as a set of its entries.
+fn entries(value: Option<&Parameter>) -> BTreeSet<String> {
+    match value {
+        Some(Parameter::Text(t)) => t
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+/// A settings change in words for ops: what changes, what runs again, and
+/// what it lets whom do.
+pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
+    let component = &settings.component;
+    let names: Vec<&str> = settings
+        .changes
+        .iter()
+        .map(|c| c.parameter.as_str())
+        .collect();
+    let steps: Vec<&str> = settings.steps.iter().map(|s| s.id.as_str()).collect();
+    let mut lines = vec![format!(
+        "Change the settings of {} {}: {}. {}",
+        component.name,
+        component.version,
+        names.join(", "),
+        if steps.is_empty() {
+            "No step runs again.".to_owned()
+        } else if steps.len() == 1 {
+            format!("Its {} step runs again.", steps[0])
+        } else {
+            format!("Its {} steps run again.", steps.join(" and "))
+        }
+    )];
+    let identity = |id: &str| match id {
+        DOOR_IDENTITY => "the door".to_owned(),
+        id if id.ends_with("/sa/ax-server") => "AX's server".to_owned(),
+        id if id.ends_with("/sa/tenir-keeper") => "the keeper".to_owned(),
+        other => other.to_owned(),
+    };
+    let mut pool = false;
+    for change in &settings.changes {
+        let (from, to) = (entries(change.from.as_ref()), entries(change.to.as_ref()));
+        let added = to.difference(&from);
+        let gone = from.difference(&to);
+        match change.parameter.as_str() {
+            "routerIdentities" => {
+                for id in added {
+                    lines.push(match identity(id).as_str() {
+                        "the door" => "Its router lets the door reach every actor.".into(),
+                        "AX's server" => {
+                            "Its router lets AX's server run commands in tasks that have debug on."
+                                .into()
+                        }
+                        who => format!("Its router admits {who}."),
+                    });
+                }
+                for id in gone {
+                    lines.push(match identity(id).as_str() {
+                        "the door" => "Its router no longer lets the door reach any actor.".into(),
+                        who => format!("Its router no longer admits {who}."),
+                    });
+                }
+            }
+            "globalOwners" => {
+                for owner in added {
+                    let who = match owner.as_str() {
+                        "system:serviceaccount:ax-system:ax-server" => "AX's server".to_owned(),
+                        other => other.to_owned(),
+                    };
+                    lines.push(format!(
+                        "{who} becomes a global owner of Agent Substrate: it creates atespaces and may change every access policy."
+                    ));
+                }
+                for owner in gone {
+                    lines.push(format!(
+                        "{owner} is no longer a global owner of Agent Substrate."
+                    ));
+                }
+            }
+            "globalViewers" => {
+                for viewer in added {
+                    lines.push(format!(
+                        "The keeper's account, {viewer}, becomes a viewer of all of Agent Substrate: it reads every atespace, template, actor and access policy, and writes none."
+                    ));
+                }
+                for viewer in gone {
+                    lines.push(format!(
+                        "{viewer} no longer reads all of Agent Substrate's state."
+                    ));
+                }
+            }
+            "agentTeams" => {
+                for team in added {
+                    lines.push(format!(
+                        "Team {team} gets an atespace of its own, where its session driver, system:serviceaccount:tenir-runs-{team}:session-driver, is the one editor: it makes the team's templates and actors, and nobody else's."
+                    ));
+                }
+                for team in gone {
+                    lines.push(format!(
+                        "The access Job no longer writes team {team}'s access policy. Team {team}'s atespace stays as it is: Tenir deletes none."
+                    ));
+                }
+            }
+            "preStopSeconds" => lines.push(match &change.to {
+                Some(Parameter::Text(seconds)) => format!(
+                    "Each worker holds SIGTERM back {seconds} seconds when its pod ends, so that the session drivers suspend its sessions first. A Job applies the hook to atecontroller's Deployment of the pool, with a Role that may patch that Deployment alone."
+                ),
+                _ => "The pack renders no drain hook any more: its Job, ConfigMap, Role and account leave the record. The hook that the Job applied stays on atecontroller's Deployment: nothing removes it yet.".into(),
+            }),
+            _ => pool = true,
+        }
+    }
+    if pool {
+        // A value before or after the change: the component's own where it
+        // does not change.
+        let size = |after: bool, name: &str| -> String {
+            settings
+                .changes
+                .iter()
+                .find(|c| c.parameter == name)
+                .and_then(|c| {
+                    if after {
+                        c.to.as_ref()
+                    } else {
+                        c.from.as_ref()
+                    }
+                })
+                .or_else(|| component.parameters.get(name))
+                .map(|p| match p {
+                    Parameter::Text(t) => t.clone(),
+                    Parameter::Number(n) => n.to_string(),
+                    other => format!("{other:?}"),
+                })
+                .unwrap_or_default()
+        };
+        let (before, after) = (false, true);
+        lines.push(format!(
+            "The worker pool goes from {} workers of {} CPU and {} memory each to {} of {} CPU and {} memory.",
+            size(before, "size"),
+            size(before, "workerCpu"),
+            size(before, "workerMemory"),
+            size(after, "size"),
+            size(after, "workerCpu"),
+            size(after, "workerMemory"),
+        ));
+    }
+    lines
 }
 
 /// The teams with an accepted agent, by name: a workload of the type agent
