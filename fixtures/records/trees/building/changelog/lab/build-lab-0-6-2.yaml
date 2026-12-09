@@ -33,7 +33,7 @@ steps:
   startedAt: '2026-11-21T09:00:00Z'
   change: acme/record#12
 - id: tenir-keeper
-  summary: The keeper step of tenir v0.8.1, a platform-install change
+  summary: The keeper step of tenir v0.8.2, a platform-install change
   startedAt: '2026-11-21T09:00:00Z'
   change: acme/record#12
 - id: tenir-workers-pool

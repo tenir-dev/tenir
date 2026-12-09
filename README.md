@@ -114,7 +114,7 @@ It installs the newest release for Linux (amd64, arm64) or macOS (arm64), after 
 Binaries for Linux (amd64, arm64) and macOS (arm64), with checksums, are attached to each [release](https://github.com/tenir-dev/tenir/releases). The first release from this repository is 0.4.1.
 
 ```bash
-VERSION=0.8.1 PLATFORM=linux-amd64
+VERSION=0.8.2 PLATFORM=linux-amd64
 curl -sSfLO "https://github.com/tenir-dev/tenir/releases/download/v${VERSION}/tenir-${VERSION}-${PLATFORM}.tar.gz"
 curl -sSfLO "https://github.com/tenir-dev/tenir/releases/download/v${VERSION}/SHA256SUMS"
 sha256sum --ignore-missing -c SHA256SUMS
