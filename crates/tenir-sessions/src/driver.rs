@@ -67,6 +67,10 @@ pub enum Unusable {
     /// Substrate holds a template under this name with other content. A
     /// template never changes, so the driver does not replace it.
     Differs { what: String },
+    /// Substrate refused to create the template (`InvalidArgument` or
+    /// `FailedPrecondition`), with its message. The file and Substrate
+    /// disagree on what a template may hold; the next pass asks again.
+    Refused { message: String },
 }
 
 impl fmt::Display for Unusable {
@@ -81,6 +85,9 @@ impl fmt::Display for Unusable {
                 f,
                 "Agent Substrate holds another template under its name ({what}), and a template is never replaced"
             ),
+            Unusable::Refused { message } => {
+                write!(f, "Agent Substrate refused its template: {message}")
+            }
         }
     }
 }
@@ -166,7 +173,9 @@ impl<L: Lease> Driver<L> {
         Ok(done)
     }
 
-    /// Makes sure Substrate holds `t` under its name.
+    /// Makes sure Substrate holds `t` under its name. A template Substrate
+    /// refuses is a verdict for its version; a transport fault, a lost lease
+    /// or a right the driver lacks is an error of the whole call.
     async fn ensure_template(&self, t: &VersionTemplate) -> Result<Result<Made, Unusable>, Error> {
         let atespace = &t.template.metadata.atespace;
         if *atespace != self.atespace {
@@ -190,6 +199,9 @@ impl<L: Lease> Driver<L> {
             Err(ControlError::AlreadyExists(_)) => {
                 let held = self.control.get_template(&self.atespace, &t.name).await?;
                 Ok(same(&held))
+            }
+            Err(ControlError::Invalid(message) | ControlError::FailedPrecondition(message)) => {
+                Ok(Err(Unusable::Refused { message }))
             }
             Err(e) => Err(e.into()),
         }

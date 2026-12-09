@@ -758,6 +758,67 @@ async fn what_substrate_refuses_comes_back_as_its_own_error() {
     );
 }
 
+#[tokio::test]
+async fn a_template_substrate_refuses_costs_that_version_alone() {
+    let r = rig().await;
+    // v1's template runs an image without a digest. The driver's read does
+    // not hold a template to its version, so it takes it; Substrate refuses
+    // it. v2 is the one new sessions get.
+    let mut f = notes_file();
+    f.templates[0].template.containers[0].image = "registry.example/agents/notes:latest".into();
+    renamed(&f.agent, &mut f.templates[0]);
+    f.settings.new_sessions = v("v2");
+    let agent = read(&f);
+    assert!(agent.usable(&v("v1")).is_some());
+
+    let done = r.driver.ensure_templates(&agent).await.unwrap();
+    assert!(
+        matches!(&done[0].made, Err(Unusable::Refused { message }) if message.contains("not pinned by digest")),
+        "{:?}",
+        done[0].made
+    );
+    assert!(
+        done[0]
+            .made
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("refused its template"),
+        "{:?}",
+        done[0].made
+    );
+    assert_eq!(
+        done[0].template.as_deref(),
+        Some(f.templates[0].name.as_str())
+    );
+    assert_eq!(
+        done[1].made,
+        Ok(Made::Created),
+        "the later version is not skipped"
+    );
+    assert_eq!(r.fake.templates(TEAM), [template_of(&agent, "v2")]);
+
+    // v2 is served.
+    let c = caller("support/nightly-triage");
+    let opened = r
+        .driver
+        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(opened.actor.template(), template_of(&agent, "v2"));
+    // And v1 is a clear error for a new session.
+    f.settings.new_sessions = v("v1");
+    let error = r
+        .driver
+        .open_session(&read(&f), &Subject::session(&c, "b").unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::VersionUnusable { version, why: Unusable::Refused { .. }, .. } if version == "v1"),
+        "{error:?}"
+    );
+}
+
 // ---- versions the driver cannot use (design 19.1) ----
 
 /// `notes`'s text with `change` made to the JSON of its second template.
