@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use tenir_charter::{Outcome, Request, Revision, verdict};
 use tenir_oci::Inspection;
 use tenir_packs::Index;
+use tenir_packs::sizing::{HEADROOM, MEMORY_STEP};
 use tenir_record::charter::{Allocation, Charter, DRAFT};
 use tenir_record::parse::from_yaml;
 use tenir_record::scenario::Scenario;
@@ -27,10 +28,7 @@ use crate::run::{Outcome as RunOutcome, RunResult};
 pub const DRAFTED: &str = tenir_githost::drafted::MARK;
 
 const MIB: u64 = 1 << 20;
-/// Memory and CPU get half again what the trial used.
-const HEADROOM: f64 = 1.5;
 const MIN_MEMORY: u64 = 256 * MIB;
-const MEMORY_STEP: u64 = 64 * MIB;
 const MIN_CPU_MILLIS: u64 = 250;
 const CPU_STEP_MILLIS: u64 = 100;
 /// A run gets twice what the trial took, in whole minutes, at least five.

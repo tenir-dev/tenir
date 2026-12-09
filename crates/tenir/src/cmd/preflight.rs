@@ -27,7 +27,7 @@ use tenir_packs::requirements::{
 };
 use tenir_packs::sizing::{self, PoolSize};
 use tenir_packs::{Finding, Index, Observations, Status, evaluate, platform_room};
-use tenir_record::charter::{Charter, DRAFT, DatabaseVolume, SnapshotStorage};
+use tenir_record::charter::{Charter, DRAFT, DatabaseVolume, SnapshotStorage, WorkloadType};
 
 use super::snapshot_storage::SnapshotStorageArgs;
 
@@ -242,8 +242,12 @@ fn read_charter(file: &Path) -> anyhow::Result<Charter> {
 }
 
 /// The worker pool that the charter's allocations make room for: its
-/// teams' and its draft's.
+/// teams' and its draft's. A charter that lets no task run has none built
+/// from them, as the planner builds none: the pool's least.
 fn pool_of(charter: &Charter) -> PoolSize {
+    if !charter.may_run.iter().any(|m| m.kind == WorkloadType::Task) {
+        return sizing::charter_pool([], None);
+    }
     sizing::charter_pool(
         charter
             .allocations
@@ -404,7 +408,21 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
             )
         })
         .collect();
-    findings.push(platform_room(index.packs(), judging.pool, &observations));
+    let installed: Vec<&Installed> = observed
+        .collection
+        .installed
+        .iter()
+        .filter_map(|f| f.value())
+        .collect();
+    let platform = platform(&installed);
+    // What is on the cluster already requests its room there already.
+    let there: Vec<&str> = platform.iter().map(|c| c.name).collect();
+    findings.push(platform_room(
+        index.packs(),
+        &there,
+        judging.pool,
+        &observations,
+    ));
     let mut summary = Summary::default();
     for finding in &findings {
         match finding.status {
@@ -413,12 +431,6 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
             Status::Unknown => summary.unknown += 1,
         }
     }
-    let installed: Vec<&Installed> = observed
-        .collection
-        .installed
-        .iter()
-        .filter_map(|f| f.value())
-        .collect();
     let crds: BTreeSet<&str> = observed
         .collection
         .crds
@@ -429,7 +441,7 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
         summary,
         findings,
         gitops: gitops(&installed, &crds),
-        platform: platform(&installed),
+        platform,
         observed,
     }
 }

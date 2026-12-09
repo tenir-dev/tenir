@@ -22,7 +22,7 @@ This page does by hand, one step after another, what `tenir onboard` does in the
 | [`gh`](https://cli.github.com/), `jq` | | Creating the record repository and setting up the gate |
 | A GitHub organisation or account | Any plan. A ruleset and a protected environment on a private repository need a paid plan; without them the keeper enforces the gate. | The record repository and the two GitHub apps |
 
-About memory and CPU: the platform's pods request about 5 CPUs and 5 GiB. Agent Substrate requests 2.3 CPUs and 1.8 GiB, 2 CPUs of them for its database. AX and Tenir request about 0.4 CPU and 0.9 GiB, and Argo CD requests nothing. With the charter below, the worker pool adds three workers of 750m CPU and 768 MiB each. Kubernetes' own pods come on top, so a cluster with 4 CPUs cannot hold the pool. Pods that request nothing still use memory: Agent Substrate and AX used 3.0 to 3.2 GiB on a kind node. [How the upstream projects behave](../reference/upstream.md#agent-substrates-requests-as-tenir-installs-it) lists them.
+About memory and CPU: the platform's pods request about 5 CPUs and 6 GiB. Agent Substrate requests 2.3 CPUs and 1.8 GiB, 2 CPUs of them for its database. AX and Tenir request about 0.4 CPU and 0.9 GiB, and Argo CD requests nothing. With the charter below, the worker pool adds three workers of 750m CPU and 1 GiB each. Kubernetes' own pods come on top, so a cluster with 4 CPUs cannot hold the pool. Pods that request nothing still use memory: Agent Substrate and AX used 3.0 to 3.2 GiB on a kind node. [How the upstream projects behave](../reference/upstream.md#agent-substrates-requests-as-tenir-installs-it) lists them.
 
 The examples use these names; replace them with yours:
 
