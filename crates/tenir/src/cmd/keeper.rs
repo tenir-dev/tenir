@@ -604,6 +604,8 @@ mod tests {
 
     #[tokio::test]
     async fn releases_in_the_private_registry_are_read_with_its_pull_credentials() {
+        // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::TempDir::new().unwrap();
         let server = registry().await;
@@ -663,6 +665,8 @@ mod tests {
     #[tokio::test]
     async fn a_required_file_that_is_missing_is_never_an_anonymous_read() {
         use clap::Parser as _;
+        // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("late.json").display().to_string();
@@ -829,6 +833,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_placement_s_wrap_is_judged_with_the_registry_s_secret() {
+        // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::TempDir::new().unwrap();
         let server = registry().await;

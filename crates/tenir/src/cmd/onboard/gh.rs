@@ -211,6 +211,8 @@ mod tests {
     /// An API that drops its first `dropped` connections once it has read
     /// the request, and answers `status` after that. Counts its requests.
     async fn api(dropped: usize, status: u16) -> (GitHub, Arc<AtomicUsize>) {
+        // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -266,6 +268,8 @@ mod tests {
     /// A connection that was never made carried nothing to GitHub.
     #[tokio::test]
     async fn a_write_whose_connection_was_never_made_is_sent_again() {
+        // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = free.local_addr().unwrap();

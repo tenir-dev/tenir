@@ -24,6 +24,8 @@ use cluster::Cluster;
 async fn main() -> ExitCode {
     // adk-rust's HTTP client brings a second TLS crypto provider, so the
     // process names its own.
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     if std::env::args().nth(1).as_deref() == Some("--list") {
         for name in scenarios::ALL {

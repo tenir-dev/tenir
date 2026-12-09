@@ -240,6 +240,8 @@ fn inputs() -> Inputs {
 /// A record whose cluster holds nothing yet, with Tenir's first build open
 /// and waiting on its gate.
 async fn waiting(dir: &TempDir) -> (Keeper<Counted, GitDir, AppliesNothing, Passes>, PathBuf) {
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/empty");
     let host = LocalHost::create(

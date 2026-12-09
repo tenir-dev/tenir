@@ -49,6 +49,8 @@ async fn a_short_task_s_exit_record_and_usage() {
     )
     .await
     .unwrap();
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = kube::Client::try_from(config).unwrap();
     let ax = Ax::connect(&endpoint).await.expect("AX answers");

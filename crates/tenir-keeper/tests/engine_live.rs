@@ -168,6 +168,8 @@ async fn an_engine_job_reaches_only_the_keeper_and_its_model_and_its_answer_is_v
             "TENIR_TEST_KUBECONFIG, _CONTEXT, _TENIR_IMAGE or _WORKLOAD_IMAGE is not set: suite/live.sh sets it"
         );
     };
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let k = |args: &[&str], stdin: Option<&[u8]>| kubectl(&kubeconfig, &context, args, stdin);
     // Where pods reach this machine.

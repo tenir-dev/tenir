@@ -1407,6 +1407,8 @@ impl tenir_keeper::notify::Webhooks for Hooks {
 #[tokio::test]
 async fn the_crews_hear_when_a_promise_becomes_unmet_or_a_decision_opens_and_not_otherwise() {
     use tenir_keeper::checks::run::{Cause, Finding, RunCheck};
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     // A mock webhook that keeps what it is sent, by path.
     let heard: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
@@ -2194,6 +2196,8 @@ impl tenir_engine::Engine for Words {
 #[tokio::test]
 async fn the_engine_words_a_decision_and_explains_an_unmet_promise() {
     use tenir_keeper::checks::run::{Cause, Finding, RunCheck};
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let heard: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     let kept = heard.clone();
@@ -2335,6 +2339,8 @@ async fn the_engine_words_a_decision_and_explains_an_unmet_promise() {
 #[tokio::test]
 async fn a_restart_in_the_middle_of_a_failure_tells_no_one_again_and_runs_nothing_more() {
     use tenir_keeper::checks::run::{Cause, Finding, RunCheck};
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let heard: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     let kept = heard.clone();

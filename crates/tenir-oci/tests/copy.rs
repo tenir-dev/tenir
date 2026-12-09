@@ -268,6 +268,8 @@ fn repository(registry: &str, name: &str) -> String {
 }
 
 fn client(registry: &str) -> Client {
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::new(ClientConfig {
         protocol: ClientProtocol::HttpsExcept(vec![registry.to_owned()]),
