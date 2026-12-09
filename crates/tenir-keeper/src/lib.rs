@@ -2586,12 +2586,15 @@ where
 
     /// Whether the plan waits on `settings` rather than open it: ops
     /// declined it, or a failed pause of it waits on their answer, or they
-    /// answered `leave`.
+    /// answered `leave` about these values. A `leave` holds the values ops
+    /// left, not every later settings change of the component: when the
+    /// record asks other values, the plan asks again.
     fn settings_held(&self, record: &Snapshot, settings: &plan::Settings) -> bool {
         let name = settings.component.name.as_str();
-        execute::declined(record, &self.cluster, &settings.stem())
+        let stem = settings.stem();
+        execute::declined(record, &self.cluster, &stem)
             || execute::held_back(record, &self.cluster, name)
-            || execute::left(record, &self.cluster, name, &settings.component.version)
+            || execute::left_settings(record, &self.cluster, &stem).is_some()
     }
 
     /// Records a settings change that a person closed without a merge, as
@@ -2648,11 +2651,11 @@ where
         // still to open, or that waits on ops' answer to its failed pause,
         // comes first too: no change of a component opens before it, not
         // even with the end of the change before (`start_after`).
-        if plan
-            .settings
-            .iter()
-            .any(|s| execute::declined(record, &self.cluster, &s.stem()))
-        {
+        if plan.settings.iter().any(|s| {
+            let stem = s.stem();
+            execute::declined(record, &self.cluster, &stem)
+                || execute::left_settings(record, &self.cluster, &stem).is_some()
+        }) {
             return (None, None);
         }
         if let Some(first) = plan.settings.iter().find(|s| plan::goes_now(s, &plan)) {
@@ -2922,6 +2925,14 @@ where
                 let holds = plan::held_words(settings, &plan.components);
                 self.recorded_decline(record, &stem, step.as_deref(), &title, Some(&holds))
                     .await;
+            } else if let Some(id) = execute::left_settings(record, &self.cluster, &stem) {
+                self.closed.say(left_line(
+                    record,
+                    &self.cluster,
+                    settings,
+                    id,
+                    &plan::held_words(settings, &plan.components),
+                ));
             }
         }
     }
@@ -4407,6 +4418,32 @@ fn waiting_on(change: ChangeStatus) -> Status {
         change: change.change.number,
         title: change.title,
         gate: change.gate,
+    }
+}
+
+/// The status's line for a settings change whose values ops left: they
+/// answered `leave` in the decision `id` after a step of it failed. It says
+/// which change, what waits on it and why, and what lets Tenir go on.
+fn left_line(
+    record: &Snapshot,
+    cluster: &Name,
+    settings: &plan::Settings,
+    id: &Id,
+    holds: &str,
+) -> branch::ClosedLine {
+    let name = &settings.component.name;
+    let step = record
+        .decisions
+        .get(id)
+        .and_then(|d| d.cause.rsplit('/').next())
+        .unwrap_or("its");
+    branch::ClosedLine {
+        number: None,
+        title: format!("Change {name}'s settings on {cluster}"),
+        way_back: format!(
+            "Ops answered leave in `decisions/{id}.yaml` after the {step} step of this change failed: {name} keeps the settings it has, and Tenir does not ask these values again. {holds} A decision is answered only once, so that answer stays in the record: Tenir asks again, in a settings change of its own, as soon as the record asks other values of {name}."
+        ),
+        workload: None,
     }
 }
 

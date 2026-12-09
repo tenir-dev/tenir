@@ -1570,3 +1570,99 @@ outcome: declined
         assert!(words.contains(part), "{part:?} in {words}");
     }
 }
+
+/// The pool's settings change that the plan asks on `record`, also while
+/// the pool is under that change.
+fn pool_asked(record: &Snapshot) -> tenir_keeper::plan::Settings {
+    tenir_keeper::plan::settings_for(
+        record,
+        &lab(),
+        &Index::builtin().unwrap(),
+        &inputs(),
+        "tenir-workers",
+    )
+    .expect("the pool's settings change")
+}
+
+/// Ticks `n` times, and fails if the keeper opens anything.
+async fn opens_nothing(keeper: &Keeps, n: usize, why: &str) {
+    for _ in 0..n {
+        match keeper.tick().await {
+            Status::Opened { title, .. } => panic!("{title} while {why}"),
+            Status::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+    }
+}
+
+/// Ops answer `leave` to a failed pause: the plan waits on the values ops
+/// left, and the status says which settings change, what waits behind it
+/// and why, and what lets Tenir go on. When the record asks other values,
+/// the plan asks again: a new pause opens, for those values.
+#[tokio::test]
+async fn a_left_pause_holds_its_values_and_says_so_until_the_record_asks_others() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper_with(
+        &dir,
+        &record(all, false, built_for_tasks),
+        None,
+        Checks::default(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step failed its checks"
+    );
+    let mut held = false;
+    for _ in 0..4 {
+        if let Status::HeldBack { .. } = keeper.tick().await {
+            held = true;
+            break;
+        }
+    }
+    assert!(held, "ops' decision is on main");
+    answer(&keeper, "pause", "leave").await;
+    opens_nothing(&keeper, 4, "ops left the pool's change").await;
+    let record = head(&keeper).await;
+    assert!(!record.platforms[&lab()].paused());
+    let left = pool_asked(&record).stem();
+    assert!(
+        tenir_keeper::execute::left_settings(&record, &lab(), &left).is_some(),
+        "the values ops left are held"
+    );
+    let line = keeper
+        .closed
+        .lines()
+        .into_iter()
+        .find(|l| l.title == "Change tenir-workers's settings on lab")
+        .unwrap_or_else(|| panic!("{:#?}", keeper.closed.lines()));
+    for words in [
+        &format!(
+            "Ops answered leave in `decisions/{left}-pause-check.yaml` after the pause step of this change failed"
+        ),
+        "tenir-workers keeps the settings it has, and Tenir does not ask these values again.",
+        "door's install waits on it",
+        "the workers would end without holding SIGTERM back for the sessions",
+        "as soon as the record asks other values of tenir-workers",
+    ] {
+        assert!(line.way_back.contains(words), "{words:?} in {line:#?}");
+    }
+    // The record asks other values: a second team's agent is accepted.
+    person_commits(&keeper, second_team(&head(&keeper).await)).await;
+    let other = pool_asked(&head(&keeper).await).stem();
+    assert_ne!(other, left, "a second agent moves the pool's size");
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let again = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    assert!(
+        again.change.branch.ends_with(&format!("{other}-pause")),
+        "{}",
+        again.change.branch
+    );
+}

@@ -470,6 +470,40 @@ pub fn left(record: &Snapshot, cluster: &Name, component: &str, version: &str) -
     })
 }
 
+/// The decision in which ops answered `leave` about a settings change of
+/// the values whose stem is `stem`, after a step of one of its episodes
+/// failed: `<stem>[-<n>]-<step>-check[-<n>]`. Such an answer holds those
+/// values, not every later settings change of the component: a change of
+/// other values has another stem.
+pub fn left_settings<'r>(record: &'r Snapshot, cluster: &Name, stem: &str) -> Option<&'r Id> {
+    record
+        .decisions
+        .iter()
+        .find(|(id, d)| {
+            &d.cluster == cluster
+                && d.answer
+                    .as_ref()
+                    .is_some_and(|a| a.option.as_str() == "leave")
+                && id
+                    .as_str()
+                    .strip_prefix(stem)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .map(|rest| match rest.split_once('-') {
+                        Some((n, after))
+                            if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) =>
+                        {
+                            after
+                        }
+                        _ => rest,
+                    })
+                    .is_some_and(|step| {
+                        step.split_once("-check")
+                            .is_some_and(|(step, _)| !step.is_empty())
+                    })
+        })
+        .map(|(id, _)| id)
+}
+
 /// Whether an unanswered decision holds back a component.
 pub fn held_back(record: &Snapshot, cluster: &Name, component: &str) -> bool {
     let cause = format!("check/{component}/");
