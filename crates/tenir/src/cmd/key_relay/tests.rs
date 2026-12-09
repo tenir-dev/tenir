@@ -524,11 +524,8 @@ async fn a_good_fetch_is_served_as_it_was_fetched() {
 async fn only_a_get_of_the_one_path_is_answered_and_nothing_is_proxied() {
     let f = Fixture::new().await;
     let relay = Arc::new(Mutex::new(Relay::new(KEEP, ISSUER.to_owned())));
-    lock(&relay).record(
-        f.source.fetch().await,
-        Instant::now(),
-        jiff::Timestamp::now(),
-    );
+    let fetched = f.source.fetch().await;
+    lock(&relay).record(fetched, Instant::now(), jiff::Timestamp::now());
     let address = serving(relay, LIMITS).await;
     let before = f.api.seen();
 
