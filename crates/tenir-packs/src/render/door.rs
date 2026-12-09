@@ -10,24 +10,49 @@
 //! that a new agent reloads them without a restart, and a stream open across
 //! the reload keeps flowing (cluster check C2). The files are what check C2
 //! ran on a cluster, with the stub that played the session driver replaced by
-//! each team's driver.
+//! each team's driver, and the fixes of the reviews of 2026-12-08 and of
+//! pull request 245.
 //!
-//! What a request meets, in order: the target header a caller sent is
-//! dropped; the token is checked against two issuers; the team's external
-//! authorisation filter asks the team's session driver who the caller is and
-//! which actor serves it; the router, over mTLS with the door's pod
-//! certificate, resumes the actor. The driver sees every finished request
-//! through the gRPC access log.
+//! What a request meets, in order (design 6 and 19.5):
 //!
-//! The session driver serves, in `tenir-runs-<team>`, the Service
-//! `session-driver` on two ports, both over TLS with a certificate of the
-//! `servicedns` signer: 9001 for gRPC (external authorisation and the access
-//! log service), and 9002 for HTTP (`/k8s/jwks`, the API server's signing keys
-//! that Envoy cannot fetch itself, because it sends no token of its own).
+//! 1. The door is the edge. Before a route is chosen, every header a caller
+//!    sent that begins with `ate-`, `x-envoy-` or `tenir-door-` is dropped
+//!    ([`CALLER_PREFIXES`]), a header name with an underscore is refused
+//!    (400), the caller's address is external, and the door makes its own
+//!    request id. A path is normalised, and an escaped slash refused (400).
+//! 2. The route marks the request with [`ROUTE_HEADER`], for the driver:
+//!    which agent, and whether it is the serving route or the candidate
+//!    route. Nothing in the door reads the mark back.
+//! 3. The token is checked against two issuers. Each issuer's claims go to
+//!    the driver under a key of its own, [`POD_CLAIMS`] and [`ACTOR_CLAIMS`].
+//! 4. The team's external authorisation filter, turned on by that team's
+//!    routes alone, asks the team's session driver who the caller is and
+//!    which actor serves it. Its answer may set [`TARGET_HEADER`] and no
+//!    other request header: an answer that tries is refused (500).
+//! 5. The answer's `ate-target-actor` must name one actor of the route's own
+//!    team, or the request is refused (403).
+//! 6. The router, over mTLS with the door's pod certificate, resumes the
+//!    actor. A path under `/_tenir` is never passed on, whatever the driver
+//!    answered: the driver answers those calls itself.
+//!
+//! The driver of the route's team sees every finished request that took one
+//! of its routes, through the gRPC access log. Which driver gets a line is
+//! decided by the team in the route's own metadata ([`ROUTE_METADATA`]),
+//! which no request and no driver can change; a request refused before it
+//! reaches a route is logged to no driver. A team's session driver serves
+//! the Service `session-driver` in `tenir-runs-<team>` on one port,
+//! [`DRIVER_PORT`], gRPC over TLS with a certificate of the `servicedns`
+//! signer. The API server's signing keys, which Envoy cannot fetch itself
+//! because it sends no token of its own, come from the key relay beside Envoy
+//! in the door's own pod ([`KEY_RELAY`]), never from a team's driver
+//! (design 19.4). The keeper asks the door's status listener
+//! ([`STATUS_PORT`]) which routes Envoy holds and whether each issuer's keys
+//! can be fetched (design 19.6).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tenir_record::agent::{ANSWER_LIMIT_SECONDS, Caller};
 use tenir_record::charter::WorkloadType;
 use tenir_record::platform::{Parameter, Platform};
@@ -40,6 +65,9 @@ use crate::Index;
 pub const NAMESPACE: &str = "tenir-door";
 pub const SERVICE: &str = "agents";
 /// The door's address, as a caller's egress rule and a certificate name it.
+/// It is also the `host` the router and the agent get: Agent Substrate's
+/// router routes by [`TARGET_HEADER`] alone on its port 443 and reads no
+/// host there, so the caller's own is not passed on.
 pub const HOST: &str = "agents.tenir-door.svc";
 /// The audience of every token the door accepts.
 pub const AUDIENCE: &str = "https://agents.tenir-door.svc";
@@ -48,16 +76,174 @@ pub const AUDIENCE: &str = "https://agents.tenir-door.svc";
 pub const ACCOUNT: &str = "door";
 /// A team's session driver: the Service in the team's runs namespace.
 pub const DRIVER_SERVICE: &str = "session-driver";
-/// The port of the driver's gRPC server: external authorisation and the
-/// access log service.
-pub const DRIVER_GRPC_PORT: u16 = 9001;
-/// The port of the driver's HTTP server, which relays the API server's keys.
-pub const DRIVER_HTTP_PORT: u16 = 9002;
+/// The one port of a driver (design 19.6): gRPC over TLS, for Envoy's
+/// external authorisation and its access log service, and nothing else.
+pub const DRIVER_PORT: u16 = 9001;
+/// How long the door waits for a driver's answer before it refuses the
+/// request (503). It bounds the whole check, a new session's included, whose
+/// driver creates the session's actor before it answers: a driver that takes
+/// longer than this to create one gets its caller a 503, and the caller's
+/// retry finds the actor made.
+pub const DRIVER_ANSWER_TIMEOUT: &str = "3s";
 /// The API server's issuer, unless the pack's parameter says another.
 pub const DEFAULT_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
+
+/// The namespace of Envoy's dynamic metadata that holds a verified token's
+/// claims, which the external authorisation sends the driver as its
+/// metadata context.
+pub const CLAIMS_NAMESPACE: &str = "envoy.filters.http.jwt_authn";
+/// The key, in [`CLAIMS_NAMESPACE`], of the claims of a token that the API
+/// server signed: the caller is a pod, `system:serviceaccount:<ns>:<account>`.
+/// Present only when that issuer's key verified the token.
+pub const POD_CLAIMS: &str = "pod_claims";
+/// The key, in [`CLAIMS_NAMESPACE`], of the claims of a token that Agent
+/// Substrate's issuer signed: the caller is an actor,
+/// `actor/<atespace>/<actor>`. Present only when that issuer's key verified
+/// the token.
+pub const ACTOR_CLAIMS: &str = "actor_claims";
+
+/// The header that names the actor a request goes to. Only a driver's answer
+/// sets it, and only to an actor of the route's team; it is the one request
+/// header a driver's answer may set.
+pub const TARGET_HEADER: &str = "ate-target-actor";
+/// The header the door sets, from the route alone, on every request to an
+/// agent, for the driver: `<team>/<agent>` on the serving route,
+/// `<team>/<agent>/_candidate` on the candidate route. A caller's own value
+/// is dropped first, and a driver cannot set it. On the candidate route the
+/// version is the path's segment after `/<team>/<agent>/_candidate/`, which
+/// the route holds to the shape of a name. The driver reads both from the
+/// check, and its access log carries the header. Nothing in the door reads
+/// it back: the access log's destination comes from [`ROUTE_METADATA`].
+pub const ROUTE_HEADER: &str = "tenir-door-route";
+/// The prefixes of the request headers a caller may never send through the
+/// door: Agent Substrate's (`ate-`, the target among them), Envoy's own
+/// (`x-envoy-`: a timeout, a retry, an original path) and the door's own
+/// (`tenir-door-`: the route's mark and the status listener's).
+pub const CALLER_PREFIXES: &[&str] = &["ate-", "x-envoy-", "tenir-door-"];
+/// The namespace of a route's own metadata, `{team, route}`: the team whose
+/// driver gets the route's access log, and `serving` or `candidate`. It is
+/// configuration, which no request and no driver can change.
+pub const ROUTE_METADATA: &str = "tenir.door";
+/// The path segment of the candidate route, `/<team>/<agent>/_candidate/<version>/`
+/// (design 6.7, 19.10).
+pub const CANDIDATE: &str = "_candidate";
+/// Paths `/<team>/<agent>/_tenir` and under it (and a candidate's) are the
+/// driver's own calls, never passed on to the agent (design 19.5).
+pub const RESERVED: &str = "_tenir";
+
+/// The key relay (design 19.4): the command `tenir key-relay`, Tenir's
+/// image beside Envoy in the door's own pod, which does this and nothing
+/// else:
+///
+/// - It listens on the pod's loopback address only, [`KEY_RELAY_PORT`], and
+///   serves one path, `GET` [`KEY_RELAY_PATH`]. Anything else gets 404. It
+///   proxies nothing.
+/// - It fetches the API server's signing keys from `--jwks-url` with the
+///   pod's own projected token, which it reads again before each fetch,
+///   because the kubelet rotates it. It uses the token for that one URL and
+///   verifies the API server with the pod's own CA.
+/// - It fetches once every `--every` ([`KEY_RELAY_EVERY_SECONDS`]). It
+///   serves a key set only after it has checked that the set is JSON, holds
+///   at least one key, and is at most `--max-bytes` ([`KEY_RELAY_MAX_BYTES`],
+///   64 KiB).
+/// - While the API server cannot be reached, it serves the last good set for
+///   at most `--keep` ([`KEY_RELAY_KEEP_SECONDS`], 10 minutes) after the last
+///   fetch that worked. After that it answers 503, and the door refuses pod
+///   tokens.
+/// - It serves nothing while the issuer in the API server's discovery
+///   document, `--discovery-url`, differs from `--issuer`, the one the door
+///   was rendered for.
+///
+/// The door's Deployment runs `tenir` with these arguments, then `--issuer`
+/// and the API server's issuer ([`key_relay_args`]).
+pub const KEY_RELAY: &[&str] = &[
+    "key-relay",
+    "--listen",
+    "127.0.0.1:9002",
+    "--path",
+    "/k8s/jwks",
+    "--jwks-url",
+    "https://kubernetes.default.svc/openid/v1/jwks",
+    "--discovery-url",
+    "https://kubernetes.default.svc/.well-known/openid-configuration",
+    "--every",
+    "60s",
+    "--keep",
+    "600s",
+    "--max-bytes",
+    "65536",
+];
+/// Where the key relay serves the API server's keys, as Envoy fetches them.
+pub const KEY_RELAY_PORT: u16 = 9002;
+pub const KEY_RELAY_PATH: &str = "/k8s/jwks";
+/// How often the key relay fetches the API server's keys.
+pub const KEY_RELAY_EVERY_SECONDS: u32 = 60;
+/// How long the key relay serves the last good key set after the last fetch
+/// that worked: a key that was rotated out is trusted this long at most.
+pub const KEY_RELAY_KEEP_SECONDS: u32 = 600;
+/// The largest key set the key relay serves.
+pub const KEY_RELAY_MAX_BYTES: u32 = 64 * 1024;
+
+/// The door's readiness listener, on the pod's address and plain HTTP, which
+/// the kubelet's probe calls. It answers 200 on [`READY_PATH`] from Envoy
+/// itself, so a pod is ready while Envoy serves its listeners, and an issuer
+/// that cannot be reached for a moment does not take the door away while its
+/// cached keys still verify tokens. No Service names it, and it reaches no
+/// upstream.
+pub const READY_PORT: u16 = 8081;
+pub const READY_PATH: &str = "/ready";
+
+/// The door's status listener, for the keeper alone (design 19.6): the
+/// Service [`STATUS_SERVICE`], which the network policy admits from the
+/// keeper's namespace and nobody else. It serves its own routes, in the
+/// routes file, and nothing else:
+///
+/// - `GET /routes/<version>` answers 200 when `<version>` is the version of
+///   the routes Envoy holds, [`Config::routes_version`], and 404 otherwise:
+///   a pod that kept old routes, or that has none after it restarted on a
+///   file Envoy refused, does not answer 200 for the rendered version.
+/// - `GET /keys/pod` and `GET /keys/actor` fetch each issuer's keys now,
+///   through the clusters the token filter fetches them through.
+pub const STATUS_PORT: u16 = 8090;
+pub const STATUS_SERVICE: &str = "door-status";
+/// The status listener's paths.
+pub const STATUS_ROUTES: &str = "/routes/";
+pub const STATUS_POD_KEYS: &str = "/keys/pod";
+pub const STATUS_ACTOR_KEYS: &str = "/keys/actor";
+/// The header the status listener alone sets on its requests, before a
+/// route is chosen, which picks the status routes. The door's own listener
+/// drops it, with every `tenir-door-` header, before a route is chosen.
+const STATUS_HEADER: &str = "tenir-door-status";
+/// The ConfigMap key that holds the version of the rendered routes, which
+/// the keeper's check `routes` reads from the cluster and asks the status
+/// listener for.
+pub const ROUTES_VERSION_KEY: &str = "routes-version";
+
+/// Envoy's admin interface: a Unix socket in a volume that only Envoy's
+/// container mounts, so that the key relay, which shares the pod's loopback
+/// address, cannot reach it.
+pub const ADMIN_SOCKET: &str = "/run/door/admin/admin.sock";
+
 /// How long a lifetime an actor token asks for, in seconds. Egress mints it
 /// for 5 to 60 minutes and caches it.
 const ACTOR_TOKEN_SECONDS: u32 = 900;
+
+/// The shape of a name ([`Name`]) and of an actor's name, as a regular
+/// expression, without its length: a bounded repetition such as `{0,61}`
+/// makes RE2's program larger than Envoy allows (cluster check of the job
+/// `door`), and the driver, which knows the versions, and the router, which
+/// knows the actors, refuse a name that is too long.
+const NAME_PATTERN: &str = "[a-z0-9]([a-z0-9-]*[a-z0-9])?";
+/// The largest RE2 program Envoy accepts in the door's regular expressions.
+/// Envoy's default, 100, refuses a route of an agent whose team's and
+/// agent's names are long; the longest names, 63 and 40 characters, make
+/// patterns of about 250 characters.
+const REGEX_PROGRAM_SIZE: u32 = 1000;
+
+/// The filters of the listener, by the names the routes use.
+const STRIP_FILTER: &str = "strip_caller_headers";
+const MARK_FILTER: &str = "mark_route";
+const TEAM_FILTER: &str = "hold_to_team";
 
 /// Where the pod mounts what the configuration reads.
 const CONFIG_DIR: &str = "/etc/door";
@@ -66,6 +252,45 @@ const CLIENT_DIR: &str = "/run/door/client";
 const TRUST_BUNDLE: &str = "/run/door/servicedns-ca/trust-bundle.pem";
 
 const TYPE_URL: &str = "type.googleapis.com";
+
+/// The arguments of the key relay's container, for the API server's
+/// `issuer`: the relay serves no key while the API server's discovery
+/// document names another issuer.
+pub fn key_relay_args(issuer: &str) -> Vec<String> {
+    KEY_RELAY
+        .iter()
+        .map(|a| (*a).to_owned())
+        .chain(["--issuer".to_owned(), issuer.to_owned()])
+        .collect()
+}
+
+/// Tenir's own image on this platform, which the keeper's own Deployment
+/// runs: the `tenir` component's `image`, or this release's image by its tag
+/// when the component names none. Without a `tenir` component in the record,
+/// it is the image of the release whose packs render. A Tenir release moves
+/// the `tenir` component, so whatever runs this image moves with it.
+pub fn tenir_image(platform: &Platform, packs: &Index) -> String {
+    let release = |version: &str| {
+        format!(
+            "ghcr.io/tenir-dev/tenir:{}",
+            version.strip_prefix('v').unwrap_or(version)
+        )
+    };
+    match platform
+        .components
+        .iter()
+        .find(|c| c.pack.as_str() == "tenir")
+    {
+        Some(component) => match component.parameters.get("image") {
+            Some(Parameter::Text(image)) if !image.is_empty() => image.clone(),
+            _ => release(&component.version),
+        },
+        None => packs
+            .get("tenir")
+            .map(|pack| release(pack.pin.version()))
+            .unwrap_or_else(|| release(env!("CARGO_PKG_VERSION"))),
+    }
+}
 
 /// An accepted agent, as far as the door cares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,25 +332,27 @@ pub fn agents(record: &Snapshot) -> Vec<Agent> {
 
 /// The door's files for the record's accepted agents, on this platform. The
 /// namespace of Agent Substrate, where the router and the issuer of actor
-/// tokens are, and the issuer of the API server's tokens come from the
-/// platform's components, and from the packs' defaults where a component
-/// names none. Without a door component the config is empty, and no
-/// template reads it.
+/// tokens are, the keeper's namespace, and the issuer of the API server's
+/// tokens come from the platform's components, and from the packs' defaults
+/// where a component names none. Without a door component the config is
+/// empty, and no template reads it.
 pub(super) fn config_of(record: &Snapshot, platform: &Platform, packs: &Index) -> Config {
     let parameter = |pack: &str, name: &str| -> Option<String> {
-        let component = platform
-            .components
-            .iter()
-            .find(|c| c.pack.as_str() == pack)?;
-        match component.parameters.get(name) {
-            Some(Parameter::Text(text)) => Some(text.clone()),
-            _ => packs
+        let default = || {
+            packs
                 .get(pack)?
                 .parameters
                 .iter()
                 .find(|p| p.name == name)?
                 .default
-                .clone(),
+                .clone()
+        };
+        let Some(component) = platform.components.iter().find(|c| c.pack.as_str() == pack) else {
+            return default();
+        };
+        match component.parameters.get(name) {
+            Some(Parameter::Text(text)) => Some(text.clone()),
+            _ => default(),
         }
     };
     if !platform
@@ -138,19 +365,34 @@ pub(super) fn config_of(record: &Snapshot, platform: &Platform, packs: &Index) -
     let substrate =
         parameter("agent-substrate", "namespace").unwrap_or_else(|| "ate-system".into());
     let issuer = parameter("door", "serviceAccountIssuer").unwrap_or_else(|| DEFAULT_ISSUER.into());
-    config(&agents(record), &substrate, &issuer)
+    let keeper = parameter("tenir", "namespace").unwrap_or_else(|| "tenir-system".into());
+    let mut config = config(&agents(record), &substrate, &issuer);
+    config.keeper = keeper;
+    config.relay_image = tenir_image(platform, packs);
+    config
 }
 
 /// What the door's pack renders its objects from.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Config {
-    /// The files of the ConfigMap the pod mounts at `/etc/door`, by name.
+    /// The files of the ConfigMap the pod mounts at `/etc/door`, by name,
+    /// and the version of the routes under [`ROUTES_VERSION_KEY`].
     pub files: BTreeMap<String, String>,
     /// The namespaces whose pods may reach the door: the teams' runs
     /// namespaces, the namespace of Agent Substrate's egress gateway, where
     /// every task's and agent's call comes from, and the namespaces of the
     /// pods that agents name as callers.
     pub callers: Vec<String>,
+    /// The arguments of the key relay's container ([`key_relay_args`]).
+    pub relay: Vec<String>,
+    /// The key relay's image: Tenir's own, as the keeper runs it
+    /// ([`tenir_image`]).
+    pub relay_image: String,
+    /// The keeper's namespace, the only one that may reach the status
+    /// listener.
+    pub keeper: String,
+    /// The version of the routes, which the status listener answers to.
+    pub routes_version: String,
 }
 
 /// The door's files for these agents. `substrate` is the namespace of Agent
@@ -158,6 +400,7 @@ pub struct Config {
 /// `issuer` the API server's issuer of service account tokens.
 pub fn config(agents: &[Agent], substrate: &str, issuer: &str) -> Config {
     let teams: BTreeSet<&Name> = agents.iter().map(|a| &a.team).collect();
+    let (routes, routes_version) = routes(agents, substrate);
     let mut files = BTreeMap::new();
     files.insert("bootstrap.yaml".to_owned(), yaml(&bootstrap()));
     files.insert(
@@ -165,7 +408,8 @@ pub fn config(agents: &[Agent], substrate: &str, issuer: &str) -> Config {
         yaml(&listeners(&teams, issuer, substrate)),
     );
     files.insert("cds.yaml".to_owned(), yaml(&clusters(&teams, substrate)));
-    files.insert("rds.yaml".to_owned(), yaml(&routes(agents)));
+    files.insert("rds.yaml".to_owned(), yaml(&routes));
+    files.insert(ROUTES_VERSION_KEY.to_owned(), format!("{routes_version}\n"));
     files.insert(
         "sds-serving.yaml".to_owned(),
         yaml(&secret("serving", SERVING_DIR)),
@@ -189,6 +433,10 @@ pub fn config(agents: &[Agent], substrate: &str, issuer: &str) -> Config {
     Config {
         files,
         callers: callers.into_iter().collect(),
+        relay: key_relay_args(issuer),
+        relay_image: String::new(),
+        keeper: "tenir-system".to_owned(),
+        routes_version,
     }
 }
 
@@ -229,6 +477,55 @@ fn driver_host(team: &Name) -> String {
     format!("{DRIVER_SERVICE}.tenir-runs-{team}.svc")
 }
 
+/// Text as a regular expression that matches it alone. A [`Name`] holds
+/// lowercase letters, digits and `-` only, so a team's or an agent's name
+/// comes out unchanged; anything else is escaped all the same.
+fn literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '/') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A word of a path as a regular expression that also matches it in either
+/// case and with any of its characters percent-encoded, so that a spelling
+/// Envoy's normalisation leaves as it is still matches: `_tenir` matches
+/// `%5Ftenir`, `_%74enir` and `_TENIR`. The word holds ASCII letters and `_`.
+fn any_spelling(word: &str) -> String {
+    word.chars()
+        .map(|c| {
+            let lower = c.to_ascii_lowercase();
+            let upper = c.to_ascii_uppercase();
+            let encoded = |c: char| format!("{:02X}", u32::from(c));
+            let (l, u) = (encoded(lower), encoded(upper));
+            let hex = |text: &str| -> String {
+                text.chars()
+                    .map(|h| {
+                        if h.is_ascii_alphabetic() {
+                            format!("[{}{}]", h.to_ascii_uppercase(), h.to_ascii_lowercase())
+                        } else {
+                            h.to_string()
+                        }
+                    })
+                    .collect()
+            };
+            if lower == upper {
+                format!("({}|%{})", literal(&c.to_string()), hex(&l))
+            } else {
+                // The two codes differ in their first digit alone: 0x74 and
+                // 0x54 for `t`.
+                let (first, second) = (&l[..1], &l[1..]);
+                let other = &u[..1];
+                format!("([{lower}{upper}]|%[{first}{other}]{})", hex(second))
+            }
+        })
+        .collect()
+}
+
 fn file_source(file: &str) -> Value {
     json!({
         "resource_api_version": "V3",
@@ -239,7 +536,16 @@ fn file_source(file: &str) -> Value {
 fn bootstrap() -> Value {
     json!({
         "node": { "id": ACCOUNT, "cluster": NAMESPACE },
-        "admin": { "address": { "socket_address": { "address": "127.0.0.1", "port_value": 9901 } } },
+        // Envoy's admin interface is a Unix socket that only Envoy's
+        // container mounts, not a port on the loopback the key relay shares.
+        "admin": { "address": { "pipe": { "path": ADMIN_SOCKET, "mode": 0o600 } } },
+        "layered_runtime": { "layers": [{
+            "name": "static",
+            "static_layer": {
+                "re2.max_program_size.error_level": REGEX_PROGRAM_SIZE,
+                "re2.max_program_size.warn_level": REGEX_PROGRAM_SIZE,
+            },
+        }] },
         "dynamic_resources": {
             "lds_config": file_source("lds.yaml"),
             "cds_config": file_source("cds.yaml"),
@@ -264,15 +570,58 @@ fn secret(name: &str, dir: &str) -> Value {
     })
 }
 
+/// The mutations that drop every header a caller sent that begins with one
+/// of [`CALLER_PREFIXES`].
+fn strip_caller_prefixes() -> Vec<Value> {
+    CALLER_PREFIXES
+        .iter()
+        .map(|prefix| json!({ "remove_on_match": { "key_matcher": { "prefix": prefix } } }))
+        .collect()
+}
+
+/// What the door's own listener drops before a route is chosen: the
+/// caller's steering headers, and the caller's request id, so that the
+/// connection manager makes the door's own (CI's job `door` saw a caller's
+/// `x-request-id` reach the router while the door only declined to keep it).
+fn edge_mutations() -> Vec<Value> {
+    let mut mutations = strip_caller_prefixes();
+    mutations.push(json!({ "remove": "x-request-id" }));
+    mutations
+}
+
+/// An early header mutation: it runs before a route is chosen and before
+/// any filter.
+fn early_mutation(mutations: Vec<Value>) -> Value {
+    json!([{
+        "name": "envoy.http.early_header_mutation.header_mutation",
+        "typed_config": {
+            "@type": format!("{TYPE_URL}/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation"),
+            "mutations": mutations,
+        },
+    }])
+}
+
 fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
     let mut filters = vec![
-        // Whatever target the caller sent goes first: only a session
-        // driver's answer names an actor.
+        // Before a route is chosen the caller's headers went (the early
+        // mutation of the connection manager). What the connection manager
+        // itself added since, such as `x-envoy-external-address`, goes too,
+        // so that nothing of the kind reaches the router.
         json!({
-            "name": "strip_target",
+            "name": STRIP_FILTER,
             "typed_config": {
                 "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"),
-                "mutations": { "request_mutations": [{ "remove": "ate-target-actor" }] },
+                "mutations": { "request_mutations": strip_caller_prefixes() },
+            },
+        }),
+        // The route says which agent, and which of its routes, for the
+        // driver: off unless a route turns it on with its own value.
+        json!({
+            "name": MARK_FILTER,
+            "disabled": true,
+            "typed_config": {
+                "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"),
+                "mutations": {},
             },
         }),
         json!({
@@ -281,16 +630,16 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
                 "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication"),
                 "providers": {
                     // The API server's service account tokens, for pods. Its
-                    // keys come from a session driver, since Envoy cannot
-                    // fetch them.
+                    // keys come from the key relay in this pod, since Envoy
+                    // cannot fetch them.
                     "kubernetes": {
                         "issuer": issuer,
                         "audiences": [AUDIENCE],
-                        "payload_in_metadata": "jwt_payload",
+                        "payload_in_metadata": POD_CLAIMS,
                         "remote_jwks": {
                             "http_uri": {
-                                "uri": "https://jwks-relay/k8s/jwks",
-                                "cluster": "jwks_relay",
+                                "uri": format!("http://127.0.0.1:{KEY_RELAY_PORT}{KEY_RELAY_PATH}"),
+                                "cluster": "key_relay",
                                 "timeout": "5s",
                             },
                             "cache_duration": "300s",
@@ -301,7 +650,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
                     "actor": {
                         "issuer": format!("https://idp.{substrate}.svc"),
                         "audiences": [AUDIENCE],
-                        "payload_in_metadata": "jwt_payload",
+                        "payload_in_metadata": ACTOR_CLAIMS,
                         "remote_jwks": {
                             "http_uri": {
                                 "uri": format!("https://idp.{substrate}.svc/openid/v1/jwks"),
@@ -331,30 +680,53 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
             "typed_config": {
                 "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz"),
                 "transport_api_version": "V3",
-                "grpc_service": { "envoy_grpc": { "cluster_name": driver_cluster(team) }, "timeout": "3s" },
+                "grpc_service": { "envoy_grpc": { "cluster_name": driver_cluster(team) }, "timeout": DRIVER_ANSWER_TIMEOUT },
                 // Never a request without the driver's answer.
                 "failure_mode_allow": false,
-                "metadata_context_namespaces": ["envoy.filters.http.jwt_authn"],
+                "metadata_context_namespaces": [CLAIMS_NAMESPACE],
                 "status_on_error": { "code": "ServiceUnavailable" },
+                // A driver's answer may set `ate-target-actor` and no other
+                // request header, nor remove one: an answer that tries is
+                // refused, the request with it (500), never passed on
+                // without the header. Its headers for the caller's answer
+                // are not request headers, and stay the driver's.
+                "validate_mutations": true,
+                "decoder_header_mutation_rules": {
+                    "allow_expression": { "regex": literal(TARGET_HEADER) },
+                    "disallow_all": true,
+                    "disallow_is_error": true,
+                },
             },
         }));
     }
+    // The driver's answer is held to the route's own team. With no policy
+    // the filter refuses every request, so a route that does not open it
+    // passes nothing on.
     filters.push(json!({
-        "name": "envoy.filters.http.router",
-        "typed_config": { "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.router.v3.Router") },
+        "name": TEAM_FILTER,
+        "typed_config": {
+            "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.rbac.v3.RBAC"),
+            "rules": { "action": "ALLOW" },
+        },
     }));
+    filters.push(router_filter());
     // A team's driver counts the requests in flight for each actor from the
-    // requests that finish: the log of a request goes to the driver of the
-    // team whose path it was for.
+    // requests that finish. The log of a request goes to the driver of the
+    // team in the metadata of the route it took: configuration, which no
+    // header changes. A request with no route, refused before one was
+    // chosen, has no such metadata, and no driver gets its log.
     let access_log: Vec<Value> = teams
         .iter()
         .map(|team| {
             json!({
                 "name": "envoy.access_loggers.http_grpc",
-                "filter": { "header_filter": { "header": {
-                    "name": "x-envoy-original-path",
-                    "string_match": { "prefix": format!("/{team}/") },
-                } } },
+                "filter": { "extension_filter": {
+                    "name": "envoy.access_loggers.extension_filters.cel",
+                    "typed_config": {
+                        "@type": format!("{TYPE_URL}/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter"),
+                        "expression": format!("xds.route_metadata.filter_metadata['{ROUTE_METADATA}']['team'] == '{team}'"),
+                    },
+                } },
                 "typed_config": {
                     "@type": format!("{TYPE_URL}/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig"),
                     "common_config": {
@@ -362,83 +734,165 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str) -> Value {
                         "transport_api_version": "V3",
                         "grpc_service": { "envoy_grpc": { "cluster_name": driver_cluster(team) } },
                     },
-                    "additional_request_headers_to_log": ["tenir-session", "ate-target-actor"],
+                    "additional_request_headers_to_log": ["tenir-session", TARGET_HEADER, ROUTE_HEADER],
                 },
             })
         })
         .collect();
     json!({
-        "resources": [{
-            "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
-            "name": "door",
-            "address": { "socket_address": { "address": "0.0.0.0", "port_value": 8443 } },
-            "filter_chains": [{
-                "transport_socket": {
-                    "name": "envoy.transport_sockets.tls",
-                    "typed_config": {
-                        "@type": format!("{TYPE_URL}/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext"),
-                        "common_tls_context": { "tls_certificate_sds_secret_configs": [
-                            { "name": "serving", "sds_config": file_source("sds-serving.yaml") },
-                        ] },
+        "resources": [
+            {
+                "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
+                "name": "door",
+                "address": { "socket_address": { "address": "0.0.0.0", "port_value": 8443 } },
+                "filter_chains": [{
+                    "transport_socket": {
+                        "name": "envoy.transport_sockets.tls",
+                        "typed_config": {
+                            "@type": format!("{TYPE_URL}/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext"),
+                            "common_tls_context": { "tls_certificate_sds_secret_configs": [
+                                { "name": "serving", "sds_config": file_source("sds-serving.yaml") },
+                            ] },
+                        },
                     },
-                },
-                "filters": [{
-                    "name": "envoy.filters.network.http_connection_manager",
-                    "typed_config": {
-                        "@type": format!("{TYPE_URL}/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"),
-                        "stat_prefix": "door",
-                        "codec_type": "AUTO",
-                        "stream_idle_timeout": format!("{ANSWER_LIMIT_SECONDS}s"),
-                        "normalize_path": true,
-                        "rds": { "route_config_name": "door_routes", "config_source": file_source("rds.yaml") },
-                        "access_log": access_log,
-                        "http_filters": filters,
-                    },
+                    "filters": [{
+                        "name": "envoy.filters.network.http_connection_manager",
+                        "typed_config": {
+                            "@type": format!("{TYPE_URL}/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"),
+                            "stat_prefix": "door",
+                            "codec_type": "AUTO",
+                            "stream_idle_timeout": format!("{ANSWER_LIMIT_SECONDS}s"),
+                            // The door is the edge: the caller's address is
+                            // the peer's, and external, so its request id is
+                            // replaced by the door's own and no header of its
+                            // is trusted.
+                            "use_remote_address": true,
+                            "xff_num_trusted_hops": 0,
+                            // No address is internal: one range that holds
+                            // no caller's address, since an empty list can
+                            // mean Envoy's own private ranges.
+                            "internal_address_config": { "unix_sockets": false, "cidr_ranges": [{ "address_prefix": "255.255.255.255", "prefix_len": 32 }] },
+                            "generate_request_id": true,
+                            "preserve_external_request_id": false,
+                            "common_http_protocol_options": { "headers_with_underscores_action": "REJECT_REQUEST" },
+                            "early_header_mutation_extensions": early_mutation(edge_mutations()),
+                            // One spelling of a path, so that a route's
+                            // prefix and the `_tenir` lock see what the
+                            // agent would: dot segments and repeated slashes
+                            // are resolved, and an escaped slash is refused.
+                            "normalize_path": true,
+                            "merge_slashes": true,
+                            "path_with_escaped_slashes_action": "REJECT_REQUEST",
+                            "rds": { "route_config_name": "door_routes", "config_source": file_source("rds.yaml") },
+                            "access_log": access_log,
+                            "http_filters": filters,
+                        },
+                    }],
                 }],
+            },
+            ready_listener(),
+            status_listener(),
+        ],
+    })
+}
+
+/// The router filter. It adds no `x-envoy-*` header of its own to what it
+/// sends on.
+fn router_filter() -> Value {
+    json!({
+        "name": "envoy.filters.http.router",
+        "typed_config": {
+            "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.router.v3.Router"),
+            "suppress_envoy_headers": true,
+        },
+    })
+}
+
+/// The listener the kubelet's readiness probe calls: Envoy answers it
+/// itself, so a pod is ready while Envoy serves. It has no route to anything.
+fn ready_listener() -> Value {
+    json!({
+        "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
+        "name": "ready",
+        "address": { "socket_address": { "address": "0.0.0.0", "port_value": READY_PORT } },
+        "filter_chains": [{
+            "filters": [{
+                "name": "envoy.filters.network.http_connection_manager",
+                "typed_config": {
+                    "@type": format!("{TYPE_URL}/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"),
+                    "stat_prefix": "ready",
+                    "codec_type": "AUTO",
+                    "route_config": {
+                        "name": "ready",
+                        "virtual_hosts": [{
+                            "name": "ready",
+                            "domains": ["*"],
+                            "routes": [
+                                {
+                                    "match": { "path": READY_PATH },
+                                    "direct_response": { "status": 200, "body": { "inline_string": "serving\n" } },
+                                },
+                                {
+                                    "match": { "prefix": "/" },
+                                    "direct_response": { "status": 404 },
+                                },
+                            ],
+                        }],
+                    },
+                    "http_filters": [router_filter()],
+                },
+            }],
+        }],
+    })
+}
+
+/// The status listener, for the keeper. Its requests take the status routes
+/// of the routes file, and only those: it sets [`STATUS_HEADER`] before a
+/// route is chosen, and every status route requires it, while the door's
+/// own listener drops it.
+fn status_listener() -> Value {
+    json!({
+        "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
+        "name": "status",
+        "address": { "socket_address": { "address": "0.0.0.0", "port_value": STATUS_PORT } },
+        "filter_chains": [{
+            "filters": [{
+                "name": "envoy.filters.network.http_connection_manager",
+                "typed_config": {
+                    "@type": format!("{TYPE_URL}/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"),
+                    "stat_prefix": "status",
+                    "codec_type": "AUTO",
+                    "early_header_mutation_extensions": early_mutation(vec![json!({ "append": {
+                        "header": { "key": STATUS_HEADER, "value": "on" },
+                        "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+                    } })]),
+                    "rds": { "route_config_name": "door_routes", "config_source": file_source("rds.yaml") },
+                    "http_filters": [router_filter()],
+                },
             }],
         }],
     })
 }
 
 /// The cluster of an upstream that Envoy calls over TLS, which the
-/// `servicedns` trust bundle verifies by name. `client` has the door present
-/// its pod certificate.
-fn tls_cluster(
-    name: &str,
-    endpoints: &[(String, u16)],
-    san: Value,
-    sni: bool,
-    client: bool,
-    http2: bool,
-) -> Value {
+/// `servicedns` trust bundle verifies by its exact name. `client` has the
+/// door present its pod certificate.
+fn tls_cluster(name: &str, host: &str, port: u16, client: bool, http2: bool) -> Value {
     let mut common = json!({
         "validation_context": {
             "trusted_ca": { "filename": TRUST_BUNDLE },
-            "match_typed_subject_alt_names": [{ "san_type": "DNS", "matcher": san }],
+            "match_typed_subject_alt_names": [{ "san_type": "DNS", "matcher": { "exact": host } }],
         },
     });
     if client {
         common["tls_certificate_sds_secret_configs"] =
             json!([{ "name": "client", "sds_config": file_source("sds-client.yaml") }]);
     }
-    let lb: Vec<Value> = endpoints
-        .iter()
-        .map(|(host, port)| json!({ "endpoint": { "address": { "socket_address": { "address": host, "port_value": port } } } }))
-        .collect();
     let protocol = if http2 {
-        json!({ "explicit_http_config": { "http2_protocol_options": {} } })
+        json!({ "http2_protocol_options": {} })
     } else {
-        json!({ "explicit_http_config": { "http_protocol_options": {} } })
+        json!({ "http_protocol_options": {} })
     };
-    let mut tls = json!({
-        "@type": format!("{TYPE_URL}/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext"),
-        "common_tls_context": common,
-    });
-    // The name that the server's certificate carries. A cluster of several
-    // servers sends none, and each presents the one certificate it has.
-    if let Some((host, _)) = endpoints.first().filter(|_| sni) {
-        tls["sni"] = json!(host);
-    }
     json!({
         "@type": format!("{TYPE_URL}/envoy.config.cluster.v3.Cluster"),
         "name": name,
@@ -446,105 +900,250 @@ fn tls_cluster(
         "connect_timeout": "5s",
         "load_assignment": {
             "cluster_name": name,
-            "endpoints": [{ "lb_endpoints": lb }],
+            "endpoints": [{ "lb_endpoints": [
+                { "endpoint": { "address": { "socket_address": { "address": host, "port_value": port } } } },
+            ] }],
         },
         "typed_extension_protocol_options": {
             "envoy.extensions.upstreams.http.v3.HttpProtocolOptions": {
                 "@type": format!("{TYPE_URL}/envoy.extensions.upstreams.http.v3.HttpProtocolOptions"),
-                "explicit_http_config": protocol["explicit_http_config"],
+                "explicit_http_config": protocol,
             },
         },
-        "transport_socket": { "name": "envoy.transport_sockets.tls", "typed_config": tls },
+        "transport_socket": {
+            "name": "envoy.transport_sockets.tls",
+            "typed_config": {
+                "@type": format!("{TYPE_URL}/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext"),
+                "sni": host,
+                "common_tls_context": common,
+            },
+        },
     })
 }
 
 fn clusters(teams: &BTreeSet<&Name>, substrate: &str) -> Value {
-    let exact = |host: String| json!({ "exact": host });
     let router = format!("atenet-router.{substrate}.svc");
     let idp = format!("idp.{substrate}.svc");
     let mut resources = vec![
         // Agent Substrate's router, over mTLS with the door's pod certificate.
-        tls_cluster(
-            "router",
-            &[(router.clone(), 443)],
-            exact(router),
-            true,
-            true,
-            false,
-        ),
+        tls_cluster("router", &router, 443, true, false),
         // Agent Substrate's issuer of actor tokens publishes its keys itself.
-        tls_cluster("idp", &[(idp.clone(), 443)], exact(idp), true, false, false),
+        tls_cluster("idp", &idp, 443, false, false),
+        // The key relay beside Envoy, on the pod's loopback address: the API
+        // server's keys, and nobody else's.
+        json!({
+            "@type": format!("{TYPE_URL}/envoy.config.cluster.v3.Cluster"),
+            "name": "key_relay",
+            "type": "STATIC",
+            "connect_timeout": "2s",
+            "load_assignment": {
+                "cluster_name": "key_relay",
+                "endpoints": [{ "lb_endpoints": [
+                    { "endpoint": { "address": { "socket_address": { "address": "127.0.0.1", "port_value": KEY_RELAY_PORT } } } },
+                ] }],
+            },
+        }),
     ];
     // A team's session driver answers the door's questions and receives its
-    // access log, over the same connection, with the door's certificate.
+    // access log, on its one port, with the door's certificate.
     for team in teams {
-        let host = driver_host(team);
         resources.push(tls_cluster(
             &driver_cluster(team),
-            &[(host.clone(), DRIVER_GRPC_PORT)],
-            exact(host),
-            true,
+            &driver_host(team),
+            DRIVER_PORT,
             true,
             true,
         ));
     }
-    // Any team's driver relays the API server's keys: the relay is every
-    // driver, one after another.
-    let relays: Vec<(String, u16)> = teams
-        .iter()
-        .map(|team| (driver_host(team), DRIVER_HTTP_PORT))
-        .collect();
-    let mut relay = tls_cluster(
-        "jwks_relay",
-        &relays,
-        json!({ "safe_regex": { "regex": format!("{DRIVER_SERVICE}\\.tenir-runs-[a-z0-9-]+\\.svc") } }),
-        false,
-        false,
-        false,
-    );
-    if relays.is_empty() {
-        // No driver yet: no host to name, and nothing to ask.
-        relay["load_assignment"]["endpoints"] = json!([]);
-    }
-    resources.push(relay);
     json!({ "resources": resources })
 }
 
-fn routes(agents: &[Agent]) -> Value {
-    let mut routes: Vec<Value> = agents
-        .iter()
-        .map(|agent| {
-            let team = &agent.team;
-            json!({
-                "match": { "prefix": format!("/{team}/{}/", agent.name) },
-                "route": {
-                    "cluster": "router",
-                    "prefix_rewrite": "/",
-                    "timeout": format!("{}s", agent.answer_seconds),
-                },
-                "typed_per_filter_config": {
-                    authz_filter(team): {
-                        "@type": format!("{TYPE_URL}/envoy.config.route.v3.FilterConfig"),
-                        "config": {
-                            "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute"),
-                            "check_settings": {},
-                        },
-                    },
-                },
-            })
-        })
-        .collect();
+/// A route's own metadata: the team whose driver gets its access log, and
+/// which of the agent's routes it is.
+fn route_metadata(team: &Name, route: &str) -> Value {
+    json!({ "filter_metadata": { ROUTE_METADATA: { "team": team.as_str(), "route": route } } })
+}
+
+/// What an agent's route turns on: the mark that names the route, the team's
+/// authorisation filter, and the check that the driver's answer names an
+/// actor of `team`.
+fn agent_route_filters(team: &Name, mark: &str) -> Value {
+    json!({
+        MARK_FILTER: {
+            "@type": format!("{TYPE_URL}/envoy.config.route.v3.FilterConfig"),
+            "config": {
+                "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute"),
+                "mutations": { "request_mutations": [{ "append": {
+                    "header": { "key": ROUTE_HEADER, "value": mark },
+                    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+                } }] },
+            },
+        },
+        authz_filter(team): {
+            "@type": format!("{TYPE_URL}/envoy.config.route.v3.FilterConfig"),
+            "config": {
+                "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute"),
+                "check_settings": {},
+            },
+        },
+        TEAM_FILTER: {
+            "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.rbac.v3.RBACPerRoute"),
+            "rbac": { "rules": {
+                "action": "ALLOW",
+                "policies": { "own-team": {
+                    // One value, an actor of this team: two values would
+                    // read as one, joined by a comma, which the pattern
+                    // refuses.
+                    "permissions": [{ "header": {
+                        "name": TARGET_HEADER,
+                        "string_match": { "safe_regex": { "regex": format!("{}/{NAME_PATTERN}", literal(team.as_str())) } },
+                    } }],
+                    "principals": [{ "any": true }],
+                } },
+            } },
+        },
+    })
+}
+
+/// A route that passes nothing on: the team check is off, since there is no
+/// actor to hold.
+fn closed_route_filters() -> Value {
+    json!({
+        TEAM_FILTER: { "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.rbac.v3.RBACPerRoute") },
+    })
+}
+
+fn regex_match(pattern: String) -> Value {
+    json!({ "safe_regex": { "regex": pattern } })
+}
+
+/// The routes of one agent, in the order Envoy tries them.
+fn agent_routes(agent: &Agent) -> Vec<Value> {
+    let team = &agent.team;
+    let base = format!(
+        "/{}/{}/",
+        literal(team.as_str()),
+        literal(agent.name.as_str())
+    );
+    let serving = format!("{team}/{}", agent.name);
+    let candidate = format!("{serving}/{CANDIDATE}");
+    // `_` may come escaped; the path's normalisation is not counted on to
+    // decode it.
+    let underscore = "(_|%5[Ff])";
+    // `_tenir` in any spelling, then `/` or the end of the path: `_tenirx`
+    // is the agent's.
+    let reserved = format!("{}(/.*)?", any_spelling(RESERVED));
+    let candidate_word = &CANDIDATE[1..];
+    let version = format!("{base}{CANDIDATE}/{NAME_PATTERN}/");
+    let timeout = format!("{}s", agent.answer_seconds);
+    // What a wrong driver would let through on a reserved path.
+    let refused = json!({ "status": 502, "body": { "inline_string": "the session driver answers this call itself\n" } });
+    let to_router = |rewrite: Value| -> Value {
+        let mut route =
+            json!({ "cluster": "router", "timeout": timeout, "host_rewrite_literal": HOST });
+        for (key, value) in rewrite.as_object().into_iter().flatten() {
+            route[key] = value.clone();
+        }
+        route
+    };
+    vec![
+        // The driver's own calls on a candidate session: never passed on.
+        json!({
+            "match": regex_match(format!("{version}{reserved}")),
+            "direct_response": refused,
+            "metadata": route_metadata(team, "candidate"),
+            "typed_per_filter_config": agent_route_filters(team, &candidate),
+        }),
+        // A session on the version the path names, which the driver checks
+        // the agent's file holds and only the scenario account may open.
+        json!({
+            "match": regex_match(format!("{version}.*")),
+            "route": to_router(json!({
+                "regex_rewrite": { "pattern": { "regex": format!("^{version}") }, "substitution": "/" },
+            })),
+            "metadata": route_metadata(team, "candidate"),
+            "typed_per_filter_config": agent_route_filters(team, &candidate),
+        }),
+        // Any other path under `_candidate` names no version.
+        json!({
+            "match": regex_match(format!("{base}{underscore}{candidate_word}.*")),
+            "direct_response": { "status": 404, "body": { "inline_string": "no such version\n" } },
+            "typed_per_filter_config": closed_route_filters(),
+        }),
+        // The driver's own calls on a session: never passed on.
+        json!({
+            "match": regex_match(format!("{base}{reserved}")),
+            "direct_response": refused,
+            "metadata": route_metadata(team, "serving"),
+            "typed_per_filter_config": agent_route_filters(team, &serving),
+        }),
+        // The agent.
+        json!({
+            "match": { "prefix": format!("/{team}/{}/", agent.name) },
+            "route": to_router(json!({ "prefix_rewrite": "/" })),
+            "metadata": route_metadata(team, "serving"),
+            "typed_per_filter_config": agent_route_filters(team, &serving),
+        }),
+    ]
+}
+
+/// The status listener's routes, for `version`: they take a request only
+/// when [`STATUS_HEADER`] is on it, which the status listener alone sets.
+fn status_routes(version: &str, substrate: &str) -> Vec<Value> {
+    let on = || json!([{ "name": STATUS_HEADER, "string_match": { "exact": "on" } }]);
+    vec![
+        json!({
+            "match": { "path": format!("{STATUS_ROUTES}{version}"), "headers": on() },
+            "direct_response": { "status": 200, "body": { "inline_string": format!("{version}\n") } },
+            "typed_per_filter_config": closed_route_filters(),
+        }),
+        json!({
+            "match": { "path": STATUS_POD_KEYS, "headers": on() },
+            "route": { "cluster": "key_relay", "prefix_rewrite": KEY_RELAY_PATH, "timeout": "5s" },
+            "typed_per_filter_config": closed_route_filters(),
+        }),
+        json!({
+            "match": { "path": STATUS_ACTOR_KEYS, "headers": on() },
+            "route": {
+                "cluster": "idp",
+                "prefix_rewrite": "/openid/v1/jwks",
+                "host_rewrite_literal": format!("idp.{substrate}.svc"),
+                "timeout": "5s",
+            },
+            "typed_per_filter_config": closed_route_filters(),
+        }),
+        // Anything else on the status listener, an older version among it.
+        json!({
+            "match": { "prefix": "/", "headers": on() },
+            "direct_response": { "status": 404, "body": { "inline_string": "not these routes\n" } },
+            "typed_per_filter_config": closed_route_filters(),
+        }),
+    ]
+}
+
+/// The door's routes, and their version: the SHA-256 of the agents' routes
+/// as rendered, which the status listener answers to.
+fn routes(agents: &[Agent], substrate: &str) -> (Value, String) {
+    let mut routes: Vec<Value> = agents.iter().flat_map(agent_routes).collect();
     routes.push(json!({
         "match": { "prefix": "/" },
         "direct_response": { "status": 404, "body": { "inline_string": "no such agent\n" } },
+        "typed_per_filter_config": closed_route_filters(),
     }));
-    json!({
+    let version: String = Sha256::digest(yaml(&json!(routes)).as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut all = status_routes(&version, substrate);
+    all.extend(routes);
+    let config = json!({
         "resources": [{
             "@type": format!("{TYPE_URL}/envoy.config.route.v3.RouteConfiguration"),
             "name": "door_routes",
-            "virtual_hosts": [{ "name": SERVICE, "domains": ["*"], "routes": routes }],
+            "virtual_hosts": [{ "name": SERVICE, "domains": ["*"], "routes": all }],
         }],
-    })
+    });
+    (config, version)
 }
 
 /// A value as YAML, in one stable form, a long line staying one line.
@@ -593,24 +1192,102 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name} in {list:#?}"))
     }
 
+    fn manager(config: &Config) -> Value {
+        named(&resources(config, "lds.yaml"), "door")["filter_chains"][0]["filters"][0]
+            ["typed_config"]
+            .clone()
+    }
+
     fn http_filters(config: &Config) -> Vec<Value> {
-        resources(config, "lds.yaml")[0]["filter_chains"][0]["filters"][0]["typed_config"]
-            ["http_filters"]
+        manager(config)["http_filters"].as_array().unwrap().clone()
+    }
+
+    fn all_routes(config: &Config) -> Vec<Value> {
+        resources(config, "rds.yaml")[0]["virtual_hosts"][0]["routes"]
             .as_array()
             .unwrap()
             .clone()
     }
 
-    #[test]
-    fn a_route_for_each_agent_and_a_404_for_the_rest() {
-        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
-        let routes = resources(&config, "rds.yaml");
-        let hosts = &routes[0]["virtual_hosts"][0]["routes"];
-        let prefixes: Vec<&str> = hosts
-            .as_array()
-            .unwrap()
+    /// The routes a request on the door's own listener can take: never one
+    /// that needs the status listener's header, which the listener drops.
+    fn route_list(config: &Config) -> Vec<Value> {
+        all_routes(config)
+            .into_iter()
+            .filter(|r| r["match"].get("headers").is_none())
+            .collect()
+    }
+
+    /// The routes a request on the status listener can take: the status
+    /// listener's header is on every one of its requests.
+    fn status_list(config: &Config) -> Vec<Value> {
+        all_routes(config)
+            .into_iter()
+            .filter(|r| {
+                r["match"]["headers"]
+                    == serde_json::json!([{ "name": STATUS_HEADER, "string_match": { "exact": "on" } }])
+            })
+            .collect()
+    }
+
+    fn full(pattern: &str) -> regex::Regex {
+        regex::Regex::new(&format!("^(?:{pattern})$")).unwrap()
+    }
+
+    /// The route Envoy picks for a path: the first whose prefix the path
+    /// has, or whose regular expression matches the whole path without its
+    /// query.
+    fn pick<'a>(routes: &'a [Value], path: &str) -> &'a Value {
+        let bare = path.split('?').next().unwrap();
+        routes
             .iter()
-            .map(|r| r["match"]["prefix"].as_str().unwrap())
+            .find(|r| {
+                let m = &r["match"];
+                if let Some(prefix) = m["prefix"].as_str() {
+                    path.starts_with(prefix)
+                } else if let Some(exact) = m["path"].as_str() {
+                    bare == exact
+                } else if let Some(regex) = m["safe_regex"]["regex"].as_str() {
+                    full(regex).is_match(bare)
+                } else {
+                    panic!("a match of another kind: {m}")
+                }
+            })
+            .unwrap_or_else(|| panic!("no route for {path}"))
+    }
+
+    /// The path the router sends on, after the route's rewrite.
+    fn rewritten(route: &Value, path: &str) -> String {
+        let to = &route["route"];
+        if let Some(prefix) = route["match"]["prefix"].as_str() {
+            format!(
+                "{}{}",
+                to["prefix_rewrite"].as_str().unwrap(),
+                &path[prefix.len()..]
+            )
+        } else {
+            let rewrite = &to["regex_rewrite"];
+            regex::Regex::new(rewrite["pattern"]["regex"].as_str().unwrap())
+                .unwrap()
+                .replace_all(path, rewrite["substitution"].as_str().unwrap())
+                .into_owned()
+        }
+    }
+
+    fn team_pattern(route: &Value) -> Option<String> {
+        let policy =
+            &route["typed_per_filter_config"][TEAM_FILTER]["rbac"]["rules"]["policies"]["own-team"];
+        policy["permissions"][0]["header"]["string_match"]["safe_regex"]["regex"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn a_serving_route_for_each_agent_and_a_404_for_the_rest() {
+        let routes = route_list(&config(&two(), "ate-system", DEFAULT_ISSUER));
+        let prefixes: Vec<&str> = routes
+            .iter()
+            .filter_map(|r| r["match"]["prefix"].as_str())
             .collect();
         assert_eq!(
             prefixes,
@@ -621,32 +1298,135 @@ mod tests {
                 "/"
             ]
         );
-        let first = &hosts[0];
-        assert_eq!(first["route"]["cluster"], "router");
-        assert_eq!(
-            first["route"]["prefix_rewrite"], "/",
-            "the door strips the prefix"
-        );
-        assert_eq!(first["route"]["timeout"], "60s", "the agent's answer time");
-        assert_eq!(hosts[1]["route"]["timeout"], "300s");
-        assert_eq!(hosts[2]["route"]["timeout"], "30s");
-        let last = &hosts[3];
+        assert_eq!(routes.len(), 3 * 5 + 1, "five routes for each agent");
+        for (path, timeout) in [
+            ("/claims/triage-helper/x", "60s"),
+            ("/growth/release-helper/x", "300s"),
+            ("/growth/second-agent/x", "30s"),
+        ] {
+            let route = pick(&routes, path);
+            assert_eq!(route["route"]["cluster"], "router");
+            assert_eq!(
+                route["route"]["timeout"], timeout,
+                "the agent's answer time"
+            );
+            assert_eq!(rewritten(route, path), "/x", "the door strips the prefix");
+        }
+        let last = routes.last().unwrap();
         assert_eq!(last["direct_response"]["status"], 404);
         assert!(last.get("route").is_none());
+        assert_eq!(pick(&routes, "/growth/other/x"), last);
+        assert_eq!(pick(&routes, "/growth/release-helper"), last);
     }
 
     #[test]
-    fn a_route_turns_on_its_own_team_s_filter_and_no_other() {
-        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
-        let routes = resources(&config, "rds.yaml");
-        let list = routes[0]["virtual_hosts"][0]["routes"].as_array().unwrap();
-        for (route, team, other) in [
-            (0, "claims", "growth"),
-            (1, "growth", "claims"),
-            (2, "growth", "claims"),
+    fn a_candidate_route_for_each_agent_takes_any_version_it_could_name() {
+        let routes = route_list(&config(&two(), "ate-system", DEFAULT_ISSUER));
+        for (agent, timeout) in [
+            ("claims/triage-helper", "60s"),
+            ("growth/release-helper", "300s"),
+            ("growth/second-agent", "30s"),
         ] {
-            let per = &list[route]["typed_per_filter_config"];
-            let own = &per[format!("ext_authz_{team}")];
+            for version in ["v1", "v1a2b3c4d", "0", &"a".repeat(63)] {
+                let path = format!("/{agent}/_candidate/{version}/chat?x=1");
+                let route = pick(&routes, &path);
+                assert_eq!(route["route"]["cluster"], "router", "{path}");
+                assert_eq!(route["route"]["timeout"], timeout);
+                assert_eq!(rewritten(route, &path), "/chat?x=1", "{path}");
+                let mark = &route["typed_per_filter_config"][MARK_FILTER]["config"]["mutations"]["request_mutations"]
+                    [0]["append"]["header"];
+                assert_eq!(mark["key"], ROUTE_HEADER);
+                assert_eq!(mark["value"], format!("{agent}/_candidate"));
+                // The version is the segment after the route's prefix.
+                let rest = path.strip_prefix(&format!("/{agent}/_candidate/")).unwrap();
+                assert_eq!(rest.split('/').next().unwrap(), version);
+            }
+            // What is not a version's name never reaches the agent: not on
+            // the candidate route, nor on the serving one.
+            for path in [
+                format!("/{agent}/_candidate/V1/chat"),
+                format!("/{agent}/_candidate/-v1/chat"),
+                format!("/{agent}/_candidate/v1"),
+                format!("/{agent}/_candidate/"),
+                format!("/{agent}/_candidates/v1/chat"),
+                format!("/{agent}/%5Fcandidate/v1/chat"),
+            ] {
+                let route = pick(&routes, &path);
+                assert!(route.get("route").is_none(), "{path}: {route}");
+                assert_eq!(route["direct_response"]["status"], 404, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_driver_s_own_calls_never_reach_the_agent() {
+        let routes = route_list(&config(&two(), "ate-system", DEFAULT_ISSUER));
+        for agent in ["claims/triage-helper", "growth/release-helper"] {
+            for path in [
+                format!("/{agent}/_tenir/session"),
+                format!("/{agent}/_tenir/suspend"),
+                format!("/{agent}/_tenir"),
+                format!("/{agent}/_tenir/"),
+                format!("/{agent}/%5Ftenir/session"),
+                format!("/{agent}/%5ftenir/session"),
+                format!("/{agent}/_%74enir/session"),
+                format!("/{agent}/_%74%65%6e%69%72/session"),
+                format!("/{agent}/_TENIR/session"),
+                format!("/{agent}/_Tenir"),
+                format!("/{agent}/%5F%54enir/suspend"),
+                format!("/{agent}/_tenir/session?x=1"),
+                format!("/{agent}/_candidate/v1/_tenir/suspend"),
+                format!("/{agent}/_candidate/v1/_tenir/session"),
+                format!("/{agent}/_candidate/v1/%5Ftenir/suspend"),
+            ] {
+                let route = pick(&routes, &path);
+                assert!(route.get("route").is_none(), "{path} is passed on: {route}");
+                assert_eq!(route["direct_response"]["status"], 502, "{path}");
+                // The driver is still asked: it answers these calls itself.
+                let team = agent.split('/').next().unwrap();
+                assert!(
+                    route["typed_per_filter_config"]
+                        .get(format!("ext_authz_{team}"))
+                        .is_some(),
+                    "{path}"
+                );
+            }
+            // A path that only looks like one is the agent's.
+            for path in [
+                format!("/{agent}/x/_tenir/y"),
+                format!("/{agent}/_tenirx"),
+                format!("/{agent}/_tenir-notes/y"),
+                format!("/{agent}/_candidate/v1/_tenirx"),
+            ] {
+                assert_eq!(pick(&routes, &path)["route"]["cluster"], "router", "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_route_to_an_agent_asks_its_own_team_s_driver_and_holds_the_answer_to_that_team() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let routes = route_list(&config);
+        let mut asked = 0;
+        for route in &routes {
+            let per = &route["typed_per_filter_config"];
+            let authz: Vec<&String> = per
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with("ext_authz_"))
+                .collect();
+            let Some(pattern) = team_pattern(route) else {
+                // A route that opens no team check passes nothing on.
+                assert!(route.get("route").is_none(), "{route}");
+                assert!(authz.is_empty(), "{route}");
+                assert!(per[TEAM_FILTER].get("rbac").is_none());
+                continue;
+            };
+            asked += 1;
+            assert_eq!(authz.len(), 1, "{route}");
+            let team = authz[0].strip_prefix("ext_authz_").unwrap();
+            let own = &per[authz[0].as_str()];
             assert_eq!(
                 own["@type"],
                 "type.googleapis.com/envoy.config.route.v3.FilterConfig"
@@ -655,15 +1435,52 @@ mod tests {
                 own["config"]["@type"],
                 "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute"
             );
-            assert_eq!(own["config"]["check_settings"], serde_json::json!({}));
-            assert!(per.get(format!("ext_authz_{other}")).is_none(), "{per}");
-            assert_eq!(per.as_object().unwrap().len(), 1);
+            let mark =
+                per[MARK_FILTER]["config"]["mutations"]["request_mutations"][0]["append"]["header"]
+                    ["value"]
+                    .as_str()
+                    .unwrap();
+            assert!(mark.starts_with(&format!("{team}/")), "{mark}");
+            let held = full(&pattern);
+            let other = if team == "growth" { "claims" } else { "growth" };
+            assert!(held.is_match(&format!("{team}/release-helper--9c41f0d2")));
+            assert!(held.is_match(&format!("{team}/x")));
+            for wrong in [
+                format!("{other}/release-helper--9c41f0d2"),
+                format!("{team}/"),
+                format!("{team}/a,{other}/b"),
+                format!("{team}/a, {team}/b"),
+                format!("{team}/../{other}/b"),
+                format!("{team}/a/b"),
+                format!("{team}x/a"),
+                format!("x{team}/a"),
+                format!("{team}/-a"),
+                format!("{team}/A"),
+            ] {
+                assert!(!held.is_match(&wrong), "{pattern} lets {wrong} through");
+            }
+            assert_eq!(
+                per[TEAM_FILTER]["rbac"]["rules"]["policies"]["own-team"]["principals"],
+                serde_json::json!([{ "any": true }])
+            );
         }
-        assert!(list[3].get("typed_per_filter_config").is_none());
+        assert_eq!(asked, 3 * 4, "four routes of each agent ask its driver");
+        // Without a route's own policy, the filter refuses.
+        let filters = http_filters(&config);
+        let team = named(&filters, TEAM_FILTER);
+        assert_eq!(
+            team["typed_config"]["@type"],
+            "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC"
+        );
+        assert_eq!(
+            team["typed_config"]["rules"],
+            serde_json::json!({ "action": "ALLOW" })
+        );
+        assert!(team.get("disabled").is_none());
     }
 
     #[test]
-    fn one_filter_for_each_team_and_every_one_is_off_until_a_route_asks() {
+    fn the_filters_in_order_and_each_team_s_driver_off_until_a_route_asks() {
         let config = config(&two(), "ate-system", DEFAULT_ISSUER);
         let filters = http_filters(&config);
         let order: Vec<&str> = filters
@@ -673,14 +1490,17 @@ mod tests {
         assert_eq!(
             order,
             [
-                "strip_target",
+                STRIP_FILTER,
+                MARK_FILTER,
                 "envoy.filters.http.jwt_authn",
                 "ext_authz_claims",
                 "ext_authz_growth",
+                TEAM_FILTER,
                 "envoy.filters.http.router"
             ],
-            "the target is dropped first, the token is checked, the driver is asked, then the router"
+            "the caller's headers go, the route marks, the token is checked, the driver is asked, its answer is held to the team, then the router"
         );
+        assert_eq!(named(&filters, MARK_FILTER)["disabled"], true);
         for team in ["claims", "growth"] {
             let filter = named(&filters, &format!("ext_authz_{team}"));
             assert_eq!(filter["disabled"], true);
@@ -696,37 +1516,141 @@ mod tests {
             assert_eq!(authz["status_on_error"]["code"], "ServiceUnavailable");
             assert_eq!(
                 authz["metadata_context_namespaces"],
-                serde_json::json!(["envoy.filters.http.jwt_authn"]),
+                serde_json::json!([CLAIMS_NAMESPACE]),
                 "the driver sees the token's claims"
             );
+            assert_eq!(authz["grpc_service"]["timeout"], DRIVER_ANSWER_TIMEOUT);
         }
+        let manager = manager(&config);
+        assert_eq!(manager["normalize_path"], true);
+        assert_eq!(manager["merge_slashes"], true);
+        assert_eq!(
+            manager["path_with_escaped_slashes_action"],
+            "REJECT_REQUEST"
+        );
     }
 
     #[test]
-    fn a_caller_s_own_target_never_reaches_the_router() {
+    fn a_caller_cannot_steer_the_door_with_headers() {
         let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let dropped = serde_json::json!([
+            { "remove_on_match": { "key_matcher": { "prefix": "ate-" } } },
+            { "remove_on_match": { "key_matcher": { "prefix": "x-envoy-" } } },
+            { "remove_on_match": { "key_matcher": { "prefix": "tenir-door-" } } },
+        ]);
+        // Before a route is chosen: the early mutation of the connection
+        // manager, which runs before any filter.
+        let manager = manager(&config);
+        let early = &manager["early_header_mutation_extensions"];
+        assert_eq!(early.as_array().unwrap().len(), 1);
+        assert_eq!(
+            early[0]["typed_config"]["@type"],
+            "type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation"
+        );
+        let mut early_dropped = dropped.as_array().unwrap().clone();
+        early_dropped.push(serde_json::json!({ "remove": "x-request-id" }));
+        assert_eq!(
+            early[0]["typed_config"]["mutations"],
+            serde_json::json!(early_dropped)
+        );
+        // And again as the first filter, after what the connection manager
+        // added itself, such as `x-envoy-external-address`.
         let filters = http_filters(&config);
         let strip = &filters[0];
+        assert_eq!(strip["name"], STRIP_FILTER);
+        assert!(strip.get("disabled").is_none(), "on every route");
         assert_eq!(
             strip["typed_config"]["@type"],
             "type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"
         );
         assert_eq!(
             strip["typed_config"]["mutations"]["request_mutations"],
-            serde_json::json!([{ "remove": "ate-target-actor" }])
+            dropped
         );
-        // Nothing but the driver's answer may set it, so no other filter
-        // writes it from a caller's header.
-        let text = &config.files["lds.yaml"];
         assert_eq!(
-            text.matches("ate-target-actor").count(),
-            1 + 2,
-            "dropped once, and logged once for each of the two teams: {text}"
+            named(&filters, "envoy.filters.http.router")["typed_config"]["suppress_envoy_headers"],
+            true,
+            "the router adds no x-envoy-* header of its own"
+        );
+        // Only a driver's answer sets the target: nothing in the door's
+        // files writes it, and only the route writes the mark.
+        let rds = &config.files["rds.yaml"];
+        assert!(
+            !rds.contains("key: ate-target-actor"),
+            "no route sets the target"
+        );
+        assert!(!rds.contains("x-envoy"), "{rds}");
+        let lds = &config.files["lds.yaml"];
+        assert!(!lds.contains("x-envoy-original-path"), "{lds}");
+        assert!(
+            !lds.contains("header_filter"),
+            "no access log is decided by a header: {lds}"
         );
     }
 
     #[test]
-    fn the_token_has_two_issuers_for_the_door_s_audience() {
+    fn the_door_is_the_edge() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let manager = manager(&config);
+        assert_eq!(manager["use_remote_address"], true);
+        assert_eq!(manager["xff_num_trusted_hops"], 0);
+        assert_eq!(
+            manager["internal_address_config"],
+            serde_json::json!({ "unix_sockets": false, "cidr_ranges": [{ "address_prefix": "255.255.255.255", "prefix_len": 32 }] }),
+            "no caller's address is internal"
+        );
+        assert_eq!(manager["generate_request_id"], true);
+        assert_eq!(manager["preserve_external_request_id"], false);
+        assert_eq!(
+            manager["common_http_protocol_options"]["headers_with_underscores_action"],
+            "REJECT_REQUEST"
+        );
+        // The router and the agent get the door's own name, not the
+        // caller's host.
+        for route in route_list(&config)
+            .iter()
+            .filter(|r| r.get("route").is_some())
+        {
+            assert_eq!(route["route"]["host_rewrite_literal"], HOST, "{route}");
+        }
+    }
+
+    #[test]
+    fn a_driver_s_answer_may_set_the_target_and_nothing_else() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let filters = http_filters(&config);
+        for team in ["claims", "growth"] {
+            let authz = &named(&filters, &format!("ext_authz_{team}"))["typed_config"];
+            assert_eq!(authz["validate_mutations"], true);
+            let rules = &authz["decoder_header_mutation_rules"];
+            assert_eq!(
+                *rules,
+                serde_json::json!({
+                    "allow_expression": { "regex": "ate-target-actor" },
+                    "disallow_all": true,
+                    "disallow_is_error": true,
+                }),
+                "the target alone; any other header refuses the request"
+            );
+            // Envoy matches the whole name.
+            let allowed = full(rules["allow_expression"]["regex"].as_str().unwrap());
+            assert!(allowed.is_match(TARGET_HEADER));
+            for other in [
+                ROUTE_HEADER,
+                "tenir-door-status",
+                "x-envoy-original-path",
+                ":authority",
+                "host",
+                "ate-target-actor-2",
+                "xate-target-actor",
+            ] {
+                assert!(!allowed.is_match(other), "{other}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_issuer_s_claims_reach_the_driver_under_a_key_of_its_own() {
         let config = config(
             &two(),
             "ate-system",
@@ -741,12 +1665,18 @@ mod tests {
             "https://container.example/clusters/lab"
         );
         assert_eq!(providers["actor"]["issuer"], "https://idp.ate-system.svc");
+        assert_eq!(providers["kubernetes"]["payload_in_metadata"], POD_CLAIMS);
+        assert_eq!(providers["actor"]["payload_in_metadata"], ACTOR_CLAIMS);
+        assert_ne!(POD_CLAIMS, ACTOR_CLAIMS);
         for provider in ["kubernetes", "actor"] {
             assert_eq!(
                 providers[provider]["audiences"],
                 serde_json::json!([AUDIENCE])
             );
-            assert_eq!(providers[provider]["payload_in_metadata"], "jwt_payload");
+            assert!(
+                providers[provider].get("forward").is_none(),
+                "the token is not passed on to the agent"
+            );
         }
         assert_eq!(
             providers["actor"]["remote_jwks"]["http_uri"]["uri"],
@@ -755,11 +1685,6 @@ mod tests {
         assert_eq!(
             providers["actor"]["remote_jwks"]["http_uri"]["cluster"],
             "idp"
-        );
-        // Envoy cannot fetch the API server's keys: a driver relays them.
-        assert_eq!(
-            providers["kubernetes"]["remote_jwks"]["http_uri"]["cluster"],
-            "jwks_relay"
         );
         assert_eq!(
             jwt["rules"],
@@ -775,28 +1700,85 @@ mod tests {
     }
 
     #[test]
-    fn each_team_s_driver_gets_its_questions_and_its_access_log() {
+    fn the_api_server_s_keys_come_from_the_door_s_own_pod_and_never_from_a_driver() {
         let config = config(&two(), "ate-system", DEFAULT_ISSUER);
-        let listener = &resources(&config, "lds.yaml")[0];
-        let manager = &listener["filter_chains"][0]["filters"][0]["typed_config"];
-        let logs = manager["access_log"].as_array().unwrap();
-        assert_eq!(logs.len(), 2);
-        for (log, team) in logs.iter().zip(["claims", "growth"]) {
-            assert_eq!(log["name"], "envoy.access_loggers.http_grpc");
-            assert_eq!(
-                log["typed_config"]["common_config"]["grpc_service"]["envoy_grpc"]["cluster_name"],
-                format!("driver_{team}")
-            );
-            assert_eq!(
-                log["filter"]["header_filter"]["header"]["string_match"]["prefix"],
-                format!("/{team}/"),
-                "a team's driver is told of its own agents' requests alone"
-            );
-            assert_eq!(
-                log["typed_config"]["additional_request_headers_to_log"],
-                serde_json::json!(["tenir-session", "ate-target-actor"])
-            );
+        let filters = http_filters(&config);
+        let kubernetes = &named(&filters, "envoy.filters.http.jwt_authn")["typed_config"]["providers"]
+            ["kubernetes"]["remote_jwks"]["http_uri"];
+        assert_eq!(kubernetes["uri"], "http://127.0.0.1:9002/k8s/jwks");
+        assert_eq!(kubernetes["cluster"], "key_relay");
+        let clusters = resources(&config, "cds.yaml");
+        let relay = named(&clusters, "key_relay");
+        assert_eq!(relay["type"], "STATIC");
+        assert_eq!(
+            relay["load_assignment"]["endpoints"],
+            serde_json::json!([{ "lb_endpoints": [
+                { "endpoint": { "address": { "socket_address": { "address": "127.0.0.1", "port_value": 9002 } } } },
+            ] }])
+        );
+        // Every cluster that reaches a driver is that team's driver alone,
+        // and no key request goes to it.
+        for cluster in &clusters {
+            let name = cluster["name"].as_str().unwrap();
+            let hosts: Vec<&str> = cluster["load_assignment"]["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|e| e["lb_endpoints"].as_array().unwrap())
+                .map(|e| {
+                    e["endpoint"]["address"]["socket_address"]["address"]
+                        .as_str()
+                        .unwrap()
+                })
+                .collect();
+            if hosts.iter().any(|h| h.contains(DRIVER_SERVICE)) {
+                let team = name.strip_prefix("driver_").unwrap_or_else(|| {
+                    panic!("{name} reaches a driver and is no team's driver cluster")
+                });
+                assert_eq!(hosts, [format!("session-driver.tenir-runs-{team}.svc")]);
+            }
         }
+        assert!(!config.files["cds.yaml"].contains("jwks_relay"));
+        // The relay's invocation names the same address.
+        assert_eq!(
+            config.relay,
+            [
+                "key-relay",
+                "--listen",
+                "127.0.0.1:9002",
+                "--path",
+                "/k8s/jwks",
+                "--jwks-url",
+                "https://kubernetes.default.svc/openid/v1/jwks",
+                "--discovery-url",
+                "https://kubernetes.default.svc/.well-known/openid-configuration",
+                "--every",
+                "60s",
+                "--keep",
+                "600s",
+                "--max-bytes",
+                "65536",
+                "--issuer",
+                DEFAULT_ISSUER
+            ]
+        );
+        // The arguments say what the constants and design 19.4 say.
+        let arg = |flag: &str| {
+            let at = KEY_RELAY.iter().position(|a| *a == flag).unwrap();
+            KEY_RELAY[at + 1]
+        };
+        assert_eq!(arg("--listen"), format!("127.0.0.1:{KEY_RELAY_PORT}"));
+        assert_eq!(arg("--path"), KEY_RELAY_PATH);
+        assert_eq!(arg("--every"), format!("{KEY_RELAY_EVERY_SECONDS}s"));
+        assert_eq!(arg("--keep"), format!("{KEY_RELAY_KEEP_SECONDS}s"));
+        assert_eq!(KEY_RELAY_KEEP_SECONDS, 10 * 60, "10 minutes at most");
+        assert_eq!(arg("--max-bytes"), KEY_RELAY_MAX_BYTES.to_string());
+        assert_eq!(KEY_RELAY_MAX_BYTES, 64 * 1024, "64 KiB");
+    }
+
+    #[test]
+    fn a_driver_has_one_port_and_is_who_its_name_says() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
         let clusters = resources(&config, "cds.yaml");
         for team in ["claims", "growth"] {
             let driver = named(&clusters, &format!("driver_{team}"));
@@ -806,7 +1788,7 @@ mod tests {
                 endpoint["address"],
                 format!("session-driver.tenir-runs-{team}.svc")
             );
-            assert_eq!(endpoint["port_value"], DRIVER_GRPC_PORT);
+            assert_eq!(endpoint["port_value"], 9001);
             let options = &driver["typed_extension_protocol_options"]["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"];
             assert!(
                 options["explicit_http_config"]["http2_protocol_options"].is_object(),
@@ -815,10 +1797,9 @@ mod tests {
             let tls = &driver["transport_socket"]["typed_config"];
             assert_eq!(tls["sni"], format!("session-driver.tenir-runs-{team}.svc"));
             assert_eq!(
-                tls["common_tls_context"]["validation_context"]["match_typed_subject_alt_names"][0]
-                    ["matcher"]["exact"],
-                format!("session-driver.tenir-runs-{team}.svc"),
-                "the driver is who its name says"
+                tls["common_tls_context"]["validation_context"]["match_typed_subject_alt_names"],
+                serde_json::json!([{ "san_type": "DNS", "matcher": { "exact": format!("session-driver.tenir-runs-{team}.svc") } }]),
+                "the driver is who its name says, exactly"
             );
             assert_eq!(
                 tls["common_tls_context"]["tls_certificate_sds_secret_configs"][0]["name"],
@@ -826,6 +1807,222 @@ mod tests {
                 "the door shows its certificate to the driver"
             );
         }
+        for text in config.files.values() {
+            assert!(!text.contains("9003"), "{text}");
+            assert!(!text.contains("safe_regex: {regex: session-driver"));
+        }
+        let ports: BTreeSet<u64> = clusters
+            .iter()
+            .filter(|c| c["name"].as_str().unwrap().starts_with("driver_"))
+            .map(|c| {
+                c["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]
+                    ["socket_address"]["port_value"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ports, BTreeSet::from([u64::from(DRIVER_PORT)]));
+    }
+
+    #[test]
+    fn the_access_log_goes_to_the_driver_of_the_route_s_team() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let manager = manager(&config);
+        let logs = manager["access_log"].as_array().unwrap();
+        assert_eq!(logs.len(), 2);
+        for (log, team) in logs.iter().zip(["claims", "growth"]) {
+            assert_eq!(log["name"], "envoy.access_loggers.http_grpc");
+            assert_eq!(
+                log["typed_config"]["common_config"]["grpc_service"]["envoy_grpc"]["cluster_name"],
+                format!("driver_{team}")
+            );
+            assert_eq!(
+                log["filter"],
+                serde_json::json!({ "extension_filter": {
+                    "name": "envoy.access_loggers.extension_filters.cel",
+                    "typed_config": {
+                        "@type": "type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter",
+                        "expression": format!("xds.route_metadata.filter_metadata['tenir.door']['team'] == '{team}'"),
+                    },
+                } }),
+                "decided by the route's own metadata, which no request and no driver can change"
+            );
+            assert_eq!(
+                log["typed_config"]["additional_request_headers_to_log"],
+                serde_json::json!(["tenir-session", "ate-target-actor", "tenir-door-route"])
+            );
+        }
+        // Every route that asks a team's driver carries that team; no other
+        // route carries a team, so its requests are logged to no driver.
+        for route in all_routes(&config) {
+            let per = route["typed_per_filter_config"].as_object().unwrap();
+            let asked: Vec<&str> = per
+                .keys()
+                .filter_map(|k| k.strip_prefix("ext_authz_"))
+                .collect();
+            let team = route["metadata"]["filter_metadata"][ROUTE_METADATA]["team"].as_str();
+            match asked.as_slice() {
+                [asked] => {
+                    assert_eq!(team, Some(*asked), "{route}");
+                    let kind = route["metadata"]["filter_metadata"][ROUTE_METADATA]["route"]
+                        .as_str()
+                        .unwrap();
+                    let mark = per[MARK_FILTER]["config"]["mutations"]["request_mutations"][0]
+                        ["append"]["header"]["value"]
+                        .as_str()
+                        .unwrap();
+                    assert_eq!(
+                        kind == "candidate",
+                        mark.ends_with("/_candidate"),
+                        "{route}"
+                    );
+                }
+                [] => assert!(route.get("metadata").is_none(), "{route}"),
+                _ => panic!("{route}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_ready_listener_answers_from_envoy_and_reaches_nothing() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let listeners = resources(&config, "lds.yaml");
+        let ready = named(&listeners, "ready");
+        assert_eq!(
+            ready["address"]["socket_address"]["port_value"],
+            u64::from(READY_PORT)
+        );
+        assert!(
+            ready["filter_chains"][0].get("transport_socket").is_none(),
+            "the kubelet probes over plain HTTP"
+        );
+        let manager = &ready["filter_chains"][0]["filters"][0]["typed_config"];
+        let routes = manager["route_config"]["virtual_hosts"][0]["routes"]
+            .as_array()
+            .unwrap();
+        assert!(
+            routes.iter().all(|r| r.get("route").is_none()),
+            "{routes:?}"
+        );
+        assert_eq!(routes[0]["match"]["path"], READY_PATH);
+        assert_eq!(routes[0]["direct_response"]["status"], 200);
+        assert!(manager.get("rds").is_none());
+    }
+
+    #[test]
+    fn the_status_listener_answers_the_routes_version_and_each_issuer_s_keys() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let listeners = resources(&config, "lds.yaml");
+        let status = named(&listeners, "status");
+        assert_eq!(
+            status["address"]["socket_address"]["port_value"],
+            u64::from(STATUS_PORT)
+        );
+        let manager = &status["filter_chains"][0]["filters"][0]["typed_config"];
+        assert_eq!(
+            manager["early_header_mutation_extensions"][0]["typed_config"]["mutations"],
+            serde_json::json!([{ "append": {
+                "header": { "key": "tenir-door-status", "value": "on" },
+                "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+            } }])
+        );
+        assert_eq!(
+            manager["rds"]["route_config_name"], "door_routes",
+            "the routes file itself, so its version is what Envoy loaded"
+        );
+        assert_eq!(
+            manager["http_filters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["envoy.filters.http.router"]
+        );
+        // The version is the routes' own, and the ConfigMap holds it.
+        assert_eq!(config.routes_version.len(), 64);
+        assert_eq!(
+            config.files[ROUTES_VERSION_KEY],
+            format!("{}\n", config.routes_version)
+        );
+        let routes = status_list(&config);
+        assert_eq!(routes.len(), 4);
+        let at = format!("/routes/{}", config.routes_version);
+        assert_eq!(pick(&routes, &at)["direct_response"]["status"], 200);
+        assert_eq!(
+            pick(&routes, "/routes/0000")["direct_response"]["status"],
+            404
+        );
+        let to: Vec<(&str, &str)> = routes
+            .iter()
+            .filter(|r| r.get("route").is_some())
+            .map(|r| {
+                (
+                    r["match"]["path"].as_str().unwrap(),
+                    r["route"]["cluster"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            to,
+            [(STATUS_POD_KEYS, "key_relay"), (STATUS_ACTOR_KEYS, "idp")],
+            "the status listener reaches the two key fetches and nothing else"
+        );
+        assert_eq!(
+            pick(&routes, "/growth/release-helper/x")["direct_response"]["status"],
+            404,
+            "no agent through the status listener"
+        );
+        // Every status route comes before every agent's, and the door's own
+        // listener drops the header before a route is chosen.
+        let all = all_routes(&config);
+        assert!(all[..4].iter().all(|r| r["match"].get("headers").is_some()));
+        assert!(all[4..].iter().all(|r| r["match"].get("headers").is_none()));
+        // Another agent, another version.
+        let mut more = two();
+        more.push(agent("growth", "third-agent", 30, &[]));
+        assert_ne!(
+            config.routes_version,
+            super::config(&more, "ate-system", DEFAULT_ISSUER).routes_version
+        );
+    }
+
+    #[test]
+    fn the_relay_runs_tenir_s_own_image_as_the_keeper_does() {
+        let packs = Index::builtin().unwrap();
+        let text = |t: &str| Parameter::Text(t.to_owned());
+        let mut platform: Platform = serde_saphyr::from_str(
+            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.8.1\ncomponents: []\n",
+        )
+        .unwrap();
+        let release = packs
+            .get("tenir")
+            .unwrap()
+            .pin
+            .version()
+            .trim_start_matches('v')
+            .to_owned();
+        assert_eq!(
+            tenir_image(&platform, &packs),
+            format!("ghcr.io/tenir-dev/tenir:{release}"),
+            "without a tenir component: the release whose packs render"
+        );
+        let mut tenir: tenir_record::platform::Component =
+            serde_saphyr::from_str("name: tenir\npack: tenir\nversion: v0.9.0\nreason: x\n")
+                .unwrap();
+        platform.components.push(tenir.clone());
+        assert_eq!(
+            tenir_image(&platform, &packs),
+            "ghcr.io/tenir-dev/tenir:0.9.0"
+        );
+        let image = format!("ghcr.io/tenir-dev/tenir:0.9.0@sha256:{}", "a".repeat(64));
+        tenir.parameters.insert("image".into(), text(&image));
+        platform.components[0] = tenir;
+        assert_eq!(
+            tenir_image(&platform, &packs),
+            image,
+            "the keeper's own image"
+        );
     }
 
     #[test]
@@ -853,6 +2050,13 @@ mod tests {
         assert_eq!(
             tls["validation_context"]["trusted_ca"]["filename"],
             TRUST_BUNDLE
+        );
+        let idp = named(&clusters, "idp");
+        assert!(
+            idp["transport_socket"]["typed_config"]["common_tls_context"]
+                .get("tls_certificate_sds_secret_configs")
+                .is_none(),
+            "the issuer's keys are public: no client certificate"
         );
         // The certificate is the kubelet's, and rotates: the secret is read
         // from files, and the directory is watched.
@@ -882,16 +2086,17 @@ mod tests {
             let source = &bootstrap["dynamic_resources"][source]["path_config_source"];
             assert_eq!(source["watched_directory"]["path"], "/etc/door", "{source}");
         }
-        let manager =
-            &resources(&config, "lds.yaml")[0]["filter_chains"][0]["filters"][0]["typed_config"];
+        let manager = manager(&config);
         assert_eq!(
             manager["rds"]["config_source"]["path_config_source"]["watched_directory"]["path"],
             "/etc/door"
         );
         assert_eq!(
-            bootstrap["admin"]["address"]["socket_address"]["address"], "127.0.0.1",
-            "the admin interface is for the pod alone"
+            bootstrap["admin"]["address"],
+            serde_json::json!({ "pipe": { "path": ADMIN_SOCKET, "mode": 0o600 } }),
+            "the admin interface is a socket that only Envoy's container mounts"
         );
+        assert!(!config.files["bootstrap.yaml"].contains("9901"));
         let paths: BTreeSet<String> = config
             .files
             .values()
@@ -904,70 +2109,62 @@ mod tests {
             .collect();
         for path in &paths {
             assert!(
-                path.starts_with("/etc/door") || path.starts_with("/run/door/"),
+                path.starts_with("/etc/door")
+                    || path.starts_with("/run/door/")
+                    || [READY_PATH, STATUS_POD_KEYS, STATUS_ACTOR_KEYS].contains(&path.as_str())
+                    || path.starts_with(STATUS_ROUTES),
                 "{path} is not under what the pod mounts"
             );
         }
     }
 
     #[test]
-    fn the_keys_of_the_api_server_come_from_any_team_s_driver() {
-        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
-        let clusters = resources(&config, "cds.yaml");
-        let relay = named(&clusters, "jwks_relay");
-        let hosts: Vec<(String, u64)> = relay["load_assignment"]["endpoints"][0]["lb_endpoints"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| {
-                let a = &e["endpoint"]["address"]["socket_address"];
-                (
-                    a["address"].as_str().unwrap().to_owned(),
-                    a["port_value"].as_u64().unwrap(),
-                )
-            })
+    fn the_longest_names_keep_every_pattern_within_what_envoy_allows() {
+        let team = "t".repeat(Name::MAX);
+        let name = "a".repeat(tenir_record::agent::AGENT_NAME_MAX);
+        let config = config(
+            &[agent(&team, &name, 30, &[])],
+            "ate-system",
+            DEFAULT_ISSUER,
+        );
+        let rds = &config.files["rds.yaml"];
+        let patterns: Vec<&str> = rds
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("regex: "))
             .collect();
         assert_eq!(
-            hosts,
-            [
-                ("session-driver.tenir-runs-claims.svc".to_owned(), 9002),
-                ("session-driver.tenir-runs-growth.svc".to_owned(), 9002)
-            ]
+            patterns.len(),
+            4 + 1 + 4,
+            "four matches, one rewrite, four team checks"
         );
-        let tls = &relay["transport_socket"]["typed_config"];
-        assert!(tls.get("sni").is_none(), "one name for several servers");
-        let matcher = &tls["common_tls_context"]["validation_context"]["match_typed_subject_alt_names"]
-            [0]["matcher"];
-        let regex = matcher["safe_regex"]["regex"].as_str().unwrap();
-        for ok in [
-            "session-driver.tenir-runs-claims.svc",
-            "session-driver.tenir-runs-growth.svc",
-        ] {
-            assert!(full_match(regex, ok), "{regex} {ok}");
+        for pattern in patterns {
+            // RE2 compiles a literal character to one instruction and each
+            // class, group or repetition here to a few: a pattern this long
+            // stays below the limit the bootstrap sets, which CI's job
+            // `door` shows Envoy takes for these names.
+            assert!(pattern.len() < 300, "{pattern}");
+            assert!(!pattern.contains('{'), "no bounded repetition: {pattern}");
         }
-        for bad in [
-            "session-driver.other.svc",
-            "evil.session-driver.tenir-runs-x.svc",
-            "session-driver.tenir-runs-x.svc.evil",
-        ] {
-            assert!(!full_match(regex, bad), "{regex} {bad}");
-        }
+        let bootstrap = file(&config, "bootstrap.yaml");
+        let layer = &bootstrap["layered_runtime"]["layers"][0]["static_layer"];
+        assert_eq!(layer["re2.max_program_size.error_level"], 1000);
     }
 
-    /// Whether the regex matches the whole text, for the one shape the
-    /// matcher uses: literal text, escaped dots and a character class.
-    fn full_match(regex: &str, text: &str) -> bool {
-        let (head, rest) = regex.split_once("[a-z0-9-]+").unwrap();
-        let head = head.replace("\\.", ".");
-        let tail = rest.replace("\\.", ".");
-        text.strip_prefix(&head)
-            .and_then(|t| t.strip_suffix(&tail))
-            .is_some_and(|mid| {
-                !mid.is_empty()
-                    && mid
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            })
+    #[test]
+    fn a_name_cannot_hold_what_a_path_or_a_pattern_would_read_otherwise() {
+        for bad in [
+            "a.b", "a/b", "a(b", "a*", "a+b", "a%2f", "a?b", "a b", "A", "a_b", "-a",
+        ] {
+            assert!(Name::new(bad).is_err(), "{bad} is a name");
+        }
+        for good in ["growth", "release-helper", "v1a2b3c4d", "0"] {
+            assert_eq!(literal(good), good);
+            assert!(full(NAME_PATTERN).is_match(good));
+        }
+        // Were one to come, it would be escaped.
+        assert_eq!(literal("a.b(c)"), "a\\.b\\(c\\)");
+        assert!(full(&literal("a.b")).is_match("a.b"));
+        assert!(!full(&literal("a.b")).is_match("axb"));
     }
 
     #[test]
@@ -980,29 +2177,27 @@ mod tests {
                 .map(|f| f["name"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             [
-                "strip_target",
+                STRIP_FILTER,
+                MARK_FILTER,
                 "envoy.filters.http.jwt_authn",
+                TEAM_FILTER,
                 "envoy.filters.http.router"
             ]
         );
-        let routes = resources(&config, "rds.yaml");
+        let routes = route_list(&config);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["direct_response"]["status"], 404);
         assert_eq!(
-            routes[0]["virtual_hosts"][0]["routes"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
+            status_list(&config).len(),
+            4,
+            "the status listener still answers"
         );
         let clusters = resources(&config, "cds.yaml");
         let names: Vec<&str> = clusters
             .iter()
             .map(|c| c["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["router", "idp", "jwks_relay"]);
-        assert_eq!(
-            named(&clusters, "jwks_relay")["load_assignment"]["endpoints"],
-            serde_json::json!([])
-        );
+        assert_eq!(names, ["router", "idp", "key_relay"]);
         assert!(
             config.callers.is_empty(),
             "nobody may reach a door with no agent"
@@ -1037,11 +2232,12 @@ mod tests {
                 "cds.yaml",
                 "lds.yaml",
                 "rds.yaml",
+                "routes-version",
                 "sds-client.yaml",
                 "sds-serving.yaml"
             ]
         );
-        for (name, text) in &a.files {
+        for (name, text) in a.files.iter().filter(|(n, _)| n.ends_with(".yaml")) {
             assert!(text.ends_with('\n'), "{name}");
             let _: Value = serde_saphyr::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
         }

@@ -10,6 +10,10 @@ pin:
 # router and egress gateway run, so it moves with Agent Substrate and adds no
 # pin of its own: the image below is that pack's digest, and a test keeps the
 # two equal. Agent Substrate's upgrade rolls it at the step that rolls pools.
+# The key relay beside Envoy runs Tenir's own image, the one the keeper's own
+# Deployment runs: the renderer reads it from the platform's `tenir`
+# component, which a Tenir release moves. The image is in the pods' template,
+# so the release that moves the keeper rolls the door's pods too.
 rollsWith: agent-substrate
 images:
   envoy: ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.1@sha256:6f59332e4e45da4b1600cf1f0c2104c595d875b661be86b4b8c5b16603ad8191
@@ -42,21 +46,52 @@ steps:
       class: platform-install
       undo: revert
       renders: [namespace.yaml, door.yaml, config.yaml, network-policy.yaml]
-      checks: [ready]
+      checks: [ready, routes, pod-keys, actor-keys]
   upgrade:
     - id: door
       class: platform-upgrade
       undo: restore
-      # The routes and who may reach the door move with the door, at the step
-      # that rolls it, and are checked by its readiness: a route that moved
-      # before the door did would point at a door that is not yet the new one.
+      # One step moves the Deployment, the routes and who may reach the
+      # door. `ready` then says that both pods are ready: Envoy serves. The
+      # pods do not roll when only the routes change: Envoy reloads them once
+      # the kubelet writes the ConfigMap, and keeps the routes it had when it
+      # rejects a file. `routes` says that Envoy holds the routes of the
+      # ConfigMap that is applied, and the two key checks that each issuer's
+      # keys can be fetched now. That this release's Envoy takes the files
+      # Tenir renders is what CI's job `door` shows.
       renders: [door.yaml, config.yaml, network-policy.yaml]
-      checks: [ready]
+      checks: [ready, routes, pod-keys, actor-keys]
   remove:
     - id: door
       class: platform-remove
       undo: none
 checks:
+  # Every pod ready: Envoy serves its listeners. Readiness does not hang on an
+  # issuer: cached keys still verify tokens while one cannot be reached.
   - id: ready
     check:
       ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: door }
+  # Envoy holds the routes of the applied ConfigMap: the door's status
+  # listener, which admits the keeper's namespace alone, answers 200 on
+  # /routes/<version> for the version the ConfigMap holds, and 404 for any
+  # other. A pod that kept old routes, or has none after a restart on a file
+  # Envoy refused, fails it. Each look reaches one pod, through the Service.
+  - id: routes
+    check:
+      routesHeld:
+        namespace: "{{ params.namespace }}"
+        service: door-status
+        port: 8090
+        path: /routes/
+        configMap: door-config
+        key: routes-version
+  # Each issuer's signing keys can be fetched now: the API server's through
+  # the key relay, and Agent Substrate's from its issuer. A cluster that took
+  # away the role that lets every account read the API server's keys,
+  # system:service-account-issuer-discovery, fails `pod-keys`.
+  - id: pod-keys
+    check:
+      http: { namespace: "{{ params.namespace }}", service: door-status, port: 8090, path: /keys/pod }
+  - id: actor-keys
+    check:
+      http: { namespace: "{{ params.namespace }}", service: door-status, port: 8090, path: /keys/actor }

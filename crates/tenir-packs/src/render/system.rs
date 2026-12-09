@@ -908,6 +908,9 @@ fn context(
         "door": {
             "files": charted.door.files,
             "callers": charted.door.callers,
+            "relay": charted.door.relay,
+            "relayImage": charted.door.relay_image,
+            "keeper": charted.door.keeper,
         },
     }))
 }

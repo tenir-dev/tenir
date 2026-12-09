@@ -124,6 +124,17 @@ pub trait Probe {
         port: u16,
         path: &str,
     ) -> impl Future<Output = Result<Result<u16, String>, String>> + Send;
+    /// A key of a ConfigMap as the cluster has it, or nothing when the
+    /// ConfigMap or the key is not there.
+    fn config_value(
+        &self,
+        namespace: &str,
+        name: &str,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<String>, String>> + Send {
+        let _ = (namespace, name, key);
+        async { Err("this probe reads no ConfigMap".to_owned()) }
+    }
     fn job(
         &self,
         namespace: &str,
@@ -374,6 +385,47 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                     Vec::new(),
                 )
             }
+            PlatformCheckKind::RoutesHeld {
+                namespace,
+                service,
+                port,
+                path,
+                config_map,
+                key,
+            } => (
+                match self.probe.config_value(namespace, config_map, key).await {
+                    Ok(Some(version)) if !version.trim().is_empty() => {
+                        let version = version.trim();
+                        let at = format!("{path}{version}");
+                        let url = format!("http://{service}.{namespace}.svc:{port}{at}");
+                        match self.probe.http(namespace, service, *port, &at).await {
+                            Ok(Ok(200)) => record(
+                                name,
+                                Passed,
+                                format!("{url} answered 200: it holds {config_map}'s {key}"),
+                            ),
+                            Ok(Ok(code)) => record(
+                                name,
+                                Failed,
+                                format!(
+                                    "{url} answered {code}: it does not hold {config_map}'s {key}, {version}"
+                                ),
+                            ),
+                            Ok(Err(why)) => {
+                                record(name, Failed, format!("{url} did not answer: {why}"))
+                            }
+                            Err(e) => record(name, Unknown, e),
+                        }
+                    }
+                    Ok(_) => record(
+                        name,
+                        Failed,
+                        format!("ConfigMap {namespace}/{config_map} has no {key}"),
+                    ),
+                    Err(e) => record(name, Unknown, e),
+                },
+                Vec::new(),
+            ),
             PlatformCheckKind::JobComplete {
                 namespace,
                 name: job,
@@ -477,6 +529,10 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             .flat_map(|pack| pack.images.values())
             .filter_map(|image| digest(image.as_str()))
             .collect();
+        // Tenir's own image, which no pack pins: the keeper's Deployment and
+        // the door's key relay run it, as the platform's `tenir` component
+        // names it, and a Tenir release moves it.
+        let tenir = tenir_packs::render::door::tenir_image(platform, packs);
         let mut out = Vec::new();
         let mut canary = None;
         for component in platform.components.iter().filter(|c| c.change.is_none()) {
@@ -525,7 +581,9 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                     foreign.extend(
                         images
                             .into_iter()
-                            .filter(|image| digest(image).is_none_or(|d| !pinned.contains(d)))
+                            .filter(|image| {
+                                *image != tenir && digest(image).is_none_or(|d| !pinned.contains(d))
+                            })
                             .map(|image| format!("{namespace}/{name} runs {image}")),
                     );
                 }
