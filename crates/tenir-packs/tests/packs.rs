@@ -1142,6 +1142,101 @@ fn a_worker_pool_for_each_sizing_case() {
     insta::assert_snapshot!(rendered("worker-pool/several").to_text());
 }
 
+/// What a pool with a drain hook renders (design section 10, the worker pool;
+/// review finding P2): the hook's objects, each as the Kubernetes kind it
+/// claims, with the Job's pod template as Kubernetes wants it.
+#[test]
+fn a_pool_with_a_drain_hook_renders_objects_kubernetes_accepts() {
+    use k8s_openapi::api::batch::v1::Job;
+    use k8s_openapi::api::core::v1::{ConfigMap, ServiceAccount};
+    use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
+
+    fn kind<K: serde::de::DeserializeOwned>(objects: &[Value], name: &str, kind: &str) -> K {
+        let found = objects
+            .iter()
+            .find(|o| o["kind"] == kind && o["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("no {kind} {name}"));
+        // A field Kubernetes does not know is refused by strict validation.
+        serde_json::from_value(found.clone())
+            .unwrap_or_else(|e| panic!("{kind} {name} is not a {kind}: {e}"))
+    }
+
+    let tree = rendered("worker-pool/with-a-hook");
+    insta::assert_snapshot!(tree.to_text());
+    let objects = objects(&tree, "platform/lab/system/tenir-workers/workerpool.yaml");
+    let kinds: Vec<&str> = objects
+        .iter()
+        .map(|o| o["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "WorkerPool",
+            "ServiceAccount",
+            "Role",
+            "RoleBinding",
+            "ConfigMap",
+            "Job"
+        ]
+    );
+
+    let _: ServiceAccount = kind(&objects, "tenir-workers-hook", "ServiceAccount");
+    let _: RoleBinding = kind(&objects, "tenir-workers-hook", "RoleBinding");
+    let role: Role = kind(&objects, "tenir-workers-hook", "Role");
+    let rules = role.rules.unwrap_or_default();
+    let patching: Vec<_> = rules
+        .iter()
+        .filter(|r| r.verbs.iter().any(|v| v == "patch"))
+        .collect();
+    assert_eq!(patching.len(), 1, "one rule may patch");
+    assert_eq!(
+        patching[0].resource_names.as_deref(),
+        Some(&["tenir-workers".to_owned()][..]),
+        "and only the pool's own Deployment"
+    );
+    assert_eq!(patching[0].verbs, ["patch"], "with that one verb");
+
+    // The Job's annotations are on the pod template's metadata, which
+    // Kubernetes reads; under `spec.template` itself they are refused.
+    let raw = objects.iter().find(|o| o["kind"] == "Job").unwrap();
+    assert!(
+        raw["spec"]["template"].get("annotations").is_none(),
+        "{raw}"
+    );
+    assert!(
+        raw["spec"]["template"]["metadata"]["annotations"]["tenir.dev/hook-sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64),
+        "{raw}"
+    );
+    let job: Job = kind(&objects, "tenir-workers-hook", "Job");
+    let template = job.spec.unwrap().template;
+    assert!(
+        template
+            .metadata
+            .unwrap()
+            .annotations
+            .unwrap()
+            .contains_key("tenir.dev/hook-sha256")
+    );
+
+    // The patch the Job applies is a Deployment's, and sleeps as asked.
+    let config: ConfigMap = kind(&objects, "tenir-workers-hook", "ConfigMap");
+    let deployment: k8s_openapi::api::apps::v1::Deployment =
+        serde_saphyr::from_str(&config.data.unwrap()["deployment.yaml"]).unwrap();
+    let container = &deployment.spec.unwrap().template.spec.unwrap().containers[0];
+    assert_eq!(container.name, "worker");
+    assert_eq!(
+        container
+            .lifecycle
+            .as_ref()
+            .and_then(|l| l.pre_stop.as_ref())
+            .and_then(|p| p.sleep.as_ref())
+            .map(|s| s.seconds),
+        Some(30)
+    );
+}
+
 #[test]
 fn ax_from_the_charter_s_registry() {
     let tree = rendered("ax/built");

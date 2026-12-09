@@ -25,6 +25,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+k8s-openapi.workspace = true
 regex.workspace = true
 tempfile.workspace = true
 tenir-substrate.workspace = true

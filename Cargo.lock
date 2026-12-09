@@ -4007,6 +4007,7 @@ name = "tenir-packs"
 version = "0.8.2"
 dependencies = [
  "insta",
+ "k8s-openapi",
  "minijinja",
  "regex",
  "serde",
