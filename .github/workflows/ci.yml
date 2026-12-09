@@ -134,25 +134,37 @@ jobs:
       - run: fixtures/agents/plain.sh
 
   # Agent Substrate's pinned Envoy loads the door's files as Tenir renders
-  # them, with stand-ins for two teams' session drivers, the router and the
-  # issuer (.github/door/standin, Go modules pinned by go.sum), and answers
-  # each request as the door must: the team check, what a caller and a
-  # driver may set, the `_tenir` lock in every spelling, the access log's
-  # destination and the status listener. The files are those of the packs
+  # them, with stand-ins for two teams' session drivers, the router, the
+  # issuer and the API server (.github/door/standin, Go modules pinned by
+  # go.sum), and the real key relay, `tenir key-relay` built here, between
+  # Envoy and the stand-in API server. It answers each request as the door
+  # must: the team check, what a caller and a driver may set, the `_tenir`
+  # lock in every spelling, the access log's destination, the status
+  # listener, and the API server's keys through the relay while the API
+  # server goes away and names another issuer. The files are those of the packs
   # test's snapshot of the door with two agents, which the `check` job's
   # cargo test keeps equal to the render. It does not wait for `check`: a
   # snapshot that drifted fails there, and this job's answer comes sooner.
   door:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The key relay beside Envoy is the real `tenir key-relay`.
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build tenir, for its key relay
+        run: cargo build --locked -p tenir --bin tenir
       - name: Envoy on the door's files
         env:
           OUT: ${{ runner.temp }}/door-envoy
           GOFLAGS: -mod=readonly
+          TENIR: target/debug/tenir
         run: .github/door/envoy.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Stand-ins for what the door talks to, for CI's job `door` alone: a team's
-// session driver, Agent Substrate's router and Agent Substrate's issuer of
-// actor tokens. None of them is Tenir's or Agent Substrate's code; each does
+// session driver, Agent Substrate's router, Agent Substrate's issuer of
+// actor tokens, and the API server's two URLs that the key relay fetches.
+// None of them is Tenir's or Agent Substrate's code; each does
 // just enough for the job to see what the door sends and what it lets
 // through.
 //
 //	standin driver --listen 127.0.0.3:9001 --team growth --cert … --key … --ca … --out <dir>
 //	standin router --listen 127.0.0.4:443 --cert … --key … --ca … --out <dir>
 //	standin issuer --listen 127.0.0.5:443 --cert … --key … --jwks <file>
+//	standin apiserver --listen 127.0.0.6:443 --cert … --key … --jwks <file> --discovery <file> --out <dir>
 //
 // The driver serves Envoy's external authorisation and its access log
 // service on one port, over TLS, and asks for the door's client
@@ -48,6 +50,12 @@
 // headers. It asks for the door's client certificate, and writes each
 // request to <out>/router.jsonl. The issuer serves a JWKS at
 // /openid/v1/jwks.
+//
+// The API server serves the files --jwks at /openid/v1/jwks and --discovery
+// at /.well-known/openid-configuration, each read again for every request,
+// so that the job can change what it answers; anything else is 404. It writes
+// each request's method, path and Authorization to <out>/apiserver.jsonl:
+// the job's token for the key relay is a test value.
 package main
 
 import (
@@ -91,6 +99,7 @@ func main() {
 	team := flags.String("team", "", "the driver's team")
 	out := flags.String("out", "", "where to write what came in")
 	jwks := flags.String("jwks", "", "the issuer's key set")
+	discovery := flags.String("discovery", "", "the API server's discovery document")
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		log.Fatal(err)
 	}
@@ -125,6 +134,8 @@ func main() {
 			_, _ = w.Write(body)
 		})
 		serve(*listen, config, mux)
+	case "apiserver":
+		serve(*listen, config, apiserver(*jwks, *discovery, *out))
 	default:
 		log.Fatalf("no mode %q", mode)
 	}
@@ -172,6 +183,26 @@ func router(out string) http.Handler {
 		seen.write(echo)
 		w.Header().Set("content-type", "application/json")
 		_ = json.NewEncoder(w).Encode(echo)
+	})
+}
+
+func apiserver(jwks, discovery, out string) http.Handler {
+	seen := &lines{path: filepath.Join(out, "apiserver.jsonl")}
+	files := map[string]string{"/openid/v1/jwks": jwks, "/.well-known/openid-configuration": discovery}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen.write(map[string]any{"method": r.Method, "path": r.URL.RequestURI(), "authorization": r.Header.Get("authorization")})
+		file, ok := files[r.URL.Path]
+		if !ok || r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		body, err := os.ReadFile(file)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write(body)
 	})
 }
 

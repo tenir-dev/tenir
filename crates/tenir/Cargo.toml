@@ -23,7 +23,9 @@ futures.workspace = true
 jiff.workspace = true
 k8s-openapi.workspace = true
 kube = { workspace = true, features = ["ws"] }
-reqwest.workspace = true
+# The key relay builds its own rustls configuration, with ring and the pod's
+# own CA alone.
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
@@ -45,9 +47,11 @@ tenir-sessions.workspace = true
 tenir-slack.workspace = true
 tenir-substrate.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "process", "signal", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "signal", "sync", "time"] }
 
 [dev-dependencies]
+rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring", "pem"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 wiremock.workspace = true
 insta = { workspace = true, features = ["filters", "json"] }
 tempfile.workspace = true
