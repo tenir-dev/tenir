@@ -392,7 +392,7 @@ impl<L: Lease> tenir_substrate::control::Guard for Leadership<L> {
 /// replicas compete for a Lease, on tokio's clock, and judge its freshness
 /// as [`KubeLease`] does: by how long each has seen it unchanged
 /// ([`Watch`]). Each holder writes its renewal time by a clock of its own,
-/// which may be off ([`Memory::holder_off_by`]); nobody reads it to judge.
+/// which may be off ([`memory::Memory::holder_off_by`]); nobody reads it to judge.
 pub mod memory {
     use std::sync::atomic::{AtomicBool, Ordering};
 
