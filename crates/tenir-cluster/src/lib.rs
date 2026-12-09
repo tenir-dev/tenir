@@ -23,5 +23,7 @@ pub use writer::{Scope, Writer};
 /// picks neither on its own; every client the cluster's crates make calls
 /// this first.
 pub fn tls() {
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
