@@ -47,6 +47,10 @@ pub const CPU_MILLICORES_MAX: u64 = 999_999;
 /// maximum in the proto, and is an `int64`.
 pub const MEMORY_BYTES_MAX: u64 = i64::MAX as u64;
 
+/// The least memory an agent may ask for: 1 MiB. A smaller number is nearly
+/// always a slip for a larger one: a bare `512` is a forgotten `Mi`.
+pub const MEMORY_BYTES_MIN: u64 = 1024 * 1024;
+
 /// The most characters of a container's image reference:
 /// `Container.image` has `+k8s:maxLength=512`.
 pub const IMAGE_CHARS_MAX: usize = 512;
@@ -64,6 +68,10 @@ pub const KEPT_DIRS_MAX: usize = VOLUMES_MAX - 1;
 
 /// The most environment variables a container may have: `+k8s:maxItems=32`.
 pub const ENV_VARS_MAX: usize = 32;
+
+/// The most characters of an environment variable's name:
+/// `EnvVar.name` has `+k8s:maxLength=256`.
+pub const ENV_NAME_CHARS_MAX: usize = 256;
 
 /// The environment variable that carries the port an agent serves on.
 pub const ENV_PORT: &str = "PORT";
@@ -292,7 +300,7 @@ impl ActorTemplate {
                     e,
                     format!("{at}.env[{j}].name"),
                     v.name.len(),
-                    256,
+                    ENV_NAME_CHARS_MAX,
                     "characters",
                 );
                 let value = v.value.len();
@@ -404,26 +412,42 @@ pub fn cpu_millicores(cpu: &Quantity) -> Result<u64, String> {
 }
 
 /// The memory limit of a template, in bytes, from the version's quantity:
-/// a whole number of bytes, more than zero (Substrate reads 0 as no limit),
-/// and within the API's maximum. It never rounds: `500m` is 500 thousandths
-/// of a byte, which no limit can be.
+/// a whole number of bytes, at least [`MEMORY_BYTES_MIN`], never written
+/// with the `m` suffix, and within the API's maximum. Substrate reads the
+/// limit as bytes and 0 as no limit, so `500m` (half a byte), `2000m` (two
+/// bytes) and a bare `512` (512 bytes) are slips for MiB, not limits.
 pub fn memory_bytes(memory: &Quantity) -> Result<u64, String> {
     let text = memory.as_str();
     let millis = memory.millis();
-    if !millis.is_multiple_of(1000) {
-        let hint = text
-            .strip_suffix('m')
-            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            .map(|n| format!(". {text} is {n} thousandths of a byte: did you mean {n}Mi?"))
-            .unwrap_or_default();
+    if let Some(n) = text.strip_suffix('m') {
+        let hint = if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+            format!(". {text} is {n} thousandths of a byte: did you mean {n}Mi?")
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "memory {text} is not a whole number of bytes, and an agent's memory limit is a whole number of bytes, above zero{hint}"
+            "memory {text} is written with the m suffix, which means thousandths of a byte, and an agent's memory limit is a whole number of bytes, at least 1 MiB{hint}"
+        ));
+    }
+    if !millis.is_multiple_of(1000) {
+        return Err(format!(
+            "memory {text} is not a whole number of bytes, and an agent's memory limit is a whole number of bytes, at least 1 MiB"
         ));
     }
     match u64::try_from(millis / 1000) {
         Ok(0) => Err(format!(
-            "memory {text} is no memory, and Agent Substrate reads 0 as no limit: give more than zero bytes"
+            "memory {text} is no memory, and Agent Substrate reads 0 as no limit: give at least 1 MiB"
         )),
+        Ok(b) if b < MEMORY_BYTES_MIN => {
+            let hint = if text.bytes().all(|b| b.is_ascii_digit()) {
+                format!(": did you mean {text}Mi?")
+            } else {
+                String::new()
+            };
+            Err(format!(
+                "memory {text} is {b} bytes, and an agent's memory limit is at least 1 MiB ({MEMORY_BYTES_MIN} bytes){hint}"
+            ))
+        }
         Ok(b) if b <= MEMORY_BYTES_MAX => Ok(b),
         _ => Err(format!(
             "memory {text} is more than the {MEMORY_BYTES_MAX} bytes that Substrate's API holds"
