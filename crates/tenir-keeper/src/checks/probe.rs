@@ -186,20 +186,51 @@ fn changed(meta: &ObjectMeta) -> Option<Timestamp> {
 }
 
 /// Why the pool's workers' resources, which its template names, are not
-/// those of its Deployment's worker container yet, if they are not. Each
-/// quantity the pool names is compared by its value, as the API server may
-/// write it in another form, such as `1000m` for `1`.
+/// those of its Deployment's worker container yet, if they are not: what was
+/// compared, and what was found. Only a settings change of the pool's worker
+/// size asks this (see `roll_state`).
+///
+/// It rests on Agent Substrate's controller copying the pool's
+/// `spec.template.resources` unchanged into the worker container of the
+/// pool's Deployment, as upstream's `workerpool_apply.go` reads. That is not
+/// yet seen on a cluster. So it fails safe: each quantity the pool names is
+/// compared by its value (`2` and `2000m` are the same), a quantity that does
+/// not parse only by its text, and a Deployment without a container named
+/// `worker` (or a single container) differs. A controller that copies in
+/// another way keeps the roll unknown until its time is up, and the step then
+/// fails with these words, which name the field, the container and both
+/// values, so that ops can tell it from a roll that hangs.
 fn resources_differ(pool: &DynamicObject, spec: Option<&PodSpec>) -> Option<String> {
     use tenir_record::values::Quantity;
+    const UNSEEN: &str = "compared by value; Tenir expects Agent Substrate's controller to copy the \
+         pool's resources unchanged into its Deployment, which is not yet seen on a cluster";
     let wanted = &pool.data["spec"]["template"]["resources"];
+    let asks_some = ["requests", "limits"]
+        .iter()
+        .any(|part| wanted[part].as_object().is_some_and(|n| !n.is_empty()));
+    if !asks_some {
+        return None;
+    }
     let containers: Vec<_> = spec
         .map(|s| s.containers.iter().collect())
         .unwrap_or_default();
     // The worker's container, or the only one.
-    let container = containers
+    let Some(container) = containers
         .iter()
         .find(|c| c.name == "worker")
-        .or_else(|| (containers.len() == 1).then(|| &containers[0]))?;
+        .or_else(|| (containers.len() == 1).then(|| &containers[0]))
+    else {
+        let names: Vec<_> = containers.iter().map(|c| c.name.as_str()).collect();
+        return Some(format!(
+            "its Deployment has no container named worker to compare with the pool's \
+             spec.template.resources (its containers: {}; {UNSEEN})",
+            if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names.join(", ")
+            }
+        ));
+    };
     let resources = container.resources.clone().unwrap_or_default();
     for (part, held) in [
         ("requests", &resources.requests),
@@ -222,8 +253,10 @@ fn resources_differ(pool: &DynamicObject, spec: Option<&PodSpec>) -> Option<Stri
             });
             if !same {
                 return Some(format!(
-                    "its {part}.{name} is {}, and the pool asks {asked}",
-                    has.as_deref().unwrap_or("unset")
+                    "the pool's spec.template.resources.{part}.{name} is {asked}, and its \
+                     Deployment's container {} has {} ({UNSEEN})",
+                    container.name,
+                    has.as_deref().unwrap_or("none")
                 ));
             }
         }
@@ -266,7 +299,8 @@ fn roll_state(
     // the pool's template as it is, whatever release it was rolled for: the
     // roll that a settings change of the pool starts, at the version it is
     // at.
-    let to = if to.contains(' ') { to } else { mark };
+    let settings = !to.contains(' ');
+    let to = if settings { mark } else { to };
     if mark != to {
         return rolling(format!("its template is for {mark}, not yet for {to}"));
     }
@@ -291,11 +325,17 @@ fn roll_state(
     {
         return rolling("its Deployment does not follow it yet".into());
     }
-    // Agent Substrate's controller copies the pool's `template.resources`
-    // into its Deployment once Argo CD has applied a new worker size: until
-    // then the Deployment has not begun the roll.
-    if let Some(why) = resources_differ(pool, spec.template.spec.as_ref()) {
-        return rolling(format!("its Deployment does not follow it yet: {why}"));
+    // A settings change of the pool's worker size: Agent Substrate's
+    // controller copies the pool's `template.resources` into its Deployment
+    // once Argo CD has applied it, and until then the Deployment has not
+    // begun the roll, while its old workers are all ready. An upgrade of the
+    // pool (a `to` with a release) never asks this, and waits for exactly what
+    // it waited for before: its template mark moves with every release, so
+    // the roll cannot be taken for done before it starts.
+    if settings && let Some(why) = resources_differ(pool, spec.template.spec.as_ref()) {
+        return rolling(format!(
+            "its Deployment does not hold the pool's worker size yet: {why}"
+        ));
     }
     if status.observed_generation.unwrap_or(0) < deployment.metadata.generation.unwrap_or(0) {
         return rolling("Kubernetes has not looked at its Deployment's new template yet".into());
@@ -1021,7 +1061,10 @@ mod tests {
             at(5),
         ));
         assert!(
-            why.contains("its requests.cpu is 1, and the pool asks 2"),
+            why.contains(
+                "the pool's spec.template.resources.requests.cpu is 2, and its Deployment's \
+                 container worker has 1 (compared by value"
+            ),
             "{why}"
         );
         // Taken, as the API server writes it, and rolled.
@@ -1047,6 +1090,97 @@ mod tests {
             at(5),
         ));
         assert!(why.contains("has not looked at"), "{why}");
+    }
+
+    /// An upgrade of the pool waits for what it waited for before the
+    /// settings change's comparison of the worker size: a Deployment whose
+    /// resources differ from the pool's in a way that does not matter (a
+    /// unit written another way, another size, a container added beside the
+    /// worker's, no resources copied at all) rolls as it did.
+    #[test]
+    fn an_upgrade_s_roll_does_not_compare_the_worker_size() {
+        type Edit = Box<dyn Fn(&mut Value)>;
+        let harmless: [Edit; 4] = [
+            Box::new(sized("2000m", "4096Mi")),
+            Box::new(sized("1", "2Gi")),
+            Box::new(|d: &mut Value| {
+                d["spec"]["template"]["spec"]["containers"] = json!([
+                    { "name": "ateworker", "image": "ateworker:new",
+                      "resources": { "requests": { "cpu": "1" } } },
+                    { "name": "proxy", "image": "envoy:1" },
+                ]);
+            }),
+            Box::new(|_: &mut Value| {}),
+        ];
+        for edit in harmless {
+            assert_eq!(
+                roll_state(&resized_pool(), Some(&deployment(edit)), 0, TO, at(5)),
+                RollState::Done { workers: 2 }
+            );
+        }
+    }
+
+    /// A settings change of the worker size fails safe: a Deployment that
+    /// never comes to hold the pool's resources, or whose worker container
+    /// is not found, keeps the roll unknown, and late, failed, with words that
+    /// say what was compared and what was found.
+    #[test]
+    fn a_worker_size_the_deployment_never_takes_fails_with_what_was_compared() {
+        let two = |d: &mut Value| {
+            d["spec"]["template"]["spec"]["containers"] = json!([
+                { "name": "ateworker", "image": "ateworker:new",
+                  "resources": { "requests": { "cpu": "2", "memory": "4Gi" },
+                                 "limits": { "cpu": "2", "memory": "4Gi" } } },
+                { "name": "proxy", "image": "envoy:1" },
+            ]);
+        };
+        let why = rolling(roll_state(
+            &resized_pool(),
+            Some(&deployment(two)),
+            0,
+            "agent-substrate",
+            at(5),
+        ));
+        assert!(
+            why.contains(
+                "has no container named worker to compare with the pool's \
+                 spec.template.resources (its containers: ateworker, proxy"
+            ),
+            "{why}"
+        );
+        assert!(why.contains("not yet seen on a cluster"), "{why}");
+        let late = roll_state(
+            &resized_pool(),
+            Some(&deployment(sized("1", "2Gi"))),
+            0,
+            "agent-substrate",
+            at(500),
+        );
+        let RollState::Rolling {
+            why, late: true, ..
+        } = late
+        else {
+            panic!("{late:?}");
+        };
+        assert!(
+            why.contains(
+                "resources.requests.cpu is 2, and its Deployment's container worker has 1"
+            ),
+            "{why}"
+        );
+        // A quantity that does not parse is compared by its text.
+        let mut odd = resized_pool();
+        odd.data["spec"]["template"]["resources"] = json!({ "limits": { "cpu": "two" } });
+        assert!(
+            rolling(roll_state(
+                &odd,
+                Some(&deployment(sized("2", "4Gi"))),
+                0,
+                "agent-substrate",
+                at(5)
+            ))
+            .contains("resources.limits.cpu is two, and its Deployment's container worker has 2")
+        );
     }
 
     /// A smaller pool: the Deployment follows the pool's replicas, and a
