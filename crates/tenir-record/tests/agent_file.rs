@@ -849,15 +849,14 @@ fn second_changed(change: impl FnOnce(&mut tenir_record::agent::ActorTemplate)) 
     serde_json::to_string(&named(f)).unwrap()
 }
 
+/// A change to a template, for a table of cases.
+type Change = Box<dyn Fn(&mut tenir_record::agent::ActorTemplate)>;
+
 #[test]
 fn the_driver_s_read_runs_the_template_s_own_rules_and_the_version_alone_pays() {
     let at = "templates[1].template";
     let env_at = format!("{at}.containers[0].env");
-    let cases: Vec<(
-        &str,
-        String,
-        Box<dyn Fn(&mut tenir_record::agent::ActorTemplate)>,
-    )> = vec![
+    let cases: Vec<(&str, String, Change)> = vec![
         (
             "a real key in a variable",
             format!("{env_at}[2].value"),
