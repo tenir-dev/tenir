@@ -572,6 +572,76 @@ fn the_parts_outside_the_templates_are_judged_the_same_in_both_reads() {
     let text = serde_json::to_string(&f).unwrap();
     assert!(AgentFile::read(&text).is_err());
     assert!(AgentFile::read_for_driver(&text).is_err());
+    // A version without a ready path, in both, with the same error.
+    let mut f = smallest();
+    f.settings.versions[0].ready = None;
+    let text = serde_json::to_string(&named(f)).unwrap();
+    for (how, errors) in [
+        ("strict", AgentFile::read(&text).map(|_| ()).unwrap_err()),
+        (
+            "driver",
+            AgentFile::read_for_driver(&text).map(|_| ()).unwrap_err(),
+        ),
+    ] {
+        assert!(
+            has(&errors, "settings.versions[0].ready", "ready path"),
+            "{how}: {errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn the_driver_s_read_refuses_a_value_that_the_api_cannot_hold_in_that_version_alone() {
+    let mut f: AgentFile = from_yaml(&file("release-helper")).unwrap();
+    f.templates[1].template.resources.limits.memory_bytes = LIMIT_MAX + 1;
+    f.templates[1].template.containers[0]
+        .wakeup_probe
+        .timeout_seconds = PROBE_SECONDS_MAX + 1;
+    let f = named(f);
+    let text = serde_json::to_string(&f).unwrap();
+    let read = AgentFile::read_for_driver(&text).unwrap();
+    assert!(read.versions[0].template.is_ok());
+    let why = read.versions[1].template.as_ref().unwrap_err();
+    assert!(
+        has(
+            why,
+            "templates[1].template.resources.limits.memoryBytes",
+            "int64"
+        ),
+        "{why:#?}"
+    );
+    assert!(
+        has(
+            why,
+            "templates[1].template.containers[0].wakeupProbe.timeoutSeconds",
+            "int32"
+        ),
+        "{why:#?}"
+    );
+    assert_eq!(why.len(), 2, "{why:#?}");
+    // It keeps the template's name, so that a report can name it.
+    assert_eq!(
+        read.versions[1].name.as_deref(),
+        Some(f.templates[1].name.as_str())
+    );
+}
+
+#[test]
+fn a_version_that_cannot_be_used_keeps_the_name_its_entry_gives() {
+    let read = AgentFile::read_for_driver(&driver_fixture("unknown-field-in-template")).unwrap();
+    let whole: AgentFile = from_yaml(&file("release-helper")).unwrap();
+    assert!(read.versions[1].template.is_err());
+    assert_eq!(
+        read.versions[1].name.as_deref(),
+        Some(whole.templates[1].name.as_str())
+    );
+    assert_eq!(
+        read.versions[0].name.as_deref(),
+        Some(whole.templates[0].name.as_str())
+    );
+    // A version without an entry has no name to keep.
+    let read = AgentFile::read_for_driver(&file("refused-version-without-template")).unwrap();
+    assert_eq!(read.versions[1].name, None);
 }
 
 #[test]
