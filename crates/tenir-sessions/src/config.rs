@@ -12,7 +12,9 @@
 //! file for a fault outside the templates, and gives a verdict for each
 //! version, so a template the driver cannot use costs that version alone. The
 //! label is how the driver finds the ConfigMaps, and it must equal the
-//! agent's name in the file.
+//! agent's name in the file. Two ConfigMaps that name one agent are the
+//! service's to judge, because it keeps the last file of each agent
+//! ([`crate::service`]).
 
 use std::future::Future;
 
@@ -37,11 +39,14 @@ pub struct Found {
     pub file: DriverFile,
 }
 
-/// A ConfigMap that the driver could not read, and why. One agent's mistake
-/// does not stop the others.
+/// A ConfigMap that the driver did not take, and why: its file could not be
+/// read, or another ConfigMap names the same agent. One agent's mistake does
+/// not stop the others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     pub config_map: String,
+    /// The agent that the ConfigMap's label names, when it has the label.
+    pub agent: Option<String>,
     pub reason: String,
 }
 
@@ -127,6 +132,12 @@ impl AgentSource for ConfigMaps {
                 }),
                 Err(reason) => loaded.refused.push(Refused {
                     config_map: name,
+                    agent: map
+                        .metadata
+                        .labels
+                        .as_ref()
+                        .and_then(|l| l.get(AGENT_LABEL))
+                        .cloned(),
                     reason,
                 }),
             }
