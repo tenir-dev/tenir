@@ -3966,6 +3966,7 @@ version = "0.8.1"
 dependencies = [
  "insta",
  "minijinja",
+ "regex",
  "serde",
  "serde-saphyr",
  "serde_json",
