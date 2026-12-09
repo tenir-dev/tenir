@@ -10,6 +10,11 @@
 //! is the text before the **last** `--`: a task named `nightly--x` runs as
 //! `nightly--x--<run id>`, and reading up to the first `--` would admit it as
 //! `nightly`. An actor whose name has no `--` belongs to no workload.
+//!
+//! The session driver admits an actor as a caller only when its suffix also
+//! has one of the shapes Tenir makes ([`made_by_tenir`]). The keeper's run ids
+//! and the driver's session hashes are checked here, beside the shapes, so
+//! that the names Tenir makes and the driver's reading of them cannot drift.
 
 use crate::name::Name;
 
@@ -36,6 +41,97 @@ pub const LONGEST_RUN_SUFFIX: usize = 1 + 6 + 1 + RUN_ID_LEN;
 /// belonging to no workload, and it cannot call an agent: the gate refuses a
 /// task with such a name only when it reaches agents.
 pub const WORKLOAD_NAME_MAX_FOR_RUNS: usize = Name::MAX - SEPARATOR.len() - LONGEST_RUN_SUFFIX;
+
+/// Hex digits of the hash that names an agent's session: 48 bits. A session
+/// of the serving route is `<agent>--<hash>`.
+pub const SESSION_HASH_LEN: usize = 12;
+
+/// What begins the suffix of a candidate session (design 19.10), before its
+/// hash: `<agent>--p<hash>`. It is no hex digit, so a candidate session and a
+/// serving one never share a name, and the driver tells them apart by the
+/// name alone: Substrate's actors carry no labels.
+pub const CANDIDATE_MARK: char = 'p';
+
+/// The digits of a trial's pull request number that a trial's suffix
+/// carries at most: `t` and six digits ([`LONGEST_RUN_SUFFIX`]).
+pub const TRIAL_NUMBER_DIGITS_MAX: usize = 6;
+
+/// The shapes of suffix that Tenir names actors with (design 19.3). The
+/// session driver admits an actor as a workload only when its suffix has one
+/// of them: a task whose own name holds `--` and runs under the one-hyphen
+/// name of `main` is then read as nobody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Made {
+    /// A run of a task: `<run id>`.
+    Run,
+    /// A scenario's run: `s<6 hex>-<run id>`.
+    ScenarioRun,
+    /// A trial's run: `t<number>-<run id>`.
+    TrialRun,
+    /// A session of an agent, on its serving route: `<12 hex>`.
+    Session,
+    /// A candidate session of an agent: `p<12 hex>`.
+    CandidateSession,
+}
+
+/// A run's id as the keeper makes it: `yyyymmddthhmmss-` and four
+/// lowercase hexadecimal digits, as `20261120t070003-7f3a`.
+pub fn is_run_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == RUN_ID_LEN
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b't'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && b[15] == b'-'
+        && b[16..].iter().all(is_lower_hex)
+}
+
+fn is_lower_hex(b: &u8) -> bool {
+    b.is_ascii_digit() || (b'a'..=b'f').contains(b)
+}
+
+/// Whether `hash` is a session's: [`SESSION_HASH_LEN`] lowercase hex digits.
+pub fn is_session_hash(hash: &str) -> bool {
+    hash.len() == SESSION_HASH_LEN && hash.bytes().all(|b| is_lower_hex(&b))
+}
+
+/// Which of the shapes Tenir makes `suffix` has, if any.
+pub fn made(suffix: &str) -> Option<Made> {
+    if is_run_id(suffix) {
+        return Some(Made::Run);
+    }
+    if is_session_hash(suffix) {
+        return Some(Made::Session);
+    }
+    if let Some(hash) = suffix.strip_prefix(CANDIDATE_MARK)
+        && is_session_hash(hash)
+    {
+        return Some(Made::CandidateSession);
+    }
+    let (head, id) = suffix.split_once('-')?;
+    if !is_run_id(id) {
+        return None;
+    }
+    let (kind, rest) = head.split_at_checked(1)?;
+    match kind {
+        "s" if rest.len() == 6 && rest.bytes().all(|b| is_lower_hex(&b)) => Some(Made::ScenarioRun),
+        "t" if (1..=TRIAL_NUMBER_DIGITS_MAX).contains(&rest.len())
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && !rest.starts_with('0') =>
+        {
+            Some(Made::TrialRun)
+        }
+        _ => None,
+    }
+}
+
+/// The workload of an actor that Tenir named: the text before the last `--`
+/// ([`workload_of`]), when the suffix has one of the shapes Tenir makes
+/// ([`made`]), with that shape. Any other actor is nobody (design 19.3).
+pub fn made_by_tenir(actor: &str) -> Option<(&str, Made)> {
+    let (workload, suffix) = split(actor)?;
+    Some((workload, made(suffix)?))
+}
 
 /// Whether `suffix` is one that Tenir names an actor with: it holds no `--`,
 /// does not begin or end with `-`, and has only the characters of a name.
@@ -128,6 +224,58 @@ mod tests {
         assert_eq!(actor.len(), 63);
         assert_eq!(workload_of(&actor), Some(long.as_str()));
         assert_eq!(name(&format!("{long}w"), &longest), None);
+    }
+
+    #[test]
+    fn tenir_s_own_shapes_of_suffix_are_admitted_and_nothing_else() {
+        for (suffix, kind) in [
+            (ID, Made::Run),
+            ("s1f2e3d-20261120t070003-7f3a", Made::ScenarioRun),
+            ("t214-20261120t070003-7f3a", Made::TrialRun),
+            ("t123456-20261120t070003-7f3a", Made::TrialRun),
+            ("4be1a3c5d7e9", Made::Session),
+            ("p4be1a3c5d7e9", Made::CandidateSession),
+        ] {
+            assert_eq!(made(suffix), Some(kind), "{suffix}");
+            let actor = name("nightly", suffix).unwrap();
+            assert_eq!(made_by_tenir(&actor), Some(("nightly", kind)), "{actor}");
+        }
+        for suffix in [
+            // What a task's own name could put after a `--` of its own.
+            "x",
+            "yyy",
+            "x-20261120t070003-7f3a",
+            // A run id that is not one.
+            "20261120t070003-7F3A",
+            "20261120t070003-7f3",
+            "20261120x070003-7f3a",
+            // A scenario's or a trial's head of another shape.
+            "s1f2e3-20261120t070003-7f3a",
+            "s1f2e3g-20261120t070003-7f3a",
+            "t-20261120t070003-7f3a",
+            "t0214-20261120t070003-7f3a",
+            "t1234567-20261120t070003-7f3a",
+            "u214-20261120t070003-7f3a",
+            // A session's hash of another length, or a mark of another letter.
+            "4be1a3c5d7e",
+            "4be1a3c5d7e9a",
+            "q4be1a3c5d7e9",
+            "p4be1a3c5d7e",
+        ] {
+            assert_eq!(made(suffix), None, "{suffix}");
+        }
+    }
+
+    #[test]
+    fn a_task_whose_name_holds_a_double_hyphen_and_runs_under_one_hyphen_is_nobody() {
+        // N8: a task of 42 characters whose own name holds `--` runs under
+        // main's one-hyphen name. Its last `--` is its own, and what follows
+        // it is no suffix Tenir makes.
+        let task = format!("nightly--{}", "y".repeat(33));
+        assert_eq!(task.len(), 42);
+        let actor = format!("{task}-{ID}");
+        assert_eq!(workload_of(&actor), Some("nightly"));
+        assert_eq!(made_by_tenir(&actor), None);
     }
 
     #[test]
