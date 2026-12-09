@@ -41,7 +41,7 @@ pub mod service;
 pub(crate) mod testing;
 
 pub use config::{AgentSource, ConfigMaps, Found, Loaded, Refused};
-pub use driver::{Driver, EgressOutcome, Made, Opened, TemplateOutcome, Unusable};
+pub use driver::{Driver, EgressOutcome, Made, Opened, TemplateOutcome, Unusable, Warning};
 pub use error::Error;
 pub use leader::{KubeLease, Leadership, Lease, Role, Timing};
 pub use names::Subject;

@@ -1177,6 +1177,105 @@ async fn a_retiring_agent_opens_no_new_session_and_gets_no_template() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn a_retiring_agent_gets_no_new_template_when_a_session_moves() {
+    let r = rig().await;
+    let agent = notes();
+    let c = caller("support/nightly-triage");
+    let opened = r
+        .driver
+        .open_session(&agent, &Subject::session(&c, "a").unwrap())
+        .await
+        .unwrap();
+    let name = opened.actor.name().to_owned();
+    assert!(!r.fake.templates(TEAM).contains(&template_of(&agent, "v2")));
+    let mut f = notes_file();
+    f.retire = true;
+    let retiring = read(&f);
+
+    r.fake.forget_calls();
+    let error = r
+        .driver
+        .move_to(&retiring, &name, &v("v2"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Retiring { .. }), "{error:?}");
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+    assert_eq!(r.fake.count("UpdateActor"), 0);
+    assert!(!r.fake.templates(TEAM).contains(&template_of(&agent, "v2")));
+
+    // A template Substrate holds already is no new one: the move goes on.
+    r.driver.ensure_templates(&agent).await.unwrap();
+    r.fake.forget_calls();
+    let moved = r.driver.move_to(&retiring, &name, &v("v2")).await.unwrap();
+    assert_eq!(moved.template(), template_of(&agent, "v2"));
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+}
+
+#[tokio::test]
+async fn a_session_on_a_template_substrate_holds_otherwise_is_suspended_synchronously() {
+    let r = rig().await;
+    // The file's v1 keeps nothing, so from the file alone a suspend would
+    // not wait for storage.
+    let agent = file("bare", &[("v1", &[])], "v1", 10);
+    let t = agent.usable(&v("v1")).unwrap();
+    // Substrate holds, under v1's name, a template that keeps /data, and a
+    // session runs on it.
+    let keeping = rendered(
+        TEAM,
+        &agent.agent,
+        &crate::testing::version("v1", &["/data"]),
+    );
+    let mut impostor = convert::template(&keeping.template).unwrap();
+    impostor.metadata.as_mut().unwrap().name = t.name.clone();
+    r.control.create_template(&impostor).await.unwrap();
+    let c = caller("support/nightly-triage");
+    let name = actor_name(&agent.agent, &Subject::session(&c, "a").unwrap()).unwrap();
+    r.control.create_actor(TEAM, &name, &t.name).await.unwrap();
+    r.control.resume_actor(TEAM, &name).await.unwrap();
+    let session = r.control.get_actor(TEAM, &name).await.unwrap();
+    assert_eq!(durability_for(&agent, &session), Durability::Asynchronous);
+    let done = r.driver.ensure_templates(&agent).await.unwrap();
+    assert!(matches!(done[0].made, Err(Unusable::Differs { .. })));
+
+    r.driver.suspend(&agent, &name).await.unwrap();
+    assert_eq!(r.fake.suspend_modes(), [ate::DurabilityMode::Synchronous]);
+}
+
+#[tokio::test]
+async fn a_template_that_disagrees_with_its_version_s_settings_is_served_with_a_warning() {
+    let r = rig().await;
+    // The entries swapped versions: v1's settings keep nothing and run
+    // image 1, and its entry holds v2's template.
+    let mut f = agent_file("notes", &[("v1", &[]), ("v2", &["/data"])], "v1", 10);
+    let (a, b) = (
+        f.templates[0].version.clone(),
+        f.templates[1].version.clone(),
+    );
+    f.templates[0].version = b;
+    f.templates[1].version = a;
+    let agent = read(&f);
+    let done = r.driver.ensure_templates(&agent).await.unwrap();
+    assert_eq!(done[0].made, Ok(Made::Created), "v1 is served");
+    let said: Vec<String> = done[0].warnings.iter().map(ToString::to_string).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(
+        said[0].contains("runs the image") && said[0].contains(&"2".repeat(64)),
+        "{said:?}"
+    );
+    assert!(said[1].contains("keeps [\"/data\"]"), "{said:?}");
+    assert!(
+        said.iter().all(|w| w.contains("goes by the template")),
+        "{said:?}"
+    );
+    assert_eq!(done[1].made, Ok(Made::Created));
+    assert_eq!(done[1].warnings.len(), 2);
+
+    // A file as rendered has none.
+    let done = r.driver.ensure_templates(&notes()).await.unwrap();
+    assert!(done.iter().all(|t| t.warnings.is_empty()), "{done:?}");
+}
+
 #[test]
 fn a_template_keeps_files_unless_it_has_only_the_empty_directory() {
     let agent = v("notes");

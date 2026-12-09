@@ -163,17 +163,17 @@ impl Said {
 /// as an Event.
 fn lines(tick: &Tick) -> impl Iterator<Item = String> + '_ {
     let refused = tick.refused.iter().map(|r| {
-        let last = tick
-            .agents
-            .iter()
-            .find(|a| a.config_map == r.config_map && a.from_last_file);
+        let last = tick.agents.iter().find(|a| {
+            a.from_last_file
+                && (a.config_map == r.config_map || r.agent.as_deref() == Some(a.agent.as_str()))
+        });
         match last {
             Some(a) => format!(
-                "ConfigMap {} cannot be read: {}. {} is served from the last file read from it",
-                r.config_map, r.reason, a.agent
+                "ConfigMap {} is not taken: {}. {} is served from the last file read, from ConfigMap {}",
+                r.config_map, r.reason, a.agent, a.config_map
             ),
             None => format!(
-                "ConfigMap {} cannot be read: {}. Its agent is not served until it can be",
+                "ConfigMap {} is not taken: {}. Its agent is not served until a file of it can be taken",
                 r.config_map, r.reason
             ),
         }
@@ -190,20 +190,28 @@ fn lines(tick: &Tick) -> impl Iterator<Item = String> + '_ {
             said.push(format!("{}: {}: {}", a.agent, stray.field, stray.message));
         }
         match &a.templates {
-            Ok(done) => said.extend(done.iter().filter_map(|t| {
-                let template = t.template.as_deref().unwrap_or("with no name");
-                match &t.made {
-                    Ok(Made::Created) => Some(format!(
-                        "created template {template} for {} version {}",
-                        a.agent, t.version
-                    )),
-                    Ok(Made::Existed) => None,
-                    Err(why) => Some(format!(
-                        "{} version {} (template {template}) cannot be used: {why}",
-                        a.agent, t.version
-                    )),
+            Ok(done) => {
+                for t in done {
+                    let template = t.template.as_deref().unwrap_or("with no name");
+                    match &t.made {
+                        Ok(Made::Created) => said.push(format!(
+                            "created template {template} for {} version {}",
+                            a.agent, t.version
+                        )),
+                        Ok(Made::Existed) => {}
+                        Err(why) => said.push(format!(
+                            "{} version {} (template {template}) cannot be used: {why}",
+                            a.agent, t.version
+                        )),
+                    }
+                    for warning in &t.warnings {
+                        said.push(format!(
+                            "{} version {} (template {template}): {warning}",
+                            a.agent, t.version
+                        ));
+                    }
                 }
-            })),
+            }
             Err(e) => said.push(format!("{}: {e}", a.agent)),
         }
         said
@@ -279,6 +287,7 @@ mod tests {
                     version: Name::new("v1").unwrap(),
                     template: Some("release-helper-1a2b3c4d".into()),
                     made,
+                    warnings: Vec::new(),
                 }]),
             }],
             refused: Vec::new(),

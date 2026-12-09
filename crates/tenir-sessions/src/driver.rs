@@ -35,6 +35,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use tenir_record::Name;
+use tenir_record::agent::SessionVersion;
 use tenir_record::agent::template::{ActorTemplate, SESSION_DIR};
 use tenir_record::agent::{DriverFile, VersionTemplate};
 use tenir_record::parse::FieldError;
@@ -92,6 +93,28 @@ impl fmt::Display for Unusable {
     }
 }
 
+/// Something about a version that the driver serves all the same. Each is a
+/// verdict for that version, which a later slice writes as a warning Event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Warning {
+    /// The version's template and its entry in `settings.versions` disagree
+    /// on the image or the kept directories. The driver goes by the template,
+    /// which is what Substrate runs; the renderer and the gate would have
+    /// refused such a file.
+    NotAsSettings { what: String },
+}
+
+impl fmt::Display for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Warning::NotAsSettings { what } => write!(
+                f,
+                "its template {what}, not what settings.versions says; the driver goes by the template"
+            ),
+        }
+    }
+}
+
 /// What became of one version's template.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TemplateOutcome {
@@ -100,6 +123,8 @@ pub struct TemplateOutcome {
     pub template: Option<String>,
     /// Made now or there already, or why the version cannot be used.
     pub made: Result<Made, Unusable>,
+    /// What the driver serves the version with all the same.
+    pub warnings: Vec<Warning>,
 }
 
 /// What became of a session's egress policy.
@@ -160,23 +185,37 @@ impl<L: Lease> Driver<L> {
             return Ok(done);
         }
         for v in &agent.versions {
-            let made = match &v.template {
-                Err(errors) => Err(Unusable::InFile(errors.clone())),
-                Ok(t) => self.ensure_template(t).await?,
+            let (made, warnings) = match &v.template {
+                Err(errors) => (Err(Unusable::InFile(errors.clone())), Vec::new()),
+                Ok(t) => {
+                    let made = self.ensure_template(t, None).await?;
+                    let settings = agent.settings.versions.iter().find(|s| s.name == v.version);
+                    (
+                        made,
+                        settings.map(|s| not_as_settings(s, t)).unwrap_or_default(),
+                    )
+                }
             };
             done.push(TemplateOutcome {
                 version: v.version.clone(),
                 template: v.name.clone(),
                 made,
+                warnings,
             });
         }
         Ok(done)
     }
 
-    /// Makes sure Substrate holds `t` under its name. A template Substrate
-    /// refuses is a verdict for its version; a transport fault, a lost lease
-    /// or a right the driver lacks is an error of the whole call.
-    async fn ensure_template(&self, t: &VersionTemplate) -> Result<Result<Made, Unusable>, Error> {
+    /// Makes sure Substrate holds `t` under its name, creating it when it
+    /// lacks it, unless the agent is `retiring`: a retiring agent gets no
+    /// new template, and its lack is [`Error::Retiring`]. A template
+    /// Substrate refuses is a verdict for its version; a transport fault, a
+    /// lost lease or a right the driver lacks is an error of the whole call.
+    async fn ensure_template(
+        &self,
+        t: &VersionTemplate,
+        retiring: Option<&Name>,
+    ) -> Result<Result<Made, Unusable>, Error> {
         let atespace = &t.template.metadata.atespace;
         if *atespace != self.atespace {
             return Ok(Err(Unusable::OtherAtespace {
@@ -190,7 +229,13 @@ impl<L: Lease> Driver<L> {
         };
         match self.control.get_template(&self.atespace, &t.name).await {
             Ok(held) => return Ok(same(&held)),
-            Err(ControlError::NotFound(_)) => {}
+            Err(ControlError::NotFound(_)) => {
+                if let Some(agent) = retiring {
+                    return Err(Error::Retiring {
+                        agent: agent.as_str().to_owned(),
+                    });
+                }
+            }
             Err(e) => return Err(e.into()),
         }
         match self.control.create_template(&want).await {
@@ -230,14 +275,16 @@ impl<L: Lease> Driver<L> {
             })
     }
 
-    /// The template of `version`, held by Substrate as the file has it.
+    /// The template of `version`, held by Substrate as the file has it. A
+    /// retiring agent gets no new template: its version is ready only when
+    /// Substrate holds the template already.
     async fn ready<'a>(
         &self,
         agent: &'a DriverFile,
         version: &Name,
     ) -> Result<&'a VersionTemplate, Error> {
         let t = self.usable(agent, version)?;
-        self.ensure_template(t)
+        self.ensure_template(t, agent.retire.then_some(&agent.agent))
             .await?
             .map_err(|why| Error::VersionUnusable {
                 agent: agent.agent.as_str().to_owned(),
@@ -367,12 +414,14 @@ impl<L: Lease> Driver<L> {
     /// Suspends a session, synchronously when its template keeps files, so
     /// that they are in storage when it returns (design section 7). A
     /// session whose template the file no longer names is suspended
-    /// synchronously too. A request in flight is cut, so callers suspend a
-    /// session only when none is.
+    /// synchronously too, and so is one whose template Substrate holds with
+    /// other content than the file's: what it keeps is what Substrate holds.
+    /// A request in flight is cut, so callers suspend a session only when
+    /// none is.
     pub async fn suspend(&self, agent: &DriverFile, actor: &str) -> Result<ate::Actor, Error> {
         self.leadership.require()?;
         let session = self.session(agent, actor).await?;
-        let durability = durability_for(agent, &session);
+        let durability = self.durability(agent, &session).await;
         Ok(self
             .control
             .suspend_actor(&self.atespace, actor, durability)
@@ -432,6 +481,52 @@ impl<L: Lease> Driver<L> {
     }
 }
 
+impl<L: Lease> Driver<L> {
+    /// How `session` is suspended: as [`durability_for`] says from the file,
+    /// and synchronously when Substrate holds the session's template with
+    /// other content than the file's, or cannot say what it holds.
+    async fn durability(&self, agent: &DriverFile, session: &ate::Actor) -> Durability {
+        let durability = durability_for(agent, session);
+        if durability == Durability::Synchronous {
+            return durability;
+        }
+        let Some(t) = version_of(agent, session) else {
+            return Durability::Synchronous;
+        };
+        let Ok(want) = convert::template(&t.template) else {
+            return Durability::Synchronous;
+        };
+        match self.control.get_template(&self.atespace, &t.name).await {
+            Ok(held) if convert::differs(&want, &held).is_none() => durability,
+            _ => Durability::Synchronous,
+        }
+    }
+}
+
+/// Where `t` disagrees with its version's entry in `settings.versions`: the
+/// image, and the kept directories in the order of their paths.
+fn not_as_settings(settings: &SessionVersion, t: &VersionTemplate) -> Vec<Warning> {
+    let mut warnings = Vec::new();
+    let image = t.template.containers.first().map(|c| c.image.as_str());
+    if image != Some(settings.image.as_str()) {
+        warnings.push(Warning::NotAsSettings {
+            what: format!("runs the image {}", image.unwrap_or("of no container")),
+        });
+    }
+    let mut kept: Vec<&str> = settings.files.iter().map(|f| f.as_str()).collect();
+    kept.sort_unstable();
+    if kept.is_empty() {
+        kept.push(SESSION_DIR);
+    }
+    let paths = t.template.durable_paths();
+    if paths != kept {
+        warnings.push(Warning::NotAsSettings {
+            what: format!("keeps {paths:?}"),
+        });
+    }
+    warnings
+}
+
 /// The version of `session`: the usable template of the file that the
 /// session's actor names. None when the file names no usable template of
 /// that name, for a version it no longer holds or one it cannot use.
@@ -443,8 +538,9 @@ pub fn version_of<'a>(agent: &'a DriverFile, session: &ate::Actor) -> Option<&'a
         .find(|t| t.name == session.template())
 }
 
-/// How `session` is suspended: synchronously when its template keeps files,
-/// and when its version is not known.
+/// How `session` is suspended, from the file alone: synchronously when its
+/// template keeps files, and when its version is not known. The driver also
+/// asks Substrate what it holds before it suspends asynchronously.
 pub fn durability_for(agent: &DriverFile, session: &ate::Actor) -> Durability {
     match version_of(agent, session) {
         Some(t) if !keeps_files(&t.template) => Durability::Asynchronous,
