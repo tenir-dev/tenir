@@ -34,7 +34,7 @@
 //! | A suspend of a `SUSPENDED` actor returns it as it is | the proto | PROTO |
 //! | An actor's status lists its snapshots (generation, fidelity, `locality`, state, URI) and `last_assigned_generation`, which never goes down | C5 (`c05.log:21-52` shows the fields), the proto (`ActorStatus`, even during a revert) | SEEN for the fields; PROTO for the rest. The proto has **no time on a snapshot**; [`Fake::last_save`] gives the capture time of the last durable snapshot, for a test to compare with |
 //! | A resume through the router goes to an `ACTIVE` worker with room and restores the files of the latest snapshot, a node-local one included; with `ResumeActor`, `resumed: false` for a running actor | C6 (the router, `13/checks-c/c06.log`), C9 (`13/checks-a/c09.log:15-19`: `ResumeActor` and a synchronous `SuspendActor` answered ok), the proto | SEEN; PROTO: a resume uses the node-local snapshot while it exists |
-//! | A worker's limits are its capacity; the allocation is the sum of its actors' limits; an empty worker has no `allocated` at all; a worker's name is a UUID equal to its pod's UID, distinct from the pod's name | C10 (`13/checks-b/c10-workers-empty.json`, `-full.json`), C4 (`c04-e1-after.yaml:50-57`) | SEEN. A test names a worker by its pod's name ([`Fake::add_worker`]); the API shows the UUID. A real worker has its own uid too: no trace read it, so the stand-in repeats the pod's |
+//! | A worker's limits are its capacity; the allocation is the sum of its actors' limits; an empty worker has no `allocated` at all; a worker's name is a UUID equal to its pod's UID, distinct from the pod's name; its `metadata.uid` is a third value, distinct from both | C10 (`13/checks-b/c10-workers-empty.json`, `-full.json`: for all three workers `metadata.name` = `workerPodUid`, `metadata.uid` and `workerPod` differ from it), C4 (`c04-e1-after.yaml:50-57`) | SEEN. A test names a worker by its pod's name ([`Fake::add_worker`]); the API shows the UUID |
 //! | A worker's actor count bounds placement too | the proto (`WorkerResources.actors`; C10 filled the CPU and memory only) | PROTO |
 //! | Which worker an actor lands on: C11 saw five sessions started one after another go to two workers in an order that is not first-fit, while the first had room for all | C11 (`13/checks-a/c11.log:29-33`) | SEEN that it is not first-fit; the rule was not seen. The stand-in's choice, the first `ACTIVE` worker with room, is **there to be deterministic**: no test may depend on it. A test that needs a worker says so with [`Fake::place_on`] |
 //! | `ResumeActor` with no room answers `UNAVAILABLE` | the router's 503 text (`13/checks-b/c10.log:29`) | ASSUMED: the call's code (the call was not seen without room) |
@@ -742,10 +742,13 @@ impl Fake {
         let at = now(&s);
         let uid = Self::new_uid(&mut s);
         let n = s.workers.len() + 1;
-        // The API's name for a worker is the pod's UID. A real worker has its
-        // own UID beside it, which no trace read, so this one reuses it.
+        // The API's name for a worker is its pod's UID; the worker has a UID
+        // of its own beside it, distinct from the name and from the pod's name
+        // (run 13 `checks-b/c10-workers-empty.json` and `-full.json`, all
+        // three workers).
+        let own_uid = Self::new_uid(&mut s);
         let mut meta = metadata("", &uid);
-        born(&mut meta, uid.clone(), at);
+        born(&mut meta, own_uid, at);
         s.workers.push(ate::Worker {
             metadata: meta,
             worker_namespace: "tenir-workers".into(),

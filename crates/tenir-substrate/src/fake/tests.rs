@@ -832,6 +832,18 @@ async fn c10_an_empty_worker_has_no_allocated_and_its_name_is_its_pods_uid() {
     assert_eq!(empty.status.as_ref().unwrap().allocated, None);
     assert_ne!(empty.metadata.as_ref().unwrap().name, empty.worker_pod);
     assert_eq!(empty.metadata.as_ref().unwrap().name, empty.worker_pod_uid);
+    // Its own uid is a third value (`c10-workers-empty.json`, all three
+    // workers): a driver that mixed it with the name or the pod's name would
+    // fail on a cluster.
+    let own = &empty.metadata.as_ref().unwrap().uid;
+    assert!(!own.is_empty());
+    for other in [
+        &empty.metadata.as_ref().unwrap().name,
+        &empty.worker_pod,
+        &empty.worker_pod_uid,
+    ] {
+        assert_ne!(own, other);
+    }
 
     r.actor("a1").await;
     let served = r.fake.request(A, "a1");
