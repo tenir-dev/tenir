@@ -954,7 +954,7 @@ impl<L: Lease> Driver<L> {
     /// Deletes a candidate session, with its files and egress policy. A
     /// serving session is refused without a call. It holds the agent's lock,
     /// like every other change of that agent's sessions, and deletes the
-    /// actor it read, by its uid ([`Driver::delete_session`]).
+    /// actor it read, by its uid, and reads back what is left.
     pub async fn delete_candidate(
         &self,
         agent: &DriverFile,
