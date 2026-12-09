@@ -273,7 +273,56 @@ pub enum Action {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PlatformCheck {
     pub id: Name,
+    /// The check is asked only when this, filled in like a template, is not
+    /// empty: a check of what only a platform with agents has (the keeper's
+    /// viewer role, a team's atespace) renders `{{ params.globalViewers }}`
+    /// here, so that a platform with tasks alone asks nothing new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
     pub check: PlatformCheckKind,
+}
+
+impl PlatformCheck {
+    /// Whether the check is asked at all: it has no `when`, or its `when`
+    /// is not empty once filled in.
+    pub fn asked(&self) -> bool {
+        self.when.as_deref().is_none_or(|w| !w.trim().is_empty())
+    }
+}
+
+impl PlatformCheckKind {
+    /// Whether the kind looks at what only a platform with agents has: the
+    /// router's list with the door on it, the policies that the keeper's
+    /// viewer role reads, the issuer the door asks, the egress trust the
+    /// door's certificate needs. A pack's check of such a kind carries a
+    /// `when`, so that a platform with tasks alone asks nothing new.
+    pub fn only_with_agents(&self) -> bool {
+        matches!(
+            self,
+            Self::ArgumentList { .. }
+                | Self::AccessPolicies { .. }
+                | Self::IssuerKeys { .. }
+                | Self::BundleMerged { .. }
+        )
+    }
+}
+
+/// A Job, by its namespace and name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JobRef {
+    pub namespace: String,
+    pub name: String,
+}
+
+/// A role of an access policy and the principals it names, as Agent
+/// Substrate writes them (`user:system:serviceaccount:ns:name`), separated
+/// by commas.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PolicyBinding {
+    pub role: String,
+    pub members: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,6 +384,65 @@ pub enum PlatformCheckKind {
         deployment: String,
         container: String,
         seconds: String,
+    },
+    /// The container of a Deployment lists exactly these values in the one
+    /// argument `<flag>=a,b`: none missing, none extra, in any order, in the
+    /// Deployment's template and in every pod of the Deployment that has not
+    /// ended, a terminating one included, and the Deployment's roll is done
+    /// (its generation observed, every replica updated and available, no
+    /// old one left). A template that differs fails; pods that still run an
+    /// older list, or a roll under way, are not yet a pass (unknown), until
+    /// Kubernetes says the roll passed its progress deadline, which fails.
+    /// Agent Substrate's installer appends the router's allowed identities
+    /// so, as `--ingress-allowed-spiffe-ids=`, to the router's container.
+    ArgumentList {
+        namespace: String,
+        deployment: String,
+        container: String,
+        flag: String,
+        /// Comma-separated.
+        values: String,
+    },
+    /// Agent Substrate's access policies equal the rendered ones: the
+    /// global policy, and the policy of each atespace named in `atespaces`.
+    /// Equal means the same roles with the same set of members, in any
+    /// order; a role with no member is no role.
+    AccessPolicies {
+        global: Vec<PolicyBinding>,
+        /// Comma-separated atespace names. Each has `atespace`'s bindings,
+        /// where `{atespace}` stands for its name.
+        atespaces: String,
+        atespace: Vec<PolicyBinding>,
+        /// The Job that writes the policies and grants the keeper its
+        /// viewer role. Once it has completed, the API refusing the keeper
+        /// a read means that grant is missing, which fails the check; before,
+        /// the check is unknown.
+        #[serde(rename = "grantedBy")]
+        granted_by: JobRef,
+    },
+    /// A service answers a GET over TLS with a JSON Web Key Set that holds
+    /// at least one key, an object with a `kty`, verified with Agent
+    /// Substrate's own trust bundle for its `servicedns` certificates alone.
+    IssuerKeys {
+        namespace: String,
+        service: String,
+        port: u16,
+        path: String,
+    },
+    /// Every pod of a selector merged a signer's live trust bundle after the
+    /// bundle's trust anchors last changed: the init container
+    /// `init_container` of each ran to its end after that. A pod that merges
+    /// the bundle once, at its start, trusts an older one once the signer's
+    /// authority is rotated. The check detects that and names the pod; it
+    /// restarts nothing. Pods that ended (evicted or finished) are left out;
+    /// one still in its init container past a limit fails, named.
+    BundleMerged {
+        namespace: String,
+        /// A label selector, such as `app=atenet-egress`.
+        selector: String,
+        #[serde(rename = "initContainer")]
+        init_container: String,
+        signer: String,
     },
     /// A canary task runs a command in a sandbox.
     CanaryTask,
@@ -754,6 +862,12 @@ impl Validate for Pack {
                     format!("{} is listed twice", check.id),
                 );
             }
+            if check.check.only_with_agents() && check.when.is_none() {
+                errors.push(
+                    format!("checks[{i}].when"),
+                    "is missing: this kind of check looks at what only a platform with agents has, so it names the condition that asks it there alone",
+                );
+            }
         }
         for (phase, steps) in [
             ("install", &self.steps.install),
@@ -1104,5 +1218,41 @@ mod tests {
         assert_eq!(parsed("5.15.0-1050-gke").numbers, (5, 15, 0));
         assert!(KernelVersion::parse("linux").is_err());
         assert!(KernelVersion::parse("6").is_err());
+    }
+
+    /// A check that looks at what only a platform with agents has names
+    /// the condition that asks it, so that a platform with tasks alone asks
+    /// nothing new; one that does not is refused. A condition written once,
+    /// as a YAML anchor, serves every such check.
+    #[test]
+    fn a_check_of_what_only_agents_have_names_its_condition() {
+        let pack = |checks: &str| {
+            format!(
+                "kind: Pack\nname: agent-substrate\npin: {{ release: v1.0.1 }}\nchecks:\n{checks}"
+            )
+        };
+        assert_eq!(
+            errors(&pack(
+                "  - { id: router-identities, check: { argumentList: { namespace: a, deployment: b, container: c, flag: --f, values: x } } }\n  \
+                 - { id: issuer-keys, check: { issuerKeys: { namespace: a, service: idp, port: 443, path: /k } } }\n  \
+                 - { id: router, check: { ready: { kind: Deployment, namespace: a, name: b } } }\n"
+            )),
+            [
+                "checks[0].when: is missing: this kind of check looks at what only a platform with agents has, so it names the condition that asks it there alone",
+                "checks[1].when: is missing: this kind of check looks at what only a platform with agents has, so it names the condition that asks it there alone",
+            ]
+        );
+        let read: Pack = from_yaml(&pack(
+            "  - id: router-identities\n    when: &agents \"{{ params.globalViewers }}\"\n    \
+             check: { argumentList: { namespace: a, deployment: b, container: c, flag: --f, values: x } }\n  \
+             - id: issuer-keys\n    when: *agents\n    \
+             check: { issuerKeys: { namespace: a, service: idp, port: 443, path: /k } }\n",
+        ))
+        .expect("a valid pack");
+        assert!(
+            read.checks
+                .iter()
+                .all(|c| c.when.as_deref() == Some("{{ params.globalViewers }}"))
+        );
     }
 }

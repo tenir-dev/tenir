@@ -66,6 +66,53 @@ pub enum JobState {
     },
 }
 
+/// The roles of an access policy, each with its members.
+pub type Bindings = Vec<(String, Vec<String>)>;
+
+/// What Agent Substrate's API answered for an access policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyRead {
+    /// Its roles and their members.
+    Found(Bindings),
+    /// It has none.
+    Missing,
+    /// It refused the keeper the read (`PermissionDenied`), with what it said.
+    Refused(String),
+}
+
+/// One container's arguments in a Deployment and in its pods, and how far
+/// the Deployment's roll is.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ArgsRolled {
+    /// The container's arguments in the Deployment's template, or nothing
+    /// when the template has no such container.
+    pub template: Option<Vec<String>>,
+    /// Each pod of the Deployment that has not ended, a terminating one
+    /// included, by name, with the container's arguments as the pod runs
+    /// them: none when the pod has no such container.
+    pub pods: Vec<(String, Option<Vec<String>>)>,
+    /// Why the roll is not done, as `kubectl rollout status` judges one: the
+    /// generation not observed yet, replicas not all updated, ready and
+    /// available, or old ones left. Nothing once it is done.
+    pub rolling: Option<String>,
+    /// What Kubernetes said when the roll passed its progress deadline.
+    pub stalled: Option<String>,
+}
+
+/// A pod and its init container: when the pod started and when the init
+/// container ended, if it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitState {
+    pub pod: String,
+    pub started: Option<jiff::Timestamp>,
+    pub ended: Option<jiff::Timestamp>,
+}
+
+/// How long a pod's init container that merges a trust bundle has, from the
+/// pod's start, before a pod still in it fails the check: it copies two
+/// files, and ten minutes hold an image pulled slowly.
+pub const INIT_WITHIN: Duration = Duration::from_secs(10 * 60);
+
 /// An object found in one of Tenir's namespaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveObject {
@@ -168,6 +215,61 @@ pub trait Probe {
     ) -> impl Future<Output = Result<Option<String>, String>> + Send {
         let _ = (namespace, name, key);
         async { Err("this probe reads no ConfigMap".to_owned()) }
+    }
+    /// The arguments of one container of a Deployment, in its template and
+    /// in each of its pods, and its roll; nothing when the Deployment is not
+    /// there.
+    fn deployment_args(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        container: &str,
+    ) -> impl Future<Output = Result<Option<ArgsRolled>, String>> + Send {
+        let _ = (namespace, deployment, container);
+        async { Err("this probe reads no Deployment's arguments".to_owned()) }
+    }
+    /// Agent Substrate's access policy, the global one or an atespace's.
+    fn access_policy(
+        &self,
+        atespace: Option<&str>,
+    ) -> impl Future<Output = Result<PolicyRead, String>> + Send {
+        let _ = atespace;
+        async { Err("this probe has no access to Agent Substrate's API".to_owned()) }
+    }
+    /// How many keys the JSON Web Key Set at an HTTPS address holds, with
+    /// the certificate verified by Agent Substrate's trust bundle, or why no
+    /// set came.
+    fn issuer_keys(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+        path: &str,
+    ) -> impl Future<Output = Result<Result<usize, String>, String>> + Send {
+        let _ = (namespace, service, port, path);
+        async { Err("this probe has no Agent Substrate trust bundle".to_owned()) }
+    }
+    /// The init container `container` of each pod that `selector` names and
+    /// that runs: pods that ended (evicted, failed or finished) and pods
+    /// being deleted are left out.
+    fn init_finished(
+        &self,
+        namespace: &str,
+        selector: &str,
+        container: &str,
+    ) -> impl Future<Output = Result<Vec<InitState>, String>> + Send {
+        let _ = (namespace, selector, container);
+        async { Err("this probe reads no pods' init containers".to_owned()) }
+    }
+    /// When the trust anchors of the signer's live trust bundle (labelled
+    /// `podcert.ate.dev/canarying=live`) were last written, or nothing when
+    /// it publishes none.
+    fn bundle_changed(
+        &self,
+        signer: &str,
+    ) -> impl Future<Output = Result<Option<jiff::Timestamp>, String>> + Send {
+        let _ = signer;
+        async { Err("this probe reads no trust bundle's age".to_owned()) }
     }
     fn job(
         &self,
@@ -524,6 +626,174 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                     Vec::new(),
                 )
             }
+            PlatformCheckKind::ArgumentList {
+                namespace,
+                deployment,
+                container,
+                flag,
+                values,
+            } => {
+                let what = format!("Deployment {namespace}/{deployment}, container {container}");
+                (
+                    match self
+                        .probe
+                        .deployment_args(namespace, deployment, container)
+                        .await
+                    {
+                        Ok(Some(found)) => {
+                            arguments_record(name, &what, flag, &list_of(values), &found)
+                        }
+                        Ok(None) => record(name, Failed, format!("{what} does not exist")),
+                        Err(e) => record(name, Unknown, e),
+                    },
+                    Vec::new(),
+                )
+            }
+            PlatformCheckKind::AccessPolicies {
+                global,
+                atespaces,
+                atespace,
+                granted_by,
+            } => {
+                let mut asked = vec![(
+                    None,
+                    "the global policy".to_owned(),
+                    wanted_policy(global, None),
+                )];
+                for team in list_of(atespaces) {
+                    let wanted = wanted_policy(atespace, Some(&team));
+                    asked.push((
+                        Some(team.clone()),
+                        format!("atespace {team}'s policy"),
+                        wanted,
+                    ));
+                }
+                let mut differs = Vec::new();
+                let mut refused = Vec::new();
+                let mut unread = Vec::new();
+                for (which, what, wanted) in &asked {
+                    match self.probe.access_policy(which.as_deref()).await {
+                        Ok(PolicyRead::Found(held)) => {
+                            if let Some(diff) = policy_difference(wanted, &policy_of(&held)) {
+                                differs.push(format!("{what} {diff}"));
+                            }
+                        }
+                        Ok(PolicyRead::Missing) => differs.push(format!("{what} does not exist")),
+                        Ok(PolicyRead::Refused(why)) => refused.push(format!("{what}: {why}")),
+                        Err(e) => unread.push(e),
+                    }
+                }
+                let refusal = || {
+                    format!(
+                        "Agent Substrate's API refused the keeper's read of {}",
+                        refused.join("; ")
+                    )
+                };
+                let job = format!("Job {}/{}", granted_by.namespace, granted_by.name);
+                (
+                    if !differs.is_empty() {
+                        record(name, Failed, differs.join("; "))
+                    } else if !refused.is_empty() {
+                        match self
+                            .probe
+                            .job(&granted_by.namespace, &granted_by.name)
+                            .await
+                        {
+                            Ok(Some(JobState::Complete)) => record(
+                                name,
+                                Failed,
+                                format!(
+                                    "{}. {job} has completed, so the keeper's viewer grant is missing: the global policy does not make the keeper's account a viewer (globalViewers)",
+                                    refusal()
+                                ),
+                            ),
+                            Ok(_) => record(
+                                name,
+                                Unknown,
+                                format!(
+                                    "{}, and {job}, which grants the keeper its viewer role, has not completed yet",
+                                    refusal()
+                                ),
+                            ),
+                            Err(e) => record(name, Unknown, format!("{}; {job}: {e}", refusal())),
+                        }
+                    } else if let Some(first) = unread.first() {
+                        record(name, Unknown, first.clone())
+                    } else {
+                        record(
+                            name,
+                            Passed,
+                            format!(
+                                "{} access polic{} equal the rendered ones",
+                                asked.len(),
+                                if asked.len() == 1 { "y" } else { "ies" }
+                            ),
+                        )
+                    },
+                    Vec::new(),
+                )
+            }
+            PlatformCheckKind::IssuerKeys {
+                namespace,
+                service,
+                port,
+                path,
+            } => {
+                let url = format!("https://{service}.{namespace}.svc:{port}{path}");
+                (
+                    match self
+                        .probe
+                        .issuer_keys(namespace, service, *port, path)
+                        .await
+                    {
+                        Ok(Ok(0)) => record(name, Failed, format!("{url} answered with no key")),
+                        Ok(Ok(n)) => record(
+                            name,
+                            Passed,
+                            format!(
+                                "{url} answered with {n} key(s), verified by Agent Substrate's trust bundle"
+                            ),
+                        ),
+                        Ok(Err(why)) => {
+                            record(name, Failed, format!("{url} did not answer: {why}"))
+                        }
+                        Err(e) => record(name, Unknown, e),
+                    },
+                    Vec::new(),
+                )
+            }
+            PlatformCheckKind::BundleMerged {
+                namespace,
+                selector,
+                init_container,
+                signer,
+            } => {
+                let changed = self.probe.bundle_changed(signer).await;
+                let merged = self
+                    .probe
+                    .init_finished(namespace, selector, init_container)
+                    .await;
+                (
+                    match (changed, merged) {
+                        (Err(e), _) | (_, Err(e)) => record(name, Unknown, e),
+                        (Ok(None), _) => record(
+                            name,
+                            Failed,
+                            format!("{signer} publishes no live trust bundle"),
+                        ),
+                        (Ok(Some(changed)), Ok(pods)) => merged_record(
+                            name,
+                            &format!("the pods of {selector} in {namespace}"),
+                            init_container,
+                            signer,
+                            changed,
+                            &pods,
+                            jiff::Timestamp::now(),
+                        ),
+                    },
+                    Vec::new(),
+                )
+            }
             PlatformCheckKind::CanaryTask => (
                 match self.probe.canary().await {
                     Ok(Ok(evidence)) => record(name, Passed, evidence),
@@ -706,6 +976,11 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             };
             let mut foreign = Vec::new();
             for check in &checks {
+                // What this platform has nothing to ask of: no agent, no
+                // viewer role, no team's atespace.
+                if !check.asked() {
+                    continue;
+                }
                 match check.check {
                     PlatformCheckKind::JobComplete { .. }
                     | PlatformCheckKind::PoolsRolled { .. } => continue,
@@ -844,6 +1119,249 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             record(name, CheckResult::Failed, evidence)
         }
     }
+}
+
+/// The values of a comma-separated list, as a set.
+fn list_of(text: &str) -> BTreeSet<String> {
+    text.split(',')
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// The values a list of arguments gives a flag: every `<flag>=a,b`, joined.
+fn flag_values(args: &[String], flag: &str) -> BTreeSet<String> {
+    let prefix = format!("{flag}=");
+    args.iter()
+        .filter_map(|a| a.strip_prefix(&prefix))
+        .flat_map(list_of)
+        .collect()
+}
+
+/// What a Deployment's template and pods prove of the values its container
+/// gives a flag. A template that differs from the rendered list fails: the
+/// cluster was not asked for it. Pods that do not hold it yet, or a roll
+/// under way, are not yet a pass, until Kubernetes says the roll failed.
+fn arguments_record(
+    name: String,
+    what: &str,
+    flag: &str,
+    wanted: &BTreeSet<String>,
+    found: &ArgsRolled,
+) -> CheckRecord {
+    use CheckResult::{Failed, Passed, Unknown};
+    let Some(template) = &found.template else {
+        return record(
+            name,
+            Failed,
+            format!("{what}: its template has no such container"),
+        );
+    };
+    let behind: Vec<String> = found
+        .pods
+        .iter()
+        .filter_map(|(pod, args)| match args {
+            None => Some(format!("pod {pod} runs no such container")),
+            Some(args) => {
+                let held = flag_values(args, flag);
+                (held != *wanted).then(|| {
+                    format!(
+                        "pod {pod}'s {flag} {}",
+                        difference(&(wanted - &held), &(&held - wanted))
+                    )
+                })
+            }
+        })
+        .collect();
+    let held = flag_values(template, flag);
+    if held != *wanted {
+        let mut said = vec![format!(
+            "the template's {flag} {}",
+            difference(&(wanted - &held), &(&held - wanted))
+        )];
+        said.extend(behind);
+        return record(name, Failed, format!("{what}: {}", said.join("; ")));
+    }
+    let mut why = Vec::new();
+    if let Some(rolling) = &found.rolling {
+        why.push(format!("its roll is not done: {rolling}"));
+    }
+    why.extend(behind);
+    if let Some(stalled) = &found.stalled {
+        why.insert(0, format!("Kubernetes says its roll failed: {stalled}"));
+        return record(name, Failed, format!("{what}: {}", why.join("; ")));
+    }
+    if !why.is_empty() {
+        return record(
+            name,
+            Unknown,
+            format!(
+                "{what}: the template lists the {} rendered values, and not yet every pod: {}",
+                wanted.len(),
+                why.join("; ")
+            ),
+        );
+    }
+    if found.pods.is_empty() {
+        return record(name, Failed, format!("{what}: no pod of it runs"));
+    }
+    let pods: Vec<&str> = found.pods.iter().map(|(pod, _)| pod.as_str()).collect();
+    record(
+        name,
+        Passed,
+        format!(
+            "{what}: {flag} lists the {} rendered values, no more, in the template and in each of its pods ({}), and its roll is done",
+            wanted.len(),
+            pods.join(", ")
+        ),
+    )
+}
+
+/// What the pods' init containers prove of a signer's trust bundle that
+/// changed at `changed`, at `now`.
+fn merged_record(
+    name: String,
+    what: &str,
+    init_container: &str,
+    signer: &str,
+    changed: jiff::Timestamp,
+    pods: &[InitState],
+    now: jiff::Timestamp,
+) -> CheckRecord {
+    use CheckResult::{Failed, Passed, Unknown};
+    if pods.is_empty() {
+        return record(name, Failed, format!("{what}: there is none"));
+    }
+    let stale: Vec<String> = pods
+        .iter()
+        .filter_map(|p| {
+            p.ended
+                .filter(|at| *at < changed)
+                .map(|at| format!("{} merged it at {at}", p.pod))
+        })
+        .collect();
+    let limit = i64::try_from(INIT_WITHIN.as_secs()).unwrap_or(i64::MAX);
+    let (stuck, starting): (Vec<&InitState>, Vec<&InitState>) =
+        pods.iter().filter(|p| p.ended.is_none()).partition(|p| {
+            p.started
+                .is_some_and(|at| at.as_second().saturating_add(limit) <= now.as_second())
+        });
+    let names = |pods: &[&InitState]| {
+        pods.iter()
+            .map(|p| p.pod.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut failed = Vec::new();
+    if !stale.is_empty() {
+        failed.push(format!(
+            "{signer}'s live trust bundle changed at {changed}, and {}: restart {}, so that its init container {init_container} merges the current bundle, or its calls to a server with a certificate of that signer fail. Tenir detects this and restarts nothing",
+            stale.join(", "),
+            if stale.len() == 1 {
+                "that pod"
+            } else {
+                "those pods"
+            },
+        ));
+    }
+    if !stuck.is_empty() {
+        failed.push(format!(
+            "{}: {init_container} has not ended within {}m of the pod's start",
+            names(&stuck),
+            INIT_WITHIN.as_secs() / 60
+        ));
+    }
+    if !failed.is_empty() {
+        return record(name, Failed, failed.join("; "));
+    }
+    if !starting.is_empty() {
+        return record(
+            name,
+            Unknown,
+            format!(
+                "{}: {init_container} has not ended yet, and has {}m from the pod's start",
+                names(&starting),
+                INIT_WITHIN.as_secs() / 60
+            ),
+        );
+    }
+    record(
+        name,
+        Passed,
+        format!("{what} merged {signer}'s live trust bundle after it last changed, at {changed}"),
+    )
+}
+
+/// Roles and the set of their members. A role with no member is no role,
+/// and a role named twice holds both lists, since neither order nor
+/// repetition means anything to a policy.
+type Policy = BTreeMap<String, BTreeSet<String>>;
+
+fn policy_of(bindings: &[(String, Vec<String>)]) -> Policy {
+    let mut policy = Policy::new();
+    for (role, members) in bindings {
+        let members: BTreeSet<String> = members
+            .iter()
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty())
+            .collect();
+        if !members.is_empty() {
+            policy.entry(role.clone()).or_default().extend(members);
+        }
+    }
+    policy
+}
+
+/// The policy a pack renders: its bindings, with `{atespace}` in the
+/// members filled in for the atespace's own.
+fn wanted_policy(bindings: &[tenir_packs::model::PolicyBinding], atespace: Option<&str>) -> Policy {
+    let bindings: Vec<(String, Vec<String>)> = bindings
+        .iter()
+        .map(|b| {
+            let members = match atespace {
+                Some(name) => b.members.replace("{atespace}", name),
+                None => b.members.clone(),
+            };
+            (b.role.clone(), list_of(&members).into_iter().collect())
+        })
+        .collect();
+    policy_of(&bindings)
+}
+
+/// What differs between a rendered policy and the one Agent Substrate
+/// holds, in words, or nothing when they are equal.
+fn policy_difference(wanted: &Policy, held: &Policy) -> Option<String> {
+    let mut parts = Vec::new();
+    for role in wanted.keys().chain(held.keys()).collect::<BTreeSet<_>>() {
+        let empty = BTreeSet::new();
+        let (w, h) = (
+            wanted.get(role).unwrap_or(&empty),
+            held.get(role).unwrap_or(&empty),
+        );
+        let (missing, extra) = (w - h, h - w);
+        if !missing.is_empty() || !extra.is_empty() {
+            parts.push(format!("role {role}: {}", difference(&missing, &extra)));
+        }
+    }
+    (!parts.is_empty()).then(|| format!("differs: {}", parts.join("; ")))
+}
+
+/// What a set lacks and what it has too much of, in words.
+fn difference(missing: &BTreeSet<String>, extra: &BTreeSet<String>) -> String {
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!(
+            "lacks {}",
+            missing.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !extra.is_empty() {
+        parts.push(format!(
+            "has {} more than rendered",
+            extra.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    parts.join("; ")
 }
 
 /// The value of one of Envoy's readouts in an answer of its statistics in
@@ -1018,6 +1536,8 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
         let mut out = Vec::new();
         for id in &step.checks {
             match checks.iter().find(|c| &c.id == id) {
+                // Asks nothing here, and leaves no record of it.
+                Some(check) if !check.asked() => {}
                 Some(check) => out.push(self.run(check).await),
                 None => out.push(record(
                     id.to_string(),
@@ -1097,7 +1617,10 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
                             .find(|s| s.id.as_str() == "install");
                         let mut evidence = Vec::new();
                         for id in install.map(|s| s.checks.as_slice()).unwrap_or_default() {
+                            // What this platform does not ask (a check that waits
+                            // for an agent) is no evidence of the adoption.
                             if let Some(check) = filled.iter().find(|c| &c.id == id)
+                                && check.asked()
                                 && !matches!(check.check, PlatformCheckKind::JobComplete { .. })
                             {
                                 evidence.push(self.look(check).await);

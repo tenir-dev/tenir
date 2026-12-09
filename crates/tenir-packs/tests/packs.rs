@@ -1155,6 +1155,283 @@ fn a_worker_pool_for_each_sizing_case() {
     insta::assert_snapshot!(rendered("worker-pool/several").to_text());
 }
 
+/// What a pool with a drain hook renders (design section 10, the worker pool;
+/// review finding P2): the hook's objects, each as the Kubernetes kind it
+/// claims, with the Job's pod template as Kubernetes wants it.
+#[test]
+fn a_pool_with_a_drain_hook_renders_objects_kubernetes_accepts() {
+    use k8s_openapi::api::batch::v1::Job;
+    use k8s_openapi::api::core::v1::{ConfigMap, ServiceAccount};
+    use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
+
+    /// Where `back` lacks or changes a field of `found`, if anywhere.
+    fn lost(back: &Value, found: &Value, at: &str) -> Option<String> {
+        match (back, found) {
+            (Value::Object(back), Value::Object(found)) => found.iter().find_map(|(k, v)| {
+                let at = format!("{at}.{k}");
+                match back.get(k) {
+                    Some(b) => lost(b, v, &at),
+                    None => Some(at),
+                }
+            }),
+            (Value::Array(back), Value::Array(found)) if back.len() == found.len() => back
+                .iter()
+                .zip(found)
+                .enumerate()
+                .find_map(|(i, (b, f))| lost(b, f, &format!("{at}[{i}]"))),
+            (back, found) => (back != found).then(|| at.to_owned()),
+        }
+    }
+
+    /// The object as its Kubernetes type, which must hold every field of
+    /// it: the types drop a field they do not know when they parse, so the
+    /// typed object is written back and every rendered field must be there,
+    /// with its value. A field Kubernetes does not know, or one in the
+    /// wrong place, fails here. (The type may add a required field a patch
+    /// leaves out, such as a Deployment's empty `selector`.)
+    fn typed<K: serde::de::DeserializeOwned + serde::Serialize>(found: &Value, what: &str) -> K {
+        let typed: K = serde_json::from_value(found.clone())
+            .unwrap_or_else(|e| panic!("{what} is not one: {e}"));
+        let back = serde_json::to_value(&typed).unwrap();
+        if let Some(at) = lost(&back, found, "") {
+            panic!("{what}: its type does not know {at}, which Kubernetes would drop or refuse");
+        }
+        typed
+    }
+
+    fn kind<K: serde::de::DeserializeOwned + serde::Serialize>(
+        objects: &[Value],
+        name: &str,
+        kind: &str,
+    ) -> K {
+        let found = objects
+            .iter()
+            .find(|o| o["kind"] == kind && o["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("no {kind} {name}"));
+        typed(found, &format!("{kind} {name}"))
+    }
+
+    let tree = rendered("worker-pool/with-a-hook");
+    insta::assert_snapshot!(tree.to_text());
+    let objects = objects(&tree, "platform/lab/system/tenir-workers/workerpool.yaml");
+    let kinds: Vec<&str> = objects
+        .iter()
+        .map(|o| o["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "WorkerPool",
+            "ServiceAccount",
+            "Role",
+            "RoleBinding",
+            "ConfigMap",
+            "Job"
+        ]
+    );
+
+    let _: ServiceAccount = kind(&objects, "tenir-workers-hook", "ServiceAccount");
+    let _: RoleBinding = kind(&objects, "tenir-workers-hook", "RoleBinding");
+    let role: Role = kind(&objects, "tenir-workers-hook", "Role");
+    let rules = role.rules.unwrap_or_default();
+    let patching: Vec<_> = rules
+        .iter()
+        .filter(|r| r.verbs.iter().any(|v| v == "patch"))
+        .collect();
+    assert_eq!(patching.len(), 1, "one rule may patch");
+    assert_eq!(
+        patching[0].resource_names.as_deref(),
+        Some(&["tenir-workers".to_owned()][..]),
+        "and only the pool's own Deployment"
+    );
+    assert_eq!(patching[0].verbs, ["patch"], "with that one verb");
+
+    // The Job's annotations are on the pod template's metadata, which
+    // Kubernetes reads; under `spec.template` itself they are refused.
+    let raw = objects.iter().find(|o| o["kind"] == "Job").unwrap();
+    assert!(
+        raw["spec"]["template"].get("annotations").is_none(),
+        "{raw}"
+    );
+    assert!(
+        raw["spec"]["template"]["metadata"]["annotations"]["tenir.dev/hook-sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64),
+        "{raw}"
+    );
+    // The round trip catches a field in the wrong place: the annotations
+    // under `spec.template` itself, as P2 found them, are lost.
+    let mut misplaced = raw.clone();
+    misplaced["spec"]["template"]["annotations"] = serde_json::json!({ "a": "b" });
+    let back =
+        serde_json::to_value(serde_json::from_value::<Job>(misplaced.clone()).unwrap()).unwrap();
+    assert_eq!(
+        lost(&back, &misplaced, ""),
+        Some(".spec.template.annotations".to_owned())
+    );
+    let job: Job = kind(&objects, "tenir-workers-hook", "Job");
+    let template = job.spec.unwrap().template;
+    assert!(
+        template
+            .metadata
+            .unwrap()
+            .annotations
+            .unwrap()
+            .contains_key("tenir.dev/hook-sha256")
+    );
+
+    // The patch the Job applies is a Deployment's, and sleeps as asked.
+    let config: ConfigMap = kind(&objects, "tenir-workers-hook", "ConfigMap");
+    let patch: Value = serde_saphyr::from_str(&config.data.unwrap()["deployment.yaml"]).unwrap();
+    let deployment: k8s_openapi::api::apps::v1::Deployment =
+        typed(&patch, "the hook's patch of the Deployment");
+    let container = &deployment.spec.unwrap().template.spec.unwrap().containers[0];
+    assert_eq!(container.name, "worker");
+    assert_eq!(
+        container
+            .lifecycle
+            .as_ref()
+            .and_then(|l| l.pre_stop.as_ref())
+            .and_then(|p| p.sleep.as_ref())
+            .map(|s| s.seconds),
+        Some(30)
+    );
+}
+
+/// Agent Substrate's checks of the router's list, the policies and the
+/// issuer are asked of a platform with agents, with what its record
+/// renders, and of no platform with tasks alone.
+#[test]
+fn agent_substrate_s_new_checks_follow_the_record_and_wait_for_an_agent() {
+    use tenir_packs::model::PlatformCheckKind;
+    let checks = |case: &str| {
+        let (record, errors) = Snapshot::from_dir(&fixtures().join(case)).expect("readable");
+        assert!(errors.is_empty(), "{case}: {errors:#?}");
+        let packs = Index::builtin().unwrap();
+        let lab = Name::new("lab").unwrap();
+        let component = record.platforms[&lab].component("agent-substrate").unwrap();
+        tenir_packs::render::checks(&lab, component, packs.get("agent-substrate").unwrap())
+            .unwrap_or_else(|e| panic!("{case}: {e:#?}"))
+    };
+    let named = |checks: &[tenir_packs::model::PlatformCheck], id: &str| {
+        checks
+            .iter()
+            .find(|c| c.id.as_str() == id)
+            .cloned()
+            .unwrap()
+    };
+    let ids = [
+        "router-identities",
+        "access-policies",
+        "issuer-keys",
+        "egress-trust",
+    ];
+
+    let tasks = checks("agent-substrate/s3");
+    for id in ids {
+        assert!(!named(&tasks, id).asked(), "{id} is asked of tasks alone");
+    }
+
+    let agents = checks("agent-substrate/agents");
+    for id in ids {
+        assert!(named(&agents, id).asked(), "{id}");
+    }
+    let PlatformCheckKind::ArgumentList {
+        flag,
+        values,
+        deployment,
+        container,
+        ..
+    } = named(&agents, "router-identities").check
+    else {
+        panic!("an argument list");
+    };
+    assert_eq!(
+        (flag.as_str(), deployment.as_str(), container.as_str()),
+        (
+            "--ingress-allowed-spiffe-ids",
+            "atenet-router",
+            "atenet-router"
+        )
+    );
+    let settings = rendered("agent-substrate/agents");
+    let (installer, _) = self::settings(&settings);
+    assert_eq!(
+        values.split(',').collect::<Vec<_>>(),
+        installer.list("ingressAllowedSPIFFEIDs"),
+        "the check holds the router to the list the installer is given"
+    );
+    let PlatformCheckKind::AccessPolicies {
+        global,
+        atespaces,
+        atespace,
+        granted_by,
+    } = named(&agents, "access-policies").check
+    else {
+        panic!("access policies");
+    };
+    // The Job it waits on before a refusal fails it is the access Job, the
+    // one the step's `access-policy` check proves.
+    let PlatformCheckKind::JobComplete { namespace, name } = named(&agents, "access-policy").check
+    else {
+        panic!("the access Job");
+    };
+    assert_eq!(
+        (granted_by.namespace.as_str(), granted_by.name.as_str()),
+        (namespace.as_str(), name.as_str())
+    );
+    let rendered_policies = access(&settings);
+    let data = rendered_policies[0]["data"].as_object().unwrap();
+    let from_yaml = |file: &str| -> Vec<(String, Vec<String>)> {
+        let policy: Value = serde_saphyr::from_str(data[file].as_str().unwrap()).unwrap();
+        policy["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["role"].as_str().unwrap().to_owned(),
+                    b["members"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|m| m.as_str().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+    let from_check = |bindings: &[tenir_packs::model::PolicyBinding], team: &str| {
+        bindings
+            .iter()
+            .filter(|b| !b.members.is_empty())
+            .map(|b| {
+                (
+                    b.role.clone(),
+                    b.members
+                        .replace("{atespace}", team)
+                        .split(',')
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        from_check(&global, ""),
+        from_yaml("global.yaml"),
+        "the global policy"
+    );
+    for team in atespaces.split(',') {
+        assert_eq!(
+            from_check(&atespace, team),
+            from_yaml(&format!("team-{team}.yaml")),
+            "{team}'s policy, as access-policy.yaml renders it"
+        );
+    }
+    assert_eq!(atespaces, "claims,growth");
+}
+
 #[test]
 fn ax_from_the_charter_s_registry() {
     let tree = rendered("ax/built");

@@ -240,6 +240,7 @@ async fn rebuild_and_check(
         kube: KubeProbe {
             reader: reader.clone(),
             canary: Canary::new(String::new()),
+            substrate: None,
         },
         cluster: &rebuilt,
     };

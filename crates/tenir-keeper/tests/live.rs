@@ -43,6 +43,7 @@ async fn substrate_s_checks_pass_and_the_canary_starts() {
     let mut checks = PlatformChecks::new(KubeProbe {
         reader,
         canary: Canary::new(ax.clone().unwrap_or_default()),
+        substrate: None,
     });
     checks.attempts = 1;
     let packs = Index::builtin().unwrap();
@@ -95,6 +96,7 @@ async fn substrate_s_checks_pass_and_the_canary_starts() {
     if ax.is_some() {
         let canary = PlatformCheck {
             id: Name::new("canary-task").unwrap(),
+            when: None,
             check: PlatformCheckKind::CanaryTask,
         };
         let found = checks.run(&canary).await;
