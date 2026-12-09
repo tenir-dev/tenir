@@ -31,6 +31,14 @@ pub enum Error {
     /// The actor is not one of this agent's sessions.
     #[error("actor {actor} is not a session of {agent}")]
     NotASession { agent: String, actor: String },
+    /// The actor is not a candidate session of this agent.
+    #[error("actor {actor} is not a candidate session of {agent}")]
+    NotACandidate { agent: String, actor: String },
+    /// A session in a state that no revert takes.
+    #[error(
+        "session {actor} is {state}, and a revert takes a crashed, running or suspended session"
+    )]
+    CannotRevert { actor: String, state: String },
     /// A session moves only while it is suspended.
     #[error("session {actor} is {state}: it moves to another version only while it is suspended")]
     NotSuspended { actor: String, state: String },

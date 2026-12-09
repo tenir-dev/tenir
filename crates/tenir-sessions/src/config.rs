@@ -26,11 +26,9 @@ use tenir_record::parse::FieldError;
 
 use crate::Error;
 
-/// The label that marks a ConfigMap as an agent's, with the agent's name.
-pub const AGENT_LABEL: &str = "tenir.dev/agent";
-
-/// The key of the ConfigMap's document.
-pub const DATA_KEY: &str = "agent.yaml";
+/// The label that marks a ConfigMap as an agent's, and the key of its
+/// document: the record's own, which the renderer writes (design 19.1).
+pub use tenir_record::agent::file::{AGENT_LABEL, DATA_KEY};
 
 /// An agent's file, and the ConfigMap it was read from.
 #[derive(Debug, Clone, PartialEq)]

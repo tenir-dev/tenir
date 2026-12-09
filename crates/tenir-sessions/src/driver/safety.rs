@@ -1,0 +1,781 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The driver opens, finds and changes sessions safely: the rules of who may
+//! ask (S9, N8), candidate sessions (S15), the cap as one step (S4), no actor
+//! left behind (S1), the reach of every session (S6, S16), a refused move
+//! (S8), and what the stand-in shows of Substrate's states (S25). Against the
+//! stand-in, which follows the cluster checks; no test may leave a refusal it
+//! counts behind.
+
+use std::time::Duration;
+
+use tenir_record::agent::Per;
+use tenir_substrate::control::ActorExt;
+use tonic::Code;
+
+use super::tests::{Rig, caller, notes, notes_file, open_calls, rig, rig_on, template_of, v};
+use super::*;
+use crate::ask::{Answer, BadRequest, OpenError, Refusal};
+use crate::caller::{Issuer, VerifiedCaller};
+use crate::testing::{Asking, TEAM, agent_file, bare, read, scenario, session, tenant};
+
+fn nightly() -> Caller {
+    caller("support/nightly-triage")
+}
+
+async fn open(r: &Rig, agent: &DriverFile, asking: &Asking) -> Result<Opened, OpenError> {
+    r.driver.open_session(agent, &asking.ask()).await
+}
+
+/// A running session of `agent`: opened, then resumed as the router would.
+async fn running(r: &Rig, agent: &DriverFile, name: &str) -> String {
+    let actor = open(r, agent, &session(&nightly(), name))
+        .await
+        .unwrap()
+        .actor
+        .name()
+        .to_owned();
+    r.control.resume_actor(TEAM, &actor).await.unwrap();
+    actor
+}
+
+fn state(r: &Rig, actor: &str) -> ate::ActorState {
+    r.fake.actor(TEAM, actor).unwrap().state()
+}
+
+// ---- S9, N8: who is asking ----
+
+#[tokio::test]
+async fn a_caller_the_agent_does_not_list_is_refused_without_a_call() {
+    let r = rig().await;
+    r.fake.forget_calls();
+    let stranger = caller("support/stranger");
+    let error = open(&r, &notes(), &session(&stranger, "a"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, OpenError::Refused(Refusal::NotACaller { caller, .. }) if caller == "support/stranger"),
+        "{error:?}"
+    );
+    assert_eq!(error.answer(), Answer::Refuse);
+    assert_eq!(error.answer().status(), 403);
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+}
+
+#[tokio::test]
+async fn a_per_session_agent_needs_a_session_and_takes_no_tenant() {
+    let r = rig().await;
+    let agent = notes();
+    let error = open(&r, &agent, &bare(&nightly())).await.unwrap_err();
+    assert!(
+        matches!(error, OpenError::BadRequest(BadRequest::NoSession { .. })),
+        "{error:?}"
+    );
+    assert_eq!(error.answer().status(), 400);
+    let error = open(&r, &agent, &tenant(&nightly(), "acme"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            OpenError::BadRequest(BadRequest::NotTaken {
+                header: "Tenir-Tenant",
+                per: Per::Session,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    let error = open(&r, &agent, &session(&nightly(), "a b"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, OpenError::BadRequest(BadRequest::BadName(_))),
+        "{error:?}"
+    );
+    assert!(r.fake.actors(TEAM).is_empty());
+}
+
+/// `notes`, per tenant, with `pod:support/helpdesk` alone trusted to name
+/// tenants.
+fn per_tenant() -> DriverFile {
+    let mut f = notes_file();
+    f.settings.per = Per::Tenant;
+    f.settings.tenants_from = vec![caller("pod:support/helpdesk")];
+    read(&f)
+}
+
+#[tokio::test]
+async fn only_a_caller_in_tenants_from_names_a_tenant_and_any_caller_is_its_own() {
+    let r = rig().await;
+    let agent = per_tenant();
+    // The nightly task is a caller, and not trusted with tenants.
+    let error = open(&r, &agent, &tenant(&nightly(), "acme"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, OpenError::Refused(Refusal::NotATenantSource { caller, .. }) if caller == "support/nightly-triage"),
+        "{error:?}"
+    );
+    assert_eq!(error.answer(), Answer::Refuse);
+    // It is its own tenant without tenantsFrom.
+    let own = open(&r, &agent, &bare(&nightly())).await.unwrap();
+    assert!(own.created);
+    // The trusted caller names the tenant.
+    let helpdesk = caller("pod:support/helpdesk");
+    let named = open(&r, &agent, &tenant(&helpdesk, "acme")).await.unwrap();
+    assert!(named.created);
+    assert_ne!(named.actor.name(), own.actor.name());
+    // A tenant agent takes no session name.
+    let error = open(&r, &agent, &session(&helpdesk, "a"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            OpenError::BadRequest(BadRequest::NotTaken {
+                header: "Tenir-Session",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_scenario_account_calls_the_candidate_route_alone_and_nobody_else_does() {
+    let r = rig().await;
+    let mut f = notes_file();
+    // Even listed among the callers, the scenario account does not serve.
+    f.settings.callers.push(scenario());
+    let agent = read(&f);
+    let error = open(&r, &agent, &session(&scenario(), "s1"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            OpenError::Refused(Refusal::ScenarioAccountServes { .. })
+        ),
+        "{error:?}"
+    );
+    let error = open(&r, &agent, &session(&nightly(), "s1").on("v2"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, OpenError::Refused(Refusal::CandidateRoute { caller, .. }) if caller == "support/nightly-triage"),
+        "{error:?}"
+    );
+    assert!(r.fake.actors(TEAM).is_empty());
+    let opened = open(&r, &agent, &session(&scenario(), "s1").on("v2"))
+        .await
+        .unwrap();
+    assert_eq!(opened.kind, Kind::Candidate);
+}
+
+#[tokio::test]
+async fn a_caller_comes_from_its_issuer_s_claims_whole() {
+    let r = rig().await;
+    let agent = notes();
+    // The nightly task's scenario run calls, as its actor.
+    let run = VerifiedCaller::from_claims(
+        Issuer::Substrate,
+        "actor/support/nightly-triage--s1f2e3d-20261120t070003-7f3a",
+    )
+    .unwrap();
+    let asking = Asking {
+        caller: run,
+        route: Route::Serving,
+        session: Some("a".into()),
+        tenant: None,
+    };
+    assert!(open(&r, &agent, &asking).await.unwrap().created);
+    // The same session of the same caller, whichever run asks.
+    let again = VerifiedCaller::from_claims(
+        Issuer::Substrate,
+        "actor/support/nightly-triage--20261121t070003-0001",
+    )
+    .unwrap();
+    let asking = Asking {
+        caller: again,
+        ..asking
+    };
+    assert!(!open(&r, &agent, &asking).await.unwrap().created);
+}
+
+// ---- S15: candidate sessions ----
+
+#[tokio::test]
+async fn a_candidate_session_opens_on_the_version_its_route_names() {
+    let r = rig().await;
+    let agent = notes();
+    let on_v2 = open(&r, &agent, &session(&scenario(), "s1").on("v2"))
+        .await
+        .unwrap();
+    assert_eq!(on_v2.actor.template(), template_of(&agent, "v2"));
+    assert!(r.fake.egress(TEAM, on_v2.actor.name()).is_some());
+    // The same session name on another version is another actor.
+    let on_v1 = open(&r, &agent, &session(&scenario(), "s1").on("v1"))
+        .await
+        .unwrap();
+    assert!(on_v1.created);
+    assert_eq!(on_v1.actor.template(), template_of(&agent, "v1"));
+    assert_ne!(on_v1.actor.name(), on_v2.actor.name());
+    // And the serving session of the same name is neither.
+    let serving = open(&r, &agent, &session(&nightly(), "s1")).await.unwrap();
+    assert_eq!(serving.kind, Kind::Serving);
+    assert_ne!(serving.actor.name(), on_v1.actor.name());
+    // A version the file does not hold: 404.
+    r.fake.forget_calls();
+    let error = open(&r, &agent, &session(&scenario(), "s1").on("v9"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, OpenError::NoSuchVersion { version, .. } if version == "v9"),
+        "{error:?}"
+    );
+    assert_eq!(error.answer().status(), 404);
+    assert!(r.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_candidate_version_that_cannot_be_used_opens_nothing() {
+    let r = rig().await;
+    let mut f = notes_file();
+    f.templates[1].template.resources.limits.memory_bytes = 0;
+    crate::testing::renamed(&f.agent, &mut f.templates[1]);
+    let agent = read(&f);
+    r.fake.forget_calls();
+    let error = open(&r, &agent, &session(&scenario(), "s1").on("v2"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, OpenError::VersionUnusable { version, why: Unusable::InFile(_), .. } if version == "v2"),
+        "{error:?}"
+    );
+    assert_eq!(error.answer(), Answer::VersionUnusable);
+    assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
+}
+
+#[tokio::test]
+async fn candidate_sessions_do_not_count_towards_the_cap() {
+    let r = rig().await;
+    let agent = file_with_max(1);
+    open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    for name in ["s1", "s2", "s3"] {
+        open(&r, &agent, &session(&scenario(), name).on("v2"))
+            .await
+            .unwrap();
+    }
+    let error = open(&r, &agent, &session(&nightly(), "b"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, OpenError::Full { max: 1, .. }), "{error:?}");
+    assert_eq!(error.answer().status(), 429);
+    assert_eq!(r.fake.actors(TEAM).len(), 4);
+}
+
+fn file_with_max(max: u32) -> DriverFile {
+    read(&agent_file(
+        "notes",
+        &[("v1", &["/data"]), ("v2", &["/data"])],
+        "v1",
+        max,
+    ))
+}
+
+#[tokio::test]
+async fn candidate_sessions_are_listed_with_their_versions_and_deleted_alone() {
+    let r = rig().await;
+    let agent = notes();
+    let serving = open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    let candidate = open(&r, &agent, &session(&scenario(), "s1").on("v2"))
+        .await
+        .unwrap();
+    let listed = r.driver.candidate_sessions(&agent).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].actor.name(), candidate.actor.name());
+    assert_eq!(listed[0].version, Some(v("v2")));
+    assert_eq!(listed[0].created, Some(r.fake.now()));
+    assert_eq!(listed[0].changed, Some(r.fake.now()));
+    // A serving session is not a candidate's to delete.
+    let error = r
+        .driver
+        .delete_candidate(&agent, serving.actor.name())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotACandidate { .. }), "{error:?}");
+    assert_eq!(
+        r.driver
+            .delete_candidate(&agent, candidate.actor.name())
+            .await
+            .unwrap(),
+        Deleted::Now
+    );
+    assert!(r.fake.egress(TEAM, candidate.actor.name()).is_none());
+    // A repeat after a lost answer finds it gone.
+    assert_eq!(
+        r.driver
+            .delete_candidate(&agent, candidate.actor.name())
+            .await
+            .unwrap(),
+        Deleted::AlreadyGone
+    );
+    assert!(
+        r.driver
+            .candidate_sessions(&agent)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(r.fake.actors(TEAM).len(), 1);
+}
+
+// ---- S4: the cap is one step ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_opens_do_not_go_over_the_cap() {
+    let r = rig().await;
+    let agent = file_with_max(3);
+    // Each open would pass the count before any other created, without the
+    // lock: the count is slow, and so is the create.
+    r.fake.delay("ListActors", Duration::from_millis(20));
+    r.fake.delay("CreateActor", Duration::from_millis(20));
+    let asked: Vec<Asking> = (0..8)
+        .map(|i| session(&nightly(), &format!("s{i}")))
+        .collect();
+    let a: Vec<_> = asked.iter().map(Asking::ask).collect();
+    let d = &r.driver;
+    let all = tokio::join!(
+        d.open_session(&agent, &a[0]),
+        d.open_session(&agent, &a[1]),
+        d.open_session(&agent, &a[2]),
+        d.open_session(&agent, &a[3]),
+        d.open_session(&agent, &a[4]),
+        d.open_session(&agent, &a[5]),
+        d.open_session(&agent, &a[6]),
+        d.open_session(&agent, &a[7]),
+    );
+    let all = [all.0, all.1, all.2, all.3, all.4, all.5, all.6, all.7];
+    let opened = all.iter().filter(|o| o.is_ok()).count();
+    let full = all
+        .iter()
+        .filter(|o| matches!(o, Err(OpenError::Full { max: 3, .. })))
+        .count();
+    assert_eq!((opened, full), (3, 5), "{all:?}");
+    assert_eq!(r.fake.actors(TEAM).len(), 3);
+}
+
+// ---- S1: no actor left behind ----
+
+#[tokio::test]
+async fn a_policy_substrate_refuses_leaves_no_actor() {
+    let r = rig().await;
+    let agent = notes();
+    r.fake.fail(
+        "CreateActorEgressPolicy",
+        Code::InvalidArgument,
+        "two rules tie",
+        1,
+    );
+    let error = open(&r, &agent, &session(&nightly(), "a"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            OpenError::Fault(Error::Substrate(ControlError::Invalid(_)))
+        ),
+        "{error:?}"
+    );
+    assert!(r.fake.actors(TEAM).is_empty(), "the actor was undone");
+    assert_eq!(r.fake.count("DeleteActor"), 1);
+    // It counts towards nothing: the next open is a new session.
+    assert!(
+        open(&r, &agent, &session(&nightly(), "a"))
+            .await
+            .unwrap()
+            .created
+    );
+}
+
+#[tokio::test]
+async fn a_policy_that_cannot_be_made_now_leaves_no_actor_and_says_try_later() {
+    let r = rig().await;
+    // The client's three attempts, each UNAVAILABLE.
+    r.fake
+        .fail("CreateActorEgressPolicy", Code::Unavailable, "no", 3);
+    let error = open(&r, &notes(), &session(&nightly(), "a"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.answer(), Answer::TryLater, "{error:?}");
+    assert!(r.fake.actors(TEAM).is_empty());
+}
+
+/// A session half made: its actor, without a policy, as a driver that died
+/// between the two calls leaves it (here, the undo's delete fails too).
+async fn half_made(r: &Rig, agent: &DriverFile) -> String {
+    r.fake
+        .fail("CreateActorEgressPolicy", Code::Unavailable, "no", 3);
+    r.fake.fail("DeleteActor", Code::Unavailable, "no", 3);
+    open(r, agent, &session(&nightly(), "a")).await.unwrap_err();
+    let actors = r.fake.actors(TEAM);
+    assert_eq!(actors.len(), 1);
+    let name = actors[0].name().to_owned();
+    assert!(r.fake.egress(TEAM, &name).is_none());
+    name
+}
+
+#[tokio::test]
+async fn a_later_open_of_a_half_made_session_makes_it_whole() {
+    let r = rig().await;
+    let agent = notes();
+    let name = half_made(&r, &agent).await;
+    let opened = open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    assert_eq!(opened.actor.name(), name);
+    assert_eq!(
+        (opened.created, opened.egress),
+        (false, EgressOutcome::Created)
+    );
+    assert_eq!(
+        r.fake.egress(TEAM, &name).unwrap().rules,
+        convert::egress_rules(&agent.egress)
+    );
+}
+
+#[tokio::test]
+async fn the_next_pass_repairs_a_half_made_session_or_removes_it() {
+    let r = rig().await;
+    let agent = notes();
+    let name = half_made(&r, &agent).await;
+    let actors = r.driver.actors().await.unwrap();
+    let done = r.driver.bring_reach(&agent, &actors).await;
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].actor, name);
+    assert_eq!(
+        *done[0].outcome.as_ref().unwrap(),
+        ReachOutcome::Policy(EgressOutcome::Created)
+    );
+    assert!(r.fake.egress(TEAM, &name).is_some());
+
+    // Half made again, and Substrate now refuses the policy for good: the
+    // session never ran, so the pass removes it.
+    let r = rig().await;
+    let name = half_made(&r, &agent).await;
+    r.fake.fail(
+        "CreateActorEgressPolicy",
+        Code::InvalidArgument,
+        "two rules tie",
+        1,
+    );
+    let actors = r.driver.actors().await.unwrap();
+    let done = r.driver.bring_reach(&agent, &actors).await;
+    assert_eq!(done[0].actor, name);
+    assert_eq!(*done[0].outcome.as_ref().unwrap(), ReachOutcome::Removed);
+    assert!(r.fake.actors(TEAM).is_empty());
+}
+
+// ---- S6, S16: the reach of every session ----
+
+#[test]
+fn egress_rules_are_compared_as_sets() {
+    let agent = notes();
+    let rules = convert::egress_rules(&agent.egress);
+    let mut reversed = rules.clone();
+    reversed.reverse();
+    assert!(same_rules(&rules, &reversed));
+    let mut hosts = rules.clone();
+    hosts[0]
+        .https
+        .as_mut()
+        .unwrap()
+        .hostnames
+        .push("api.example.com".into());
+    let mut other_order = hosts.clone();
+    other_order[0].https.as_mut().unwrap().hostnames.reverse();
+    assert!(same_rules(&hosts, &other_order));
+    assert!(!same_rules(&rules, &hosts));
+    assert!(!same_rules(&rules, &rules[..1]));
+}
+
+/// One pass's reach for `file`, by actor.
+async fn pass(r: &Rig, file: DriverFile) -> Vec<(String, ReachOutcome)> {
+    let actors = r.driver.actors().await.unwrap();
+    let mut done: Vec<(String, ReachOutcome)> = r
+        .driver
+        .bring_reach(&file, &actors)
+        .await
+        .into_iter()
+        .map(|d| (d.actor, d.outcome.unwrap()))
+        .collect();
+    done.sort_by(|a, b| a.0.cmp(&b.0));
+    done
+}
+
+#[tokio::test]
+async fn a_changed_reach_reaches_every_session_in_one_pass_narrowed_or_widened() {
+    let r = rig().await;
+    let agent = notes();
+    let live = running(&r, &agent, "live").await;
+    let asleep = open(&r, &agent, &session(&nightly(), "asleep"))
+        .await
+        .unwrap()
+        .actor
+        .name()
+        .to_owned();
+    assert_eq!(state(&r, &live), ate::ActorState::Running);
+    assert_eq!(state(&r, &asleep), ate::ActorState::Suspended);
+
+    let replaced = ReachOutcome::Policy(EgressOutcome::Replaced);
+    let unchanged = ReachOutcome::Policy(EgressOutcome::Unchanged);
+
+    // Narrowed: the pass-through to api.github.com goes.
+    let mut narrowed = notes_file();
+    narrowed.egress.truncate(1);
+    let narrowed = read(&narrowed);
+    assert!(
+        pass(&r, narrowed.clone())
+            .await
+            .iter()
+            .all(|(_, o)| *o == replaced)
+    );
+    for actor in [&live, &asleep] {
+        assert_eq!(
+            r.fake.egress(TEAM, actor).unwrap().rules,
+            convert::egress_rules(&narrowed.egress),
+            "{actor}"
+        );
+    }
+    // Widened back.
+    let widened = notes();
+    assert_eq!(pass(&r, widened.clone()).await.len(), 2);
+    for actor in [&live, &asleep] {
+        assert_eq!(
+            r.fake.egress(TEAM, actor).unwrap().rules.len(),
+            2,
+            "{actor}"
+        );
+    }
+    // Substrate holds the rules in another order: nothing to rewrite (S6).
+    let mut reversed = convert::egress_rules(&widened.egress);
+    reversed.reverse();
+    r.control
+        .replace_egress_policy(TEAM, &live, &reversed)
+        .await
+        .unwrap();
+    // What a pass costs when nothing changed: one list, one read a session.
+    r.fake.forget_calls();
+    assert!(pass(&r, widened).await.iter().all(|(_, o)| *o == unchanged));
+    assert_eq!(r.fake.count("ListActors"), 1);
+    assert_eq!(r.fake.count("GetActorEgressPolicy"), 2);
+    assert_eq!(r.fake.calls().len(), 3, "{:?}", r.fake.calls());
+}
+
+#[tokio::test]
+async fn a_pass_brings_the_reach_of_the_agent_s_sessions_alone() {
+    let r = rig().await;
+    let notes = notes();
+    let todos = read(&agent_file(
+        "todos",
+        &[("v1", &["/data"]), ("v2", &["/data"])],
+        "v1",
+        10,
+    ));
+    let theirs = open(&r, &todos, &session(&nightly(), "a")).await.unwrap();
+    open(&r, &notes, &session(&nightly(), "a")).await.unwrap();
+    let mut narrowed = notes_file();
+    narrowed.egress.truncate(1);
+    let actors = r.driver.actors().await.unwrap();
+    let done = r.driver.bring_reach(&read(&narrowed), &actors).await;
+    assert_eq!(done.len(), 1);
+    assert_eq!(
+        r.fake
+            .egress(TEAM, theirs.actor.name())
+            .unwrap()
+            .rules
+            .len(),
+        2
+    );
+}
+
+// ---- S8: a refused move leaves nothing behind ----
+
+#[tokio::test]
+async fn a_move_to_a_version_that_keeps_other_files_creates_no_template() {
+    let r = rig().await;
+    let agent = read(&agent_file(
+        "notes",
+        &[("v1", &["/data"]), ("v3", &["/cache"])],
+        "v1",
+        10,
+    ));
+    let opened = open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
+    r.fake.forget_calls();
+    let error = r
+        .driver
+        .move_to(&agent, opened.actor.name(), &v("v3"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::OtherFiles { .. }), "{error:?}");
+    assert_eq!(r.fake.templates(TEAM), [template_of(&agent, "v1")]);
+    assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
+}
+
+// ---- S25: what the stand-in shows of Substrate's states ----
+
+#[tokio::test]
+async fn a_revert_reads_the_session_first_and_never_reverts_what_is_suspended() {
+    let r = rig().await;
+    let agent = notes();
+    // A fresh session: Substrate would refuse a revert of it.
+    let fresh = open(&r, &agent, &session(&nightly(), "fresh"))
+        .await
+        .unwrap();
+    let done = r.driver.revert(&agent, fresh.actor.name()).await.unwrap();
+    assert!(matches!(done, Reverted::Nothing(_)), "{done:?}");
+    assert_eq!(r.fake.count("RevertActor"), 0);
+
+    // A crash, reverted; then again, as after a lost answer.
+    let live = running(&r, &agent, "live").await;
+    r.fake.kill_sandbox(TEAM, &live);
+    let done = r.driver.revert(&agent, &live).await.unwrap();
+    assert!(
+        matches!(&done, Reverted::Done(a) if a.state() == ate::ActorState::Suspended),
+        "{done:?}"
+    );
+    let again = r.driver.revert(&agent, &live).await.unwrap();
+    assert!(matches!(again, Reverted::Nothing(_)), "{again:?}");
+    assert_eq!(
+        r.fake.count("RevertActor"),
+        1,
+        "one revert reached Substrate"
+    );
+}
+
+#[tokio::test]
+async fn a_revert_after_a_failed_suspend_on_a_worker_that_got_sigterm_waits_for_a_later_pass() {
+    let r = rig().await;
+    let agent = notes();
+    let live = running(&r, &agent, "live").await;
+    r.fake.drain_worker("w1");
+    r.fake.sigterm_worker("w1");
+    // The synchronous suspend fails, once (the client does not repeat it),
+    // and leaves the session SUSPENDING.
+    let error = r.driver.suspend(&agent, &live).await.unwrap_err();
+    assert!(
+        matches!(error, Error::Substrate(ControlError::Unavailable(_))),
+        "{error:?}"
+    );
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+    assert_eq!(state(&r, &live), ate::ActorState::Suspending);
+    // The revert is no failure to count: it asks nothing, and looks again.
+    let later = r.driver.revert(&agent, &live).await.unwrap();
+    assert_eq!(
+        later,
+        Reverted::Later {
+            state: "suspending".into()
+        }
+    );
+    // So does a suspend of it.
+    let later = r.driver.suspend(&agent, &live).await.unwrap();
+    assert_eq!(
+        later,
+        Suspended::Later {
+            state: "suspending".into()
+        }
+    );
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+    // The old pod is gone: the session is crashed, and the next pass reverts.
+    r.fake.advance(Duration::from_secs(6));
+    r.fake.remove_worker("w1");
+    let done = r.driver.revert(&agent, &live).await.unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+}
+
+#[tokio::test]
+async fn a_session_whose_resume_found_no_room_is_still_a_suspended_session() {
+    // One worker with room for one session of 1 CPU.
+    let r = rig_on(|fake| fake.add_worker_sized("w1", ate::WorkerState::Active, 1000, 4 << 30, 10))
+        .await;
+    let agent = notes();
+    let first = running(&r, &agent, "first").await;
+    let second = open(&r, &agent, &session(&nightly(), "second"))
+        .await
+        .unwrap()
+        .actor
+        .name()
+        .to_owned();
+    let answer = r.fake.request(TEAM, &second);
+    assert_eq!(answer.status, 503, "{answer:?}");
+    assert_eq!(state(&r, &second), ate::ActorState::Suspended);
+    // Found as it is, suspended as it is, nothing to revert, and it moves.
+    let found = open(&r, &agent, &session(&nightly(), "second"))
+        .await
+        .unwrap();
+    assert!(!found.created);
+    let done = r.driver.suspend(&agent, &second).await.unwrap();
+    assert!(matches!(done, Suspended::Done(_)), "{done:?}");
+    let done = r.driver.revert(&agent, &second).await.unwrap();
+    assert!(matches!(done, Reverted::Nothing(_)), "{done:?}");
+    let moved = r.driver.move_to(&agent, &second, &v("v2")).await.unwrap();
+    assert_eq!(moved.template(), template_of(&agent, "v2"));
+    // The running one is untouched.
+    assert_eq!(state(&r, &first), ate::ActorState::Running);
+}
+
+#[tokio::test]
+async fn a_crashed_session_does_not_move_and_nothing_is_made_for_the_move() {
+    let r = rig().await;
+    let agent = notes();
+    let live = running(&r, &agent, "live").await;
+    r.fake.crash_out_of_memory(TEAM, &live);
+    r.fake.forget_calls();
+    let error = r.driver.move_to(&agent, &live, &v("v2")).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::NotSuspended { state, .. } if state == "crashed"),
+        "{error:?}"
+    );
+    assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
+    assert_eq!(r.fake.templates(TEAM), [template_of(&agent, "v1")]);
+}
+
+#[tokio::test]
+async fn a_suspend_that_races_a_crash_reports_the_crash() {
+    let r = rig().await;
+    let agent = notes();
+    let live = running(&r, &agent, "live").await;
+    // The sandbox dies while the suspend is on its way.
+    r.fake.delay("SuspendActor", Duration::from_millis(200));
+    let (done, ()) = tokio::join!(r.driver.suspend(&agent, &live), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        r.fake.kill_sandbox(TEAM, &live);
+    });
+    let held = r.fake.actor(TEAM, &live).unwrap();
+    assert_eq!(held.state(), ate::ActorState::Crashed);
+    match done.unwrap() {
+        Suspended::Crashed { message, .. } => {
+            assert_eq!(Some(message.as_str()), held.crash_message());
+        }
+        other => panic!("a crash reported as {other:?}"),
+    }
+    // A session crashed before the suspend: reported, with no suspend asked.
+    r.fake.forget_calls();
+    let done = r.driver.suspend(&agent, &live).await.unwrap();
+    assert!(matches!(done, Suspended::Crashed { .. }), "{done:?}");
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+}
+
+#[tokio::test]
+async fn every_failure_says_its_answer() {
+    let not_leader = OpenError::from(Error::NotLeader { holder: None });
+    assert_eq!(not_leader.answer(), Answer::TryLater);
+    let unavailable = OpenError::from(Error::Substrate(ControlError::Unavailable("x".into())));
+    assert_eq!(unavailable.answer(), Answer::TryLater);
+    let denied = OpenError::from(Error::Substrate(ControlError::PermissionDenied("x".into())));
+    assert_eq!(denied.answer(), Answer::Fault);
+    assert_eq!(denied.answer().status(), 500);
+    let retiring = OpenError::from(Error::Retiring { agent: "a".into() });
+    assert_eq!(retiring.answer().status(), 404);
+}

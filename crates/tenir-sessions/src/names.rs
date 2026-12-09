@@ -1,28 +1,36 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The names of the actors the driver makes in Substrate (design section 5).
+//! The names of the actors the driver makes in Substrate (design sections 5
+//! and 19.10).
 //!
-//! An actor is `<agent>--<hash>`. The hash is of the caller and session, or
-//! of the tenant, so a name reveals neither. An agent's name has no `--`, so
-//! the agent of an actor is what comes before the first `--`. A template's
-//! name is not made here: the renderer writes it into the agent's file
-//! (design section 19.2).
+//! A session of an agent's serving route is `<agent>--<hash>`, and a
+//! candidate session (design 19.10) `<agent>--p<hash>`. The hash is of the
+//! caller and session, or of the tenant, so a name reveals neither, and a
+//! candidate's hash covers its version too: the same session name on two
+//! versions gives two actors, and never the serving session's. The mark `p`
+//! is no hex digit, so the driver tells the two kinds apart by the name
+//! alone: Substrate's actors carry no labels. The shapes are the record's
+//! ([`tenir_record::actor`]), beside the shapes of the keeper's runs, so that
+//! the names Tenir makes and the driver's reading of them cannot drift. A
+//! template's name is not made here: the renderer writes it into the agent's
+//! file (design section 19.2).
 
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
+use tenir_record::actor::{self, CANDIDATE_MARK, Made, SESSION_HASH_LEN};
 use tenir_record::agent::{AGENT_NAME_MAX, Caller};
 
 use crate::Error;
 
 /// Hex digits of an actor's hash: 48 bits. Two sessions get the same actor
 /// only by colliding here, and a collision would give one caller another's
-/// files, so this is as long as a 63 character name leaves room for.
-pub const ACTOR_HASH: usize = 12;
+/// files.
+pub const ACTOR_HASH: usize = SESSION_HASH_LEN;
 
-// The longest agent name leaves room for `--` and the hash in a DNS label
-// (63 characters, which Substrate's names follow).
-const _: () = assert!(AGENT_NAME_MAX + 2 + ACTOR_HASH <= Name::MAX);
+// The longest agent name leaves room for `--`, the candidate's mark and the
+// hash in a DNS label (63 characters, which Substrate's names follow).
+const _: () = assert!(AGENT_NAME_MAX + 2 + 1 + ACTOR_HASH <= Name::MAX);
 
 const SESSION_NAME_MAX: usize = 64;
 
@@ -36,13 +44,15 @@ pub enum Subject<'a> {
         caller: &'a Caller,
         session: &'a str,
     },
-    /// An agent that serves per tenant, without `tenantsFrom`: each caller is
-    /// its own tenant.
+    /// An agent that serves per tenant, and a caller that names no tenant:
+    /// each caller is its own tenant.
     CallerAsTenant { caller: &'a Caller },
-    /// An agent that serves per tenant, with `tenantsFrom`: the tenant that a
-    /// trusted caller named in `Tenir-Tenant`. It is a different subject
-    /// from a caller, even when the text is the same.
-    Tenant { tenant: &'a str },
+    /// An agent that serves per tenant, with the tenant that a trusted
+    /// caller named in `Tenir-Tenant`, and that caller, so that `tenantsFrom`
+    /// can be held. It is a different subject from a caller, even when the
+    /// text is the same, and every trusted caller that names the same tenant
+    /// reaches one actor: the hash leaves the caller out.
+    Tenant { caller: &'a Caller, tenant: &'a str },
 }
 
 impl<'a> Subject<'a> {
@@ -53,8 +63,9 @@ impl<'a> Subject<'a> {
         })
     }
 
-    pub fn tenant(tenant: &'a str) -> Result<Self, Error> {
+    pub fn tenant(caller: &'a Caller, tenant: &'a str) -> Result<Self, Error> {
         Ok(Self::Tenant {
+            caller,
             tenant: check(tenant)?,
         })
     }
@@ -62,6 +73,32 @@ impl<'a> Subject<'a> {
     pub fn caller_as_tenant(caller: &'a Caller) -> Self {
         Self::CallerAsTenant { caller }
     }
+
+    /// The caller that asks.
+    pub fn caller(&self) -> &'a Caller {
+        match self {
+            Subject::Session { caller, .. }
+            | Subject::CallerAsTenant { caller }
+            | Subject::Tenant { caller, .. } => caller,
+        }
+    }
+}
+
+/// Which route a session is on: the agent's serving route, or the candidate
+/// route of a version (design 19.10).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Route {
+    /// `/<team>/<agent>/`: the version new sessions get.
+    Serving,
+    /// `/<team>/<agent>/_candidate/<version>/`: that version.
+    Candidate(Name),
+}
+
+/// The kind of session an actor's name says it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Serving,
+    Candidate,
 }
 
 /// A session or tenant name that the door passes on: 1 to 64 letters,
@@ -118,10 +155,17 @@ fn check_agent(agent: &Name) -> Result<(), Error> {
     Ok(())
 }
 
-/// The name of the actor that serves `subject` of `agent`.
-pub fn actor_name(agent: &Name, subject: &Subject<'_>) -> Result<String, Error> {
+/// The name of the actor that serves `subject` of `agent` on `route`.
+pub fn actor_name(agent: &Name, subject: &Subject<'_>, route: &Route) -> Result<String, Error> {
     check_agent(agent)?;
-    let fields = Fields::new("tenir.dev/session/v1").field(agent.as_str().as_bytes());
+    // The serving route's domain and fields are those of the first release,
+    // so that the sessions it made keep their names.
+    let fields = match route {
+        Route::Serving => Fields::new("tenir.dev/session/v1").field(agent.as_str().as_bytes()),
+        Route::Candidate(version) => Fields::new("tenir.dev/candidate/v1")
+            .field(agent.as_str().as_bytes())
+            .field(version.as_str().as_bytes()),
+    };
     let hash = match subject {
         Subject::Session { caller, session } => fields
             .field(b"session")
@@ -130,28 +174,43 @@ pub fn actor_name(agent: &Name, subject: &Subject<'_>) -> Result<String, Error> 
         Subject::CallerAsTenant { caller } => fields
             .field(b"caller-as-tenant")
             .field(caller.to_string().as_bytes()),
-        Subject::Tenant { tenant } => fields.field(b"tenant").field(tenant.as_bytes()),
+        Subject::Tenant { tenant, .. } => fields.field(b"tenant").field(tenant.as_bytes()),
     }
     .hex(ACTOR_HASH);
-    Ok(format!("{agent}--{hash}"))
+    Ok(match route {
+        Route::Serving => format!("{agent}--{hash}"),
+        Route::Candidate(_) => format!("{agent}--{CANDIDATE_MARK}{hash}"),
+    })
 }
 
-/// The agent that an actor's name says it belongs to, if it has the shape of
-/// a session's name: `<agent>--<hash>`.
-pub fn agent_of(actor: &str) -> Option<&str> {
-    let (agent, hash) = actor.split_once("--")?;
-    let shaped = hash.len() == ACTOR_HASH && hash.bytes().all(|b| b.is_ascii_hexdigit());
-    (shaped && !agent.is_empty()).then_some(agent)
+/// The agent that an actor's name says it belongs to, and which kind of
+/// session it is, if it has the shape of a session's name: `<agent>--<hash>`
+/// or `<agent>--p<hash>`.
+pub fn agent_of(actor: &str) -> Option<(&str, Kind)> {
+    let (agent, made) = actor::made_by_tenir(actor)?;
+    let kind = match made {
+        Made::Session => Kind::Serving,
+        Made::CandidateSession => Kind::Candidate,
+        _ => return None,
+    };
+    (!agent.contains("--")).then_some((agent, kind))
 }
 
-/// Whether `actor` is a session of `agent`.
+/// Whether `actor` is a session of `agent`, of either kind.
 pub fn is_session_of(agent: &Name, actor: &str) -> bool {
-    agent_of(actor) == Some(agent.as_str())
+    agent_of(actor).is_some_and(|(a, _)| a == agent.as_str())
+}
+
+/// The kind of `actor` when it is a session of `agent`.
+pub fn kind_of(agent: &Name, actor: &str) -> Option<Kind> {
+    agent_of(actor).and_then(|(a, kind)| (a == agent.as_str()).then_some(kind))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const S: Route = Route::Serving;
 
     fn caller(text: &str) -> Caller {
         Caller::parse(text).unwrap()
@@ -165,7 +224,7 @@ mod tests {
     fn an_actor_is_the_agent_and_a_hash_of_whom_it_serves() {
         let a = agent("release-helper");
         let c = caller("support/nightly-triage");
-        let name = actor_name(&a, &Subject::session(&c, "7f3a").unwrap()).unwrap();
+        let name = actor_name(&a, &Subject::session(&c, "7f3a").unwrap(), &S).unwrap();
         assert!(name.starts_with("release-helper--"), "{name}");
         assert_eq!(name.len(), "release-helper--".len() + ACTOR_HASH);
         assert!(
@@ -175,10 +234,10 @@ mod tests {
         // The same again, and a stable value (names live in Substrate).
         assert_eq!(
             name,
-            actor_name(&a, &Subject::session(&c, "7f3a").unwrap()).unwrap()
+            actor_name(&a, &Subject::session(&c, "7f3a").unwrap(), &S).unwrap()
         );
         assert_eq!(name, "release-helper--edbd655f25ce");
-        assert_eq!(agent_of(&name), Some("release-helper"));
+        assert_eq!(agent_of(&name), Some(("release-helper", Kind::Serving)));
         assert!(is_session_of(&a, &name));
         assert!(!is_session_of(&agent("other"), &name));
     }
@@ -190,9 +249,9 @@ mod tests {
             caller("support/nightly-triage"),
             caller("pod:support/helpdesk"),
         );
-        let one = actor_name(&a, &Subject::session(&c1, "main").unwrap()).unwrap();
-        let two = actor_name(&a, &Subject::session(&c2, "main").unwrap()).unwrap();
-        let again = actor_name(&a, &Subject::session(&c1, "other").unwrap()).unwrap();
+        let one = actor_name(&a, &Subject::session(&c1, "main").unwrap(), &S).unwrap();
+        let two = actor_name(&a, &Subject::session(&c2, "main").unwrap(), &S).unwrap();
+        let again = actor_name(&a, &Subject::session(&c1, "other").unwrap(), &S).unwrap();
         assert_ne!(one, two);
         assert_ne!(one, again);
     }
@@ -201,18 +260,23 @@ mod tests {
     fn a_tenant_is_not_a_caller_and_a_session_is_not_a_tenant() {
         let a = agent("notes");
         let c = caller("support/nightly-triage");
-        let by_caller = actor_name(&a, &Subject::caller_as_tenant(&c)).unwrap();
+        let by_caller = actor_name(&a, &Subject::caller_as_tenant(&c), &S).unwrap();
         // A trusted caller names a tenant that reads as another caller's
         // identity: it still reaches its own tenant's actor.
-        let named = actor_name(&a, &Subject::tenant("support-nightly-triage").unwrap()).unwrap();
+        let named = actor_name(
+            &a,
+            &Subject::tenant(&c, "support-nightly-triage").unwrap(),
+            &S,
+        )
+        .unwrap();
         assert_ne!(by_caller, named);
-        let session = actor_name(&a, &Subject::session(&c, "x").unwrap()).unwrap();
-        let tenant_x = actor_name(&a, &Subject::tenant("x").unwrap()).unwrap();
+        let session = actor_name(&a, &Subject::session(&c, "x").unwrap(), &S).unwrap();
+        let tenant_x = actor_name(&a, &Subject::tenant(&c, "x").unwrap(), &S).unwrap();
         assert_ne!(session, tenant_x);
         // Every trusted caller that names the same tenant reaches one actor.
         assert_eq!(
             tenant_x,
-            actor_name(&a, &Subject::tenant("x").unwrap()).unwrap()
+            actor_name(&a, &Subject::tenant(&c, "x").unwrap(), &S).unwrap()
         );
     }
 
@@ -222,22 +286,22 @@ mod tests {
         let (c1, c2) = (caller("ab/c"), caller("a/bc"));
         // "ab/c" + "d" and "a/bc" + "d" differ, and so do the pairs whose
         // concatenations are the same text.
-        let one = actor_name(&a, &Subject::session(&c1, "d").unwrap()).unwrap();
-        let two = actor_name(&a, &Subject::session(&c2, "d").unwrap()).unwrap();
+        let one = actor_name(&a, &Subject::session(&c1, "d").unwrap(), &S).unwrap();
+        let two = actor_name(&a, &Subject::session(&c2, "d").unwrap(), &S).unwrap();
         assert_ne!(one, two);
         let p1 = caller("pod:ns/ab");
         let p2 = caller("pod:ns/a");
         assert_ne!(
-            actor_name(&a, &Subject::session(&p1, "c").unwrap()).unwrap(),
-            actor_name(&a, &Subject::session(&p2, "bc").unwrap()).unwrap()
+            actor_name(&a, &Subject::session(&p1, "c").unwrap(), &S).unwrap(),
+            actor_name(&a, &Subject::session(&p2, "bc").unwrap(), &S).unwrap()
         );
     }
 
     #[test]
     fn the_same_session_of_two_agents_is_two_actors() {
         let c = caller("support/nightly-triage");
-        let one = actor_name(&agent("notes"), &Subject::session(&c, "x").unwrap()).unwrap();
-        let two = actor_name(&agent("todos"), &Subject::session(&c, "x").unwrap()).unwrap();
+        let one = actor_name(&agent("notes"), &Subject::session(&c, "x").unwrap(), &S).unwrap();
+        let two = actor_name(&agent("todos"), &Subject::session(&c, "x").unwrap(), &S).unwrap();
         assert_ne!(
             one.split_once("--").unwrap().1,
             two.split_once("--").unwrap().1
@@ -252,7 +316,10 @@ mod tests {
                 matches!(Subject::session(&c, bad), Err(Error::BadSubject(_))),
                 "{bad:?}"
             );
-            assert!(matches!(Subject::tenant(bad), Err(Error::BadSubject(_))));
+            assert!(matches!(
+                Subject::tenant(&c, bad),
+                Err(Error::BadSubject(_))
+            ));
         }
         for ok in ["a", "7f3a", "A_b.c-d", &"x".repeat(64)] {
             assert!(Subject::session(&c, ok).is_ok(), "{ok:?}");
@@ -266,30 +333,76 @@ mod tests {
         // The record's one limit (G7), and no other.
         assert_eq!(AGENT_NAME_MAX, 40);
         let longest = agent(&"a".repeat(AGENT_NAME_MAX));
-        let name = actor_name(&longest, &subject).unwrap();
+        let name = actor_name(&longest, &subject, &S).unwrap();
         assert_eq!(name.len(), AGENT_NAME_MAX + 2 + ACTOR_HASH, "{name}");
         assert!(name.len() <= Name::MAX);
         let too_long = agent(&"a".repeat(AGENT_NAME_MAX + 1));
         assert!(matches!(
-            actor_name(&too_long, &subject),
+            actor_name(&too_long, &subject, &S),
             Err(Error::NameTooLong { max: 40, .. })
         ));
         // The gate keeps `--` out of an agent's name; a name that has it is
         // refused here too, because the agent of an actor is read off it.
         assert!(matches!(
-            actor_name(&agent("a--b"), &subject),
+            actor_name(&agent("a--b"), &subject, &S),
             Err(Error::NameTooLong { .. })
         ));
     }
 
     #[test]
     fn the_agent_of_an_actor_is_read_only_off_a_session_s_name() {
-        assert_eq!(agent_of("notes--0123456789ab"), Some("notes"));
+        assert_eq!(
+            agent_of("notes--0123456789ab"),
+            Some(("notes", Kind::Serving))
+        );
+        assert_eq!(
+            agent_of("notes--p0123456789ab"),
+            Some(("notes", Kind::Candidate))
+        );
         assert_eq!(agent_of("notes-1234"), None);
         assert_eq!(agent_of("notes--xyz"), None);
         assert_eq!(agent_of("--0123456789ab"), None);
+        // A run of a task is a workload's actor, and no session.
+        assert_eq!(agent_of("nightly--20261206t030200-7f3c"), None);
         // An AX task is named for its workload and a run id with one hyphen
         // (C12), which is not a session of anything.
         assert_eq!(agent_of("nightly-20261206t030200-7f3c"), None);
+        // An agent's name holds no `--`.
+        assert_eq!(agent_of("a--b--0123456789ab"), None);
+    }
+
+    #[test]
+    fn a_candidate_session_is_its_version_s_and_never_a_serving_one() {
+        let a = agent("notes");
+        let c = caller("pod:tenir-runs-growth/tenir-scenario");
+        let subject = Subject::session(&c, "s1").unwrap();
+        let v3 = Route::Candidate(agent("v3"));
+        let v4 = Route::Candidate(agent("v4"));
+        let serving = actor_name(&a, &subject, &S).unwrap();
+        let on_v3 = actor_name(&a, &subject, &v3).unwrap();
+        let on_v4 = actor_name(&a, &subject, &v4).unwrap();
+        assert_ne!(on_v3, on_v4);
+        assert_ne!(on_v3, serving);
+        assert!(on_v3.starts_with("notes--p"), "{on_v3}");
+        assert_eq!(on_v3.len(), "notes--p".len() + ACTOR_HASH);
+        assert_eq!(kind_of(&a, &on_v3), Some(Kind::Candidate));
+        assert_eq!(kind_of(&a, &serving), Some(Kind::Serving));
+        assert_eq!(kind_of(&agent("other"), &on_v3), None);
+        // The hashes differ too, not only the mark.
+        assert_ne!(&on_v3["notes--p".len()..], &serving["notes--".len()..]);
+        // The longest agent's candidate name fits.
+        let longest = agent(&"a".repeat(AGENT_NAME_MAX));
+        assert!(actor_name(&longest, &subject, &v3).unwrap().len() <= Name::MAX);
+    }
+
+    #[test]
+    fn a_session_of_the_first_release_keeps_its_name() {
+        // Names live in Substrate: the serving route's hash does not move.
+        let c = caller("support/nightly-triage");
+        let subject = Subject::session(&c, "7f3a").unwrap();
+        assert_eq!(
+            actor_name(&agent("release-helper"), &subject, &S).unwrap(),
+            "release-helper--edbd655f25ce"
+        );
     }
 }
