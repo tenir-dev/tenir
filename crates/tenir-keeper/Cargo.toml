@@ -22,6 +22,8 @@ kube.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
@@ -39,11 +41,11 @@ tenir-secrets.workspace = true
 tenir-substrate.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tokio-rustls.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
 insta.workspace = true
-rustls.workspace = true
 wiremock.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

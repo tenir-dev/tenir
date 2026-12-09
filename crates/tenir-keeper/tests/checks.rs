@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use tenir_keeper::checks::platform::{
-    JobState, LiveObject, PlatformChecks, PoolState, Probe, RollState, Workload,
+    Bindings, JobState, LiveObject, PlatformChecks, PoolState, Probe, RollState, Workload,
 };
 use tenir_keeper::execute::Checker;
 use tenir_keeper::plan::{Inputs, plan};
@@ -83,6 +83,12 @@ struct Fake {
     /// The version of the routes the door's status listener holds: it
     /// answers 200 on `/routes/<it>` alone.
     held: Option<String>,
+    /// The arguments of the router's container; none: the Deployment is not there.
+    router_args: Option<Vec<String>>,
+    /// Agent Substrate's policies, by atespace (none for the global one).
+    policies: BTreeMap<Option<String>, Bindings>,
+    /// What the issuer's key set holds, or why it did not answer.
+    issuer: Result<usize, String>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -145,8 +151,58 @@ impl Fake {
             sleeps: BTreeMap::new(),
             config: BTreeMap::new(),
             held: None,
+            router_args: Some(vec![
+                "router".into(),
+                "--mode=ingress".into(),
+                "--ingress-client-ca-file=/run/podidentity.podcert.ate.dev/trust-bundle.pem".into(),
+            ]),
+            policies: BTreeMap::new(),
+            issuer: Ok(2),
             asked: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The same, for a record with agents: the router lists what the record
+    /// renders and the policies hold what the record renders.
+    fn with_agents(packs: &Index, record: &Snapshot) -> Self {
+        let mut fake = Self::healthy(packs);
+        let substrate = record.platforms[&lab()]
+            .component("agent-substrate")
+            .unwrap();
+        let text = |name: &str| match substrate.parameters.get(name) {
+            Some(Parameter::Text(t)) => t.clone(),
+            other => panic!("{name}: {other:?}"),
+        };
+        let members = |name: &str| -> Vec<String> {
+            text(name)
+                .split(',')
+                .filter(|m| !m.is_empty())
+                .map(|m| format!("user:{m}"))
+                .collect()
+        };
+        fake.router_args.as_mut().unwrap().push(format!(
+            "--ingress-allowed-spiffe-ids={}",
+            text("routerIdentities")
+        ));
+        fake.policies.insert(
+            None,
+            vec![
+                ("viewer".into(), members("globalViewers")),
+                ("owner".into(), members("globalOwners")),
+            ],
+        );
+        for team in text("agentTeams").split(',').filter(|t| !t.is_empty()) {
+            fake.policies.insert(
+                Some(team.to_owned()),
+                vec![(
+                    "editor".into(),
+                    vec![format!(
+                        "user:system:serviceaccount:tenir-runs-{team}:session-driver"
+                    )],
+                )],
+            );
+        }
+        fake
     }
 }
 
@@ -214,6 +270,37 @@ impl Probe for Fake {
             .config
             .get(&(namespace.to_owned(), name.to_owned(), key.to_owned()))
             .cloned())
+    }
+    async fn container_args(
+        &self,
+        _: &str,
+        deployment: &str,
+        container: &str,
+    ) -> Result<Option<Vec<String>>, String> {
+        if self.unreachable {
+            return Err("the API server did not answer".into());
+        }
+        assert_eq!((deployment, container), ("atenet-router", "atenet-router"));
+        Ok(self.router_args.clone())
+    }
+    async fn access_policy(&self, atespace: Option<&str>) -> Result<Option<Bindings>, String> {
+        if self.unreachable {
+            return Err("Agent Substrate's API did not answer".into());
+        }
+        Ok(self.policies.get(&atespace.map(str::to_owned)).cloned())
+    }
+    async fn issuer_keys(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+        path: &str,
+    ) -> Result<Result<usize, String>, String> {
+        assert_eq!(
+            (namespace, service, port, path),
+            ("ate-system", "idp", 443, "/openid/v1/jwks")
+        );
+        Ok(self.issuer.clone())
     }
     async fn job(&self, _: &str, _: &str) -> Result<Option<JobState>, String> {
         Ok(Some(self.job.clone()))
@@ -878,4 +965,317 @@ async fn the_door_holds_the_routes_of_its_configmap_and_fetches_both_issuers_key
     let row = checks(fake).platform(&record, &lab(), &packs).await;
     let found = row.iter().find(|r| r.name == "door/routes").unwrap();
     assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
+}
+
+/// What the three checks of Agent Substrate's pack say of a record with
+/// agents, by their names.
+async fn substrate_checks(fake: impl FnOnce(&mut Fake)) -> BTreeMap<String, CheckRecord> {
+    let packs = Index::builtin().unwrap();
+    let record = built_from(&packs, "agents");
+    let mut probe = Fake::with_agents(&packs, &record);
+    fake(&mut probe);
+    let row = checks(probe).platform(&record, &lab(), &packs).await;
+    row.into_iter()
+        .filter(|r| {
+            ["router-identities", "access-policies", "issuer-keys"]
+                .iter()
+                .any(|c| r.name == format!("agent-substrate/{c}"))
+        })
+        .map(|r| (r.name.trim_start_matches("agent-substrate/").to_owned(), r))
+        .collect()
+}
+
+fn only(found: &BTreeMap<String, CheckRecord>, name: &str) -> CheckRecord {
+    found
+        .get(name)
+        .unwrap_or_else(|| panic!("no {name} among {:?}", found.keys()))
+        .clone()
+}
+
+#[tokio::test]
+async fn a_router_that_lists_the_rendered_identities_and_policies_that_equal_them_pass() {
+    let found = substrate_checks(|_| {}).await;
+    assert_eq!(found.len(), 3, "{:?}", found.keys());
+    for (name, record) in &found {
+        assert_eq!(
+            record.result,
+            CheckResult::Passed,
+            "{name}: {}",
+            record.evidence
+        );
+    }
+    assert!(
+        only(&found, "router-identities")
+            .evidence
+            .contains("rendered values")
+    );
+}
+
+#[tokio::test]
+async fn an_identity_the_router_lacks_fails_the_check_and_is_named() {
+    let found = substrate_checks(|f| {
+        let args = f.router_args.as_mut().unwrap();
+        let list = args.pop().unwrap();
+        // The keeper's identity is not in the router's list.
+        let kept: Vec<&str> = list
+            .trim_start_matches("--ingress-allowed-spiffe-ids=")
+            .split(',')
+            .filter(|i| !i.ends_with("tenir-keeper"))
+            .collect();
+        args.push(format!("--ingress-allowed-spiffe-ids={}", kept.join(",")));
+    })
+    .await;
+    let record = only(&found, "router-identities");
+    assert_eq!(record.result, CheckResult::Failed);
+    assert!(
+        record
+            .evidence
+            .contains("lacks spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper"),
+        "{}",
+        record.evidence
+    );
+}
+
+#[tokio::test]
+async fn an_identity_the_router_lists_that_was_not_rendered_fails_the_check_and_is_named() {
+    let found = substrate_checks(|f| {
+        let last = f.router_args.as_mut().unwrap().last_mut().unwrap();
+        last.push_str(",spiffe://cluster.local/ns/other/sa/intruder");
+    })
+    .await;
+    let record = only(&found, "router-identities");
+    assert_eq!(record.result, CheckResult::Failed);
+    assert!(
+        record
+            .evidence
+            .contains("has spiffe://cluster.local/ns/other/sa/intruder more than rendered"),
+        "{}",
+        record.evidence
+    );
+}
+
+#[tokio::test]
+async fn a_router_with_no_list_or_no_deployment_fails_and_an_unreachable_cluster_is_unknown() {
+    let none = substrate_checks(|f| {
+        f.router_args.as_mut().unwrap().pop();
+    })
+    .await;
+    assert_eq!(only(&none, "router-identities").result, CheckResult::Failed);
+    let gone = substrate_checks(|f| f.router_args = None).await;
+    let record = only(&gone, "router-identities");
+    assert_eq!(record.result, CheckResult::Failed);
+    assert!(
+        record.evidence.contains("does not exist"),
+        "{}",
+        record.evidence
+    );
+    let unreachable = substrate_checks(|f| f.unreachable = true).await;
+    assert_eq!(
+        only(&unreachable, "router-identities").result,
+        CheckResult::Unknown
+    );
+    assert_eq!(
+        only(&unreachable, "access-policies").result,
+        CheckResult::Unknown
+    );
+}
+
+#[tokio::test]
+async fn the_order_of_roles_and_members_and_a_role_with_no_member_do_not_matter() {
+    let found = substrate_checks(|f| {
+        let global = f.policies.get_mut(&None).unwrap();
+        global.reverse();
+        global.push(("editor".into(), Vec::new()));
+        // A member named twice is one member.
+        let first = global[0].1.clone();
+        global[0].1.extend(first);
+        // The router's list, in another order.
+        let last = f.router_args.as_mut().unwrap().last_mut().unwrap();
+        let (flag, list) = last.split_once('=').unwrap();
+        let mut ids: Vec<&str> = list.split(',').collect();
+        ids.reverse();
+        *last = format!("{flag}={}", ids.join(","));
+    })
+    .await;
+    for name in ["router-identities", "access-policies"] {
+        let record = only(&found, name);
+        assert_eq!(
+            record.result,
+            CheckResult::Passed,
+            "{name}: {}",
+            record.evidence
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_policy_that_differs_fails_the_check_and_says_how() {
+    // The global policy gained an owner; a team's editor is another account;
+    // another team has no policy at all.
+    let found = substrate_checks(|f| {
+        f.policies
+            .get_mut(&None)
+            .unwrap()
+            .iter_mut()
+            .find(|(role, _)| role == "owner")
+            .unwrap()
+            .1
+            .push("user:system:serviceaccount:default:intruder".into());
+        let team = f.policies.keys().flatten().next().cloned().unwrap();
+        f.policies.insert(
+            Some(team),
+            vec![(
+                "editor".into(),
+                vec!["user:system:serviceaccount:default:other".into()],
+            )],
+        );
+    })
+    .await;
+    let record = only(&found, "access-policies");
+    assert_eq!(record.result, CheckResult::Failed);
+    let said = &record.evidence;
+    assert!(
+        said.contains("the global policy differs: role owner: has user:system:serviceaccount:default:intruder more than rendered"),
+        "{said}"
+    );
+    assert!(
+        said.contains("role editor: lacks user:system:serviceaccount:tenir-runs-"),
+        "{said}"
+    );
+    assert!(
+        said.contains("has user:system:serviceaccount:default:other more than rendered"),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn a_team_s_atespace_with_no_policy_fails_the_check() {
+    let found = substrate_checks(|f| {
+        let team = f.policies.keys().flatten().next().cloned().unwrap();
+        f.policies.remove(&Some(team));
+    })
+    .await;
+    let record = only(&found, "access-policies");
+    assert_eq!(record.result, CheckResult::Failed);
+    assert!(
+        record.evidence.contains("policy does not exist"),
+        "{}",
+        record.evidence
+    );
+}
+
+#[tokio::test]
+async fn a_role_the_global_policy_lacks_fails_the_check() {
+    let found = substrate_checks(|f| {
+        f.policies
+            .get_mut(&None)
+            .unwrap()
+            .retain(|(role, _)| role != "viewer");
+    })
+    .await;
+    let record = only(&found, "access-policies");
+    assert_eq!(record.result, CheckResult::Failed);
+    assert!(
+        record
+            .evidence
+            .contains("role viewer: lacks user:system:serviceaccount:tenir-system:tenir-keeper"),
+        "{}",
+        record.evidence
+    );
+}
+
+#[tokio::test]
+async fn an_issuer_that_does_not_answer_or_has_no_key_fails_its_check() {
+    let silent = substrate_checks(|f| {
+        f.issuer = Err("TLS to idp.ate-system.svc: invalid certificate".into())
+    })
+    .await;
+    let record = only(&silent, "issuer-keys");
+    assert_eq!(record.result, CheckResult::Failed);
+    assert!(
+        record
+            .evidence
+            .contains("did not answer: TLS to idp.ate-system.svc"),
+        "{}",
+        record.evidence
+    );
+    let empty = substrate_checks(|f| f.issuer = Ok(0)).await;
+    assert_eq!(only(&empty, "issuer-keys").result, CheckResult::Failed);
+    let ok = substrate_checks(|_| {}).await;
+    assert!(only(&ok, "issuer-keys").evidence.contains("2 key(s)"));
+}
+
+#[tokio::test]
+async fn a_platform_with_tasks_alone_asks_none_of_them_and_its_steps_leave_no_record_of_them() {
+    let packs = Index::builtin().unwrap();
+    let record = built(&packs);
+    let mut probe = Fake::healthy(&packs);
+    // A probe that would fail every one of them, if it were asked.
+    probe.router_args = None;
+    probe.issuer = Err("not asked".into());
+    let checks = checks(probe);
+    let row = checks.platform(&record, &lab(), &packs).await;
+    assert_eq!(failing(&row), Vec::<(String, String)>::new());
+    assert!(
+        !row.iter()
+            .any(|r| ["router-identities", "access-policies", "issuer-keys"]
+                .iter()
+                .any(|c| r.name.ends_with(c))),
+        "{:?}",
+        row.iter().map(|r| &r.name).collect::<Vec<_>>()
+    );
+    let substrate = record.platforms[&lab()]
+        .component("agent-substrate")
+        .unwrap()
+        .clone();
+    let pack = packs.get("agent-substrate").unwrap();
+    for id in ["install", "access-policy"] {
+        let step = pack
+            .steps
+            .install
+            .iter()
+            .find(|s| s.id.as_str() == id)
+            .unwrap();
+        let names: Vec<String> = checks
+            .check(&lab(), &substrate, pack, step)
+            .await
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(
+            names.len(),
+            step.checks.len() - if id == "install" { 2 } else { 1 },
+            "{id}: {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == "router-identities" || n == "access-policies" || n == "issuer-keys")
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_steps_of_a_platform_with_agents_run_them() {
+    let packs = Index::builtin().unwrap();
+    let record = built_from(&packs, "agents");
+    let checks = checks(Fake::with_agents(&packs, &record));
+    let substrate = record.platforms[&lab()]
+        .component("agent-substrate")
+        .unwrap()
+        .clone();
+    let pack = packs.get("agent-substrate").unwrap();
+    let step = pack
+        .steps
+        .install
+        .iter()
+        .find(|s| s.id.as_str() == "access-policy")
+        .unwrap();
+    let found = checks.check(&lab(), &substrate, pack, step).await;
+    let names: Vec<&str> = found.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["access-policy", "access-policies"]);
+    assert!(
+        found.iter().all(|r| r.result == CheckResult::Passed),
+        "{found:?}"
+    );
 }

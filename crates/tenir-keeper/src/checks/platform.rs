@@ -65,6 +65,9 @@ pub enum JobState {
     },
 }
 
+/// The roles of an access policy, each with its members.
+pub type Bindings = Vec<(String, Vec<String>)>;
+
 /// An object found in one of Tenir's namespaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveObject {
@@ -134,6 +137,39 @@ pub trait Probe {
     ) -> impl Future<Output = Result<Option<String>, String>> + Send {
         let _ = (namespace, name, key);
         async { Err("this probe reads no ConfigMap".to_owned()) }
+    }
+    /// The arguments of one container of a Deployment, or nothing when the
+    /// Deployment or the container is not there.
+    fn container_args(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        container: &str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, String>> + Send {
+        let _ = (namespace, deployment, container);
+        async { Err("this probe reads no Deployment's arguments".to_owned()) }
+    }
+    /// Agent Substrate's access policy, the global one or an atespace's, as
+    /// its roles and their members, or nothing when it has none.
+    fn access_policy(
+        &self,
+        atespace: Option<&str>,
+    ) -> impl Future<Output = Result<Option<Bindings>, String>> + Send {
+        let _ = atespace;
+        async { Err("this probe has no access to Agent Substrate's API".to_owned()) }
+    }
+    /// How many keys the JSON Web Key Set at an HTTPS address holds, with
+    /// the certificate verified by Agent Substrate's trust bundle, or why no
+    /// set came.
+    fn issuer_keys(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+        path: &str,
+    ) -> impl Future<Output = Result<Result<usize, String>, String>> + Send {
+        let _ = (namespace, service, port, path);
+        async { Err("this probe has no Agent Substrate trust bundle".to_owned()) }
     }
     fn job(
         &self,
@@ -498,6 +534,133 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                     Vec::new(),
                 )
             }
+            PlatformCheckKind::ArgumentList {
+                namespace,
+                deployment,
+                container,
+                flag,
+                values,
+            } => {
+                let what = format!("Deployment {namespace}/{deployment}, container {container}");
+                (
+                    match self
+                        .probe
+                        .container_args(namespace, deployment, container)
+                        .await
+                    {
+                        Ok(Some(args)) => {
+                            let prefix = format!("{flag}=");
+                            let held: BTreeSet<String> = args
+                                .iter()
+                                .filter_map(|a| a.strip_prefix(&prefix))
+                                .flat_map(|list| list.split(','))
+                                .map(|v| v.trim().to_owned())
+                                .filter(|v| !v.is_empty())
+                                .collect();
+                            let wanted = list_of(values);
+                            let (missing, extra) = (&wanted - &held, &held - &wanted);
+                            if missing.is_empty() && extra.is_empty() {
+                                record(
+                                    name,
+                                    Passed,
+                                    format!(
+                                        "{what}: {flag} lists the {} rendered values, no more",
+                                        wanted.len()
+                                    ),
+                                )
+                            } else {
+                                record(
+                                    name,
+                                    Failed,
+                                    format!("{what}: {flag} {}", difference(&missing, &extra)),
+                                )
+                            }
+                        }
+                        Ok(None) => record(name, Failed, format!("{what} does not exist")),
+                        Err(e) => record(name, Unknown, e),
+                    },
+                    Vec::new(),
+                )
+            }
+            PlatformCheckKind::AccessPolicies {
+                global,
+                atespaces,
+                atespace,
+            } => {
+                let mut asked = vec![(
+                    None,
+                    "the global policy".to_owned(),
+                    wanted_policy(global, None),
+                )];
+                for team in list_of(atespaces) {
+                    let wanted = wanted_policy(atespace, Some(&team));
+                    asked.push((
+                        Some(team.clone()),
+                        format!("atespace {team}'s policy"),
+                        wanted,
+                    ));
+                }
+                let mut differs = Vec::new();
+                let mut unread = Vec::new();
+                for (which, what, wanted) in &asked {
+                    match self.probe.access_policy(which.as_deref()).await {
+                        Ok(Some(held)) => {
+                            if let Some(diff) = policy_difference(wanted, &policy_of(&held)) {
+                                differs.push(format!("{what} {diff}"));
+                            }
+                        }
+                        Ok(None) => differs.push(format!("{what} does not exist")),
+                        Err(e) => unread.push(e),
+                    }
+                }
+                (
+                    if let Some(first) = unread.first() {
+                        record(name, Unknown, first.clone())
+                    } else if differs.is_empty() {
+                        record(
+                            name,
+                            Passed,
+                            format!(
+                                "{} access polic{} equal the rendered ones",
+                                asked.len(),
+                                if asked.len() == 1 { "y" } else { "ies" }
+                            ),
+                        )
+                    } else {
+                        record(name, Failed, differs.join("; "))
+                    },
+                    Vec::new(),
+                )
+            }
+            PlatformCheckKind::IssuerKeys {
+                namespace,
+                service,
+                port,
+                path,
+            } => {
+                let url = format!("https://{service}.{namespace}.svc:{port}{path}");
+                (
+                    match self
+                        .probe
+                        .issuer_keys(namespace, service, *port, path)
+                        .await
+                    {
+                        Ok(Ok(0)) => record(name, Failed, format!("{url} answered with no key")),
+                        Ok(Ok(n)) => record(
+                            name,
+                            Passed,
+                            format!(
+                                "{url} answered with {n} key(s), verified by Agent Substrate's trust bundle"
+                            ),
+                        ),
+                        Ok(Err(why)) => {
+                            record(name, Failed, format!("{url} did not answer: {why}"))
+                        }
+                        Err(e) => record(name, Unknown, e),
+                    },
+                    Vec::new(),
+                )
+            }
             PlatformCheckKind::CanaryTask => (
                 match self.probe.canary().await {
                     Ok(Ok(evidence)) => record(name, Passed, evidence),
@@ -558,6 +721,11 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             };
             let mut foreign = Vec::new();
             for check in &checks {
+                // What this platform has nothing to ask of: no agent, no
+                // viewer role, no team's atespace.
+                if !check.asked() {
+                    continue;
+                }
                 match check.check {
                     PlatformCheckKind::JobComplete { .. }
                     | PlatformCheckKind::PoolsRolled { .. } => continue,
@@ -692,6 +860,86 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             record(name, CheckResult::Failed, evidence)
         }
     }
+}
+
+/// The values of a comma-separated list, as a set.
+fn list_of(text: &str) -> BTreeSet<String> {
+    text.split(',')
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// Roles and the set of their members. A role with no member is no role,
+/// and a role named twice holds both lists, since neither order nor
+/// repetition means anything to a policy.
+type Policy = BTreeMap<String, BTreeSet<String>>;
+
+fn policy_of(bindings: &[(String, Vec<String>)]) -> Policy {
+    let mut policy = Policy::new();
+    for (role, members) in bindings {
+        let members: BTreeSet<String> = members
+            .iter()
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty())
+            .collect();
+        if !members.is_empty() {
+            policy.entry(role.clone()).or_default().extend(members);
+        }
+    }
+    policy
+}
+
+/// The policy a pack renders: its bindings, with `{atespace}` in the
+/// members filled in for the atespace's own.
+fn wanted_policy(bindings: &[tenir_packs::model::PolicyBinding], atespace: Option<&str>) -> Policy {
+    let bindings: Vec<(String, Vec<String>)> = bindings
+        .iter()
+        .map(|b| {
+            let members = match atespace {
+                Some(name) => b.members.replace("{atespace}", name),
+                None => b.members.clone(),
+            };
+            (b.role.clone(), list_of(&members).into_iter().collect())
+        })
+        .collect();
+    policy_of(&bindings)
+}
+
+/// What differs between a rendered policy and the one Agent Substrate
+/// holds, in words, or nothing when they are equal.
+fn policy_difference(wanted: &Policy, held: &Policy) -> Option<String> {
+    let mut parts = Vec::new();
+    for role in wanted.keys().chain(held.keys()).collect::<BTreeSet<_>>() {
+        let empty = BTreeSet::new();
+        let (w, h) = (
+            wanted.get(role).unwrap_or(&empty),
+            held.get(role).unwrap_or(&empty),
+        );
+        let (missing, extra) = (w - h, h - w);
+        if !missing.is_empty() || !extra.is_empty() {
+            parts.push(format!("role {role}: {}", difference(&missing, &extra)));
+        }
+    }
+    (!parts.is_empty()).then(|| format!("differs: {}", parts.join("; ")))
+}
+
+/// What a set lacks and what it has too much of, in words.
+fn difference(missing: &BTreeSet<String>, extra: &BTreeSet<String>) -> String {
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!(
+            "lacks {}",
+            missing.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !extra.is_empty() {
+        parts.push(format!(
+            "has {} more than rendered",
+            extra.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    parts.join("; ")
 }
 
 fn versions(component: &Component, pack: &Pack, foreign: &[String]) -> CheckRecord {
@@ -843,6 +1091,8 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
         let mut out = Vec::new();
         for id in &step.checks {
             match checks.iter().find(|c| &c.id == id) {
+                // Asks nothing here, and leaves no record of it.
+                Some(check) if !check.asked() => {}
                 Some(check) => out.push(self.run(check).await),
                 None => out.push(record(
                     id.to_string(),

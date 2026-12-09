@@ -27,7 +27,7 @@ use tenir_packs::model::WorkloadKind;
 use tenir_record::values::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::platform::{JobState, LiveObject, PoolState, Probe, RollState, Workload};
+use super::platform::{Bindings, JobState, LiveObject, PoolState, Probe, RollState, Workload};
 
 /// The canary task: a command in AX's default task image.
 #[derive(Debug, Clone)]
@@ -60,6 +60,105 @@ impl Canary {
 pub struct KubeProbe {
     pub reader: Reader,
     pub canary: Canary,
+    /// Agent Substrate's API, as the keeper's pod reaches it: its token and
+    /// Substrate's `servicedns` trust bundle. Without it the policy checks
+    /// are unknown.
+    pub substrate: Option<tenir_substrate::control::Config>,
+}
+
+/// The arguments of a container of a pod template.
+fn container_arguments(spec: Option<&PodSpec>, container: &str) -> Option<Vec<String>> {
+    spec?
+        .containers
+        .iter()
+        .find(|c| c.name == container)
+        .map(|c| c.args.clone().unwrap_or_default())
+}
+
+/// The roles of an access policy of Agent Substrate, with their members.
+fn bindings(policy: &tenir_substrate::pb::substrate::ateapi::v1::AccessPolicy) -> Bindings {
+    policy
+        .bindings
+        .iter()
+        .map(|b| (b.role.clone(), b.members.clone()))
+        .collect()
+}
+
+/// How many keys an HTTP answer holds: a 200 whose body is a JSON Web Key
+/// Set, `{"keys": [...]}`.
+fn key_count(answer: &[u8]) -> Result<usize, String> {
+    let text = String::from_utf8_lossy(answer);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "not an HTTP answer".to_owned())?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| "not an HTTP answer".to_owned())?;
+    if status != "200" {
+        return Err(format!("answered {status}"));
+    }
+    let set: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("the answer is no JSON: {e}"))?;
+    set["keys"]
+        .as_array()
+        .map(Vec::len)
+        .ok_or_else(|| "the answer is no key set: it has no `keys`".to_owned())
+}
+
+/// An HTTPS GET whose server certificate must chain to the CAs in a PEM
+/// file, over HTTP/1.0 so that the answer is not chunked, and its bytes.
+async fn https_get(
+    ca_file: &std::path::Path,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
+    let pem = std::fs::read(ca_file).map_err(|e| format!("reading {}: {e}", ca_file.display()))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&pem) {
+        let cert = cert.map_err(|e| format!("{}: {e}", ca_file.display()))?;
+        roots
+            .add(cert)
+            .map_err(|e| format!("{}: {e}", ca_file.display()))?;
+    }
+    if roots.is_empty() {
+        return Err(format!("{} holds no certificate", ca_file.display()));
+    }
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(text)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from(host.to_owned()).map_err(text)?;
+    let ask = async {
+        let tcp = tokio::net::TcpStream::connect((host, port))
+            .await
+            .map_err(text)?;
+        let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+            .connect(name, tcp)
+            .await
+            .map_err(|e| format!("TLS to {host}: {e}"))?;
+        let request =
+            format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: application/json\r\n\r\n");
+        tls.write_all(request.as_bytes()).await.map_err(text)?;
+        let mut answer = Vec::new();
+        // A key set is small; a server that sends more is no issuer.
+        (&mut tls)
+            .take(1 << 20)
+            .read_to_end(&mut answer)
+            .await
+            .map_err(text)?;
+        Ok::<_, String>(answer)
+    };
+    tokio::time::timeout(Duration::from_secs(5), ask)
+        .await
+        .unwrap_or_else(|_| Err("no answer within 5 seconds".into()))
 }
 
 fn text(e: impl Display) -> String {
@@ -549,6 +648,67 @@ impl Probe for KubeProbe {
             .await
             .map_err(text)?;
         Ok(map.and_then(|m| m.data?.get(key).cloned()))
+    }
+
+    async fn container_args(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        container: &str,
+    ) -> Result<Option<Vec<String>>, String> {
+        Ok(self
+            .reader
+            .get_in::<Deployment>(namespace, deployment)
+            .await
+            .map_err(text)?
+            .and_then(|d| {
+                container_arguments(
+                    d.spec.as_ref().and_then(|s| s.template.spec.as_ref()),
+                    container,
+                )
+            }))
+    }
+
+    async fn access_policy(&self, atespace: Option<&str>) -> Result<Option<Bindings>, String> {
+        let config = self
+            .substrate
+            .as_ref()
+            .ok_or_else(|| "the keeper has no access to Agent Substrate's API".to_owned())?;
+        let control = tenir_substrate::Control::connect(config)
+            .await
+            .map_err(text)?;
+        let found = match atespace {
+            Some(name) => control.get_atespace_access_policy(name).await,
+            None => control.get_global_access_policy().await,
+        };
+        match found {
+            Ok(policy) => Ok(Some(bindings(&policy))),
+            Err(tenir_substrate::ControlError::NotFound(_)) => Ok(None),
+            Err(e) => Err(text(e)),
+        }
+    }
+
+    async fn issuer_keys(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+        path: &str,
+    ) -> Result<Result<usize, String>, String> {
+        let ca = self
+            .substrate
+            .as_ref()
+            .and_then(|c| c.tls.as_ref())
+            .map(|t| t.ca_file.clone())
+            .ok_or_else(|| "the keeper has no Agent Substrate trust bundle".to_owned())?;
+        if !ca.exists() {
+            return Err(format!("{} is not mounted", ca.display()));
+        }
+        let host = format!("{service}.{namespace}.svc");
+        Ok(match https_get(&ca, &host, port, path).await {
+            Ok(answer) => key_count(&answer),
+            Err(why) => Err(why),
+        })
     }
 
     async fn trust_bundles(&self, signer: &str) -> Result<usize, String> {
@@ -1236,6 +1396,56 @@ mod tests {
             ),
             RollState::Done { workers: 1 }
         );
+    }
+
+    #[test]
+    fn an_answer_with_keys_counts_them_and_anything_else_says_what_it_was() {
+        let answer = |status: &str, body: &str| {
+            format!("HTTP/1.0 {status}\r\nContent-Type: application/json\r\n\r\n{body}")
+                .into_bytes()
+        };
+        assert_eq!(
+            key_count(&answer("200 OK", r#"{"keys":[{"kid":"a"},{"kid":"b"}]}"#)),
+            Ok(2)
+        );
+        assert_eq!(key_count(&answer("200 OK", r#"{"keys":[]}"#)), Ok(0));
+        assert_eq!(
+            key_count(&answer("503 Service Unavailable", "")),
+            Err("answered 503".to_owned())
+        );
+        assert!(
+            key_count(&answer("200 OK", "<html>"))
+                .unwrap_err()
+                .contains("no JSON")
+        );
+        assert!(
+            key_count(&answer("200 OK", r#"{"issuer":"x"}"#))
+                .unwrap_err()
+                .contains("no `keys`")
+        );
+        assert!(key_count(b"garbage").is_err());
+    }
+
+    #[test]
+    fn a_container_s_arguments_are_found_by_its_name() {
+        let spec: PodSpec = serde_json::from_value(serde_json::json!({
+            "containers": [
+                { "name": "envoy", "args": ["--a"] },
+                { "name": "atenet-router", "args": ["router", "--ingress-allowed-spiffe-ids=x,y"] },
+                { "name": "bare" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            container_arguments(Some(&spec), "atenet-router"),
+            Some(vec![
+                "router".into(),
+                "--ingress-allowed-spiffe-ids=x,y".into()
+            ])
+        );
+        assert_eq!(container_arguments(Some(&spec), "bare"), Some(Vec::new()));
+        assert_eq!(container_arguments(Some(&spec), "other"), None);
+        assert_eq!(container_arguments(None, "bare"), None);
     }
 
     #[test]

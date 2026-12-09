@@ -52,6 +52,8 @@ sha2 = "0.11.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml = "1.2.1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 tower = "0.5.3"

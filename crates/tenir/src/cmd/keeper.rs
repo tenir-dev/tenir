@@ -324,6 +324,9 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         let checks = PlatformChecks::new(KubeProbe {
             reader: reader.clone(),
             canary: Canary::new(args.ax_endpoint.clone()),
+            substrate: Some(tenir_substrate::control::Config::in_cluster(
+                &args.substrate_namespace,
+            )),
         });
         let mut trial = TrialSettings::new(inputs.keeper_image.clone(), args.ax_endpoint.clone());
         trial.namespace = lease.namespace.clone();

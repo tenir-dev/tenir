@@ -1237,6 +1237,124 @@ fn a_pool_with_a_drain_hook_renders_objects_kubernetes_accepts() {
     );
 }
 
+/// Agent Substrate's checks of the router's list, the policies and the
+/// issuer are asked of a platform with agents, with what its record
+/// renders, and of no platform with tasks alone.
+#[test]
+fn agent_substrate_s_new_checks_follow_the_record_and_wait_for_an_agent() {
+    use tenir_packs::model::PlatformCheckKind;
+    let checks = |case: &str| {
+        let (record, errors) = Snapshot::from_dir(&fixtures().join(case)).expect("readable");
+        assert!(errors.is_empty(), "{case}: {errors:#?}");
+        let packs = Index::builtin().unwrap();
+        let lab = Name::new("lab").unwrap();
+        let component = record.platforms[&lab].component("agent-substrate").unwrap();
+        tenir_packs::render::checks(&lab, component, packs.get("agent-substrate").unwrap())
+            .unwrap_or_else(|e| panic!("{case}: {e:#?}"))
+    };
+    let named = |checks: &[tenir_packs::model::PlatformCheck], id: &str| {
+        checks
+            .iter()
+            .find(|c| c.id.as_str() == id)
+            .cloned()
+            .unwrap()
+    };
+    let ids = ["router-identities", "access-policies", "issuer-keys"];
+
+    let tasks = checks("agent-substrate/s3");
+    for id in ids {
+        assert!(!named(&tasks, id).asked(), "{id} is asked of tasks alone");
+    }
+
+    let agents = checks("agent-substrate/agents");
+    for id in ids {
+        assert!(named(&agents, id).asked(), "{id}");
+    }
+    let PlatformCheckKind::ArgumentList {
+        flag,
+        values,
+        deployment,
+        container,
+        ..
+    } = named(&agents, "router-identities").check
+    else {
+        panic!("an argument list");
+    };
+    assert_eq!(
+        (flag.as_str(), deployment.as_str(), container.as_str()),
+        (
+            "--ingress-allowed-spiffe-ids",
+            "atenet-router",
+            "atenet-router"
+        )
+    );
+    let settings = rendered("agent-substrate/agents");
+    let (installer, _) = self::settings(&settings);
+    assert_eq!(
+        values.split(',').collect::<Vec<_>>(),
+        installer.list("ingressAllowedSPIFFEIDs"),
+        "the check holds the router to the list the installer is given"
+    );
+    let PlatformCheckKind::AccessPolicies {
+        global,
+        atespaces,
+        atespace,
+    } = named(&agents, "access-policies").check
+    else {
+        panic!("access policies");
+    };
+    let rendered_policies = access(&settings);
+    let data = rendered_policies[0]["data"].as_object().unwrap();
+    let from_yaml = |file: &str| -> Vec<(String, Vec<String>)> {
+        let policy: Value = serde_saphyr::from_str(data[file].as_str().unwrap()).unwrap();
+        policy["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["role"].as_str().unwrap().to_owned(),
+                    b["members"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|m| m.as_str().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+    let from_check = |bindings: &[tenir_packs::model::PolicyBinding], team: &str| {
+        bindings
+            .iter()
+            .filter(|b| !b.members.is_empty())
+            .map(|b| {
+                (
+                    b.role.clone(),
+                    b.members
+                        .replace("{atespace}", team)
+                        .split(',')
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        from_check(&global, ""),
+        from_yaml("global.yaml"),
+        "the global policy"
+    );
+    for team in atespaces.split(',') {
+        assert_eq!(
+            from_check(&atespace, team),
+            from_yaml(&format!("team-{team}.yaml")),
+            "{team}'s policy, as access-policy.yaml renders it"
+        );
+    }
+    assert_eq!(atespaces, "claims,growth");
+}
+
 #[test]
 fn ax_from_the_charter_s_registry() {
     let tree = rendered("ax/built");

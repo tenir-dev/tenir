@@ -319,6 +319,9 @@ fn wait(check: &PlatformCheckKind) -> Option<String> {
         | PlatformCheckKind::RoutesHeld { .. }
         | PlatformCheckKind::PoolsRolled { .. }
         | PlatformCheckKind::PreStopSleep { .. }
+        | PlatformCheckKind::ArgumentList { .. }
+        | PlatformCheckKind::AccessPolicies { .. }
+        | PlatformCheckKind::IssuerKeys { .. }
         | PlatformCheckKind::CanaryTask => None,
     }
 }

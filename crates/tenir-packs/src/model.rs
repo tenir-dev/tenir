@@ -273,7 +273,31 @@ pub enum Action {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PlatformCheck {
     pub id: Name,
+    /// The check is asked only when this, filled in like a template, is not
+    /// empty: a check of what only a platform with agents has (the keeper's
+    /// viewer role, a team's atespace) renders `{{ params.globalViewers }}`
+    /// here, so that a platform with tasks alone asks nothing new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
     pub check: PlatformCheckKind,
+}
+
+impl PlatformCheck {
+    /// Whether the check is asked at all: it has no `when`, or its `when`
+    /// is not empty once filled in.
+    pub fn asked(&self) -> bool {
+        self.when.as_deref().is_none_or(|w| !w.trim().is_empty())
+    }
+}
+
+/// A role of an access policy and the principals it names, as Agent
+/// Substrate writes them (`user:system:serviceaccount:ns:name`), separated
+/// by commas.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PolicyBinding {
+    pub role: String,
+    pub members: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +350,38 @@ pub enum PlatformCheckKind {
         deployment: String,
         container: String,
         seconds: String,
+    },
+    /// The container of a Deployment lists exactly these values in the one
+    /// argument `<flag>=a,b`: none missing, none extra, in any order. Agent
+    /// Substrate's installer appends the router's allowed identities so,
+    /// as `--ingress-allowed-spiffe-ids=`, to the router's container.
+    ArgumentList {
+        namespace: String,
+        deployment: String,
+        container: String,
+        flag: String,
+        /// Comma-separated.
+        values: String,
+    },
+    /// Agent Substrate's access policies equal the rendered ones: the
+    /// global policy, and the policy of each atespace named in `atespaces`.
+    /// Equal means the same roles with the same set of members, in any
+    /// order; a role with no member is no role.
+    AccessPolicies {
+        global: Vec<PolicyBinding>,
+        /// Comma-separated atespace names. Each has `atespace`'s bindings,
+        /// where `{atespace}` stands for its name.
+        atespaces: String,
+        atespace: Vec<PolicyBinding>,
+    },
+    /// A service answers a GET over TLS with a JSON Web Key Set that holds
+    /// at least one key, verified with Agent Substrate's own trust bundle
+    /// for its `servicedns` certificates.
+    IssuerKeys {
+        namespace: String,
+        service: String,
+        port: u16,
+        path: String,
     },
     /// A canary task runs a command in a sandbox.
     CanaryTask,
