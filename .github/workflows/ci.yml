@@ -105,7 +105,7 @@ jobs:
           actionlint "${gate}/tenir-verify.yml"
       - name: Lint the suite's, the packs', the sample agents' and the install line's scripts
         run: |
-          find suite .github/packs fixtures/agents scripts -name '*.sh' -print0 | xargs -0 shellcheck
+          find suite .github/packs .github/door fixtures/agents scripts -name '*.sh' -print0 | xargs -0 shellcheck
           shellcheck packs/agent-substrate/installer/docker packs/agent-substrate/installer/in-cluster \
             packs/agent-substrate/installer/tenir-access-policy packs/agent-substrate/installer/tenir-manifests
           shellcheck fixtures/agents/echo/agent fixtures/agents/chat/agent
@@ -122,6 +122,29 @@ jobs:
         with:
           persist-credentials: false
       - run: fixtures/agents/plain.sh
+
+  # Agent Substrate's pinned Envoy loads the door's files as Tenir renders
+  # them, and answers a few requests as the door must. The files are those of
+  # the packs test's snapshot of the door with two agents, which cargo test
+  # keeps equal to the render.
+  door:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Envoy on the door's files
+        env:
+          OUT: ${{ runner.temp }}/door-envoy
+        run: .github/door/envoy.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: door-envoy
+          path: ${{ runner.temp }}/door-envoy
+          retention-days: 30
+          if-no-files-found: warn
 
   # Every image a pack pins is in its registry under that digest, and its tag
   # still points there.
