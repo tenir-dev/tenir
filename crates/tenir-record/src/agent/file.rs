@@ -47,6 +47,13 @@ use super::{AGENT_NAME_MAX, SessionSettings, SessionVersion};
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate, yaml_value};
 
+/// The label that marks a ConfigMap as an agent's, with the agent's name
+/// (design 19.1). The renderer writes it and the driver lists by it.
+pub const AGENT_LABEL: &str = "tenir.dev/agent";
+
+/// The key of the ConfigMap that holds the agent's file.
+pub const DATA_KEY: &str = "agent.yaml";
+
 /// What `agent.yaml` holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
