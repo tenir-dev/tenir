@@ -169,6 +169,9 @@ impl Index {
     }
 }
 
+/// The pack of the workers that the runs run on.
+pub const WORKER_POOL: &str = "worker-pool";
+
 /// A pack this release does not carry: ops decide, and nothing undoes it.
 const UNKNOWN: (ChangeClass, UndoKind) = (ChangeClass::PlatformUpgrade, UndoKind::None);
 
@@ -215,6 +218,17 @@ impl PackIndex for Index {
             };
             steps.iter().map(|s| s.id.clone()).collect()
         })
+    }
+
+    fn settings_step(&self, pack: &str) -> Option<Name> {
+        // The pool's workers run the tasks: a change of its settings that
+        // restarts or removes them pauses the schedules first, as its
+        // upgrade does (tenir-keeper's `plan::restarts`).
+        (pack == WORKER_POOL)
+            .then(|| self.get(pack))
+            .flatten()
+            .and_then(|p| p.steps.upgrade.first())
+            .map(|s| s.id.clone())
     }
 
     fn reconfiguration(&self, pack: &str, parameter: &str) -> (ChangeClass, UndoKind) {

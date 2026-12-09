@@ -190,14 +190,19 @@ pub fn declined_as<'r>(record: &'r Snapshot, cluster: &Name, stem: &str) -> Opti
     let found = record.changelog.iter().find(|((c, id), entry)| {
         c == cluster
             && entry.outcome == Some(tenir_record::changelog::Outcome::Declined)
-            && (id.as_str() == stem
-                || id
-                    .as_str()
-                    .strip_prefix(stem)
-                    .and_then(|rest| rest.strip_prefix('-'))
-                    .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit())))
+            && of_stem(id.as_str(), stem)
     });
     found.map(|((_, id), _)| id)
+}
+
+/// Whether the changelog entry `id` is one of a change with this stem: the
+/// stem itself, or `<stem>-<n>` for a later episode of the same change.
+pub fn of_stem(id: &str, stem: &str) -> bool {
+    id == stem
+        || id
+            .strip_prefix(stem)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Whether a failed step of `planned` may take the cluster's whole tree back
@@ -220,9 +225,16 @@ pub fn goes_back_whole(planned: &crate::plan::Planned) -> bool {
 /// other changes name their kind first, such as `place/` or `repair/`.
 pub fn of_a_component(entry: &str) -> bool {
     !entry.contains('/')
-        && ["install-", "upgrade-", "remove-", "adopt-", "build-"]
-            .iter()
-            .any(|verb| entry.starts_with(verb))
+        && [
+            "install-",
+            "upgrade-",
+            "remove-",
+            "adopt-",
+            "build-",
+            crate::plan::SETTINGS,
+        ]
+        .iter()
+        .any(|verb| entry.starts_with(verb))
 }
 
 /// The stem of a planned change's changelog entry ids.
@@ -461,6 +473,40 @@ pub fn left(record: &Snapshot, cluster: &Name, component: &str, version: &str) -
                 .as_ref()
                 .is_some_and(|a| a.option.as_str() == "leave")
     })
+}
+
+/// The decision in which ops answered `leave` about a settings change of
+/// the values whose stem is `stem`, after a step of one of its episodes
+/// failed: `<stem>[-<n>]-<step>-check[-<n>]`. Such an answer holds those
+/// values, not every later settings change of the component: a change of
+/// other values has another stem.
+pub fn left_settings<'r>(record: &'r Snapshot, cluster: &Name, stem: &str) -> Option<&'r Id> {
+    record
+        .decisions
+        .iter()
+        .find(|(id, d)| {
+            &d.cluster == cluster
+                && d.answer
+                    .as_ref()
+                    .is_some_and(|a| a.option.as_str() == "leave")
+                && id
+                    .as_str()
+                    .strip_prefix(stem)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .map(|rest| match rest.split_once('-') {
+                        Some((n, after))
+                            if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) =>
+                        {
+                            after
+                        }
+                        _ => rest,
+                    })
+                    .is_some_and(|step| {
+                        step.split_once("-check")
+                            .is_some_and(|(step, _)| !step.is_empty())
+                    })
+        })
+        .map(|(id, _)| id)
 }
 
 /// Whether an unanswered decision holds back a component.

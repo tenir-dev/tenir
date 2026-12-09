@@ -34,6 +34,12 @@ pub trait PackIndex {
     /// step the pack names, whatever versions it moves between. Empty for a
     /// pack this release does not carry.
     fn steps(&self, pack: &str, phase: Phase) -> Vec<Name>;
+    /// The upgrade step that a settings change of the pack goes through
+    /// when it pauses the schedules, at the version its component is at:
+    /// the keeper writes that marker for the worker pool alone, at its
+    /// first upgrade step. `None` for every other pack, whose settings
+    /// change carries no marker.
+    fn settings_step(&self, pack: &str) -> Option<Name>;
 }
 
 /// The part of the record a change touches, which decides whose rules apply.

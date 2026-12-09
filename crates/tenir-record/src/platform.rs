@@ -162,6 +162,13 @@ pub struct PinNote {
     pub until: Option<Date>,
 }
 
+/// How the changelog entry of a settings change begins: a change of an
+/// installed component's parameters at the version it is at. One that
+/// restarts the worker pool's workers while tasks run goes, under a change
+/// marker, through the pack's upgrade step without moving the version, so
+/// that the schedules pause and the runs end first.
+pub const SETTINGS_ENTRY: &str = "settings-";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InChange {
@@ -293,8 +300,29 @@ impl Validate for Platform {
                     (Phase::Upgrade, None) => {
                         errors.push(at, "an upgrade names the version it moves to");
                     }
-                    (Phase::Upgrade, Some(target)) if *target == c.version => {
+                    // Any upgrade moves the component, but for the marker
+                    // the keeper writes for a settings change that pauses
+                    // the schedules: at the version the component is at,
+                    // with a settings change's entry, the schedules paused,
+                    // and no image wrapped or switched. Which component and
+                    // which step may carry it is the gate's to judge, with
+                    // the packs (`tenir_charter::settings_markers`).
+                    (Phase::Upgrade, Some(target))
+                        if *target == c.version
+                            && !change.entry.as_str().starts_with(SETTINGS_ENTRY) =>
+                    {
                         errors.push(at, "a change moves the component to another version");
+                    }
+                    (Phase::Upgrade, Some(target))
+                        if *target == c.version
+                            && (!change.paused
+                                || change.switched
+                                || !change.wrapped.is_empty()) =>
+                    {
+                        errors.push(
+                            at,
+                            "a settings change stays at the component's version only with the schedules paused, and no image wrapped or switched",
+                        );
                     }
                     (Phase::Install | Phase::Remove, Some(_)) => {
                         errors.push(at, "only an upgrade has a target");

@@ -73,7 +73,11 @@ pub fn verdict(
             outcome: judge.judge(c),
         })
         .collect();
-    let errors: Vec<RevisionError> = [("base", base.errors), ("head", head.errors)]
+    // What the head's markers are, which needs the packs: a marker at its
+    // component's version is the keeper's settings change's alone.
+    let markers = crate::settings::settings_markers(head.snapshot, packs);
+    let head_errors: Vec<RecordError> = head.errors.iter().cloned().chain(markers).collect();
+    let errors: Vec<RevisionError> = [("base", base.errors), ("head", head_errors.as_slice())]
         .into_iter()
         .flat_map(|(revision, errors)| {
             errors.iter().map(move |e| RevisionError {
