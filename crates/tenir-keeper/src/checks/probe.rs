@@ -185,6 +185,52 @@ fn changed(meta: &ObjectMeta) -> Option<Timestamp> {
         .and_then(|t| Timestamp::parse(&t.0.to_string()).ok())
 }
 
+/// Why the pool's workers' resources, which its template names, are not
+/// those of its Deployment's worker container yet, if they are not. Each
+/// quantity the pool names is compared by its value, as the API server may
+/// write it in another form, such as `1000m` for `1`.
+fn resources_differ(pool: &DynamicObject, spec: Option<&PodSpec>) -> Option<String> {
+    use tenir_record::values::Quantity;
+    let wanted = &pool.data["spec"]["template"]["resources"];
+    let containers: Vec<_> = spec
+        .map(|s| s.containers.iter().collect())
+        .unwrap_or_default();
+    // The worker's container, or the only one.
+    let container = containers
+        .iter()
+        .find(|c| c.name == "worker")
+        .or_else(|| (containers.len() == 1).then(|| &containers[0]))?;
+    let resources = container.resources.clone().unwrap_or_default();
+    for (part, held) in [
+        ("requests", &resources.requests),
+        ("limits", &resources.limits),
+    ] {
+        let Some(names) = wanted[part].as_object() else {
+            continue;
+        };
+        for (name, value) in names {
+            let asked = match value {
+                serde_json::Value::String(t) => t.clone(),
+                other => other.to_string(),
+            };
+            let has = held.as_ref().and_then(|h| h.get(name)).map(|q| q.0.clone());
+            let same = has.as_deref().is_some_and(|has| {
+                match (Quantity::parse(has), Quantity::parse(&asked)) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => has == asked,
+                }
+            });
+            if !same {
+                return Some(format!(
+                    "its {part}.{name} is {}, and the pool asks {asked}",
+                    has.as_deref().unwrap_or("unset")
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// What a pool's template says it rolled for.
 fn rolled_for(pool: &DynamicObject) -> Option<&str> {
     pool.data["spec"]["template"]["annotations"][ROLLED_FOR].as_str()
@@ -216,6 +262,11 @@ fn roll_state(
         late: started.is_none_or(|at| crate::past(at, ROLL_WITHIN, now)),
     };
     let mark = rolled_for(pool).unwrap_or_default();
+    // A `to` that names a pack and no release asks only that the workers run
+    // the pool's template as it is, whatever release it was rolled for: the
+    // roll that a settings change of the pool starts, at the version it is
+    // at.
+    let to = if to.contains(' ') { to } else { mark };
     if mark != to {
         return rolling(format!("its template is for {mark}, not yet for {to}"));
     }
@@ -239,6 +290,12 @@ fn roll_state(
         || pool.data["spec"]["replicas"].as_i64().unwrap_or(0) != wanted
     {
         return rolling("its Deployment does not follow it yet".into());
+    }
+    // Agent Substrate's controller copies the pool's `template.resources`
+    // into its Deployment once Argo CD has applied a new worker size: until
+    // then the Deployment has not begun the roll.
+    if let Some(why) = resources_differ(pool, spec.template.spec.as_ref()) {
+        return rolling(format!("its Deployment does not follow it yet: {why}"));
     }
     if status.observed_generation.unwrap_or(0) < deployment.metadata.generation.unwrap_or(0) {
         return rolling("Kubernetes has not looked at its Deployment's new template yet".into());
@@ -903,6 +960,134 @@ mod tests {
     fn at(minutes: i64) -> Timestamp {
         let start = Timestamp::parse(START).unwrap().as_jiff();
         Timestamp::from_jiff(start + jiff::SignedDuration::from_mins(minutes))
+    }
+
+    /// The pool as a settings change of its worker size leaves it, once
+    /// Argo CD has applied it: two CPUs.
+    fn resized_pool() -> DynamicObject {
+        let mut pool = pool();
+        pool.data["spec"]["template"]["resources"] = json!({
+            "requests": { "cpu": "2", "memory": "4Gi" },
+            "limits": { "cpu": "2", "memory": "4Gi" },
+        });
+        pool
+    }
+
+    /// The worker container's resources in the Deployment.
+    fn sized(cpu: &str, memory: &str) -> impl Fn(&mut Value) {
+        let (cpu, memory) = (cpu.to_owned(), memory.to_owned());
+        move |d: &mut Value| {
+            d["spec"]["template"]["spec"]["containers"][0]["resources"] = json!({
+                "requests": { "cpu": cpu, "memory": memory },
+                "limits": { "cpu": cpu, "memory": memory },
+            });
+        }
+    }
+
+    /// A settings change's roll names the pack alone: the pool's own mark
+    /// stands for the release, and the roll is judged as an upgrade's.
+    #[test]
+    fn a_roll_without_a_release_is_judged_on_the_pool_s_own_mark() {
+        assert_eq!(
+            roll_state(
+                &pool(),
+                Some(&deployment(|_| {})),
+                0,
+                "agent-substrate",
+                at(5)
+            ),
+            RollState::Done { workers: 2 }
+        );
+        let why = rolling(roll_state(
+            &pool(),
+            Some(&deployment(|d| d["status"]["updatedReplicas"] = json!(1))),
+            0,
+            "agent-substrate",
+            at(5),
+        ));
+        assert_eq!(why, "1 of 2 workers are new");
+    }
+
+    /// A new worker size: Argo CD has applied the pool, and its controller
+    /// has not copied the size into the Deployment yet, whose old workers
+    /// are all ready. That is no roll done: the roll has not begun.
+    #[test]
+    fn a_new_worker_size_is_no_roll_until_the_deployment_takes_it() {
+        let why = rolling(roll_state(
+            &resized_pool(),
+            Some(&deployment(sized("1", "2Gi"))),
+            0,
+            "agent-substrate",
+            at(5),
+        ));
+        assert!(
+            why.contains("its requests.cpu is 1, and the pool asks 2"),
+            "{why}"
+        );
+        // Taken, as the API server writes it, and rolled.
+        assert_eq!(
+            roll_state(
+                &resized_pool(),
+                Some(&deployment(sized("2000m", "4096Mi"))),
+                0,
+                "agent-substrate",
+                at(5)
+            ),
+            RollState::Done { workers: 2 }
+        );
+        // Taken, and Kubernetes has not looked at the new template yet.
+        let why = rolling(roll_state(
+            &resized_pool(),
+            Some(&deployment(|d| {
+                sized("2", "4Gi")(d);
+                d["metadata"]["generation"] = json!(5);
+            })),
+            0,
+            "agent-substrate",
+            at(5),
+        ));
+        assert!(why.contains("has not looked at"), "{why}");
+    }
+
+    /// A smaller pool: the Deployment follows the pool's replicas, and a
+    /// worker that still ends is no roll done.
+    #[test]
+    fn a_smaller_pool_is_no_roll_while_a_worker_still_ends() {
+        let mut smaller = pool();
+        smaller.data["spec"]["replicas"] = json!(1);
+        let why = rolling(roll_state(
+            &smaller,
+            Some(&deployment(|_| {})),
+            0,
+            "agent-substrate",
+            at(5),
+        ));
+        assert_eq!(why, "its Deployment does not follow it yet");
+        let one = |d: &mut Value| {
+            d["spec"]["replicas"] = json!(1);
+            d["status"]["replicas"] = json!(1);
+            d["status"]["updatedReplicas"] = json!(1);
+            d["status"]["readyReplicas"] = json!(1);
+            d["status"]["availableReplicas"] = json!(1);
+        };
+        let why = rolling(roll_state(
+            &smaller,
+            Some(&deployment(one)),
+            1,
+            "agent-substrate",
+            at(5),
+        ));
+        assert_eq!(why, "1 workers have not ended yet");
+        assert_eq!(
+            roll_state(
+                &smaller,
+                Some(&deployment(one)),
+                0,
+                "agent-substrate",
+                at(5)
+            ),
+            RollState::Done { workers: 1 }
+        );
     }
 
     #[test]

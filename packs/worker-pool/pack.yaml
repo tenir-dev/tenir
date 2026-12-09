@@ -72,6 +72,22 @@ checks:
   - id: workers
     check:
       ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: "{{ component.name }}" }
+  # The checks a settings change of the pool waits on at its step `pool`,
+  # which no step names. Every worker runs the pool's template as it is now,
+  # and no old one is left: the roll an upgrade of the pool waits on
+  # (`workers-rolled` in the agent-substrate pack), without a release, since
+  # the version does not move. Its controller copies a new worker size into
+  # the Deployment only after Argo CD applied the pool, so the roll is not
+  # done until the Deployment holds the pool's resources.
+  - id: workers-rolled
+    check:
+      poolsRolled: { to: agent-substrate }
+  # The hook's Job, which patches the Deployment: once it completed, the
+  # patch is in, and `workers-rolled` waits for the roll it starts. Rendered,
+  # and so looked at, only when the pool has a hook.
+  - id: hook-applied
+    check:
+      jobComplete: { namespace: "{{ params.namespace }}", name: tenir-workers-hook }
   # The platform check of the hook, which no step names: it looks at the
   # Deployment at every pass, and asks nothing when `preStopSeconds` is empty.
   - id: drain-hook
