@@ -171,6 +171,26 @@ pub trait Probe {
         let _ = (namespace, service, port, path);
         async { Err("this probe has no Agent Substrate trust bundle".to_owned()) }
     }
+    /// When the init container `container` of each pod that `selector` names
+    /// ended, by pod name: none for a pod whose init container has not.
+    fn init_finished(
+        &self,
+        namespace: &str,
+        selector: &str,
+        container: &str,
+    ) -> impl Future<Output = Result<Vec<(String, Option<jiff::Timestamp>)>, String>> + Send {
+        let _ = (namespace, selector, container);
+        async { Err("this probe reads no pods' init containers".to_owned()) }
+    }
+    /// When the signer's trust bundles last changed, or nothing when it
+    /// publishes none.
+    fn bundle_changed(
+        &self,
+        signer: &str,
+    ) -> impl Future<Output = Result<Option<jiff::Timestamp>, String>> + Send {
+        let _ = signer;
+        async { Err("this probe reads no trust bundle's age".to_owned()) }
+    }
     fn job(
         &self,
         namespace: &str,
@@ -657,6 +677,77 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                             record(name, Failed, format!("{url} did not answer: {why}"))
                         }
                         Err(e) => record(name, Unknown, e),
+                    },
+                    Vec::new(),
+                )
+            }
+            PlatformCheckKind::BundleMerged {
+                namespace,
+                selector,
+                init_container,
+                signer,
+            } => {
+                let what = format!("the pods of {selector} in {namespace}");
+                let changed = self.probe.bundle_changed(signer).await;
+                let merged = self
+                    .probe
+                    .init_finished(namespace, selector, init_container)
+                    .await;
+                (
+                    match (changed, merged) {
+                        (Err(e), _) | (_, Err(e)) => record(name, Unknown, e),
+                        (Ok(None), _) => {
+                            record(name, Failed, format!("{signer} publishes no trust bundle"))
+                        }
+                        (_, Ok(pods)) if pods.is_empty() => {
+                            record(name, Failed, format!("{what}: there is none"))
+                        }
+                        (Ok(Some(changed)), Ok(pods)) => {
+                            let unfinished: Vec<&str> = pods
+                                .iter()
+                                .filter(|(_, at)| at.is_none())
+                                .map(|(pod, _)| pod.as_str())
+                                .collect();
+                            let stale: Vec<String> = pods
+                                .iter()
+                                .filter_map(|(pod, at)| {
+                                    at.filter(|at| *at < changed)
+                                        .map(|at| format!("{pod} merged it at {at}"))
+                                })
+                                .collect();
+                            if !stale.is_empty() {
+                                record(
+                                    name,
+                                    Failed,
+                                    format!(
+                                        "{signer}'s trust bundle changed at {changed}, and {}: restart {}, so that its init container {init_container} merges the current bundle, or its calls to a server with a certificate of that signer fail",
+                                        stale.join(", "),
+                                        if stale.len() == 1 {
+                                            "that pod"
+                                        } else {
+                                            "those pods"
+                                        },
+                                    ),
+                                )
+                            } else if !unfinished.is_empty() {
+                                record(
+                                    name,
+                                    Unknown,
+                                    format!(
+                                        "{}: {init_container} has not ended yet",
+                                        unfinished.join(", ")
+                                    ),
+                                )
+                            } else {
+                                record(
+                                    name,
+                                    Passed,
+                                    format!(
+                                        "{what} merged {signer}'s trust bundle after it last changed, at {changed}"
+                                    ),
+                                )
+                            }
+                        }
                     },
                     Vec::new(),
                 )

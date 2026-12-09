@@ -711,6 +711,54 @@ impl Probe for KubeProbe {
         })
     }
 
+    async fn init_finished(
+        &self,
+        namespace: &str,
+        selector: &str,
+        container: &str,
+    ) -> Result<Vec<(String, Option<jiff::Timestamp>)>, String> {
+        let pods = self
+            .reader
+            .list_in::<Pod>(namespace, &ListParams::default().labels(selector))
+            .await
+            .map_err(text)?;
+        Ok(pods
+            .items
+            .iter()
+            .filter(|p| p.metadata.deletion_timestamp.is_none())
+            .map(|pod| {
+                let ended = pod
+                    .status
+                    .iter()
+                    .flat_map(|s| s.init_container_statuses.iter().flatten())
+                    .find(|c| c.name == container)
+                    .and_then(|c| c.state.as_ref()?.terminated.as_ref())
+                    .and_then(|t| t.finished_at.as_ref())
+                    .and_then(|t| t.0.to_string().parse::<jiff::Timestamp>().ok());
+                (pod.metadata.name.clone().unwrap_or_default(), ended)
+            })
+            .collect())
+    }
+
+    async fn bundle_changed(&self, signer: &str) -> Result<Option<jiff::Timestamp>, String> {
+        let resource = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind::gvk("certificates.k8s.io", "v1", "ClusterTrustBundle"),
+            "clustertrustbundles",
+        );
+        let list = self
+            .reader
+            .list_dynamic(&resource, None, &ListParams::default())
+            .await
+            .map_err(text)?;
+        Ok(list
+            .items
+            .iter()
+            .filter(|b| b.data["spec"]["signerName"].as_str() == Some(signer))
+            .filter_map(|b| changed(&b.metadata))
+            .map(|t| t.as_jiff())
+            .max())
+    }
+
     async fn trust_bundles(&self, signer: &str) -> Result<usize, String> {
         let resource = ApiResource::from_gvk_with_plural(
             &GroupVersionKind::gvk("certificates.k8s.io", "v1", "ClusterTrustBundle"),

@@ -369,3 +369,22 @@ checks:
     when: "{{ params.globalViewers }}"
     check:
       issuerKeys: { namespace: "{{ params.namespace }}", service: idp, port: 443, path: /openid/v1/jwks }
+  # The egress gateway's pod merges the `servicedns` trust bundle into its
+  # trust once, in its init container, when it starts (installer/base.patch).
+  # The installer makes the authority that bundle holds once, valid for a
+  # year (`caValidity`, cmd/ate-setup/internal/steps/create.go in v1.0.1),
+  # and keeps it on every rerun; an admin who rotates it publishes a new
+  # root to the same bundle (internal/localca), which the bundle's object
+  # takes at once. The pod keeps what it merged, so after a rotation the
+  # door's certificate, signed by the new root, is refused by the gateway,
+  # and an actor's call to the door fails until the pod restarts. This
+  # compares the time the init container ended with the time the bundle
+  # last changed, and fails naming the pod to restart.
+  - id: egress-trust
+    when: "{{ params.globalViewers }}"
+    check:
+      bundleMerged:
+        namespace: "{{ params.namespace }}"
+        selector: app=atenet-egress
+        initContainer: merge-upstream-ca
+        signer: servicedns.podcert.ate.dev/identity

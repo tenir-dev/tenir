@@ -1259,7 +1259,12 @@ fn agent_substrate_s_new_checks_follow_the_record_and_wait_for_an_agent() {
             .cloned()
             .unwrap()
     };
-    let ids = ["router-identities", "access-policies", "issuer-keys"];
+    let ids = [
+        "router-identities",
+        "access-policies",
+        "issuer-keys",
+        "egress-trust",
+    ];
 
     let tasks = checks("agent-substrate/s3");
     for id in ids {

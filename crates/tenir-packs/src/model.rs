@@ -383,6 +383,19 @@ pub enum PlatformCheckKind {
         port: u16,
         path: String,
     },
+    /// Every pod of a selector merged a signer's trust bundle after the
+    /// bundle last changed: the init container `init_container` of each ran
+    /// to its end after that. A pod that merges the bundle once, at its
+    /// start, trusts an older one once the signer's authority is rotated,
+    /// and nothing restarts it.
+    BundleMerged {
+        namespace: String,
+        /// A label selector, such as `app=atenet-egress`.
+        selector: String,
+        #[serde(rename = "initContainer")]
+        init_container: String,
+        signer: String,
+    },
     /// A canary task runs a command in a sandbox.
     CanaryTask,
 }

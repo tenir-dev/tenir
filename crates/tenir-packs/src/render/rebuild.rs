@@ -322,6 +322,7 @@ fn wait(check: &PlatformCheckKind) -> Option<String> {
         | PlatformCheckKind::ArgumentList { .. }
         | PlatformCheckKind::AccessPolicies { .. }
         | PlatformCheckKind::IssuerKeys { .. }
+        | PlatformCheckKind::BundleMerged { .. }
         | PlatformCheckKind::CanaryTask => None,
     }
 }

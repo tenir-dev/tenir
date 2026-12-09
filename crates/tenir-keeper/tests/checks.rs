@@ -89,6 +89,10 @@ struct Fake {
     policies: BTreeMap<Option<String>, Bindings>,
     /// What the issuer's key set holds, or why it did not answer.
     issuer: Result<usize, String>,
+    /// When the `servicedns` trust bundle last changed.
+    bundle_changed: Option<jiff::Timestamp>,
+    /// The egress pods, and when each one's init container ended.
+    egress_pods: Vec<(String, Option<jiff::Timestamp>)>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -158,6 +162,17 @@ impl Fake {
             ]),
             policies: BTreeMap::new(),
             issuer: Ok(2),
+            bundle_changed: Some("2026-12-01T00:00:00Z".parse().unwrap()),
+            egress_pods: vec![
+                (
+                    "atenet-egress-a".into(),
+                    Some("2026-12-02T00:00:00Z".parse().unwrap()),
+                ),
+                (
+                    "atenet-egress-b".into(),
+                    Some("2026-12-02T00:01:00Z".parse().unwrap()),
+                ),
+            ],
             asked: Mutex::new(Vec::new()),
         }
     }
@@ -301,6 +316,22 @@ impl Probe for Fake {
             ("ate-system", "idp", 443, "/openid/v1/jwks")
         );
         Ok(self.issuer.clone())
+    }
+    async fn init_finished(
+        &self,
+        namespace: &str,
+        selector: &str,
+        container: &str,
+    ) -> Result<Vec<(String, Option<jiff::Timestamp>)>, String> {
+        assert_eq!(
+            (namespace, selector, container),
+            ("ate-system", "app=atenet-egress", "merge-upstream-ca")
+        );
+        Ok(self.egress_pods.clone())
+    }
+    async fn bundle_changed(&self, signer: &str) -> Result<Option<jiff::Timestamp>, String> {
+        assert_eq!(signer, "servicedns.podcert.ate.dev/identity");
+        Ok(self.bundle_changed)
     }
     async fn job(&self, _: &str, _: &str) -> Result<Option<JobState>, String> {
         Ok(Some(self.job.clone()))
@@ -977,9 +1008,14 @@ async fn substrate_checks(fake: impl FnOnce(&mut Fake)) -> BTreeMap<String, Chec
     let row = checks(probe).platform(&record, &lab(), &packs).await;
     row.into_iter()
         .filter(|r| {
-            ["router-identities", "access-policies", "issuer-keys"]
-                .iter()
-                .any(|c| r.name == format!("agent-substrate/{c}"))
+            [
+                "router-identities",
+                "access-policies",
+                "issuer-keys",
+                "egress-trust",
+            ]
+            .iter()
+            .any(|c| r.name == format!("agent-substrate/{c}"))
         })
         .map(|r| (r.name.trim_start_matches("agent-substrate/").to_owned(), r))
         .collect()
@@ -995,7 +1031,7 @@ fn only(found: &BTreeMap<String, CheckRecord>, name: &str) -> CheckRecord {
 #[tokio::test]
 async fn a_router_that_lists_the_rendered_identities_and_policies_that_equal_them_pass() {
     let found = substrate_checks(|_| {}).await;
-    assert_eq!(found.len(), 3, "{:?}", found.keys());
+    assert_eq!(found.len(), 4, "{:?}", found.keys());
     for (name, record) in &found {
         assert_eq!(
             record.result,
@@ -1217,10 +1253,14 @@ async fn a_platform_with_tasks_alone_asks_none_of_them_and_its_steps_leave_no_re
     let row = checks.platform(&record, &lab(), &packs).await;
     assert_eq!(failing(&row), Vec::<(String, String)>::new());
     assert!(
-        !row.iter()
-            .any(|r| ["router-identities", "access-policies", "issuer-keys"]
-                .iter()
-                .any(|c| r.name.ends_with(c))),
+        !row.iter().any(|r| [
+            "router-identities",
+            "access-policies",
+            "issuer-keys",
+            "egress-trust"
+        ]
+        .iter()
+        .any(|c| r.name.ends_with(c))),
         "{:?}",
         row.iter().map(|r| &r.name).collect::<Vec<_>>()
     );
@@ -1277,5 +1317,50 @@ async fn the_steps_of_a_platform_with_agents_run_them() {
     assert!(
         found.iter().all(|r| r.result == CheckResult::Passed),
         "{found:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_egress_pod_that_merged_the_bundle_before_it_changed_fails_and_is_named() {
+    let found = substrate_checks(|f| {
+        // The authority was rotated after pod b started.
+        f.bundle_changed = Some("2026-12-02T00:00:30Z".parse().unwrap());
+    })
+    .await;
+    let record = only(&found, "egress-trust");
+    assert_eq!(record.result, CheckResult::Failed);
+    let said = &record.evidence;
+    assert!(
+        said.contains("trust bundle changed at 2026-12-02T00:00:30Z")
+            && said.contains("atenet-egress-a merged it at 2026-12-02T00:00:00Z")
+            && !said.contains("atenet-egress-b")
+            && said.contains("restart that pod"),
+        "{said}"
+    );
+    // Both are older than the bundle.
+    let both = substrate_checks(|f| {
+        f.bundle_changed = Some("2026-12-03T00:00:00Z".parse().unwrap());
+    })
+    .await;
+    assert!(
+        only(&both, "egress-trust")
+            .evidence
+            .contains("restart those pods")
+    );
+}
+
+#[tokio::test]
+async fn an_egress_pod_still_starting_or_none_at_all_is_not_a_pass() {
+    let starting = substrate_checks(|f| f.egress_pods[0].1 = None).await;
+    assert_eq!(only(&starting, "egress-trust").result, CheckResult::Unknown);
+    let none = substrate_checks(|f| f.egress_pods.clear()).await;
+    assert_eq!(only(&none, "egress-trust").result, CheckResult::Failed);
+    let bundle = substrate_checks(|f| f.bundle_changed = None).await;
+    assert_eq!(only(&bundle, "egress-trust").result, CheckResult::Failed);
+    let unreachable = substrate_checks(|f| f.unreachable = true).await;
+    // The stand-in's pods are read even then; only the error cases are the probe's.
+    assert_ne!(
+        only(&unreachable, "egress-trust").result,
+        CheckResult::Failed
     );
 }
