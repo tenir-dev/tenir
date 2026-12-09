@@ -1992,7 +1992,7 @@ mod tests {
         let packs = Index::builtin().unwrap();
         let text = |t: &str| Parameter::Text(t.to_owned());
         let mut platform: Platform = serde_saphyr::from_str(
-            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.8.1\ncomponents: []\n",
+            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.8.2\ncomponents: []\n",
         )
         .unwrap();
         let release = packs
