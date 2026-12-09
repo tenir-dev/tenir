@@ -90,6 +90,35 @@ pub struct Planned {
     pub steps: Vec<PlannedStep>,
 }
 
+/// One parameter of a settings change: its value in `platform.yaml` and the
+/// one the planner works out, each absent when empty, and the class and undo
+/// that the pack gives a change of it, by which the gate judges it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Setting {
+    pub parameter: String,
+    pub from: Option<Parameter>,
+    pub to: Option<Parameter>,
+    pub class: ChangeClass,
+    pub undo: UndoKind,
+}
+
+/// A component installed at this release's version whose settings the
+/// workloads changed: one pull request that changes its parameters in
+/// `platform.yaml`, with no change marker. Argo CD then applies the objects
+/// of `steps` again, and their Jobs run again, since a changed Job is created
+/// anew.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    /// The entry as `platform.yaml` holds it once the change merges.
+    pub component: Component,
+    pub changes: Vec<Setting>,
+    /// The pack's install steps that render a changed parameter, in the
+    /// pack's order, each with the strictest class and undo among them.
+    pub steps: Vec<PlannedStep>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
@@ -97,6 +126,10 @@ pub struct Plan {
     #[serde(skip)]
     pub copies: Vec<Copy>,
     pub components: Vec<Planned>,
+    /// The settings changes of installed components, which come before the
+    /// components' changes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<Settings>,
     /// For ops: what will be installed, with which privileges, at what cost.
     pub summary: Vec<String>,
     /// What the charter's pins hold back, and why.
@@ -105,7 +138,7 @@ pub struct Plan {
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
+        self.components.is_empty() && self.settings.is_empty()
     }
 }
 
@@ -435,6 +468,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     Plan {
         copies,
         components,
+        settings: Vec::new(),
         summary,
         blocked,
     }
