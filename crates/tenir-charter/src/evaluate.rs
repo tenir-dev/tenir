@@ -479,12 +479,15 @@ impl Judge<'_> {
     /// The agents the workload reaches: each of them is an agent in the
     /// record that lists this workload among its callers.
     ///
-    /// A `resize` (a change of the allocation alone) passes an entry whose
-    /// agent no longer lists the workload: the agent's team revoked it, and
-    /// the keeper's own resize of the caller would be refused each time. An
-    /// agent that is gone, or is no agent, or is only declared, still
-    /// refuses it.
+    /// A `resize` (a change of the allocation alone) passes every entry that
+    /// no longer holds: the agent dropped the workload, was retired, became a
+    /// task or is only declared. The agent's team may do each of these on its
+    /// own, and the keeper's own resize of the caller would be refused each
+    /// time. Any other change of the caller is refused until the entry goes.
     fn agent_reach(&self, w: &WorkloadRef, workload: &Workload, resize: bool) -> Option<String> {
+        if resize {
+            return None;
+        }
         let me = Caller::Workload(w.clone());
         for named in &workload.reach.agents {
             let Some(agent) = self.head.workloads.get(named) else {
@@ -507,7 +510,7 @@ impl Judge<'_> {
                 .serve
                 .as_ref()
                 .is_some_and(|serve| serve.callers.contains(&me));
-            if !lists && !resize {
+            if !lists {
                 return Some(format!(
                     "it may reach agent {named}, which does not list {w} among its callers: remove it from reach.agents, or ask its team to list {w} again"
                 ));
@@ -862,14 +865,18 @@ fn beyond_charter(
                     out.push((
                         ChangeClass::Allocation,
                         format!(
-                            "{} {} of {} CPU and {} exceed {team}'s allocation of {} CPU, {} and {} runs at once",
+                            "{} {} of {} CPU and {} exceed {team}'s allocation of {} CPU, {}{}",
                             a.at_once,
                             if agent { "sessions" } else { "runs" },
                             a.cpu,
                             a.memory,
                             share.cpu,
                             share.memory,
-                            share.at_once
+                            if agent {
+                                String::new()
+                            } else {
+                                format!(" and {} runs at once", share.at_once)
+                            }
                         ),
                     ));
                 } else {
@@ -901,12 +908,23 @@ fn beyond_charter(
                         out.push((
                             ChangeClass::Allocation,
                             format!(
-                                "with {team}'s other workloads it takes {}m CPU, {}Mi and {at_once} runs at once, beyond {team}'s allocation of {} CPU, {} and {} runs at once",
+                                "with {team}'s other workloads it takes {}m CPU, {}Mi{}, beyond {team}'s allocation of {} CPU, {}{}",
                                 cpu,
                                 mib(memory),
+                                // An agent's `atOnce` counts sessions, which
+                                // are no runs: only tasks count here.
+                                if agent {
+                                    String::new()
+                                } else {
+                                    format!(" and {at_once} runs at once")
+                                },
                                 share.cpu,
                                 share.memory,
-                                share.at_once
+                                if agent {
+                                    String::new()
+                                } else {
+                                    format!(" and {} runs at once", share.at_once)
+                                }
                             ),
                         ));
                     }

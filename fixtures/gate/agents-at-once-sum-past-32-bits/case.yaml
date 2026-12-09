@@ -15,4 +15,4 @@ expect:
   - change: workload growth/digest-c declared
     outcome: needs
     from: [ops]
-    why: "6000006001m CPU, 6000012289Mi and 1 runs at once, beyond growth's allocation"
+    why: "6000006001m CPU, 6000012289Mi, beyond growth's allocation"

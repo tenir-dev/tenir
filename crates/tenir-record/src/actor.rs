@@ -22,15 +22,19 @@ pub const RUN_ID_LEN: usize = 20;
 
 /// The longest suffix Tenir gives a run that is not the workload's own: a
 /// scenario's, `s`, six hexadecimal digits, a hyphen and the run id, and a
-/// trial's, `t`, up to six digits of the pull request's number, a hyphen and
-/// the run id.
+/// trial's, `t`, up to six digits of the pull request's number (a number of
+/// seven digits is past what this holds: such a run's actor is named like one
+/// whose name does not fit), a hyphen and the run id.
 pub const LONGEST_RUN_SUFFIX: usize = 1 + 6 + 1 + RUN_ID_LEN;
 
 /// The longest name a workload can have and still carry it whole in every
 /// actor its runs have: 63, the most a Kubernetes name holds, less the
-/// separator and the longest suffix. A plain run takes less, so a task with a
-/// longer name still runs, and the gate refuses only a task with such a name
-/// that reaches agents.
+/// separator and the longest suffix. A task with a longer name still runs, as
+/// on `main`: a plain run whose name with `--` would pass 63 is named with one
+/// hyphen, and a scenario's or a trial's run with the workload's name cut.
+/// Such an actor holds no `--` that Tenir put there, so the door reads it as
+/// belonging to no workload, and it cannot call an agent: the gate refuses a
+/// task with such a name only when it reaches agents.
 pub const WORKLOAD_NAME_MAX_FOR_RUNS: usize = Name::MAX - SEPARATOR.len() - LONGEST_RUN_SUFFIX;
 
 /// Whether `suffix` is one that Tenir names an actor with: it holds no `--`,

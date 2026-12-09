@@ -50,18 +50,25 @@ const SEPARATOR: &str = tenir_record::actor::SEPARATOR;
 const LEGACY_SEPARATOR: &str = "-";
 
 /// A run's task name, which AX also gives to its actor: the workload's name,
-/// two hyphens and the run's id.
+/// two hyphens and the run's id. When that is longer than 63, the most a
+/// Kubernetes name holds (a workload's name of 42 characters, the most it may
+/// have, and a run's id of 20 make 64), the name has the one hyphen it has on
+/// `main`: it holds no `--` that Tenir put there, so the door reads an actor
+/// that belongs to no workload, and the task runs as it does today.
 pub fn task_name(workload: &str, run: &str) -> String {
-    format!("{workload}{SEPARATOR}{run}")
+    actor::name(workload, run).unwrap_or_else(|| format!("{workload}{LEGACY_SEPARATOR}{run}"))
 }
 
 /// The names a run's task and actor can carry, the current one first: the
 /// legacy one is for a run that started before the double hyphen.
-pub fn task_names(workload: &str, run: &str) -> [String; 2] {
-    [
-        task_name(workload, run),
-        format!("{workload}{LEGACY_SEPARATOR}{run}"),
-    ]
+/// The two are one for a name that does not fit with `--`.
+pub fn task_names(workload: &str, run: &str) -> Vec<String> {
+    let mut names = vec![task_name(workload, run)];
+    let legacy = format!("{workload}{LEGACY_SEPARATOR}{run}");
+    if !names.contains(&legacy) {
+        names.push(legacy);
+    }
+    names
 }
 
 /// A run's task, from the template: its name is the template's, two hyphens
@@ -108,9 +115,11 @@ fn is_other_run(template: &TaskTemplate, name: &str, run: &str) -> bool {
 /// cut and its hyphens run together, so that no `--` is left and the door
 /// reads an actor that belongs to no workload and refuses it.
 fn actor_stem(workload: &str, suffix: &str) -> String {
-    let whole = format!("{workload}{SEPARATOR}{suffix}");
-    if whole.len() + 1 + actor::RUN_ID_LEN <= Name::MAX {
-        return whole;
+    if let Some(whole) = actor::name(
+        workload,
+        &format!("{suffix}-{}", "0".repeat(actor::RUN_ID_LEN)),
+    ) {
+        return whole[..whole.len() - 1 - actor::RUN_ID_LEN].to_owned();
     }
     let room = Name::MAX - 1 - actor::RUN_ID_LEN - 1 - suffix.len();
     let mut cut = workload[..workload.len().min(room)].to_owned();
@@ -1278,8 +1287,88 @@ mod tests {
         assert!(!is_run_task("release-notes", new));
         assert!(!is_run_task("release-notes", old));
         // The legacy name of a run is the other names' current form.
-        let [current, legacy] = task_names("release-notes-1a2b", "20261120t070003-7f3a");
-        assert_eq!((current.as_str(), legacy.as_str()), (new, old));
+        assert_eq!(
+            task_names("release-notes-1a2b", "20261120t070003-7f3a"),
+            [new, old]
+        );
+    }
+
+    #[test]
+    fn a_pull_request_of_seven_digits_is_past_what_a_trial_s_name_holds() {
+        let id = "20261120t070003-7f3a";
+        let capped = "a".repeat(actor::WORKLOAD_NAME_MAX_FOR_RUNS);
+        let mut run = Run::new(
+            &format!("growth/{capped}"),
+            id,
+            template(),
+            exit(),
+            Duration::from_secs(1),
+        );
+        run.suffix = Some("t1234567".into());
+        let actor = run.task_name();
+        // 33 + `--` + 8 + `-` + 20 = 64: the cut name, with no `--`.
+        assert!(actor.len() <= 63, "{actor}");
+        assert!(!actor.contains("--"), "{actor}");
+        assert_eq!(actor::workload_of(&actor), None);
+        assert!(actor.ends_with(&format!("-t1234567-{id}")), "{actor}");
+    }
+
+    #[test]
+    fn a_name_that_does_not_fit_with_a_double_hyphen_keeps_its_name_on_main() {
+        let id = "20261120t070003-7f3a";
+        // 41 characters: `--` and the id make 63, and fit.
+        let fits = "a".repeat(41);
+        let name = task_name(&fits, id);
+        assert_eq!(name, format!("{fits}--{id}"));
+        assert_eq!(name.len(), 63);
+        assert!(is_run_task(&fits, &name));
+        // 42, the most a workload's name may hold: one hyphen make 63, the
+        // `--` would make 64. The task is named as on `main`.
+        let widest = "a".repeat(42);
+        let name = task_name(&widest, id);
+        assert_eq!(name, format!("{widest}-{id}"));
+        assert_eq!(name.len(), 63);
+        // The door reads no workload, and the run is still the task's own.
+        assert_eq!(actor::workload_of(&name), None);
+        assert!(is_run_task(&widest, &name));
+        assert!(!is_run_task(&fits, &name));
+        assert_eq!(task_names(&widest, id), std::slice::from_ref(&name));
+        // A Run and its task agree, and it finds the sweep's leftovers.
+        let mut t = template();
+        t.name = widest.clone();
+        assert_eq!(task(&t, id).name, name);
+        let run = Run::new(
+            &format!("growth/{widest}"),
+            id,
+            t,
+            exit(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(run.task_name(), name);
+        assert!(run.is_other_run(&name.replace(id, "20261120t060000-0001")));
+        assert!(!run.is_other_run(&name));
+        // Whatever the form, the gate's cap of 33 for a task that reaches
+        // agents leaves room for the longest run: every form carries whole.
+        let capped = "a".repeat(actor::WORKLOAD_NAME_MAX_FOR_RUNS);
+        let mut t = template();
+        t.name = capped.clone();
+        assert_eq!(
+            actor::workload_of(&task(&t, id).name),
+            Some(capped.as_str())
+        );
+        for suffix in [Some("s1f2e3d"), Some("t123456"), None] {
+            let mut run = Run::new(
+                &format!("growth/{capped}"),
+                id,
+                t.clone(),
+                exit(),
+                Duration::from_secs(1),
+            );
+            run.suffix = suffix.map(Into::into);
+            let actor = run.task_name();
+            assert!(actor.len() <= 63, "{actor}");
+            assert_eq!(actor::workload_of(&actor), Some(capped.as_str()), "{actor}");
+        }
     }
 
     #[test]

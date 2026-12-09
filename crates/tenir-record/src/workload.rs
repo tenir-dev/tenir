@@ -786,6 +786,21 @@ mod tests {
     }
 
     #[test]
+    fn two_quantities_of_one_amount_are_one_session_version() {
+        let image = format!("ghcr.io/acme/agent@{DIGEST}");
+        let with = |cpu: &str, at_once: u32| {
+            workload(
+                &format!("allocation: {{ cpu: \"{cpu}\", memory: 2Gi, atOnce: {at_once} }}\n"),
+                &image,
+            )
+        };
+        // `500m` and `0.5` are the same amount, and a resize of `atOnce` is
+        // no new version.
+        assert!(with("500m", 1).same_session_version(&with("0.5", 3)));
+        assert!(!with("500m", 1).same_session_version(&with("1", 1)));
+    }
+
+    #[test]
     fn completeness_follows_from_the_content() {
         let pinned = format!("ghcr.io/acme/agent@{DIGEST}");
         let filled = "run: { finishWithin: 10m }\nallocation: { cpu: 1, memory: 2Gi, atOnce: 1 }\n";
