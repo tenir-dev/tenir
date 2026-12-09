@@ -2,9 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! One pass of a team's session driver over its agents: while this replica
-//! holds the lease, read the agents' ConfigMaps and make sure Substrate holds
-//! the templates their files give. The `tenir session-driver` mode runs it
-//! every half minute, beside the loop that renews the lease.
+//! holds the lease, read the agents' ConfigMaps, make sure Substrate holds
+//! the templates their files give, and bring every session's egress policy
+//! to its agent's rules (design 19.12), so that a changed reach, a narrowed
+//! one included, holds for every session, running or suspended, within one
+//! pass. The `tenir session-driver` mode runs it every half minute, beside the
+//! loop that renews the lease.
+//!
+//! The cost of a pass, for `V` versions and `N` sessions in all: one
+//! `GetActorTemplate` for each version (and a create for each one Substrate
+//! lacks), one `ListActors` for the team (one call for each page), and one
+//! `GetActorEgressPolicy` for each session. Only a session whose policy
+//! differs costs two calls more (a read and an `UpdateActorEgressPolicy`),
+//! and one whose policy is missing one more (`CreateActorEgressPolicy`). So
+//! `V + N + 1` calls when nothing changed.
 //!
 //! A pass changes nothing that is already as the files say, so it can run
 //! as often as it likes and after any handover.
@@ -31,7 +42,7 @@ use tenir_record::agent::DriverFile;
 
 use crate::Error;
 use crate::config::{AgentSource, Refused};
-use crate::driver::{Driver, TemplateOutcome};
+use crate::driver::{Driver, Reach, TemplateOutcome};
 use crate::leader::{Leadership, Lease};
 
 /// What one pass found and did.
@@ -64,6 +75,9 @@ pub struct AgentTick {
     /// What became of each version's template, the ones that cannot be used
     /// among them.
     pub templates: Result<Vec<TemplateOutcome>, Error>,
+    /// What became of each session's egress policy, or why the sessions
+    /// could not be listed.
+    pub reach: Result<Vec<Reach>, String>,
 }
 
 /// The last file an agent was served from, and its ConfigMap.
@@ -200,6 +214,8 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             agents: Vec::new(),
             refused,
         };
+        // One list of the team's actors for the pass.
+        let actors = self.driver.actors().await.map_err(|e| e.to_string());
         for (config_map, file, from_last_file) in served {
             // The lease may have run out during the pass.
             if !self.leadership().acting() {
@@ -207,12 +223,17 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 break;
             }
             let templates = self.driver.ensure_templates(&file).await;
+            let reach = match &actors {
+                Ok(actors) => Ok(self.driver.bring_reach(&file, actors).await),
+                Err(e) => Err(e.clone()),
+            };
             tick.agents.push(AgentTick {
                 agent: file.agent.clone(),
                 config_map,
                 file,
                 from_last_file,
                 templates,
+                reach,
             });
         }
         Ok(tick)
