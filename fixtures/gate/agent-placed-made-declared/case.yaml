@@ -1,0 +1,6 @@
+# Growth takes the resume time out of release-helper, which is placed: the gate refuses it as it refuses any accepted workload made only declared, and the placement adds no error of its own.
+base: agents-placed
+author: alice
+passes: false
+expect:
+  - { change: "workload growth/release-helper changed: serve", outcome: refused, why: "not ready to accept: it still needs a resume time" }

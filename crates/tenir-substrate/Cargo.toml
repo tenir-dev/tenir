@@ -27,9 +27,13 @@ prost-types.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+rustls.workspace = true
+tokio = { workspace = true, features = ["time", "net"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "ring", "tls12"] }
 tonic = { workspace = true, features = ["tls-ring"] }
 tonic-prost.workspace = true
+tower.workspace = true
 
 [build-dependencies]
 protox.workspace = true
@@ -37,7 +41,6 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring", "pem"] }
-rustls.workspace = true
 tempfile.workspace = true
 tenir-ax.workspace = true
 tokio = { workspace = true, features = ["net", "test-util"] }

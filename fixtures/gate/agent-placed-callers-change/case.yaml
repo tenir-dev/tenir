@@ -1,0 +1,6 @@
+# Growth changes the callers of release-helper, which is placed: the change waits in the record, and the generated tree, the agent's file and the door's routes, is left as it is.
+base: agents-placed
+author: alice
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: serve", outcome: allowed, why: "team growth: alice is the author" }

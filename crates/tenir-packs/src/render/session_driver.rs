@@ -1,0 +1,369 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A team's session driver, as the renderer puts it into the record (design
+//! sections 5, 19.6 and 19.9): the objects of `tenir session-driver` under
+//! `system/tenir-runs-<team>/`, which Argo CD applies. A team has them from
+//! its first placed agent to its last.
+//!
+//! - `session-driver.yaml`: the account, its Role and RoleBinding, the
+//!   headless Service, the Deployment of two replicas, a disruption budget
+//!   and a network policy.
+//! - `scenario.yaml`: the team's scenario account (design 19.10).
+//! - `namespace.yaml`: the team's runs namespace, for a team that has no task
+//!   and so no `runs.yaml`.
+//!
+//! What the Deployment runs is what the command takes: its arguments and
+//! environment are the ones `crates/tenir/src/cmd/session_driver.rs` reads,
+//! and a test in `crates/tenir` parses them with the command's own parser.
+//! Where design 19.6 names something the command has no flag for yet, nothing
+//! here invents one.
+
+use serde_json::{Map, Value, json};
+use tenir_record::Name;
+use tenir_record::agent::SCENARIO_ACCOUNT;
+
+use super::workload::runs_namespace;
+
+/// The Deployment, the Service, the account and the Role share this name.
+pub const NAME: &str = "session-driver";
+/// The label that selects the driver's pods.
+pub const POD_LABEL: &str = "app.kubernetes.io/name";
+/// The driver's port: gRPC over TLS, for the door alone (design 19.6).
+pub const GRPC_PORT: u16 = 9001;
+/// The probes' port, plain HTTP, for the kubelet alone.
+pub const PROBES_PORT: u16 = 8080;
+/// How many replicas a team's driver has: one leads, one waits.
+pub const REPLICAS: u32 = 2;
+/// How long a new replica is ready before an old one is stopped, in
+/// seconds: long enough for the door's DNS to have seen it, since a
+/// cluster's DNS may keep an answer that long (design 19.9). A shorter wait
+/// costs refused requests during a rollout, never two writers.
+pub const MIN_READY_SECONDS: u32 = 30;
+/// The lease's length in seconds, which design 19.9 fixes at 15 and the
+/// command takes as `--lease-seconds`.
+pub const LEASE_SECONDS: u64 = 15;
+/// The name of the lease, which is the command's default for `--lease`.
+pub const LEASE_NAME: &str = "tenir-session-driver";
+/// What one replica asks for, and may use. The team's quota counts both.
+pub const CPU_M: u64 = 100;
+pub const MEMORY_MI: u64 = 128;
+pub const LIMIT_MI: u64 = 256;
+/// How many of the driver's pods the team's quota admits at once: its
+/// replicas, and one more for a rollout, which starts a new pod before it
+/// stops an old one (design 19.13).
+pub const QUOTA_PODS: u64 = REPLICAS as u64 + 1;
+
+/// The name of a team's quota, a task team's and an agent team's alike.
+pub const QUOTA: &str = "tenir-runs";
+
+/// Where the pod mounts the token for Agent Substrate's API, and the trust
+/// bundle that its certificate is verified against: the command's defaults
+/// for `--token-file` and `--ca-file`.
+const TOKEN_DIR: &str = "/var/run/secrets/ateapi";
+const CA_DIR: &str = "/run/servicedns-ca";
+/// Where the pod's certificate from the `servicedns` signer is mounted.
+const SERVING_DIR: &str = "/run/session-driver/serving";
+/// The signer of the certificates for the names of Services, as the door's.
+const SIGNER: &str = "servicedns.podcert.ate.dev/identity";
+
+/// What a team's driver needs from the platform.
+pub struct On<'a> {
+    /// Tenir's own image, the one the keeper runs.
+    pub tenir_image: &'a str,
+    /// Agent Substrate's namespace, where its API runs.
+    pub substrate_namespace: &'a str,
+    /// The door's namespace, whose pods alone may call the driver.
+    pub door_namespace: &'a str,
+    /// The Secret that the charter names for Tenir's image, if it does.
+    pub pull_secret: Option<&'a str>,
+}
+
+/// The arguments of the driver's container: the command and the flags it
+/// takes, apart from the ones that its environment sets.
+pub fn args(substrate_namespace: &str) -> Vec<String> {
+    [
+        "session-driver",
+        "--substrate-namespace",
+        substrate_namespace,
+        "--lease-seconds",
+        &LEASE_SECONDS.to_string(),
+    ]
+    .iter()
+    .map(|a| (*a).to_owned())
+    .collect()
+}
+
+/// How long a replica has to stop, in seconds. The command stops within a
+/// third of the lease, so the default of 30 holds for a lease up to 15
+/// seconds, and a longer lease gets the time it needs.
+pub fn grace_seconds(lease_seconds: u64) -> u64 {
+    (lease_seconds / 3 + 25).max(30)
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => unreachable!("every object is a JSON object"),
+    }
+}
+
+fn managed(team: &Name) -> Value {
+    json!({ "app.kubernetes.io/managed-by": "tenir", "tenir.dev/team": team.as_str() })
+}
+
+fn pod_labels() -> Value {
+    json!({ POD_LABEL: NAME, "app.kubernetes.io/managed-by": "tenir" })
+}
+
+/// The team's runs namespace, for a team that has none from its tasks,
+/// with its quota: the driver's pods during a rollout, and no more, as a
+/// task team's quota counts its run drivers.
+pub fn namespace(team: &Name) -> Vec<Map<String, Value>> {
+    let mut labels = managed(team);
+    labels["pod-security.kubernetes.io/enforce"] = json!("restricted");
+    vec![
+        object(json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": runs_namespace(team), "labels": labels },
+        })),
+        object(json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": QUOTA, "namespace": runs_namespace(team), "labels": managed(team) },
+            "spec": { "hard": {
+                "pods": QUOTA_PODS.to_string(),
+                "requests.cpu": format!("{}m", QUOTA_PODS * CPU_M),
+                "requests.memory": format!("{}Mi", QUOTA_PODS * MEMORY_MI),
+                "limits.memory": format!("{}Mi", QUOTA_PODS * LIMIT_MI),
+            } },
+        })),
+    ]
+}
+
+/// The team's scenario account: the trial, scenario and `tenir call` Jobs
+/// run as it, and the door tells the driver that it is the caller (design
+/// 19.10). It holds no right in Kubernetes.
+pub fn scenario(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
+    let mut account = json!({
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": {
+            "name": SCENARIO_ACCOUNT,
+            "namespace": runs_namespace(team),
+            "labels": managed(team),
+        },
+    });
+    if let Some(secret) = on.pull_secret {
+        account["imagePullSecrets"] = json!([{ "name": secret }]);
+    }
+    vec![object(account)]
+}
+
+/// The driver's objects.
+pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
+    let namespace = runs_namespace(team);
+    let managed = managed(team);
+    let selector = json!({ POD_LABEL: NAME });
+    let mut account = json!({
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": { "name": NAME, "namespace": namespace, "labels": managed },
+    });
+    // Tenir names the Secret and makes none: the user makes it in this
+    // namespace, as in Tenir's own (design 19.6).
+    if let Some(secret) = on.pull_secret {
+        account["imagePullSecrets"] = json!([{ "name": secret }]);
+    }
+    vec![
+        object(account),
+        // Only what the command calls. It lists the team's agents'
+        // ConfigMaps by their label (`ConfigMaps::agents`); it creates its
+        // Lease once, then reads and replaces it (`Writer::take_lease`,
+        // `hand_back_lease`); and it creates and patches Events in its own
+        // namespace, which the driver's Events pull request writes. It reads
+        // no pod: Agent Substrate's API is its only other way out, with its
+        // own token.
+        object(json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": { "name": NAME, "namespace": namespace, "labels": managed },
+            "rules": [
+                { "apiGroups": [""], "resources": ["configmaps"], "verbs": ["list"] },
+                { "apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["create"] },
+                { "apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
+                  "resourceNames": [LEASE_NAME], "verbs": ["get", "update"] },
+                { "apiGroups": [""], "resources": ["events"], "verbs": ["create", "patch"] },
+            ],
+        })),
+        object(json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": { "name": NAME, "namespace": namespace, "labels": managed },
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": NAME },
+            "subjects": [{ "kind": "ServiceAccount", "name": NAME, "namespace": namespace }],
+        })),
+        // Headless: the door's cluster holds each replica and finds the
+        // leader by gRPC's health check on this port (design 19.9). A
+        // replica that is not ready is not listed.
+        object(json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": NAME, "namespace": namespace, "labels": managed },
+            "spec": {
+                "clusterIP": "None",
+                "publishNotReadyAddresses": false,
+                "selector": selector,
+                "ports": [{ "name": "grpc", "port": GRPC_PORT, "targetPort": GRPC_PORT, "protocol": "TCP" }],
+            },
+        })),
+        object(json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": NAME, "namespace": namespace, "labels": managed },
+            "spec": {
+                "replicas": REPLICAS,
+                // The default rolling update, which for two replicas is one
+                // pod more and none less (25% of two, rounded up and down):
+                // a new replica starts beside both old ones, and an old one
+                // stops only once the new one has been ready for
+                // `minReadySeconds`. A replica's readiness does not follow
+                // the lease, so the new one is ready as a standby before an
+                // old one goes.
+                "minReadySeconds": MIN_READY_SECONDS,
+                "selector": { "matchLabels": selector },
+                "template": {
+                    "metadata": { "labels": pod_labels() },
+                    "spec": {
+                        "serviceAccountName": NAME,
+                        "enableServiceLinks": false,
+                        "securityContext": {
+                            "runAsNonRoot": true,
+                            "runAsUser": 10001,
+                            "runAsGroup": 10001,
+                            "seccompProfile": { "type": "RuntimeDefault" },
+                        },
+                        // The command stops within a third of the lease.
+                        "terminationGracePeriodSeconds": grace_seconds(LEASE_SECONDS),
+                        "topologySpreadConstraints": [{
+                            "maxSkew": 1,
+                            "topologyKey": "kubernetes.io/hostname",
+                            "whenUnsatisfiable": "ScheduleAnyway",
+                            "labelSelector": { "matchLabels": selector },
+                        }],
+                        "containers": [{
+                            "name": NAME,
+                            "image": on.tenir_image,
+                            "args": args(on.substrate_namespace),
+                            "env": [
+                                { "name": "POD_NAME", "valueFrom": { "fieldRef": { "fieldPath": "metadata.name" } } },
+                                { "name": "POD_NAMESPACE", "valueFrom": { "fieldRef": { "fieldPath": "metadata.namespace" } } },
+                                { "name": "TENIR_TEAM", "value": team.as_str() },
+                            ],
+                            "ports": [
+                                { "name": "grpc", "containerPort": GRPC_PORT },
+                                { "name": "probes", "containerPort": PROBES_PORT },
+                            ],
+                            // Ready on the leader and the standby alike, and
+                            // alive while the loop that keeps the lease goes
+                            // round: neither probe says who leads.
+                            "readinessProbe": {
+                                "httpGet": { "path": "/readyz", "port": "probes" },
+                                "periodSeconds": 10,
+                                "timeoutSeconds": 1,
+                                "failureThreshold": 3,
+                            },
+                            "livenessProbe": {
+                                "httpGet": { "path": "/healthz", "port": "probes" },
+                                "periodSeconds": 10,
+                                "timeoutSeconds": 1,
+                                "failureThreshold": 3,
+                            },
+                            "resources": {
+                                "requests": { "cpu": format!("{CPU_M}m"), "memory": format!("{MEMORY_MI}Mi") },
+                                "limits": { "memory": format!("{LIMIT_MI}Mi") },
+                            },
+                            "securityContext": {
+                                "allowPrivilegeEscalation": false,
+                                "readOnlyRootFilesystem": true,
+                                "runAsNonRoot": true,
+                                "capabilities": { "drop": ["ALL"] },
+                            },
+                            "volumeMounts": [
+                                { "name": "ateapi-token", "mountPath": TOKEN_DIR, "readOnly": true },
+                                { "name": "servicedns-ca", "mountPath": CA_DIR, "readOnly": true },
+                                { "name": "serving", "mountPath": SERVING_DIR, "readOnly": true },
+                            ],
+                        }],
+                        "volumes": [
+                            // The account's token for Agent Substrate's API.
+                            { "name": "ateapi-token", "projected": { "sources": [{
+                                "serviceAccountToken": {
+                                    "audience": format!("api.{}.svc", on.substrate_namespace),
+                                    "expirationSeconds": 3600,
+                                    "path": "token",
+                                } }] } },
+                            // What the API's certificate is verified against.
+                            { "name": "servicedns-ca", "projected": { "sources": [{
+                                "clusterTrustBundle": {
+                                    "signerName": SIGNER,
+                                    "labelSelector": { "matchLabels": { "podcert.ate.dev/canarying": "live" } },
+                                    "path": "trust-bundle.pem",
+                                } }] } },
+                            // The driver's certificate, for the name of its
+                            // Service: session-driver.tenir-runs-<team>.svc.
+                            { "name": "serving", "projected": { "sources": [{
+                                "podCertificate": {
+                                    "signerName": SIGNER,
+                                    "keyType": "ECDSAP256",
+                                    "credentialBundlePath": "credential-bundle.pem",
+                                } }] } },
+                        ],
+                    },
+                },
+            },
+        })),
+        object(json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": { "name": NAME, "namespace": namespace, "labels": managed },
+            "spec": { "minAvailable": 1, "selector": { "matchLabels": selector } },
+        })),
+        // The door's pods reach the driver on its port, and no pod reaches
+        // the probes' port: the kubelet's probes come from the node, which
+        // this policy does not name. A network plugin that also blocks the
+        // node's probes needs a rule of its own for it.
+        object(json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": { "name": NAME, "namespace": namespace, "labels": managed },
+            "spec": {
+                "podSelector": { "matchLabels": selector },
+                "policyTypes": ["Ingress"],
+                "ingress": [{
+                    "from": [{ "namespaceSelector": { "matchLabels": {
+                        "kubernetes.io/metadata.name": on.door_namespace } } }],
+                    "ports": [{ "protocol": "TCP", "port": GRPC_PORT }],
+                }],
+            },
+        })),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grace_seconds;
+
+    #[test]
+    fn the_grace_period_follows_the_lease() {
+        assert_eq!(grace_seconds(15), 30);
+        assert_eq!(grace_seconds(60), 45);
+        assert_eq!(grace_seconds(300), 125);
+        // A third of the lease, which the command's stop is bounded by,
+        // always fits with room to spare.
+        for lease in [6, 15, 90, 3600] {
+            assert!(grace_seconds(lease) > lease / 3 + 20, "{lease}");
+        }
+    }
+}

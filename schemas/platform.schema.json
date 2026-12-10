@@ -3,6 +3,13 @@
   "title": "Platform",
   "type": "object",
   "properties": {
+    "agents": {
+      "description": "The agents whose files and whose team's session driver are on the\nplatform, each as it was last accepted. An agent is not wrapped and\nhas no run: Agent Substrate runs its image as it was accepted, one\ncopy for each session.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PlacedAgent"
+      }
+    },
     "build": {
       "description": "Set while the first build of an empty cluster is under way, from the\npull request that opens it to the one that ends it, done or undone.\nIts components are in the build's order, and none carries `change`.",
       "anyOf": [
@@ -68,6 +75,11 @@
         "entry",
         "from"
       ]
+    },
+    "Caller": {
+      "description": "A caller of an agent: team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account.",
+      "type": "string",
+      "pattern": "^(pod:[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?|[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"
     },
     "Component": {
       "type": "object",
@@ -217,6 +229,36 @@
         "entry"
       ]
     },
+    "Keep": {
+      "description": "What each session of an agent keeps.",
+      "type": "object",
+      "properties": {
+        "files": {
+          "description": "The directories that survive a suspend, a new version, a replaced\nworker and a Substrate upgrade. Nothing else does.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/KeptDir"
+          }
+        },
+        "saveEvery": {
+          "description": "How often a session that never goes idle is saved: a suspend that\nwaits until its files are in storage.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "KeptDir": {
+      "description": "An absolute directory that a session keeps, such as /data.",
+      "type": "string",
+      "pattern": "^(/[A-Za-z0-9._-]+)+/?$"
+    },
     "Name": {
       "description": "Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.",
       "type": "string",
@@ -241,6 +283,21 @@
           "additionalProperties": {
             "type": "string"
           }
+        }
+      ]
+    },
+    "Per": {
+      "description": "What one actor serves.",
+      "oneOf": [
+        {
+          "description": "One actor for each caller and `Tenir-Session` value.",
+          "type": "string",
+          "const": "session"
+        },
+        {
+          "description": "One actor for each tenant: the calling workload, or the tenant that a\ntrusted caller names in `Tenir-Tenant`.",
+          "type": "string",
+          "const": "tenant"
         }
       ]
     },
@@ -355,6 +412,61 @@
         "allocation"
       ]
     },
+    "PlacedAgent": {
+      "description": "An agent as it was placed: everything of its accepted file that renders\n(design 19.13). Its file, in a ConfigMap under `apps/`, the door's route\nto it, and its team's session driver under `system/` are rendered from\nthis entry and the charter, never from the workload's file as it stands.\nSo an owner's later change to the file, its retirement or its removal\nwaits in the record until Tenir places the agent again.",
+      "type": "object",
+      "properties": {
+        "allocation": {
+          "description": "What one session may use, and how many run at once, as it was\naccepted.",
+          "$ref": "#/$defs/WorkloadAllocation"
+        },
+        "image": {
+          "description": "The owner's image, pinned by digest, as it was accepted. Agent\nSubstrate runs it as it is.",
+          "$ref": "#/$defs/ImageRef"
+        },
+        "keep": {
+          "description": "What each session keeps, as it was accepted.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Keep"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "placedAt": {
+          "description": "When Tenir placed it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reach": {
+          "description": "What its sessions reach, as it was accepted.",
+          "$ref": "#/$defs/WorkloadReach",
+          "default": {}
+        },
+        "serve": {
+          "description": "How it is called, as it was accepted: who may call, per session or\nper tenant, the ready path, the times and the session limits.",
+          "$ref": "#/$defs/Serve"
+        },
+        "workload": {
+          "$ref": "#/$defs/WorkloadRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workload",
+        "image",
+        "serve",
+        "allocation"
+      ]
+    },
     "PlatformKind": {
       "type": "string",
       "enum": [
@@ -378,10 +490,127 @@
       "description": "A five-field cron schedule, or @hourly, @daily, @weekly, @monthly or @yearly, in UTC.",
       "type": "string"
     },
+    "Serve": {
+      "description": "How an agent is called and kept running. Without `per`, one actor serves\neach session.",
+      "type": "object",
+      "properties": {
+        "answerWithin": {
+          "description": "How long one answer may take, at most 5 minutes.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "callers": {
+          "description": "Who may call: `team/name` for a Tenir task or agent, or\n`pod:namespace/account` for a pod's service account.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Caller"
+          }
+        },
+        "moveEveryone": {
+          "description": "Marks this version \"move everyone\": each session moves to it at its\nnext suspend, instead of finishing on the version it started on. It\nkeeps the same files as the version it replaces. The mark holds for\nthe version it came with and for no later one: a later version that\ncarries it still is refused, and one without it moves nobody.",
+          "type": "boolean"
+        },
+        "per": {
+          "description": "`session`: one actor for each caller and `Tenir-Session` value.\n`tenant`: one actor for each tenant.",
+          "$ref": "#/$defs/Per",
+          "default": "session"
+        },
+        "ready": {
+          "description": "The path that answers 200 when the agent can take requests.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UrlPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resumeWithin": {
+          "description": "How soon a suspended session answers again, at most 8 seconds.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessions": {
+          "description": "How many sessions may exist, and how long an idle one is kept.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sessions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "suspendAfter": {
+          "description": "How long a session goes without a request in flight before it is\nsuspended.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tenantsFrom": {
+          "description": "For `per: tenant` only: the callers trusted to name the tenant in\n`Tenir-Tenant`. Without it, each caller is its own tenant.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Caller"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Sessions": {
+      "description": "How many sessions of an agent may exist, and how long an idle one is\nkept.",
+      "type": "object",
+      "properties": {
+        "expireAfter": {
+          "description": "How long a session that gets no request is kept before it is deleted\nwith its files. Without it, 7 days.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max": {
+          "description": "The most sessions that may exist, running or suspended. Without it,\n100.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "Timestamp": {
       "description": "An RFC 3339 time such as 2026-11-20T07:00:03Z.",
       "type": "string",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "UrlPath": {
+      "description": "A path on the agent's HTTP server, such as /healthz.",
+      "type": "string",
+      "pattern": "^/[!-~]*$"
     },
     "Version": {
       "description": "The version of every record file. A change to the shape of a file after\nthe first tagged release comes with a new version and a migration note.",

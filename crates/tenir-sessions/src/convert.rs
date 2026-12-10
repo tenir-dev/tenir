@@ -305,6 +305,12 @@ pub fn same_files(a: &ate::ActorTemplate, b: &ate::ActorTemplate) -> bool {
 /// seen on a cluster yet. If the first run on one shows a field that
 /// Substrate fills by itself, it is added to the list above then, with that
 /// run's trace as the evidence.
+///
+/// **A field that a newer Substrate adds is invisible here** (S21 e). The
+/// held template is decoded with this pin's proto, and a field this proto
+/// does not know is dropped by the decode, so two templates that differ
+/// only in it compare equal. A Substrate upgrade that adds a field to
+/// `ActorTemplate` needs the proto, and this comparison, moved with it.
 pub fn differs(want: &ate::ActorTemplate, held: &ate::ActorTemplate) -> Option<String> {
     let ate::ActorTemplate {
         metadata,

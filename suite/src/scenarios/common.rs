@@ -390,6 +390,7 @@ pub fn substrate_alone() -> anyhow::Result<Generated> {
             build: None,
             components: vec![substrate.component.clone()],
             workloads: Vec::new(),
+            agents: Vec::new(),
         },
     );
     render(&record, &lab(), &packs, &ArgoCd).map_err(|e| anyhow::anyhow!("{e:?}"))
