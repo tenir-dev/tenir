@@ -1328,11 +1328,6 @@ fn leader_cluster(team: &Name) -> Value {
     );
     // A dead peer's connections, and the streams on them, are closed within
     // seconds, not when TCP gives up.
-    cluster["typed_extension_protocol_options"]["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
-        ["explicit_http_config"]["http2_protocol_options"]["connection_keepalive"] = json!({
-        "interval": DRIVER_KEEPALIVE_INTERVAL,
-        "timeout": DRIVER_KEEPALIVE_TIMEOUT,
-    });
     cluster
 }
 
