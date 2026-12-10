@@ -438,8 +438,7 @@ fn a_platform_file_cannot_set_the_door_s_namespace() {
         .insert("namespace".into(), Parameter::Text("elsewhere".into()));
     let packs = Index::builtin().expect("the packs in packs/ load");
     let refused = render(&record, &lab, &packs, &ArgoCd)
-        .err()
-        .expect("a door with a namespace of its own is refused");
+        .expect_err("a door with a namespace of its own is refused");
     let text = format!("{refused:#?}");
     assert!(text.contains("namespace"), "{text}");
     assert_eq!(tenir_packs::render::door::NAMESPACE, "tenir-door");
