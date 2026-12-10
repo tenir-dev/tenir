@@ -20,5 +20,9 @@ extend-exclude = [
 
 [default]
 locale = "en"
-# Digests, keys and identifiers.
-extend-ignore-re = ["sha256:[0-9a-f]{64}", "[0-9a-f]{12,}"]
+# Digests, keys and identifiers; PEM certificates' base64 lines, as a test's CA.
+extend-ignore-re = [
+  "sha256:[0-9a-f]{64}",
+  "[0-9a-f]{12,}",
+  "(?m)^[A-Za-z0-9+/]{40,}={0,2}$",
+]
