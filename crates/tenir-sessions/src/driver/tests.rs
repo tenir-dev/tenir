@@ -70,6 +70,26 @@ pub(crate) async fn rig_on(workers: impl FnOnce(&Fake)) -> Rig {
     }
 }
 
+/// Gives the rig's driver Events kept in memory, written while it acts,
+/// with a window of `window`, and returns what they write.
+pub(crate) fn add_events(
+    driver: &mut Driver<MemoryLease>,
+    window: Duration,
+) -> Arc<crate::events::memory::Written> {
+    let written = Arc::new(crate::events::memory::Written::default());
+    let leadership = driver.leadership().clone();
+    let events = crate::events::Events::new(
+        written.clone(),
+        "tenir-runs-growth",
+        "driver-a",
+        "tenir-session-driver",
+        move || leadership.acting(),
+    )
+    .with_window(window);
+    driver.events = Some(events);
+    written
+}
+
 /// A replica named `holder`, which has renewed the lease once.
 pub(crate) async fn driver_of(
     control: &Control,
@@ -1365,6 +1385,65 @@ async fn a_template_that_disagrees_with_its_version_s_settings_is_served_with_a_
     // A file as rendered has none.
     let done = r.driver.ensure_templates(&notes()).await.unwrap();
     assert!(done.iter().all(|t| t.warnings.is_empty()), "{done:?}");
+}
+
+/// S21 b: the warning fires for every field that the template and its
+/// version's entry both hold: the ready path and the CPU and memory limits
+/// too, not only the image and the kept directories.
+#[tokio::test]
+async fn a_template_whose_limits_or_ready_path_disagree_with_its_settings_is_warned_about() {
+    use tenir_record::agent::UrlPath;
+    use tenir_record::values::Quantity;
+
+    let r = rig().await;
+    let mut f = agent_file("notes", &[("v1", &["/data"])], "v1", 10);
+    let entry = &mut f.settings.versions[0];
+    entry.ready = Some(UrlPath::parse("/ready").unwrap());
+    entry.cpu = Quantity::parse("2").unwrap();
+    entry.memory = Quantity::parse("1Gi").unwrap();
+    let done = r.driver.ensure_templates(&read(&f)).await.unwrap();
+    let said: Vec<String> = done[0].warnings.iter().map(ToString::to_string).collect();
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said[0].contains("answers ready on /healthz"), "{said:?}");
+    assert!(said[1].contains("CPU limit of 1000m"), "{said:?}");
+    assert!(
+        said[2].contains(&format!("memory limit of {} bytes", 2u64 << 30)),
+        "{said:?}"
+    );
+    assert_eq!(done[0].made, Ok(Made::Created));
+}
+
+/// S21 d: a template Substrate refused is not sent again on every pass:
+/// the same verdict, with no create, until its wait has passed; then it is
+/// asked again. Another content is asked at once. In real time, with a
+/// first wait of 300 ms.
+#[tokio::test]
+async fn a_template_substrate_refused_is_asked_again_only_after_a_wait() {
+    let mut r = rig().await;
+    r.driver.set_template_retry(Duration::from_millis(300));
+    let agent = notes();
+    r.fake.fail(
+        "CreateActorTemplate",
+        Code::InvalidArgument,
+        "a field Substrate's own check refuses",
+        2,
+    );
+    for _ in 0..3 {
+        let done = r.driver.ensure_templates(&agent).await.unwrap();
+        assert!(
+            matches!(&done[0].made, Err(Unusable::Refused { message }) if message.contains("own check")),
+            "{done:?}"
+        );
+    }
+    assert_eq!(
+        r.fake.count("CreateActorTemplate"),
+        2,
+        "each version's template asked once"
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let done = r.driver.ensure_templates(&agent).await.unwrap();
+    assert!(done.iter().all(|t| t.made == Ok(Made::Created)), "{done:?}");
+    assert_eq!(r.fake.count("CreateActorTemplate"), 4);
 }
 
 #[test]

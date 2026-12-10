@@ -26,8 +26,18 @@
 //! A ConfigMap whose file cannot be read does not drop its agent at once
 //! (design section 19.1): the driver goes on from the last file it read from
 //! that ConfigMap, and the pass reports the fault. After a restart it has no
-//! last file, and the agent is not served until a file can be read. A
-//! ConfigMap that is gone takes its agent with it.
+//! last file, and the agent is not served until a file can be read. The
+//! last file is kept by agent, not by ConfigMap: an agent stops being served
+//! when no ConfigMap names it any more, by its label or by its file. So a
+//! ConfigMap that is deleted takes its agent with it only when no other
+//! ConfigMap names that agent; when another one does (the ConfigMap renamed,
+//! and the new one's file cannot be read yet), the agent goes on from the
+//! deleted one's last file until the new one can be read.
+//!
+//! While a pass cannot take a ConfigMap's file, it says so on every pass,
+//! and the leader writes a `FileNotTaken` Event on that ConfigMap once a
+//! window ([`crate::events`]), so a stale last file is reminded, not
+//! reported once.
 //!
 //! An agent has one ConfigMap (design section 19.1). When more than one
 //! names it, by its label or by the file it last gave, the driver takes none
@@ -47,7 +57,8 @@ use tenir_record::agent::DriverFile;
 
 use crate::Error;
 use crate::config::{AgentSource, Refused};
-use crate::driver::{Driver, Reach, TemplateOutcome};
+use crate::driver::{Driver, Made, Reach, TemplateOutcome};
+use crate::events::Reason;
 use crate::leader::{Leadership, Lease};
 
 /// What one pass found and did.
@@ -98,6 +109,8 @@ pub struct Service<S, L> {
     source: S,
     /// The last file each agent was served from, by the agent's name.
     files: Mutex<BTreeMap<Name, Last>>,
+    /// The term of the lease whose start was last written as an Event.
+    term_said: Mutex<u64>,
 }
 
 impl<S: AgentSource, L: Lease> Service<S, L> {
@@ -106,6 +119,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             driver,
             source,
             files: Mutex::new(BTreeMap::new()),
+            term_said: Mutex::new(0),
         }
     }
 
@@ -214,6 +228,38 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             return Ok(Tick::default());
         }
         served.sort_by(|a, b| (a.1.agent.as_str(), &a.0).cmp(&(b.1.agent.as_str(), &b.0)));
+        self.note_lease();
+        if let Some(events) = self.driver.events() {
+            events.set_config_maps(
+                served
+                    .iter()
+                    .map(|(c, f, _)| (f.agent.as_str().to_owned(), c.clone())),
+            );
+            for r in &refused {
+                let served_from = served
+                    .iter()
+                    .find(|(c, f, last)| {
+                        *last
+                            && (*c == r.config_map || r.agent.as_deref() == Some(f.agent.as_str()))
+                    })
+                    .map(|(c, f, _)| (f.agent.clone(), c.clone()));
+                let message = match served_from {
+                    Some((agent, from)) => format!(
+                        "{}. {agent} is served from the last file read, from ConfigMap {from}",
+                        r.reason
+                    ),
+                    None => format!(
+                        "{}. Its agent is not served until a file of it can be taken",
+                        r.reason
+                    ),
+                };
+                events.record(
+                    crate::events::Object::ConfigMap(r.config_map.clone()),
+                    Reason::FileNotTaken,
+                    message,
+                );
+            }
+        }
         let mut tick = Tick {
             leading: true,
             agents: Vec::new(),
@@ -233,6 +279,27 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 break;
             }
             let templates = self.driver.ensure_templates(&file).await;
+            if let (Some(events), Ok(done)) = (self.driver.events(), &templates) {
+                for t in done {
+                    let template = t.template.as_deref().unwrap_or("with no name");
+                    match &t.made {
+                        Ok(Made::Created) => events.record(
+                            events.agent(file.agent.as_str()),
+                            Reason::TemplateCreated,
+                            format!("created template {template} for version {}", t.version),
+                        ),
+                        Ok(Made::Existed) => {}
+                        Err(why) => events.record(
+                            events.agent(file.agent.as_str()),
+                            Reason::VersionUnusable,
+                            format!(
+                                "version {} (template {template}) cannot be used: {why}",
+                                t.version
+                            ),
+                        ),
+                    }
+                }
+            }
             let reach = match &actors {
                 Ok(actors) => Ok(self.driver.bring_reach(&file, actors).await),
                 Err(e) => Err(e.clone()),
@@ -250,7 +317,46 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
         if !self.leadership().acting() {
             tick.leading = false;
         }
+        if let Some(events) = self.driver.events() {
+            events.flush();
+        }
         Ok(tick)
+    }
+
+    /// Writes an Event when this replica acts in a term it has not said:
+    /// `LeaseTaken` when it took a free lease or one another replica held,
+    /// `LeaseLost` when it acts again after its own lease lapsed. At the
+    /// first pass of the term, so at most a pass late.
+    fn note_lease(&self) {
+        let Some(events) = self.driver.events() else {
+            return;
+        };
+        let leadership = self.leadership();
+        let term = leadership.term();
+        let mut said = self.term_said.lock().unwrap_or_else(|e| e.into_inner());
+        if term == 0 || *said == term {
+            return;
+        }
+        *said = term;
+        let (reason, message) = match leadership.took_from() {
+            Some(other) => (
+                Reason::LeaseTaken,
+                format!(
+                    "this replica acts from term {term}: it took the lease from {other}, which no longer held it (it handed it back, or stopped renewing it)"
+                ),
+            ),
+            None if term == 1 => (
+                Reason::LeaseTaken,
+                format!("this replica acts from term {term}: it took the free lease"),
+            ),
+            None => (
+                Reason::LeaseLost,
+                format!(
+                    "this replica's lease lapsed (its renewals failed or had no answer in time, or its node was suspended), and it acts again from term {term}"
+                ),
+            ),
+        };
+        events.record(events.lease(), reason, message);
     }
 
     /// Passes every `every` while this replica runs, beside the loop that

@@ -925,7 +925,7 @@ pub mod memory {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tokio::time::{advance, sleep};
 
     use super::memory::{Memory, Off};
@@ -1954,6 +1954,14 @@ mod tests {
 
     /// A [`Writer`] that talks to `server`.
     async fn mock_writer(server: &wiremock::MockServer) -> Writer {
+        mock_writer_scoped(server, tenir_cluster::Scope::tenir()).await
+    }
+
+    /// A writer whose API server is `server`, acting in `scope`.
+    pub(crate) async fn mock_writer_scoped(
+        server: &wiremock::MockServer,
+        scope: tenir_cluster::Scope,
+    ) -> Writer {
         let kubeconfig: kube::config::Kubeconfig = serde_json::from_value(serde_json::json!({
             "apiVersion": "v1", "kind": "Config",
             "clusters": [{ "name": "fake", "cluster": { "server": server.uri() } }],
@@ -1969,10 +1977,7 @@ mod tests {
         .await
         .unwrap();
         tenir_cluster::tls();
-        Writer::from_client(
-            kube::Client::try_from(config).unwrap(),
-            tenir_cluster::Scope::tenir(),
-        )
+        Writer::from_client(kube::Client::try_from(config).unwrap(), scope)
     }
 
     // ---- S37 a: a slow API server ----

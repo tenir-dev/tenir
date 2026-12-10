@@ -1689,3 +1689,106 @@ async fn a_revert_during_a_slow_failed_resume_waits_for_a_later_pass() {
         .unwrap();
     assert!(matches!(done, Reverted::Done(_)), "{done:?}");
 }
+
+// ---- S18: the Events of what the driver does ----
+
+/// S18: what the driver does is written as Events on the agent's
+/// ConfigMap: a session refused for the cap, a synchronous suspend that
+/// saved (an asynchronous one is no save), a crash a suspend found, a
+/// revert with Substrate's crash message, and a session removed. A failed
+/// Event write fails none of them.
+#[tokio::test]
+async fn what_the_driver_does_is_written_as_events() {
+    let mut r = rig().await;
+    let written = super::tests::add_events(&mut r.driver, Duration::from_secs(60));
+    let events = r.driver.events().unwrap().clone();
+    let one = crate::testing::file("notes", &[("v1", &["/data"])], "v1", 1);
+
+    // The cap.
+    let a = open(&r, &one, &session(&nightly(), "a")).await.unwrap();
+    let full = open(&r, &one, &session(&nightly(), "b")).await.unwrap_err();
+    assert!(matches!(full, OpenError::Full { .. }), "{full:?}");
+    events.settled().await;
+    assert_eq!(written.reasons(), ["SessionRefused"]);
+    let refused = &written.creates()[0];
+    assert_eq!(refused.type_.as_deref(), Some("Warning"));
+    assert_eq!(refused.involved_object.name.as_deref(), Some("notes"));
+    assert!(
+        refused.message.as_deref().unwrap().contains("sessions.max"),
+        "{refused:?}"
+    );
+
+    // A synchronous suspend saves; an asynchronous one does not.
+    r.control.resume_actor(TEAM, a.actor.name()).await.unwrap();
+    r.driver
+        .suspend(&one, a.actor.name(), SuspendFor::Idle)
+        .await
+        .unwrap();
+    let bare = crate::testing::file("bare", &[("v1", &[])], "v1", 10);
+    let quick = running(&r, &bare, "quick").await;
+    r.driver
+        .suspend(&bare, &quick, SuspendFor::Idle)
+        .await
+        .unwrap();
+    events.settled().await;
+    assert_eq!(written.reasons(), ["SessionRefused", "Saved"]);
+
+    // A crash a suspend finds, then its revert, with Substrate's message.
+    let live = running(&r, &one, "a").await;
+    r.fake.kill_sandbox(TEAM, &live);
+    let found = r
+        .driver
+        .suspend(&one, &live, SuspendFor::Save)
+        .await
+        .unwrap();
+    assert!(matches!(found, Suspended::Crashed { .. }));
+    let message = r
+        .fake
+        .actor(TEAM, &live)
+        .unwrap()
+        .crash_message()
+        .unwrap()
+        .to_owned();
+    r.driver
+        .revert(&one, &live, RevertFor::Crash)
+        .await
+        .unwrap();
+    events.settled().await;
+    assert_eq!(
+        written.reasons(),
+        ["SessionRefused", "Saved", "Crashed", "Reverted"]
+    );
+    let reverted = written.creates()[3].message.clone().unwrap();
+    assert!(reverted.contains(&message), "{reverted}");
+
+    // A candidate session deleted. The Event write fails: the delete does
+    // not.
+    let candidate = open(&r, &notes(), &session(&scenario(), "s1").on("v2"))
+        .await
+        .unwrap();
+    written
+        .broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        r.driver
+            .delete_candidate(&notes(), candidate.actor.name())
+            .await
+            .unwrap(),
+        Deleted::Now
+    );
+    events.settled().await;
+    assert_eq!(events.failed(), 1);
+    written
+        .broken
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let other = open(&r, &notes(), &session(&scenario(), "s2").on("v2"))
+        .await
+        .unwrap();
+    r.driver
+        .delete_candidate(&notes(), other.actor.name())
+        .await
+        .unwrap();
+    events.settled().await;
+    // Not before the window of the failed one has passed: counted.
+    assert!(!written.reasons().contains(&"SessionRemoved".to_owned()));
+}

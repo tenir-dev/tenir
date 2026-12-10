@@ -40,6 +40,11 @@
 //!
 //! Whether this replica leads is [`Leadership::serving`], which the door
 //! will ask by gRPC's health check on its port.
+//!
+//! The replica that acts writes Kubernetes Events in its own namespace
+//! ([`tenir_sessions::events`]). Its writer acts in that namespace alone;
+//! its Role needs `events` `create` and `patch` there, beside the lease's
+//! and the ConfigMaps' rights.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
@@ -61,8 +66,8 @@ use axum::routing::get;
 use tenir_cluster::{Reader, Scope, Writer};
 use tenir_record::Name;
 use tenir_sessions::{
-    ConfigMaps, Driver, EgressOutcome, KubeLease, Leadership, Lease, Made, ReachOutcome, Service,
-    Tick, Timing,
+    ConfigMaps, Driver, EgressOutcome, Events, KubeEvents, KubeLease, Leadership, Lease, Made,
+    ReachOutcome, Service, Tick, Timing,
 };
 use tenir_substrate::control::{Config, Control};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -195,8 +200,19 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
             .await
             .context("the cluster, from inside")?;
         let reader = Reader::in_cluster().context("the cluster, from inside")?;
-        let lease = KubeLease::new(writer, &namespace, &args.lease, &holder, timing);
+        let lease = KubeLease::new(writer.clone(), &namespace, &args.lease, &holder, timing);
         let leadership = Arc::new(Leadership::new(lease, timing));
+        // Events, written by the replica that acts alone (S18).
+        let events = {
+            let leadership = leadership.clone();
+            Events::new(
+                Arc::new(KubeEvents::new(writer, &namespace)),
+                &namespace,
+                &holder,
+                &args.lease,
+                move || leadership.acting(),
+            )
+        };
         let listener = bind_probes(args.probes)
             .await
             .with_context(|| format!("listening for the probes on {}", args.probes))?;
@@ -207,7 +223,7 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
             )
             .into_future(),
         );
-        let driver = Arc::new(Driver::new(control, &team, leadership));
+        let driver = Arc::new(Driver::new(control, &team, leadership).with_events(events));
         let service = Service::new(driver, ConfigMaps::new(reader, &namespace));
         eprintln!(
             "tenir session-driver {} serves team {team} from {namespace}, a pass every {}s",
@@ -506,8 +522,8 @@ impl Said {
 /// What a pass has to say: the templates it made, the versions it cannot
 /// use and why, the files it could not read, and what it could not do. The
 /// same line in two passes running is said once, so a verdict is logged when
-/// it changes, not on every pass. Each line is what a later release writes
-/// as an Event.
+/// it changes, not on every pass. The leader also writes what the keeping
+/// counts as Events (`tenir_sessions::events`).
 fn lines(tick: &Tick) -> impl Iterator<Item = String> + '_ {
     let refused = tick.refused.iter().map(|r| {
         let last = tick.agents.iter().find(|a| {

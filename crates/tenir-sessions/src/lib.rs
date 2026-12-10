@@ -15,6 +15,7 @@
 //! | [`leader`] | The lease, so that only one of two replicas acts |
 //! | [`driver`] | Create templates and sessions; suspend, revert and move one |
 //! | [`service`] | A pass over the team's agents, for the `tenir session-driver` mode |
+//! | [`events`] | The Kubernetes Events the driver writes, bounded |
 //!
 //! It makes everything through [`tenir_substrate::Control`], as the team's
 //! editor, and keeps nothing of its own: Substrate holds the sessions.
@@ -40,6 +41,7 @@ pub mod config;
 pub mod convert;
 pub mod driver;
 mod error;
+pub mod events;
 pub mod leader;
 pub mod names;
 pub mod service;
@@ -55,6 +57,7 @@ pub use driver::{
     Reverted, SuspendFor, Suspended, TemplateOutcome, Unusable, Warning, Whole,
 };
 pub use error::Error;
+pub use events::{Events, KubeEvents};
 pub use leader::{KubeLease, Leadership, Lease, Role, Timing};
 pub use names::Subject;
 pub use service::{Service, Tick};

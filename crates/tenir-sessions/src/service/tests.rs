@@ -615,3 +615,174 @@ async fn a_stop_during_a_hung_read_gives_the_pass_up_and_hands_the_lease_back() 
     let other = driver_of(&control, &lease, "driver-b").await;
     assert!(other.leadership().acting());
 }
+
+// ---- S21 a: a renamed ConfigMap, and duplicates across a handover ----
+
+/// S21 a: the last file is kept by agent. A ConfigMap renamed to one whose
+/// file cannot be read yet keeps the agent on the deleted one's last file,
+/// and the new one is served once it can be read.
+#[tokio::test]
+async fn a_config_map_renamed_to_an_unreadable_one_keeps_the_agent_on_the_last_file() {
+    let r = rig().await;
+    let service = service(r.driver, Fixed::of(&["notes"]));
+    service.tick().await.unwrap();
+    let good = service.agent(&Name::new("notes").unwrap()).unwrap();
+    {
+        let mut loaded = service.source.0.lock().unwrap();
+        loaded.agents.clear();
+        loaded.refused.push(Refused {
+            config_map: "notes-renamed".into(),
+            agent: Some("notes".into()),
+            reason: "settings.atOnce: at least 1".into(),
+        });
+    }
+    let tick = service.tick().await.unwrap();
+    assert_eq!(tick.agents.len(), 1);
+    assert!(tick.agents[0].from_last_file);
+    assert_eq!(tick.agents[0].config_map, "notes", "the deleted one's");
+    assert_eq!(tick.agents[0].file, good);
+    assert_eq!(tick.refused[0].config_map, "notes-renamed");
+    // Once it can be read, the new one is served.
+    {
+        let mut loaded = service.source.0.lock().unwrap();
+        loaded.refused.clear();
+        loaded
+            .agents
+            .push(notes_in("notes-renamed", &[("v1", &["/data"])]));
+    }
+    let tick = service.tick().await.unwrap();
+    assert!(!tick.agents[0].from_last_file);
+    assert_eq!(tick.agents[0].config_map, "notes-renamed");
+}
+
+/// S21 a: a standby that read one ConfigMap for an agent, then sees a
+/// second one name it, takes the lease: it serves the agent from its last
+/// file, and reports both ConfigMaps, as the leader before it did.
+#[tokio::test]
+async fn duplicates_across_a_handover_leave_the_agent_on_the_last_file() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let source = Fixed::of(&[]);
+    source
+        .0
+        .lock()
+        .unwrap()
+        .agents
+        .push(notes_in("notes", &[("v1", &["/data"])]));
+    let service = service(standby, source);
+    service.tick().await.unwrap();
+    let good = service.agent(&Name::new("notes").unwrap()).unwrap();
+    service
+        .source
+        .0
+        .lock()
+        .unwrap()
+        .agents
+        .push(notes_in("notes-copy", &[("v2", &["/data"])]));
+    let waiting = service.tick().await.unwrap();
+    assert!(!waiting.leading);
+    r.driver.leadership().give_back().await.unwrap();
+    service.leadership().renew().await.unwrap();
+    let tick = service.tick().await.unwrap();
+    assert!(tick.leading);
+    assert_eq!(
+        duplicates(&tick),
+        [("notes".to_owned(), true), ("notes-copy".to_owned(), true)]
+    );
+    assert_eq!(tick.agents.len(), 1);
+    assert!(tick.agents[0].from_last_file);
+    assert_eq!(tick.agents[0].file, good);
+    assert_eq!(r.fake.templates("growth").len(), 1, "nothing made for v2");
+}
+
+// ---- S18: the pass's Events ----
+
+/// S18: a pass writes a version that cannot be used, a template it
+/// created, a file it could not take (S21 f: again each window while it
+/// lasts, so a stale last file is reminded), and the lease's taking. In
+/// real time, with a window of 200 ms.
+#[tokio::test]
+async fn a_pass_writes_its_events_and_reminds_a_stale_last_file() {
+    let mut r = rig().await;
+    let written = crate::driver::tests::add_events(&mut r.driver, Duration::from_millis(200));
+    let source = Fixed::of(&["todos"]);
+    let mut f =
+        crate::testing::agent_file("notes", &[("v1", &["/data"]), ("v2", &["/data"])], "v1", 10);
+    f.templates[1].template.metadata.atespace = "support".into();
+    crate::testing::renamed(&f.agent, &mut f.templates[1]);
+    source.0.lock().unwrap().agents.push(Found {
+        config_map: "notes-cm".into(),
+        file: crate::testing::read(&f),
+    });
+    let service = service(r.driver, source);
+    let events = service.driver().events().unwrap().clone();
+    service.tick().await.unwrap();
+    events.settled().await;
+    let mut reasons = written.reasons();
+    reasons.sort();
+    assert_eq!(
+        reasons,
+        [
+            "LeaseTaken",
+            "TemplateCreated",
+            "TemplateCreated",
+            "VersionUnusable"
+        ]
+    );
+    let unusable = written
+        .creates()
+        .into_iter()
+        .find(|e| e.reason.as_deref() == Some("VersionUnusable"))
+        .unwrap();
+    assert_eq!(
+        unusable.involved_object.name.as_deref(),
+        Some("notes-cm"),
+        "on the agent's own ConfigMap"
+    );
+    assert!(unusable.message.unwrap().contains("support"));
+
+    // notes' file cannot be taken now: written, and reminded.
+    {
+        let mut loaded = service.source.0.lock().unwrap();
+        loaded.agents.retain(|a| a.config_map != "notes-cm");
+        loaded.refused.push(Refused {
+            config_map: "notes-cm".into(),
+            agent: Some("notes".into()),
+            reason: "settings.atOnce: at least 1".into(),
+        });
+    }
+    service.tick().await.unwrap();
+    events.settled().await;
+    let stale = written
+        .creates()
+        .into_iter()
+        .find(|e| e.reason.as_deref() == Some("FileNotTaken"))
+        .unwrap();
+    assert!(
+        stale
+            .message
+            .unwrap()
+            .contains("served from the last file read"),
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    service.tick().await.unwrap();
+    events.settled().await;
+    let name = stale.metadata.name.unwrap();
+    assert!(
+        written
+            .patches()
+            .iter()
+            .any(|(n, count, _)| *n == name && *count >= 2),
+        "reminded: {:?}",
+        written.patches()
+    );
+    // The lease's taking is written once for its term.
+    assert_eq!(
+        written
+            .reasons()
+            .iter()
+            .filter(|r| r.as_str() == "LeaseTaken")
+            .count(),
+        1
+    );
+}

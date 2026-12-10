@@ -8,9 +8,14 @@
 //! - **Transport.** TLS to `api.<substrate namespace>.svc:443`, verified
 //!   against Substrate's `servicedns` trust bundle with that server name,
 //!   which is what the API's serving certificate carries (check C9). The
-//!   bundle is read when the client is made: a restart picks up a new one.
-//!   The channel connects on its first call and again after a break, and
-//!   HTTP/2 keep-alive finds a connection that died silently.
+//!   bundle is read when the client is made, to refuse one that cannot be
+//!   read, and **again for every new connection** (S7): after Substrate's
+//!   CA rotates, the next reconnect verifies against the bundle as it is
+//!   then, with no restart. A connection that works is kept whatever the
+//!   file becomes, so a bundle half written, or one that drops the CA the
+//!   server still uses, does not stop the calls that go through it. The
+//!   channel connects on its first call and again after a break, and HTTP/2
+//!   keep-alive finds a connection that died silently.
 //! - **Identity.** A projected service account token for the API's audience,
 //!   sent as `authorization: Bearer`. The file is read again on every call,
 //!   because the kubelet rotates it.
@@ -54,13 +59,15 @@
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
+use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Code, Request, Status};
 
 pub use crate::pb::substrate::ateapi::v1 as ate;
@@ -304,6 +311,93 @@ impl Config {
     }
 }
 
+/// Makes each new connection to the API: TCP, then TLS verified against the
+/// trust bundle as its file is at that moment, read again for every
+/// connection, with the server name the certificate carries (S7).
+#[derive(Clone)]
+struct Bundled {
+    ca_file: Arc<PathBuf>,
+    server_name: rustls::pki_types::ServerName<'static>,
+}
+
+impl Bundled {
+    /// Refuses a bundle that cannot be read now, or a bad server name.
+    fn new(tls: &Tls) -> Result<Self, String> {
+        let server_name = rustls::pki_types::ServerName::try_from(tls.server_name.clone())
+            .map_err(|e| format!("the server name {:?}: {e}", tls.server_name))?;
+        let bundled = Self {
+            ca_file: Arc::new(tls.ca_file.clone()),
+            server_name,
+        };
+        bundled.client_config()?;
+        Ok(bundled)
+    }
+
+    /// The TLS settings from the bundle as it is now.
+    fn client_config(&self) -> Result<rustls::ClientConfig, String> {
+        use rustls::pki_types::CertificateDer;
+        use rustls::pki_types::pem::PemObject as _;
+
+        let file = self.ca_file.display();
+        let pem = std::fs::read(self.ca_file.as_path())
+            .map_err(|e| format!("reading the trust bundle {file}: {e}"))?;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&pem) {
+            let cert = cert.map_err(|e| format!("the trust bundle {file}: {e}"))?;
+            roots
+                .add(cert)
+                .map_err(|e| format!("the trust bundle {file}: {e}"))?;
+        }
+        if roots.is_empty() {
+            return Err(format!("the trust bundle {file} holds no certificate"));
+        }
+        // rustls 0.23.48 deprecates ring for its lack of post-quantum key
+        // exchange; Tenir keeps ring, as tonic's `tls-ring` did here.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        Ok(config)
+    }
+}
+
+type Tls12 = hyper_util::rt::TokioIo<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+impl tower::Service<Uri> for Bundled {
+    type Response = Tls12;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Tls12, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, dial: Uri) -> Self::Future {
+        let this = self.clone();
+        Box::pin(async move {
+            let host = dial
+                .host()
+                .ok_or("the address names no host")?
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned();
+            let port = dial.port_u16().unwrap_or(443);
+            let config = this.client_config()?;
+            let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+            tcp.set_nodelay(true)?;
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(this.server_name.clone(), tcp)
+                .await?;
+            Ok(hyper_util::rt::TokioIo::new(tls))
+        })
+    }
+}
+
 /// Puts the token in every call, reading its file each time.
 #[derive(Clone)]
 struct Bearer(Option<Arc<PathBuf>>);
@@ -423,31 +517,40 @@ impl Control {
     /// connects.
     pub async fn connect(config: &Config) -> Result<Self, Error> {
         let setup = |what: String| Error::Setup(format!("{}: {what}", config.uri));
-        let mut endpoint = Endpoint::from_shared(config.uri.clone())
-            .map_err(|e| setup(e.to_string()))?
-            .connect_timeout(config.limits.connect)
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .http2_keep_alive_interval(Duration::from_secs(20))
-            .keep_alive_timeout(Duration::from_secs(10))
-            .keep_alive_while_idle(true);
-        if let Some(tls) = &config.tls {
-            let ca = std::fs::read(&tls.ca_file).map_err(|e| {
-                setup(format!(
-                    "reading the trust bundle {}: {e}",
-                    tls.ca_file.display()
-                ))
-            })?;
-            endpoint = endpoint
-                .tls_config(
-                    ClientTlsConfig::new()
-                        .ca_certificate(Certificate::from_pem(ca))
-                        .domain_name(tls.server_name.clone()),
-                )
-                .map_err(|e| setup(e.to_string()))?;
-        }
+        let tune = |endpoint: Endpoint| {
+            endpoint
+                .connect_timeout(config.limits.connect)
+                .tcp_keepalive(Some(Duration::from_secs(30)))
+                .http2_keep_alive_interval(Duration::from_secs(20))
+                .keep_alive_timeout(Duration::from_secs(10))
+                .keep_alive_while_idle(true)
+        };
+        let channel = match &config.tls {
+            None => {
+                tune(Endpoint::from_shared(config.uri.clone()).map_err(|e| setup(e.to_string()))?)
+                    .connect_lazy()
+            }
+            Some(tls) => {
+                let connector = Bundled::new(tls).map_err(setup)?;
+                // The connector makes the TLS connection itself, so the
+                // channel is told a plain address to dial, and the origin
+                // its requests name.
+                let origin: Uri = config.uri.parse().map_err(|e| setup(format!("{e}")))?;
+                let dial = format!(
+                    "http://{}",
+                    origin
+                        .authority()
+                        .map(|a| a.as_str())
+                        .ok_or_else(|| setup("the address names no host".into()))?
+                );
+                tune(Endpoint::from_shared(dial).map_err(|e| setup(e.to_string()))?)
+                    .origin(origin)
+                    .connect_with_connector_lazy(connector)
+            }
+        };
         let bearer = Bearer(config.token_file.clone().map(Arc::new));
         Ok(Self {
-            client: ControlClient::with_interceptor(endpoint.connect_lazy(), bearer),
+            client: ControlClient::with_interceptor(channel, bearer),
             limits: config.limits,
             retry: config.retry,
             guard: None,

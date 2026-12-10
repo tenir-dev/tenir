@@ -948,6 +948,156 @@ async fn the_api_is_verified_against_the_trust_bundle_with_the_service_name() {
     );
 }
 
+/// A TCP relay on a port of its own to one server, then another: what the
+/// client dials stays the same while the server behind it changes. Each
+/// switch cuts the connections relayed so far, as a server that restarts.
+struct Relay {
+    at: std::net::SocketAddr,
+    to: Arc<std::sync::Mutex<String>>,
+    open: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Relay {
+    async fn to(uri: &str) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let to = Arc::new(std::sync::Mutex::new(Self::address(uri)));
+        let open = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task = {
+            let (to, open) = (to.clone(), open.clone());
+            tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    let target = to.lock().unwrap().clone();
+                    open.lock().unwrap().push(tokio::spawn(async move {
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    }));
+                }
+            })
+        };
+        Self { at, to, open, task }
+    }
+
+    fn address(uri: &str) -> String {
+        uri.split("://").nth(1).unwrap().to_owned()
+    }
+
+    /// From now on to `uri`, and every connection relayed so far is cut.
+    fn switch(&self, uri: &str) {
+        *self.to.lock().unwrap() = Self::address(uri);
+        for relayed in self.open.lock().unwrap().drain(..) {
+            relayed.abort();
+        }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.switch("http://127.0.0.1:1");
+    }
+}
+
+/// S7: the trust bundle is read again for every new connection. Substrate's
+/// CA rotates: the connection that works goes on serving while the file
+/// changes, a half-written bundle included; the next connection, to a
+/// server with a certificate of the new CA, is verified against the bundle
+/// as it is then, with no new client. Before, every reconnect failed until
+/// the process restarted.
+#[tokio::test]
+async fn the_trust_bundle_is_read_again_when_the_client_reconnects() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (old_ca, old_cert, old_key) = pki(&["api.ate-system.svc"]);
+    let (new_ca, new_cert, new_key) = pki(&["api.ate-system.svc"]);
+    let (old, new) = (Fake::new(), Fake::new());
+    let old_serving = old.serve_tls(&old_cert, &old_key).await;
+    let new_serving = new.serve_tls(&new_cert, &new_key).await;
+    let relay = Relay::to(&old_serving.uri).await;
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("trust-bundle.pem");
+    std::fs::write(&bundle, &old_ca).unwrap();
+    let mut config = quick();
+    config.uri = format!("https://{}", relay.at);
+    config.tls = Some(Tls {
+        ca_file: bundle.clone(),
+        server_name: "api.ate-system.svc".into(),
+    });
+    let control = Control::connect(&config).await.unwrap();
+    let reached = |e: Error| assert!(matches!(e, Error::NotFound(_)), "{e:?}");
+    reached(control.get_actor(ATESPACE, "a").await.unwrap_err());
+    assert_eq!(old.count("GetActor"), 1);
+
+    // The file changes, half written, then to the new CA alone: the
+    // connection that works goes on.
+    std::fs::write(&bundle, "-----BEGIN CERTIFICATE-----\nMIIB").unwrap();
+    reached(control.get_actor(ATESPACE, "a").await.unwrap_err());
+    std::fs::write(&bundle, &new_ca).unwrap();
+    reached(control.get_actor(ATESPACE, "a").await.unwrap_err());
+    assert_eq!(old.count("GetActor"), 3);
+
+    // The server restarts with the new CA's certificate. The call that
+    // finds the old connection cut fails (the client does not repeat a
+    // transport error); the next reconnects, reads the bundle again, and is
+    // verified.
+    relay.switch(&new_serving.uri);
+    let reconnected = again(&control).await;
+    reached(reconnected);
+    assert_eq!(new.count("GetActor"), 1);
+
+    // A bundle that cannot be read fails the reconnect; once it is
+    // whole again, the next one succeeds, with the same client.
+    std::fs::write(&bundle, "").unwrap();
+    relay.switch(&new_serving.uri);
+    let error = again(&control).await;
+    assert!(matches!(error, Error::Unavailable(_)), "{error:?}");
+    assert_eq!(new.count("GetActor"), 1);
+    std::fs::write(&bundle, format!("{old_ca}{new_ca}")).unwrap();
+    reached(control.get_actor(ATESPACE, "a").await.unwrap_err());
+    assert_eq!(new.count("GetActor"), 2);
+}
+
+/// A read after the connection under it was cut: the first call may meet
+/// the cut, and the one after it connects again.
+async fn again(control: &Control) -> Error {
+    match control.get_actor(ATESPACE, "a").await.unwrap_err() {
+        Error::Other { message, .. } if message.contains("transport error") => {
+            control.get_actor(ATESPACE, "a").await.unwrap_err()
+        }
+        other => other,
+    }
+}
+
+/// A bundle that cannot be read when the client is made is refused then.
+#[tokio::test]
+async fn a_client_whose_trust_bundle_cannot_be_read_is_not_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = quick();
+    config.uri = "https://127.0.0.1:1".into();
+    for (pem, said) in [
+        (None, "reading the trust bundle"),
+        (Some(""), "holds no certificate"),
+    ] {
+        let bundle = dir.path().join("bundle.pem");
+        let _ = std::fs::remove_file(&bundle);
+        if let Some(pem) = pem {
+            std::fs::write(&bundle, pem).unwrap();
+        }
+        config.tls = Some(Tls {
+            ca_file: bundle,
+            server_name: "api.ate-system.svc".into(),
+        });
+        let refused = Control::connect(&config).await.err().unwrap();
+        assert!(
+            matches!(&refused, Error::Setup(m) if m.contains(said)),
+            "{refused:?}"
+        );
+    }
+}
+
 /// A guard that lets `left` checks pass and then refuses, or lapses when
 /// `lapse` is told to.
 struct Switch {
