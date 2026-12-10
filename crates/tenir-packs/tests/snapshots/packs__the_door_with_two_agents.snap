@@ -207,7 +207,10 @@ data:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
           explicit_http_config:
-            http2_protocol_options: {}
+            http2_protocol_options:
+              connection_keepalive:
+                interval: 3s
+                timeout: 2s
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       cluster_type:
         name: envoy.clusters.dns
@@ -270,7 +273,10 @@ data:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
           explicit_http_config:
-            http2_protocol_options: {}
+            http2_protocol_options:
+              connection_keepalive:
+                interval: 3s
+                timeout: 2s
     version_info: 1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
   lds.yaml: |
     resources:
