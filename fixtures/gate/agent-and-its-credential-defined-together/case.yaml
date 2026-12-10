@@ -1,0 +1,10 @@
+# One pull request defines a credential in the charter and declares the agent that reaches it. The gate reads the charter as the base has it
+# (spec 19.8): the base does not define growth-new, so the agent is refused and ops are told to define it first, in a pull request of its own.
+# The charter change itself, by ops, is allowed. (Row T24.)
+base: agents
+author: avery
+approvals: [alice]
+passes: false
+expect:
+  - { change: "charter lab changed: credentials, reach", outcome: allowed }
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "reach.model names growth-new, which the charter's credentials do not define" }
