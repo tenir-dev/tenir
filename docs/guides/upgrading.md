@@ -274,7 +274,8 @@ On a cluster that holds nothing but what `tenir install` applied, the keeper bui
 From the release that places agents, `platform/<cluster>/platform.yaml` lists them under `agents`. A platform file without agents is byte for byte what it was, and an earlier release reads it as before.
 
 - **An earlier release cannot read a platform file that lists an agent.** Its keeper stops on the record, as on any record it cannot read, and its gate fails every pull request.
-- **To roll back, take every agent off first,** so that the platform file lists none, and only then go back to the earlier release. This release does not take a placed agent off by itself yet: that comes with retiring.
+- **Tenir takes no placed agent off yet, and nobody may change the platform file by hand.** Taking an agent off comes with retiring, and the gate refuses any person's change to `platform.yaml` or to a generated file.
+- **So a roll back past this release with an agent placed needs a change that goes round the gate:** a change, merged without the gate, that takes every agent out of the platform file and its generated files, before you go back to the earlier release. With no agent placed, roll back as before.
 
 ## The gate's workflow
 

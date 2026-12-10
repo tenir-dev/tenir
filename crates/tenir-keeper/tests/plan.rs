@@ -1051,6 +1051,129 @@ fn the_last_agent_takes_the_door_with_it_and_the_last_task_takes_ax() {
     );
 }
 
+/// Every workload retires. At this release's version, Agent Substrate's
+/// settings change takes the door off the router's list before the door's
+/// removal. At an older version, held there by a pin or not, this release
+/// cannot render that change: the plan opens none, and says that the door's
+/// removal waits and why. Under a change of its own, the removal waits for
+/// that change, and the settings change comes once it ends.
+#[test]
+fn when_every_workload_retires_the_door_s_removal_says_what_holds_the_router_s_list() {
+    use tenir_record::charter::Pin;
+    use tenir_record::platform::InChange;
+    use tenir_record::values::Date;
+    let packs = Index::builtin().unwrap();
+    let release = packs
+        .get("agent-substrate")
+        .unwrap()
+        .pin
+        .version()
+        .to_owned();
+    assert_eq!(release, "v1.0.1");
+    let built: Vec<_> = plan(
+        &with_platform(agents_record(), Vec::new()),
+        &lab(),
+        &packs,
+        &inputs(true),
+    )
+    .components
+    .iter()
+    .map(|c| c.component.clone())
+    .collect();
+    let gone = |built: Vec<tenir_record::platform::Component>| {
+        let mut record = with_platform(agents_record(), built);
+        record.workloads.clear();
+        record
+    };
+    let settings_of = |plan: &tenir_keeper::plan::Plan| -> Vec<String> {
+        plan.settings
+            .iter()
+            .map(|s| s.component.name.to_string())
+            .collect()
+    };
+    let removed = |plan: &tenir_keeper::plan::Plan| -> Vec<String> {
+        plan.components
+            .iter()
+            .filter(|c| c.phase == Phase::Remove)
+            .map(|c| c.component.name.to_string())
+            .collect()
+    };
+
+    // At this release's version: the settings change, and nothing waits.
+    let current = plan(&gone(built.clone()), &lab(), &packs, &inputs(true));
+    assert_eq!(settings_of(&current), ["agent-substrate"]);
+    assert!(current.blocked.is_empty(), "{:?}", current.blocked);
+
+    // At an older version: no settings change, and the plan says why.
+    let mut older = built.clone();
+    substrate_at(&mut older, "v1.0.0");
+    let at_older = plan(&gone(older.clone()), &lab(), &packs, &inputs(true));
+    assert!(at_older.settings.is_empty(), "{:#?}", at_older.settings);
+    assert_eq!(
+        removed(&at_older),
+        ["ax", "door", "tenir-workers", "agent-substrate"]
+    );
+    assert_eq!(
+        at_older.blocked,
+        [
+            "The door's removal waits: agent-substrate is at v1.0.0, and this release changes its settings only at v1.0.1, so the router's list in the record keeps the door; nothing of the door goes while the router lists it, and the router's hour does not run"
+        ]
+    );
+
+    // Held there by the charter's pin: the words name the pin.
+    let mut pinned = gone(older.clone());
+    pinned.charters.get_mut(&lab()).unwrap().pins = vec![Pin {
+        component: Name::new("agent-substrate").unwrap(),
+        version: "v1.0.0".into(),
+        until: Some(Date::parse("2027-01-31").unwrap()),
+        reason: None,
+    }];
+    let today = Inputs {
+        today: Some("2026-12-10".into()),
+        ..inputs(true)
+    };
+    let held = plan(&pinned, &lab(), &packs, &today);
+    assert!(held.settings.is_empty(), "{:#?}", held.settings);
+    assert_eq!(
+        held.blocked,
+        [
+            "The door's removal waits: agent-substrate is at v1.0.0, where the charter's pin at v1.0.0 until 2027-01-31 holds it, and this release changes its settings only at v1.0.1, so the router's list in the record keeps the door; nothing of the door goes while the router lists it, and the router's hour does not run"
+        ]
+    );
+
+    // Under its own change: the removal waits for it, and Agent Substrate
+    // is not proposed for removal while it moves.
+    let mut moving = older;
+    let substrate = moving
+        .iter_mut()
+        .find(|c| c.name.as_str() == "agent-substrate")
+        .unwrap();
+    substrate.change = Some(InChange {
+        phase: Phase::Upgrade,
+        target: Some(release.clone()),
+        step: Name::new("installer").unwrap(),
+        entry: tenir_record::Id::new("upgrade-agent-substrate-v1-0-1").unwrap(),
+        paused: false,
+        wrapped: BTreeMap::new(),
+        switched: false,
+        from: None,
+        rerun: false,
+    });
+    let under_change = plan(&gone(moving), &lab(), &packs, &inputs(true));
+    assert!(
+        under_change.settings.is_empty(),
+        "{:#?}",
+        under_change.settings
+    );
+    assert_eq!(removed(&under_change), ["ax", "door", "tenir-workers"]);
+    assert_eq!(
+        under_change.blocked,
+        [
+            "The door's removal waits: agent-substrate's upgrade to v1.0.1 is under way, at its installer step, and comes first; the router's hour does not run until a settings change has taken the door off the router's list"
+        ]
+    );
+}
+
 #[test]
 fn a_platform_that_has_what_its_workloads_need_gives_an_empty_plan_with_agents_too() {
     let packs = Index::builtin().unwrap();

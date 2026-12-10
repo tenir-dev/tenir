@@ -1481,7 +1481,12 @@ impl Tree {
     }
 
     fn explains(&self, namespace: &str, object: &LiveObject) -> bool {
-        if object.owned || object.labels.get(MANAGED_BY).map(String::as_str) == Some("tenir") {
+        // Tenir's label explains what Tenir makes at run time, such as a
+        // trial's or a wrap's Job. It makes no ConfigMap at run time, and a
+        // team's session driver serves the agent of any ConfigMap with its
+        // label: a ConfigMap is explained only by its place in the tree.
+        let labelled = object.labels.get(MANAGED_BY).map(String::as_str) == Some("tenir");
+        if object.owned || (labelled && object.kind != "ConfigMap") {
             return true;
         }
         let kubernetes_own = matches!(

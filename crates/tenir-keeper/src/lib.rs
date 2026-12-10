@@ -83,6 +83,13 @@ pub trait RecordSource {
             ))
         }
     }
+
+    /// The same repository as the source's last read of the record left
+    /// it, with no fetch of its own: main's history up to the revision the
+    /// tick read. By default, `repository`.
+    fn history(&self) -> impl Future<Output = Result<PathBuf, Error>> + Send {
+        self.repository()
+    }
 }
 
 /// A Git repository on disk, such as the local host's bare repository or the
@@ -110,6 +117,11 @@ impl RecordSource for tenir_githost::github::GitHub {
 
     async fn repository(&self) -> Result<PathBuf, Error> {
         Ok(self.fetched().await?)
+    }
+
+    /// The working copy as the tick's read of the record fetched it.
+    async fn history(&self) -> Result<PathBuf, Error> {
+        Ok(self.workdir_path().to_owned())
     }
 }
 
@@ -592,6 +604,15 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
     }
 
     /// The declarations picked up since this was last asked.
+    /// What the placing step said, at the last tick that reached it, of
+    /// each agent that is not placed as accepted: why it waits or failed.
+    pub fn agents_said(&self) -> BTreeMap<tenir_record::values::WorkloadRef, String> {
+        self.agents_said
+            .lock()
+            .map(|said| said.clone())
+            .unwrap_or_default()
+    }
+
     /// What the last tick saw of the workloads and the platform, once.
     pub fn last_views(&self) -> Option<state::Views> {
         self.views.lock().ok().and_then(|mut v| v.take())
@@ -3218,6 +3239,35 @@ where
         let Some(mut pack) = self.packs.get(substrate.pack.as_str()).cloned() else {
             return Ok(RouterWait::Open);
         };
+        // While the record's router list cannot drop the door, the router
+        // cannot follow: the removal waits for what holds the list, says
+        // so, and its hour does not run.
+        if planned.phase == Phase::Remove
+            && let Some(why) =
+                plan::router_keeps_the_door(record, &self.cluster, &self.packs, &self.inputs_now())
+        {
+            return Ok(RouterWait::Waits(Status::Applying {
+                revision: self.host.head().await?.0,
+                why: format!("the door's removal waits: {why}"),
+            }));
+        }
+        // The door's removal waits until no router pod lists the door,
+        // whatever the record's list holds: the check is asked of the list
+        // without the door. The plan takes the door off the record's list
+        // first, so the two agree once that change has merged.
+        let mut substrate = substrate.clone();
+        if planned.phase == Phase::Remove
+            && let Some(tenir_record::platform::Parameter::Text(list)) =
+                substrate.parameters.get_mut("routerIdentities")
+        {
+            *list = list
+                .split(',')
+                .map(str::trim)
+                .filter(|i| !i.is_empty() && *i != plan::DOOR_IDENTITY)
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        let substrate = &substrate;
         let Some(mut step) = pack.steps.install.first().cloned() else {
             return Ok(RouterWait::Open);
         };
@@ -3238,11 +3288,34 @@ where
             return Ok(RouterWait::Open);
         }
         let at = now();
-        let seen = self
-            .router_since
-            .lock()
-            .map(|mut since| *since.entry(key).or_insert(at))
-            .unwrap_or(at);
+        // The hour runs from the merge on main that last changed the
+        // router's list in the record (`routerIdentities` in the platform
+        // file): the change the router has to follow. A door's change that
+        // first meets the wait more than an hour after it, with the router
+        // still not following, goes to ops at once: the router had its
+        // hour. A commit time later than the keeper's clock counts as now.
+        // A record source that cannot say has it counted from when this
+        // keeper first saw the wait, and the status says that a restart
+        // starts it again.
+        let (seen, origin) = match self.router_list_changed_at().await {
+            Some(changed) => (
+                if changed.as_jiff() > at.as_jiff() {
+                    at
+                } else {
+                    changed
+                },
+                "when the merge that last changed the router's list in the record reached main"
+                    .to_owned(),
+            ),
+            None => (
+                self.router_since
+                    .lock()
+                    .map(|mut since| *since.entry(key).or_insert(at))
+                    .unwrap_or(at),
+                "when this keeper first saw the wait: a restart of the keeper starts it again"
+                    .to_owned(),
+            ),
+        };
         // Ops' `retry` to a decision about this wait starts it again.
         let cause = format!(
             "check/{}/{}/",
@@ -3272,15 +3345,81 @@ where
         Ok(RouterWait::Waits(Status::Applying {
             revision: self.host.head().await?.0,
             why: format!(
-                "the door's {what} waits until {}'s router {until}, for {}m from {since}: {}",
+                "the door's {what} waits until {}'s router {until}, for {}m from {since} ({}): {}",
                 substrate.name,
                 self.router_within.as_secs() / 60,
+                if since == seen {
+                    origin
+                } else {
+                    "when ops answered retry".to_owned()
+                },
                 open.iter()
                     .map(|c| c.evidence.as_str())
                     .collect::<Vec<_>>()
                     .join("; ")
             ),
         }))
+    }
+
+    /// When the merge that last changed Agent Substrate's router list
+    /// (`routerIdentities` in the platform file) reached main, as the record
+    /// source's Git history says. Main's history is walked by first parent,
+    /// newest first, over the commits that changed the platform file: the
+    /// change is the newest one whose list differs from the list of the
+    /// commit before it, compared as parsed, since the file may write a long
+    /// list folded over two lines. A merge commit counts as the change it
+    /// brought, at its own commit time; a squash merge is one commit on
+    /// main, at its time. The walk stops at the first difference, so a tick
+    /// reads the platform file once for each commit since that change and
+    /// one more. The source's copy is read as the tick's own read of the
+    /// record left it, with no fetch of its own. Nothing when the source has
+    /// no history to ask.
+    async fn router_list_changed_at(&self) -> Option<Timestamp> {
+        let head = self.host.head().await.ok()?;
+        let repo = self.source.history().await.ok()?;
+        let path = RecordPath::Platform {
+            cluster: self.cluster.clone(),
+        }
+        .to_string();
+        let commits = tenir_githost::repo::run(
+            &repo,
+            &[
+                "log",
+                "--first-parent",
+                "--format=%H %ct",
+                head.0.as_str(),
+                "--",
+                path.as_str(),
+            ],
+        )
+        .ok()?;
+        let list_at = |commit: &str| -> Option<String> {
+            let text =
+                tenir_githost::repo::run(&repo, &["show", &format!("{commit}:{path}")]).ok()?;
+            let platform: Platform = tenir_record::from_yaml(&text).ok()?;
+            match platform
+                .component("agent-substrate")?
+                .parameters
+                .get("routerIdentities")?
+            {
+                tenir_record::platform::Parameter::Text(list) => Some(list.clone()),
+                _ => None,
+            }
+        };
+        let mut changed: Option<(Option<String>, i64)> = None;
+        for line in commits.lines() {
+            let (commit, seconds) = line.split_once(' ')?;
+            let seconds: i64 = seconds.trim().parse().ok()?;
+            let list = list_at(commit);
+            match &changed {
+                Some((newer, _)) if *newer != list => break,
+                _ => changed = Some((list, seconds)),
+            }
+        }
+        let (_, seconds) = changed?;
+        jiff::Timestamp::from_second(seconds)
+            .ok()
+            .map(Timestamp::from_jiff)
     }
 
     /// The change of the door, whose wait on the router passed its time:
@@ -3335,11 +3474,16 @@ where
         decision.question = format!(
             "The door's {what} did not open: Agent Substrate's router did not come to list exactly what the record renders within {minutes}m of {since}, and the door's {what} waits until it {until}. {evidence}"
         );
-        if let [retry, _] = decision.options.as_mut_slice() {
+        if let [retry, leave] = decision.options.as_mut_slice() {
             retry.summary = "Wait for the router again.".into();
             retry.cost = format!(
                 "The door's {what} waits {minutes}m more, and opens once the router {until}. Nothing else, if the installer's Job has run since."
             );
+            leave.cost = if planned.phase == Phase::Remove {
+                "The door stays installed, and so do the worker pool's drain hook Job and its Role, which may patch the workers' Deployment: the pool's change that takes them off comes only after the door's removal.".into()
+            } else {
+                "The door is not installed, and its identity stays on Agent Substrate's router's list with no door behind it: whoever can create the account door in tenir-door could reach every actor, until the agents retire or ops take Agent Substrate's change back.".into()
+            };
         }
         let decision_id = Id::new(execute::failed_decision_id(&id, &first.id, 1))
             .map_err(|e| Error::Change(e.to_string()))?;
