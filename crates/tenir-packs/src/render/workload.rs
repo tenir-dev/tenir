@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
-use tenir_record::Snapshot;
 use tenir_record::agent::template::CREDENTIAL_PLACEHOLDER;
 use tenir_record::charter::{Charter, Credential};
 use tenir_record::layout::{RecordPath, RelPath, Tree};
@@ -99,7 +98,9 @@ pub fn runs_namespace(team: &Name) -> String {
 
 /// What the workloads' objects need from the platform's components.
 struct Platformed<'a> {
-    tenir_image: String,
+    /// The run driver's image: AX's `tenirImage`. Without a task nothing
+    /// runs it, and it is empty.
+    tenir_image: &'a str,
     /// Where the keeper's account is.
     keeper_namespace: String,
     ax_namespace: String,
@@ -148,10 +149,9 @@ fn platformed<'a>(
         (by_pack("ax"), by_pack("worker-pool"))
     };
     let tenir_image = match ax.and_then(|ax| ax.parameters.get("tenirImage")) {
-        Some(Parameter::Text(image)) if !image.is_empty() => image.clone(),
-        // Without a task there is no run driver, and the image is the
-        // keeper's own, as the door's.
-        _ if !tasks => door::tenir_image(platform, packs),
+        Some(Parameter::Text(image)) if !image.is_empty() => image.as_str(),
+        // Without a task there is no run driver.
+        _ if !tasks => "",
         _ => return Err("the ax component names no tenirImage, which runs the run driver".into()),
     };
     let keeper_namespace = by_pack("tenir")
@@ -215,7 +215,6 @@ fn labels(placed: &Placed) -> Value {
 }
 
 pub(super) fn render(
-    record: &Snapshot,
     cluster: &Name,
     platform: &Platform,
     charter: Option<&Charter>,
@@ -273,16 +272,7 @@ pub(super) fn render(
             Err(e) => errors.push(RenderError::new(at(i), e.message)),
         }
     }
-    let agents = placed_agents(
-        record,
-        cluster,
-        platform,
-        charter,
-        packs,
-        &on,
-        &teams,
-        &mut errors,
-    );
+    let agents = placed_agents(cluster, platform, charter, packs, &on, &teams, &mut errors);
     let driver_teams: BTreeSet<&Name> = agents.teams.iter().collect();
     for team in &teams {
         let Some(allocation) = charter.and_then(|c| c.allocations.get(*team)) else {
@@ -590,10 +580,12 @@ pub fn version_name(image: &tenir_record::values::ImageRef) -> Result<Name, Stri
 /// The files of the placed agents: each agent's file in its ConfigMap, and
 /// each team's session driver and scenario account, once, with the team's
 /// first agent. A team without a task has no namespace from `runs.yaml`, so
-/// it gets one here.
-#[allow(clippy::too_many_arguments)]
+/// it gets one here, with its quota.
+///
+/// Each agent's file is rendered from its placement entry and the charter
+/// alone, never from the workload's file in the record (design 19.13): an
+/// owner's change waits in the record until Tenir places the agent again.
 fn placed_agents(
-    record: &Snapshot,
     cluster: &Name,
     platform: &Platform,
     charter: Option<&Charter>,
@@ -631,8 +623,11 @@ fn placed_agents(
     };
     let door_namespace = namespace_of("door", "tenir-door");
     let pull_secret = charter.registry().and_then(|r| r.pull_secret());
+    // The keeper's own image, from the one place the door's key relay takes
+    // it from, whether the platform has tasks or not.
+    let tenir_image = door::tenir_image(platform, packs);
     let driver = session_driver::On {
-        tenir_image: &on.tenir_image,
+        tenir_image: &tenir_image,
         substrate_namespace: &on.substrate_namespace,
         door_namespace: &door_namespace,
         pull_secret,
@@ -640,24 +635,8 @@ fn placed_agents(
     let mut teams: BTreeSet<&Name> = BTreeSet::new();
     for (i, placed) in platform.agents.iter().enumerate() {
         let (team, name) = (&placed.workload.team, &placed.workload.name);
-        let Some(dir) = record.workloads.get(&placed.workload) else {
-            errors.push(RenderError::new(
-                at(i),
-                format!("{} has no workload file in the record", placed.workload),
-            ));
-            continue;
-        };
-        let workload = &dir.workload;
-        if !workload.is_agent() {
-            errors.push(RenderError::new(
-                at(i),
-                format!(
-                    "{} is placed as an agent and its file is not one",
-                    placed.workload
-                ),
-            ));
-            continue;
-        }
+        let form = placed.form();
+        let workload = &form;
         let version = match version_name(&placed.image).and_then(|v| {
             tenir_record::agent::SessionVersion::of(workload, v, placed.image.clone())
         }) {
@@ -744,12 +723,12 @@ fn team_files(
 ) -> Result<Files, RenderError> {
     let namespace = runs_namespace(team);
     let drivers = if with_driver {
-        let replicas = u64::from(session_driver::REPLICAS);
+        let pods = session_driver::QUOTA_PODS;
         Share {
-            pods: replicas,
-            cpu_m: replicas * session_driver::CPU_M,
-            memory_mi: replicas * session_driver::MEMORY_MI,
-            limit_mi: replicas * session_driver::LIMIT_MI,
+            pods,
+            cpu_m: pods * session_driver::CPU_M,
+            memory_mi: pods * session_driver::MEMORY_MI,
+            limit_mi: pods * session_driver::LIMIT_MI,
         }
     } else {
         Share::default()
@@ -767,12 +746,13 @@ fn team_files(
         object(json!({
             "apiVersion": "v1",
             "kind": "ResourceQuota",
-            "metadata": { "name": "tenir-runs", "namespace": namespace, "labels": managed },
+            "metadata": { "name": session_driver::QUOTA, "namespace": namespace, "labels": managed },
             // As many run drivers at once as the team's allocation runs, and
             // no more than theirs: a pod that names no requests, or more,
             // does not fit.
-            // A team with an agent also has the replicas of its session
-            // driver in the namespace, which the quota counts as well.
+            // A team with an agent also has its session driver in the
+            // namespace: its replicas, and one more for a rollout, which
+            // starts a new pod before it stops an old one.
             "spec": { "hard": {
                 "pods": (u64::from(at_once) + drivers.pods).to_string(),
                 "requests.cpu": format!("{}m", DRIVER_CPU_M * u64::from(at_once) + drivers.cpu_m),

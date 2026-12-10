@@ -3025,8 +3025,10 @@ fn the_door_s_account_names_the_charter_s_pull_secret_and_tenir_writes_no_secret
             let mut bytes = std::fs::read(&entry).unwrap();
             if path == "platform/lab/platform.yaml" {
                 let text = String::from_utf8(bytes).unwrap();
+                // The component goes before the placed agents.
+                let (text, agents) = text.split_once("agents:\n").unwrap();
                 bytes = format!(
-                    "{text}  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git, image: \"registry.example.com/acme/tenir@sha256:{}\" }}\n    reason: Tenir keeps this cluster.\n",
+                    "{text}  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git, image: \"registry.example.com/acme/tenir@sha256:{}\" }}\n    reason: Tenir keeps this cluster.\nagents:\n{agents}",
                     tenir.pin.version(),
                     "c".repeat(64)
                 )

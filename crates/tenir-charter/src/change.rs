@@ -568,8 +568,11 @@ fn platform_changes(
         .unwrap_or_default()
     };
     let (bw, hw) = (placed(b), placed(h));
-    // An agent is placed as a task is: its team's runs namespace, session
-    // driver and account come with the team's first one, of either type.
+    // An agent is placed as a task is. A team's first agent is of the class
+    // `team` even when the team has a placed task, and its first task even
+    // when it has a placed agent (design 19.13): each brings accounts and
+    // rights of its own, the session driver's for an agent, the run
+    // driver's and AX's for a task.
     let placed_agents = |p: Option<&Platform>| -> BTreeMap<WorkloadRef, PlacedAgent> {
         p.map(|p| {
             p.agents
@@ -580,17 +583,12 @@ fn platform_changes(
         .unwrap_or_default()
     };
     let (agents_before, agents_after) = (placed_agents(b), placed_agents(h));
-    let teams_before: BTreeSet<&Name> = bw
-        .keys()
-        .chain(agents_before.keys())
-        .map(|w| &w.team)
-        .collect();
     for (workload, before, after) in pairs(&bw, &hw) {
         let cluster = cluster.clone();
         match (before, after) {
             (None, Some(_)) => out.push(Change::WorkloadPlaced {
                 cluster,
-                new_team: !teams_before.contains(&workload.team),
+                new_team: !bw.keys().any(|w| w.team == workload.team),
                 workload,
             }),
             (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),
@@ -607,7 +605,7 @@ fn platform_changes(
         match (before, after) {
             (None, Some(_)) => out.push(Change::WorkloadPlaced {
                 cluster,
-                new_team: !teams_before.contains(&workload.team),
+                new_team: !agents_before.keys().any(|w| w.team == workload.team),
                 workload,
             }),
             (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),

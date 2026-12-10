@@ -36,9 +36,10 @@ pub const PROBES_PORT: u16 = 8080;
 /// How many replicas a team's driver has: one leads, one waits.
 pub const REPLICAS: u32 = 2;
 /// How long a new replica is ready before an old one is stopped, in
-/// seconds: the door finds replicas by DNS every few seconds and checks the
-/// new one's health before the old leader hands the lease back.
-pub const MIN_READY_SECONDS: u32 = 15;
+/// seconds: long enough for the door's DNS to have seen it, since a
+/// cluster's DNS may keep an answer that long (design 19.9). A shorter wait
+/// costs refused requests during a rollout, never two writers.
+pub const MIN_READY_SECONDS: u32 = 30;
 /// The lease's length in seconds, which design 19.9 fixes at 15 and the
 /// command takes as `--lease-seconds`.
 pub const LEASE_SECONDS: u64 = 15;
@@ -48,6 +49,13 @@ pub const LEASE_NAME: &str = "tenir-session-driver";
 pub const CPU_M: u64 = 100;
 pub const MEMORY_MI: u64 = 128;
 pub const LIMIT_MI: u64 = 256;
+/// How many of the driver's pods the team's quota admits at once: its
+/// replicas, and one more for a rollout, which starts a new pod before it
+/// stops an old one (design 19.13).
+pub const QUOTA_PODS: u64 = REPLICAS as u64 + 1;
+
+/// The name of a team's quota, a task team's and an agent team's alike.
+pub const QUOTA: &str = "tenir-runs";
 
 /// Where the pod mounts the token for Agent Substrate's API, and the trust
 /// bundle that its certificate is verified against: the command's defaults
@@ -108,15 +116,30 @@ fn pod_labels() -> Value {
     json!({ POD_LABEL: NAME, "app.kubernetes.io/managed-by": "tenir" })
 }
 
-/// The team's runs namespace, for a team that has none from its tasks.
+/// The team's runs namespace, for a team that has none from its tasks,
+/// with its quota: the driver's pods during a rollout, and no more, as a
+/// task team's quota counts its run drivers.
 pub fn namespace(team: &Name) -> Vec<Map<String, Value>> {
     let mut labels = managed(team);
     labels["pod-security.kubernetes.io/enforce"] = json!("restricted");
-    vec![object(json!({
-        "apiVersion": "v1",
-        "kind": "Namespace",
-        "metadata": { "name": runs_namespace(team), "labels": labels },
-    }))]
+    vec![
+        object(json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": runs_namespace(team), "labels": labels },
+        })),
+        object(json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": QUOTA, "namespace": runs_namespace(team), "labels": managed(team) },
+            "spec": { "hard": {
+                "pods": QUOTA_PODS.to_string(),
+                "requests.cpu": format!("{}m", QUOTA_PODS * CPU_M),
+                "requests.memory": format!("{}Mi", QUOTA_PODS * MEMORY_MI),
+                "limits.memory": format!("{}Mi", QUOTA_PODS * LIMIT_MI),
+            } },
+        })),
+    ]
 }
 
 /// The team's scenario account: the trial, scenario and `tenir call` Jobs
@@ -158,9 +181,10 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
         // Only what the command calls. It lists the team's agents'
         // ConfigMaps by their label (`ConfigMaps::agents`); it creates its
         // Lease once, then reads and replaces it (`Writer::take_lease`,
-        // `hand_back_lease`). It writes no Event yet and reads no pod:
-        // Agent Substrate's API is its only other way out, with its own
-        // token.
+        // `hand_back_lease`); and it creates and patches Events in its own
+        // namespace, which the driver's Events pull request writes. It reads
+        // no pod: Agent Substrate's API is its only other way out, with its
+        // own token.
         object(json!({
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "Role",
@@ -170,6 +194,7 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
                 { "apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["create"] },
                 { "apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
                   "resourceNames": [LEASE_NAME], "verbs": ["get", "update"] },
+                { "apiGroups": [""], "resources": ["events"], "verbs": ["create", "patch"] },
             ],
         })),
         object(json!({
@@ -199,9 +224,13 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
             "metadata": { "name": NAME, "namespace": namespace, "labels": managed },
             "spec": {
                 "replicas": REPLICAS,
-                // The default rolling update. A replica's readiness does not
-                // follow the lease, so the new one is ready as a standby
-                // before an old one goes.
+                // The default rolling update, which for two replicas is one
+                // pod more and none less (25% of two, rounded up and down):
+                // a new replica starts beside both old ones, and an old one
+                // stops only once the new one has been ready for
+                // `minReadySeconds`. A replica's readiness does not follow
+                // the lease, so the new one is ready as a standby before an
+                // old one goes.
                 "minReadySeconds": MIN_READY_SECONDS,
                 "selector": { "matchLabels": selector },
                 "template": {

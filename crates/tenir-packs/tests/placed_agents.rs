@@ -1,10 +1,13 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The placement's render for an agent (design 5, 19.1, 19.6, 19.9, 19.10): an
-//! accepted, placed agent's file under `apps/`, and its team's session driver
-//! under `system/tenir-runs-<team>/`, with the team's first agent, removed
-//! with its last. Nothing here has run on a cluster.
+//! The placement's render for an agent (design 5, 19.1, 19.6, 19.9, 19.10,
+//! 19.13): an accepted, placed agent's file under `apps/`, rendered from its
+//! placement entry, and its team's session driver under
+//! `system/tenir-runs-<team>/`, with the team's first agent, removed with its
+//! last. The fixture `agents-placed` is a platform the planner and the
+//! renderer build (`crates/tenir-keeper/tests/place_agent.rs`). Nothing here
+//! has run on a cluster.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +21,12 @@ use serde_json::Value;
 use tenir_packs::Index;
 use tenir_packs::render::{ArgoCd, Generated, NoMarks, check, render, session_driver};
 use tenir_record::agent::AgentFile;
+use tenir_record::platform::PlacedAgent;
+use tenir_record::values::{ImageRef, WorkloadRef};
 use tenir_record::{Name, RecordPath, Snapshot};
+
+/// The keeper's own image in the fixture, which every driver runs.
+const KEEPER_IMAGE: &str = "ghcr.io/tenir-dev/tenir:0.8.2";
 
 const NOTES: &str = "ghcr.io/acme/agents/notes@sha256:7a1c3e5f90b2d4f6a8c0e1b3d5f7092a4c6e8f0b1d3f5a7c9e0b2d4f6a8c1e3f";
 const INTAKE: &str = "ghcr.io/acme/agents/intake@sha256:c4e6a8b0d2f4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6";
@@ -53,22 +61,33 @@ fn text(files: &mut Files, path: &str, change: impl Fn(&str) -> String) {
     *bytes = change(std::str::from_utf8(bytes).unwrap()).into_bytes();
 }
 
+/// `record` with `agents` as its platform's placed agents, each entry made
+/// from the agent's accepted file, with the image given.
+fn place(record: &Snapshot, agents: &[(&str, &str)]) -> Snapshot {
+    let mut platform = record.platforms[&lab()].clone();
+    platform.agents = agents
+        .iter()
+        .map(|(workload, image)| {
+            let w = WorkloadRef::parse(workload).unwrap();
+            let mut entry = PlacedAgent::of(&w, &record.workloads[&w].workload, None).unwrap();
+            entry.image = ImageRef::parse(image).unwrap();
+            entry
+        })
+        .collect();
+    platform.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+    let mut files = record.files.clone();
+    files.insert(
+        "platform/lab/platform.yaml".into(),
+        serde_saphyr::to_string(&platform).unwrap().into_bytes(),
+    );
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
 /// The placed fixture, with `agents` as the platform's list of placed agents.
 fn placed(agents: &[(&str, &str)]) -> Snapshot {
-    files("agents-placed", &|files| {
-        text(files, "platform/lab/platform.yaml", |platform| {
-            let head = platform.split("agents:").next().unwrap();
-            let mut out = head.trim_end().to_owned();
-            if !agents.is_empty() {
-                out.push_str("\nagents:");
-                for (workload, image) in agents {
-                    out.push_str(&format!("\n  - workload: {workload}\n    image: {image}"));
-                }
-            }
-            out.push('\n');
-            out
-        });
-    })
+    place(&files("agents-placed", &|_| {}), agents)
 }
 
 const RELEASE_HELPER: (&str, &str) = (
@@ -240,10 +259,19 @@ fn the_agent_s_file_is_one_the_driver_reads_and_its_labels_are_the_one_it_select
 #[test]
 fn a_placed_agent_s_objects_are_kubernetes_objects() {
     let tree = rendered(&placed(&[RELEASE_HELPER]));
-    let _: Namespace = typed(&only(
+    // A team with agents alone: its namespace, with its quota.
+    let namespace = objects(
         &tree,
         "platform/lab/system/tenir-runs-growth/namespace.yaml",
-    ));
+    );
+    assert_eq!(
+        kinds(
+            &tree,
+            "platform/lab/system/tenir-runs-growth/namespace.yaml"
+        ),
+        ["Namespace", "ResourceQuota"]
+    );
+    let _: Namespace = typed(object(&namespace, "Namespace", "tenir-runs-growth"));
     let scenario: ServiceAccount = typed(&only(
         &tree,
         "platform/lab/system/tenir-runs-growth/scenario.yaml",
@@ -271,7 +299,11 @@ fn a_placed_agent_s_objects_are_kubernetes_objects() {
     let deployment: Deployment = typed(object(&all, "Deployment", "session-driver"));
     let spec = deployment.spec.unwrap();
     assert_eq!(spec.replicas, Some(2));
-    assert_eq!(spec.min_ready_seconds, Some(15));
+    // A new replica is ready for 30 seconds before an old one stops: long
+    // enough for the door's DNS to have seen it (design 19.9).
+    assert_eq!(spec.min_ready_seconds, Some(30));
+    // The default strategy, which for two replicas is a surge of one and
+    // none unavailable: both old replicas stay until a new one is ready.
     assert!(spec.strategy.is_none(), "the default strategy");
 }
 
@@ -285,15 +317,21 @@ fn the_driver_s_deployment_is_what_design_19_9_says() {
     assert_eq!(pod.termination_grace_period_seconds, Some(30));
     assert_ne!(pod.automount_service_account_token, Some(false));
     let container = &pod.containers[0];
-    // Tenir's own image: the one the keeper runs, as the door's render has it.
+    // Tenir's own image: the `tenir` component's, which the door's key
+    // relay runs too.
+    assert_eq!(container.image.as_deref(), Some(KEEPER_IMAGE));
+    let relay = objects(&tree, "platform/lab/system/door/door.yaml");
+    let door: Deployment = typed(object(&relay, "Deployment", "door"));
     assert!(
-        container
-            .image
-            .as_deref()
+        door.spec
             .unwrap()
-            .starts_with("ghcr.io/tenir-dev/tenir:"),
-        "{:?}",
-        container.image
+            .template
+            .spec
+            .unwrap()
+            .containers
+            .iter()
+            .any(|c| c.image.as_deref() == Some(KEEPER_IMAGE)),
+        "the key relay runs the same image"
     );
     let env: BTreeMap<_, _> = container
         .env
@@ -476,6 +514,13 @@ fn the_driver_s_role_grants_what_the_command_calls_and_nothing_else() {
                 vec!["tenir-session-driver".into()],
                 vec!["get".into(), "update".into()]
             ),
+            // The driver's Events, in its own namespace.
+            (
+                "".into(),
+                "events".into(),
+                vec![],
+                vec!["create".into(), "patch".into()]
+            ),
         ]
     );
     // In its own namespace alone: a Role, not a ClusterRole, bound to its account.
@@ -632,12 +677,9 @@ fn the_last_agent_of_a_team_takes_its_driver_with_it() {
 #[test]
 fn an_agent_that_is_accepted_and_not_placed_renders_nothing() {
     let tree = rendered(&placed(&[]));
-    assert_eq!(
-        paths(&tree)
-            .iter()
-            .filter(|p| !p.contains("/system/agent-substrate/"))
-            .count(),
-        0,
+    assert!(
+        agent_paths(&tree).is_empty()
+            && !paths(&tree).iter().any(|p| p.contains("tenir-credentials")),
         "{:#?}",
         paths(&tree)
     );
@@ -725,17 +767,20 @@ fn the_rendered_tree_is_what_the_record_checks_against() {
     assert!(render(&record, &lab(), &packs(), &NoMarks).is_ok());
 }
 
-/// A team that has a task and an agent has the driver's two replicas in
-/// its quota, which the tasks' own would otherwise leave no room for.
+/// A team's quota counts its session driver's replicas and one more, for a
+/// rollout that starts a new pod before it stops an old one: a team with
+/// tasks has them beside its run drivers, and a team with agents alone gets
+/// a quota of its own.
 #[test]
-fn a_team_with_a_task_and_an_agent_has_room_in_its_quota_for_the_driver() {
-    let quota = |record: &Snapshot| -> Value {
+fn a_team_s_quota_has_room_for_a_rollout_of_its_driver() {
+    let quota = |record: &Snapshot, file: &str| -> Value {
         let tree = rendered(record);
-        let runs = objects(&tree, "platform/lab/system/tenir-runs-growth/runs.yaml");
-        object(&runs, "ResourceQuota", "tenir-runs")["spec"]["hard"].clone()
+        let objects = objects(&tree, file);
+        object(&objects, "ResourceQuota", "tenir-runs")["spec"]["hard"].clone()
     };
+    let runs = "platform/lab/system/tenir-runs-growth/runs.yaml";
     let base = files("materialised", &|_| {});
-    assert_eq!(quota(&base)["pods"], "3");
+    assert_eq!(quota(&base, runs)["pods"], "3");
     let with_agent = files("materialised", &|files| {
         let (agents, _) = Snapshot::from_dir(&root().join("agents-placed")).unwrap();
         files.insert(
@@ -753,35 +798,79 @@ fn a_team_with_a_task_and_an_agent_has_room_in_its_quota_for_the_driver() {
                     "callers:\n  growth:\n    namespaces: [helpdesk]\nmustReuse:",
                 )
         });
-        text(files, "platform/lab/platform.yaml", |platform| {
-            format!("{platform}agents:\n  - workload: growth/notes\n    image: {NOTES}\n")
-        });
     });
-    let hard = quota(&with_agent);
-    assert_eq!(hard["pods"], "5");
-    assert_eq!(hard["requests.cpu"], "350m");
-    assert_eq!(hard["requests.memory"], "448Mi");
-    assert_eq!(hard["limits.memory"], "1280Mi");
+    let with_agent = place(&with_agent, &[("growth/notes", NOTES)]);
+    // Three run drivers, and the driver's two replicas and one more.
+    let hard = quota(&with_agent, runs);
+    assert_eq!(hard["pods"], "6");
+    assert_eq!(hard["requests.cpu"], "450m");
+    assert_eq!(hard["requests.memory"], "576Mi");
+    assert_eq!(hard["limits.memory"], "1536Mi");
     // The team has its namespace from its tasks, not a second one.
     let tree = rendered(&with_agent);
     assert!(
         !paths(&tree).contains(&"platform/lab/system/tenir-runs-growth/namespace.yaml".to_owned())
     );
     assert!(paths(&tree).contains(&DRIVER.to_owned()));
+    // A team with agents alone: its namespace's file holds its quota.
+    let alone = placed(&[RELEASE_HELPER]);
+    let hard = quota(
+        &alone,
+        "platform/lab/system/tenir-runs-growth/namespace.yaml",
+    );
+    assert_eq!(hard["pods"], "3");
+    assert_eq!(hard["requests.cpu"], "300m");
+    assert_eq!(hard["requests.memory"], "384Mi");
+    assert_eq!(hard["limits.memory"], "768Mi");
+    let ns = objects(
+        &rendered(&alone),
+        "platform/lab/system/tenir-runs-growth/namespace.yaml",
+    );
+    let _: k8s_openapi::api::core::v1::ResourceQuota =
+        typed(object(&ns, "ResourceQuota", "tenir-runs"));
 }
 
+/// An agent's file is rendered from its placement entry and the charter
+/// alone: what its owner later does to its workload file, whether a change,
+/// its removal, or making it a task, renders nothing until Tenir places it
+/// again (design 19.13).
 #[test]
-fn an_agent_whose_file_is_missing_or_is_a_task_cannot_be_rendered() {
-    let record = files("agents-placed", &|files| {
-        text(files, "platform/lab/platform.yaml", |platform| {
-            format!("{platform}  - workload: growth/gone\n    image: {NOTES}\n")
+fn a_placed_agent_renders_from_its_entry_whatever_its_file_now_says() {
+    let record = placed(&[RELEASE_HELPER]);
+    let tree = rendered(&record);
+    let path = "workloads/growth/release-helper/workload.yaml";
+    let changed = {
+        let mut files = record.files.clone();
+        text(&mut files, path, |t| {
+            t.replace("cpu: 500m", "cpu: 750m")
+                .replace("answerWithin: 2m", "answerWithin: 3m")
+                .replace("hosts: [api.github.com]", "hosts: [api.gitlab.com]")
         });
-    });
-    let errors = render(&record, &lab(), &packs(), &ArgoCd).unwrap_err();
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.message.contains("growth/gone has no workload file")),
-        "{errors:#?}"
-    );
+        Snapshot::from_files(files).0
+    };
+    let gone = {
+        let mut files = record.files.clone();
+        files.retain(|p, _| !p.starts_with("workloads/growth/release-helper/"));
+        Snapshot::from_files(files).0
+    };
+    let task = {
+        let mut files = record.files.clone();
+        files.insert(
+            path.into(),
+            b"kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agents/release-helper@sha256:4be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+            .to_vec(),
+        );
+        files.retain(|p, _| !p.starts_with("workloads/growth/release-helper/scenarios/"));
+        Snapshot::from_files(files).0
+    };
+    for (what, record) in [("changed", changed), ("gone", gone), ("a task", task)] {
+        assert_eq!(rendered(&record), tree, "its file {what}");
+    }
 }

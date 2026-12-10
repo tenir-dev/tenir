@@ -234,6 +234,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     matters: Mutex<matters::Memory>,
     /// The engine's reading of why each unmet workload's run failed.
     likely: Mutex<BTreeMap<tenir_record::values::WorkloadRef, String>>,
+    /// Why each accepted agent is not placed as accepted, from the last
+    /// placing: what it waits for, or why it cannot be rendered.
+    agents_said: Mutex<BTreeMap<tenir_record::values::WorkloadRef, String>>,
     /// Tells the crews when a decision opens or a promise becomes unmet.
     pub notifier: Option<Arc<notify::Notifier>>,
     /// Words drafts, explanations and decisions, and proposes patches; every
@@ -353,6 +356,7 @@ impl<H, S> Keeper<H, S> {
             judged: Mutex::new(Vec::new()),
             matters: Mutex::new(matters::Memory::default()),
             likely: Mutex::new(BTreeMap::new()),
+            agents_said: Mutex::new(BTreeMap::new()),
             notifier: None,
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
@@ -407,6 +411,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             judged: self.judged,
             matters: self.matters,
             likely: self.likely,
+            agents_said: self.agents_said,
             notifier: self.notifier,
             engine: self.engine,
             releases: self.releases,
@@ -2062,6 +2067,9 @@ where
         let matters = self.matters(record, &runs, &waiting).await;
         let mut workloads = state::workload_views(record, &self.cluster, &open, &runs);
         state::name_placements(&mut workloads, record, &self.cluster, &placements);
+        if let Ok(said) = self.agents_said.lock() {
+            state::name_agent_waits(&mut workloads, &said);
+        }
         let views = state::Views {
             matters,
             slack: record
@@ -2326,7 +2334,11 @@ where
                 self.close_stale(instead).await?;
                 let placing = match &self.trials {
                     Some(trials) => {
-                        materialise::materialise(
+                        let plan =
+                            plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now());
+                        let pending = materialise::pending(&record, &self.cluster, &plan);
+                        let mut said = BTreeMap::new();
+                        let placing = materialise::materialise(
                             &self.host,
                             trials.as_ref(),
                             &record,
@@ -2335,8 +2347,14 @@ where
                             &self.packs,
                             &self.branch_prefix,
                             &self.closed,
+                            &pending,
+                            &mut said,
                         )
-                        .await?
+                        .await?;
+                        if let Ok(mut agents) = self.agents_said.lock() {
+                            *agents = said;
+                        }
+                        placing
                     }
                     None => None,
                 };

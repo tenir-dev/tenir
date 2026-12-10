@@ -1,0 +1,30 @@
+kind: Charter
+version: v1alpha1
+cluster: lab
+state: active
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams:
+    growth: [alice]
+    claims: [carol]
+mayRun:
+  - { type: agent, sandbox: gvisor }
+allocations:
+  growth: { cpu: "8", memory: 16Gi, atOnce: 24, sessions: 300 }
+  claims: { cpu: "4", memory: 8Gi, atOnce: 8, sessions: 100 }
+callers:
+  growth:
+    namespaces: [helpdesk]
+  claims:
+    namespaces: [helpdesk]
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

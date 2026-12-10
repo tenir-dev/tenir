@@ -269,6 +269,13 @@ On a cluster that holds nothing but what `tenir install` applied, the keeper bui
 - A release before this one cannot read a platform file with `build`. Its gate fails such a pull request closed, since its `tenir follows` cannot read the release the file names. So bring the gate's workflow to this release before the keeper builds an empty cluster: see the next section. A record that `tenir init` makes has it.
 - A keeper of an earlier release stops on a record with a build under way, as it stops on any record it cannot read. Let the build end before going back.
 
+## A platform with placed agents
+
+From the release that places agents, `platform/<cluster>/platform.yaml` lists them under `agents`. A platform file without agents is byte for byte what it was, and an earlier release reads it as before.
+
+- **An earlier release cannot read a platform file that lists an agent.** Its keeper stops on the record, as on any record it cannot read, and its gate fails every pull request.
+- **To roll back, take every agent off first,** so that the platform file lists none, and only then go back to the earlier release. This release does not take a placed agent off by itself yet: that comes with retiring.
+
 ## The gate's workflow
 
 The gate's workflow, `.github/workflows/tenir-verify.yml`, belongs to ops, and Tenir never changes it. It follows Tenir's upgrades by itself: it judges with the newest release among the one it names and those the record's platform files name.

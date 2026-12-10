@@ -232,7 +232,7 @@ fn rendered(
         webhooks,
         slack: charter.is_some_and(|c| c.slack.is_some()),
         console: charter.and_then(|c| c.console.clone()),
-        door: door::config_of(record, platform, packs),
+        door: door::config_of(platform, packs),
         registry: charter
             .and_then(|c| c.registry.clone())
             .or_else(|| bootstrap.cloned()),
@@ -242,7 +242,7 @@ fn rendered(
     let system = system::render(
         cluster, platform, &patches, mirror, &charted, packs, marks, &kept, &waiting,
     );
-    let workloads = workload::render(record, cluster, platform, charter, packs, marks);
+    let workloads = workload::render(cluster, platform, charter, packs, marks);
     let mut tree = match (system, workloads) {
         (Ok(mut tree), Ok(workloads)) => {
             tree.files.extend(workloads.files);

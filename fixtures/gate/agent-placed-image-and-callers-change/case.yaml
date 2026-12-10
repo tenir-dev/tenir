@@ -1,0 +1,6 @@
+# Growth gives release-helper, which is placed, a new image and a new caller in one change: both wait in the record, and the generated tree is left as it is.
+base: agents-placed
+author: alice
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: image, serve", outcome: allowed, why: "team growth: alice is the author" }
