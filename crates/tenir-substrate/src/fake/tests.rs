@@ -208,6 +208,30 @@ async fn c4_a_memory_kill_is_seen_crashed_2_9_s_after_with_its_message_and_time(
     assert_eq!(reverted.crash_message(), None);
 }
 
+/// C4 read a memory kill 2.9 s after it, polling every 2 to 3 s: with
+/// [`Fake::report_crashes_after`] the actor reads `RUNNING` until the
+/// stand-in's clock has moved on by the time set (S28).
+#[tokio::test]
+async fn c4_a_crash_reported_late_reads_running_until_it_is_reported() {
+    let r = rig().await;
+    r.actor("m1").await;
+    r.running("m1", "saved", KEEP).await;
+    r.fake.report_crashes_after(Duration::from_millis(2900));
+    r.fake.crash_out_of_memory(A, "m1");
+    let actor = r.control.get_actor(A, "m1").await.unwrap();
+    assert_eq!(actor.state(), ate::ActorState::Running);
+    r.fake.advance(Duration::from_secs(2));
+    let actor = r.control.get_actor(A, "m1").await.unwrap();
+    assert_eq!(actor.state(), ate::ActorState::Running);
+    r.fake.advance(Duration::from_secs(1));
+    let actor = r.control.get_actor(A, "m1").await.unwrap();
+    assert_eq!(actor.state(), ate::ActorState::Crashed);
+    assert_eq!(
+        actor.crash_message(),
+        Some("killed for exceeding its memory limit")
+    );
+}
+
 #[tokio::test]
 async fn c4_a_killed_sandbox_is_crashed_at_once_and_a_revert_loses_unsaved_files() {
     let r = rig().await;

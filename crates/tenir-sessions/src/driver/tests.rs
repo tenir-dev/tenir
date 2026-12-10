@@ -70,6 +70,26 @@ pub(crate) async fn rig_on(workers: impl FnOnce(&Fake)) -> Rig {
     }
 }
 
+/// Gives the rig's driver Events kept in memory, written while it acts,
+/// with a window of `window`, and returns what they write.
+pub(crate) fn add_events(
+    driver: &mut Driver<MemoryLease>,
+    window: Duration,
+) -> Arc<crate::events::memory::Written> {
+    let written = Arc::new(crate::events::memory::Written::default());
+    let leadership = driver.leadership().clone();
+    let events = crate::events::Events::new(
+        written.clone(),
+        "tenir-runs-growth",
+        "driver-a",
+        "tenir-session-driver",
+        move || leadership.acting(),
+    )
+    .with_window(window);
+    driver.events = Some(events);
+    written
+}
+
 /// A replica named `holder`, which has renewed the lease once.
 pub(crate) async fn driver_of(
     control: &Control,
@@ -462,14 +482,17 @@ async fn a_session_is_suspended_synchronously_when_its_version_keeps_files() {
     }
     let suspended = r
         .driver
-        .suspend(&keeps, keeping.actor.name())
+        .suspend(&keeps, keeping.actor.name(), SuspendFor::Idle)
         .await
         .unwrap();
     assert_eq!(
         suspended_actor(suspended).state(),
         ate::ActorState::Suspended
     );
-    r.driver.suspend(&bare, none.actor.name()).await.unwrap();
+    r.driver
+        .suspend(&bare, none.actor.name(), SuspendFor::Idle)
+        .await
+        .unwrap();
     assert_eq!(
         r.fake.suspend_modes(),
         [
@@ -494,7 +517,10 @@ async fn a_session_is_suspended_synchronously_when_its_version_keeps_files() {
         .await
         .unwrap();
     assert_eq!(version_of(&gone, &session), None);
-    r.driver.suspend(&gone, keeping.actor.name()).await.unwrap();
+    r.driver
+        .suspend(&gone, keeping.actor.name(), SuspendFor::Idle)
+        .await
+        .unwrap();
     assert_eq!(r.fake.suspend_modes()[2], ate::DurabilityMode::Synchronous);
     // And reverted after a crash.
     r.control
@@ -503,7 +529,11 @@ async fn a_session_is_suspended_synchronously_when_its_version_keeps_files() {
         .unwrap();
     r.fake
         .set_state(TEAM, keeping.actor.name(), ate::ActorState::Crashed);
-    let reverted = r.driver.revert(&gone, keeping.actor.name()).await.unwrap();
+    let reverted = r
+        .driver
+        .revert(&gone, keeping.actor.name(), RevertFor::Crash)
+        .await
+        .unwrap();
     assert_eq!(reverted_actor(reverted).state(), ate::ActorState::Suspended);
 }
 
@@ -525,13 +555,17 @@ async fn the_driver_touches_only_the_sessions_of_the_agent_it_is_told() {
         "notes-v1",
         "",
     ] {
-        let error = r.driver.suspend(&notes, actor).await.unwrap_err();
+        let error = r
+            .driver
+            .suspend(&notes, actor, SuspendFor::Idle)
+            .await
+            .unwrap_err();
         assert!(
             matches!(error, Error::NotASession { .. }),
             "{actor}: {error:?}"
         );
         assert!(matches!(
-            r.driver.revert(&notes, actor).await,
+            r.driver.revert(&notes, actor, RevertFor::Crash).await,
             Err(Error::NotASession { .. })
         ));
         assert!(matches!(
@@ -566,7 +600,11 @@ async fn a_crashed_session_is_reverted_to_suspended() {
     let name = opened.actor.name().to_owned();
     r.control.resume_actor(TEAM, &name).await.unwrap();
     r.fake.set_state(TEAM, &name, ate::ActorState::Crashed);
-    let reverted = r.driver.revert(&agent, &name).await.unwrap();
+    let reverted = r
+        .driver
+        .revert(&agent, &name, RevertFor::Crash)
+        .await
+        .unwrap();
     assert_eq!(reverted_actor(reverted).state(), ate::ActorState::Suspended);
 }
 
@@ -602,7 +640,10 @@ async fn a_session_moves_to_another_version_only_while_it_is_suspended() {
         "{refused}"
     );
 
-    r.driver.suspend(&agent, &name).await.unwrap();
+    r.driver
+        .suspend(&agent, &name, SuspendFor::Idle)
+        .await
+        .unwrap();
     let moved = r.driver.move_to(&agent, &name, &v2).await.unwrap();
     assert_eq!(moved.template(), v2_template);
     assert_eq!(moved.state(), ate::ActorState::Suspended);
@@ -725,13 +766,13 @@ async fn a_replica_that_does_not_hold_the_lease_changes_nothing() {
     }
     refused(
         standby
-            .suspend(&agent, "notes--0123456789abcdef0123")
+            .suspend(&agent, "notes--0123456789abcdef0123", SuspendFor::Idle)
             .await
             .unwrap_err(),
     );
     refused(
         standby
-            .revert(&agent, "notes--0123456789abcdef0123")
+            .revert(&agent, "notes--0123456789abcdef0123", RevertFor::Crash)
             .await
             .unwrap_err(),
     );
@@ -779,7 +820,10 @@ async fn the_other_replica_finds_the_work_done_after_a_handover() {
         .resume_actor(TEAM, found.actor.name())
         .await
         .unwrap();
-    standby.suspend(&agent, found.actor.name()).await.unwrap();
+    standby
+        .suspend(&agent, found.actor.name(), SuspendFor::Idle)
+        .await
+        .unwrap();
     standby
         .move_to(&agent, found.actor.name(), &Name::new("v2").unwrap())
         .await
@@ -1179,7 +1223,10 @@ async fn what_a_version_keeps_comes_from_its_template_when_the_file_swapped_vers
         .resume_actor(TEAM, opened.actor.name())
         .await
         .unwrap();
-    r.driver.suspend(&agent, opened.actor.name()).await.unwrap();
+    r.driver
+        .suspend(&agent, opened.actor.name(), SuspendFor::Idle)
+        .await
+        .unwrap();
     assert_eq!(r.fake.suspend_modes(), [ate::DurabilityMode::Synchronous]);
     // And a move compares the templates themselves: v2's keeps nothing.
     let error = r
@@ -1226,7 +1273,7 @@ async fn a_retiring_agent_opens_no_new_session_and_gets_no_template() {
         .await
         .unwrap();
     r.driver
-        .suspend(&retiring, found.actor.name())
+        .suspend(&retiring, found.actor.name(), SuspendFor::Idle)
         .await
         .unwrap();
 }
@@ -1292,11 +1339,17 @@ async fn a_session_on_a_template_substrate_holds_otherwise_is_suspended_synchron
     r.control.create_actor(TEAM, &name, &t.name).await.unwrap();
     r.control.resume_actor(TEAM, &name).await.unwrap();
     let session = r.control.get_actor(TEAM, &name).await.unwrap();
-    assert_eq!(durability_for(&agent, &session), Durability::Asynchronous);
+    assert_eq!(
+        durability_for(&agent, &session, SuspendFor::Idle),
+        Durability::Asynchronous
+    );
     let done = r.driver.ensure_templates(&agent).await.unwrap();
     assert!(matches!(done[0].made, Err(Unusable::Differs { .. })));
 
-    r.driver.suspend(&agent, &name).await.unwrap();
+    r.driver
+        .suspend(&agent, &name, SuspendFor::Idle)
+        .await
+        .unwrap();
     assert_eq!(r.fake.suspend_modes(), [ate::DurabilityMode::Synchronous]);
 }
 
@@ -1332,6 +1385,65 @@ async fn a_template_that_disagrees_with_its_version_s_settings_is_served_with_a_
     // A file as rendered has none.
     let done = r.driver.ensure_templates(&notes()).await.unwrap();
     assert!(done.iter().all(|t| t.warnings.is_empty()), "{done:?}");
+}
+
+/// S21 b: the warning fires for every field that the template and its
+/// version's entry both hold: the ready path and the CPU and memory limits
+/// too, not only the image and the kept directories.
+#[tokio::test]
+async fn a_template_whose_limits_or_ready_path_disagree_with_its_settings_is_warned_about() {
+    use tenir_record::agent::UrlPath;
+    use tenir_record::values::Quantity;
+
+    let r = rig().await;
+    let mut f = agent_file("notes", &[("v1", &["/data"])], "v1", 10);
+    let entry = &mut f.settings.versions[0];
+    entry.ready = Some(UrlPath::parse("/ready").unwrap());
+    entry.cpu = Quantity::parse("2").unwrap();
+    entry.memory = Quantity::parse("1Gi").unwrap();
+    let done = r.driver.ensure_templates(&read(&f)).await.unwrap();
+    let said: Vec<String> = done[0].warnings.iter().map(ToString::to_string).collect();
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said[0].contains("answers ready on /healthz"), "{said:?}");
+    assert!(said[1].contains("CPU limit of 1000m"), "{said:?}");
+    assert!(
+        said[2].contains(&format!("memory limit of {} bytes", 2u64 << 30)),
+        "{said:?}"
+    );
+    assert_eq!(done[0].made, Ok(Made::Created));
+}
+
+/// S21 d: a template Substrate refused is not sent again on every pass:
+/// the same verdict, with no create, until its wait has passed; then it is
+/// asked again. Another content is asked at once. In real time, with a
+/// first wait of 300 ms.
+#[tokio::test]
+async fn a_template_substrate_refused_is_asked_again_only_after_a_wait() {
+    let mut r = rig().await;
+    r.driver.set_template_retry(Duration::from_millis(300));
+    let agent = notes();
+    r.fake.fail(
+        "CreateActorTemplate",
+        Code::InvalidArgument,
+        "a field Substrate's own check refuses",
+        2,
+    );
+    for _ in 0..3 {
+        let done = r.driver.ensure_templates(&agent).await.unwrap();
+        assert!(
+            matches!(&done[0].made, Err(Unusable::Refused { message }) if message.contains("own check")),
+            "{done:?}"
+        );
+    }
+    assert_eq!(
+        r.fake.count("CreateActorTemplate"),
+        2,
+        "each version's template asked once"
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let done = r.driver.ensure_templates(&agent).await.unwrap();
+    assert!(done.iter().all(|t| t.made == Ok(Made::Created)), "{done:?}");
+    assert_eq!(r.fake.count("CreateActorTemplate"), 4);
 }
 
 #[test]

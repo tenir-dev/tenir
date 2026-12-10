@@ -4100,6 +4100,7 @@ dependencies = [
 name = "tenir-substrate"
 version = "0.8.2"
 dependencies = [
+ "hyper-util",
  "k8s-openapi",
  "kube",
  "prost",
@@ -4113,9 +4114,11 @@ dependencies = [
  "tenir-ax",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
 ]
 
 [[package]]

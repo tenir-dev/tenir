@@ -40,7 +40,7 @@
 //! | `ResumeActor` with no room answers `UNAVAILABLE` | the router's 503 text (`13/checks-b/c10.log:29`) | ASSUMED: the call's code (the call was not seen without room) |
 //! | The router ([`Fake::request`]): a suspended actor is resumed and answered; no room: `503 … no worker has room for the actor` | C10 (`c10.log:29,55-57`) | SEEN. Not modelled: the 5 s hold, the 9 s `still resuming` and a parked request that is served when room appears |
 //! | A process that exits leaves the actor `RUNNING`, and a request gets `503 … reset reason: connection termination` ([`Fake::kill_process`]) | C4 (`13/checks-b/c04.log:27,33`) | SEEN. **That text alone does not prove a dead process**: a request cut by a suspend got the same text (C5, `13/checks-a/c05.log:140`, a 20 s request in flight when the suspend arrived), so a driver must not take it as a dead process without the actor's state. The stand-in returns it only for `kill_process`; C6 never answered a request with it |
-//! | A memory kill ([`Fake::crash_out_of_memory`]) and a killed sandbox ([`Fake::kill_sandbox`]) make the actor `CRASHED`, with the crash message and time, from the moment the test calls them (C4 read it 2.9 s after the trigger, polling every 2 to 3 s, `13/checks-b/c04.log:122-123`: the stand-in has no delay); a request gets `503 … AssignWorker prerequisite not met … (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)` | C4 (`13/checks-b/c04-m1-after.yaml:15`, `c04-k1-after.yaml`, `c04.log:122-124`) | SEEN. The memory kill is seen only on a kernel with memory-pressure counters (PSI); on one without, the worker cannot tell (`20-cluster-checks.md`, C4) |
+//! | A memory kill ([`Fake::crash_out_of_memory`]) and a killed sandbox ([`Fake::kill_sandbox`]) make the actor `CRASHED`, with the crash message and time, from the moment the test calls them, or, after [`Fake::report_crashes_after`], once the stand-in's clock has moved on by the time set (C4 read it 2.9 s after the trigger, polling every 2 to 3 s, `13/checks-b/c04.log:122-123`); a request gets `503 … AssignWorker prerequisite not met … (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)` | C4 (`13/checks-b/c04-m1-after.yaml:15`, `c04-k1-after.yaml`, `c04.log:122-124`) | SEEN. The memory kill is seen only on a kernel with memory-pressure counters (PSI); on one without, the worker cannot tell (`20-cluster-checks.md`, C4) |
 //! | A revert of a `RUNNING` (dead process or not) or `CRASHED` actor ends `SUSPENDED` at the last durable snapshot: kept files as of the last durable save, later writes lost | C4 (`13/checks-b/c04.log:105,203`, all three cases), C7 (live running actor) | SEEN. PROTO, not seen: "the crash cleared" and "the last durable one" (C4 never had a pending snapshot and never read the actor back after its reverts). ASSUMED: a revert of a `CRASHED` actor with no durable snapshot gives an empty `SUSPENDED` actor |
 //! | A revert of a `SUSPENDED` actor succeeds only while a snapshot of it has a `locality` (what the proto calls node-local: a reading of ours) and goes back to the last durable one; with none it is `FAILED_PRECONDITION`, "nothing to revert". A revert, a detach ([`Fake::detach`]) or a later checkpoint clears the older copies' `locality`; a detach also makes the latest local snapshot durable (a pending one becomes `COMPLETED`) | the proto (`RevertActor`, `Snapshot.locality`; `ActorSnapshotState.latest_local`, `upload_due_time`); C5 saw the `locality` of a `SUSPENDED` actor's `COMPLETED` snapshot (`13/checks-a/c05.log:32`) | PROTO; ASSUMED: the code, and that a suspend leaves the snapshot node-local until a revert, a detach or a later checkpoint. No check detached or reverted a suspended actor |
 //! | A revert of a `SUSPENDING` (or `RESUMING`, `REVERTING`, `DELETING`) actor is `FAILED_PRECONDITION` | the proto: a revert accepts crashed and running actors and suspended ones with a node-local snapshot | PROTO; ASSUMED: the code and the text |
@@ -231,6 +231,10 @@ struct State {
     delays: BTreeMap<String, Duration>,
     /// The calls of each method in the server now, and the most at once.
     in_flight: BTreeMap<String, (usize, usize)>,
+    /// How long a crash goes unreported, when a test set it.
+    crash_delay: Option<Duration>,
+    /// The crashes not reported yet: when each is, and its message.
+    unreported: BTreeMap<Key, (SystemTime, &'static str)>,
     /// How long a deleted actor reads `DELETING`, when a test set it.
     slow_delete: Option<Duration>,
     /// The actors being deleted, and when each goes.
@@ -556,6 +560,21 @@ fn sync_status(s: &mut State, k: &Key) {
     }
 }
 
+/// Reports the crashes whose time has come ([`Fake::report_crashes_after`]).
+fn report_crashes(s: &mut State) {
+    let at = now(s);
+    let due: Vec<(Key, &'static str)> = s
+        .unreported
+        .iter()
+        .filter(|(_, (when, _))| *when <= at)
+        .map(|(k, (_, message))| (k.clone(), *message))
+        .collect();
+    for (k, message) in due {
+        s.unreported.remove(&k);
+        crash(s, &k, message);
+    }
+}
+
 /// An actor ends `CRASHED`: its worker is let go, what ran is lost, and the
 /// crash says why and when (C4, C6).
 fn crash(s: &mut State, k: &Key, message: &str) {
@@ -867,14 +886,39 @@ impl Fake {
         let mut s = self.lock();
         s.now = Some(at);
         finish_deletes(&mut s);
+        report_crashes(&mut s);
     }
 
-    /// Moves the clock on. An actor whose slow delete is due goes.
+    /// Moves the clock on. An actor whose slow delete is due goes, and a
+    /// crash whose report is due is reported.
     pub fn advance(&self, by: Duration) {
         let mut s = self.lock();
         let at = now(&s) + by;
         s.now = Some(at);
         finish_deletes(&mut s);
+        report_crashes(&mut s);
+    }
+
+    /// From now on, a memory kill or a killed sandbox leaves the actor
+    /// reading `RUNNING` until the stand-in's clock ([`Fake::advance`]) has
+    /// moved on by `by`, and then `CRASHED`, as C4 read a memory kill 2.9 s
+    /// after it. SEEN for that one read; ASSUMED: that the actor reads
+    /// `RUNNING` meanwhile, and that a request is answered as before the
+    /// crash.
+    pub fn report_crashes_after(&self, by: Duration) {
+        self.lock().crash_delay = Some(by);
+    }
+
+    /// A crash, now or when its report is due.
+    fn crash_or_later(&self, k: &Key, message: &'static str) {
+        let mut s = self.lock_running(k);
+        match s.crash_delay {
+            Some(by) => {
+                let due = now(&s) + by;
+                s.unreported.insert(k.clone(), (due, message));
+            }
+            None => crash(&mut s, k, message),
+        }
     }
 
     pub fn now(&self) -> SystemTime {
@@ -1030,9 +1074,7 @@ impl Fake {
     /// # Panics
     /// If the actor is not running.
     pub fn crash_out_of_memory(&self, atespace: &str, name: &str) {
-        let k = key(atespace, name);
-        let mut s = self.lock_running(&k);
-        crash(&mut s, &k, OUT_OF_MEMORY);
+        self.crash_or_later(&key(atespace, name), OUT_OF_MEMORY);
     }
 
     /// The sandbox is killed: `CRASHED` at once (C4).
@@ -1040,9 +1082,7 @@ impl Fake {
     /// # Panics
     /// If the actor is not running.
     pub fn kill_sandbox(&self, atespace: &str, name: &str) {
-        let k = key(atespace, name);
-        let mut s = self.lock_running(&k);
-        crash(&mut s, &k, SANDBOX_KILLED);
+        self.crash_or_later(&key(atespace, name), SANDBOX_KILLED);
     }
 
     // Files and snapshots.
