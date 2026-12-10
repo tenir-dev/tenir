@@ -606,22 +606,8 @@ fn placed_agents(
         ));
         return found;
     };
-    let component = |pack: &str| platform.components.iter().find(|c| c.pack.as_str() == pack);
-    let namespace_of = |pack: &str, default: &str| {
-        component(pack)
-            .and_then(|c| parameter(c, packs.get(pack), "namespace"))
-            .or_else(|| {
-                packs
-                    .get(pack)?
-                    .parameters
-                    .iter()
-                    .find(|p| p.name == "namespace")?
-                    .default
-                    .clone()
-            })
-            .unwrap_or_else(|| default.to_owned())
-    };
-    let door_namespace = namespace_of("door", "tenir-door");
+    // The door's namespace is fixed (`door::NAMESPACE`, design 19.6): the
+    // driver's network policy and the identity it admits both name it.
     let pull_secret = charter.registry().and_then(|r| r.pull_secret());
     // The keeper's own image, from the one place the door's key relay takes
     // it from, whether the platform has tasks or not.
@@ -629,7 +615,6 @@ fn placed_agents(
     let driver = session_driver::On {
         tenir_image: &tenir_image,
         substrate_namespace: &on.substrate_namespace,
-        door_namespace: &door_namespace,
         pull_secret,
     };
     let mut teams: BTreeSet<&Name> = BTreeSet::new();

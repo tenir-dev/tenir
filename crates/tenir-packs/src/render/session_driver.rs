@@ -23,6 +23,7 @@ use serde_json::{Map, Value, json};
 use tenir_record::Name;
 use tenir_record::agent::SCENARIO_ACCOUNT;
 
+use super::door;
 use super::workload::runs_namespace;
 
 /// The Deployment, the Service, the account and the Role share this name.
@@ -79,10 +80,19 @@ pub struct On<'a> {
     pub tenir_image: &'a str,
     /// Agent Substrate's namespace, where its API runs.
     pub substrate_namespace: &'a str,
-    /// The door's namespace, whose pods alone may call the driver.
-    pub door_namespace: &'a str,
     /// The Secret that the charter names for Tenir's image, if it does.
     pub pull_secret: Option<&'a str>,
+}
+
+/// The one client a driver's port admits: the door's pod certificate, by
+/// its SPIFFE identity, in the door's fixed namespace (design 19.6), the
+/// same namespace the driver's network policy lets in.
+pub fn door_identity() -> String {
+    format!(
+        "spiffe://cluster.local/ns/{}/sa/{}",
+        door::NAMESPACE,
+        door::ACCOUNT
+    )
 }
 
 /// The arguments of the driver's container: the command and the flags it
@@ -94,6 +104,8 @@ pub fn args(substrate_namespace: &str) -> Vec<String> {
         substrate_namespace,
         "--lease-seconds",
         &LEASE_SECONDS.to_string(),
+        "--door-identity",
+        &door_identity(),
     ]
     .iter()
     .map(|a| (*a).to_owned())
@@ -345,7 +357,8 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
             "metadata": { "name": NAME, "namespace": namespace, "labels": managed },
             "spec": { "minAvailable": 1, "selector": { "matchLabels": selector } },
         })),
-        // The door's pods reach the driver on its port, and no pod reaches
+        // The door's pods reach the driver on its port, from the door's
+        // fixed namespace, the one `--door-identity` names; no pod reaches
         // the probes' port: the kubelet's probes come from the node, which
         // this policy does not name. A network plugin that also blocks the
         // node's probes needs a rule of its own for it.
@@ -358,7 +371,7 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
                 "policyTypes": ["Ingress"],
                 "ingress": [{
                     "from": [{ "namespaceSelector": { "matchLabels": {
-                        "kubernetes.io/metadata.name": on.door_namespace } } }],
+                        "kubernetes.io/metadata.name": door::NAMESPACE } } }],
                     "ports": [{ "protocol": "TCP", "port": GRPC_PORT }],
                 }],
             },

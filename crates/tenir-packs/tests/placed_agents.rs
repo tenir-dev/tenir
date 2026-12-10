@@ -351,6 +351,17 @@ fn the_driver_s_deployment_is_what_design_19_9_says() {
             .field_path
             .as_str()
     };
+    // The one client the driver admits: the door's identity, in the door's
+    // fixed namespace, the namespace its network policy lets in (S41 b).
+    let args = container.args.as_ref().unwrap();
+    let at = args.iter().position(|a| a == "--door-identity").unwrap();
+    assert_eq!(
+        args[at + 1],
+        format!(
+            "spiffe://cluster.local/ns/{}/sa/door",
+            tenir_packs::render::door::NAMESPACE
+        )
+    );
     assert_eq!(field("POD_NAME"), "metadata.name");
     assert_eq!(field("POD_NAMESPACE"), "metadata.namespace");
     assert_eq!(env["TENIR_TEAM"].value.as_deref(), Some("growth"));
@@ -496,7 +507,8 @@ fn the_service_is_headless_and_the_policies_keep_the_door_alone_on_the_port() {
             .match_labels
             .as_ref()
             .unwrap()["kubernetes.io/metadata.name"],
-        "tenir-door"
+        tenir_packs::render::door::NAMESPACE,
+        "the door's fixed namespace, the one the driver admits by identity"
     );
     assert!(from[0].pod_selector.is_none() && from[0].ip_block.is_none());
 }

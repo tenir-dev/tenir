@@ -168,6 +168,8 @@ spec:
         - ate-system
         - --lease-seconds
         - "15"
+        - --door-identity
+        - spiffe://cluster.local/ns/tenir-door/sa/door
         env:
         - name: POD_NAME
           valueFrom:
