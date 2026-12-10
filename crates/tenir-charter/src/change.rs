@@ -579,8 +579,12 @@ fn platform_changes(
         })
         .unwrap_or_default()
     };
-    let (ba, ha) = (placed_agents(b), placed_agents(h));
-    let teams_before: BTreeSet<&Name> = bw.keys().chain(ba.keys()).map(|w| &w.team).collect();
+    let (agents_before, agents_after) = (placed_agents(b), placed_agents(h));
+    let teams_before: BTreeSet<&Name> = bw
+        .keys()
+        .chain(agents_before.keys())
+        .map(|w| &w.team)
+        .collect();
     for (workload, before, after) in pairs(&bw, &hw) {
         let cluster = cluster.clone();
         match (before, after) {
@@ -598,7 +602,7 @@ fn platform_changes(
             _ => {}
         }
     }
-    for (workload, before, after) in pairs(&ba, &ha) {
+    for (workload, before, after) in pairs(&agents_before, &agents_after) {
         let cluster = cluster.clone();
         match (before, after) {
             (None, Some(_)) => out.push(Change::WorkloadPlaced {
