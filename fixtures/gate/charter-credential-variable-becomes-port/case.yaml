@@ -5,4 +5,4 @@ author: avery
 approvals: []
 passes: false
 expect:
-  - { change: "charter lab changed: credentials", outcome: refused, why: "agent growth/digest-bot: the model's credential reads its key from PORT" }
+  - { change: "charter lab changed: credentials", outcome: refused, why: "would leave 2 accepted agents that Tenir could no longer render: agent growth/digest-bot: the model's credential reads its key from PORT" }
