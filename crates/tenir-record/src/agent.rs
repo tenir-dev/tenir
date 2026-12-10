@@ -68,10 +68,24 @@ pub const ANSWER_LIMIT_SECONDS: u64 = 5 * 60;
 /// (`grpc.health.v1.Health/Check`) on its one port, and that the door asks
 /// each replica about every second (design 19.9). A replica answers
 /// `SERVING` for it only while it holds the team's lease and may act, and
-/// stops 2 seconds before it stops acting; any other answer, or none, keeps
-/// the door's questions away from it. The door's renderer and the driver
-/// both read it here.
+/// stops [`DRIVER_SERVE_LEAD_MS`] before it stops acting; any other answer,
+/// or none, keeps the door's questions away from it. The door's renderer and
+/// the driver both read it here.
 pub const DRIVER_HEALTH_SERVICE: &str = "tenir.session_driver.v1.Leader";
+
+/// How long before it stops acting a replica of a team's session driver
+/// stops answering `SERVING` for [`DRIVER_HEALTH_SERVICE`], in milliseconds
+/// (design 19.9): one check interval and two timeouts of the door's health
+/// check, the longest the door's health checker can go on taking a replica
+/// as serving after it last worked out `SERVING`. The door can use the
+/// replica for a little longer: the time Envoy takes to tell its workers,
+/// and a question already on its way still arrives. A question that arrives
+/// after the replica stopped acting is refused by the driver itself (503,
+/// with `Retry-After`), so that tail costs a refused request at the edge of
+/// a lost lease, never two replicas acting. The door's renderer holds its
+/// settings to it, and the driver stops serving this long before its
+/// lease's acting ends.
+pub const DRIVER_SERVE_LEAD_MS: u64 = 2000;
 
 /// The longest an agent's name may be, in characters, so that `<agent>-<hash>`
 /// and `<agent>--<hash>`, a template's name and an actor's, stay within the 63
