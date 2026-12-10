@@ -45,9 +45,26 @@
 // driver does (design 19.9). It answers `grpc.health.v1.Health/Check` for
 // the service --health-service, and NOT_FOUND for any other. Its answer is
 // SERVING when there is no --health-file, and otherwise what the file holds
-// when asked: SERVING if it says so, NOT_SERVING for anything else, so that
-// the job can change a replica's answer while it runs. It writes each health
-// check to <out>/health.jsonl: the time, the service asked and the answer.
+// when asked, so that the job can change a replica's answer while it runs:
+//
+//	SERVING [ms]      SERVING, sent ms milliseconds after it was worked out
+//	NOT_SERVING [ms]  NOT_SERVING, the same way; so is anything else
+//	SILENT            no answer at all: the check waits until the door
+//	                  gives it up, and the replica does not serve
+//	LAST ms           SERVING, worked out when asked, and the replica stops
+//	                  serving at that moment: it writes `SILENT` to the file
+//	                  before it waits ms milliseconds and sends the SERVING
+//	                  it worked out, as a driver whose lease ends just after
+//	                  it answered, with its answer slow to arrive and none
+//	                  after it
+//
+// It reads the file once for each check, and works out from that one read
+// both what it answers and what it records. It writes each health check to
+// <out>/health.jsonl: `ms`, when it was asked and worked out its answer;
+// `sent`, when it sent it, or when the door gave up a check it did not
+// answer; the service asked; the answer, NONE for a check it did not
+// answer; `stopped` on the check whose answer was its last SERVING; and
+// `given_up` when the door had given the check up before the answer went.
 // While its answer is not SERVING it ends every access log stream it holds,
 // within a tenth of a second, as a driver that does not lead must.
 //
@@ -93,6 +110,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -107,6 +125,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -427,24 +446,78 @@ type healthServer struct {
 	seen    *lines
 }
 
-// answer is the replica's health as its file says now.
-func (h *healthServer) answer() healthpb.HealthCheckResponse_ServingStatus {
-	if h.file != "" {
-		text, err := os.ReadFile(h.file)
-		if err != nil || strings.TrimSpace(string(text)) != "SERVING" {
-			return healthpb.HealthCheckResponse_NOT_SERVING
+// state is what the replica's file says now: its word, and how long its
+// answer waits before it is sent.
+func (h *healthServer) state() (string, time.Duration) {
+	if h.file == "" {
+		return "SERVING", 0
+	}
+	text, err := os.ReadFile(h.file)
+	if err != nil {
+		return "NOT_SERVING", 0
+	}
+	fields := strings.Fields(string(text))
+	if len(fields) == 0 {
+		return "NOT_SERVING", 0
+	}
+	var delay time.Duration
+	if len(fields) > 1 {
+		if ms, err := strconv.Atoi(fields[1]); err == nil {
+			delay = time.Duration(ms) * time.Millisecond
 		}
 	}
-	return healthpb.HealthCheckResponse_SERVING
+	return fields[0], delay
 }
 
-func (h *healthServer) Check(_ context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
-	answer := h.answer()
+// serving is the answer a word of the file stands for. A replica told that
+// its next SERVING is its last still serves until it works that one out.
+func serving(word string) healthpb.HealthCheckResponse_ServingStatus {
+	if word == "SERVING" || word == "LAST" {
+		return healthpb.HealthCheckResponse_SERVING
+	}
+	return healthpb.HealthCheckResponse_NOT_SERVING
+}
+
+// answer is the replica's health as its file says now.
+func (h *healthServer) answer() healthpb.HealthCheckResponse_ServingStatus {
+	word, _ := h.state()
+	return serving(word)
+}
+
+func (h *healthServer) Check(ctx context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	asked := time.Now().UnixMilli()
+	// One read of the file: the answer and the record both come from it.
+	word, delay := h.state()
+	answer := serving(word)
 	if req.GetService() != h.service {
-		h.seen.write(map[string]any{"ms": time.Now().UnixMilli(), "service": req.GetService(), "answer": "NOT_FOUND"})
+		h.seen.write(map[string]any{"ms": asked, "sent": asked, "service": req.GetService(), "answer": "NOT_FOUND"})
 		return nil, grpcstatus.Errorf(codes.NotFound, "no service %q", req.GetService())
 	}
-	h.seen.write(map[string]any{"ms": time.Now().UnixMilli(), "service": req.GetService(), "answer": answer.String()})
+	if word == "SILENT" {
+		// No answer: the door's timeout ends the check, and it resets the
+		// stream or closes the connection.
+		select {
+		case <-ctx.Done():
+		case <-time.After(30 * time.Second):
+		}
+		h.seen.write(map[string]any{"ms": asked, "sent": time.Now().UnixMilli(), "service": req.GetService(),
+			"answer": "NONE"})
+		return nil, grpcstatus.Error(codes.Unavailable, "this replica answers nothing")
+	}
+	stopped := word == "LAST"
+	if stopped {
+		// It stops serving now: every later check gets no answer, and its
+		// access log streams see that it does not serve.
+		next := filepath.Join(filepath.Dir(h.file), "."+filepath.Base(h.file)+".next")
+		if err := os.WriteFile(next, []byte("SILENT\n"), 0o644); err != nil {
+			log.Print(err)
+		} else if err := os.Rename(next, h.file); err != nil {
+			log.Print(err)
+		}
+	}
+	time.Sleep(delay)
+	h.seen.write(map[string]any{"ms": asked, "sent": time.Now().UnixMilli(), "service": req.GetService(),
+		"answer": answer.String(), "stopped": stopped, "given_up": ctx.Err() != nil})
 	return &healthpb.HealthCheckResponse{Status: answer}, nil
 }
 
@@ -453,7 +526,15 @@ func driver(listen string, config *tls.Config, team, out, healthService, healthF
 		log.Fatal("driver: --health-service is required")
 	}
 	config.NextProtos = []string{"h2"}
-	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
+	// The door pings each connection every 3 s, up to 15 % later, with a
+	// stream on it or none. grpc-go's server, by default, takes a PING
+	// sooner than 5 minutes after the last as a strike unless it wrote
+	// something since, and closes the connection with GOAWAY
+	// ENHANCE_YOUR_CALM at the third (keepalive.EnforcementPolicy), which
+	// would end an idle connection's access log stream. A driver must
+	// accept the door's PINGs, so the stand-in does.
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: time.Second, PermitWithoutStream: true}))
 	health := &healthServer{service: healthService, file: healthFile, seen: &lines{path: filepath.Join(out, "health.jsonl")}}
 	auth.RegisterAuthorizationServer(server, &authServer{team: team, checks: &lines{path: filepath.Join(out, "checks.jsonl")}})
 	accesslog.RegisterAccessLogServiceServer(server, &logServer{team: team, entries: &lines{path: filepath.Join(out, "access.jsonl")}, health: health})
