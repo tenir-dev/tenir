@@ -1397,6 +1397,40 @@ where
 
     /// The engine's explanation of a failing run, in its owner's terms;
     /// nothing without an engine, or when it fails.
+    /// Where the charter names a pull Secret for Tenir's image, the session
+    /// driver of each team with a placed agent runs it in the team's runs
+    /// namespace, where the user makes the Secret and Tenir writes none. A
+    /// driver whose pods wait to pull is said in that team's agents' own
+    /// status: the agent's wait, not the keeper's failure. What an agent
+    /// already says (a wait for versions, a render that failed) stays first.
+    async fn name_pull_waits(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        said: &mut BTreeMap<tenir_record::values::WorkloadRef, String>,
+    ) {
+        let Some(secret) = record
+            .charters
+            .get(&self.cluster)
+            .and_then(|c| c.registry())
+            .and_then(|r| r.pull_secret())
+        else {
+            return;
+        };
+        let mut teams: BTreeMap<&tenir_record::Name, Option<String>> = BTreeMap::new();
+        for placed in &platform.agents {
+            let team = &placed.workload.team;
+            if !teams.contains_key(team) {
+                let namespace = tenir_packs::render::runs_namespace(team);
+                teams.insert(team, self.checker.pull_wait(&namespace, secret).await);
+            }
+            if let Some(Some(words)) = teams.get(team) {
+                said.entry(placed.workload.clone())
+                    .or_insert_with(|| format!("its team's session driver {words}"));
+            }
+        }
+    }
+
     async fn explained(&self, record: &Snapshot, check: &checks::run::RunCheck) -> Option<String> {
         let recent: Vec<String> = record
             .changelog
@@ -2372,6 +2406,7 @@ where
                             &mut said,
                         )
                         .await?;
+                        self.name_pull_waits(&record, &platform, &mut said).await;
                         if let Ok(mut agents) = self.agents_said.lock() {
                             *agents = said;
                         }

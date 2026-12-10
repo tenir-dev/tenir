@@ -444,6 +444,21 @@ pub enum PlatformCheckKind {
         init_container: String,
         signer: String,
     },
+    /// The pods of a namespace are not stuck unable to pull their image,
+    /// where the service account `service_account` names a pull Secret: the
+    /// charter's `registry.pullSecret`, which the user makes in this
+    /// namespace and Tenir does not write. A pod that waits with
+    /// `ErrImagePull` or `ImagePullBackOff` is not a pass but a wait: the
+    /// check is unknown, and says which Secret to make where. An account
+    /// that names no pull Secret asks nothing of the cluster. The kubelet
+    /// retries the pull, so the check passes by itself once the Secret is
+    /// there. The keeper reads pods and accounts, which it already reads in
+    /// every namespace, and no Secret.
+    PullSecretMade {
+        namespace: String,
+        #[serde(rename = "serviceAccount")]
+        service_account: String,
+    },
     /// A canary task runs a command in a sandbox.
     CanaryTask,
 }

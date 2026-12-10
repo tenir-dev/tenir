@@ -51,6 +51,17 @@ pub trait Checker {
         async { Vec::new() }
     }
 
+    /// What an operator reads when pods of `namespace` wait to pull Tenir's
+    /// image and the charter names the pull Secret `secret` for it: the user
+    /// makes it there. Nothing when no pod waits.
+    fn pull_wait(
+        &self,
+        _namespace: &str,
+        _secret: &str,
+    ) -> impl Future<Output = Option<String>> + Send {
+        async { None }
+    }
+
     fn survey(
         &self,
         _cluster: &Name,

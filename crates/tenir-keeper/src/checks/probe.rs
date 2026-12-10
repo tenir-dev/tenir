@@ -30,7 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::platform::{
     ArgsRolled, Bindings, InitState, JobState, LiveObject, PodAddress, PolicyRead, PoolState,
-    Probe, RollState, Workload,
+    Probe, PullWait, RollState, Workload,
 };
 
 /// The canary task: a command in AX's default task image.
@@ -249,6 +249,41 @@ fn init_states(pods: &[Pod], container: &str) -> Vec<InitState> {
                 .and_then(at),
         })
         .collect()
+}
+
+/// The containers of the pods that run, and that wait with `ErrImagePull` or
+/// `ImagePullBackOff`.
+fn pull_waits(pods: &[Pod]) -> Vec<PullWait> {
+    let mut out = Vec::new();
+    for pod in pods
+        .iter()
+        .filter(|p| p.metadata.deletion_timestamp.is_none() && !ended(p))
+    {
+        let Some(status) = &pod.status else { continue };
+        for container in status
+            .init_container_statuses
+            .iter()
+            .flatten()
+            .chain(status.container_statuses.iter().flatten())
+        {
+            let Some(reason) = container
+                .state
+                .as_ref()
+                .and_then(|s| s.waiting.as_ref())
+                .and_then(|w| w.reason.as_deref())
+                .filter(|r| matches!(*r, "ErrImagePull" | "ImagePullBackOff"))
+            else {
+                continue;
+            };
+            out.push(PullWait {
+                pod: pod.metadata.name.clone().unwrap_or_default(),
+                container: container.name.clone(),
+                image: container.image.clone(),
+                reason: reason.to_owned(),
+            });
+        }
+    }
+    out
 }
 
 /// Whether a pod has ended: evicted, failed or finished.
@@ -928,6 +963,33 @@ impl Probe for KubeProbe {
             .await
             .map_err(text)?;
         Ok(init_states(&pods.items, container))
+    }
+
+    async fn account_pull_secrets(
+        &self,
+        namespace: &str,
+        account: &str,
+    ) -> Result<Vec<String>, String> {
+        let found = self
+            .reader
+            .get_in::<ServiceAccount>(namespace, account)
+            .await
+            .map_err(text)?;
+        Ok(found
+            .and_then(|a| a.image_pull_secrets)
+            .into_iter()
+            .flatten()
+            .map(|s| s.name)
+            .collect())
+    }
+
+    async fn pull_waits(&self, namespace: &str) -> Result<Vec<PullWait>, String> {
+        let pods = self
+            .reader
+            .list_in::<Pod>(namespace, &ListParams::default())
+            .await
+            .map_err(text)?;
+        Ok(pull_waits(&pods.items))
     }
 
     async fn bundle_changed(&self, signer: &str) -> Result<Option<jiff::Timestamp>, String> {

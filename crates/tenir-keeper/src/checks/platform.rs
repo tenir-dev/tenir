@@ -113,6 +113,31 @@ pub struct InitState {
 /// files, and ten minutes hold an image pulled slowly.
 pub const INIT_WITHIN: Duration = Duration::from_secs(10 * 60);
 
+/// A container that waits because its image cannot be pulled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullWait {
+    pub pod: String,
+    pub container: String,
+    pub image: String,
+    /// `ErrImagePull` or `ImagePullBackOff`.
+    pub reason: String,
+}
+
+/// What an operator reads where pods wait to pull Tenir's image and the
+/// charter names a pull Secret for it: which pods, in which namespace, which
+/// Secret the charter names, and that the user makes it there. Tenir writes
+/// none, and the kubelet retries the pull, so nothing else has to be done.
+pub fn pull_secret_words(namespace: &str, secret: &str, waits: &[PullWait]) -> String {
+    let pods = waits
+        .iter()
+        .map(|w| format!("{} ({}, {}: {})", w.pod, w.container, w.image, w.reason))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "cannot pull the image in namespace {namespace}: {pods}. The charter's registry.pullSecret names the Secret {secret}: the user makes it in namespace {namespace}, and Tenir writes none; the pull is retried by itself once it is there"
+    )
+}
+
 /// An object found in one of Tenir's namespaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveObject {
@@ -270,6 +295,26 @@ pub trait Probe {
     ) -> impl Future<Output = Result<Option<jiff::Timestamp>, String>> + Send {
         let _ = signer;
         async { Err("this probe reads no trust bundle's age".to_owned()) }
+    }
+    /// The pull Secrets that a ServiceAccount names. None when it names none
+    /// or is not there, and for a probe that reads no accounts.
+    fn account_pull_secrets(
+        &self,
+        namespace: &str,
+        account: &str,
+    ) -> impl Future<Output = Result<Vec<String>, String>> + Send {
+        let _ = (namespace, account);
+        async { Ok(Vec::new()) }
+    }
+    /// The containers of the namespace's pods that wait with `ErrImagePull`
+    /// or `ImagePullBackOff`; pods that ended or are being deleted are left
+    /// out.
+    fn pull_waits(
+        &self,
+        namespace: &str,
+    ) -> impl Future<Output = Result<Vec<PullWait>, String>> + Send {
+        let _ = namespace;
+        async { Ok(Vec::new()) }
     }
     fn job(
         &self,
@@ -551,6 +596,39 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                         format!("ConfigMap {namespace}/{config_map} has no {key}"),
                     ),
                     Err(e) => record(name, Unknown, e),
+                },
+                Vec::new(),
+            ),
+            PlatformCheckKind::PullSecretMade {
+                namespace,
+                service_account,
+            } => (
+                match self
+                    .probe
+                    .account_pull_secrets(namespace, service_account)
+                    .await
+                {
+                    Err(e) => record(name, Unknown, e),
+                    Ok(secrets) if secrets.is_empty() => record(
+                        name,
+                        Passed,
+                        format!("{namespace}/{service_account} names no pull Secret"),
+                    ),
+                    Ok(secrets) => match self.probe.pull_waits(namespace).await {
+                        Err(e) => record(name, Unknown, e),
+                        Ok(waits) if waits.is_empty() => record(
+                            name,
+                            Passed,
+                            format!("no pod of {namespace} waits to pull its image"),
+                        ),
+                        // A wait: the user makes the Secret, and the kubelet
+                        // retries the pull by itself.
+                        Ok(waits) => record(
+                            name,
+                            Unknown,
+                            pull_secret_words(namespace, &secrets.join(", "), &waits),
+                        ),
+                    },
                 },
                 Vec::new(),
             ),
@@ -1543,7 +1621,19 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
             match checks.iter().find(|c| &c.id == id) {
                 // Asks nothing here, and leaves no record of it.
                 Some(check) if !check.asked() => {}
-                Some(check) => out.push(self.run(check).await),
+                Some(check) => {
+                    let found = self.run(check).await;
+                    // A pull Secret that the user has yet to make is a wait,
+                    // and what comes after it (the pods ready) is not asked
+                    // while it lasts: the step goes on once the Secret is
+                    // there.
+                    let waits = matches!(check.check, PlatformCheckKind::PullSecretMade { .. })
+                        && found.result != CheckResult::Passed;
+                    out.push(found);
+                    if waits {
+                        break;
+                    }
+                }
                 None => out.push(record(
                     id.to_string(),
                     CheckResult::Failed,
@@ -1552,6 +1642,13 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
             }
         }
         out
+    }
+
+    async fn pull_wait(&self, namespace: &str, secret: &str) -> Option<String> {
+        match self.probe.pull_waits(namespace).await {
+            Ok(waits) if !waits.is_empty() => Some(pull_secret_words(namespace, secret, &waits)),
+            _ => None,
+        }
     }
 
     async fn tried(

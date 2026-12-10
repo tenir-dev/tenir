@@ -50,7 +50,7 @@ steps:
       class: platform-install
       undo: revert
       renders: [namespace.yaml, door.yaml, config.yaml, network-policy.yaml]
-      checks: [ready, routes, pod-keys, actor-keys]
+      checks: [pull-secret, ready, routes, pod-keys, actor-keys]
   upgrade:
     - id: door
       class: platform-upgrade
@@ -64,12 +64,21 @@ steps:
       # the two key checks that each issuer's keys can be fetched now. That this release's Envoy takes the files
       # Tenir renders is what CI's job `door` shows.
       renders: [door.yaml, config.yaml, network-policy.yaml]
-      checks: [ready, routes, pod-keys, actor-keys]
+      checks: [pull-secret, ready, routes, pod-keys, actor-keys]
   remove:
     - id: door
       class: platform-remove
       undo: none
 checks:
+  # Where the charter names a pull Secret for Tenir's image (`registry.pullSecret`),
+  # the door's account names it, and the user makes it in this namespace:
+  # Tenir writes none. The key relay beside Envoy runs Tenir's image, so a
+  # pod that cannot pull it waits with ErrImagePull or ImagePullBackOff. The
+  # step waits on this check, which comes before `ready`, and goes on by
+  # itself once the Secret is there. Without a pull Secret it asks nothing.
+  - id: pull-secret
+    check:
+      pullSecretMade: { namespace: "{{ params.namespace }}", serviceAccount: door }
   # Every pod ready: Envoy serves its listeners. Readiness does not hang on an
   # issuer: cached keys still verify tokens while one cannot be reached.
   - id: ready
