@@ -24,7 +24,11 @@ images:
 #
 # The door's files, its routes and what asks which team's session driver,
 # come from the record's accepted agents, by crates/tenir-packs/src/render/door.rs;
-# the pack's templates hold the rest.
+# the pack's templates hold the rest. The door reaches a team's driver at the
+# headless Service `session-driver` in `tenir-runs-<team>`: it holds every
+# ready replica, asks each every second by gRPC's health protocol whether it
+# leads, and sends its questions and access log to the one that answers
+# SERVING alone (design 19.9).
 parameters:
   - name: namespace
     default: tenir-door

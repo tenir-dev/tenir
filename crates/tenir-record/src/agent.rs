@@ -64,6 +64,15 @@ pub const RESUME_LIMIT_SECONDS: u64 = 8;
 /// a request.
 pub const ANSWER_LIMIT_SECONDS: u64 = 5 * 60;
 
+/// The service a team's session driver answers in gRPC's health protocol
+/// (`grpc.health.v1.Health/Check`) on its one port, and that the door asks
+/// each replica about every second (design 19.9). A replica answers
+/// `SERVING` for it only while it holds the team's lease and may act, and
+/// stops 2 seconds before it stops acting; any other answer, or none, keeps
+/// the door's questions away from it. The door's renderer and the driver
+/// both read it here.
+pub const DRIVER_HEALTH_SERVICE: &str = "tenir.session_driver.v1.Leader";
+
 /// The longest an agent's name may be, in characters, so that `<agent>-<hash>`
 /// and `<agent>--<hash>`, a template's name and an actor's, stay within the 63
 /// that a Kubernetes name allows.

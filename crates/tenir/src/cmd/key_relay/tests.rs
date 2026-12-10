@@ -393,50 +393,72 @@ fn the_door_s_arguments_parse_whole_with_the_command_s_own_parser() {
     );
 }
 
+/// What one released command line must parse to.
+struct Released {
+    args: &'static [&'static str],
+    listen: SocketAddr,
+    path: &'static str,
+    every: Duration,
+    keep: Duration,
+    max_bytes: usize,
+    issuer: &'static str,
+}
+
 /// During a Tenir self-update the relay's container gets the new image with
 /// the arguments the previous release rendered. Each command line a release
-/// wrote is kept here, and parses into the same settings: add a line for a
-/// release that writes a new one, and never change or remove one. The
-/// renderer's own arguments must be one of them, so a change of `KEY_RELAY`
-/// that adds no line here fails this test.
+/// wrote is kept here with the settings it parses to: add a line, with its
+/// own settings, for a release that writes a new one, and never change or
+/// remove one. The renderer's own arguments must be one of them, so a change
+/// of `KEY_RELAY` that adds no line here fails this test.
 #[test]
 fn every_released_command_line_still_parses() {
-    let released: &[&[&str]] = &[
+    let released = [
         // The first, rendered by the door that introduced the relay.
-        &[
-            "key-relay",
-            "--listen",
-            "127.0.0.1:9002",
-            "--path",
-            "/k8s/jwks",
-            "--jwks-url",
-            "https://kubernetes.default.svc/openid/v1/jwks",
-            "--discovery-url",
-            "https://kubernetes.default.svc/.well-known/openid-configuration",
-            "--every",
-            "60s",
-            "--keep",
-            "600s",
-            "--max-bytes",
-            "65536",
-            "--issuer",
-            "https://kubernetes.default.svc.cluster.local",
-        ],
+        Released {
+            args: &[
+                "key-relay",
+                "--listen",
+                "127.0.0.1:9002",
+                "--path",
+                "/k8s/jwks",
+                "--jwks-url",
+                "https://kubernetes.default.svc/openid/v1/jwks",
+                "--discovery-url",
+                "https://kubernetes.default.svc/.well-known/openid-configuration",
+                "--every",
+                "60s",
+                "--keep",
+                "600s",
+                "--max-bytes",
+                "65536",
+                "--issuer",
+                "https://kubernetes.default.svc.cluster.local",
+            ],
+            listen: SocketAddr::from(([127, 0, 0, 1], 9002)),
+            path: "/k8s/jwks",
+            every: Duration::from_secs(60),
+            keep: Duration::from_secs(600),
+            max_bytes: 65536,
+            issuer: "https://kubernetes.default.svc.cluster.local",
+        },
     ];
     let rendered = tenir_packs::render::door::key_relay_args(ISSUER);
     assert!(
-        released.iter().any(|args| *args == rendered.as_slice()),
+        released.iter().any(|line| line.args == rendered.as_slice()),
         "the renderer writes {rendered:?}, which is no released command line here: add it, and keep the others"
     );
-    for args in released {
+    for line in &released {
+        let args = line.args;
         let parsed = parse(args.iter().copied()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
-        let settings = parsed.settings().unwrap();
-        assert_eq!(settings.listen, SocketAddr::from(([127, 0, 0, 1], 9002)));
-        assert_eq!(settings.path, "/k8s/jwks");
-        assert_eq!(settings.every, Duration::from_secs(60));
-        assert_eq!(settings.keep, Duration::from_secs(600));
-        assert_eq!(settings.source.max_bytes, 65536);
-        assert_eq!(settings.source.issuer, ISSUER);
+        let settings = parsed
+            .settings()
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        assert_eq!(settings.listen, line.listen, "{args:?}");
+        assert_eq!(settings.path, line.path, "{args:?}");
+        assert_eq!(settings.every, line.every, "{args:?}");
+        assert_eq!(settings.keep, line.keep, "{args:?}");
+        assert_eq!(settings.source.max_bytes, line.max_bytes, "{args:?}");
+        assert_eq!(settings.source.issuer, line.issuer, "{args:?}");
     }
 }
 
@@ -493,9 +515,10 @@ fn what_would_leave_the_pod_or_go_without_tls_is_refused_at_start() {
     );
 }
 
-/// What would serve nothing, serve for part of each fetch's span, panic on
-/// the clock or send the pod's token to two servers is refused at start,
-/// each with its reason. The renderer's own arguments still parse whole.
+/// What would serve nothing, serve for part of each fetch's span, ride out
+/// no failed fetch, panic on the clock, read more than the keeper would
+/// take, or send the pod's token to two servers is refused at start, each
+/// with its reason. The renderer's own arguments still parse whole.
 #[test]
 fn keep_every_and_the_two_urls_are_held_at_start() {
     let refused = |extra: &[&str], want: &str| {
@@ -504,12 +527,22 @@ fn keep_every_and_the_two_urls_are_held_at_start() {
     };
     // --keep of zero: nothing would ever be served.
     refused(&["--keep", "0s"], "--keep: more than nothing");
-    // --keep shorter than --every: served for 10 minutes of each hour.
+    // --keep shorter than twice --every: served for 10 minutes of each
+    // hour, and, at --keep equal to --every, a 503 after any fetch slower
+    // than the one before, and at once after one that failed.
     refused(
         &["--every", "1h", "--keep", "600s"],
-        "--keep 600s is shorter than --every 3600s",
+        "--keep 600s is shorter than twice --every 3600s",
     );
-    refused(&["--keep", "59s"], "shorter than --every 60s");
+    for keep in ["59s", "60s", "119s"] {
+        refused(
+            &["--keep", keep],
+            &format!("--keep {keep} is shorter than twice --every 60s: one failed fetch"),
+        );
+    }
+    starting(&["--keep", "120s"]).unwrap();
+    // CI's job `door` runs the relay with --every 2s and the rendered --keep.
+    starting(&["--every", "2s", "--keep", "600s"]).unwrap();
     // So large that the clock's arithmetic would overflow, and past the
     // bounds besides.
     let huge = format!("{}s", u64::MAX);
@@ -534,10 +567,28 @@ fn keep_every_and_the_two_urls_are_held_at_start() {
         .is_err(),
         "too long to parse"
     );
-    // The bounds themselves are taken, and --keep equal to --every.
+    // The bounds themselves are taken.
     let longest = starting(&["--every", "1h", "--keep", "24h"]).unwrap();
     assert_eq!((longest.every, longest.keep), (MAX_EVERY, MAX_KEEP));
-    starting(&["--every", "60s", "--keep", "60s"]).unwrap();
+
+    // --max-bytes: at most 1 MiB, the keeper's own limit for an issuer's
+    // keys; no ceiling can be added once a release took more.
+    refused(
+        &["--max-bytes", "1048577"],
+        "--max-bytes 1048577: at most 1048576 (1 MiB)",
+    );
+    refused(
+        &["--max-bytes", &u64::MAX.to_string()],
+        "at most 1048576 (1 MiB)",
+    );
+    assert_eq!(
+        starting(&["--max-bytes", "1048576"])
+            .unwrap()
+            .source
+            .max_bytes,
+        1024 * 1024
+    );
+    assert_eq!(MAX_BYTES, 1024 * 1024);
 
     // The two URLs: one server, by scheme, host and port.
     let jwks = "https://kubernetes.default.svc/openid/v1/jwks";
