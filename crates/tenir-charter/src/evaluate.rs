@@ -259,13 +259,12 @@ impl Judge<'_> {
             let broken = self.agents_broken(cluster);
             if !broken.is_empty() {
                 return refused(format!(
-                    "the change would leave {} accepted agent{} that Tenir could no longer render: {}. Ops can keep the charter's value as it is, or change it so that the agent{} still render{}, or retire the agent{} first",
+                    "the change would leave {} accepted agent{} that Tenir could no longer render: {}. Ops can keep the charter's value as it is, or change it so that the agent{} still render{}",
                     broken.len(),
                     if broken.len() == 1 { "" } else { "s" },
                     broken.join(". "),
                     if broken.len() == 1 { "" } else { "s" },
                     if broken.len() == 1 { "s" } else { "" },
-                    if broken.len() == 1 { "" } else { "s" },
                 ));
             }
         }
@@ -358,6 +357,11 @@ impl Judge<'_> {
             Change::WorkloadChanged { fields, .. } if fields.iter().all(|f| f == "allocation")
         );
         if let Some(why) = self.misplaced(w, dir, resize) {
+            return refused(why);
+        }
+        // Before ops are asked about the reach: no approval makes an agent's
+        // file render when its model's credential is not defined (row T21).
+        if let Some(why) = agent_credential_undefined(workload, charter) {
             return refused(why);
         }
         if let Some(why) = agent_render_limits(w, workload, charter) {
@@ -453,8 +457,11 @@ impl Judge<'_> {
             {
                 continue;
             }
-            let before = agent_charter_faults(base, w, workload);
-            let new: Vec<String> = agent_charter_faults(head, w, workload)
+            // The base lists every fault, a knock-on one too: a fault that the
+            // base's missing credential only hid is not new when the head
+            // defines the credential again (row T21, finding 3).
+            let before = agent_charter_faults(base, w, workload, false);
+            let new: Vec<String> = agent_charter_faults(head, w, workload, true)
                 .into_iter()
                 .filter(|(rule, _)| before.iter().all(|(kept, _)| kept != rule))
                 .map(|(_, why)| why)
@@ -1044,13 +1051,16 @@ fn beyond_charter(
 /// fault with a rule name that stays the same when the charter changes.
 /// An empty list: the agent's file renders.
 ///
-/// A fault that only follows from another is not listed: with no credential
-/// defined, the model's host has a rule of its own and the host names grow
-/// by it, which is the missing credential's consequence.
+/// With `without_knock_on`, a fault that only follows from another is not
+/// listed: with no credential defined, the model's host has a rule of its own
+/// and the host names grow by it, which is the missing credential's
+/// consequence. The base is listed without it, so that a fault the missing
+/// credential only hid is not new when the head defines the credential.
 fn agent_charter_faults(
     charter: &Charter,
     w: &WorkloadRef,
     workload: &Workload,
+    without_knock_on: bool,
 ) -> Vec<(&'static str, String)> {
     let mut faults = Vec::new();
     if let Some(model) = &workload.reach.model
@@ -1060,12 +1070,48 @@ fn agent_charter_faults(
     }
     let undefined = !faults.is_empty();
     for (rule, why) in agent_render_faults(w, workload, charter) {
-        if undefined && rule == "hostnames" {
+        if undefined && without_knock_on && rule == "hostnames" {
+            continue;
+        }
+        if rule == "hostnames" {
+            // For a change of the charter the cause is the credential's host,
+            // and ops can mend it: say both.
+            let names = agent_hostnames(workload, charter);
+            let moved = match workload
+                .reach
+                .model
+                .as_ref()
+                .and_then(|m| charter.credentials.get(m))
+            {
+                Some(c) => format!(
+                    "the credential's host is now {}, so a host that the agent lists and the credential no longer covers has a rule of its own",
+                    c.host
+                ),
+                None => "the model's credential is not defined, so its host has a rule of its own"
+                    .to_owned(),
+            };
+            faults.push((rule, format!(
+                "reach.hosts makes {names} host names once each .svc host is listed with its .cluster.local name, and one rule of Agent Substrate's egress policy holds at most {HOSTNAMES_MAX}: {moved}. Keep the credential's host, or choose one that keeps the count within {HOSTNAMES_MAX}"
+            )));
             continue;
         }
         faults.push((rule, why));
     }
     faults
+}
+
+/// The words for an agent whose model's credential the charter does not
+/// define: its file could not be rendered, and no one's approval mends that.
+/// It asks the charter the way the renderer does.
+fn agent_credential_undefined(workload: &Workload, charter: &Charter) -> Option<String> {
+    if !workload.is_agent() {
+        return None;
+    }
+    let model = workload.reach.model.as_ref()?;
+    let why = charter.credential_of(model).err()?;
+    Some(format!(
+        "{why}, so the agent's file could not be rendered and no approval mends that: reach a model whose credential the charter defines, or ask ops to define {model} in the charter first"
+    ))
 }
 
 fn article(kind: &str) -> String {
@@ -1141,7 +1187,24 @@ fn agent_render_faults(
             )));
         }
     }
-    let injected = credential.map(|c| c.host.as_str());
+    let names = agent_hostnames(workload, charter);
+    if names > HOSTNAMES_MAX {
+        faults.push(("hostnames", format!(
+            "reach.hosts makes {names} host names once each .svc host is listed with its .cluster.local name, and one rule of Agent Substrate's egress policy holds at most {HOSTNAMES_MAX}"
+        )));
+    }
+    faults
+}
+
+/// How many host names the agent's own egress rule holds: the model's host
+/// has a rule of its own, as the renderer builds them.
+fn agent_hostnames(workload: &Workload, charter: &Charter) -> usize {
+    let injected = workload
+        .reach
+        .model
+        .as_ref()
+        .and_then(|m| charter.credentials.get(m))
+        .map(|c| c.host.as_str());
     let hosts: BTreeSet<&str> = workload
         .reach
         .hosts
@@ -1149,13 +1212,7 @@ fn agent_render_faults(
         .map(|h| h.as_str())
         .filter(|h| Some(*h) != injected)
         .collect();
-    let names = rule_hostnames(hosts.iter().copied()).len();
-    if names > HOSTNAMES_MAX {
-        faults.push(("hostnames", format!(
-            "reach.hosts makes {names} host names once each .svc host is listed with its .cluster.local name, and one rule of Agent Substrate's egress policy holds at most {HOSTNAMES_MAX}"
-        )));
-    }
-    faults
+    rule_hostnames(hosts.iter().copied()).len()
 }
 
 /// The first thing an agent's file could not hold, as the workload's own
@@ -1219,7 +1276,7 @@ mod tests {
         let w = WorkloadRef::parse("growth/digest-bot").unwrap();
         let workload: Workload =
             tenir_record::parse::from_yaml(DIGEST_BOT).expect("the workload reads");
-        agent_charter_faults(charter, &w, &workload)
+        agent_charter_faults(charter, &w, &workload, true)
             .into_iter()
             .map(|(rule, _)| rule)
             .collect()

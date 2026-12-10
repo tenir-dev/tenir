@@ -5,4 +5,4 @@ author: avery
 approvals: []
 passes: false
 expect:
-  - { change: "charter lab changed: credentials", outcome: refused, why: "agent growth/digest-bot: reach.hosts makes 257 host names" }
+  - { change: "charter lab changed: credentials", outcome: refused, why: "agent growth/digest-bot: reach.hosts makes 257 host names once each .svc host is listed with its .cluster.local name, and one rule of Agent Substrate's egress policy holds at most 256: the credential's host is now api.example.net, so a host that the agent lists and the credential no longer covers has a rule of its own. Keep the credential's host, or choose one that keeps the count within 256. Ops can keep the charter's value as it is, or change it so that the agent still renders" }
