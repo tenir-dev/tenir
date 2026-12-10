@@ -238,11 +238,31 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     let Some(charter) = record.charters.get(cluster) else {
         return Plan::default();
     };
+    // A placed agent stays as placed until retiring is built (design
+    // 19.13), whatever its file now says: it keeps its share of the pool,
+    // its team's atespace and the door, as an accepted one does.
+    let still_placed: Vec<&tenir_record::platform::PlacedAgent> = record
+        .platforms
+        .get(cluster)
+        .map(|p| {
+            p.agents
+                .iter()
+                .filter(|a| {
+                    !record.workloads.get(&a.workload).is_some_and(|dir| {
+                        dir.workload.workload_type == WorkloadType::Agent
+                            && dir.workload.completeness(dir.scenarios.len())
+                                != Completeness::Declared
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let allocations: Vec<WorkloadAllocation> = record
         .workloads
         .values()
         .filter(|dir| dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared)
         .filter_map(|dir| dir.workload.allocation.clone())
+        .chain(still_placed.iter().map(|a| a.allocation.clone()))
         .collect();
     let may_run = |kind: WorkloadType| charter.may_run.iter().any(|m| m.kind == kind);
     let tasks = may_run(WorkloadType::Task)
@@ -250,11 +270,12 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             dir.workload.workload_type == WorkloadType::Task
                 && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
         });
-    let agent_teams = if may_run(WorkloadType::Agent) {
+    let mut agent_teams = if may_run(WorkloadType::Agent) {
         agent_teams(record)
     } else {
         BTreeSet::new()
     };
+    agent_teams.extend(still_placed.iter().map(|a| a.workload.team.to_string()));
     let agents = !agent_teams.is_empty();
     if !tasks && !agents {
         return Plan {
@@ -1330,6 +1351,7 @@ fn empty_platform(cluster: &Name, packs: &Index) -> tenir_record::Platform {
         build: None,
         components: Vec::new(),
         workloads: Vec::new(),
+        agents: Vec::new(),
     }
 }
 

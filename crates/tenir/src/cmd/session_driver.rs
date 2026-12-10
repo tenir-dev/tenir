@@ -653,6 +653,130 @@ mod tests {
         assert!(Cli::try_parse_from(["x"]).is_err(), "a team is required");
     }
 
+    /// The team's Deployment runs exactly what the renderer writes
+    /// (`tenir_packs::render::session_driver`), and `tenir` parses all of
+    /// it with this command's own parser, so that the render and the
+    /// command cannot drift apart: the arguments, the environment the
+    /// command reads, the lease, the probes' port, and where the pod mounts
+    /// the token and the trust bundle that the defaults look for.
+    #[test]
+    fn the_deployment_s_arguments_parse_whole_with_the_command_s_own_parser() {
+        use clap::CommandFactory;
+        use tenir_packs::render::session_driver as render;
+
+        // The arguments, as the Deployment gives them, after the command.
+        let args = render::args("ate-system");
+        assert_eq!(args[0], "session-driver");
+        let parsed = Cli::try_parse_from(
+            ["x", "--team", "growth"]
+                .into_iter()
+                .map(str::to_owned)
+                .chain(args[1..].iter().cloned()),
+        )
+        .expect("the command parses every argument the renderer writes");
+        let a = parsed.args;
+        assert_eq!(a.substrate_namespace, "ate-system");
+        assert_eq!(a.lease_seconds, render::LEASE_SECONDS);
+        assert_eq!(
+            a.timing().duration,
+            Duration::from_secs(render::LEASE_SECONDS)
+        );
+        assert_eq!(a.lease, render::LEASE_NAME, "the lease the Role names");
+        assert_eq!(a.probes.port(), render::PROBES_PORT);
+        // The stop is bounded by a third of the lease, within the grace period.
+        assert!(render::grace_seconds(a.lease_seconds) > a.lease_seconds / 3);
+        // A lease that is not the default gets a grace period that follows it.
+        assert!(render::grace_seconds(3600) > 3600 / 3);
+
+        // The environment the command reads, which the pod sets.
+        let command = Cli::command();
+        let env = |id: &str| -> String {
+            command
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .and_then(|arg| arg.get_env())
+                .unwrap_or_else(|| panic!("{id} is read from no variable"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let names = [env("team"), env("pod_name"), env("namespace")];
+        assert_eq!(names, ["TENIR_TEAM", "POD_NAME", "POD_NAMESPACE"]);
+
+        // The Deployment itself, as the renderer writes it into the record.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/agents-placed");
+        let (record, errors) = tenir_record::Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let packs = tenir_packs::Index::builtin().unwrap();
+        let lab = tenir_record::Name::new("lab").unwrap();
+        let tree = tenir_packs::render::render(&record, &lab, &packs, &tenir_packs::render::ArgoCd)
+            .unwrap();
+        let file = tree
+            .files
+            .iter()
+            .find(|(path, _)| {
+                path.to_string() == "platform/lab/system/tenir-runs-growth/session-driver.yaml"
+            })
+            .map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap())
+            .expect("the team's driver is rendered");
+        let objects: Vec<serde_json::Value> = serde_saphyr::from_multiple(&file).unwrap();
+        let deployment = objects.iter().find(|o| o["kind"] == "Deployment").unwrap();
+        let pod = &deployment["spec"]["template"]["spec"];
+        let container = &pod["containers"][0];
+        let written: Vec<String> = container["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(written, args, "the Deployment runs what the renderer says");
+        let set: Vec<&str> = container["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        for name in &names {
+            assert!(set.contains(&name.as_str()), "the pod sets {name}: {set:?}");
+        }
+        // Where the pod mounts what the command's defaults look for.
+        let mount = |name: &str| -> PathBuf {
+            container["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == name)
+                .unwrap_or_else(|| panic!("no mount {name}"))["mountPath"]
+                .as_str()
+                .unwrap()
+                .into()
+        };
+        let defaults = Cli::try_parse_from(["x", "--team", "growth"]).unwrap().args;
+        assert_eq!(
+            defaults.token_file.parent().unwrap(),
+            mount("ateapi-token").as_path()
+        );
+        assert_eq!(
+            defaults.ca_file.parent().unwrap(),
+            mount("servicedns-ca").as_path()
+        );
+        // The probes' port is the one the container names, and the probes
+        // are the paths the command serves.
+        let probes = container["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "probes")
+            .unwrap();
+        assert_eq!(probes["containerPort"], i64::from(defaults.probes.port()));
+        assert_eq!(container["readinessProbe"]["httpGet"]["path"], "/readyz");
+        assert_eq!(container["livenessProbe"]["httpGet"]["path"], "/healthz");
+        assert_eq!(
+            pod["terminationGracePeriodSeconds"],
+            i64::try_from(render::grace_seconds(a.lease_seconds)).unwrap()
+        );
+    }
+
     /// S35 g: `--lease-seconds` takes 6 to 3600 and refuses anything else,
     /// with the reason.
     #[test]

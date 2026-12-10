@@ -669,6 +669,26 @@ pub fn workload_views(
     let placed = |w: &WorkloadRef| {
         platform.and_then(|p| p.workloads.iter().find(|placed| &placed.workload == w))
     };
+    let agent_on = |w: &WorkloadRef| {
+        platform.and_then(|p| p.agents.iter().find(|placed| &placed.workload == w))
+    };
+    // What a placed agent's status says: true of it today (design 19.13).
+    let serving = format!(
+        "placed on {cluster}: its file and its team's session driver are on the platform, and the door refuses its requests until the driver answers the door, which a later release builds"
+    );
+    // Why an accepted agent is where it is: placed as accepted, placed as
+    // accepted before, or not placed yet.
+    let agent_words = |w: &WorkloadRef, dir: &tenir_record::snapshot::WorkloadDir| match agent_on(w)
+    {
+        Some(placed) if crate::materialise::agent_placed_as_accepted(placed, &dir.workload) => {
+            serving.clone()
+        }
+        Some(_) => format!(
+            "changed since it was placed on {cluster}: {}",
+            crate::materialise::NEW_VERSION_WAITS
+        ),
+        None => format!("waiting to be placed on {cluster}, so it serves nowhere yet"),
+    };
     let decisions = |w: &WorkloadRef| -> Vec<DecisionView> {
         record
             .decisions
@@ -691,22 +711,42 @@ pub fn workload_views(
         let (state, because) = match dir.workload.completeness(dir.scenarios.len()) {
             Completeness::Declared => (
                 WorkloadState::Proposed,
+                if agent_on(w).is_some() {
+                    format!(
+                        "its file still misses {}; it is placed on {cluster}, and {}",
+                        dir.workload.missing(dir.scenarios.len()).join(", "),
+                        crate::materialise::REMOVAL_WAITS
+                    )
+                } else {
+                    format!(
+                        "its file still misses {}",
+                        dir.workload.missing(dir.scenarios.len()).join(", ")
+                    )
+                },
+            ),
+            _ if !dir.workload.is_agent() && agent_on(w).is_some() => (
+                WorkloadState::Unmet,
                 format!(
-                    "its file still misses {}",
-                    dir.workload.missing(dir.scenarios.len()).join(", ")
+                    "it is a task now, and it is placed on {cluster} as an agent: {}",
+                    crate::materialise::REMOVAL_WAITS
                 ),
             ),
             Completeness::Draft if dir.workload.is_agent() => (
                 WorkloadState::Draft,
-                format!("accepted without scenarios; Tenir does not place agents yet, so it serves nowhere on {cluster}"),
+                format!("accepted without scenarios; {}", agent_words(w, dir)),
             ),
             Completeness::Draft => (
                 WorkloadState::Draft,
                 "accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios".to_owned(),
             ),
             Completeness::Complete if dir.workload.is_agent() => (
+                // No check of a placed agent runs yet, so none has passed.
                 WorkloadState::Unmet,
-                format!("accepted; Tenir does not place agents yet, so it serves nowhere on {cluster}"),
+                if agent_on(w).is_some() {
+                    format!("accepted; {}; no check of it has passed yet", agent_words(w, dir))
+                } else {
+                    format!("accepted; {}", agent_words(w, dir))
+                },
             ),
             Completeness::Complete => match on {
                 Some(p) if crate::materialise::placed_as_accepted(p, &dir.workload) => {
@@ -831,6 +871,11 @@ pub fn workload_views(
                 .into_iter()
                 .flat_map(|p| p.workloads.iter().map(|w| w.workload.clone())),
         )
+        .chain(
+            platform
+                .into_iter()
+                .flat_map(|p| p.agents.iter().map(|a| a.workload.clone())),
+        )
         .filter(|w| ours(w) && !views.contains_key(w))
         .collect();
     gone.sort();
@@ -838,6 +883,11 @@ pub fn workload_views(
     for w in gone {
         let because = if placed(&w).is_some() {
             format!("its file is gone from the record: Tenir is taking it off {cluster}")
+        } else if agent_on(&w).is_some() {
+            format!(
+                "its file is gone from the record, and it is placed on {cluster}: {}",
+                crate::materialise::REMOVAL_WAITS
+            )
         } else {
             "its file is gone from the record".to_owned()
         };
@@ -923,6 +973,23 @@ pub fn name_placements(
             .find(|v| v.workload == name && v.state == WorkloadState::Unmet)
         {
             view.because = placing(cluster, on.is_some(), Some(p));
+        }
+    }
+}
+
+/// Names, on each accepted agent that is not placed as accepted, why: what
+/// it waits for, or why it cannot be rendered, as the keeper's last placing
+/// said in `said`.
+pub fn name_agent_waits(
+    views: &mut [WorkloadView],
+    said: &std::collections::BTreeMap<tenir_record::values::WorkloadRef, String>,
+) {
+    for (workload, why) in said {
+        let name = workload.to_string();
+        if let Some(view) = views.iter_mut().find(|v| v.workload == name)
+            && !view.because.contains(why.as_str())
+        {
+            view.because = format!("{}: {why}", view.because);
         }
     }
 }

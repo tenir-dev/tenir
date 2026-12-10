@@ -1,0 +1,664 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The keeper places an accepted agent: one change for each agent, with its
+//! file and its team's session driver, and no image wrapped (design 19.13).
+//! It places an agent only on a platform that can serve it, an agent that
+//! cannot be rendered costs itself alone, and a placed agent stays as placed
+//! until the slices for versions and for retiring are built. Nothing here
+//! runs on a cluster.
+//!
+//! The record of `fixtures/records/trees/agents-placed` is a platform the
+//! planner and the renderer build: the first test here builds it, and with
+//! `TENIR_UPDATE_FIXTURES=1` writes it.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use tempfile::TempDir;
+use tenir_githost::local::LocalHost;
+use tenir_githost::repo::Identity;
+use tenir_githost::{Files, Gate, GitHost};
+use tenir_keeper::branch::Closed;
+use tenir_keeper::declare::Declaration;
+use tenir_keeper::materialise::{
+    NEW_VERSION_WAITS, REMOVAL_WAITS, agent_placed_as_accepted, agent_waits, materialise, pending,
+};
+use tenir_keeper::plan::{Inputs, plan};
+use tenir_keeper::trial::{Progress, Trials, Wrap};
+use tenir_keeper::{GitDir, Keeper, Status};
+use tenir_packs::Index;
+use tenir_record::changelog::{ChangelogEntry, Outcome};
+use tenir_record::platform::PlacedAgent;
+use tenir_record::values::{Timestamp, WorkloadRef};
+use tenir_record::{Id, Name, Snapshot};
+
+/// The keeper's image in the fixture: the `tenir` component's, which the
+/// door's key relay and every session driver run.
+const KEEPER_IMAGE: &str = "ghcr.io/tenir-dev/tenir:0.8.2";
+/// When the fixture's agent was placed.
+const PLACED_AT: &str = "2026-12-10T09:00:00Z";
+
+/// A trial runner that must never be asked to wrap an agent's image, which
+/// is run as it is. It wraps a task's at once, as the cluster's Job does.
+struct NoAgentWraps;
+
+impl Trials for NoAgentWraps {
+    fn wrap<'a>(
+        &'a self,
+        key: &'a str,
+        image: &'a str,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Wrap> + Send + 'a>> {
+        assert!(
+            !image.starts_with("ghcr.io/acme/agents/"),
+            "{key}: an agent's image is not wrapped"
+        );
+        Box::pin(async move {
+            Wrap::Wrapped(Box::new(tenir_oci::Wrapped {
+                original: image.into(),
+                layer: format!("sha256:{}", "1".repeat(64)),
+                wrapped: format!(
+                    "ghcr.io/acme/agents/triage:wrap-2-2@sha256:{}",
+                    "e".repeat(64)
+                ),
+                digest: format!("sha256:{}", "e".repeat(64)),
+                copied: 0,
+                inspection: serde_json::from_value(serde_json::json!({
+                    "reference": image, "pinned": image, "digest": format!("sha256:{}", "f".repeat(64)),
+                    "os": "linux", "architecture": "arm64", "command": ["python3"], "layers": 1, "size": 1,
+                }))
+                .unwrap(),
+            }))
+        })
+    }
+
+    fn clean_wrap<'a>(&'a self, _key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    fn advance<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Progress> + Send + 'a>> {
+        Box::pin(async { Progress::Running })
+    }
+
+    fn clean<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+fn lab() -> Name {
+    Name::new("lab").unwrap()
+}
+
+fn packs() -> Index {
+    Index::builtin().unwrap()
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/agents-placed")
+}
+
+fn workload(name: &str) -> WorkloadRef {
+    WorkloadRef::parse(name).unwrap()
+}
+
+/// The fixture's record, as committed.
+fn fixture() -> Snapshot {
+    let (record, errors) = Snapshot::from_dir(&root()).expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
+/// What the keeper sets up the planner with in the fixture: as a keeper's
+/// own, with Tenir itself in the record.
+fn inputs() -> Inputs {
+    Inputs {
+        keeper_image: KEEPER_IMAGE.into(),
+        keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
+        record_repository: "https://github.com/acme/record.git".into(),
+        default_storage_class: None,
+        gitops_present: true,
+        today: None,
+        also: vec!["tenir".into()],
+        registry_endpoints: Vec::new(),
+        registry_read: false,
+    }
+}
+
+/// The files that make `record` the platform the planner builds for it, with
+/// `placed` placed as their files are accepted, against `record`: its
+/// platform file and its generated tree, as the keeper writes them.
+fn build(record: &Snapshot, placed: &[&str]) -> Files {
+    let packs = packs();
+    let mut planned = record.clone();
+    let platform = planned.platforms.get_mut(&lab()).unwrap();
+    platform.components.clear();
+    platform.agents.clear();
+    platform.workloads.clear();
+    let mut platform = platform.clone();
+    for p in plan(&planned, &lab(), &packs, &inputs()).components {
+        platform.components.push(p.component);
+    }
+    for name in placed {
+        let w = workload(name);
+        let accepted = &record.workloads[&w].workload;
+        platform.agents.push(
+            PlacedAgent::of(&w, accepted, Some(Timestamp::parse(PLACED_AT).unwrap())).unwrap(),
+        );
+    }
+    tenir_keeper::execute::platform_files(record, &lab(), &packs, &platform).unwrap()
+}
+
+/// `record` with `files` laid over it.
+fn with(record: &Snapshot, files: &Files) -> Snapshot {
+    let mut all = record.files.clone();
+    for (path, bytes) in files {
+        match bytes {
+            Some(bytes) => {
+                all.insert(path.clone(), bytes.clone());
+            }
+            None => {
+                all.remove(path);
+            }
+        }
+    }
+    let (record, errors) = Snapshot::from_files(all);
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
+/// The fixture built with `placed` placed.
+fn placed(placed: &[&str]) -> Snapshot {
+    let record = fixture();
+    let files = build(&record, placed);
+    with(&record, &files)
+}
+
+fn host(dir: &TempDir, record: &Snapshot) -> LocalHost {
+    let files: Files = record
+        .files
+        .iter()
+        .map(|(path, bytes)| (path.clone(), Some(bytes.clone())))
+        .collect();
+    LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap()
+}
+
+/// The next placing, with the plan's pending changes as the keeper works
+/// them out, and what it said of each agent.
+async fn next_said(
+    host: &LocalHost,
+    record: &Snapshot,
+) -> (Option<Status>, BTreeMap<WorkloadRef, String>) {
+    let packs = packs();
+    let planned = plan(record, &lab(), &packs, &inputs());
+    let pending = pending(record, &lab(), &planned);
+    let mut said = BTreeMap::new();
+    let status = materialise(
+        host,
+        &NoAgentWraps,
+        record,
+        &lab(),
+        &record.platforms[&lab()],
+        &packs,
+        "tenir/",
+        &Closed::default(),
+        &pending,
+        &mut said,
+    )
+    .await
+    .unwrap();
+    (status, said)
+}
+
+async fn next(host: &LocalHost, record: &Snapshot) -> Option<Status> {
+    next_said(host, record).await.0
+}
+
+fn opened(status: Option<Status>) -> (u64, String) {
+    match status {
+        Some(Status::Opened { change, title }) => (change, title),
+        other => panic!("a change was to be opened: {other:?}"),
+    }
+}
+
+/// The paths of the open change `number` touches.
+async fn paths(host: &LocalHost, number: u64) -> Vec<String> {
+    host.all_open_changes()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.change.number == number)
+        .unwrap_or_else(|| panic!("change {number} is open"))
+        .paths
+}
+
+/// How many pull requests the host has ever had, open or closed.
+fn pulls(dir: &TempDir) -> usize {
+    std::fs::read_dir(dir.path().join("pulls")).unwrap().count()
+}
+
+#[test]
+fn the_agents_placed_fixture_is_the_platform_the_planner_and_the_renderer_build() {
+    let record = fixture();
+    let files = build(&record, &["growth/release-helper"]);
+    if std::env::var_os("TENIR_UPDATE_FIXTURES").is_some() {
+        for (path, bytes) in &files {
+            let at = root().join(path);
+            match bytes {
+                Some(bytes) => {
+                    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                    std::fs::write(&at, bytes).unwrap();
+                }
+                None => std::fs::remove_file(&at).unwrap(),
+            }
+        }
+        return;
+    }
+    assert!(
+        files.is_empty(),
+        "the fixture is not what the planner and the renderer build; run this test with TENIR_UPDATE_FIXTURES=1: {:?}",
+        files.keys().collect::<Vec<_>>()
+    );
+    let platform = &record.platforms[&lab()];
+    let packs_of: Vec<&str> = platform
+        .components
+        .iter()
+        .map(|c| c.pack.as_str())
+        .collect();
+    for pack in ["agent-substrate", "worker-pool", "door", "tenir"] {
+        assert!(packs_of.contains(&pack), "{pack}: {packs_of:?}");
+    }
+    let substrate = platform.component("agent-substrate").unwrap();
+    assert_eq!(
+        substrate.parameters.get("agentTeams"),
+        Some(&tenir_record::platform::Parameter::Text(
+            "claims,growth".into()
+        ))
+    );
+    assert_eq!(
+        platform
+            .agents
+            .iter()
+            .map(|a| a.workload.to_string())
+            .collect::<Vec<_>>(),
+        ["growth/release-helper"]
+    );
+    // The planner has nothing more to do on it.
+    assert!(
+        plan(&record, &lab(), &packs(), &inputs()).is_empty(),
+        "{:#?}",
+        plan(&record, &lab(), &packs(), &inputs())
+    );
+}
+
+#[tokio::test]
+async fn each_accepted_agent_is_placed_by_a_change_of_its_own_and_nothing_is_wrapped() {
+    let dir = TempDir::new().unwrap();
+    let record = placed(&[]);
+    let host = host(&dir, &record);
+    let mut titles = Vec::new();
+    for _ in 0..3 {
+        // The change under way is not opened twice: the next agent is.
+        titles.push(opened(next(&host, &record).await));
+    }
+    assert_eq!(
+        titles.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+        [
+            "Place claims/intake on lab",
+            "Place growth/notes on lab",
+            "Place growth/release-helper on lab"
+        ]
+    );
+    assert!(
+        next(&host, &record).await.is_none(),
+        "every agent has its change"
+    );
+
+    // The change of the last carries the platform file's entry, the agent's
+    // file, the door's route, and the team's session driver with its first
+    // agent.
+    assert_eq!(
+        paths(&host, titles[2].0).await,
+        [
+            "platform/lab/apps/growth/release-helper.yaml",
+            "platform/lab/platform.yaml",
+            "platform/lab/system/door/config.yaml",
+            "platform/lab/system/door/network-policy.yaml",
+            "platform/lab/system/tenir-credentials/policy.yaml",
+            "platform/lab/system/tenir-credentials/restart.yaml",
+            "platform/lab/system/tenir-runs-growth/namespace.yaml",
+            "platform/lab/system/tenir-runs-growth/scenario.yaml",
+            "platform/lab/system/tenir-runs-growth/session-driver.yaml",
+        ]
+        .map(String::from)
+    );
+    // The branch is named by the agent and the first twelve digits of its image.
+    assert!(
+        host.has_branch("tenir/place/growth/release-helper-4be1a3c5d7e9")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_agent_that_is_placed_as_accepted_is_left_alone() {
+    let dir = TempDir::new().unwrap();
+    let record = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let host = host(&dir, &record);
+    let (status, said) = next_said(&host, &record).await;
+    assert!(status.is_none(), "{status:?}");
+    assert!(said.is_empty(), "{said:?}");
+    let platform = &record.platforms[&lab()];
+    for placed in &platform.agents {
+        let dir = &record.workloads[&placed.workload];
+        assert!(agent_placed_as_accepted(placed, &dir.workload));
+    }
+}
+
+/// The fixture, with `growth/release-helper`'s file as `edit` makes it.
+fn edited(record: &Snapshot, edit: impl Fn(&str) -> String) -> Snapshot {
+    let path = "workloads/growth/release-helper/workload.yaml";
+    let text = String::from_utf8(record.files[path].clone()).unwrap();
+    let changed = edit(&text);
+    assert_ne!(changed, text, "the edit changes the file");
+    let files = Files::from([(path.to_owned(), Some(changed.into_bytes()))]);
+    with(record, &files)
+}
+
+#[tokio::test]
+async fn a_placed_agent_whose_owner_changed_it_stays_as_placed_and_says_why() {
+    let record = edited(&fixture(), |t| {
+        t.replace(
+            "callers: [\"pod:helpdesk/web\"]",
+            "callers: [\"pod:helpdesk/web\", claims/intake]",
+        )
+        .replace(
+            "@sha256:4be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9",
+            "@sha256:5be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9",
+        )
+    });
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    // The other two agents are placed; release-helper is not placed again.
+    for _ in 0..2 {
+        let (_, title) = opened(next(&host, &record).await);
+        assert!(!title.contains("release-helper"), "{title}");
+    }
+    let (status, said) = next_said(&host, &record).await;
+    assert!(
+        matches!(&status, Some(Status::Materialising { workload, why })
+            if workload == "growth/release-helper" && why == NEW_VERSION_WAITS),
+        "{status:?}"
+    );
+    assert_eq!(
+        said.get(&workload("growth/release-helper"))
+            .map(String::as_str),
+        Some(NEW_VERSION_WAITS)
+    );
+    assert!(NEW_VERSION_WAITS.contains("a new version waits for versions to be built"));
+}
+
+#[tokio::test]
+async fn a_placed_agent_that_is_no_longer_accepted_stays_as_placed_and_says_why() {
+    let built = fixture();
+    let mut files = built.files.clone();
+    files.retain(|path, _| !path.starts_with("workloads/growth/release-helper/"));
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let mut titles = Vec::new();
+    while let Some(Status::Opened { title, .. }) = next(&host, &record).await {
+        titles.push(title);
+    }
+    assert!(
+        !titles.iter().any(|t| t.contains("release-helper")),
+        "nothing takes it off: {titles:?}"
+    );
+    let (_, said) = next_said(&host, &record).await;
+    assert_eq!(
+        said.get(&workload("growth/release-helper"))
+            .map(String::as_str),
+        Some(REMOVAL_WAITS)
+    );
+    assert!(REMOVAL_WAITS.contains("its removal waits for retiring to be built"));
+    let views = tenir_keeper::state::workload_views(&record, &lab(), &[], &[]);
+    let view = views
+        .iter()
+        .find(|v| v.workload == "growth/release-helper")
+        .unwrap();
+    assert!(view.because.contains(REMOVAL_WAITS), "{}", view.because);
+}
+
+/// The fixture, with nothing placed, a task of growth's beside the agents,
+/// and claims' intake reaching a model credential the charter does not
+/// define: its file cannot be rendered.
+fn with_a_task_and_an_agent_that_cannot_render() -> Snapshot {
+    let record = fixture();
+    let mut files = record.files.clone();
+    let charter = String::from_utf8(files["charter/lab.yaml"].clone()).unwrap();
+    files.insert(
+        "charter/lab.yaml".into(),
+        charter
+            .replace(
+                "  - { type: agent, sandbox: gvisor }",
+                "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+            )
+            .into_bytes(),
+    );
+    files.insert(
+        "workloads/growth/triage/workload.yaml".into(),
+        b"kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/triage@sha256:3333333333333333333333333333333333333333333333333333333333333333
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+        .to_vec(),
+    );
+    let intake = String::from_utf8(files["workloads/claims/intake/workload.yaml"].clone()).unwrap();
+    files.insert(
+        "workloads/claims/intake/workload.yaml".into(),
+        intake
+            .replace("reach:\n  hosts: []", "reach:\n  model: claims-nowhere")
+            .into_bytes(),
+    );
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let files = build(&record, &[]);
+    with(&record, &files)
+}
+
+#[tokio::test]
+async fn an_agent_that_cannot_be_rendered_does_not_stop_the_others() {
+    let record = with_a_task_and_an_agent_that_cannot_render();
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let mut titles = Vec::new();
+    let said = loop {
+        let (status, said) = next_said(&host, &record).await;
+        match status {
+            Some(Status::Opened { title, .. }) => titles.push(title),
+            _ => break said,
+        }
+    };
+    assert_eq!(
+        titles,
+        [
+            "Place growth/notes on lab",
+            "Place growth/release-helper on lab",
+            "Place growth/triage on lab"
+        ]
+    );
+    let why = &said[&workload("claims/intake")];
+    assert!(
+        why.contains("cannot be rendered") && why.contains("claims-nowhere"),
+        "{why}"
+    );
+}
+
+#[test]
+fn an_agent_waits_for_a_platform_that_can_serve_it() {
+    let record = fixture();
+    let platform = &record.platforms[&lab()];
+    let none = BTreeMap::new();
+    assert_eq!(
+        agent_waits(platform, &none, &Name::new("growth").unwrap()),
+        None
+    );
+    // A team whose atespace the settings do not give yet.
+    assert!(
+        agent_waits(platform, &none, &Name::new("sales").unwrap())
+            .unwrap()
+            .contains("give sales its atespace")
+    );
+    // Without the door, or with its change under way.
+    let mut without = platform.clone();
+    without.components.retain(|c| c.pack.as_str() != "door");
+    assert_eq!(
+        agent_waits(&without, &none, &Name::new("growth").unwrap()).as_deref(),
+        Some("it waits for the door to be installed")
+    );
+}
+
+#[tokio::test]
+async fn an_agent_is_not_placed_while_ops_declined_the_door() {
+    let mut record = placed(&[]);
+    let platform = record.platforms.get_mut(&lab()).unwrap();
+    platform.components.retain(|c| c.pack.as_str() != "door");
+    // Ops declined the door's install, which the plan still asks.
+    let planned = plan(&record, &lab(), &packs(), &inputs());
+    let door = planned
+        .components
+        .iter()
+        .find(|p| p.component.pack.as_str() == "door")
+        .expect("the plan asks for the door");
+    let stem = tenir_keeper::execute::stem(door);
+    // An entry of another record, made the door's declined install.
+    let text =
+        std::fs::read_to_string(root().join("../agents/changelog/lab/20261120t070003-build.yaml"))
+            .unwrap();
+    let mut entry: ChangelogEntry = serde_saphyr::from_str(&text).unwrap();
+    entry.outcome = Some(Outcome::Declined);
+    record
+        .changelog
+        .insert((lab(), Id::new(&stem).unwrap()), entry);
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let (status, said) = next_said(&host, &record).await;
+    assert!(
+        matches!(status, Some(Status::Materialising { .. })),
+        "{status:?}"
+    );
+    for agent in ["claims/intake", "growth/notes", "growth/release-helper"] {
+        let why = &said[&workload(agent)];
+        assert!(
+            why.contains("the door") && why.contains("declined"),
+            "{agent}: {why}"
+        );
+    }
+    assert_eq!(pulls(&dir), 0);
+}
+
+#[tokio::test]
+async fn an_agent_is_not_placed_while_its_team_s_atespace_waits() {
+    // Claims has no atespace yet: Agent Substrate's settings change, which
+    // adds it, waits.
+    let mut record = placed(&[]);
+    let substrate = record
+        .platforms
+        .get_mut(&lab())
+        .unwrap()
+        .components
+        .iter_mut()
+        .find(|c| c.pack.as_str() == "agent-substrate")
+        .unwrap();
+    substrate.parameters.insert(
+        "agentTeams".into(),
+        tenir_record::platform::Parameter::Text("growth".into()),
+    );
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let (_, said) = next_said(&host, &record).await;
+    for agent in ["claims/intake", "growth/notes"] {
+        let why = &said[&workload(agent)];
+        assert!(
+            why.contains("Agent Substrate") && why.contains("settings waits"),
+            "{agent}: {why}"
+        );
+    }
+}
+
+fn keeper(host: LocalHost) -> Keeper<LocalHost, GitDir> {
+    let source = GitDir(host.repository().to_owned());
+    Keeper::new(lab(), host, source, packs()).with_trials(Arc::new(NoAgentWraps))
+}
+
+/// Ticks the keeper `n` times over `record`, with every other agent placed,
+/// and returns what its last views said of release-helper.
+async fn ticks(record: &Snapshot, n: usize) -> (TempDir, String) {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(host(&dir, record));
+    let mut because = String::new();
+    for _ in 0..n {
+        let status = keeper.tick().await;
+        assert!(
+            !matches!(status, Status::Opened { .. } | Status::Failed { .. }),
+            "{status:?}"
+        );
+        if let Some(views) = keeper.last_views()
+            && let Some(view) = views
+                .workloads
+                .iter()
+                .find(|v| v.workload == "growth/release-helper")
+        {
+            because.clone_from(&view.because);
+        }
+    }
+    (dir, because)
+}
+
+#[tokio::test]
+async fn over_several_ticks_a_changed_placed_agent_is_left_as_placed() {
+    let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let record = edited(&all, |t| t.replace("cpu: 500m", "cpu: 750m"));
+    let (dir, because) = ticks(&record, 4).await;
+    assert_eq!(pulls(&dir), 0, "no pull request opened or closed");
+    assert!(because.contains(NEW_VERSION_WAITS), "{because}");
+}
+
+#[tokio::test]
+async fn over_several_ticks_a_placed_agent_no_longer_accepted_is_left_as_placed() {
+    let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let mut files = all.files.clone();
+    files.retain(|path, _| !path.starts_with("workloads/growth/release-helper/"));
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let (dir, because) = ticks(&record, 4).await;
+    assert_eq!(pulls(&dir), 0, "no pull request opened or closed");
+    assert!(because.contains(REMOVAL_WAITS), "{because}");
+}

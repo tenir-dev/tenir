@@ -10,7 +10,7 @@ use std::fmt;
 use serde::Serialize;
 use serde_json::Value;
 use tenir_record::layout::{PathError, RecordPath, RelPath};
-use tenir_record::platform::{Component, Phase, Placed, Platform};
+use tenir_record::platform::{Component, Phase, Placed, PlacedAgent, Platform};
 use tenir_record::snapshot::{Snapshot, WorkloadDir};
 use tenir_record::values::WorkloadRef;
 use tenir_record::{Id, Name};
@@ -568,12 +568,44 @@ fn platform_changes(
         .unwrap_or_default()
     };
     let (bw, hw) = (placed(b), placed(h));
+    // An agent is placed as a task is. A team's first agent is of the class
+    // `team` even when the team has a placed task, and its first task even
+    // when it has a placed agent (design 19.13): each brings accounts and
+    // rights of its own, the session driver's for an agent, the run
+    // driver's and AX's for a task.
+    let placed_agents = |p: Option<&Platform>| -> BTreeMap<WorkloadRef, PlacedAgent> {
+        p.map(|p| {
+            p.agents
+                .iter()
+                .map(|w| (w.workload.clone(), w.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+    let (agents_before, agents_after) = (placed_agents(b), placed_agents(h));
     for (workload, before, after) in pairs(&bw, &hw) {
         let cluster = cluster.clone();
         match (before, after) {
             (None, Some(_)) => out.push(Change::WorkloadPlaced {
                 cluster,
                 new_team: !bw.keys().any(|w| w.team == workload.team),
+                workload,
+            }),
+            (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),
+            (Some(before), Some(after)) if before != after => out.push(Change::WorkloadReplaced {
+                cluster,
+                workload,
+                fields: changed_fields(before, after, &[]),
+            }),
+            _ => {}
+        }
+    }
+    for (workload, before, after) in pairs(&agents_before, &agents_after) {
+        let cluster = cluster.clone();
+        match (before, after) {
+            (None, Some(_)) => out.push(Change::WorkloadPlaced {
+                cluster,
+                new_team: !agents_before.keys().any(|w| w.team == workload.team),
                 workload,
             }),
             (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),

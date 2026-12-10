@@ -3,11 +3,14 @@
 
 //! What the platform places is what was accepted. Tenir may place and
 //! replace workloads alone, so a change that does must carry each one as
-//! its accepted file says: the same image, schedule, finish time,
-//! allocation and reach. Entries the change leaves alone are not checked:
-//! an owner's later edit waits there until Tenir places it again. When a
-//! change only puts a new version beside the running one, the new version
-//! is what it must carry as accepted.
+//! its accepted file says: for a task the same image, schedule, finish
+//! time, allocation and reach; for an agent everything of it that renders,
+//! its image, `serve`, `keep`, reach and allocation (design 19.13). Entries
+//! the change leaves alone are not checked: an owner's later edit, retirement
+//! or removal of the workload's file waits there until Tenir places it again,
+//! since everything that renders comes from the entry. When a change only
+//! puts a new version beside the running one, the new version is what it
+//! must carry as accepted.
 
 use tenir_record::platform::Placed;
 use tenir_record::workload::Completeness;
@@ -75,6 +78,211 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 ));
             }
         }
+        for (i, entry) in platform.agents.iter().enumerate() {
+            if before.is_some_and(|b| b.agents.contains(entry)) {
+                continue;
+            }
+            let mut wrong = |message: String| {
+                errors.push(RecordError {
+                    path: format!("platform/{cluster}/platform.yaml"),
+                    field: format!("agents[{i}]"),
+                    message,
+                });
+            };
+            let w = &entry.workload;
+            let Some(dir) = head.workload(w.team.as_str(), w.name.as_str()) else {
+                wrong(format!("places {w}, which the record does not hold"));
+                continue;
+            };
+            let accepted = &dir.workload;
+            if !accepted.is_agent() {
+                wrong(format!("places {w} as an agent, and its file is not one"));
+                continue;
+            }
+            if accepted.completeness(dir.scenarios.len()) == Completeness::Declared {
+                wrong(format!(
+                    "places {w}, which is not accepted: it lacks {}",
+                    accepted.missing(dir.scenarios.len()).join(", ")
+                ));
+                continue;
+            }
+            // An agent's image is not wrapped: it is placed as it was
+            // accepted, and so is everything else of it that renders.
+            let differs = entry.differs(accepted);
+            if !differs.is_empty() {
+                wrong(format!(
+                    "places {w} with another {} than its accepted file",
+                    differs.join(", ")
+                ));
+            }
+        }
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use tenir_record::Snapshot;
+    use tenir_record::platform::{Placed, PlacedAgent};
+    use tenir_record::values::{ImageRef, WorkloadRef};
+
+    use super::placements;
+    use crate::change::{Change, changes};
+
+    const HELPER: &str = "ghcr.io/acme/agents/release-helper@sha256:4be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9";
+
+    fn lab() -> tenir_record::Name {
+        tenir_record::Name::new("lab").unwrap()
+    }
+
+    /// The record of `fixtures/records/trees/agents-placed`, with `agents`
+    /// placed as their accepted files say, each changed by `edit`.
+    fn record(agents: &[&str], edit: &dyn Fn(&mut PlacedAgent)) -> Snapshot {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/agents-placed");
+        let (mut record, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let entries: Vec<PlacedAgent> = agents
+            .iter()
+            .map(|name| {
+                let w = WorkloadRef::parse(name).unwrap();
+                let mut entry = PlacedAgent::of(&w, &record.workloads[&w].workload, None).unwrap();
+                edit(&mut entry);
+                entry
+            })
+            .collect();
+        record.platforms.get_mut(&lab()).unwrap().agents = entries;
+        record
+    }
+
+    fn same(_: &mut PlacedAgent) {}
+
+    #[test]
+    fn an_agent_is_placed_as_it_was_accepted_and_the_gate_sees_the_placement() {
+        let none = record(&[], &same);
+        let helper = record(&["growth/release-helper"], &same);
+        assert!(placements(&none, &helper).is_empty());
+        let seen = changes(&none, &helper);
+        assert!(
+            seen.iter().any(|c| matches!(c,
+                Change::WorkloadPlaced { workload, new_team: true, .. }
+                    if workload.to_string() == "growth/release-helper")),
+            "{seen:#?}"
+        );
+        // A second agent of the team: its team is not new.
+        let both = record(&["growth/notes", "growth/release-helper"], &same);
+        assert!(placements(&helper, &both).is_empty());
+        let seen = changes(&helper, &both);
+        assert!(
+            seen.iter().any(|c| matches!(c,
+                Change::WorkloadPlaced { workload, new_team: false, .. }
+                    if workload.to_string() == "growth/notes")),
+            "{seen:#?}"
+        );
+        // And taken off again.
+        let seen = changes(&both, &helper);
+        assert!(
+            seen.iter()
+                .any(|c| matches!(c, Change::WorkloadUnplaced { .. }))
+        );
+    }
+
+    #[test]
+    fn a_placement_is_held_to_every_field_of_the_accepted_file() {
+        let none = record(&[], &same);
+        // The image alone, a field alone, and both together.
+        let image = |e: &mut PlacedAgent| {
+            e.image = ImageRef::parse(&HELPER.replace("4be1", "5be1")).unwrap();
+        };
+        let callers = |e: &mut PlacedAgent| e.serve.callers.clear();
+        let both = |e: &mut PlacedAgent| {
+            image(e);
+            e.allocation.at_once += 1;
+            e.reach.hosts.clear();
+            e.keep = None;
+        };
+        for (edit, fields) in [
+            (&image as &dyn Fn(&mut PlacedAgent), "image"),
+            (&callers, "serve"),
+            (&both, "image, keep, reach, allocation"),
+        ] {
+            let head = record(&["growth/release-helper"], edit);
+            let errors = placements(&none, &head);
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            assert_eq!(
+                errors[0].message,
+                format!(
+                    "places growth/release-helper with another {fields} than its accepted file"
+                )
+            );
+        }
+        // A workload the record does not hold.
+        let mut missing = record(&["growth/release-helper"], &same);
+        missing.platforms.get_mut(&lab()).unwrap().agents[0].workload =
+            WorkloadRef::parse("growth/gone").unwrap();
+        assert!(
+            placements(&none, &missing)[0]
+                .message
+                .contains("does not hold")
+        );
+        // An entry the change leaves alone is not judged again: an owner's
+        // later edit waits in the record.
+        let other = record(&["growth/release-helper"], &image);
+        assert!(placements(&other, &other).is_empty());
+    }
+
+    /// A placed task of growth's, as the keeper places one.
+    fn task() -> Placed {
+        serde_saphyr::from_str(&format!(
+            "workload: growth/triage\nimage: {HELPER}\noriginal: {HELPER}\ncommand: [python3]\nfinishWithin: 5m\nallocation: {{ cpu: 500m, memory: 1Gi, atOnce: 1 }}\n"
+        ))
+        .unwrap()
+    }
+
+    /// A team's first agent is of the class `team` though the team has a
+    /// placed task, and its first task though it has a placed agent (design
+    /// 19.13): each brings accounts and rights of its own.
+    #[test]
+    fn a_team_s_first_agent_and_its_first_task_each_bring_a_team() {
+        let placed_new_team = |base: &Snapshot, head: &Snapshot, name: &str| -> bool {
+            changes(base, head)
+                .iter()
+                .find_map(|c| match c {
+                    Change::WorkloadPlaced {
+                        workload, new_team, ..
+                    } if workload.to_string() == name => Some(*new_team),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name} is placed"))
+        };
+        let with_task = |mut record: Snapshot| {
+            record
+                .platforms
+                .get_mut(&lab())
+                .unwrap()
+                .workloads
+                .push(task());
+            record
+        };
+        // An agent after a task.
+        let base = with_task(record(&[], &same));
+        let head = with_task(record(&["growth/release-helper"], &same));
+        assert!(placed_new_team(&base, &head, "growth/release-helper"));
+        // A task after an agent.
+        let base = record(&["growth/release-helper"], &same);
+        let head = with_task(record(&["growth/release-helper"], &same));
+        assert!(placed_new_team(&base, &head, "growth/triage"));
+        // A second task beside a task is no new team, as before.
+        let mut second = task();
+        second.workload = WorkloadRef::parse("growth/triage-two").unwrap();
+        let mut two = head.clone();
+        two.platforms
+            .get_mut(&lab())
+            .unwrap()
+            .workloads
+            .push(second);
+        assert!(!placed_new_team(&head, &two, "growth/triage-two"));
+    }
 }
