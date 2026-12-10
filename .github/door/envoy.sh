@@ -1449,11 +1449,14 @@ echo "-- a replica that appears later, held stopped while requests run"
 # until requests have run three seconds after the door's cluster holds it: a
 # question sent to it before its first health check would wait, and show,
 # once it goes on. The hosts file is read again by Envoy's resolver on its
-# own time, which here took longer than the 2 s refresh (run 48444103819): a
-# cluster's DNS answers at once.
+# own time, which here took from 9.5 s (run 48453478396) to about 31 s (run
+# 48463547775), much longer than the 2 s refresh: a cluster's DNS answers at
+# once. Envoy's count of its resolutions of claims' name shows the refresh.
+resolved() { admin /stats | awk -F': ' '$1 == "cluster.driver_claims.update_attempt" { print $2 }'; }
 kill -STOP "${replica_pid[driver-claims-late]}"
 (
-  for _ in $(seq 1 400); do
+  deadline=$(($(now_ms) + 60000))
+  while [[ "$(now_ms)" -lt "${deadline}" ]]; do
     if admin /clusters | grep -q '^driver_claims::127\.0\.0\.8:9001::'; then
       now_ms >"${work}/appeared"
       sleep 3
@@ -1470,13 +1473,19 @@ kill -STOP "${replica_pid[driver-claims-late]}"
 watcher=$!
 sleep 1
 # Appended in place, so that the container's mount of the file sees it.
+resolved_before=$(resolved)
 added=$(now_ms)
 echo "127.0.0.8 session-driver.tenir-runs-claims.svc" >>"${work}/hosts"
-burst late 40
+burst late 75
 wait "${watcher}"
 kill -CONT "${replica_pid[driver-claims-late]}"
+resolved_after=$(resolved)
+waited=$(($(now_ms) - added))
+echo "late: Envoy resolved claims' name $((${resolved_after:-0} - ${resolved_before:-0})) time(s) in ${waited} ms, cluster.driver_claims.update_attempt from ${resolved_before:-none} to ${resolved_after:-none}; its DNS refresh is every 2000 ms"
+[[ $((${resolved_after:-0} - ${resolved_before:-0})) -ge $((waited / 2000 - 2)) ]] ||
+  fail "late: Envoy resolved claims' name less often than every 2 s"
 if [[ ! -s "${work}/appeared" ]]; then
-  fail "late: 127.0.0.8 is not in claims' cluster 20 s after it was added to the hosts file"
+  fail "late: 127.0.0.8 is not in claims' cluster 60 s after it was added to the hosts file"
 else
   appeared=$(cat "${work}/appeared")
   echo "late: 127.0.0.8 appeared in claims' cluster $((appeared - added)) ms after it was added to the hosts file; its flags while it was held: '$(cat "${work}/late-flags")'"
