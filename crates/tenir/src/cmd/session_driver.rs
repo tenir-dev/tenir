@@ -15,27 +15,34 @@
 //!
 //! It serves its probes in plain HTTP on `--probes` (`[::]:8080`, which
 //! takes IPv4 and IPv6 alike; on a node without IPv6, `0.0.0.0:8080`), apart
-//! from the door's port 9001, which serves Envoy alone (design 19.6). At most
-//! [`PROBE_CONNECTIONS`] connections are open at once, and each is closed
-//! [`PROBE_TIME`] after it was accepted, so a client of that port cannot
-//! starve the process of file descriptors or hold a request open:
+//! from the door's port 9001, which serves Envoy alone (design 19.6). Every
+//! connection is accepted at once. When [`PROBE_CONNECTIONS`] are already
+//! open, the oldest that has sent nothing is closed (else the oldest), so a
+//! client that holds connections open sheds its own and never makes the
+//! kubelet's probe wait. Each is closed [`PROBE_TIME`] after it was
+//! accepted, so a client cannot starve the process of file descriptors or
+//! hold a request open. Neither probe says who leads (design 19.9):
 //!
-//! - `GET /readyz`: 200 only while this replica holds the lease and acts,
-//!   and falls before it stops acting when its lease lapses (design 19.9),
-//!   so that the door's Service sends its questions to the replica that
-//!   acts and to no standby. On a stop both fall at once. 503 otherwise,
-//!   with why.
+//! - `GET /readyz`: 200 once the loop that keeps the lease has looked at it
+//!   once, whatever it found, and while it goes round, on the leader and
+//!   the standby alike, so that a Deployment can roll the two replicas.
+//!   503 before the first look, once the loop has stopped going round, and
+//!   from the stop on.
 //! - `GET /healthz`: 200 while the loop that keeps the lease goes round,
 //!   whether this replica holds the lease or not; 503 once it has stopped
 //!   going round. A standby is alive.
+//!
+//! Whether this replica leads is [`Leadership::serving`], which the door
+//! will ask by gRPC's health check on its port.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -54,10 +61,10 @@ use tenir_sessions::{
 use tenir_substrate::control::{Config, Control};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::oneshot;
 
-/// How many connections the probes keep open at once. A further one waits
-/// in the kernel's backlog, not in this process.
+/// How many connections the probes keep open at once. A further one is
+/// accepted, and an older one closed ([`Shedding`]).
 pub const PROBE_CONNECTIONS: usize = 32;
 
 /// How long a connection to the probes stays open, from when it was
@@ -134,7 +141,7 @@ impl SessionDriver {
             attempt: renew_every / 2,
             margin: duration / 3,
             look_every: Duration::from_secs(1),
-            ready_lead: renew_every * 2 / 5,
+            serve_lead: renew_every * 2 / 5,
         }
     }
 
@@ -184,7 +191,7 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
             .with_context(|| format!("listening for the probes on {}", args.probes))?;
         let probes = tokio::spawn(
             axum::serve(
-                Bounded::new(listener, PROBE_CONNECTIONS, PROBE_TIME),
+                Shedding::new(listener, PROBE_CONNECTIONS, PROBE_TIME),
                 probes(leadership.clone()),
             )
             .into_future(),
@@ -245,42 +252,67 @@ fn dual_stack(port: u16) -> io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
-/// The probes' listener: at most `open` connections at once, each closed
-/// `time` after it was accepted. A connection over the limit waits in the
-/// kernel's backlog until one closes.
-struct Bounded {
+/// The probes' listener. It accepts every connection at once. When `open`
+/// are already open, it closes the oldest that has sent nothing yet, or the
+/// oldest if all have: a client that holds idle connections, re-opening
+/// each as it closes, sheds its own, and the kubelet's probe, which sends
+/// its request at once, is answered. Each connection is closed `time` after
+/// it was accepted.
+struct Shedding {
     listener: TcpListener,
-    open: Arc<Semaphore>,
+    open: usize,
     time: Duration,
+    /// The connections open, oldest first.
+    held: VecDeque<Held>,
 }
 
-impl Bounded {
+/// An open connection, as its listener holds it.
+struct Held {
+    /// Dropped to close it.
+    close: oneshot::Sender<()>,
+    /// Whether it has sent nothing yet.
+    quiet: Arc<AtomicBool>,
+}
+
+impl Shedding {
     fn new(listener: TcpListener, open: usize, time: Duration) -> Self {
         Self {
             listener,
-            open: Arc::new(Semaphore::new(open)),
+            open: open.max(1),
             time,
+            held: VecDeque::new(),
         }
     }
 }
 
-impl axum::serve::Listener for Bounded {
+impl axum::serve::Listener for Shedding {
     type Io = Timed;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Timed, SocketAddr) {
-        let permit = self
-            .open
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("the probes' semaphore is never closed");
         let (io, at) = axum::serve::Listener::accept(&mut self.listener).await;
+        self.held.retain(|h| !h.close.is_closed());
+        if self.held.len() >= self.open {
+            let shed = self
+                .held
+                .iter()
+                .position(|h| h.quiet.load(Ordering::SeqCst))
+                .unwrap_or(0);
+            self.held.remove(shed);
+        }
+        let (close, closed) = oneshot::channel();
+        let quiet = Arc::new(AtomicBool::new(true));
+        self.held.push_back(Held {
+            close,
+            quiet: quiet.clone(),
+        });
         (
             Timed {
                 io,
                 ends: Box::pin(tokio::time::sleep(self.time)),
-                _open: permit,
+                closed,
+                shed: false,
+                quiet,
             },
             at,
         )
@@ -291,16 +323,28 @@ impl axum::serve::Listener for Bounded {
     }
 }
 
-/// A connection to the probes, which fails once its time is up and frees
-/// its place when it is dropped.
+/// A connection to the probes, which fails once its time is up or its
+/// listener sheds it.
 struct Timed {
     io: TcpStream,
     ends: Pin<Box<tokio::time::Sleep>>,
-    _open: OwnedSemaphorePermit,
+    /// Ends when the listener drops this connection's [`Held::close`].
+    closed: oneshot::Receiver<()>,
+    shed: bool,
+    quiet: Arc<AtomicBool>,
 }
 
 impl Timed {
     fn over(&mut self, cx: &mut TaskContext<'_>) -> Option<io::Error> {
+        if !self.shed && Pin::new(&mut self.closed).poll(cx).is_ready() {
+            self.shed = true;
+        }
+        if self.shed {
+            return Some(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "a connection to the probes is closed to make room for a newer one",
+            ));
+        }
         self.ends.as_mut().poll(cx).is_ready().then(|| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -320,7 +364,12 @@ impl AsyncRead for Timed {
         if let Some(e) = this.over(cx) {
             return Poll::Ready(Err(e));
         }
-        Pin::new(&mut this.io).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let read = Pin::new(&mut this.io).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            this.quiet.store(false, Ordering::SeqCst);
+        }
+        read
     }
 }
 
@@ -350,8 +399,7 @@ impl AsyncWrite for Timed {
     }
 }
 
-/// The probes of a replica: `/readyz` follows the lease, `/healthz` does
-/// not.
+/// The probes of a replica, neither of which says who leads.
 fn probes<L: Lease>(leadership: Arc<Leadership<L>>) -> Router {
     Router::new()
         .route("/readyz", get(readyz::<L>))
@@ -363,13 +411,13 @@ async fn readyz<L: Lease>(State(leadership): State<Arc<Leadership<L>>>) -> Respo
     if leadership.ready() {
         (
             StatusCode::OK,
-            "ready: this replica holds the lease and acts\n",
+            "ready: the loop that keeps the lease has looked at it and goes round; this does not say which replica leads\n",
         )
             .into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            "not ready: this replica does not hold the lease, or is about to stop acting\n",
+            "not ready: the loop that keeps the lease has not looked at it yet, has stopped going round, or this replica is stopping\n",
         )
             .into_response()
     }
@@ -547,7 +595,7 @@ mod tests {
         assert_eq!(timing.renew_every, Duration::from_secs(5));
         assert_eq!(timing.margin, Duration::from_secs(5));
         assert_eq!(timing.look_every, Duration::from_secs(1));
-        assert_eq!(timing.ready_lead, Duration::from_secs(2));
+        assert_eq!(timing.serve_lead, Duration::from_secs(2));
         assert_eq!(timing.attempt, Duration::from_millis(2500));
         assert_eq!(a.tick, 30);
         assert_eq!(a.probes, "[::]:8080".parse::<SocketAddr>().unwrap());
@@ -580,14 +628,15 @@ mod tests {
         for n in ["6", "15", "3600"] {
             let t = parsed(n).unwrap().args.timing();
             assert_eq!(t.duration.as_secs().to_string(), n);
-            // Workable: renewed with a margin, and ready falls before
+            // Workable: renewed with a margin, and serving falls before
             // acting, not at each renewal.
             assert!(t.renew_every + t.margin < t.duration, "{n}");
-            assert!(t.ready_lead > Duration::ZERO, "{n}");
-            assert!(t.ready_lead < t.duration - t.margin - t.renew_every, "{n}");
-            // A renewal given up is tried again before readiness falls.
+            assert!(t.serve_lead > Duration::ZERO, "{n}");
+            assert!(t.serve_lead < t.duration - t.margin - t.renew_every, "{n}");
+            // A renewal with no answer has another sent beside it before
+            // serving falls.
             assert!(
-                t.renew_every + t.attempt < t.duration - t.margin - t.ready_lead,
+                t.renew_every + t.attempt < t.duration - t.margin - t.serve_lead,
                 "{n}"
             );
         }
@@ -616,7 +665,9 @@ mod tests {
     }
 
     /// S35 d: the probes listen on `[::]` and an IPv4 client reaches them as
-    /// an IPv6 one does.
+    /// an IPv6 one does. Where IPv6 is turned off on the loopback (by
+    /// sysctl, as in many containers), `[::]` may still be bound but `[::1]`
+    /// cannot be reached: then only IPv4 is asked, and the test says so.
     #[tokio::test]
     async fn the_probes_answer_on_ipv4_and_ipv6() {
         let listener = bind_probes("[::]:0".parse().unwrap()).await.unwrap();
@@ -629,17 +680,18 @@ mod tests {
         ));
         tokio::spawn(
             axum::serve(
-                Bounded::new(listener, PROBE_CONNECTIONS, PROBE_TIME),
+                Shedding::new(listener, PROBE_CONNECTIONS, PROBE_TIME),
                 probes(a),
             )
             .into_future(),
         );
         let http = reqwest::Client::new();
         let mut reached = vec![format!("http://127.0.0.1:{}/healthz", at.port())];
-        if at.is_ipv6() {
+        let loopback_v6 = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok();
+        if at.is_ipv6() && loopback_v6 {
             reached.push(format!("http://[::1]:{}/healthz", at.port()));
         } else {
-            eprintln!("this machine has no IPv6: the probes fell back to {at}");
+            eprintln!("this machine has no IPv6 on its loopback: the probes listen on {at}");
         }
         for url in reached {
             let status = http.get(&url).send().await.unwrap().status();
@@ -647,13 +699,80 @@ mod tests {
         }
     }
 
-    /// S35 d: the probe server keeps at most its limit of connections open,
-    /// and closes each after its time, so that clients that open
-    /// connections and send nothing cannot hold it. Here 2 at once and
-    /// 500 ms (in real time: the sockets are real), so the request that
-    /// waits is answered once the idle two are closed, and not before.
+    /// S37 b: a client that holds as many idle connections as the probes
+    /// keep, and re-opens each one as it is closed, does not keep the
+    /// kubelet out. Every probe is answered within a second, at the real
+    /// limits; the idle connections are the ones closed. In real time: the
+    /// sockets are real.
     #[tokio::test]
-    async fn the_probes_hold_a_bounded_number_of_connections_for_a_bounded_time() {
+    async fn the_probes_shed_idle_connections_and_answer_within_a_second() {
+        use std::sync::atomic::AtomicUsize;
+
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let store = tenir_sessions::leader::memory::Memory::new();
+        let timing = Timing::default();
+        let a = Arc::new(Leadership::new(
+            store.holder("driver-a", timing.duration),
+            timing,
+        ));
+        tokio::spawn(
+            axum::serve(
+                Shedding::new(listener, PROBE_CONNECTIONS, PROBE_TIME),
+                probes(a),
+            )
+            .into_future(),
+        );
+        // The idle connections, each opened again as soon as it is closed.
+        let closed = Arc::new(AtomicUsize::new(0));
+        let mut holders = Vec::new();
+        for _ in 0..PROBE_CONNECTIONS {
+            let closed = closed.clone();
+            holders.push(tokio::spawn(async move {
+                loop {
+                    let Ok(mut idle) = TcpStream::connect(at).await else {
+                        continue;
+                    };
+                    let mut byte = [0u8; 1];
+                    let _ = idle.read(&mut byte).await;
+                    closed.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        for n in 0..10 {
+            let asked = tokio::time::Instant::now();
+            let answered = tokio::time::timeout(
+                Duration::from_secs(1),
+                http.get(format!("http://{at}/healthz")).send(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("probe {n} had no answer within a second"))
+            .unwrap();
+            assert_eq!(answered.status().as_u16(), 200, "probe {n}");
+            assert!(asked.elapsed() < Duration::from_secs(1), "probe {n}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            closed.load(Ordering::SeqCst) >= 10,
+            "an idle connection was closed for each probe: {}",
+            closed.load(Ordering::SeqCst)
+        );
+        for holder in holders {
+            holder.abort();
+        }
+    }
+
+    /// S35 d: each connection is closed after its time, whether it sent
+    /// anything or not. Here 500 ms, in real time.
+    #[tokio::test]
+    async fn the_probes_close_a_connection_after_its_time() {
         use tokio::io::AsyncReadExt;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -665,50 +784,37 @@ mod tests {
             timing,
         ));
         let time = Duration::from_millis(500);
-        tokio::spawn(axum::serve(Bounded::new(listener, 2, time), probes(a)).into_future());
+        tokio::spawn(axum::serve(Shedding::new(listener, 2, time), probes(a)).into_future());
         let opened = tokio::time::Instant::now();
-        let mut idle = Vec::new();
-        for _ in 0..2 {
-            idle.push(TcpStream::connect(at).await.unwrap());
-        }
-        let answered = reqwest::Client::new()
-            .get(format!("http://{at}/healthz"))
-            .send()
+        let mut idle = TcpStream::connect(at).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(10), idle.read(&mut byte))
             .await
-            .unwrap();
-        assert_eq!(answered.status().as_u16(), 200);
+            .expect("closed within its time");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
         assert!(
             opened.elapsed() >= time,
-            "answered after {:?}, while two idle connections held both places",
+            "closed after {:?}",
             opened.elapsed()
         );
-        // The idle ones were closed by the server.
-        for mut idle in idle {
-            let mut byte = [0u8; 1];
-            let read = tokio::time::timeout(Duration::from_secs(10), idle.read(&mut byte))
-                .await
-                .expect("closed within its time");
-            assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
-        }
     }
 
-    /// S13: `/readyz` is 200 only while this replica holds the lease and
-    /// acts, and falls when it stops; `/healthz` does not follow the lease.
+    /// S38 (design 19.9, changed): neither probe follows the lease. Both
+    /// replicas are ready once their loops have looked at the lease, the
+    /// standby too, and stay ready while the other leads or takes over;
+    /// whether a replica leads is [`Leadership::serving`], which the door
+    /// will ask. A stopped replica is not ready, and still alive. In real
+    /// time, as the probes' sockets are real.
     #[tokio::test]
-    async fn the_probes_follow_the_lease_and_liveness_does_not() {
-        use tenir_sessions::leader::memory::Memory;
+    async fn the_probes_do_not_follow_the_lease_and_serving_does() {
+        use tenir_sessions::leader::memory::{Memory, MemoryLease};
 
         let store = Memory::new();
         let timing = Timing::default();
-        let a = Arc::new(Leadership::new(
-            store.holder("driver-a", timing.duration),
-            timing,
-        ));
-        let b = Arc::new(Leadership::new(
-            store.holder("driver-b", timing.duration),
-            timing,
-        ));
-        let serve = |l: Arc<Leadership<_>>| async move {
+        let replica =
+            |name: &str| Arc::new(Leadership::new(store.holder(name, timing.duration), timing));
+        let (a, b) = (replica("driver-a"), replica("driver-b"));
+        let serve = |l: Arc<Leadership<MemoryLease>>| async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let at = listener.local_addr().unwrap();
             tokio::spawn(axum::serve(listener, probes(l)).into_future());
@@ -723,21 +829,45 @@ mod tests {
         assert_eq!(
             status(format!("{at_a}/readyz")).await,
             503,
-            "before the lease"
+            "before the first look"
         );
         assert_eq!(status(format!("{at_a}/healthz")).await, 200);
-        a.renew().await.unwrap();
-        b.renew().await.unwrap();
-        assert_eq!(status(format!("{at_a}/readyz")).await, 200);
-        assert_eq!(status(format!("{at_b}/readyz")).await, 503, "the standby");
-        assert_eq!(
-            status(format!("{at_b}/healthz")).await,
-            200,
-            "a standby lives"
-        );
-        a.stop();
+        let run = |l: Arc<Leadership<MemoryLease>>| {
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let running = tokio::spawn(async move {
+                l.run(
+                    async {
+                        let _ = stopped.await;
+                    },
+                    |_| {},
+                )
+                .await;
+            });
+            (stop, running)
+        };
+        let (stop_a, running_a) = run(a.clone());
+        a.first_look().await;
+        let (stop_b, running_b) = run(b.clone());
+        b.first_look().await;
+        assert!(a.serving() && !b.serving(), "the leader serves");
+        for at in [&at_a, &at_b] {
+            assert_eq!(status(format!("{at}/readyz")).await, 200, "{at}");
+            assert_eq!(status(format!("{at}/healthz")).await, 200, "{at}");
+        }
+        // The leader stops and hands the lease back; the standby takes it.
+        stop_a.send(()).unwrap();
+        running_a.await.unwrap();
         assert_eq!(status(format!("{at_a}/readyz")).await, 503, "stopped");
         assert_eq!(status(format!("{at_a}/healthz")).await, 200);
+        let handed = tokio::time::Instant::now();
+        while !b.serving() {
+            assert!(handed.elapsed() < Duration::from_secs(5), "B never served");
+            assert_eq!(status(format!("{at_b}/readyz")).await, 200);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(status(format!("{at_b}/readyz")).await, 200, "and serving");
+        stop_b.send(()).unwrap();
+        running_b.await.unwrap();
     }
 
     #[test]

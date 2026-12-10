@@ -26,33 +26,50 @@
 //!   lease only after it has seen it unchanged for the whole duration, which
 //!   starts no sooner than the renewal was written. Between the two lies the
 //!   margin.
-//! - **A suspended node's lost time is counted.** The monotonic clock does
-//!   not run while the node (or its VM) is suspended, and a replica that
-//!   wakes would believe its lease. So it compares its own two clocks: when
-//!   its wall clock has moved ahead of its monotonic clock by more than the
-//!   margin since the last renewal that worked, it treats its lease as
-//!   lapsed until its next renewal answers. It never compares the holder's
-//!   clock with its own.
-//! - **One failed renewal does not stop the leader.** Renewals are timed
-//!   from their start, every `renew_every`, and one that fails or takes
-//!   longer than `attempt` is tried again within `look_every`. [`Timing`]
-//!   says how many in a row it survives.
+//! - **A suspended node's lost time is counted, where its wall clock shows
+//!   it.** The monotonic clock does not run while the node is suspended, and
+//!   a replica that wakes would believe its lease. So it compares its own
+//!   two clocks: when its wall clock has moved ahead of its monotonic clock
+//!   by more than the margin since the last renewal that answered was sent,
+//!   it treats its lease as lapsed until its next renewal answers. It never
+//!   compares the holder's clock with its own. What this cannot see: a pause
+//!   after which the wall clock does not jump ahead (a pause whose lost time
+//!   the wall clock makes up later by slewing, rather than at once), and as
+//!   much of a suspend as the wall clock was stepped back in the same time.
+//!   What it costs: a wall clock stepped forward by more than the margin
+//!   (NTP stepping a clock that was that far off) stops a healthy leader as
+//!   a suspend does. Serving and acting fall together, writes in flight are
+//!   given up, and it acts again, in a new term, when the renewal it sends
+//!   at its next look (within a second) answers.
+//! - **A failed renewal does not stop the leader.** Renewals are timed from
+//!   their start, every `renew_every`. One that fails, or meets a conflict on
+//!   this replica's own lease, is tried again within `look_every`. One with
+//!   no answer within `attempt` is kept, and another is sent beside it;
+//!   whichever answers counts, from when it was sent. [`Timing`] says how
+//!   long the leader keeps acting, and serving, through each.
 //! - **Writes stop when acting stops.** [`Leadership`] is the guard of the
 //!   driver's client ([`tenir_substrate::control::Guard`]): every write asks
 //!   it first, a repeat too, and a write in flight is given up the moment
 //!   acting ends ([`Leadership::lapsed`]).
-//! - **Ready only while acting** ([`Leadership::ready`]), and not for the
-//!   last `ready_lead` of it, so that readiness falls before the replica
-//!   stops acting and the door's Service stops sending to it first.
+//! - **Serving only while acting** ([`Leadership::serving`]), and not for
+//!   the last `serve_lead` of it, so that the door, which will ask whether a
+//!   replica serves by gRPC's health check on the driver's port, stops
+//!   sending to it before it stops acting. The pod's readiness does not
+//!   follow the lease ([`Leadership::ready`]): the standby is ready too, so
+//!   that a Deployment can roll them (design 19.9).
 //! - **A stop hands the lease back.** [`Leadership::run`] stops acting at
-//!   once when asked to stop, even in the middle of a renewal, and then gives
-//!   the lease back, within a bounded time.
+//!   once when asked to stop, even in the middle of a renewal, waits for the
+//!   renewals it has in flight, and then gives the lease back, all within a
+//!   bounded time.
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use tenir_cluster::Writer;
 use tenir_cluster::lease::{LeaseConfig, Taken};
 use tokio::sync::watch;
@@ -64,57 +81,84 @@ use crate::Error;
 pub trait Lease: Send + Sync + 'static {
     /// Takes the lease, or renews it if this holder has it. A lease that
     /// this holder has seen unchanged for its whole duration is taken over.
+    /// [`Taken::ByOther`] only for a lease read as another's and fresh: a
+    /// write that meets a conflict is an error, which the next try decides
+    /// by reading again ([`conflict`]).
     fn take(&self) -> impl Future<Output = Result<Taken, Error>> + Send;
 
     /// Gives the lease back, if this holder has it.
     fn release(&self) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
+/// What a take whose write met a conflict (the API's 409) returns: another
+/// write of the lease came between its read and its write. That other write
+/// may be this replica's own, an earlier renewal whose answer it stopped
+/// waiting for but which the API server still committed. So a conflict says
+/// nothing about who holds the lease: the replica goes on as after any
+/// failed renewal, and the next try reads again.
+pub fn conflict() -> Error {
+    Error::Invalid(
+        "the lease's write met a conflict: the lease was written between this renewal's read and its write, maybe by an earlier renewal of this replica's; the next try reads it again"
+            .into(),
+    )
+}
+
 /// How long the lease lasts and how it is kept (design 19.9).
 ///
-/// **What the leader survives**, with the defaults: a 15-second lease,
-/// renewed every 5 s, a 5 s margin, a 2 s readiness lead, a look every
-/// second and 2.5 s for one renewal. Let `S` be the moment the last renewal
-/// that answered was sent. The replica acts until `S + 10` and is ready
-/// until `S + 8`; its next renewal is sent at `S + 5`, whatever the last one
-/// took.
+/// The seconds below are the default lease's: 15 s, renewed every 5 s, a
+/// 5 s margin, a 2 s serving lead, a look every second, and 2.5 s before a
+/// renewal with no answer has another sent beside it. With
+/// `tenir session-driver --lease-seconds`, each but the look is the same
+/// share of the lease as here (a renewal every third, a margin of a third,
+/// a lead of 2/15, `attempt` a sixth), so the times scale with it.
 ///
-/// - **Renewals that fail at once** (the API answers 500 or 409, or the
-///   connection is refused) are tried again a second after each was sent:
-///   at `S + 5`, `+ 6`, `+ 7`, `+ 8`, `+ 9`. Two failed in a row leave it
-///   ready, if the third, sent at `S + 7`, answers within a second.
-///   Readiness falls at `S + 8`, after three failed tries; acting falls at
-///   `S + 10`, after five.
-/// - **A renewal that hangs** is given up after `attempt`, 2.5 s, and tried
-///   again at once: at `S + 5` and `S + 7.5`. One given up leaves it ready
-///   if the next answers within 0.5 s, and acting if it answers at all
-///   (within its 2.5 s). Two given up in a row: readiness falls at `S + 8`
-///   and acting at `S + 10`.
-/// - **A slow renewal that answers.** Each may take up to `attempt`, every
-///   time, with no drop: answered by `S + 7.5`, before readiness would fall.
-///   One that takes longer is given up and tried again, as above.
+/// Let `S` be the moment the last renewal that answered was sent. The
+/// replica acts until `S + 10` and serves until `S + 8`; its next renewal
+/// is sent at `S + 5`, whatever the last one took.
 ///
-/// `attempt` was `renew_every`, 5 s: then a single renewal that hung took
-/// both readiness and acting down. At 2.5 s one hung renewal is survived,
-/// and a renewal that takes 2 s still counts. Readiness cannot survive two
-/// hung renewals while a 2 s renewal still counts: the two would need
-/// `2 × attempt` plus the answer within the 3 s between `S + 5` and
-/// `S + 8`, so `attempt` under 1.5 s.
+/// - **Renewals that fail at once**: the API answers an error, a conflict
+///   on this replica's own lease included, or the connection is refused.
+///   Each is tried again a second after it was sent: at `S + 5`, `+ 6`,
+///   `+ 7`, `+ 8`, `+ 9`. Serving falls at `S + 8` when the tries at
+///   `S + 5`, `+ 6` and `+ 7` have all failed; acting falls at `S + 10`
+///   when all five have.
+/// - **Renewals that hang.** One with no answer within `attempt` is kept,
+///   and another is sent beside it at once, and so every `attempt` while
+///   none has answered: at `S + 5`, `+ 7.5`, `+ 10`. Each lives until its
+///   answer could no longer give any acting (`duration - margin` after it
+///   was sent). When all hang, serving falls at `S + 8` and acting at
+///   `S + 10`.
+/// - **Renewals that are slow and answer.** Whichever answers first counts,
+///   from when it was sent, so a renewal that takes `L` and answers keeps
+///   the leader on whatever `L` is, as long as it answers in time. With
+///   every renewal taking `L`: up to 3 s, nothing falls. Above 3 s, serving
+///   falls from `S + 8` until the renewal sent at `S + 5` answers, at
+///   `S + 5 + L`: `L - 3` s of every 5. Above 5 s acting falls too, from
+///   `S + 10`, and each time it comes back the term moves. From 10 s on the
+///   replica never acts.
+/// - **Only a lease read as another's, and fresh, makes the replica a
+///   standby at once.** Then serving and acting fall together, with no
+///   lead, as they do when the replica is stopped and when its wall clock
+///   shows its node was suspended (see the module).
+///
+/// What a renewal gives never goes backward: an answer from a renewal sent
+/// before the last one that answered changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
     /// How long the lease lasts without a renewal.
     pub duration: Duration,
     /// How often the holder renews it, counted from when each renewal was
-    /// sent, and how long a release may take before it is given up.
+    /// sent, and how long a stop may take to hand it back.
     pub renew_every: Duration,
-    /// How long one renewal may take before it is given up and tried again.
+    /// How long one renewal may go without an answer before another is
+    /// sent beside it.
     pub attempt: Duration,
     /// How long before the lease runs out the holder stops acting.
     pub margin: Duration,
     /// How often a replica that does not hold the lease looks at it.
     pub look_every: Duration,
-    /// How long before it stops acting a replica stops being ready.
-    pub ready_lead: Duration,
+    /// How long before it stops acting a replica stops serving.
+    pub serve_lead: Duration,
 }
 
 impl Default for Timing {
@@ -125,7 +169,7 @@ impl Default for Timing {
             attempt: Duration::from_millis(2500),
             margin: Duration::from_secs(5),
             look_every: Duration::from_secs(1),
-            ready_lead: Duration::from_secs(2),
+            serve_lead: Duration::from_secs(2),
         }
     }
 }
@@ -135,7 +179,7 @@ impl Default for Timing {
 pub enum Role {
     /// This driver holds the lease and acts.
     Leading,
-    /// Another driver holds it.
+    /// Another driver holds it, or this driver does not act for now.
     Standby { holder: String },
     /// This driver was stopped: it acts no more, whatever the lease says.
     Stopped,
@@ -189,13 +233,25 @@ impl KubeLease {
 }
 
 impl Lease for KubeLease {
+    /// The keeper's take, judged by this replica's [`Watch`]. The keeper
+    /// reads a conflict as the lease taken by another; here it is an error
+    /// ([`conflict`]), and only a lease read as another's and judged fresh
+    /// is [`Taken::ByOther`]. The keeper's own take is unchanged.
     async fn take(&self) -> Result<Taken, Error> {
-        Ok(self
+        let judged_fresh = AtomicBool::new(false);
+        let taken = self
             .writer
             .take_lease_judged(&self.config, SystemTime::now(), |seen| {
-                self.watch.fresh(&seen.version, seen.duration)
+                let fresh = self.watch.fresh(&seen.version, seen.duration);
+                judged_fresh.store(fresh, Ordering::SeqCst);
+                fresh
             })
-            .await?)
+            .await?;
+        match taken {
+            // Not judged fresh, yet another's: its write met a conflict.
+            Taken::ByOther { .. } if !judged_fresh.load(Ordering::SeqCst) => Err(conflict()),
+            taken => Ok(taken),
+        }
     }
 
     /// A hand-back that meets a renewal of this replica's still on its way
@@ -245,7 +301,14 @@ struct State {
     stopped: bool,
     /// When the loop that keeps the lease last went round.
     turned: Option<Instant>,
+    /// When the renewal sent last, of those that answered, was sent: an
+    /// answer from one sent before it says nothing newer.
+    answered: Option<Instant>,
 }
+
+/// One renewal in flight in [`Leadership::run`]: when it was sent, by both
+/// clocks, and its answer, or `None` when it had none in its time.
+type Attempt = (Instant, SystemTime, Option<Result<Taken, Error>>);
 
 impl<L: Lease> Leadership<L> {
     pub fn new(lease: L, timing: Timing) -> Self {
@@ -285,9 +348,9 @@ impl<L: Lease> Leadership<L> {
         self.timing
     }
 
-    /// Takes or renews the lease. An error (the API does not answer) leaves
-    /// what this driver knew as it was: it goes on acting until the margin
-    /// before the lease's end, and no longer.
+    /// Takes or renews the lease. An error (the API does not answer, or the
+    /// write met a conflict) leaves what this driver knew as it was: it goes
+    /// on acting until the margin before the lease's end, and no longer.
     pub async fn renew(&self) -> Result<Role, Error> {
         if self.state().stopped {
             return Ok(Role::Stopped);
@@ -295,10 +358,27 @@ impl<L: Lease> Leadership<L> {
         let sent = Instant::now();
         let sent_wall = (self.wall)();
         let taken = self.lease.take().await?;
+        Ok(self.answer(sent, sent_wall, taken))
+    }
+
+    /// What a renewal sent at `sent` found. Only an answer from the renewal
+    /// sent last, of those that answered so far, counts: an older one's is
+    /// older news, and what acting it gives ends sooner.
+    fn answer(&self, sent: Instant, sent_wall: SystemTime, taken: Taken) -> Role {
         let mut state = self.state();
         if state.stopped {
-            return Ok(Role::Stopped);
+            return Role::Stopped;
         }
+        if state.answered.is_some_and(|newer| sent < newer) {
+            return if self.acting() {
+                Role::Leading
+            } else {
+                Role::Standby {
+                    holder: state.holder.clone().unwrap_or_default(),
+                }
+            };
+        }
+        state.answered = Some(sent);
         match taken {
             Taken::Held => {
                 if !self.acting() {
@@ -310,12 +390,12 @@ impl<L: Lease> Leadership<L> {
                     sent,
                     sent_wall,
                 }));
-                Ok(Role::Leading)
+                Role::Leading
             }
             Taken::ByOther { holder } => {
                 state.holder = Some(holder.clone());
                 self.until.send_replace(None);
-                Ok(Role::Standby { holder })
+                Role::Standby { holder }
             }
         }
     }
@@ -334,10 +414,21 @@ impl<L: Lease> Leadership<L> {
     }
 
     /// Whether the door may send this replica its questions: while it acts,
-    /// except the last `ready_lead` of it, so that readiness falls before
-    /// acting does when a lease lapses. A stopped replica is never ready.
+    /// except the last `serve_lead` of it, so that serving ends before
+    /// acting does when a lease lapses. A stopped replica never serves. The
+    /// door will ask it by gRPC's health check on the driver's port (design
+    /// 19.9).
+    pub fn serving(&self) -> bool {
+        !self.state().stopped && self.holds_for(self.timing.serve_lead)
+    }
+
+    /// Whether the pod is ready, which says nothing of who leads: its loop
+    /// has looked at the lease once, whatever it found, and still goes round
+    /// ([`Leadership::alive`]), and it has not been stopped. The leader and
+    /// the standby are ready alike, so that a Deployment can roll them
+    /// (design 19.9).
     pub fn ready(&self) -> bool {
-        !self.state().stopped && self.holds_for(self.timing.ready_lead)
+        *self.looks.borrow() > 0 && !self.state().stopped && self.alive()
     }
 
     /// Whether this driver will still act `ahead` from now, by its last good
@@ -357,8 +448,9 @@ impl<L: Lease> Leadership<L> {
     /// Whether the time since `until.sent` holds a stretch the monotonic
     /// clock did not count, longer than the margin: the node was suspended,
     /// or its wall clock was stepped ahead. Either way the lease is treated
-    /// as lapsed until the next renewal answers. A wall clock stepped back
-    /// counts as nothing.
+    /// as lapsed until the next renewal answers. A wall clock set back counts
+    /// as nothing, and hides as much of a suspend. See the module for what
+    /// this cannot see.
     fn suspended(&self, until: &Until, now: Instant) -> bool {
         let wall_gone = (self.wall)()
             .duration_since(until.sent_wall)
@@ -368,9 +460,10 @@ impl<L: Lease> Leadership<L> {
     }
 
     /// Whether the loop that keeps the lease still goes round, held or not:
-    /// what the pod's liveness answers. Each round is bounded (a renewal and
-    /// a wait), so a loop that has not gone round in six renewal periods is
-    /// stuck. Before the loop's first round it is alive.
+    /// what the pod's liveness answers. Each round is bounded (a renewal is
+    /// sent at least every `renew_every`, or every `attempt` while none
+    /// answers), so a loop that has not gone round in six renewal periods
+    /// is stuck. Before the loop's first round it is alive.
     pub fn alive(&self) -> bool {
         self.state()
             .turned
@@ -413,7 +506,7 @@ impl<L: Lease> Leadership<L> {
         }
     }
 
-    /// Stops acting at once, for good: readiness falls, every write in flight
+    /// Stops acting at once, for good: serving falls, every write in flight
     /// is given up, and no renewal makes it act again.
     pub fn stop(&self) {
         self.state().stopped = true;
@@ -431,17 +524,48 @@ impl<L: Lease> Leadership<L> {
         self.lease.release().await
     }
 
+    /// One renewal, as [`Leadership::run`] keeps it: it lives until its
+    /// answer could no longer give any acting, `duration - margin` after it
+    /// was sent.
+    async fn attempt(&self, sent: Instant) -> Attempt {
+        let sent_wall = (self.wall)();
+        let life = self.timing.duration.saturating_sub(self.timing.margin);
+        let answer = tokio::time::timeout_at(sent + life, self.lease.take())
+            .await
+            .ok();
+        (sent, sent_wall, answer)
+    }
+
+    /// When the next renewal of a lease this driver holds is due:
+    /// `renew_every` after the renewal that gave what it holds was sent.
+    fn renewal_due(&self) -> Option<Instant> {
+        self.acting()
+            .then(|| (*self.until.borrow()).map(|u| u.sent + self.timing.renew_every))
+            .flatten()
+    }
+
     /// Renews every `renew_every` while this driver holds the lease,
     /// counted from when each renewal was sent, and looks every `look_every`
-    /// while it does not, until `stop` is done. A renewal that fails, or that
-    /// takes longer than `attempt` and is given up, is tried again
-    /// `look_every` after it was sent, or at once if that has passed. Between
-    /// renewals it looks at the clocks every `look_every`, and renews at once
-    /// when it finds it no longer acts (a suspend of the node). A stop is
-    /// seen at once, in the middle of a renewal too. Then it stops acting
-    /// ([`Leadership::stop`]) and gives the lease back, within
-    /// `renew_every`. `on_error` hears every renewal that failed or was given
-    /// up, and a release that failed.
+    /// while it does not, until `stop` is done.
+    ///
+    /// - A renewal that fails, a conflict included, is tried again
+    ///   `look_every` after it was sent.
+    /// - A renewal with no answer after `attempt` is kept, and another is
+    ///   sent beside it, so that a slow API server still renews: whichever
+    ///   answers counts, from when it was sent ([`Timing`]). Each lives until
+    ///   its answer could give no acting.
+    /// - Between renewals it looks at the clocks every `look_every`, and
+    ///   renews at once when it finds it no longer acts (a suspend of the
+    ///   node).
+    /// - A stop is seen at once, in the middle of a renewal too. Then it
+    ///   stops acting ([`Leadership::stop`]), waits for the renewals still in
+    ///   flight to answer, so that none lands after it, and gives the lease
+    ///   back, all within `renew_every`. When a renewal has still not
+    ///   answered by then, it does not give the lease back, which then runs
+    ///   out by itself.
+    ///
+    /// `on_error` hears every renewal that failed or had no answer within
+    /// `attempt`, and a hand-back that failed or did not happen.
     pub async fn run(&self, stop: impl Future<Output = ()>, mut on_error: impl FnMut(&Error)) {
         tokio::pin!(stop);
         let late = |what: &str, limit: Duration| {
@@ -450,54 +574,87 @@ impl<L: Lease> Leadership<L> {
                 limit.as_secs_f64()
             ))
         };
+        let mut attempts = FuturesUnordered::new();
+        // When the next renewal may be sent.
         let mut due = Instant::now();
+        // The renewal sent last, while it has neither answered nor run out
+        // of `attempt`: no other is sent meanwhile.
+        let mut waiting: Option<Instant> = None;
+        let mut newest = due;
         'turns: loop {
-            while Instant::now() < due {
-                let acting = self.acting();
-                let wake = if acting {
-                    due.min(Instant::now() + self.timing.look_every)
-                } else {
-                    due
-                };
-                tokio::select! {
-                    biased;
-                    () = &mut stop => break 'turns,
-                    () = tokio::time::sleep_until(wake) => {}
-                }
-                if acting && !self.acting() {
-                    break;
-                }
+            let now = Instant::now();
+            if waiting.is_some_and(|sent| now >= sent + self.timing.attempt) {
+                on_error(&late("renewal", self.timing.attempt));
+                self.looks.send_modify(|n| *n += 1);
+                waiting = None;
             }
-            let sent = Instant::now();
-            self.state().turned = Some(sent);
-            let renewed = tokio::select! {
+            if waiting.is_none() && now >= due {
+                self.state().turned = Some(now);
+                newest = now;
+                waiting = Some(now);
+                attempts.push(self.attempt(now));
+                continue;
+            }
+            let acting = self.acting();
+            let mut wake = waiting.map_or(due, |sent| sent + self.timing.attempt);
+            if acting {
+                wake = wake.min(now + self.timing.look_every);
+            }
+            tokio::select! {
                 biased;
                 () = &mut stop => break 'turns,
-                renewed = tokio::time::timeout(self.timing.attempt, self.renew()) => renewed,
-            };
-            let failed = match renewed {
-                Ok(Ok(_)) => false,
-                Ok(Err(e)) => {
-                    on_error(&e);
-                    true
+                Some((sent, sent_wall, answer)) = attempts.next(), if !attempts.is_empty() => {
+                    if waiting == Some(sent) {
+                        waiting = None;
+                    }
+                    match answer {
+                        // Run out with no answer: said when it was late.
+                        None => {}
+                        Some(Err(e)) => {
+                            on_error(&e);
+                            // Tried again a look after it was sent, and not
+                            // before a renewal of a lease held is due anyway.
+                            if sent == newest {
+                                due = (sent + self.timing.look_every)
+                                    .max(self.renewal_due().unwrap_or(sent));
+                            }
+                        }
+                        Some(Ok(taken)) => {
+                            self.answer(sent, sent_wall, taken);
+                            due = self
+                                .renewal_due()
+                                .unwrap_or(newest + self.timing.look_every);
+                        }
+                    }
+                    self.looks.send_modify(|n| *n += 1);
                 }
-                Err(_) => {
-                    on_error(&late("renewal", self.timing.attempt));
-                    true
+                () = tokio::time::sleep_until(wake) => {
+                    if acting && !self.acting() {
+                        due = Instant::now();
+                    }
                 }
-            };
-            self.looks.send_modify(|n| *n += 1);
-            due = if !failed && self.acting() {
-                sent + self.timing.renew_every
-            } else {
-                sent + self.timing.look_every
-            };
+            }
         }
         self.stop();
-        match tokio::time::timeout(self.timing.renew_every, self.lease.release()).await {
+        let handed = tokio::time::timeout(self.timing.renew_every, async {
+            // Every renewal still in flight answers before the hand-back,
+            // so that none lands after it and takes the lease again.
+            while let Some((_, _, answer)) = attempts.next().await {
+                if let Some(Err(e)) = answer {
+                    on_error(&e);
+                }
+            }
+            self.lease.release().await
+        })
+        .await;
+        match handed {
             Ok(Ok(())) => {}
             Ok(Err(e)) => on_error(&e),
-            Err(_) => on_error(&late("release", self.timing.renew_every)),
+            Err(_) if attempts.is_empty() => on_error(&late("release", self.timing.renew_every)),
+            Err(_) => on_error(&Error::Invalid(format!(
+                "the lease was not released: a renewal still had no answer {} s after the stop; the lease runs out by itself",
+                self.timing.renew_every.as_secs_f64()
+            ))),
         }
     }
 }
@@ -515,10 +672,13 @@ impl<L: Lease> tenir_substrate::control::Guard for Leadership<L> {
 
 /// A lease kept in memory, for the tests of this crate and of those that
 /// use the driver. The holders that share one store compete for it as two
-/// replicas compete for a Lease, on tokio's clock, and judge its freshness
-/// as [`KubeLease`] does: by how long each has seen it unchanged
+/// replicas compete for a Lease, on tokio's clock: each take reads the
+/// lease, then writes it with a compare-and-swap on the version it read,
+/// and a write that meets another is a [`conflict`]. They judge its
+/// freshness as [`KubeLease`] does: by how long each has seen it unchanged
 /// ([`Watch`]). Each holder writes its renewal time by a clock of its own,
-/// which may be off ([`memory::Memory::holder_off_by`]); nobody reads it to judge.
+/// which may be off ([`memory::Memory::holder_off_by`]); nobody reads it to
+/// judge.
 pub mod memory {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -597,6 +757,13 @@ pub mod memory {
             let held = self.0.held.lock().expect("the lease");
             held.as_ref().map(|h| h.renewed_by_its_clock)
         }
+
+        /// The lease's version, which every write changes: `None` before
+        /// the first.
+        pub fn version(&self) -> Option<u64> {
+            let held = self.0.held.lock().expect("the lease");
+            held.as_ref().map(|h| h.version)
+        }
     }
 
     pub struct MemoryLease {
@@ -605,6 +772,13 @@ pub mod memory {
         duration: Duration,
         off: Off,
         watch: Watch,
+    }
+
+    /// What a take read: the version to write over, or another's fresh
+    /// lease.
+    enum Read {
+        Write(Option<u64>),
+        Other(String),
     }
 
     impl MemoryLease {
@@ -628,20 +802,31 @@ pub mod memory {
                 Off::Ahead(by) => true_time + by,
             }
         }
-    }
 
-    impl Lease for MemoryLease {
-        async fn take(&self) -> Result<Taken, Error> {
+        /// A take's read: another's lease, judged fresh, or the version to
+        /// write over.
+        fn read(&self) -> Result<Read, Error> {
+            self.check()?;
+            let held = self.store.0.held.lock().expect("the lease");
+            match held.as_ref() {
+                Some(h)
+                    if h.holder != self.holder
+                        && !h.holder.is_empty()
+                        && self.watch.fresh(&h.version.to_string(), h.duration) =>
+                {
+                    Ok(Read::Other(h.holder.clone()))
+                }
+                h => Ok(Read::Write(h.map(|h| h.version))),
+            }
+        }
+
+        /// A take's write, if the lease is still at the version read: else
+        /// a [`conflict`].
+        fn write(&self, read: Option<u64>) -> Result<Taken, Error> {
             self.check()?;
             let mut held = self.store.0.held.lock().expect("the lease");
-            if let Some(h) = held.as_ref()
-                && h.holder != self.holder
-                && !h.holder.is_empty()
-                && self.watch.fresh(&h.version.to_string(), h.duration)
-            {
-                return Ok(Taken::ByOther {
-                    holder: h.holder.clone(),
-                });
+            if held.as_ref().map(|h| h.version) != read {
+                return Err(conflict());
             }
             *held = Some(Held {
                 holder: self.holder.clone(),
@@ -651,6 +836,43 @@ pub mod memory {
                 written: Instant::now(),
             });
             Ok(Taken::Held)
+        }
+
+        /// A take whose write lands `after` its read, as a renewal whose
+        /// write is slow at the API server: a write of the lease between the
+        /// two, by either replica, makes it meet a [`conflict`].
+        pub async fn take_with_write_after(&self, after: Duration) -> Result<Taken, Error> {
+            match self.read()? {
+                Read::Other(holder) => Ok(Taken::ByOther { holder }),
+                Read::Write(version) => {
+                    tokio::time::sleep(after).await;
+                    self.write(version)
+                }
+            }
+        }
+
+        /// A take that meets a conflict on this holder's own lease: between
+        /// its read and its write, an earlier write of this holder's lands,
+        /// as a renewal it stopped waiting for but which the API server
+        /// still committed.
+        pub async fn take_meeting_own_write(&self) -> Result<Taken, Error> {
+            match self.read()? {
+                Read::Other(holder) => Ok(Taken::ByOther { holder }),
+                Read::Write(version) => {
+                    let landed = self.write(version)?;
+                    debug_assert_eq!(landed, Taken::Held);
+                    self.write(version)
+                }
+            }
+        }
+    }
+
+    impl Lease for MemoryLease {
+        async fn take(&self) -> Result<Taken, Error> {
+            match self.read()? {
+                Read::Other(holder) => Ok(Taken::ByOther { holder }),
+                Read::Write(version) => self.write(version),
+            }
         }
 
         async fn release(&self) -> Result<(), Error> {
@@ -701,11 +923,11 @@ mod tests {
             t.look_every <= secs(1),
             "a release is taken within a second or two"
         );
-        assert!(t.ready_lead > Duration::ZERO && t.ready_lead < t.margin);
-        // S34: a renewal given up is tried again before readiness falls,
-        // and a 2 s renewal is not given up.
+        assert!(t.serve_lead > Duration::ZERO && t.serve_lead < t.margin);
+        // S34: a renewal with no answer has another sent beside it before serving falls,
+        // and a 2 s renewal needs none.
         assert_eq!(t.attempt, Duration::from_millis(2500));
-        assert!(t.renew_every + t.attempt < t.duration - t.margin - t.ready_lead);
+        assert!(t.renew_every + t.attempt < t.duration - t.margin - t.serve_lead);
         assert!(t.attempt > secs(2));
     }
 
@@ -744,10 +966,10 @@ mod tests {
         a.renew().await.unwrap();
         for _ in 0..60 {
             advance(secs(5)).await;
-            assert!(a.acting() && a.ready());
+            assert!(a.acting() && a.serving());
             assert_eq!(a.renew().await.unwrap(), Role::Leading);
             assert!(matches!(b.renew().await.unwrap(), Role::Standby { .. }));
-            assert!(!b.acting() && !b.ready());
+            assert!(!b.acting() && !b.serving());
         }
     }
 
@@ -759,7 +981,7 @@ mod tests {
         let (_, a, b) = pair();
         let mut b_first = None;
         let mut a_last = None;
-        let mut a_ready_last = None;
+        let mut a_serving_last = None;
         for t in 0..=60u64 {
             // A renews at 0 and 5 and then goes quiet, but a zombie still
             // asks itself whether it may act. B looks every second.
@@ -771,19 +993,19 @@ mod tests {
             if a.acting() {
                 a_last = Some(t);
             }
-            if a.ready() {
-                a_ready_last = Some(t);
+            if a.serving() {
+                a_serving_last = Some(t);
             }
             if b.acting() && b_first.is_none() {
                 b_first = Some(t);
             }
             advance(secs(1)).await;
         }
-        // A's last renewal was at 5 s: it acts until 5 + 15 - 5, is ready
+        // A's last renewal was at 5 s: it acts until 5 + 15 - 5, serves
         // until 2 s before that, and B, which first saw that renewal at 5 s,
         // takes the lease at its first look 15 s later.
         assert_eq!(a_last, Some(14));
-        assert_eq!(a_ready_last, Some(12));
+        assert_eq!(a_serving_last, Some(12));
         assert_eq!(b_first, Some(20));
         assert!(b.acting(), "and B goes on acting once it holds the lease");
     }
@@ -887,25 +1109,7 @@ mod tests {
                     .await;
             }
         };
-        let kubeconfig: kube::config::Kubeconfig = serde_json::from_value(json!({
-            "apiVersion": "v1", "kind": "Config",
-            "clusters": [{ "name": "fake", "cluster": { "server": server.uri() } }],
-            "contexts": [{ "name": "fake", "context": { "cluster": "fake", "user": "driver" } }],
-            "users": [{ "name": "driver", "user": { "token": "fake-token" } }],
-            "current-context": "fake",
-        }))
-        .unwrap();
-        let config = kube::Config::from_custom_kubeconfig(
-            kubeconfig,
-            &kube::config::KubeConfigOptions::default(),
-        )
-        .await
-        .unwrap();
-        tenir_cluster::tls();
-        let writer = Writer::from_client(
-            kube::Client::try_from(config).unwrap(),
-            tenir_cluster::Scope::tenir(),
-        );
+        let writer = mock_writer(&server).await;
         let timing = Timing {
             duration: secs(4),
             ..Timing::default()
@@ -965,11 +1169,11 @@ mod tests {
         assert!(a.renew().await.is_err());
         advance(secs(7)).await;
         assert!(
-            a.ready(),
-            "15 s lease, 5 s margin, 2 s lead: ready within 8 s"
+            a.serving(),
+            "15 s lease, 5 s margin, 2 s lead: serving within 8 s"
         );
         advance(secs(2)).await;
-        assert!(!a.ready(), "readiness falls first");
+        assert!(!a.serving(), "serving falls first");
         assert!(a.acting(), "acting goes on within 10 s");
         advance(secs(2)).await;
         assert!(!a.acting());
@@ -1058,7 +1262,7 @@ mod tests {
             })
         };
         a.first_look().await;
-        assert!(a.acting() && a.ready());
+        assert!(a.acting() && a.serving());
         for _ in 0..24 {
             advance(secs(5)).await;
             assert!(a.acting(), "the loop renews every 5 s");
@@ -1066,7 +1270,7 @@ mod tests {
         assert!(matches!(b.renew().await.unwrap(), Role::Standby { .. }));
         stop.send(()).unwrap();
         running.await.unwrap();
-        assert!(!a.acting() && !a.ready());
+        assert!(!a.acting() && !a.serving());
         assert_eq!(lease.holder_now(), None, "the lease went back");
         assert_eq!(b.renew().await.unwrap(), Role::Leading);
         // A stopped replica does not act again, whatever it finds.
@@ -1120,9 +1324,13 @@ mod tests {
         running_b.await.unwrap();
     }
 
-    /// S12: a stop in the middle of a renewal that hangs is seen at once: the
-    /// replica stops acting, and the release is given up after `renew_every`
-    /// rather than waited for.
+    /// S12: a stop is seen at once, between renewals and in the middle of
+    /// one that hangs: the replica stops acting in the same instant. Then
+    /// the hand-back is bounded by `renew_every`, and what it could not do is
+    /// reported. Between renewals, the release is sent and hangs. In the
+    /// middle of a renewal, the replica waits for that renewal, so as not to
+    /// hand the lease back while it may still land, and when it has no
+    /// answer by then, sends no release.
     #[tokio::test(start_paused = true)]
     async fn a_stop_is_seen_in_the_middle_of_a_renewal_that_hangs() {
         struct Hangs(memory::MemoryLease, AtomicHang);
@@ -1140,51 +1348,65 @@ mod tests {
                 Ok(())
             }
         }
-        let store = Memory::new();
-        let timing = Timing::default();
-        let a = Arc::new(Leadership::new(
-            Hangs(store.holder("a", timing.duration), AtomicHang::default()),
-            timing,
-        ));
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let errors = Arc::new(Mutex::new(Vec::new()));
-        let running = {
-            let (a, errors) = (a.clone(), errors.clone());
-            tokio::spawn(async move {
-                a.run(
-                    async {
-                        let _ = stopped.await;
-                    },
-                    move |e| errors.lock().unwrap().push(e.to_string()),
-                )
-                .await;
-            })
-        };
-        a.first_look().await;
-        assert!(a.acting());
-        a.lease.1.0.store(true, std::sync::atomic::Ordering::SeqCst);
-        advance(secs(6)).await;
-        // The renewal now hangs; the stop comes in the middle of it.
-        let asked = Instant::now();
-        stop.send(()).unwrap();
-        for _ in 0..100 {
-            if !a.acting() {
-                break;
+        for in_a_renewal in [false, true] {
+            let store = Memory::new();
+            let timing = Timing::default();
+            let a = Arc::new(Leadership::new(
+                Hangs(store.holder("a", timing.duration), AtomicHang::default()),
+                timing,
+            ));
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let errors = Arc::new(Mutex::new(Vec::new()));
+            let running = {
+                let (a, errors) = (a.clone(), errors.clone());
+                tokio::spawn(async move {
+                    a.run(
+                        async {
+                            let _ = stopped.await;
+                        },
+                        move |e| errors.lock().unwrap().push(e.to_string()),
+                    )
+                    .await;
+                })
+            };
+            a.first_look().await;
+            assert!(a.acting());
+            a.lease.1.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            if in_a_renewal {
+                // The renewal due at 5 s is sent, and hangs.
+                sleep(Duration::from_millis(5500)).await;
+            } else {
+                advance(Duration::from_millis(4500)).await;
             }
-            tokio::task::yield_now().await;
+            let asked = Instant::now();
+            stop.send(()).unwrap();
+            for _ in 0..100 {
+                if !a.acting() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(asked.elapsed(), Duration::ZERO, "{in_a_renewal}");
+            assert!(
+                !a.acting() && !a.serving(),
+                "{in_a_renewal}: it stops acting at once"
+            );
+            running.await.unwrap();
+            assert_eq!(
+                asked.elapsed(),
+                timing.renew_every,
+                "{in_a_renewal}: the hand-back is given up"
+            );
+            let said = if in_a_renewal {
+                "not released: a renewal still had no answer"
+            } else {
+                "release had no answer"
+            };
+            assert!(
+                errors.lock().unwrap().iter().any(|e| e.contains(said)),
+                "{in_a_renewal}: {errors:?}"
+            );
         }
-        assert_eq!(asked.elapsed(), Duration::ZERO);
-        assert!(!a.acting() && !a.ready(), "it stops acting at once");
-        running.await.unwrap();
-        assert_eq!(
-            asked.elapsed(),
-            timing.renew_every,
-            "the release is given up"
-        );
-        assert!(
-            errors.lock().unwrap().iter().any(|e| e.contains("release")),
-            "{errors:?}"
-        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1212,7 +1434,8 @@ mod tests {
         sleep(Duration::from_millis(1100)).await;
         assert_eq!(*seen.lock().unwrap(), 2, "the next, a look a second later");
         assert!(a.alive(), "liveness does not follow the lease");
-        assert!(!a.ready());
+        assert!(!a.serving());
+        assert!(a.ready(), "nor does the pod's readiness");
         stop.send(()).unwrap();
         running.await.unwrap();
         assert_eq!(
@@ -1230,7 +1453,15 @@ mod tests {
         Answer,
         Fail,
         Hang,
+        /// Waits, then reads and writes at once.
         Slow(Duration),
+        /// Reads at once, and its write lands this long after: a renewal
+        /// whose write is slow at the API server, and meets a conflict when
+        /// another write lands between (S36, S37).
+        SlowWrite(Duration),
+        /// Meets a conflict on this replica's own lease: an earlier write of
+        /// its own lands between its read and its write (S36).
+        Conflict,
     }
 
     /// A lease kept in memory whose renewals do what a script says, by
@@ -1252,6 +1483,8 @@ mod tests {
                     sleep(by).await;
                     self.inner.take().await
                 }
+                Step::SlowWrite(after) => self.inner.take_with_write_after(after).await,
+                Step::Conflict => self.inner.take_meeting_own_write().await,
             }
         }
 
@@ -1263,7 +1496,8 @@ mod tests {
     /// A replica whose loop runs on paused time, from `t0`.
     struct Running {
         leadership: Arc<Leadership<Scripted>>,
-        errors: Arc<std::sync::atomic::AtomicUsize>,
+        store: Memory,
+        errors: Arc<Mutex<Vec<String>>>,
         t0: Instant,
         stop: tokio::sync::oneshot::Sender<()>,
         task: tokio::task::JoinHandle<()>,
@@ -1272,23 +1506,30 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     struct Seen {
         acting: bool,
-        ready: bool,
+        serving: bool,
         term: u64,
         errors: usize,
+    }
+
+    /// What the [`Running`] replica's error reports say: that a renewal had
+    /// no answer in time, or met a conflict.
+    fn late_or_conflict(e: &str) -> bool {
+        e.contains("no answer within 2.5 s") || e.contains("conflict")
     }
 
     impl Running {
         fn start(script: impl Fn(u32) -> Step + Send + Sync + 'static) -> Self {
             let timing = Timing::default();
+            let store = Memory::new();
             let leadership = Arc::new(Leadership::new(
                 Scripted {
-                    inner: Memory::new().holder("driver-a", timing.duration),
+                    inner: store.holder("driver-a", timing.duration),
                     takes: Default::default(),
                     script: Box::new(script),
                 },
                 timing,
             ));
-            let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let errors = Arc::new(Mutex::new(Vec::new()));
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let t0 = Instant::now();
             let task = {
@@ -1299,15 +1540,14 @@ mod tests {
                             async {
                                 let _ = stopped.await;
                             },
-                            move |_| {
-                                errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            },
+                            move |e| errors.lock().unwrap().push(e.to_string()),
                         )
                         .await;
                 })
             };
             Self {
                 leadership,
+                store,
                 errors,
                 t0,
                 stop,
@@ -1320,23 +1560,24 @@ mod tests {
             tokio::time::sleep_until(self.t0 + Duration::from_secs_f64(at)).await;
             Seen {
                 acting: self.leadership.acting(),
-                ready: self.leadership.ready(),
+                serving: self.leadership.serving(),
                 term: self.leadership.term(),
-                errors: self.errors.load(std::sync::atomic::Ordering::SeqCst),
+                errors: self.errors.lock().unwrap().len(),
             }
         }
 
         /// Samples every 100 ms, 50 ms off the whole seconds, from `from`
-        /// to `to` seconds, and asserts the replica acted and was ready at
+        /// to `to` seconds, and asserts the replica acted and served at
         /// each, in its first term.
         async fn never_drops(&self, from: f64, to: f64) {
             let mut at = from + 0.05;
             while at < to {
                 let seen = self.at(at).await;
                 assert!(
-                    seen.acting && seen.ready && seen.term == 1,
+                    seen.acting && seen.serving && seen.term == 1,
                     "at {at:.2} s: {seen:?}"
                 );
+                assert!(self.leadership.ready(), "at {at:.2} s");
                 at += 0.1;
             }
         }
@@ -1345,10 +1586,14 @@ mod tests {
             self.stop.send(()).unwrap();
             self.task.await.unwrap();
         }
+
+        fn errors(&self) -> Vec<String> {
+            self.errors.lock().unwrap().clone()
+        }
     }
 
     /// S34: exactly one renewal fails, the one at 5 s. It is tried again
-    /// at 6 s, and the replica neither stops acting nor stops being ready,
+    /// at 6 s, and the replica neither stops acting nor stops being serving,
     /// and its term does not move.
     #[tokio::test(start_paused = true)]
     async fn one_failed_renewal_does_not_stop_the_leader() {
@@ -1371,7 +1616,7 @@ mod tests {
     }
 
     /// S34: every renewal takes 2 s and answers. They are timed from when
-    /// each was sent, so the replica stays ready and acting, for a minute.
+    /// each was sent, so the replica keeps serving and acting, for a minute.
     #[tokio::test(start_paused = true)]
     async fn renewals_that_take_2_seconds_every_time_drop_nothing() {
         let r = Running::start(|_| Step::Slow(secs(2)));
@@ -1383,11 +1628,11 @@ mod tests {
 
     /// S34, at the times [`Timing`] states: renewals at 0, 5 and 10 s
     /// answer, so `S` is 10; from 15 s each fails at once, tried again
-    /// every second. Readiness falls at `S + 8` = 18 s, after the tries
+    /// every second. Serving falls at `S + 8` = 18 s, after the tries
     /// at 15, 16 and 17 failed; acting at `S + 10` = 20 s, after the tries
     /// at 15 to 19. The API comes back at 22 s, and the term moves.
     #[tokio::test(start_paused = true)]
-    async fn renewals_that_fail_at_once_drop_readiness_at_8_and_acting_at_10() {
+    async fn renewals_that_fail_at_once_stop_serving_at_8_and_acting_at_10() {
         let r = Running::start(|n| {
             if (3..10).contains(&n) {
                 Step::Fail
@@ -1397,9 +1642,9 @@ mod tests {
         });
         r.leadership.first_look().await;
         r.never_drops(0.0, 17.9).await;
-        let at = |acting, ready, term, errors| Seen {
+        let at = |acting, serving, term, errors| Seen {
             acting,
-            ready,
+            serving,
             term,
             errors,
         };
@@ -1413,16 +1658,16 @@ mod tests {
     }
 
     /// S34, at the times [`Timing`] states: from 15 s every renewal hangs,
-    /// and is given up after 2.5 s: at 17.5 and at 20 s. Readiness falls at
+    /// and is given up after 2.5 s: at 17.5 and at 20 s. Serving falls at
     /// 18 s, after one given up; acting at 20 s, as the second is.
     #[tokio::test(start_paused = true)]
-    async fn renewals_that_hang_drop_readiness_at_8_and_acting_at_10() {
+    async fn renewals_that_hang_stop_serving_at_8_and_acting_at_10() {
         let r = Running::start(|n| if n >= 3 { Step::Hang } else { Step::Answer });
         r.leadership.first_look().await;
         r.never_drops(0.0, 17.4).await;
-        let at = |acting, ready, errors| Seen {
+        let at = |acting, serving, errors| Seen {
             acting,
-            ready,
+            serving,
             term: 1,
             errors,
         };
@@ -1483,19 +1728,19 @@ mod tests {
             })
         };
         advance(secs(2)).await;
-        assert!(a.acting() && a.ready());
+        assert!(a.acting() && a.serving());
         // A wall clock set back an hour: nothing.
         *jump.lock().unwrap() = -3_600_000;
-        assert!(a.acting() && a.ready());
+        assert!(a.acting() && a.serving());
         // 5 s that the monotonic clock did not count: the margin, still
         // safe.
         *jump.lock().unwrap() = 5_000;
-        assert!(a.acting() && a.ready());
+        assert!(a.acting() && a.serving());
         // More than the margin: lapsed, at once.
         assert!(!watching.is_finished());
         let woke = Instant::now();
         *jump.lock().unwrap() = 5_001;
-        assert!(!a.acting() && !a.ready());
+        assert!(!a.acting() && !a.serving());
         assert!(matches!(a.require(), Err(Error::NotLeader { .. })));
         a.lapsed().await;
         // The write in flight is given up within a look.
@@ -1504,7 +1749,7 @@ mod tests {
         // Until the next renewal answers, which starts a new term (the
         // other replica may have acted meanwhile).
         assert_eq!(a.renew().await.unwrap(), Role::Leading);
-        assert!(a.acting() && a.ready());
+        assert!(a.acting() && a.serving());
         assert_eq!(a.term(), 2);
     }
 
@@ -1540,9 +1785,352 @@ mod tests {
         *jump.lock().unwrap() = 60_000;
         assert!(!a.acting());
         sleep(Duration::from_millis(600)).await;
-        assert!(a.acting() && a.ready(), "renewed at its look, at 2 s");
+        assert!(a.acting() && a.serving(), "renewed at its look, at 2 s");
         assert_eq!(a.term(), 2);
         stop.send(()).unwrap();
         running.await.unwrap();
+    }
+
+    // ---- S36: a conflict on the leader's own renewal ----
+
+    /// S36: the renewal at 5 s meets a conflict on this replica's own lease
+    /// (an earlier write of its own lands between its read and its write).
+    /// That is an error like a 500: it is reported, tried again at 6 s, and
+    /// the replica neither stops acting nor stops serving, and its term does
+    /// not move.
+    #[tokio::test(start_paused = true)]
+    async fn a_conflict_on_its_own_renewal_does_not_stop_the_leader() {
+        let r = Running::start(|n| if n == 1 { Step::Conflict } else { Step::Answer });
+        r.leadership.first_look().await;
+        r.never_drops(0.0, 60.0).await;
+        let errors = r.errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("conflict"), "{errors:?}");
+        r.stop().await;
+    }
+
+    /// S36 and S37, the second review's case: the renewal sent at 5 s has
+    /// its write still in the API server at 7.5 s, when another is sent
+    /// beside it. That one reads the lease before the first one's write
+    /// lands, at 7.6 s, so its own write, at 7.7 s, meets a conflict. The
+    /// first one's answer counts, from 5 s; the conflict is reported and
+    /// changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewal_kept_beside_its_retry_counts_and_the_retry_s_conflict_changes_nothing() {
+        let r = Running::start(|n| match n {
+            1 => Step::SlowWrite(Duration::from_millis(2600)),
+            2 => Step::SlowWrite(Duration::from_millis(200)),
+            _ => Step::Answer,
+        });
+        r.leadership.first_look().await;
+        r.never_drops(0.0, 60.0).await;
+        let errors = r.errors();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("no answer within 2.5 s"), "{errors:?}");
+        assert!(errors[1].contains("conflict"), "{errors:?}");
+        r.stop().await;
+    }
+
+    /// S36 on the Kubernetes Lease: a conflict (409) on the write of a lease
+    /// read as this replica's own, or of a lease it was creating, is an
+    /// error, not another holder. Only a lease read as another's and fresh
+    /// is [`Taken::ByOther`]. The keeper's own take, which reads a conflict
+    /// as another keeper, is not changed (its tests are in
+    /// `tenir-cluster`).
+    #[tokio::test]
+    async fn a_conflict_on_the_kubernetes_lease_is_an_error_and_not_another_holder() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const LEASES: &str = "/apis/coordination.k8s.io/v1/namespaces/tenir-runs-growth/leases";
+        let at = format!("{LEASES}/tenir-session-driver");
+        let lease = |holder: &str| {
+            json!({
+                "apiVersion": "coordination.k8s.io/v1", "kind": "Lease",
+                "metadata": { "name": "tenir-session-driver", "namespace": "tenir-runs-growth",
+                    "resourceVersion": "7" },
+                "spec": { "holderIdentity": holder, "leaseDurationSeconds": 15,
+                    "renewTime": "2026-12-10T10:00:00Z", "acquireTime": "2026-12-10T10:00:00Z",
+                    "leaseTransitions": 0 },
+            })
+        };
+        let conflict = ResponseTemplate::new(409).set_body_json(json!({
+            "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+            "message": "Operation cannot be fulfilled on leases.coordination.k8s.io \"tenir-session-driver\": the object has been modified",
+            "reason": "Conflict", "code": 409,
+        }));
+        let server = MockServer::start().await;
+        let b = KubeLease::new(
+            mock_writer(&server).await,
+            "tenir-runs-growth",
+            "tenir-session-driver",
+            "driver-b",
+            Timing::default(),
+        );
+
+        // Its own lease, and the renewal's write meets a conflict.
+        Mock::given(method("GET"))
+            .and(path(at.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(lease("driver-b")))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(at.as_str()))
+            .respond_with(conflict.clone())
+            .mount(&server)
+            .await;
+        let refused = b.take().await.unwrap_err().to_string();
+        assert!(refused.contains("conflict"), "{refused}");
+
+        // No lease yet, and the create meets a conflict.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path(at.as_str()))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+                "message": "not found", "reason": "NotFound", "code": 404,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(LEASES))
+            .respond_with(conflict)
+            .mount(&server)
+            .await;
+        let refused = b.take().await.unwrap_err().to_string();
+        assert!(refused.contains("conflict"), "{refused}");
+
+        // Another's lease, fresh: the one way to a standby.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path(at.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(lease("driver-a")))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            b.take().await.unwrap(),
+            Taken::ByOther {
+                holder: "driver-a".into()
+            }
+        );
+    }
+
+    /// A [`Writer`] that talks to `server`.
+    async fn mock_writer(server: &wiremock::MockServer) -> Writer {
+        let kubeconfig: kube::config::Kubeconfig = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Config",
+            "clusters": [{ "name": "fake", "cluster": { "server": server.uri() } }],
+            "contexts": [{ "name": "fake", "context": { "cluster": "fake", "user": "driver" } }],
+            "users": [{ "name": "driver", "user": { "token": "fake-token" } }],
+            "current-context": "fake",
+        }))
+        .unwrap();
+        let config = kube::Config::from_custom_kubeconfig(
+            kubeconfig,
+            &kube::config::KubeConfigOptions::default(),
+        )
+        .await
+        .unwrap();
+        tenir_cluster::tls();
+        Writer::from_client(
+            kube::Client::try_from(config).unwrap(),
+            tenir_cluster::Scope::tenir(),
+        )
+    }
+
+    // ---- S37 a: a slow API server ----
+
+    /// Every renewal reads at once and its write lands `l` seconds later,
+    /// for a minute. While `l` is under 5 s, the replica acts at every
+    /// sample from its first answer on, in one term, and its pod stays
+    /// ready; it serves except from `S + 8` until the renewal sent at
+    /// `S + 5` answers, `S + 5 + l`: never while `l` is 3 s or less, which
+    /// [`Timing`] states. Renewals that met a conflict with the replica's
+    /// own earlier ones, and renewals late at 2.5 s, are reported and
+    /// change nothing.
+    async fn renewals_that_each_take(l: f64) {
+        let r = Running::start(move |_| Step::SlowWrite(Duration::from_secs_f64(l)));
+        r.leadership.first_look().await;
+        let mut at = l + 0.05;
+        let mut dropped = 0;
+        while at < l + 60.0 {
+            let seen = r.at(at).await;
+            assert!(
+                seen.acting && seen.term == 1,
+                "{l} s, at {at:.2} s: {seen:?}"
+            );
+            assert!(r.leadership.ready(), "{l} s, at {at:.2} s");
+            // In each 5 s from 5 s on, serving falls at 3 s in, until the
+            // renewal sent at the start answers, at `l` in.
+            let phase = at % 5.0;
+            let falls = at > 5.0 && phase > 3.0 && phase < l;
+            assert_eq!(seen.serving, !falls, "{l} s, at {at:.2} s: {seen:?}");
+            dropped += usize::from(falls);
+            at += 0.1;
+        }
+        if l > 3.0 {
+            assert!(dropped > 0, "{l} s: serving never fell");
+        }
+        let errors = r.errors();
+        assert!(!errors.is_empty(), "{l} s");
+        assert!(
+            errors.iter().all(|e| late_or_conflict(e)),
+            "{l} s: {errors:?}"
+        );
+        r.stop().await;
+    }
+
+    /// S37 a: renewals of 2.6 s, which the first form of the loop gave up
+    /// every time, so that the replica never acted again: nothing falls.
+    #[tokio::test(start_paused = true)]
+    async fn renewals_that_take_2_6_seconds_every_time_drop_nothing() {
+        renewals_that_each_take(2.6).await;
+    }
+
+    /// S37 a: up to 3 s, nothing falls.
+    #[tokio::test(start_paused = true)]
+    async fn renewals_that_take_2_9_seconds_every_time_drop_nothing() {
+        renewals_that_each_take(2.9).await;
+    }
+
+    /// S37 a: above 3 s, serving falls for `l - 3` s of every 5, and acting
+    /// does not.
+    #[tokio::test(start_paused = true)]
+    async fn renewals_that_take_3_5_seconds_every_time_stop_serving_for_half_a_second() {
+        renewals_that_each_take(3.5).await;
+    }
+
+    /// S37 a: renewals of 4 s, every time, for a minute: acting never falls.
+    #[tokio::test(start_paused = true)]
+    async fn renewals_that_take_4_seconds_every_time_stop_serving_for_a_second_and_act_on() {
+        renewals_that_each_take(4.0).await;
+    }
+
+    /// S37 a: just under 5 s, acting still holds.
+    #[tokio::test(start_paused = true)]
+    async fn renewals_that_take_4_9_seconds_every_time_still_act() {
+        renewals_that_each_take(4.9).await;
+    }
+
+    /// S37 a: above 5 s, acting falls too, and each time it comes back the
+    /// term moves. Serving never outlasts acting.
+    #[tokio::test(start_paused = true)]
+    async fn renewals_that_take_5_5_seconds_stop_acting_and_move_the_term() {
+        let r = Running::start(|_| Step::SlowWrite(Duration::from_millis(5500)));
+        r.leadership.first_look().await;
+        let (mut acted, mut fell) = (false, false);
+        let mut at = 0.05;
+        while at < 60.0 {
+            let seen = r.at(at).await;
+            assert!(!seen.serving || seen.acting, "at {at:.2} s: {seen:?}");
+            acted |= seen.acting;
+            fell |= acted && !seen.acting;
+            at += 0.1;
+        }
+        assert!(acted && fell);
+        assert!(r.leadership.term() > 1);
+        r.stop().await;
+    }
+
+    /// S37 a: a renewal's answer gives acting until 10 s after it was sent,
+    /// so from 10 s on none gives any, and the replica never acts.
+    #[tokio::test(start_paused = true)]
+    async fn renewals_that_take_10_seconds_or_more_never_act() {
+        let r = Running::start(|_| Step::SlowWrite(Duration::from_millis(10_500)));
+        r.leadership.first_look().await;
+        let mut at = 0.05;
+        while at < 60.0 {
+            let seen = r.at(at).await;
+            assert!(
+                !seen.acting && !seen.serving && seen.term == 0,
+                "at {at:.2} s"
+            );
+            at += 0.1;
+        }
+        r.stop().await;
+    }
+
+    /// S37 a, finding 6: a stop while a renewal is in flight waits for it to
+    /// answer, and only then hands the lease back, so the renewal cannot
+    /// land after the hand-back. Writes: the first take (1), the renewal
+    /// sent at 5 s, which lands at 7 s (2), and the hand-back (3).
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_for_the_renewal_in_flight_and_then_hands_the_lease_back() {
+        let r = Running::start(|n| match n {
+            1 => Step::SlowWrite(secs(2)),
+            _ => Step::Answer,
+        });
+        r.leadership.first_look().await;
+        assert!(r.at(6.0).await.acting);
+        let (store, t0, leadership) = (r.store.clone(), r.t0, r.leadership.clone());
+        r.stop().await;
+        assert_eq!(t0.elapsed(), secs(7), "it waited for the renewal");
+        assert!(!leadership.acting() && !leadership.serving() && !leadership.ready());
+        assert_eq!(store.holder_now(), None, "the lease went back");
+        assert_eq!(store.version(), Some(3), "after the renewal landed");
+    }
+
+    // ---- S38: serving follows the lease; the pod's readiness does not ----
+
+    /// S38 (design 19.9, changed): both replicas' pods are ready once their
+    /// loops have looked at the lease, the standby too, and stay ready
+    /// while the loops go round, through a lapse of the lease as well. Only
+    /// the leader serves. A stopped replica is neither.
+    #[tokio::test(start_paused = true)]
+    async fn serving_follows_the_lease_and_the_pod_s_readiness_does_not() {
+        let (lease, a, b) = pair();
+        let (a, b) = (Arc::new(a), Arc::new(b));
+        assert!(!a.ready() && !b.ready(), "before the first look");
+        let (stop_a, stopped_a) = tokio::sync::oneshot::channel::<()>();
+        let (stop_b, stopped_b) = tokio::sync::oneshot::channel::<()>();
+        let run = |l: Arc<Leadership<memory::MemoryLease>>,
+                   stopped: tokio::sync::oneshot::Receiver<()>| {
+            tokio::spawn(async move {
+                l.run(
+                    async {
+                        let _ = stopped.await;
+                    },
+                    |_| {},
+                )
+                .await;
+            })
+        };
+        let running_a = run(a.clone(), stopped_a);
+        a.first_look().await;
+        let running_b = run(b.clone(), stopped_b);
+        b.first_look().await;
+        for _ in 0..30 {
+            advance(secs(1)).await;
+            assert!(a.ready() && b.ready(), "both are ready");
+            assert!(a.serving() && !b.serving(), "only the leader serves");
+        }
+        // The API stops answering: the leader stops serving, then acting,
+        // and both pods stay ready, since both loops still go round.
+        lease.break_api(true);
+        let broke = Instant::now();
+        let mut stopped_serving = None;
+        for _ in 0..200 {
+            advance(Duration::from_millis(100)).await;
+            assert!(a.ready() && b.ready());
+            assert!(!b.serving());
+            if !a.serving() && stopped_serving.is_none() {
+                stopped_serving = Some(broke.elapsed());
+            }
+        }
+        assert!(stopped_serving.is_some_and(|t| t <= secs(8)));
+        assert!(!a.acting());
+        // It comes back: one serves again, and both are still ready.
+        lease.break_api(false);
+        for _ in 0..30 {
+            advance(secs(1)).await;
+        }
+        assert!(a.serving() ^ b.serving());
+        assert!(a.ready() && b.ready());
+        stop_a.send(()).unwrap();
+        running_a.await.unwrap();
+        assert!(!a.ready() && !a.serving(), "stopped");
+        stop_b.send(()).unwrap();
+        running_b.await.unwrap();
     }
 }

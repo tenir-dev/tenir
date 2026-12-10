@@ -280,7 +280,7 @@ async fn a_pass_stops_when_the_lease_runs_out_in_the_middle() {
         attempt: Duration::from_millis(500),
         margin: Duration::from_secs(1),
         look_every: Duration::from_millis(100),
-        ready_lead: Duration::from_millis(100),
+        serve_lead: Duration::from_millis(100),
     };
     let lease = Memory::new();
     let leadership = Arc::new(Leadership::new(
@@ -345,7 +345,7 @@ async fn a_pass_that_panics_still_hands_the_lease_back() {
     let ended = running.await.unwrap_err();
     assert!(ended.is_panic(), "the panic goes on");
     assert_eq!(lease.holder_now(), None, "the lease went back");
-    assert!(!leadership.acting() && !leadership.ready());
+    assert!(!leadership.acting() && !leadership.serving());
 }
 
 #[tokio::test]
@@ -590,7 +590,7 @@ async fn a_stop_during_a_hung_read_gives_the_pass_up_and_hands_the_lease_back() 
         1,
         "the pass hangs on its read"
     );
-    assert!(service.leadership().ready());
+    assert!(service.leadership().serving());
     let asked = std::time::Instant::now();
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), running)
@@ -602,7 +602,7 @@ async fn a_stop_during_a_hung_read_gives_the_pass_up_and_hands_the_lease_back() 
         "{:?}",
         asked.elapsed()
     );
-    assert!(!service.leadership().ready() && !service.leadership().acting());
+    assert!(!service.leadership().serving() && !service.leadership().acting());
     assert_eq!(lease.holder_now(), None, "the lease went back");
     for _ in 0..500 {
         if fake.in_server("ListActors") == 0 {
