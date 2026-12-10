@@ -102,6 +102,9 @@ leaf() {
 }
 leaf serving DNS:agents.tenir-door.svc
 leaf client URI:spiffe://cluster.local/ns/tenir-door/sa/door
+# The same signer's certificate for another identity: what another
+# namespace's pod would hold (S41 f).
+leaf other-identity URI:spiffe://cluster.local/ns/other/sa/door
 leaf driver-claims DNS:session-driver.tenir-runs-claims.svc
 leaf driver-growth DNS:session-driver.tenir-runs-growth.svc
 # A replica that answers at claims' address with a certificate for another
@@ -1792,7 +1795,11 @@ else
   wait_state '.create_actor == 2' 2 || fail "real driver: $(real_state '.create_actor') actors created for two callers"
 
   echo "-- real driver: an unlisted caller gets 403, and no token gets the door's 401"
+  # The requests refused from here to the case of the requests in flight,
+  # each of which the access log reports and the driver never allowed.
+  refused_sent=0
   before=$(routed)
+  refused_sent=$((refused_sent + 1))
   expect 403 "real driver: helpdesk/portal, not listed" "${auth[@]}" -H "Tenir-Session: one" \
     "${door}/growth/release-helper/whoami"
   grep -q 'is not among the callers of release-helper' "${work}/body" || fail "real driver: the 403 is not the driver's"
@@ -1801,11 +1808,14 @@ else
   # counted before the count is taken.
   wait_state '.checks == 4' 2 || fail "real driver: $(real_state '.checks') questions counted, not 4"
   asked=$(real_state '.checks')
+  refused_sent=$((refused_sent + 1))
   expect 401 "real driver: no token" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
   sleep 0.5
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: a request with no token reached the server"
+  refused_sent=$((refused_sent + 1))
   expect 400 "real driver: helpdesk, no Tenir-Session" -H "Authorization: Bearer ${listed_pod}" \
     "${door}/growth/release-helper/whoami"
+  refused_sent=$((refused_sent + 1))
   expect 501 "real driver: helpdesk, _tenir/session" -X DELETE -H "Authorization: Bearer ${listed_pod}" \
     -H "Tenir-Session: one" "${door}/growth/release-helper/_tenir/session"
   nothing_routed "${before}" "real driver: refused requests"
@@ -1814,8 +1824,45 @@ else
   # Envoy flushes its gRPC access log every second.
   wait_state '.log_lines >= 7 and .in_flight == 0' 10 ||
     fail "real driver: $(real_state '.log_lines') log lines, $(real_state '.in_flight') in flight"
-  echo "real driver: $(real_state '.allowed') allowed, $(real_state '.log_lines') log lines, $(real_state '.unmatched') unmatched, $(real_state '.in_flight') in flight"
+  echo "real driver: $(real_state '.allowed') allowed, $(real_state '.log_lines') log lines, $(real_state '.unmatched') unmatched of ${refused_sent} refused, $(real_state '.in_flight') in flight, at most $(real_state '.peak_in_flight') at once"
   [[ "$(real_state '.allowed')" -eq 3 ]] || fail "real driver: $(real_state '.allowed') questions allowed, not 3"
+  # S41 d: the requests were counted in flight, so their return to zero says
+  # something, and the lines that matched none are the refused ones.
+  [[ "$(real_state '.peak_in_flight')" -ge 1 ]] ||
+    fail "real driver: no request was ever counted in flight ($(real_state '.peak_in_flight'))"
+  [[ "$(real_state '.unmatched')" -eq "${refused_sent}" ]] ||
+    fail "real driver: $(real_state '.unmatched') log lines matched no request, not the ${refused_sent} refused"
+
+  echo "-- real driver: the door's pings on an idle connection close nothing"
+  # The door pings each connection to a driver every 3 s (design 19.9); the
+  # real server must answer them on a connection with no stream and close
+  # none. The real server is left idle for 11 s with the door up: only the
+  # health checks, on their own connection, reach it.
+  remote_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_remote; }
+  ping_timeouts() { stat_of cluster.driver_growth.http2.keepalive_timeout; }
+  closed_before=$(remote_closed)
+  timeouts_before=$(ping_timeouts)
+  asked=$(real_state '.checks')
+  sleep 11
+  [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: the idle wait was not idle"
+  echo "real driver: after 11 s idle, connections to growth's driver closed by the remote side ${closed_before:-0} -> $(remote_closed), ping timeouts ${timeouts_before:-0} -> $(ping_timeouts), open now $(stat_of cluster.driver_growth.upstream_cx_active)"
+  [[ "$(remote_closed)" == "${closed_before}" ]] ||
+    fail "real driver: the real server closed $(($(remote_closed) - ${closed_before:-0})) idle connection(s) the door pinged"
+  [[ "$(ping_timeouts)" == "${timeouts_before}" ]] ||
+    fail "real driver: a ping to the real server went unanswered"
+
+  echo "-- real driver: a refusal of the driver's with Retry-After reaches the caller"
+  # Substrate answers UNAVAILABLE to every try of a find: the server's own
+  # refusal of a passing condition, 503 with Retry-After (Answer::TryLater).
+  echo busy >"${work}/switch-growth"
+  sleep 0.3
+  before=$(routed)
+  expect 503 "real driver: helpdesk, a new session while Substrate is busy" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: busy" "${door}/growth/release-helper/whoami"
+  echo "real driver: retry-after '$(got_header retry-after)'"
+  grep -q 'try again later' "${work}/body" || fail "real driver: the 503 is not the driver's"
+  [[ "$(got_header retry-after)" == 2 ]] || fail "real driver: the driver's Retry-After did not reach the caller ($(got_header retry-after))"
+  nothing_routed "${before}" "real driver: Substrate busy"
 
   echo "-- real driver: a client without the door's certificate cannot ask"
   grpc_probe() {
@@ -1826,10 +1873,12 @@ else
   }
   with_door=$(grpc_probe --cert "${pki}/client.pem" --key "${pki}/client.key")
   without=$(grpc_probe)
-  other=$(grpc_probe --cert "${pki}/driver-claims.pem" --key "${pki}/driver-claims.key")
-  echo "real driver: with the door's certificate ${with_door}, with none ${without}, with another of the same CA ${other}"
+  no_uri=$(grpc_probe --cert "${pki}/driver-claims.pem" --key "${pki}/driver-claims.key")
+  other=$(grpc_probe --cert "${pki}/other-identity.pem" --key "${pki}/other-identity.key")
+  echo "real driver: with the door's certificate ${with_door}, with none ${without}, with one of the same CA and no URI ${no_uri}, with one of the same CA for spiffe://cluster.local/ns/other/sa/door ${other}"
   [[ "${with_door}" == 200 ]] || fail "real driver: the door's certificate was refused"
   [[ "${without}" == 000 ]] || fail "real driver: a client with no certificate got an answer"
+  [[ "${no_uri}" == 000 ]] || fail "real driver: a client with no URI name got an answer"
   [[ "${other}" == 000 ]] || fail "real driver: a client with another identity got an answer"
 
   echo "-- real driver: a switch stops the real server serving, and the door refuses the team"
