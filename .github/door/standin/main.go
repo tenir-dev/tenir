@@ -125,6 +125,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -525,7 +526,15 @@ func driver(listen string, config *tls.Config, team, out, healthService, healthF
 		log.Fatal("driver: --health-service is required")
 	}
 	config.NextProtos = []string{"h2"}
-	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
+	// The door pings each connection every 3 s, up to 15 % later, with a
+	// stream on it or none. grpc-go's server, by default, takes a PING
+	// sooner than 5 minutes after the last as a strike unless it wrote
+	// something since, and closes the connection with GOAWAY
+	// ENHANCE_YOUR_CALM at the third (keepalive.EnforcementPolicy), which
+	// would end an idle connection's access log stream. A driver must
+	// accept the door's PINGs, so the stand-in does.
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: time.Second, PermitWithoutStream: true}))
 	health := &healthServer{service: healthService, file: healthFile, seen: &lines{path: filepath.Join(out, "health.jsonl")}}
 	auth.RegisterAuthorizationServer(server, &authServer{team: team, checks: &lines{path: filepath.Join(out, "checks.jsonl")}})
 	accesslog.RegisterAccessLogServiceServer(server, &logServer{team: team, entries: &lines{path: filepath.Join(out, "access.jsonl")}, health: health})

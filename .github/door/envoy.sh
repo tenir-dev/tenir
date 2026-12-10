@@ -1586,18 +1586,24 @@ echo "-- twenty seconds without a request, then they change places"
 # than every 5 minutes, at the third PING that comes without anything
 # written since (google.golang.org/grpc v1.85.1, keepalive.EnforcementPolicy
 # and internal/transport/http2_server.go, handlePing), about 9 to 12 s after
-# the last write. Envoy counts a connection the other side closed, and one
-# that ended by the other side's GOAWAY.
+# the last write. Run 48560033865, with that default, failed here: 4
+# connections closed by GOAWAY in twenty idle seconds. The stand-in now
+# allows a PING every second, with a stream or none. Envoy counts a
+# connection the other side closed, and one that ended by the other side's
+# GOAWAY.
+# Each driver cluster's count of connections the driver's side closed, and
+# of those that ended by its GOAWAY, one `name: value` a line.
 drivers_closed() {
-  admin /stats | awk -F': ' '$1 ~ /^cluster\.driver_[a-z0-9_]+\.(upstream_cx_destroy_remote|upstream_cx_close_notify)$/ { n += $2 } END { print n + 0 }'
+  admin /stats | grep -E '^cluster\.driver_[a-z0-9_]+\.(upstream_cx_destroy_remote|upstream_cx_close_notify): ' | sort
 }
 idle_before=$(drivers_closed)
 quiet=$(now_ms)
 sleep 20
 idle_after=$(drivers_closed)
-echo "quiet: the drivers' connections closed by the driver's side or by its GOAWAY (upstream_cx_destroy_remote, upstream_cx_close_notify), every driver cluster: ${idle_before} before twenty idle seconds, ${idle_after} after"
-[[ "${idle_after}" -eq "${idle_before}" ]] ||
-  fail "quiet: a driver closed $((idle_after - idle_before)) connection(s) of the door's while the door was idle and every replica up"
+echo "quiet: before twenty idle seconds: $(tr '\n' ' ' <<<"${idle_before}")"
+echo "quiet: after them: $(tr '\n' ' ' <<<"${idle_after}")"
+[[ -n "${idle_after}" && "${idle_after}" == "${idle_before}" ]] ||
+  fail "quiet: a driver closed a connection of the door's, or sent it GOAWAY, while the door was idle and every replica up"
 leader rhythm "${quiet}" "$(now_ms)" driver-claims driver-claims-b driver-claims-late
 t0=$(now_ms)
 answer driver-claims NOT_SERVING
