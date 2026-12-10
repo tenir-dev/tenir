@@ -1329,9 +1329,11 @@ else
     actor/support/nightly-triage--20261210t101500-1a2b)
 
   echo "-- real driver: Envoy's health check finds the real server and uses it while it serves"
+  # The host may still be healthy from growth's stand-in, so the case waits
+  # for the real server's own SERVING answer, then for the host.
+  wait_state '.health_serving >= 1' 15 || fail "real driver: no health check reached the real server in 15 s"
   wait_growth healthy 15 || fail "real driver: 127.0.0.3 is not healthy 15 s after the real server started"
   echo "growth's host: $(growth_flags); the server's health answers: $(real_state '.health_serving') SERVING, $(real_state '.health_not_serving') NOT_SERVING"
-  [[ "$(real_state '.health_serving')" -ge 1 ]] || fail "real driver: no health check reached the real server"
 
   echo "-- real driver: a listed caller calls twice with one Tenir-Session"
   expect 200 "real driver: helpdesk, session one, first" -H "Authorization: Bearer ${listed_pod}" \
@@ -1361,6 +1363,9 @@ else
     "${door}/growth/release-helper/whoami"
   grep -q 'is not among the callers of release-helper' "${work}/body" || fail "real driver: the 403 is not the driver's"
   nothing_routed "${before}" "real driver: not listed"
+  # state.json is written every 100 ms: the four questions so far must be
+  # counted before the count is taken.
+  wait_state '.checks == 4' 2 || fail "real driver: $(real_state '.checks') questions counted, not 4"
   asked=$(real_state '.checks')
   expect 401 "real driver: no token" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
   sleep 0.5
@@ -1398,6 +1403,7 @@ else
   echo stop >"${work}/switch-growth"
   wait_growth unhealthy 5 || fail "real driver: 127.0.0.3 is still healthy 5 s after the server stopped serving"
   echo "real driver: unhealthy $(($(now_ms) - stopped_at)) ms after the switch; log streams ended: $(real_state '.streams_ended')"
+  wait_state '.serving == false' 2 || fail "real driver: the server still says it serves"
   asked=$(real_state '.checks')
   before=$(routed)
   expect 503 "real driver: helpdesk, session one, no replica serves" -H "Authorization: Bearer ${listed_pod}" \
