@@ -60,10 +60,23 @@
 //! (design 6.4) and, on a refusal, the status and a body. It could set
 //! another response header on an answer to its own team's callers, and so
 //! spoil its own team's requests. Through the door it reaches no other
-//! team's agent or callers: no cookie passes, and a `location` it sets on a
-//! refusal can only send the caller, with the caller's own token, to another
-//! path of the door, where the driver of that path's team decides, as it
-//! would on a request the caller made itself.
+//! team's agent or callers: no cookie passes.
+//!
+//! The door does not police redirects (design 19.5). A `location` that an
+//! agent sets on its answer, or a driver on its refusal, reaches the caller
+//! as it was set, and may name any host. A caller that follows it to another
+//! host and sends its token there again hands that host a token the door
+//! accepts for every agent that admits the caller. An actor cannot: egress
+//! puts its token only into calls to the door. A pod that calls an agent
+//! must use a client that drops `Authorization` when a redirect changes
+//! host. A driver has no use for a redirect, but this Envoy cannot drop
+//! `location` from a driver's refusal and keep it on an agent's answer: its
+//! external authorisation over gRPC has no setting for the headers of a
+//! denied answer (`allowed_client_headers` belongs to an authorisation
+//! service over HTTP, and adds `location` to any list it is given). So a
+//! wrong driver can redirect its own team's callers; CI's job `door` shows
+//! both, a driver's 307 and an agent's 302, reaching the caller with their
+//! `location`.
 //!
 //! The driver of the route's team sees every finished request that took one
 //! of its routes, through the gRPC access log. Which driver gets a line is
@@ -204,10 +217,11 @@ pub const RESERVED: &str = "_tenir";
 /// - It listens on the pod's loopback address only, [`KEY_RELAY_PORT`], and
 ///   serves one path, `GET` [`KEY_RELAY_PATH`]. Anything else gets 404. It
 ///   proxies nothing.
-/// - It fetches the API server's signing keys from `--jwks-url` with the
-///   pod's own projected token, which it reads again before each fetch,
-///   because the kubelet rotates it. It uses the token for that one URL and
-///   verifies the API server with the pod's own CA.
+/// - It fetches the API server's signing keys from `--jwks-url`, after the
+///   discovery document at `--discovery-url`, with the pod's own projected
+///   token, which it reads again before each fetch, because the kubelet
+///   rotates it. The two URLs are of one server, the token goes to it alone,
+///   and the relay verifies it with the pod's own CA.
 /// - It fetches once every `--every` ([`KEY_RELAY_EVERY_SECONDS`]). It
 ///   serves a key set only after it has checked that the set is JSON, holds
 ///   at least one key, and is at most `--max-bytes` ([`KEY_RELAY_MAX_BYTES`],
@@ -222,6 +236,17 @@ pub const RESERVED: &str = "_tenir";
 ///
 /// The door's Deployment runs `tenir` with these arguments, then `--issuer`
 /// and the API server's issuer ([`key_relay_args`]).
+///
+/// **These arguments are a contract with every later release** (design
+/// 19.4). On a Tenir release the relay's container gets the new image before
+/// the door's files are rendered again, so the new command meets the
+/// arguments this release wrote. A flag of the command, once released, is
+/// never removed, never made stricter, and never changes its default. A
+/// roll back runs the other way: the door is rendered again for the older
+/// release first, since an older command refuses a flag it does not know.
+/// A change here adds its command line to the test
+/// `every_released_command_line_still_parses` of `tenir key-relay`, which
+/// fails until it does, and keeps the lines that are there.
 pub const KEY_RELAY: &[&str] = &[
     "key-relay",
     "--listen",
@@ -294,6 +319,11 @@ pub const READY_PATH: &str = "/ready";
 ///   The keeper asks every pod behind [`STATUS_SERVICE`] both (the check
 ///   `routesHeld`), and a pod holds the version only when it answers 200 on
 ///   `/routes/<version>` and both readouts are the version.
+///
+///   A known gap: a listener that Envoy accepted, and then could not start
+///   on a worker thread, is removed again
+///   (`listener_manager.listener_create_failure`) while the listeners
+///   readout stays on its version. Neither answer shows it.
 /// - `GET /keys/pod` and `GET /keys/actor` fetch each issuer's keys now,
 ///   through the clusters the token filter fetches them through.
 pub const STATUS_PORT: u16 = 8090;

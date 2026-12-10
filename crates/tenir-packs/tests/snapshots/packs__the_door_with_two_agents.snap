@@ -1082,6 +1082,10 @@ spec:
         - --issuer
         - https://kubernetes.default.svc.cluster.local
         image: ghcr.io/tenir-dev/tenir:0.8.2
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 10
         name: key-relay
         resources:
           limits:

@@ -117,6 +117,8 @@ struct DoorPod {
     routes: String,
     listeners: String,
     clusters: String,
+    /// What it answers on `/loaded` instead of its two readouts.
+    loaded: Option<(u16, String)>,
 }
 
 impl DoorPod {
@@ -126,6 +128,7 @@ impl DoorPod {
             routes: version.to_owned(),
             listeners: version.to_owned(),
             clusters: version.to_owned(),
+            loaded: None,
         }
     }
 }
@@ -347,6 +350,9 @@ impl Probe for Fake {
             .find(|p| p.name == pod.pod)
             .expect("a pod the endpoints named");
         if path == "/loaded" {
+            if let Some(answer) = &held.loaded {
+                return Ok(Ok(answer.clone()));
+            }
             return Ok(Ok((
                 200,
                 format!(
@@ -1672,6 +1678,52 @@ async fn a_door_pod_that_refused_one_listener_or_one_cluster_fails_the_routes_ch
         "{}",
         found.evidence
     );
+}
+
+/// A pod that holds the routes of the version and answers anything but its
+/// two readouts on `/loaded` fails the check, which says what it answered:
+/// another status (a redirect among them, which the keeper does not
+/// follow), a body with no readout, an empty one.
+#[tokio::test]
+async fn a_door_pod_whose_loaded_answer_is_not_the_two_readouts_fails_the_routes_check() {
+    let packs = Index::builtin().unwrap();
+    let at = "door-7d9f-b (10.0.0.2:8090/loaded)";
+    let names_none = "its answer names no listener_manager.lds.version_text; its answer names no cluster_manager.cds.version_text";
+    for (answer, want) in [
+        (
+            (404, "not found\n".to_owned()),
+            format!("{at} answered 404"),
+        ),
+        ((503, String::new()), format!("{at} answered 503")),
+        ((302, String::new()), format!("{at} answered 302")),
+        (
+            (
+                200,
+                "server.live: 1\nlistener_manager.lds.version_text_x: \"v\"\n".to_owned(),
+            ),
+            format!("{at}: {names_none}"),
+        ),
+        ((200, String::new()), format!("{at}: {names_none}")),
+    ] {
+        let (record, mut fake) = with_a_door(&packs);
+        let code = answer.0;
+        fake.pods[1].loaded = Some(answer);
+        let row = checks(fake).platform(&record, &lab(), &packs).await;
+        let found = row.iter().find(|r| r.name == "door/routes").unwrap();
+        assert_eq!(
+            found.result,
+            CheckResult::Failed,
+            "{code}: {}",
+            found.evidence
+        );
+        assert!(
+            found.evidence.contains("1 of the 2 pods")
+                && found.evidence.contains(&want)
+                && !found.evidence.contains("door-7d9f-a ("),
+            "{code}: wanted {want:?} in {}",
+            found.evidence
+        );
+    }
 }
 
 /// A platform of tasks alone, with the keeper in the record: no door, and

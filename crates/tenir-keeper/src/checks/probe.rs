@@ -292,7 +292,9 @@ const BODY_LIMIT: u64 = 64 * 1024;
 
 /// The HTTP status and the body, at most [`BODY_LIMIT`] bytes, of a GET to
 /// `address` on `port`, with `host` as the request's host, or why no answer
-/// came within 5 seconds. No proxy: the address is a pod's own.
+/// came within 5 seconds. No proxy: the address is a pod's own. No redirect
+/// is followed: a 3xx is the pod's answer, judged as its code, and nothing
+/// else is asked.
 async fn get_body(
     address: &str,
     host: &str,
@@ -301,6 +303,7 @@ async fn get_body(
 ) -> Result<(u16, String), String> {
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(text)?;
@@ -1272,6 +1275,31 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    /// A door pod that answers a redirect: the keeper judges the 302 as it
+    /// came, and asks nothing of the place it names.
+    #[tokio::test]
+    async fn a_pod_s_redirect_is_its_answer_and_not_followed() {
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = elsewhere.local_addr().unwrap();
+        let pod = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = pod.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = pod.accept().await.unwrap();
+            let mut head = [0u8; 1024];
+            let _ = stream.read(&mut head).await.unwrap();
+            let answer = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{there}/loaded\r\ncontent-length: 4\r\nconnection: close\r\n\r\nmove"
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let (code, body) = get_body("127.0.0.1", "door-status.tenir-door.svc", port, "/loaded")
+            .await
+            .unwrap();
+        assert_eq!((code, body.as_str()), (302, "move"));
+        let asked = tokio::time::timeout(Duration::from_millis(500), elsewhere.accept()).await;
+        assert!(asked.is_err(), "the redirect's target was asked");
+    }
 
     const TO: &str = "agent-substrate v1.0.1";
 

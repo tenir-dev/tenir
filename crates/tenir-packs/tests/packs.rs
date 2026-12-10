@@ -493,6 +493,18 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
     );
     assert_eq!(sources[1]["configMap"]["name"], "kube-root-ca.crt");
     assert_eq!(sources.len(), 2);
+    // The relay stops no sooner than Envoy (design 19.4): the same wait
+    // before it ends, the kubelet's own sleep, since the image has no shell.
+    assert_eq!(
+        relay["lifecycle"]["preStop"],
+        serde_json::json!({ "sleep": { "seconds": 10 } })
+    );
+    assert_eq!(
+        relay["lifecycle"]["preStop"], envoy["lifecycle"]["preStop"],
+        "the relay waits as long as Envoy before it ends"
+    );
+    let grace = pod["terminationGracePeriodSeconds"].as_i64().unwrap();
+    assert!(grace > 10, "the wait fits the grace period, {grace}s");
     // The relay runs Tenir's own image, as the keeper runs it: with no
     // `tenir` component in this record, the release whose packs render.
     let packs = Index::builtin().unwrap();
