@@ -1042,7 +1042,10 @@ elif case == "rhythm":
 sys.exit(1 if failed else 0)
 PY
 leader() { python3 "${work}/leader.py" "${out}" "${work}" "$@" || failed=1; }
-now_ms() { date +%s%3N; }
+# Milliseconds since the epoch, from bash's own clock: the runner's `date`
+# gave times out of step with the stand-ins' within each second (run
+# 48444103819).
+now_ms() { echo $((${EPOCHREALTIME/./} / 1000)); }
 answer() { printf '%s\n' "$2" >"${work}/health-$1"; }
 flags_of() {
   admin /clusters | awk -F'::' -v h="$1:9001" '$1 == "driver_claims" && $2 == h && $3 == "health_flags" { print $4 }'
@@ -1059,13 +1062,14 @@ wait_flags() {
   done
   return 1
 }
-# Run $1: claims' requests one after another for $2 seconds. Each line of
-# ${work}/run-$1 is when it was sent (ms), its status and its path.
+# Run $1: claims' requests one after another for $2 seconds, or until the
+# file ${work}/stop-$1 exists. Each line of ${work}/run-$1 is when it was
+# sent (ms), its status and its path.
 burst() {
   local tag="$1" seconds="$2" i=0 end start code
   : >"${work}/run-${tag}"
   end=$(($(now_ms) + seconds * 1000))
-  while [[ "$(now_ms)" -lt "${end}" ]]; do
+  while [[ "$(now_ms)" -lt "${end}" && ! -e "${work}/stop-${tag}" ]]; do
     i=$((i + 1))
     start=$(now_ms)
     code=$(curl -sk -m 5 -o /dev/null -w '%{http_code}' "${auth[@]}" -H "x-test-answer: own" \
@@ -1132,25 +1136,33 @@ kill -CONT "${replica_pid[driver-claims-b]}"
 wait_flags 127.0.0.7 healthy 5 || fail "stopped: 127.0.0.7 is not healthy again 5 s after its process went on"
 
 echo "-- a replica that appears later and does not serve"
-burst late 6 &
-late_pid=$!
+# Requests run from before the replica is in the hosts file until three
+# seconds after the door's cluster holds it. The hosts file is read again by
+# Envoy's resolver on its own time, which here took longer than the 2 s
+# refresh (run 48444103819): a cluster's DNS answers at once.
+(
+  for _ in $(seq 1 400); do
+    if admin /clusters | grep -q '^driver_claims::127\.0\.0\.8:9001::'; then
+      now_ms >"${work}/appeared"
+      sleep 3
+      break
+    fi
+    sleep 0.05
+  done
+  touch "${work}/stop-late"
+) &
+watcher=$!
 sleep 1
 # Appended in place, so that the container's mount of the file sees it.
-echo "127.0.0.8 session-driver.tenir-runs-claims.svc" >>"${work}/hosts"
 added=$(now_ms)
-appeared=""
-while [[ "$(now_ms)" -lt $((added + 5000)) ]]; do
-  if admin /clusters | grep -q '^driver_claims::127\.0\.0\.8:9001::'; then
-    appeared=$(now_ms)
-    break
-  fi
-  sleep 0.05
-done
-wait "${late_pid}"
-if [[ -z "${appeared}" ]]; then
-  fail "late: 127.0.0.8 is not in claims' cluster 5 s after it was added to the hosts file"
+echo "127.0.0.8 session-driver.tenir-runs-claims.svc" >>"${work}/hosts"
+burst late 40
+wait "${watcher}"
+if [[ ! -s "${work}/appeared" ]]; then
+  fail "late: 127.0.0.8 is not in claims' cluster 20 s after it was added to the hosts file"
 else
-  echo "late: 127.0.0.8 appeared in claims' cluster $((appeared - added)) ms after it was added to the hosts file (DNS refresh: 2 s)"
+  appeared=$(cat "${work}/appeared")
+  echo "late: 127.0.0.8 appeared in claims' cluster $((appeared - added)) ms after it was added to the hosts file"
   leader late late driver-claims-late "${appeared}" driver-claims-b
 fi
 echo "claims' hosts: $(claims_hosts)"

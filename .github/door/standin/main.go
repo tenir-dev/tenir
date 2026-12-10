@@ -48,6 +48,8 @@
 // when asked: SERVING if it says so, NOT_SERVING for anything else, so that
 // the job can change a replica's answer while it runs. It writes each health
 // check to <out>/health.jsonl: the time, the service asked and the answer.
+// While its answer is not SERVING it ends every access log stream it holds,
+// within a tenth of a second, as a driver that does not lead must.
 //
 // A request with the header `x-test-set-cookie` has its driver's answer,
 // whatever it is, add the response header `set-cookie: from-the-driver=1`
@@ -369,28 +371,49 @@ type logServer struct {
 	accesslog.UnimplementedAccessLogServiceServer
 	team    string
 	entries *lines
+	health  *healthServer
 }
 
+// StreamAccessLogs writes each entry it gets. A replica that does not lead
+// ends the stream, as a driver must: Envoy keeps a stream open on the
+// replica it began with after that replica's health check fails, and opens
+// the next one on a replica that is healthy.
 func (s *logServer) StreamAccessLogs(stream accesslog.AccessLogService_StreamAccessLogsServer) error {
+	received := make(chan error, 1)
+	go func() {
+		for {
+			message, err := stream.Recv()
+			if err != nil {
+				received <- err
+				return
+			}
+			for _, entry := range message.GetHttpLogs().GetLogEntry() {
+				request := entry.GetRequest()
+				s.entries.write(map[string]any{
+					"ms":      time.Now().UnixMilli(),
+					"team":    s.team,
+					"log":     message.GetIdentifier().GetLogName(),
+					"path":    request.GetPath(),
+					"status":  entry.GetResponse().GetResponseCode().GetValue(),
+					"headers": request.GetRequestHeaders(),
+					"route":   entry.GetCommonProperties().GetRouteName(),
+				})
+			}
+		}
+	}()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
 	for {
-		message, err := stream.Recv()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
+		select {
+		case err := <-received:
+			if err == io.EOF {
+				return nil
+			}
 			return err
-		}
-		for _, entry := range message.GetHttpLogs().GetLogEntry() {
-			request := entry.GetRequest()
-			s.entries.write(map[string]any{
-				"ms":      time.Now().UnixMilli(),
-				"team":    s.team,
-				"log":     message.GetIdentifier().GetLogName(),
-				"path":    request.GetPath(),
-				"status":  entry.GetResponse().GetResponseCode().GetValue(),
-				"headers": request.GetRequestHeaders(),
-				"route":   entry.GetCommonProperties().GetRouteName(),
-			})
+		case <-tick.C:
+			if s.health.answer() != healthpb.HealthCheckResponse_SERVING {
+				return grpcstatus.Error(codes.Unavailable, "this replica does not lead")
+			}
 		}
 	}
 }
@@ -404,14 +427,19 @@ type healthServer struct {
 	seen    *lines
 }
 
-func (h *healthServer) Check(_ context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
-	answer := healthpb.HealthCheckResponse_SERVING
+// answer is the replica's health as its file says now.
+func (h *healthServer) answer() healthpb.HealthCheckResponse_ServingStatus {
 	if h.file != "" {
 		text, err := os.ReadFile(h.file)
 		if err != nil || strings.TrimSpace(string(text)) != "SERVING" {
-			answer = healthpb.HealthCheckResponse_NOT_SERVING
+			return healthpb.HealthCheckResponse_NOT_SERVING
 		}
 	}
+	return healthpb.HealthCheckResponse_SERVING
+}
+
+func (h *healthServer) Check(_ context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	answer := h.answer()
 	if req.GetService() != h.service {
 		h.seen.write(map[string]any{"ms": time.Now().UnixMilli(), "service": req.GetService(), "answer": "NOT_FOUND"})
 		return nil, grpcstatus.Errorf(codes.NotFound, "no service %q", req.GetService())
@@ -426,10 +454,10 @@ func driver(listen string, config *tls.Config, team, out, healthService, healthF
 	}
 	config.NextProtos = []string{"h2"}
 	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
+	health := &healthServer{service: healthService, file: healthFile, seen: &lines{path: filepath.Join(out, "health.jsonl")}}
 	auth.RegisterAuthorizationServer(server, &authServer{team: team, checks: &lines{path: filepath.Join(out, "checks.jsonl")}})
-	accesslog.RegisterAccessLogServiceServer(server, &logServer{team: team, entries: &lines{path: filepath.Join(out, "access.jsonl")}})
-	healthpb.RegisterHealthServer(server, &healthServer{service: healthService, file: healthFile,
-		seen: &lines{path: filepath.Join(out, "health.jsonl")}})
+	accesslog.RegisterAccessLogServiceServer(server, &logServer{team: team, entries: &lines{path: filepath.Join(out, "access.jsonl")}, health: health})
+	healthpb.RegisterHealthServer(server, health)
 	socket, err := net.Listen("tcp", listen)
 	if err != nil {
 		log.Fatal(err)

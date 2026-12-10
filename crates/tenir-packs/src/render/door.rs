@@ -1217,9 +1217,14 @@ fn tls_cluster(name: &str, host: &str, port: u16, client: bool, http2: bool) -> 
 /// - Envoy asks each host every [`DRIVER_HEALTH_INTERVAL`], by gRPC's health
 ///   protocol for [`DRIVER_HEALTH_SERVICE`], on the driver's port and over
 ///   the same TLS. One `SERVING` makes a host healthy; one other answer, or
-///   none within [`DRIVER_HEALTH_TIMEOUT`], makes it unhealthy and closes
-///   its connections, the access log's stream with them, so that the log
-///   too moves to the new leader.
+///   none within [`DRIVER_HEALTH_TIMEOUT`], makes it unhealthy. Each change
+///   reaches Envoy's workers at once: by default Envoy holds every change
+///   that follows another within a second, so a new leader that answered
+///   `SERVING` in the same round as the old one's `NOT_SERVING` waited a
+///   second longer (CI's job `door`, run 48444103819).
+/// - The access log's stream stays open on the replica it began with, even
+///   once that replica is unhealthy (run 48444103819): a replica that stops
+///   leading ends its streams, and Envoy opens the next on the leader.
 /// - Nothing reaches a host that is not healthy. Panic mode, which would
 ///   send to every host once half of them fail, is off; a host that DNS adds
 ///   is left out until its first check passes; and the checks keep their
@@ -1233,14 +1238,11 @@ fn leader_cluster(team: &Name) -> Value {
     let fields = cluster.as_object_mut().expect("a cluster is an object");
     fields.insert("dns_refresh_rate".into(), json!(DRIVER_DNS_REFRESH));
     fields.insert(
-        "close_connections_on_host_health_failure".into(),
-        json!(true),
-    );
-    fields.insert(
         "common_lb_config".into(),
         json!({
             "healthy_panic_threshold": { "value": 0.0 },
             "ignore_new_hosts_until_first_hc": true,
+            "update_merge_window": "0s",
         }),
     );
     fields.insert(
@@ -2329,7 +2331,10 @@ mod tests {
                 "no panic mode: never a question to a replica that does not lead"
             );
             assert_eq!(lb["ignore_new_hosts_until_first_hc"], true);
-            assert_eq!(driver["close_connections_on_host_health_failure"], true);
+            assert_eq!(
+                lb["update_merge_window"], "0s",
+                "a new leader is used at its first SERVING, not a second later"
+            );
             // The rest is the driver's cluster as before: its one port, its
             // exact name, the door's certificate.
             assert_eq!(driver["transport_socket"]["typed_config"]["sni"], host);

@@ -135,7 +135,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-477d1da8f0d87e262bade111dc4256a07cb2393d99a8aa42e93c2bd329e93e3f
+        cluster_name: routes-0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -143,14 +143,14 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-477d1da8f0d87e262bade111dc4256a07cb2393d99a8aa42e93c2bd329e93e3f
+      name: routes-0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
-      close_connections_on_host_health_failure: true
       common_lb_config:
         healthy_panic_threshold:
           value: 0.0
         ignore_new_hosts_until_first_hc: true
+        update_merge_window: 0s
       connect_timeout: 5s
       dns_refresh_rate: 2s
       health_checks:
@@ -205,11 +205,11 @@ data:
           explicit_http_config:
             http2_protocol_options: {}
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
-      close_connections_on_host_health_failure: true
       common_lb_config:
         healthy_panic_threshold:
           value: 0.0
         ignore_new_hosts_until_first_hc: true
+        update_merge_window: 0s
       connect_timeout: 5s
       dns_refresh_rate: 2s
       health_checks:
@@ -263,7 +263,7 @@ data:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
           explicit_http_config:
             http2_protocol_options: {}
-    version_info: 477d1da8f0d87e262bade111dc4256a07cb2393d99a8aa42e93c2bd329e93e3f
+    version_info: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
   lds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
@@ -604,7 +604,7 @@ data:
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD
                     header:
                       key: tenir-door-status
-                      value: 477d1da8f0d87e262bade111dc4256a07cb2393d99a8aa42e93c2bd329e93e3f
+                      value: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
             http_filters:
             - name: envoy.filters.http.router
               typed_config:
@@ -620,7 +620,7 @@ data:
               route_config_name: door_routes
             stat_prefix: status
       name: status
-    version_info: 477d1da8f0d87e262bade111dc4256a07cb2393d99a8aa42e93c2bd329e93e3f
+    version_info: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
   rds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -638,10 +638,10 @@ data:
             headers:
             - name: tenir-door-status
               string_match:
-                exact: 477d1da8f0d87e262bade111dc4256a07cb2393d99a8aa42e93c2bd329e93e3f
-            path: /routes/477d1da8f0d87e262bade111dc4256a07cb2393d99a8aa42e93c2bd329e93e3f
+                exact: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
+            path: /routes/0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
           route:
-            cluster: routes-477d1da8f0d87e262bade111dc4256a07cb2393d99a8aa42e93c2bd329e93e3f
+            cluster: routes-0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
             prefix_rewrite: /ready
             timeout: 5s
           typed_per_filter_config:
@@ -1035,9 +1035,9 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
-    version_info: 477d1da8f0d87e262bade111dc4256a07cb2393d99a8aa42e93c2bd329e93e3f
+    version_info: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
   routes-version: |
-    477d1da8f0d87e262bade111dc4256a07cb2393d99a8aa42e93c2bd329e93e3f
+    0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
   sds-client.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
