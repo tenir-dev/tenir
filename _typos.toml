@@ -20,7 +20,14 @@ extend-exclude = [
 
 [default]
 locale = "en"
-# Digests, keys and identifiers; PEM certificates' base64 lines, as a test's CA.
+# Digests, keys and identifiers.
+extend-ignore-re = ["sha256:[0-9a-f]{64}", "[0-9a-f]{12,}"]
+
+# The platform probe's tests hold a test CA: its PEM base64 lines are left
+# alone there and nowhere else. A type's glob matches a file's name, and
+# only one file has this name.
+[type.probe-pem]
+extend-glob = ["probe.rs"]
 extend-ignore-re = [
   "sha256:[0-9a-f]{64}",
   "[0-9a-f]{12,}",
