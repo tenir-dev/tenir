@@ -62,21 +62,29 @@
 //! spoil its own team's requests. Through the door it reaches no other
 //! team's agent or callers: no cookie passes.
 //!
-//! The door does not police redirects (design 19.5). A `location` that an
-//! agent sets on its answer, or a driver on its refusal, reaches the caller
-//! as it was set, and may name any host. A caller that follows it to another
-//! host and sends its token there again hands that host a token the door
-//! accepts for every agent that admits the caller. An actor cannot: egress
-//! puts its token only into calls to the door. A pod that calls an agent
-//! must use a client that drops `Authorization` when a redirect changes
-//! host. A driver has no use for a redirect, but this Envoy cannot drop
-//! `location` from a driver's refusal and keep it on an agent's answer: its
-//! external authorisation over gRPC has no setting for the headers of a
-//! denied answer (`allowed_client_headers` belongs to an authorisation
-//! service over HTTP, and adds `location` to any list it is given). So a
-//! wrong driver can redirect its own team's callers; CI's job `door` shows
-//! both, a driver's 307 and an agent's 302, reaching the caller with their
-//! `location`.
+//! The door does not police an agent's redirects (design 19.5). A
+//! `location` that an agent sets on its answer reaches the caller as it was
+//! set, and may name any host. A caller that follows it to another host and
+//! sends its token there again hands that host a token the door accepts for
+//! every agent that admits the caller. An actor cannot: egress puts its
+//! token only into calls to the door. A pod that calls an agent must use a
+//! client that drops `Authorization` when a redirect changes host. A driver
+//! has no use for a redirect, and gets none to the caller: the connection
+//! manager's mapping of local replies turns a refusal of the authorisation
+//! filter (response flag `UAEX`) with a status from 300 to 399 into a 403,
+//! and marks it, and a filter that runs on marked answers alone removes the
+//! `location` and the mark. An agent's answer comes from upstream, is no
+//! local reply, and keeps its own. CI's job `door` shows both on Envoy
+//! 1.39.5: a driver's 307 reaches the caller as a 403 without `location`,
+//! and an agent's 302 with it.
+//!
+//! The door finds the replica of a team's driver that leads (design 19.9).
+//! The team's Service is headless, and the door's cluster for the driver
+//! holds every ready replica and asks each, every second, by gRPC's health
+//! protocol, whether it leads ([`tenir_record::agent::DRIVER_HEALTH_SERVICE`]).
+//! Questions and the access log go to a replica that answered `SERVING`, and
+//! to no other; with none, the door refuses the team's requests as when no
+//! driver answers (503).
 //!
 //! The driver of the route's team sees every finished request that took one
 //! of its routes, through the gRPC access log. Which driver gets a line is
@@ -96,7 +104,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tenir_record::agent::{ANSWER_LIMIT_SECONDS, Caller};
+use tenir_record::agent::{ANSWER_LIMIT_SECONDS, Caller, DRIVER_HEALTH_SERVICE};
 use tenir_record::charter::WorkloadType;
 use tenir_record::platform::{Parameter, Platform};
 use tenir_record::workload::Completeness;
@@ -131,6 +139,17 @@ pub const DRIVER_PORT: u16 = 9001;
 /// longer than this to create one gets its caller a 503, and the caller's
 /// retry finds the actor made.
 pub const DRIVER_ANSWER_TIMEOUT: &str = "3s";
+/// How often the door asks each replica of a team's driver whether it leads,
+/// and how long it waits for the answer (design 19.9). A replica that stops
+/// leading is dropped at the latest one interval and one timeout after it
+/// stopped saying so, and a new leader is used one interval after it began.
+pub const DRIVER_HEALTH_INTERVAL: &str = "1s";
+pub const DRIVER_HEALTH_TIMEOUT: &str = "1s";
+/// How often the door resolves a team's headless Service again, which is how
+/// soon it sees a replica that became ready. A rollout keeps the new replica
+/// ready this long, plus the cluster DNS's own cache and one health check,
+/// before it stops an old one.
+pub const DRIVER_DNS_REFRESH: &str = "2s";
 /// The API server's issuer, unless the pack's parameter says another.
 pub const DEFAULT_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
 
@@ -380,7 +399,11 @@ const REGEX_PROGRAM_SIZE: u32 = 1000;
 
 /// The filters of the listener, by the names the routes use.
 const STRIP_FILTER: &str = "strip_caller_headers";
+const DROP_LOCATION_FILTER: &str = "drop_driver_location";
 const TEAM_FILTER: &str = "hold_to_team";
+/// The header that marks a driver's redirect the door made a refusal, for
+/// the filter that removes its `location`; the filter removes it too.
+const DRIVER_REDIRECT_MARK: &str = "tenir-door-driver-redirect";
 
 /// Where the pod mounts what the configuration reads.
 const CONFIG_DIR: &str = "/etc/door";
@@ -800,6 +823,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                 },
             },
         }),
+        drop_location_filter(),
         json!({
             "name": "envoy.filters.http.jwt_authn",
             "typed_config": {
@@ -973,6 +997,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                             "merge_slashes": true,
                             "path_with_escaped_slashes_action": "REJECT_REQUEST",
                             "rds": { "route_config_name": "door_routes", "config_source": file_source("rds.yaml") },
+                            "local_reply_config": driver_redirect_to_refusal(),
                             "access_log": access_log,
                             "http_filters": filters,
                         },
@@ -982,6 +1007,78 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
             ready_listener(),
             status_listener(version),
         ],
+    })
+}
+
+/// The connection manager's mapping of the door's own replies: a refusal of
+/// a team's driver (the authorisation filter's reply, response flag `UAEX`)
+/// with a status from 300 to 399 becomes a 403, marked with
+/// [`DRIVER_REDIRECT_MARK`] so that [`drop_location_filter`] removes its
+/// `location`. A driver has no use for a redirect (design 19.5). An agent's
+/// answer comes from upstream and is no local reply: its redirect reaches
+/// the caller as the agent sent it. A driver that cannot be asked gets its
+/// caller a 503 with the same flag, which no 3xx filter matches.
+fn driver_redirect_to_refusal() -> Value {
+    let status = |op: &str, value: u32, key: &str| {
+        json!({ "status_code_filter": { "comparison": {
+            "op": op,
+            "value": { "default_value": value, "runtime_key": format!("door.driver_redirect.{key}") },
+        } } })
+    };
+    json!({ "mappers": [{
+        "filter": { "and_filter": { "filters": [
+            { "response_flag_filter": { "flags": ["UAEX"] } },
+            status("GE", 300, "lowest"),
+            status("LE", 399, "highest"),
+        ] } },
+        "status_code": 403,
+        "headers_to_add": [{
+            "header": { "key": DRIVER_REDIRECT_MARK, "value": "driver" },
+            "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+        }],
+    }] })
+}
+
+/// The filter that removes `location`, and the mark, from a driver's
+/// redirect that [`driver_redirect_to_refusal`] made a 403. It runs on an
+/// answer that carries the mark and skips every other, by a matcher on the
+/// response's headers: Envoy's mapping of local replies can add a header and
+/// cannot remove one. An agent that sets the mark on its own answer loses
+/// that answer's `location` and nothing else.
+fn drop_location_filter() -> Value {
+    json!({
+        "name": DROP_LOCATION_FILTER,
+        "typed_config": {
+            "@type": format!("{TYPE_URL}/envoy.extensions.common.matching.v3.ExtensionWithMatcher"),
+            "extension_config": {
+                "name": DROP_LOCATION_FILTER,
+                "typed_config": {
+                    "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"),
+                    "mutations": { "response_mutations": [
+                        { "remove": "location" },
+                        { "remove": DRIVER_REDIRECT_MARK },
+                    ] },
+                },
+            },
+            "xds_matcher": { "matcher_list": { "matchers": [{
+                "predicate": { "not_matcher": { "single_predicate": {
+                    "input": {
+                        "name": "mark",
+                        "typed_config": {
+                            "@type": format!("{TYPE_URL}/envoy.type.matcher.v3.HttpResponseHeaderMatchInput"),
+                            "header_name": DRIVER_REDIRECT_MARK,
+                        },
+                    },
+                    "value_match": { "exact": "driver" },
+                } } },
+                "on_match": { "action": {
+                    "name": "skip",
+                    "typed_config": {
+                        "@type": format!("{TYPE_URL}/envoy.extensions.filters.common.matcher.action.v3.SkipFilter"),
+                    },
+                } },
+            }] } },
+        },
     })
 }
 
@@ -1110,6 +1207,61 @@ fn tls_cluster(name: &str, host: &str, port: u16, client: bool, http2: bool) -> 
     })
 }
 
+/// The cluster of a team's session driver, which holds every replica and
+/// sends the door's questions and access log to the one that leads
+/// (design 19.9).
+///
+/// - The team's Service is headless, so `STRICT_DNS` makes each ready
+///   replica's address a host of the cluster, every [`DRIVER_DNS_REFRESH`],
+///   and each replica must show a certificate for the Service's exact name.
+/// - Envoy asks each host every [`DRIVER_HEALTH_INTERVAL`], by gRPC's health
+///   protocol for [`DRIVER_HEALTH_SERVICE`], on the driver's port and over
+///   the same TLS. One `SERVING` makes a host healthy; one other answer, or
+///   none within [`DRIVER_HEALTH_TIMEOUT`], makes it unhealthy and closes
+///   its connections, the access log's stream with them, so that the log
+///   too moves to the new leader.
+/// - Nothing reaches a host that is not healthy. Panic mode, which would
+///   send to every host once half of them fail, is off; a host that DNS adds
+///   is left out until its first check passes; and the checks keep their
+///   pace when the cluster has had no traffic, where Envoy would otherwise
+///   check once a minute.
+/// - With no healthy host the authorisation filter cannot ask, and refuses
+///   the request as when no driver answers (`status_on_error`, 503).
+fn leader_cluster(team: &Name) -> Value {
+    let host = driver_host(team);
+    let mut cluster = tls_cluster(&driver_cluster(team), &host, DRIVER_PORT, true, true);
+    let fields = cluster.as_object_mut().expect("a cluster is an object");
+    fields.insert("dns_refresh_rate".into(), json!(DRIVER_DNS_REFRESH));
+    fields.insert(
+        "close_connections_on_host_health_failure".into(),
+        json!(true),
+    );
+    fields.insert(
+        "common_lb_config".into(),
+        json!({
+            "healthy_panic_threshold": { "value": 0.0 },
+            "ignore_new_hosts_until_first_hc": true,
+        }),
+    );
+    fields.insert(
+        "health_checks".into(),
+        json!([{
+            "timeout": DRIVER_HEALTH_TIMEOUT,
+            "interval": DRIVER_HEALTH_INTERVAL,
+            "no_traffic_interval": DRIVER_HEALTH_INTERVAL,
+            "no_traffic_healthy_interval": DRIVER_HEALTH_INTERVAL,
+            "unhealthy_interval": DRIVER_HEALTH_INTERVAL,
+            "unhealthy_threshold": 1,
+            "healthy_threshold": 1,
+            "grpc_health_check": { "service_name": DRIVER_HEALTH_SERVICE, "authority": host },
+            // A health check's connection offers no ALPN unless told to, and
+            // the driver speaks gRPC, HTTP/2 alone.
+            "tls_options": { "alpn_protocols": ["h2"] },
+        }]),
+    );
+    cluster
+}
+
 /// The cluster that marks the clusters file with its version: the route for
 /// `/routes/<version>` goes to it, and it reaches this pod's readiness
 /// listener, which answers from Envoy itself.
@@ -1169,15 +1321,10 @@ fn clusters(teams: &BTreeSet<&Name>, substrate: &str, version: &str) -> Value {
         }),
     ];
     // A team's session driver answers the door's questions and receives its
-    // access log, on its one port, with the door's certificate.
+    // access log, on its one port, with the door's certificate: at the
+    // replica that leads, which the door finds itself (design 19.9).
     for team in teams {
-        resources.push(tls_cluster(
-            &driver_cluster(team),
-            &driver_host(team),
-            DRIVER_PORT,
-            true,
-            true,
-        ));
+        resources.push(leader_cluster(team));
     }
     // The version of the file, which Envoy's readout
     // `cluster_manager.cds.version_text` takes once it applied every cluster
@@ -1741,13 +1888,14 @@ mod tests {
             order,
             [
                 STRIP_FILTER,
+                DROP_LOCATION_FILTER,
                 "envoy.filters.http.jwt_authn",
                 "ext_authz_claims",
                 "ext_authz_growth",
                 TEAM_FILTER,
                 "envoy.filters.http.router"
             ],
-            "the caller's headers go, the token is checked, the driver is asked, its answer is held to the team, then the router"
+            "the caller's headers go, a driver's redirect loses its location, the token is checked, the driver is asked, its answer is held to the team, then the router"
         );
         for team in ["claims", "growth"] {
             let filter = named(&filters, &format!("ext_authz_{team}"));
@@ -2119,6 +2267,150 @@ mod tests {
             })
             .collect();
         assert_eq!(ports, BTreeSet::from([u64::from(DRIVER_PORT)]));
+    }
+
+    #[test]
+    fn the_door_asks_every_replica_of_a_driver_whether_it_leads_and_asks_the_leader_alone() {
+        // The driver's side answers for this name; a door and drivers of
+        // two releases meet while a release rolls, so it never changes.
+        assert_eq!(DRIVER_HEALTH_SERVICE, "tenir.session_driver.v1.Leader");
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let clusters = resources(&config, "cds.yaml");
+        for team in ["claims", "growth"] {
+            let host = format!("session-driver.tenir-runs-{team}.svc");
+            let driver = named(&clusters, &format!("driver_{team}"));
+            assert_eq!(
+                driver["type"], "STRICT_DNS",
+                "each address of the headless Service is a host"
+            );
+            assert_eq!(driver["dns_refresh_rate"], DRIVER_DNS_REFRESH);
+            let checks = driver["health_checks"].as_array().unwrap();
+            assert_eq!(checks.len(), 1);
+            let check = &checks[0];
+            for field in [
+                "interval",
+                "no_traffic_interval",
+                "no_traffic_healthy_interval",
+                "unhealthy_interval",
+            ] {
+                assert_eq!(
+                    check[field], DRIVER_HEALTH_INTERVAL,
+                    "{field}: every second, with traffic or without"
+                );
+            }
+            assert_eq!(DRIVER_HEALTH_INTERVAL, "1s");
+            assert_eq!(check["timeout"], DRIVER_HEALTH_TIMEOUT);
+            assert_eq!(DRIVER_HEALTH_TIMEOUT, "1s");
+            assert_eq!(check["healthy_threshold"], 1, "used after one SERVING");
+            assert_eq!(
+                check["unhealthy_threshold"], 1,
+                "dropped after one other answer, or none"
+            );
+            assert_eq!(
+                check["grpc_health_check"],
+                serde_json::json!({ "service_name": DRIVER_HEALTH_SERVICE, "authority": host }),
+                "gRPC's health protocol, for the leader's service"
+            );
+            assert_eq!(
+                check["tls_options"]["alpn_protocols"],
+                serde_json::json!(["h2"])
+            );
+            assert!(
+                check.get("transport_socket_match_criteria").is_none()
+                    && driver.get("transport_socket_matches").is_none(),
+                "the checks go over the cluster's own TLS, to the driver's own port"
+            );
+            assert!(
+                check.get("http_health_check").is_none() && check.get("tcp_health_check").is_none()
+            );
+            let lb = &driver["common_lb_config"];
+            assert_eq!(
+                lb["healthy_panic_threshold"]["value"], 0.0,
+                "no panic mode: never a question to a replica that does not lead"
+            );
+            assert_eq!(lb["ignore_new_hosts_until_first_hc"], true);
+            assert_eq!(driver["close_connections_on_host_health_failure"], true);
+            // The rest is the driver's cluster as before: its one port, its
+            // exact name, the door's certificate.
+            assert_eq!(driver["transport_socket"]["typed_config"]["sni"], host);
+        }
+        // No other cluster is checked: what a platform with tasks alone
+        // reaches is as it was.
+        for cluster in &clusters {
+            let name = cluster["name"].as_str().unwrap();
+            if !name.starts_with("driver_") {
+                assert!(cluster.get("health_checks").is_none(), "{name}");
+                assert!(cluster.get("common_lb_config").is_none(), "{name}");
+            }
+        }
+        // With no replica that leads, the request is refused as when no
+        // driver answers.
+        for filter in http_filters(&config) {
+            if filter["name"].as_str().unwrap().starts_with("ext_authz_") {
+                assert_eq!(
+                    filter["typed_config"]["status_on_error"]["code"],
+                    "ServiceUnavailable"
+                );
+                assert_eq!(filter["typed_config"]["failure_mode_allow"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_s_redirect_becomes_a_refusal_without_location_and_an_agent_s_stays_as_it_was() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let mappers = manager(&config)["local_reply_config"]["mappers"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            mappers.len(),
+            1,
+            "one mapping, and every other local reply as it was"
+        );
+        let mapper = &mappers[0];
+        assert_eq!(
+            mapper["filter"],
+            serde_json::json!({ "and_filter": { "filters": [
+                { "response_flag_filter": { "flags": ["UAEX"] } },
+                { "status_code_filter": { "comparison": { "op": "GE",
+                    "value": { "default_value": 300, "runtime_key": "door.driver_redirect.lowest" } } } },
+                { "status_code_filter": { "comparison": { "op": "LE",
+                    "value": { "default_value": 399, "runtime_key": "door.driver_redirect.highest" } } } },
+            ] } }),
+            "the authorisation filter's own refusals, with a redirect's status, and no answer of an agent's"
+        );
+        assert_eq!(mapper["status_code"], 403);
+        assert_eq!(
+            mapper["headers_to_add"][0]["header"],
+            serde_json::json!({ "key": DRIVER_REDIRECT_MARK, "value": "driver" })
+        );
+        assert!(mapper.get("body").is_none(), "the driver's body stays");
+        let filters = http_filters(&config);
+        let drop = named(&filters, DROP_LOCATION_FILTER);
+        assert_eq!(
+            drop["typed_config"]["extension_config"]["typed_config"]["mutations"],
+            serde_json::json!({ "response_mutations": [
+                { "remove": "location" },
+                { "remove": DRIVER_REDIRECT_MARK },
+            ] })
+        );
+        let matcher = &drop["typed_config"]["xds_matcher"]["matcher_list"]["matchers"][0];
+        assert_eq!(
+            matcher["predicate"]["not_matcher"]["single_predicate"]["input"]["typed_config"]["header_name"],
+            DRIVER_REDIRECT_MARK,
+            "skipped on every answer without the mark"
+        );
+        assert!(
+            matcher["on_match"]["action"]["typed_config"]["@type"]
+                .as_str()
+                .unwrap()
+                .ends_with("SkipFilter")
+        );
+        // The mark is the door's: a caller cannot send it to a driver or an
+        // agent.
+        assert!(DRIVER_REDIRECT_MARK.starts_with("tenir-door-"));
+        assert!(CALLER_PREFIXES.contains(&"tenir-door-"));
     }
 
     #[test]
@@ -2553,6 +2845,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 STRIP_FILTER,
+                DROP_LOCATION_FILTER,
                 "envoy.filters.http.jwt_authn",
                 TEAM_FILTER,
                 "envoy.filters.http.router"

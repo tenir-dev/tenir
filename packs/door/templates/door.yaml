@@ -97,7 +97,7 @@ spec:
         # image and arguments come from crates/tenir-packs/src/render/door.rs
         # (tenir_image, KEY_RELAY). It has no readiness probe: the door is
         # ready while Envoy serves, and Envoy holds the keys it last fetched.
-        # It stops no sooner than Envoy does: it waits as long as Envoy's
+        # It stops after Envoy does: it waits a second longer than Envoy's
         # container before it ends, so that Envoy can fetch keys for as long
         # as it serves (design 19.4). The wait is the kubelet's own sleep:
         # the image has no shell.
@@ -107,7 +107,7 @@ spec:
           lifecycle:
             preStop:
               sleep:
-                seconds: 10
+                seconds: 11
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -8,7 +8,8 @@
 // just enough for the job to see what the door sends and what it lets
 // through.
 //
-//	standin driver --listen 127.0.0.3:9001 --team growth --cert … --key … --ca … --out <dir>
+//	standin driver --listen 127.0.0.3:9001 --team growth --cert … --key … --ca … --out <dir> \
+//	  --health-service <name> [--health-file <file>]
 //	standin router --listen 127.0.0.4:443 --cert … --key … --ca … --out <dir>
 //	standin issuer --listen 127.0.0.5:443 --cert … --key … --jwks <file>
 //	standin apiserver --listen 127.0.0.6:443 --cert … --key … --jwks <file> --discovery <file> --out <dir>
@@ -40,6 +41,14 @@
 //	deny             denied, 403
 //	redirect         denied, 307, with location: https://elsewhere.example/from-the-driver
 //
+// The driver also serves gRPC's health protocol on the same port, as a
+// driver does (design 19.9). It answers `grpc.health.v1.Health/Check` for
+// the service --health-service, and NOT_FOUND for any other. Its answer is
+// SERVING when there is no --health-file, and otherwise what the file holds
+// when asked: SERVING if it says so, NOT_SERVING for anything else, so that
+// the job can change a replica's answer while it runs. It writes each health
+// check to <out>/health.jsonl: the time, the service asked and the answer.
+//
 // A request with the header `x-test-set-cookie` has its driver's answer,
 // whatever it is, add the response header `set-cookie: from-the-driver=1`
 // and the marker `x-test-cookie-sent-by-driver: 1` beside it, and the
@@ -54,7 +63,8 @@
 //
 // It writes each check it got to <out>/checks.jsonl, with the request's
 // headers, path, context extensions and metadata, and each access log
-// entry to <out>/access.jsonl, one JSON object a line.
+// entry to <out>/access.jsonl, one JSON object a line. Each line of the three
+// files has `ms`, the time it was written in milliseconds since the epoch.
 //
 // The router echoes, as JSON, the request it got: its method, path and
 // headers. It asks for the door's client certificate, and writes each
@@ -83,6 +93,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	accesslog "github.com/envoyproxy/go-control-plane/envoy/service/accesslog/v3"
@@ -91,7 +102,10 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/code"
 	"google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -110,6 +124,8 @@ func main() {
 	out := flags.String("out", "", "where to write what came in")
 	jwks := flags.String("jwks", "", "the issuer's key set")
 	discovery := flags.String("discovery", "", "the API server's discovery document")
+	healthService := flags.String("health-service", "", "the service the driver answers in gRPC's health protocol")
+	healthFile := flags.String("health-file", "", "the file that holds the driver's health answer")
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		log.Fatal(err)
 	}
@@ -130,7 +146,7 @@ func main() {
 	}
 	switch mode {
 	case "driver":
-		driver(*listen, config, *team, *out)
+		driver(*listen, config, *team, *out, *healthService, *healthFile)
 	case "router":
 		serve(*listen, config, router(*out))
 	case "issuer":
@@ -257,6 +273,7 @@ func (s *authServer) answer(_ context.Context, req *auth.CheckRequest) (*auth.Ch
 	metadata, _ := protojson.Marshal(req.GetAttributes().GetMetadataContext())
 	context := req.GetAttributes().GetContextExtensions()
 	s.checks.write(map[string]any{
+		"ms":       time.Now().UnixMilli(),
 		"team":     s.team,
 		"path":     asked.GetPath(),
 		"query":    asked.GetQuery(),
@@ -366,6 +383,7 @@ func (s *logServer) StreamAccessLogs(stream accesslog.AccessLogService_StreamAcc
 		for _, entry := range message.GetHttpLogs().GetLogEntry() {
 			request := entry.GetRequest()
 			s.entries.write(map[string]any{
+				"ms":      time.Now().UnixMilli(),
 				"team":    s.team,
 				"log":     message.GetIdentifier().GetLogName(),
 				"path":    request.GetPath(),
@@ -377,11 +395,41 @@ func (s *logServer) StreamAccessLogs(stream accesslog.AccessLogService_StreamAcc
 	}
 }
 
-func driver(listen string, config *tls.Config, team, out string) {
+// healthServer answers gRPC's health protocol for one service, as the file
+// says when asked.
+type healthServer struct {
+	healthpb.UnimplementedHealthServer
+	service string
+	file    string
+	seen    *lines
+}
+
+func (h *healthServer) Check(_ context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	answer := healthpb.HealthCheckResponse_SERVING
+	if h.file != "" {
+		text, err := os.ReadFile(h.file)
+		if err != nil || strings.TrimSpace(string(text)) != "SERVING" {
+			answer = healthpb.HealthCheckResponse_NOT_SERVING
+		}
+	}
+	if req.GetService() != h.service {
+		h.seen.write(map[string]any{"ms": time.Now().UnixMilli(), "service": req.GetService(), "answer": "NOT_FOUND"})
+		return nil, grpcstatus.Errorf(codes.NotFound, "no service %q", req.GetService())
+	}
+	h.seen.write(map[string]any{"ms": time.Now().UnixMilli(), "service": req.GetService(), "answer": answer.String()})
+	return &healthpb.HealthCheckResponse{Status: answer}, nil
+}
+
+func driver(listen string, config *tls.Config, team, out, healthService, healthFile string) {
+	if healthService == "" {
+		log.Fatal("driver: --health-service is required")
+	}
 	config.NextProtos = []string{"h2"}
 	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
 	auth.RegisterAuthorizationServer(server, &authServer{team: team, checks: &lines{path: filepath.Join(out, "checks.jsonl")}})
 	accesslog.RegisterAccessLogServiceServer(server, &logServer{team: team, entries: &lines{path: filepath.Join(out, "access.jsonl")}})
+	healthpb.RegisterHealthServer(server, &healthServer{service: healthService, file: healthFile,
+		seen: &lines{path: filepath.Join(out, "health.jsonl")}})
 	socket, err := net.Listen("tcp", listen)
 	if err != nil {
 		log.Fatal(err)
