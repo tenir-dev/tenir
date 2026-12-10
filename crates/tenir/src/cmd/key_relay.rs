@@ -32,17 +32,28 @@
 //!   connections are limited.
 //! - It logs one line when what it serves changes, not one a fetch.
 //!
-//! **The command line is a contract with every later release.** The door's
-//! Deployment names this command with the arguments that the release which
-//! rendered it wrote (`tenir_packs::render::door::key_relay_args`). When
-//! Tenir updates itself, the relay's container gets the new image first and
-//! keeps the previous release's arguments until the door is rendered again.
-//! So a flag, once released, is never removed, renamed, made stricter or
-//! given another meaning; a new flag is optional, with a default that does
-//! what the release before did. `--issuer` is required, as it was when first
-//! released, and every release writes it. The test
-//! `every_released_command_line_still_parses` holds the command lines that
-//! releases wrote: add to it, never change what is there.
+//! What it refuses at start, each with the reason, so that a value no
+//! release would write cannot reach a running relay: `--keep` of zero, a
+//! `--keep` shorter than `--every`, an `--every` longer than an hour or a
+//! `--keep` longer than a day (and so any whose arithmetic on the clock would
+//! overflow), and a `--discovery-url` and a `--jwks-url` that do not share
+//! scheme, host and port: the pod's token goes to one server.
+//!
+//! **The command line is a contract with every later release** (design
+//! 19.4). The door's Deployment names this command with the arguments that
+//! the release which rendered it wrote
+//! (`tenir_packs::render::door::key_relay_args`). When Tenir updates itself,
+//! the relay's container gets the new image first and keeps the previous
+//! release's arguments until the door is rendered again. So **a flag, once
+//! released, is never removed, never made stricter, and never changes its
+//! default**, nor is it renamed or given another meaning; a new flag is
+//! optional, with a default that does what the release before did. A roll
+//! back runs the other way: the door is rendered again for the older release
+//! first, since an older command refuses a flag it does not know. `--issuer`
+//! is required, as it was when first released, and every release writes it.
+//! The test `every_released_command_line_still_parses` holds the command
+//! lines that releases wrote, and the renderer's own among them: add to it,
+//! never change what is there.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -61,7 +72,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 /// Every flag here is read by later releases' images with this release's
-/// arguments: never remove or change one (see the module's documentation).
+/// arguments: a flag, once released, is never removed, never made stricter,
+/// and never changes its default (see the module's documentation).
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct KeyRelay {
     /// The address to serve on: a loopback address, or the relay refuses to
@@ -157,18 +169,59 @@ impl KeyRelay {
         if self.every.is_zero() {
             bail!("--every: more than nothing");
         }
+        if self.every > MAX_EVERY {
+            bail!(
+                "--every {}s: at most {}s; the relay fetches at least once an hour",
+                self.every.as_secs(),
+                MAX_EVERY.as_secs()
+            );
+        }
+        if self.keep.is_zero() {
+            bail!("--keep: more than nothing; with none the relay would serve no key set");
+        }
+        if self.keep < self.every {
+            bail!(
+                "--keep {}s is shorter than --every {}s: the relay would serve the last good set for {}s of each {}s",
+                self.keep.as_secs(),
+                self.every.as_secs(),
+                self.keep.as_secs(),
+                self.every.as_secs()
+            );
+        }
+        if self.keep > MAX_KEEP {
+            bail!(
+                "--keep {}s: at most {}s; a key rotated out is trusted no longer than a day",
+                self.keep.as_secs(),
+                MAX_KEEP.as_secs()
+            );
+        }
+        // Within the bounds above this cannot fail; it is the clock's own
+        // limit, checked where the relay adds to it.
+        let now = Instant::now();
+        if now.checked_add(self.every).is_none() || now.checked_add(self.keep).is_none() {
+            bail!("--every or --keep: too long for the clock");
+        }
         if self.max_bytes == 0 {
             bail!("--max-bytes: more than nothing");
         }
         if self.issuer.is_empty() {
             bail!("--issuer: the issuer the door was rendered for");
         }
+        let jwks = https("--jwks-url", &self.jwks_url)?;
+        let discovery = https("--discovery-url", &self.discovery_url)?;
+        if jwks.origin() != discovery.origin() {
+            bail!(
+                "--discovery-url {} and --jwks-url {} name two servers: the pod's token goes to one server, so both share scheme, host and port",
+                self.discovery_url,
+                self.jwks_url
+            );
+        }
         Ok(Settings {
             listen: self.listen,
             path: self.path.clone(),
             source: Source {
-                jwks: https("--jwks-url", &self.jwks_url)?,
-                discovery: https("--discovery-url", &self.discovery_url)?,
+                jwks,
+                discovery,
                 issuer: self.issuer.clone(),
                 token_file: self.token_file.clone(),
                 ca_file: self.ca_file.clone(),
@@ -200,6 +253,10 @@ fn https(flag: &str, text: &str) -> anyhow::Result<Url> {
 
 /// The longest one request to the API server may take.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest `--every` the relay takes.
+const MAX_EVERY: Duration = Duration::from_secs(60 * 60);
+/// The longest `--keep` the relay takes.
+const MAX_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How the relay's port holds out against a slow or stuck client.
 #[derive(Debug, Clone, Copy)]
@@ -210,12 +267,17 @@ struct Limits {
     head_bytes: usize,
     /// The longest a connection is kept, from its accept to its answer.
     time: Duration,
+    /// How long `accept` may fail, with no connection accepted between,
+    /// before the relay ends with the reason, so that the kubelet restarts
+    /// it.
+    accept_failing: Duration,
 }
 
 const LIMITS: Limits = Limits {
     connections: 16,
     head_bytes: 8 * 1024,
     time: Duration::from_secs(5),
+    accept_failing: Duration::from_secs(30),
 };
 
 pub fn run(args: &KeyRelay) -> anyhow::Result<ExitCode> {
@@ -252,7 +314,10 @@ pub fn run(args: &KeyRelay) -> anyhow::Result<ExitCode> {
 }
 
 /// Fetches and serves until `stop` resolves, saying each change of what it
-/// serves to `say`.
+/// serves to `say`. Serving is a task of its own, so that a fetch's work,
+/// reading the token and the CA and building its TLS settings, never holds
+/// the listener. It ends with the reason when serving does: an `accept` that
+/// fails for good.
 async fn relay(
     settings: Settings,
     listener: TcpListener,
@@ -263,11 +328,26 @@ async fn relay(
         settings.keep,
         settings.source.issuer.clone(),
     )));
-    tokio::select! {
+    let mut serving = tokio::spawn(serve(
+        listener,
+        settings.path.into(),
+        relay.clone(),
+        settings.limits,
+    ));
+    let ended = tokio::select! {
         () = stop => Ok(()),
         () = keep_fetching(&settings.source, &relay, settings.every, say) => Ok(()),
-        served = serve(listener, settings.path.into(), relay.clone(), settings.limits) => served,
-    }
+        served = &mut serving => {
+            return match served {
+                Ok(served) => served,
+                Err(e) => Err(anyhow::anyhow!("serving: {e}")),
+            };
+        }
+    };
+    // The listener goes with the task: the port is closed once this returns.
+    serving.abort();
+    let _ = serving.await;
+    ended
 }
 
 /// Fetches every `every`, and wakes besides when the last good set expires,
@@ -279,13 +359,15 @@ async fn keep_fetching(
     mut say: impl FnMut(String),
 ) {
     let mut said = Said::default();
-    let mut next = Instant::now();
+    // When the next fetch is due; none, at first, or if the clock could not
+    // hold it (refused at start, so never): fetch now.
+    let mut next: Option<Instant> = None;
     loop {
         let now = Instant::now();
-        if now >= next {
+        if next.is_none_or(|next| now >= next) {
             let fetched = source.fetch().await;
             lock(relay).record(fetched, Instant::now(), jiff::Timestamp::now());
-            next = now + every;
+            next = now.checked_add(every);
         }
         let now = Instant::now();
         let (state, expires) = {
@@ -295,8 +377,10 @@ async fn keep_fetching(
         if let Some(line) = said.change(state) {
             say(line);
         }
-        let wake = expires.map_or(next, |e| e.min(next));
-        tokio::time::sleep_until(wake.into()).await;
+        match next.into_iter().chain(expires).min() {
+            Some(wake) => tokio::time::sleep_until(wake.into()).await,
+            None => tokio::time::sleep(every).await,
+        }
     }
 }
 
@@ -336,8 +420,15 @@ impl Source {
     }
 
     async fn try_fetch(&self) -> Result<Fetched, String> {
-        let client = self.client()?;
-        let token = self.token()?;
+        // The files are read, and the TLS settings built, on a thread for
+        // blocking work, so that a slow read holds no thread that serves.
+        let files = self.clone();
+        let (client, token) = tokio::task::spawn_blocking(move || {
+            let client = files.client()?;
+            Ok::<_, String>((client, files.token()?))
+        })
+        .await
+        .map_err(|e| format!("reading the token and the CA: {e}"))??;
         let discovery = self.get(&client, &self.discovery, &token).await?;
         let issuer = issuer(&discovery).map_err(|why| format!("{}: {why}", self.discovery))?;
         if issuer != self.issuer {
@@ -481,7 +572,8 @@ fn issuer(document: &[u8]) -> Result<String, String> {
         .ok_or_else(|| "the discovery document names no issuer".to_owned())
 }
 
-/// A key set the relay serves: JSON, with a `keys` array of at least one key.
+/// A key set the relay serves: JSON, with a `keys` array of at least one key,
+/// each a JSON object with a `kty`.
 fn check_keys(body: &[u8]) -> Result<(), String> {
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("the key set is not JSON: {e}"))?;
@@ -494,6 +586,13 @@ fn check_keys(body: &[u8]) -> Result<(), String> {
     }
     if !keys.iter().all(serde_json::Value::is_object) {
         return Err("the key set holds a key that is not a JSON object".to_owned());
+    }
+    if !keys.iter().all(|key| {
+        key.get("kty")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kty| !kty.is_empty())
+    }) {
+        return Err("the key set holds a key with no `kty`".to_owned());
     }
     Ok(())
 }
@@ -622,7 +721,7 @@ impl Relay {
         if matches!(self.now, Condition::OtherIssuer(_)) {
             return None;
         }
-        let end = self.last.as_ref()?.at + self.keep;
+        let end = self.last.as_ref()?.at.checked_add(self.keep)?;
         (end > now).then_some(end)
     }
 }
@@ -650,7 +749,9 @@ impl Said {
 
 /// Serves `GET path` on the listener until dropped. A connection holds a
 /// permit from its accept to its end, so no more than `connections` are
-/// open, and each ends after `time` whatever its client does.
+/// open, and each ends after `time` whatever its client does. It returns,
+/// with the reason, when `accept` has failed for `accept_failing` with no
+/// connection accepted between.
 async fn serve(
     listener: TcpListener,
     path: Arc<str>,
@@ -658,7 +759,7 @@ async fn serve(
     limits: Limits,
 ) -> anyhow::Result<()> {
     let open = Arc::new(Semaphore::new(limits.connections));
-    let mut failing = false;
+    let mut failing = Failing::new(limits.accept_failing);
     loop {
         let permit = open
             .clone()
@@ -667,13 +768,12 @@ async fn serve(
             .context("the connections' permits")?;
         let stream = match listener.accept().await {
             Ok((stream, _)) => {
-                failing = false;
+                failing.accepted();
                 stream
             }
             Err(e) => {
-                if !failing {
+                if failing.failed(&e, Instant::now())? {
                     eprintln!("tenir key-relay: accepting a connection: {e}");
-                    failing = true;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
@@ -689,6 +789,43 @@ async fn serve(
             )
             .await;
         });
+    }
+}
+
+/// A run of failed `accept`s: since when, with none accepted between.
+#[derive(Debug)]
+struct Failing {
+    limit: Duration,
+    since: Option<Instant>,
+}
+
+impl Failing {
+    fn new(limit: Duration) -> Failing {
+        Failing { limit, since: None }
+    }
+
+    fn accepted(&mut self) {
+        self.since = None;
+    }
+
+    /// Takes in a failed `accept` at `now`: whether it is the first of a run,
+    /// to be said, or the reason the relay ends, once the run has lasted
+    /// `limit`. A failure that lasts is not one that waiting mends, and a
+    /// relay that cannot accept serves nothing: it ends, so that the kubelet
+    /// restarts it.
+    fn failed(&mut self, error: &std::io::Error, now: Instant) -> anyhow::Result<bool> {
+        let Some(since) = self.since else {
+            self.since = Some(now);
+            return Ok(true);
+        };
+        let lasted = now.saturating_duration_since(since);
+        if lasted >= self.limit {
+            bail!(
+                "accepting a connection has failed for {}s, with none accepted: {error}",
+                lasted.as_secs()
+            );
+        }
+        Ok(false)
     }
 }
 
