@@ -1,7 +1,0 @@
-# growth's memory goes from 16Gi to 2Gi: ten sessions of release-helper at 1Gi no longer fit. The gate refuses and names the agent.
-base: agents-accepted
-author: avery
-approvals: []
-passes: false
-expect:
-  - { change: "charter lab changed: allocations", outcome: refused, why: "agent growth/release-helper: 10 sessions of 500m CPU and 1Gi exceed growth's allocation" }

@@ -4,4 +4,4 @@ author: avery
 approvals: []
 passes: false
 expect:
-  - { change: "charter lab changed: credentials, reach", outcome: refused, why: "agent growth/release-helper: reach.model names growth-openai, which the charter's credentials do not define" }
+  - { change: "charter lab changed: credentials, reach", outcome: refused, why: "would leave 2 accepted agents that Tenir could no longer render: agent growth/digest-bot: reach.model names growth-openai, which the charter's credentials do not define. agent growth/release-helper: reach.model names" }

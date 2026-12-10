@@ -338,26 +338,23 @@ pub(crate) fn read_charter(file: &Path) -> anyhow::Result<Charter> {
 }
 
 /// The worker pool that the charter's allocations make room for: its
-/// teams' and its draft's. This is an estimate from the charter, not the
-/// planner's rule (`tenir-keeper`'s `plan`). The planner builds a pool when
-/// the record holds a task or an agent, and counts every accepted
-/// workload's own allocation in it, an agent's `atOnce` sessions as a task's
-/// runs. Preflight judges before any workload is accepted, so it reads what
-/// the charter allows instead.
+/// teams' and its draft's. It follows the planner's rule (`tenir-keeper`'s
+/// `plan`): the planner builds a pool when the record holds a task or an
+/// agent, and counts every accepted workload's allocation in it, an agent's
+/// `atOnce` sessions as a task's runs. Preflight judges before any workload
+/// is accepted, so it reads what the charter allows instead: a charter that
+/// lets tasks or agents run is counted from its teams' allocations and its
+/// draft's, as a charter of tasks has always been, because a team's
+/// allocation is the share that its agents' running sessions are counted
+/// against, as its tasks' runs are. A charter that lets neither run has none
+/// built from them: the pool's least.
 ///
-/// - A charter that lets tasks run, and no agent, is counted from its
-///   teams' allocations and its draft's, a worker for each run a team's
-///   `atOnce` allows.
-/// - A charter that lets agents run counts a team at the most sessions that
-///   the charter lets it run at once, where that is above its `atOnce`: a
-///   team's `atOnce` counts runs, and an agent's own `atOnce` is held to the
-///   team's CPU and memory alone, so sixteen small sessions fit a team with
-///   `atOnce: 3`. The bound is the team's CPU and memory against the
-///   smallest session, and its cap on sessions where it has one
-///   (`sizing::charter_pool_with_agents`). The pool says that it is an
-///   estimate, and preflight's output does too.
-/// - A charter that lets neither run has none built from them: the pool's
-///   least.
+/// For a charter that lets agents run the count is an estimate, and the pool
+/// says so (row B8): a team's `atOnce` counts its tasks' runs, and the planner
+/// counts each accepted agent's own `atOnce`, which the gate holds to the
+/// team's CPU and memory alone. Agents with many small sessions need more
+/// workers than the charter's `atOnce` says. The count is the same as for
+/// tasks; the pool carries only the words.
 fn pool_of(charter: &Charter) -> PoolSize {
     if !charter
         .may_run
@@ -366,22 +363,19 @@ fn pool_of(charter: &Charter) -> PoolSize {
     {
         return sizing::charter_pool([], None);
     }
-    let teams = charter
-        .allocations
-        .iter()
-        .filter(|(name, _)| name.as_str() != DRAFT)
-        .map(|(_, allocation)| allocation);
-    // A charter that lets agents run is an estimate (row B8): the planner
-    // counts each accepted agent's own `atOnce`, the charter bounds it.
-    if charter
+    let mut size = sizing::charter_pool(
+        charter
+            .allocations
+            .iter()
+            .filter(|(name, _)| name.as_str() != DRAFT)
+            .map(|(_, allocation)| allocation),
+        charter.draft_allocation(),
+    );
+    size.estimated = charter
         .may_run
         .iter()
-        .any(|m| matches!(m.kind, WorkloadType::Agent))
-    {
-        sizing::charter_pool_with_agents(teams, charter.draft_allocation())
-    } else {
-        sizing::charter_pool(teams, charter.draft_allocation())
-    }
+        .any(|m| matches!(m.kind, WorkloadType::Agent));
+    size
 }
 
 /// What preflight judges with, from the charter: Agent Substrate's database
@@ -911,9 +905,9 @@ mod tests {
         )
     }
 
-    /// A charter that lets tasks run counts exactly as before and says no
-    /// estimate; one that lets agents run counts each team at the most
-    /// sessions the charter lets it run, an estimate; neither is the least.
+    /// A charter that lets agents run and no task has its pool counted from
+    /// its allocations, as the planner builds one for an agent alone; one
+    /// that lets tasks run counts exactly as before; neither is the least.
     #[test]
     fn the_pool_is_counted_for_a_charter_that_allows_agents() {
         let least = (1, "500m".to_owned(), "512Mi".to_owned());
@@ -924,57 +918,41 @@ mod tests {
             (6, "1250m".to_owned(), "3328Mi".to_owned()),
             "tasks only"
         );
-        assert!(!pool_of(&allowing("task")).estimated, "tasks: no estimate");
-        // growth: 4 CPU, 8Gi, atOnce 3 -> min(4000/250, 8192/256) = 16 sessions;
-        // claims: 2 CPU, 4Gi, atOnce 1 -> min(8, 16) = 8; the draft's one run.
-        let agents = pool("agent");
+        assert!(tasks.0 > 1, "tasks have room counted: {tasks:?}");
         assert_eq!(
-            agents,
-            (1 + 16 + 8 + 1, "1250m".to_owned(), "3328Mi".to_owned()),
-            "agents: the bound where it is above atOnce"
+            pool("agent"),
+            tasks,
+            "agents alone are counted as tasks are"
         );
-        assert_eq!(pool("task agent"), agents, "both");
-        assert!(pool_of(&allowing("agent")).estimated, "agents: an estimate");
-        assert_ne!(agents, least);
+        assert_eq!(pool("task agent"), tasks, "both");
+        assert_ne!(pool("agent"), least);
     }
 
     /// Row B8's example: an agent of sixteen small sessions in a team with
-    /// `atOnce: 3`. The planner builds a worker for each of the sixteen where
-    /// the team's `atOnce` counts three; preflight counts the team at what its
-    /// CPU and memory bound, so that it does not pass a cluster with no room
-    /// for the sixteen, and says that the count is an estimate.
+    /// `atOnce: 3`. The planner builds a worker for each session; preflight
+    /// counts the team's `atOnce`, as it counts for tasks, so it does not
+    /// know the sixteen. It says so: the count is an estimate from the
+    /// charter's `atOnce`, and agents with many small sessions need more.
     #[test]
-    fn sixteen_small_sessions_in_a_team_of_three_are_counted() {
-        let mut charter = allowing("agent");
-        charter
-            .allocations
-            .retain(|name, _| name.as_str() != "claims");
-        let size = pool_of(&charter);
-        // The planner: 16 sessions, a worker each, one for the canary and the
-        // trial's.
-        let planner = 1 + 16 + 1;
-        assert!(
-            size.replicas >= planner,
-            "preflight counts {} workers, the planner {planner}",
-            size.replicas
-        );
-        assert!(size.estimated);
-        let tasks = pool_of(&allowing("task"));
-        assert!(
-            size.replicas > tasks.replicas,
-            "more than the team's atOnce"
-        );
-    }
-
-    /// The estimate is said in preflight's output, and only where it is one.
-    #[test]
-    fn the_output_says_the_count_is_an_estimate() {
-        let said = |types: &str| {
+    fn the_count_for_agents_is_the_charters_and_says_it_is_an_estimate() {
+        let words = |types: &str| {
             let pool = pool_of(&allowing(types));
-            let finding = platform_room([], &[], Some(&pool), &Observations::default());
-            finding.reason.contains("is an estimate")
+            platform_room([], &[], Some(&pool), &Observations::default()).reason
         };
-        assert!(said("agent"));
-        assert!(!said("task"));
+        // The count is what the charter's atOnce gives, for agents as for
+        // tasks: the lab charter asks room for 6 workers.
+        assert_eq!(pool("agent").0, 6);
+        assert_eq!(pool("agent"), pool("task"));
+        let said = words("agent");
+        assert!(
+            said.contains(
+                "the worker count is an estimate from the charter's atOnce: the planner counts \
+                 each accepted agent's own atOnce, so agents with many small sessions need more workers"
+            ),
+            "{said}"
+        );
+        // A charter with tasks only gets the words it always got.
+        assert!(!words("task").contains("estimate"));
+        assert!(!pool_of(&allowing("task")).estimated);
     }
 }

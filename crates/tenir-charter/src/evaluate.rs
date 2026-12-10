@@ -253,15 +253,18 @@ impl Judge<'_> {
             return self.decide(vec![self.ops_of_all("only ops add a charter")], "");
         }
         // Before asking ops what the gate would refuse anyway: the accepted
-        // agents that the new charter breaks (design 19.8).
+        // agents whose file the new charter could no longer render (design
+        // 19.8).
         if let Change::CharterChanged { .. } = c.change {
             let broken = self.agents_broken(cluster);
             if !broken.is_empty() {
                 return refused(format!(
-                    "the change would break {} accepted agent{}: {}. Change the agent{} first, or choose another value",
+                    "the change would leave {} accepted agent{} that Tenir could no longer render: {}. Ops can keep the charter's value as it is, or change it so that the agent{} still render{}, or retire the agent{} first",
                     broken.len(),
                     if broken.len() == 1 { "" } else { "s" },
-                    broken.join("; "),
+                    broken.join(". "),
+                    if broken.len() == 1 { "" } else { "s" },
+                    if broken.len() == 1 { "s" } else { "" },
                     if broken.len() == 1 { "" } else { "s" },
                 ));
             }
@@ -387,7 +390,17 @@ impl Judge<'_> {
                 "a new version of a workload is its owner's to accept",
             ));
         }
-        let others = self.team_beside(w);
+        let others: Vec<&Workload> = self
+            .head
+            .workloads
+            .iter()
+            .filter(|(other, dir)| {
+                other.team == w.team
+                    && *other != w
+                    && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+            })
+            .map(|(_, dir)| &dir.workload)
+            .collect();
         for (class, why) in beyond_charter(charter, w, workload, &others) {
             let before = needs.len();
             if let Some(Outcome::Refused { why: rule }) =
@@ -403,36 +416,22 @@ impl Judge<'_> {
         self.decide(needs, &alone)
     }
 
-    /// The team's other workloads in the head that count against its share:
-    /// every one that is more than declared.
-    fn team_beside(&self, w: &WorkloadRef) -> Vec<&Workload> {
-        self.head
-            .workloads
-            .iter()
-            .filter(|(other, dir)| {
-                other.team == w.team
-                    && *other != w
-                    && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
-            })
-            .map(|(_, dir)| &dir.workload)
-            .collect()
-    }
-
-    /// The accepted agents that a change of the charter would break, each
-    /// with the rules it would no longer keep (design 5 and 19.8, row T18).
+    /// The accepted agents whose file a change of the charter would make
+    /// impossible to render, one entry for each agent with all its reasons
+    /// (design 5 and 19.8, rows T18 and T19).
     ///
-    /// A charter change reaches an agent's file through what `agent_file`
-    /// and the gate's agent rules take from the charter: the credential of
-    /// its model (its variable, its host and so the host names of its egress
-    /// rule, and whether the charter still defines it), whether the charter
-    /// still allows agents, and the team's allocation and cap on sessions.
-    /// The header, prefix and key of a credential, the team's reach and its
-    /// callers change what the file holds or what the agent was accepted
-    /// under, but no rule refuses the agent for them: they stay the
-    /// approval's. Each agent is judged with the rules it is judged by when
-    /// it changes itself, against the head's charter, and a rule counts only
-    /// when the base's charter kept it: an agent that already broke a rule
-    /// does not hold up every later change of the charter.
+    /// `agent_file` reads one thing from the charter: the credential of the
+    /// agent's model. So the gate refuses only for that: the credential's
+    /// variable, its host (which sets the agent's host names) and a
+    /// credential the charter no longer defines. A team's allocation, its
+    /// cap on sessions, a charter that stops allowing agents and a team
+    /// removed from the charter do not touch the file. They are ops' own
+    /// document, and the gate does for an agent what it does for a task: the
+    /// change goes to ops, and the agent is judged at its own next change.
+    ///
+    /// Each limit is its own rule, and counts only when the base's charter
+    /// kept it: an agent that already broke a limit does not hide a new fault
+    /// of another one, and does not hold up every later change of the charter.
     ///
     /// A task is not judged: the gate does nothing for a task when the
     /// charter changes under it, and this change leaves that as it is.
@@ -454,12 +453,14 @@ impl Judge<'_> {
             {
                 continue;
             }
-            let others = self.team_beside(w);
-            let before = agent_charter_rules(base, w, workload, &others);
-            for (rule, why) in agent_charter_rules(head, w, workload, &others) {
-                if before.iter().all(|(kept, _)| *kept != rule) {
-                    broken.push(format!("agent {w}: {why}"));
-                }
+            let before = agent_charter_faults(base, w, workload);
+            let new: Vec<String> = agent_charter_faults(head, w, workload)
+                .into_iter()
+                .filter(|(rule, _)| before.iter().all(|(kept, _)| kept != rule))
+                .map(|(_, why)| why)
+                .collect();
+            if !new.is_empty() {
+                broken.push(format!("agent {w}: {}", new.join("; ")));
             }
         }
         broken
@@ -1039,45 +1040,32 @@ fn beyond_charter(
     out
 }
 
-/// The rules of an accepted agent that read the charter, each with a name
-/// that stays the same when the charter changes and the reason it breaks. An
-/// empty list: the charter keeps them all.
-fn agent_charter_rules(
+/// What the charter makes impossible to render for an accepted agent, each
+/// fault with a rule name that stays the same when the charter changes.
+/// An empty list: the agent's file renders.
+///
+/// A fault that only follows from another is not listed: with no credential
+/// defined, the model's host has a rule of its own and the host names grow
+/// by it, which is the missing credential's consequence.
+fn agent_charter_faults(
     charter: &Charter,
     w: &WorkloadRef,
     workload: &Workload,
-    others: &[&Workload],
 ) -> Vec<(&'static str, String)> {
-    let mut rules = Vec::new();
-    if !charter.allows(workload.workload_type, Sandbox::Gvisor) {
-        rules.push((
-            "allowed",
-            format!(
-                "the charter of {} does not allow agents in gVisor sandboxes",
-                charter.cluster
-            ),
-        ));
-    }
+    let mut faults = Vec::new();
     if let Some(model) = &workload.reach.model
-        && !charter.credentials.contains_key(model)
+        && let Err(why) = charter.credential_of(model)
     {
-        rules.push((
-            "credential",
-            format!("reach.model names {model}, which the charter's credentials do not define"),
-        ));
+        faults.push(("credential", why));
     }
-    if let Some(why) = agent_render_limits(w, workload, charter) {
-        rules.push(("render", why));
+    let undefined = !faults.is_empty();
+    for (rule, why) in agent_render_faults(w, workload, charter) {
+        if undefined && rule == "hostnames" {
+            continue;
+        }
+        faults.push((rule, why));
     }
-    let share: Vec<String> = beyond_charter(charter, w, workload, others)
-        .into_iter()
-        .filter(|(class, _)| *class == ChangeClass::Allocation)
-        .map(|(_, why)| why)
-        .collect();
-    if !share.is_empty() {
-        rules.push(("allocation", share.join("; ")));
-    }
-    rules
+    faults
 }
 
 fn article(kind: &str) -> String {
@@ -1089,45 +1077,50 @@ fn article(kind: &str) -> String {
 /// the gate accepted it: each limit comes from the constant that the record's
 /// own checks of the template hold it to, so that the gate and the render
 /// refuse the same agents. A task is not judged here.
-fn agent_render_limits(w: &WorkloadRef, workload: &Workload, charter: &Charter) -> Option<String> {
+fn agent_render_faults(
+    w: &WorkloadRef,
+    workload: &Workload,
+    charter: &Charter,
+) -> Vec<(&'static str, String)> {
+    let mut faults = Vec::new();
     if !workload.is_agent() {
-        return None;
+        return faults;
     }
     if let Some(allocation) = &workload.allocation {
         if let Err(why) = memory_bytes(&allocation.memory) {
-            return Some(format!("allocation.memory: {why}"));
+            faults.push(("allocation.memory", format!("allocation.memory: {why}")));
         }
         if let Err(why) = cpu_millicores(&allocation.cpu) {
-            return Some(format!("allocation.cpu: {why}"));
+            faults.push(("allocation.cpu", format!("allocation.cpu: {why}")));
         }
     }
     let team = w.team.as_str();
     if team.len() > TEAM_NAME_MAX {
-        return Some(format!(
+        faults.push(("team-name", format!(
             "the team's name has {} characters, and its namespace tenir-runs-<team> must stay within the 63 that a Kubernetes name allows: a team's name is at most {TEAM_NAME_MAX} characters",
             team.len()
-        ));
+        )));
     }
     let image = workload.image.as_str();
     if image.len() > IMAGE_CHARS_MAX {
-        return Some(format!(
+        faults.push(("image", format!(
             "the image reference has {} characters, and Agent Substrate's API accepts at most {IMAGE_CHARS_MAX}",
             image.len()
-        ));
+        )));
     }
     if let Some(ready) = workload.serve.as_ref().and_then(|s| s.ready.as_ref())
         && ready.as_str().len() > READY_PATH_CHARS_MAX
     {
-        return Some(format!(
+        faults.push(("ready", format!(
             "serve.ready has {} characters, and the wakeup probe's path is at most {READY_PATH_CHARS_MAX} in Agent Substrate's API",
             ready.as_str().len()
-        ));
+        )));
     }
     let kept = workload.kept_files().len();
     if kept > KEPT_DIRS_MAX {
-        return Some(format!(
+        faults.push(("keep", format!(
             "keep.files has {kept} directories, and a template has at most {VOLUMES_MAX} volumes, one of them Substrate's trust bundle: keep at most {KEPT_DIRS_MAX}"
-        ));
+        )));
     }
     // The model's host is a rule of its own, as the renderer builds them.
     let credential = workload
@@ -1137,15 +1130,15 @@ fn agent_render_limits(w: &WorkloadRef, workload: &Workload, charter: &Charter) 
         .and_then(|m| charter.credentials.get(m));
     if let Some(variable) = credential.and_then(|c| c.env.as_deref()) {
         if variable == ENV_PORT || variable == ENV_CERT_FILE {
-            return Some(format!(
+            faults.push(("variable-reserved", format!(
                 "the model's credential reads its key from {variable}, which the platform sets for every agent: name another variable in the charter's credential, or reach another model"
-            ));
+            )));
         }
         if variable.len() > ENV_NAME_CHARS_MAX {
-            return Some(format!(
+            faults.push(("variable-length", format!(
                 "the model's credential names a variable of {} characters, and an agent's template holds a variable name of at most {ENV_NAME_CHARS_MAX}: name a shorter variable in the charter's credential, or reach another model",
                 variable.len()
-            ));
+            )));
         }
     }
     let injected = credential.map(|c| c.host.as_str());
@@ -1158,11 +1151,20 @@ fn agent_render_limits(w: &WorkloadRef, workload: &Workload, charter: &Charter) 
         .collect();
     let names = rule_hostnames(hosts.iter().copied()).len();
     if names > HOSTNAMES_MAX {
-        return Some(format!(
+        faults.push(("hostnames", format!(
             "reach.hosts makes {names} host names once each .svc host is listed with its .cluster.local name, and one rule of Agent Substrate's egress policy holds at most {HOSTNAMES_MAX}"
-        ));
+        )));
     }
-    None
+    faults
+}
+
+/// The first thing an agent's file could not hold, as the workload's own
+/// change is judged.
+fn agent_render_limits(w: &WorkloadRef, workload: &Workload, charter: &Charter) -> Option<String> {
+    agent_render_faults(w, workload, charter)
+        .into_iter()
+        .next()
+        .map(|(_, why)| why)
 }
 
 fn same_files(a: &[tenir_record::agent::KeptDir], b: &[tenir_record::agent::KeptDir]) -> bool {
@@ -1193,4 +1195,61 @@ fn no_charter(cluster: &Name) -> Outcome {
     refused(format!(
         "the base revision has no charter for cluster {cluster}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHARTER: &str =
+        include_str!("../../../fixtures/records/trees/agents-accepted/charter/lab.yaml");
+    const DIGEST_BOT: &str = include_str!(
+        "../../../fixtures/records/trees/agents-accepted/workloads/growth/digest-bot/workload.yaml"
+    );
+
+    fn charter(growth_openai: &str) -> Charter {
+        let text = CHARTER.replace(
+            "growth-openai: { host: api.openai.com, env: OPENAI_API_KEY }",
+            &format!("growth-openai: {growth_openai}"),
+        );
+        tenir_record::parse::from_yaml(&text).expect("the charter reads")
+    }
+
+    fn rules(charter: &Charter) -> Vec<&'static str> {
+        let w = WorkloadRef::parse("growth/digest-bot").unwrap();
+        let workload: Workload =
+            tenir_record::parse::from_yaml(DIGEST_BOT).expect("the workload reads");
+        agent_charter_faults(charter, &w, &workload)
+            .into_iter()
+            .map(|(rule, _)| rule)
+            .collect()
+    }
+
+    #[test]
+    fn no_fault_in_the_charter_of_the_tree() {
+        assert_eq!(
+            rules(&charter("{ host: api.openai.com, env: OPENAI_API_KEY }")),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn each_limit_is_its_own_rule_so_an_old_fault_does_not_hide_a_new_one() {
+        // The host moves: api.openai.com gets a rule of its own, 257 names.
+        let before = rules(&charter("{ host: api.example.net, env: OPENAI_API_KEY }"));
+        assert_eq!(before, ["hostnames"]);
+        // Then the variable becomes PORT as well: a second rule, which the
+        // base's fault does not cover.
+        let after = rules(&charter("{ host: api.example.net, env: PORT }"));
+        assert_eq!(after, ["variable-reserved", "hostnames"]);
+        assert!(after.iter().any(|rule| !before.contains(rule)));
+    }
+
+    #[test]
+    fn a_credential_the_charter_does_not_define_is_the_only_cause() {
+        let mut gone = charter("{ host: api.openai.com, env: OPENAI_API_KEY }");
+        gone.credentials.clear();
+        // The host names that grow with the missing credential follow from it.
+        assert_eq!(rules(&gone), ["credential"]);
+    }
 }

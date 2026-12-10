@@ -1,7 +1,0 @@
-# The charter no longer lets agents run, with agents accepted.
-base: agents-accepted
-author: avery
-approvals: []
-passes: false
-expect:
-  - { change: "charter lab changed: mayRun", outcome: refused, why: "does not allow agents in gVisor sandboxes" }
