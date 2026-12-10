@@ -45,9 +45,19 @@
 // driver does (design 19.9). It answers `grpc.health.v1.Health/Check` for
 // the service --health-service, and NOT_FOUND for any other. Its answer is
 // SERVING when there is no --health-file, and otherwise what the file holds
-// when asked: SERVING if it says so, NOT_SERVING for anything else, so that
-// the job can change a replica's answer while it runs. It writes each health
-// check to <out>/health.jsonl: the time, the service asked and the answer.
+// when asked, so that the job can change a replica's answer while it runs:
+//
+//	SERVING [ms]      SERVING, sent ms milliseconds after it was worked out
+//	NOT_SERVING [ms]  NOT_SERVING, the same way; so is anything else
+//	LAST ms           SERVING, worked out when asked, and the replica stops
+//	                  serving at that moment: it writes `NOT_SERVING ms` to
+//	                  the file before it waits ms milliseconds and sends the
+//	                  SERVING it worked out, as a driver whose lease ends just
+//	                  after it answered, with its answer slow to arrive
+//
+// It writes each health check to <out>/health.jsonl: `ms`, when it was asked
+// and worked out its answer; `sent`, when it sent it; the service asked; the
+// answer; and `stopped` on the check whose answer was its last SERVING.
 // While its answer is not SERVING it ends every access log stream it holds,
 // within a tenth of a second, as a driver that does not lead must.
 //
@@ -93,6 +103,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -427,24 +438,60 @@ type healthServer struct {
 	seen    *lines
 }
 
-// answer is the replica's health as its file says now.
-func (h *healthServer) answer() healthpb.HealthCheckResponse_ServingStatus {
-	if h.file != "" {
-		text, err := os.ReadFile(h.file)
-		if err != nil || strings.TrimSpace(string(text)) != "SERVING" {
-			return healthpb.HealthCheckResponse_NOT_SERVING
+// state is what the replica's file says now: its word, and how long its
+// answer waits before it is sent.
+func (h *healthServer) state() (string, time.Duration) {
+	if h.file == "" {
+		return "SERVING", 0
+	}
+	text, err := os.ReadFile(h.file)
+	if err != nil {
+		return "NOT_SERVING", 0
+	}
+	fields := strings.Fields(string(text))
+	if len(fields) == 0 {
+		return "NOT_SERVING", 0
+	}
+	var delay time.Duration
+	if len(fields) > 1 {
+		if ms, err := strconv.Atoi(fields[1]); err == nil {
+			delay = time.Duration(ms) * time.Millisecond
 		}
 	}
-	return healthpb.HealthCheckResponse_SERVING
+	return fields[0], delay
+}
+
+// answer is the replica's health as its file says now. A replica told that
+// its next SERVING is its last still serves until it works that one out.
+func (h *healthServer) answer() healthpb.HealthCheckResponse_ServingStatus {
+	if word, _ := h.state(); word == "SERVING" || word == "LAST" {
+		return healthpb.HealthCheckResponse_SERVING
+	}
+	return healthpb.HealthCheckResponse_NOT_SERVING
 }
 
 func (h *healthServer) Check(_ context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	asked := time.Now().UnixMilli()
+	word, delay := h.state()
 	answer := h.answer()
 	if req.GetService() != h.service {
-		h.seen.write(map[string]any{"ms": time.Now().UnixMilli(), "service": req.GetService(), "answer": "NOT_FOUND"})
+		h.seen.write(map[string]any{"ms": asked, "sent": asked, "service": req.GetService(), "answer": "NOT_FOUND"})
 		return nil, grpcstatus.Errorf(codes.NotFound, "no service %q", req.GetService())
 	}
-	h.seen.write(map[string]any{"ms": time.Now().UnixMilli(), "service": req.GetService(), "answer": answer.String()})
+	stopped := word == "LAST"
+	if stopped {
+		// It stops serving now: every later check, and its access log
+		// streams, see NOT_SERVING, with the same wait.
+		next := filepath.Join(filepath.Dir(h.file), "."+filepath.Base(h.file)+".next")
+		if err := os.WriteFile(next, fmt.Appendf(nil, "NOT_SERVING %d\n", delay.Milliseconds()), 0o644); err != nil {
+			log.Print(err)
+		} else if err := os.Rename(next, h.file); err != nil {
+			log.Print(err)
+		}
+	}
+	time.Sleep(delay)
+	h.seen.write(map[string]any{"ms": asked, "sent": time.Now().UnixMilli(), "service": req.GetService(),
+		"answer": answer.String(), "stopped": stopped})
 	return &healthpb.HealthCheckResponse{Status: answer}, nil
 }
 

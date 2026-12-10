@@ -351,6 +351,27 @@ door=https://127.0.0.1:8443
 lines() { wc -l <"$1" | tr -d ' '; }
 routed() { lines "${out}/router/router.jsonl"; }
 logged() { lines "${out}/driver-$1/access.jsonl"; }
+# Milliseconds since the epoch, from bash's own clock: the runner's `date`
+# gave times out of step with the stand-ins' within each second (run
+# 48444103819).
+now_ms() { echo $((${EPOCHREALTIME/./} / 1000)); }
+
+echo "== a team's driver that nobody has called yet is checked every second"
+# No request has been sent yet: neither team's cluster has had traffic,
+# where Envoy would check once a minute unless told otherwise
+# (no_traffic_interval).
+quiet_start=$(now_ms)
+sleep 5
+quiet_end=$(now_ms)
+for dir in driver-growth driver-claims driver-claims-b; do
+  count=$(jq -s --argjson s "${quiet_start}" --argjson e "${quiet_end}" '[.[] | select(.ms >= $s and .ms <= $e)] | length' \
+    "${out}/${dir}/health.jsonl")
+  echo "no traffic: ${dir} was asked ${count} time(s) whether it leads in $((quiet_end - quiet_start)) ms; its record holds $(lines "${out}/${dir}/checks.jsonl") question(s) and $(lines "${out}/${dir}/access.jsonl") access log line(s)"
+  [[ ! -s "${out}/${dir}/checks.jsonl" && ! -s "${out}/${dir}/access.jsonl" ]] ||
+    fail "no traffic: ${dir} got a question or a log line before the job sent any request"
+  [[ "${count}" -ge 4 ]] || fail "no traffic: ${dir} was asked ${count} time(s) in 5 s, not every second"
+done
+admin /stats | grep -E '^cluster\.driver_(claims|growth)\.(upstream_cx_total|upstream_rq_total|health_check\.(attempt|success|failure)):'
 
 # One request, the status it must get, and its body in ${work}/body.
 expect() {
@@ -875,11 +896,12 @@ echo "== the door finds the leader among a team's driver replicas (design 19.9)"
 # (driver-claims-b), which change places as the leader; one at 127.0.0.9
 # with another team's certificate (driver-claims-wrong), which says it
 # serves; and one at 127.0.0.8 (driver-claims-late), which DNS gives the door
-# only in the fifth case. The job changes a replica's health answer by its
-# file, stops a replica's process, and adds a line to the hosts file. Each
-# case sends claims' requests one after another, and reads which replica got
-# each question from the replicas' own records. The door's settings: a check
-# every second, one answer to change a replica's state, a second's timeout.
+# only in the case of a replica that appears later. The job changes a
+# replica's health answer by its file, stops a replica's process, and adds a
+# line to the hosts file. Each case sends claims' requests, and reads which
+# replica got each question from the replicas' own records. The door's
+# settings, read from its files: a check every second, one answer to change
+# a replica's state, a timeout of half a second.
 cat >"${work}/leader.py" <<'PY'
 import json, sys
 from collections import Counter
@@ -887,8 +909,10 @@ from pathlib import Path
 
 out, work, case, args = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4:]
 REPLICAS = ["driver-claims", "driver-claims-b", "driver-claims-late", "driver-claims-wrong"]
-# How long after a replica said NOT_SERVING a question may still reach it:
-# the time Envoy takes to read the answer and tell its workers.
+# How long after a replica's answer was sent the door may still act on the
+# answer before: the time Envoy takes to read it and tell its workers. A
+# question may reach a replica this long after it said NOT_SERVING, and a
+# request may be refused this long after the new leader said SERVING.
 GRACE_MS = 100
 failed = False
 
@@ -900,16 +924,24 @@ def fail(message):
 
 
 def run(tag):
-    rows = []
+    """The run's requests: (sent, status, name); and each one's time, in ms."""
+    rows, took = [], {}
     for line in (work / f"run-{tag}").read_text().splitlines():
-        ms, code, path = line.split()
-        rows.append((int(ms), code, path.rsplit("/", 1)[-1]))
-    return rows
+        fields = line.split()
+        name = fields[2].rsplit("/", 1)[-1]
+        rows.append((int(fields[0]), fields[1], name))
+        if len(fields) > 3:
+            took[name] = round(float(fields[3]) * 1000)
+    return sorted(rows), took
 
 
 def records(replica, name):
     text = (out / replica / name).read_text()
     return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def sent(check):
+    return check.get("sent", check["ms"])
 
 
 def reached(rows):
@@ -925,8 +957,12 @@ def reached(rows):
     return got
 
 
+def logged(replica, names):
+    return {e["path"].rsplit("/", 1)[-1] for e in records(replica, "access.jsonl")} & names
+
+
 def statuses(rows):
-    return ", ".join(f"{n} x {c}" for c, n in sorted(Counter(code for _, code, _ in rows).items()))
+    return ", ".join(f"{n} x {c}" for c, n in sorted(Counter(code for _, code, _ in rows).items())) or "none"
 
 
 def summary(tag, rows, got):
@@ -934,10 +970,22 @@ def summary(tag, rows, got):
           + ", ".join(f"{r} {len(got[r])}" for r in REPLICAS))
 
 
+def first_answer(replica, since, serving):
+    """When `replica` first sent SERVING (or anything else) after `since`."""
+    return next((sent(h) for h in records(replica, "health.jsonl")
+                 if h["ms"] >= since and (h["answer"] == "SERVING") == serving), None)
+
+
+def only_these(tag, got, allowed):
+    for replica in REPLICAS:
+        if replica not in allowed and got[replica]:
+            fail(f"{tag}: {replica} got {len(got[replica])} question(s)")
+
+
 if case == "only":
     # Every request of the run was answered and asked at `serving` alone.
     tag, serving = args
-    rows = run(tag)
+    rows, _ = run(tag)
     got = reached(rows)
     summary(tag, rows, got)
     if not rows:
@@ -945,18 +993,61 @@ if case == "only":
     for ms, code, name in rows:
         if code != "200" or name not in got[serving]:
             fail(f"{tag}: {name} got {code}, asked at {serving}: {name in got[serving]}")
-    for replica in REPLICAS:
-        if replica != serving and got[replica]:
-            fail(f"{tag}: {replica} got {len(got[replica])} question(s), and it does not lead")
+    only_these(tag, got, [serving])
+
+elif case == "bound":
+    # `replica` worked out SERVING for the last time, stopped serving at that
+    # moment, and sent the answer `timeout` minus a little later; every later
+    # answer is as slow. The door's settings promise that it goes on using
+    # the replica at most `bound` ms after it stopped.
+    tag, replica, bound, timeout, interval = args[0], args[1], int(args[2]), int(args[3]), int(args[4])
+    rows, _ = run(tag)
+    got = reached(rows)
+    summary(tag, rows, got)
+    health = records(replica, "health.jsonl")
+    last = next((h for h in health if h.get("stopped")), None)
+    if last is None:
+        fail(f"{tag}: {replica} never worked out its last SERVING")
+    else:
+        stopped = last["ms"]
+        took = sent(last) - stopped
+        print(f"{tag}: {replica} worked out its last SERVING and stopped serving at s; it sent that answer {took} ms later, "
+              f"within the door's {timeout} ms timeout")
+        if took >= timeout:
+            fail(f"{tag}: the last SERVING took {took} ms, not within the {timeout} ms timeout: "
+                 "the case does not show the slowest answer the door takes")
+        later = [h for h in health if h["ms"] > stopped]
+        if not later:
+            fail(f"{tag}: the door did not ask {replica} again after its last SERVING")
+        else:
+            nxt = later[0]
+            after_answer, after_check = nxt["ms"] - sent(last), nxt["ms"] - stopped
+            if abs(after_answer - interval) <= GRACE_MS:
+                rhythm = "the next check waits an interval after the answer, not after the check"
+            elif abs(after_check - interval) <= GRACE_MS:
+                rhythm = "the next check waits an interval after the check, not after the answer"
+            else:
+                rhythm = "neither an interval after the check nor after the answer"
+            print(f"{tag}: Envoy's next check reached it at s+{after_check} ms, {after_answer} ms after the last answer was sent: "
+                  f"{rhythm}; it answered {nxt['answer']} {sent(nxt) - nxt['ms']} ms later, at s+{sent(nxt) - stopped} ms")
+        after = sorted(ms - stopped for ms in got[replica].values() if ms > stopped)
+        if not after:
+            fail(f"{tag}: {replica} got no question after it stopped serving: the case shows nothing")
+        else:
+            print(f"{tag}: {replica} got {len(after)} question(s) after it stopped serving, the last at s+{after[-1]} ms; "
+                  f"the bound the door renders, an interval and two timeouts: {bound} ms")
+            if after[-1] > bound:
+                fail(f"{tag}: {replica} got a question {after[-1]} ms after it stopped serving, past the {bound} ms the door renders")
+    only_these(tag, got, [replica])
 
 elif case == "switch":
     # At t0 `old` began to answer NOT_SERVING and `new` SERVING.
     tag, t0, old, new = args[0], int(args[1]), args[2], args[3]
-    rows = run(tag)
+    rows, _ = run(tag)
     got = reached(rows)
     summary(tag, rows, got)
-    cut = next((h["ms"] for h in records(old, "health.jsonl") if h["ms"] >= t0 and h["answer"] != "SERVING"), None)
-    began = next((h["ms"] for h in records(new, "health.jsonl") if h["ms"] >= t0 and h["answer"] == "SERVING"), None)
+    cut = first_answer(old, t0, False)
+    began = first_answer(new, t0, True)
     if cut is None or began is None:
         fail(f"{tag}: the door did not ask {old} or {new} after the change")
     else:
@@ -970,6 +1061,14 @@ elif case == "switch":
         late = sorted(ms - cut for ms in got[old].values() if ms > cut + GRACE_MS)
         if late:
             fail(f"{tag}: {old} got {len(late)} question(s) after it said NOT_SERVING, at +{late} ms")
+        refused = [row for row in rows if row[1] != "200"]
+        print(f"{tag}: the door refused {len(refused)} request(s) while the places changed: "
+              + (", ".join(f"{code} at t0+{ms - t0} ms" for ms, code, _ in refused) or "none"))
+        late_refused = [row for row in refused if row[0] > began + GRACE_MS]
+        print(f"{tag}: {len(late_refused)} refused after {new}'s first SERVING and {GRACE_MS} ms")
+        if late_refused:
+            fail(f"{tag}: the door refused {len(late_refused)} request(s) sent more than {GRACE_MS} ms after {new} said SERVING: "
+                 + ", ".join(f"{code} at SERVING+{ms - began} ms" for ms, code, _ in late_refused[:20]))
     after = [row for row in rows if row[0] >= t0 + 3000]
     print(f"{tag}: {len(after)} request(s) sent 3 s or more after the change, {statuses(after)}")
     if not after:
@@ -977,45 +1076,153 @@ elif case == "switch":
     for ms, code, name in after:
         if code != "200" or name not in got[new]:
             fail(f"{tag}: {name}, sent at t0+{ms - t0} ms, got {code}, asked at {new}: {name in got[new]}")
-    refused = [row for row in rows if row[1] != "200"]
-    print(f"{tag}: the door refused {len(refused)} request(s) while the places changed: "
-          + (", ".join(f"{code} at t0+{ms - t0} ms" for ms, code, _ in refused) or "none"))
-    for replica in REPLICAS:
-        if replica not in (old, new) and got[replica]:
-            fail(f"{tag}: {replica} got {len(got[replica])} question(s)")
+    only_these(tag, got, [old, new])
     # The access log moves with the leader.
     names = {name for _, _, name in after}
-    logged_new = {e["path"].rsplit("/", 1)[-1] for e in records(new, "access.jsonl")} & names
-    logged_old = {e["path"].rsplit("/", 1)[-1] for e in records(old, "access.jsonl")} & names
+    logged_new, logged_old = logged(new, names), logged(old, names)
     print(f"{tag}: of those {len(names)}, {len(logged_new)} logged at {new} and {len(logged_old)} at {old}")
     if logged_old:
         fail(f"{tag}: {old} got the access log of {len(logged_old)} request(s) after it stopped leading")
     if logged_new != names:
         fail(f"{tag}: {new} did not get the access log of {len(names - logged_new)} request(s)")
 
+elif case == "gap":
+    # At t0 `old` began to answer NOT_SERVING; at t1, three seconds later,
+    # `new` began to answer SERVING. Between them no replica serves.
+    tag, t0, t1, old, new = args[0], int(args[1]), int(args[2]), args[3], args[4]
+    rows, _ = run(tag)
+    got = reached(rows)
+    summary(tag, rows, got)
+    cut = first_answer(old, t0, False)
+    began = first_answer(new, t1, True)
+    if cut is None or began is None:
+        fail(f"{tag}: the door did not ask {old} after t0 or {new} after t1")
+    else:
+        print(f"{tag}: {old} first said NOT_SERVING at t0+{cut - t0} ms, {new} first said SERVING at t0+{began - t0} ms: "
+              f"no replica served for {began - cut} ms")
+        if began - cut < 2000:
+            fail(f"{tag}: the gap lasted {began - cut} ms, not the three seconds the case makes")
+        gap = [row for row in rows if cut + GRACE_MS <= row[0] < began]
+        print(f"{tag}: {len(gap)} request(s) sent in the gap, {statuses(gap)}")
+        if not gap:
+            fail(f"{tag}: no request was sent in the gap")
+        for ms, code, name in gap:
+            if code != "503":
+                fail(f"{tag}: {name}, sent in the gap at +{ms - cut} ms, got {code}, not the refusal of none serves (503)")
+        for replica in (old, new):
+            inside = [ms for ms in got[replica].values() if cut + GRACE_MS < ms < began]
+            if inside:
+                fail(f"{tag}: {replica} got {len(inside)} question(s) in the gap")
+        late = [ms for ms in got[old].values() if ms > cut + GRACE_MS]
+        if late:
+            fail(f"{tag}: {old} got {len(late)} question(s) after it said NOT_SERVING")
+        early = [ms for ms in got[new].values() if ms < began]
+        if early:
+            fail(f"{tag}: {new} got {len(early)} question(s) before it said SERVING")
+        firsts = sorted((ms, replica) for replica in REPLICAS for ms in got[replica].values() if ms >= began)
+        if not firsts:
+            fail(f"{tag}: no question reached any replica after the gap")
+        else:
+            ms, replica = firsts[0]
+            print(f"{tag}: the first question after the gap reached {replica}, {ms - began} ms after its SERVING")
+            if replica != new:
+                fail(f"{tag}: the first question after the gap reached {replica}, not {new}")
+        after = [row for row in rows if row[0] >= began + GRACE_MS]
+        print(f"{tag}: {len(after)} request(s) sent after the gap, {statuses(after)}")
+        if not after:
+            fail(f"{tag}: no request was sent after the gap")
+        for ms, code, name in after:
+            if code != "200" or name not in got[new]:
+                fail(f"{tag}: {name}, sent after the gap, got {code}, asked at {new}: {name in got[new]}")
+    only_these(tag, got, [old, new])
+
 elif case == "refused":
     # No replica serves: every request is refused and no replica is asked.
     (tag,) = args
-    rows = run(tag)
+    rows, _ = run(tag)
     got = reached(rows)
     summary(tag, rows, got)
     if not rows or any(code != "503" for _, code, _ in rows):
         fail(f"{tag}: not every request was refused with 503: {statuses(rows)}")
-    for replica in REPLICAS:
-        if got[replica]:
-            fail(f"{tag}: {replica} got {len(got[replica])} question(s), and it does not lead")
+    only_these(tag, got, [])
 
-elif case == "late":
-    # `late` appeared in the door's cluster at `appeared`, not serving.
-    tag, late, appeared, serving = args[0], args[1], int(args[2]), args[3]
-    rows = run(tag)
+elif case == "stopped":
+    # `replica`, the only one that served, stopped at `stopped` (SIGSTOP);
+    # the job saw the door drop it at `dropped`. A question sent to it before
+    # that waits the authorisation filter's own timeout, `timeout` ms.
+    tag, replica, stopped, dropped, timeout = args[0], args[1], int(args[2]), int(args[3]), int(args[4])
+    rows, took = run(tag)
     got = reached(rows)
     summary(tag, rows, got)
-    after = [row for row in rows if row[0] >= appeared]
-    first = [row for row in after if row[0] < appeared + 1000]
-    print(f"{tag}: {len(after)} request(s) after {late} appeared, {len(first)} in its first second")
-    if not first:
-        fail(f"{tag}: no request was sent in the first second after {late} appeared")
+    print(f"{tag}: each request, from when {replica} stopped: "
+          + ", ".join(f"+{ms - stopped} ms {code} in {took[name]} ms" for ms, code, name in rows))
+    if not rows:
+        fail(f"{tag}: no request was sent")
+    waited = [row for row in rows if row[0] < stopped + 400]
+    fast = [row for row in rows if row[0] > dropped]
+    print(f"{tag}: {len(waited)} request(s) sent in the first 400 ms, before the door could drop {replica}; "
+          f"{len(fast)} sent after the job saw it dropped at +{dropped - stopped} ms")
+    if not waited or not fast:
+        fail(f"{tag}: the run sent no request before the drop, or none after it")
+    for ms, code, name in rows:
+        if code != "503":
+            fail(f"{tag}: {name}, sent at +{ms - stopped} ms, got {code}, not 503: a request was let through or refused otherwise")
+    for ms, code, name in waited:
+        if not timeout - 50 <= took[name] <= timeout + 1000:
+            fail(f"{tag}: {name}, sent at +{ms - stopped} ms, was refused in {took[name]} ms, "
+                 f"not after the filter's {timeout} ms timeout")
+    for ms, code, name in fast:
+        if took[name] >= 500:
+            fail(f"{tag}: {name}, sent after the drop, took {took[name]} ms: the door still asked {replica}")
+    for ms, code, name in rows:
+        if not (took[name] < 500 or timeout - 50 <= took[name] <= timeout + 1000):
+            fail(f"{tag}: {name} took {took[name]} ms: neither the filter's timeout nor a refusal at once")
+
+elif case == "keepalive":
+    # `old` held the access log's stream when its process stopped at
+    # `stopped`, and `new` began to serve. The door's HTTP/2 PINGs close
+    # `old`'s connections at the latest `bound` ms after that, and the access
+    # log's next flush, a second later, opens its stream on `new`.
+    tag, stopped, new, old, bound = args[0], int(args[1]), args[2], args[3], int(args[4])
+    rows, _ = run(tag)
+    got = reached(rows)
+    summary(tag, rows, got)
+    for ms, code, name in rows:
+        if code != "200" or name not in got[new]:
+            fail(f"{tag}: {name}, sent at +{ms - stopped} ms, got {code}, asked at {new}: {name in got[new]}")
+    names = {name for _, _, name in rows}
+    at_new = logged(new, names)
+    sent_at = {name: ms for ms, _, name in rows}
+    moved = min((sent_at[name] for name in at_new), default=None)
+    lost = [name for name in names if name not in at_new and name not in logged(old, names)]
+    print(f"{tag}: {len(rows)} request(s) from +{rows[0][0] - stopped} ms after {old} stopped; the first logged at {new} was sent at "
+          + ("never" if moved is None else f"+{moved - stopped} ms")
+          + f"; {len(lost)} request(s) are logged nowhere, their lines lost with {old}'s stream")
+    due_at = stopped + bound + 1000 + GRACE_MS
+    due = {name for ms, _, name in rows if ms >= due_at}
+    print(f"{tag}: {len(due)} request(s) sent {bound} ms (the keepalive's bound) and a flush after {old} stopped; "
+          f"{len(due & at_new)} logged at {new}, {len(logged(old, due))} at {old}")
+    if not due:
+        fail(f"{tag}: no request was sent after the keepalive's bound")
+    if due - at_new:
+        fail(f"{tag}: {len(due - at_new)} request(s) sent after the keepalive's bound are not logged at {new}: "
+             f"{old}'s dead stream still holds the access log")
+    if logged(old, due):
+        fail(f"{tag}: {old} got the access log of {len(logged(old, due))} request(s) after its process stopped")
+
+elif case == "late":
+    # `late` appeared in the door's cluster at `appeared`, stopped, and went
+    # on at `resumed`.
+    tag, late, appeared, resumed, serving = args[0], args[1], int(args[2]), int(args[3]), args[4]
+    rows, _ = run(tag)
+    got = reached(rows)
+    summary(tag, rows, got)
+    held = [row for row in rows if appeared <= row[0] < resumed]
+    after = [row for row in rows if row[0] >= resumed]
+    print(f"{tag}: {len(held)} request(s) while {late} was in the door's cluster and stopped "
+          f"({resumed - appeared} ms), {len(after)} after it went on")
+    if not held or not after:
+        fail(f"{tag}: no request was sent while {late} was held, or none after")
     for ms, code, name in rows:
         if code != "200" or name not in got[serving]:
             fail(f"{tag}: {name} got {code}, asked at {serving}: {name in got[serving]}")
@@ -1023,7 +1230,7 @@ elif case == "late":
     if checks:
         fail(f"{tag}: {late} got {len(checks)} question(s), the first at +{checks[0]['ms'] - appeared} ms")
     answers = records(late, "health.jsonl")
-    print(f"{tag}: the door asked {late} {len(answers)} time(s) whether it leads, the first at "
+    print(f"{tag}: {late}'s record holds {len(checks)} question(s) and {len(answers)} health check(s), the first at "
           + (f"+{answers[0]['ms'] - appeared} ms" if answers else "never")
           + f", answers {dict(Counter(a['answer'] for a in answers))}")
     if not answers:
@@ -1042,11 +1249,12 @@ elif case == "rhythm":
 sys.exit(1 if failed else 0)
 PY
 leader() { python3 "${work}/leader.py" "${out}" "${work}" "$@" || failed=1; }
-# Milliseconds since the epoch, from bash's own clock: the runner's `date`
-# gave times out of step with the stand-ins' within each second (run
-# 48444103819).
-now_ms() { echo $((${EPOCHREALTIME/./} / 1000)); }
-answer() { printf '%s\n' "$2" >"${work}/health-$1"; }
+# A replica's health answer, written in one step: the stand-in reads the
+# file on every check, and must never see it half written.
+answer() {
+  printf '%s\n' "$2" >"${work}/.health-$1.next"
+  mv -f "${work}/.health-$1.next" "${work}/health-$1"
+}
 flags_of() {
   admin /clusters | awk -F'::' -v h="$1:9001" '$1 == "driver_claims" && $2 == h && $3 == "health_flags" { print $4 }'
 }
@@ -1077,7 +1285,46 @@ burst() {
     echo "${start} ${code} /claims/triage-helper/${tag}-${i}" >>"${work}/run-${tag}"
   done
 }
+# Run $1: a request every tenth of a second for $2 seconds, each without
+# waiting for the one before. Each line of ${work}/run-$1 is when it was sent
+# (ms), its status, its path and how long it took (s).
+volley() {
+  local tag="$1" end i=0 started=()
+  : >"${work}/run-${tag}"
+  end=$(($(now_ms) + $2 * 1000))
+  while [[ "$(now_ms)" -lt "${end}" ]]; do
+    i=$((i + 1))
+    (
+      start=$(now_ms)
+      result=$(curl -sk -m 8 -o /dev/null -w '%{http_code} %{time_total}' "${auth[@]}" -H "x-test-answer: own" \
+        "${door}/claims/triage-helper/${tag}-${i}")
+      echo "${start} ${result% *} /claims/triage-helper/${tag}-${i} ${result#* }" >>"${work}/run-${tag}"
+    ) &
+    started+=($!)
+    sleep 0.1
+  done
+  wait "${started[@]}"
+}
 claims_hosts() { admin /clusters | grep -E '^driver_claims::[0-9.:]+::health_flags::' | tr '\n' ' '; }
+# The door's settings for a driver, as its files render them, in ms.
+setting_ms() {
+  python3 -c 'import sys; print(round(float(sys.argv[1].rstrip("s")) * 1000))' \
+    "$(yq ".resources[] | select(.name == \"driver_claims\") | $1" "${cm}/cds.yaml")"
+}
+hc_interval=$(setting_ms '.health_checks[0].interval')
+hc_timeout=$(setting_ms '.health_checks[0].timeout')
+ka_interval=$(setting_ms '.typed_extension_protocol_options["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"].explicit_http_config.http2_protocol_options.connection_keepalive.interval')
+ka_timeout=$(setting_ms '.typed_extension_protocol_options["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"].explicit_http_config.http2_protocol_options.connection_keepalive.timeout')
+answer_timeout=$(python3 -c 'import sys; print(round(float(sys.argv[1].rstrip("s")) * 1000))' \
+  "$(yq '.resources[] | select(.name == "door") | .filter_chains[].filters[].typed_config.http_filters[] | select(.name == "ext_authz_claims") | .typed_config.grpc_service.timeout' "${cm}/lds.yaml")")
+# How long the door can go on using a replica after it last worked out
+# SERVING (an interval and two timeouts), how soon it drops a replica that
+# answers nothing (an interval and a timeout), and how soon its PINGs close
+# a dead peer's connections (an interval, 15 % of jitter, and a timeout).
+bound=$((hc_interval + 2 * hc_timeout))
+drop_bound=$((hc_interval + hc_timeout))
+ka_bound=$((ka_interval * 115 / 100 + ka_timeout))
+echo "the door's settings: a health check every ${hc_interval} ms, its timeout ${hc_timeout} ms, so a replica is used at most ${bound} ms after it last worked out SERVING, and one that answers nothing is dropped within ${drop_bound} ms; a PING every ${ka_interval} ms, its timeout ${ka_timeout} ms, so a dead peer's connections close within ${ka_bound} ms; a driver's answer waited for ${answer_timeout} ms"
 
 echo "-- one replica serves and the other does not"
 echo "claims' hosts: $(claims_hosts)"
@@ -1086,6 +1333,20 @@ leader only one driver-claims
 echo "the standby answered NOT_SERVING $(grep -c NOT_SERVING "${out}/driver-claims-b/health.jsonl") time(s); its record of questions holds $(lines "${out}/driver-claims-b/checks.jsonl")"
 [[ ! -s "${out}/driver-claims-b/checks.jsonl" ]] ||
   fail "one serves: the standby's record holds $(lines "${out}/driver-claims-b/checks.jsonl") question(s)"
+
+echo "-- a leader that stops while its answer is slow"
+# The worst case of the door's bound: claims' leader works out SERVING for
+# the last time and stops serving at that moment, sends that answer
+# ${hc_timeout} ms less 50 later, and answers NOT_SERVING as slowly from then
+# on. Requests run all the while; nobody else serves.
+burst slow 5 &
+slow=$!
+sleep 0.5
+answer driver-claims "LAST $((hc_timeout - 50))"
+wait "${slow}"
+leader bound slow driver-claims "${bound}" "${hc_timeout}" "${hc_interval}"
+answer driver-claims SERVING
+wait_flags 127.0.0.2 healthy 5 || fail "slow: 127.0.0.2 is not healthy 5 s after it serves again"
 
 echo "-- they change places"
 t0=$(now_ms)
@@ -1096,9 +1357,24 @@ sleep 2 # the access log's buffer is flushed every second
 leader switch switch "${t0}" driver-claims driver-claims-b
 echo "claims' hosts: $(claims_hosts)"
 
-echo "-- none serves"
+echo "-- a gap with no leader"
+# Claims' leader stops serving, nobody serves for three seconds, and then
+# the other replica does.
+burst gap 8 &
+gap=$!
+sleep 1
+t0=$(now_ms)
 answer driver-claims-b NOT_SERVING
-wait_flags 127.0.0.7 unhealthy 5 || fail "none serves: 127.0.0.7 is still healthy 5 s after it stopped serving"
+sleep 3
+t1=$(now_ms)
+answer driver-claims SERVING
+wait "${gap}"
+leader gap gap "${t0}" "${t1}" driver-claims-b driver-claims
+echo "claims' hosts: $(claims_hosts)"
+
+echo "-- none serves"
+answer driver-claims NOT_SERVING
+wait_flags 127.0.0.2 unhealthy 5 || fail "none serves: 127.0.0.2 is still healthy 5 s after it stopped serving"
 echo "claims' hosts: $(claims_hosts)"
 before=$(routed)
 errors=$(admin /stats | awk -F': ' '$1 == "http.door.ext_authz.error" { print $2 }')
@@ -1122,28 +1398,68 @@ answer driver-claims-b SERVING
 wait_flags 127.0.0.7 healthy 5 || fail "stopped: 127.0.0.7 is not healthy 5 s after it serves again"
 burst serving 1
 leader only serving driver-claims-b
+# Requests every tenth of a second from the moment its process stops, each
+# without waiting for the one before, through the window before the door
+# drops it and after.
+before=$(routed)
 kill -STOP "${replica_pid[driver-claims-b]}"
-t0=$(now_ms)
+t_stop=$(now_ms)
+volley stopped 3 &
+stopped=$!
 if wait_flags 127.0.0.7 unhealthy 6; then
-  dropped=$(($(now_ms) - t0))
-  echo "stopped: the door dropped 127.0.0.7 ${dropped} ms after its process stopped; its settings promise at most 2000 ms (an interval and a timeout), read here every 100 ms or so"
-  [[ "${dropped}" -le 2500 ]] || fail "stopped: dropped after ${dropped} ms, not within the 2 s the settings promise"
+  dropped=$(now_ms)
+  echo "stopped: the door dropped 127.0.0.7 $((dropped - t_stop)) ms after its process stopped; its settings promise at most ${drop_bound} ms (an interval and a timeout), read here every 100 ms or so"
+  [[ $((dropped - t_stop)) -le $((drop_bound + 300)) ]] ||
+    fail "stopped: dropped after $((dropped - t_stop)) ms, not within the ${drop_bound} ms the settings promise"
 else
+  dropped=$(now_ms)
   fail "stopped: 127.0.0.7 is still healthy 6 s after its process stopped"
 fi
+wait "${stopped}"
 echo "claims' hosts: $(claims_hosts)"
+nothing_routed "${before}" "stopped"
+leader stopped stopped driver-claims-b "${t_stop}" "${dropped}" "${answer_timeout}"
 kill -CONT "${replica_pid[driver-claims-b]}"
 wait_flags 127.0.0.7 healthy 5 || fail "stopped: 127.0.0.7 is not healthy again 5 s after its process went on"
 
-echo "-- a replica that appears later and does not serve"
-# Requests run from before the replica is in the hosts file until three
-# seconds after the door's cluster holds it. The hosts file is read again by
-# Envoy's resolver on its own time, which here took longer than the 2 s
-# refresh (run 48444103819): a cluster's DNS answers at once.
+echo "-- a leader whose node is gone: HTTP/2 keepalive ends its log stream"
+# Claims' leader holds the access log's stream, and its process stops, as
+# when its node dies: nothing on its side ends the stream. The other replica
+# serves from that moment. Requests run once the door uses the other alone.
+burst hold 2
+sleep 2 # the access log's buffer is flushed every second
+held=$(jq -s '[.[] | select(.path | test("/hold-"))] | length' "${out}/driver-claims-b/access.jsonl")
+echo "keepalive: 127.0.0.7 leads, and holds the access log's stream: its record holds ${held} line(s) of the last requests"
+[[ "${held}" -ge 1 ]] || fail "keepalive: 127.0.0.7 got no access log line: it holds no stream"
+kill -STOP "${replica_pid[driver-claims-b]}"
+t_stop=$(now_ms)
+answer driver-claims SERVING
+wait_flags 127.0.0.7 unhealthy 5 || fail "keepalive: 127.0.0.7 is still healthy 5 s after its process stopped"
+wait_flags 127.0.0.2 healthy 5 || fail "keepalive: 127.0.0.2 is not healthy 5 s after it serves"
+echo "keepalive: the door uses 127.0.0.2 alone $(($(now_ms) - t_stop)) ms after 127.0.0.7 stopped; the keepalive's bound is ${ka_bound} ms"
+burst keepalive 10
+answer driver-claims-b NOT_SERVING
+kill -CONT "${replica_pid[driver-claims-b]}"
+sleep 2
+leader keepalive keepalive "${t_stop}" driver-claims driver-claims-b "${ka_bound}"
+echo "claims' hosts: $(claims_hosts)"
+
+echo "-- a replica that appears later, held stopped while requests run"
+# 127.0.0.8 is stopped before it is added to the hosts file, and stays so
+# until requests have run three seconds after the door's cluster holds it: a
+# question sent to it before its first health check would wait, and show,
+# once it goes on. The hosts file is read again by Envoy's resolver on its
+# own time, which here took longer than the 2 s refresh (run 48444103819): a
+# cluster's DNS answers at once.
+kill -STOP "${replica_pid[driver-claims-late]}"
 (
   for _ in $(seq 1 400); do
     if admin /clusters | grep -q '^driver_claims::127\.0\.0\.8:9001::'; then
       now_ms >"${work}/appeared"
+      sleep 3
+      flags_of 127.0.0.8 >"${work}/late-flags"
+      kill -CONT "${replica_pid[driver-claims-late]}"
+      now_ms >"${work}/resumed"
       sleep 3
       break
     fi
@@ -1158,12 +1474,13 @@ added=$(now_ms)
 echo "127.0.0.8 session-driver.tenir-runs-claims.svc" >>"${work}/hosts"
 burst late 40
 wait "${watcher}"
+kill -CONT "${replica_pid[driver-claims-late]}"
 if [[ ! -s "${work}/appeared" ]]; then
   fail "late: 127.0.0.8 is not in claims' cluster 20 s after it was added to the hosts file"
 else
   appeared=$(cat "${work}/appeared")
-  echo "late: 127.0.0.8 appeared in claims' cluster $((appeared - added)) ms after it was added to the hosts file"
-  leader late late driver-claims-late "${appeared}" driver-claims-b
+  echo "late: 127.0.0.8 appeared in claims' cluster $((appeared - added)) ms after it was added to the hosts file; its flags while it was held: '$(cat "${work}/late-flags")'"
+  leader late late driver-claims-late "${appeared}" "$(cat "${work}/resumed")" driver-claims
 fi
 echo "claims' hosts: $(claims_hosts)"
 
@@ -1172,17 +1489,17 @@ quiet=$(now_ms)
 sleep 10
 leader rhythm "${quiet}" "$(now_ms)" driver-claims driver-claims-b driver-claims-late
 t0=$(now_ms)
-answer driver-claims-b NOT_SERVING
-answer driver-claims SERVING
+answer driver-claims NOT_SERVING
+answer driver-claims-b SERVING
 burst quiet 5
 sleep 2
-leader switch quiet "${t0}" driver-claims-b driver-claims
+leader switch quiet "${t0}" driver-claims driver-claims-b
 
 echo "-- a replica whose certificate is for another name"
 # 127.0.0.9 has said SERVING since the start, behind claims' name, with the
 # certificate of growth's driver. Now it is the only replica that says so.
-answer driver-claims NOT_SERVING
-wait_flags 127.0.0.2 unhealthy 5 || fail "wrong name: 127.0.0.2 is still healthy 5 s after it stopped serving"
+answer driver-claims-b NOT_SERVING
+wait_flags 127.0.0.7 unhealthy 5 || fail "wrong name: 127.0.0.7 is still healthy 5 s after it stopped serving"
 echo "claims' hosts: $(claims_hosts)"
 before=$(routed)
 burst wrong 2
@@ -1300,6 +1617,12 @@ admin /stats | grep -E '^http\.door\.(ext_authz|rbac)|^http\.door\.downstream_rq
 echo "== envoy's log"
 docker logs door-envoy >"${out}/envoy-container.log" 2>&1
 grep -iE 'error|warn|reject|deprecat' "${out}/envoy-container.log" | head -n 60
+# The door's files use no option that Envoy says it will remove: the
+# drivers' clusters read DNS through the DNS cluster extension, not the
+# cluster's deprecated dns_refresh_rate.
+deprecated=$(grep -cF 'Using deprecated option' "${out}/envoy-container.log")
+echo "Envoy warned of a deprecated option ${deprecated} time(s)"
+[[ "${deprecated}" -eq 0 ]] || fail "Envoy warned of a deprecated option in the door's files: $(grep -F 'Using deprecated option' "${out}/envoy-container.log" | head -n 1)"
 
 if [[ "${failed}" -ne 0 ]]; then
   echo "the door's files or answers are not what Tenir expects"
