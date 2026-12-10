@@ -8,8 +8,12 @@
 # stand-ins for what the door talks to:
 #
 # - a session driver for each team (.github/door/standin, `driver`): Envoy's
-#   external authorisation and access log service on one port, over TLS,
-#   answering each check as the request's header `x-test-answer` says;
+#   external authorisation, its access log service and gRPC's health
+#   protocol on one port, over TLS, answering each check as the request's
+#   header `x-test-answer` says. Team claims has four replicas behind its
+#   one name, as a headless Service has: two that change places as the
+#   leader, one that appears later, and one with a certificate for another
+#   name;
 # - Agent Substrate's router (`router`), which echoes what reached it;
 # - Agent Substrate's issuer of actor tokens (`issuer`);
 # - the API server's discovery document and key set (`apiserver`), which the
@@ -20,9 +24,10 @@
 # the job before this script runs.
 #
 # Each stand-in has the name the door's files call it by (the container's
-# /etc/hosts), its own loopback address, and a certificate of a CA made here,
-# which stands for the `servicedns` signer's trust bundle. The tokens are
-# minted here with keys made here.
+# /etc/hosts, a file of the job's that it changes while Envoy runs), its own
+# loopback address, and a certificate of a CA made here, which stands for the
+# `servicedns` signer's trust bundle. The tokens are minted here with keys
+# made here.
 #
 # Each request below states the answer it must get, and what must or must not
 # reach the router and the drivers. Writes everything it saw to $OUT
@@ -92,6 +97,9 @@ leaf serving DNS:agents.tenir-door.svc
 leaf client URI:spiffe://cluster.local/ns/tenir-door/sa/door
 leaf driver-claims DNS:session-driver.tenir-runs-claims.svc
 leaf driver-growth DNS:session-driver.tenir-runs-growth.svc
+# A replica that answers at claims' address with a certificate for another
+# team's driver.
+leaf driver-wrong DNS:session-driver.tenir-runs-growth.svc
 leaf router DNS:atenet-router.ate-system.svc
 leaf issuer DNS:idp.ate-system.svc
 for part in serving client; do
@@ -105,8 +113,22 @@ chmod 0777 "${work}/admin"
 
 mounts=(-v "${cm}:/etc/door:ro" -v "${work}/serving:/run/door/serving:ro" -v "${work}/client:/run/door/client:ro"
   -v "${work}/servicedns-ca:/run/door/servicedns-ca:ro" -v "${work}/admin:/run/door/admin")
-hosts=(--add-host session-driver.tenir-runs-claims.svc:127.0.0.2 --add-host session-driver.tenir-runs-growth.svc:127.0.0.3
-  --add-host atenet-router.ate-system.svc:127.0.0.4 --add-host idp.ate-system.svc:127.0.0.5)
+# The names Envoy resolves. Team claims' driver is a headless Service with
+# three ready replicas: 127.0.0.2 and 127.0.0.7 change places as the leader,
+# and 127.0.0.9 shows a certificate for another name. A fourth, 127.0.0.8,
+# is added later. The file is written in place, never replaced, so that the
+# container's mount of it sees each change.
+cat >"${work}/hosts" <<'HOSTS'
+127.0.0.1 localhost
+127.0.0.2 session-driver.tenir-runs-claims.svc
+127.0.0.7 session-driver.tenir-runs-claims.svc
+127.0.0.9 session-driver.tenir-runs-claims.svc
+127.0.0.3 session-driver.tenir-runs-growth.svc
+127.0.0.4 atenet-router.ate-system.svc
+127.0.0.5 idp.ate-system.svc
+HOSTS
+chmod a+r "${work}/hosts"
+hosts=(-v "${work}/hosts:/etc/hosts:ro")
 
 echo "== envoy --version"
 docker run --rm --entrypoint /usr/local/bin/envoy "${image}" --version
@@ -226,15 +248,35 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 cat "${out}/relay.log"
-for team in claims growth; do
-  address=127.0.0.2
-  [[ "${team}" == growth ]] && address=127.0.0.3
-  mkdir -p "${out}/driver-${team}"
-  "${work}/standin" driver --listen "${address}:9001" --team "${team}" --cert "${pki}/driver-${team}.pem" \
-    --key "${pki}/driver-${team}.key" --ca "${pki}/ca.pem" --out "${out}/driver-${team}" \
-    >"${out}/driver-${team}/standin.log" 2>&1 &
+# The service the door asks each replica about, as the door's files name it.
+health_service=$(yq '.resources[] | select(.name == "driver_claims") | .health_checks[0].grpc_health_check.service_name' \
+  "${cm}/cds.yaml")
+echo "the drivers' health service: ${health_service}"
+[[ -n "${health_service}" && "${health_service}" != null ]] || { echo "no health check on driver_claims"; exit 1; }
+# One replica of a driver: its directory under ${out}, its address, its
+# team, its certificate, and the file that holds its health answer.
+declare -A replica_pid
+replica() {
+  local dir="$1" address="$2" team="$3" cert="$4" answer="$5"
+  mkdir -p "${out}/${dir}"
+  printf '%s\n' "${answer}" >"${work}/health-${dir}"
+  touch "${out}/${dir}/checks.jsonl" "${out}/${dir}/access.jsonl" "${out}/${dir}/health.jsonl"
+  "${work}/standin" driver --listen "${address}:9001" --team "${team}" --cert "${pki}/${cert}.pem" \
+    --key "${pki}/${cert}.key" --ca "${pki}/ca.pem" --out "${out}/${dir}" \
+    --health-service "${health_service}" --health-file "${work}/health-${dir}" \
+    >"${out}/${dir}/standin.log" 2>&1 &
+  replica_pid[${dir}]=$!
   pids+=($!)
-done
+}
+# Claims' leader, the replica every case before the leader's own reaches.
+replica driver-claims 127.0.0.2 claims driver-claims SERVING
+# Claims' standby: it never serves until the leader's cases.
+replica driver-claims-b 127.0.0.7 claims driver-claims NOT_SERVING
+# A replica that says it serves, with another team's driver's certificate.
+replica driver-claims-wrong 127.0.0.9 claims driver-wrong SERVING
+# A replica that DNS adds later, and that does not serve.
+replica driver-claims-late 127.0.0.8 claims driver-claims NOT_SERVING
+replica driver-growth 127.0.0.3 growth driver-growth SERVING
 mkdir -p "${out}/router"
 "${work}/standin" router --listen 127.0.0.4:443 --cert "${pki}/router.pem" --key "${pki}/router.key" \
   --ca "${pki}/ca.pem" --out "${out}/router" >"${out}/router/standin.log" 2>&1 &
@@ -242,12 +284,12 @@ pids+=($!)
 "${work}/standin" issuer --listen 127.0.0.5:443 --cert "${pki}/issuer.pem" --key "${pki}/issuer.key" \
   --jwks "${work}/actor-jwks.json" >"${out}/issuer.log" 2>&1 &
 pids+=($!)
-touch "${out}/driver-claims/access.jsonl" "${out}/driver-growth/access.jsonl" "${out}/router/router.jsonl"
+touch "${out}/router/router.jsonl"
 
 echo "== run"
 docker run -d --name door-envoy --network host --user 65532 "${hosts[@]}" "${mounts[@]}" \
   --entrypoint /usr/local/bin/envoy "${image}" \
-  -c /etc/door/bootstrap.yaml --log-level info --component-log-level config:debug,jwt:debug,ext_authz:debug,rbac:debug \
+  -c /etc/door/bootstrap.yaml --log-level info --component-log-level config:debug,jwt:debug,ext_authz:debug,rbac:debug,hc:debug \
   >/dev/null
 admin() { sudo curl -s --unix-socket "${work}/admin/admin.sock" "http://localhost$1"; }
 for _ in $(seq 1 30); do
@@ -282,13 +324,28 @@ for listener in door ready status; do
   grep -q "^${listener}::" "${out}/listeners.txt" || fail "no listener ${listener}"
 done
 admin /config_dump >"${out}/config_dump.json"
-# Wait for the drivers' clusters: their names resolve to the stand-ins.
+# Wait for the drivers' clusters: their names resolve to the stand-ins, and
+# the leader of each team passed its health check.
 for _ in $(seq 1 20); do
   healthy=$(admin /clusters | grep -cE '^driver_(claims|growth)::127\.0\.0\.[23]:9001::health_flags::healthy')
   [[ "${healthy}" -eq 2 ]] && break
   sleep 1
 done
 admin /clusters | grep -E '::(health_flags|cx_active)::' >"${out}/clusters.txt"
+cat "${out}/clusters.txt"
+# Every ready replica of claims is a host of its cluster, and only the one
+# that serves is healthy.
+for host in 127.0.0.2 127.0.0.7 127.0.0.9; do
+  grep -q "^driver_claims::${host}:9001::health_flags::" "${out}/clusters.txt" ||
+    fail "driver_claims holds no host ${host}: the door does not hold every replica of the headless Service"
+done
+grep -q '^driver_claims::127\.0\.0\.2:9001::health_flags::healthy$' "${out}/clusters.txt" ||
+  fail "claims' leader, 127.0.0.2, is not healthy"
+for host in 127.0.0.7 127.0.0.9; do
+  if grep -q "^driver_claims::${host}:9001::health_flags::healthy$" "${out}/clusters.txt"; then
+    fail "claims' replica ${host} is healthy, and it does not serve"
+  fi
+done
 
 door=https://127.0.0.1:8443
 lines() { wc -l <"$1" | tr -d ' '; }
@@ -543,18 +600,22 @@ echo "the refusal of a driver's answer: set-cookie '$(got_header set-cookie)'," 
 [[ -z "$(got_header set-cookie)" && -z "$(got_header x-test-cookie-sent-by-driver)" ]] ||
   fail "the refusal of a driver's answer carries the driver's response headers"
 
-echo "== the door does not police redirects (design 19.5)"
-# Envoy's external authorisation over gRPC has no setting for the headers of
-# a denied answer, so the door cannot drop a driver's location and keep an
-# agent's: both reach the caller as they were set.
+echo "== a driver's redirect is a refusal, and an agent's is its own (design 19.5)"
+# The connection manager maps the authorisation filter's refusal (response
+# flag UAEX) with a status from 300 to 399 to a 403, and a filter removes its
+# location. An agent's redirect comes from upstream, is no local reply, and
+# reaches the caller as the agent set it.
 before=$(routed)
-expect 307 "the driver refuses with a redirect to another host" "${auth[@]}" -H "x-test-answer: redirect" \
+expect 403 "the driver refuses with a 307 to another host" "${auth[@]}" -H "x-test-answer: redirect" \
   -D "${work}/head" "${door}/growth/release-helper/whoami"
 grep -q 'redirected by the driver' "${work}/body" || fail "redirect: not the driver's refusal"
 nothing_routed "${before}" "the driver's redirect"
-echo "the driver's 307: location '$(got_header location)'"
-[[ "$(got_header location)" == "https://elsewhere.example/from-the-driver" ]] ||
-  fail "the driver's 307: location '$(got_header location)', not the one it set"
+echo "the driver's 307, at the caller: status 403, location '$(got_header location)', mark '$(got_header tenir-door-driver-redirect)'"
+[[ -z "$(got_header location)" ]] || fail "the driver's redirect: the caller got location '$(got_header location)'"
+[[ -z "$(got_header tenir-door-driver-redirect)" ]] || fail "the driver's redirect: the caller got the door's mark"
+expect 403 "the driver refuses with a 403 of its own" "${auth[@]}" -H "x-test-answer: deny" \
+  -D "${work}/head" "${door}/growth/release-helper/whoami"
+grep -q 'denied by the driver' "${work}/body" || fail "deny: not the driver's refusal"
 expect 302 "the agent answers with a redirect to another host" "${auth[@]}" -H "x-test-answer: own" \
   -H "x-test-redirect: 1" -D "${work}/head" "${door}/growth/release-helper/whoami"
 clean "the agent's redirect" growth/release-helper--s1 growth/release-helper
@@ -808,6 +869,339 @@ for name in pod second actor other_audience other_key; do
   done
 done
 echo "searched ${out} for the five tokens and their signatures"
+
+echo "== the door finds the leader among a team's driver replicas (design 19.9)"
+# Claims' driver has replicas at 127.0.0.2 (driver-claims) and 127.0.0.7
+# (driver-claims-b), which change places as the leader; one at 127.0.0.9
+# with another team's certificate (driver-claims-wrong), which says it
+# serves; and one at 127.0.0.8 (driver-claims-late), which DNS gives the door
+# only in the fifth case. The job changes a replica's health answer by its
+# file, stops a replica's process, and adds a line to the hosts file. Each
+# case sends claims' requests one after another, and reads which replica got
+# each question from the replicas' own records. The door's settings: a check
+# every second, one answer to change a replica's state, a second's timeout.
+cat >"${work}/leader.py" <<'PY'
+import json, sys
+from collections import Counter
+from pathlib import Path
+
+out, work, case, args = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4:]
+REPLICAS = ["driver-claims", "driver-claims-b", "driver-claims-late", "driver-claims-wrong"]
+# How long after a replica said NOT_SERVING a question may still reach it:
+# the time Envoy takes to read the answer and tell its workers.
+GRACE_MS = 100
+failed = False
+
+
+def fail(message):
+    global failed
+    print(f"FAILED: {message}")
+    failed = True
+
+
+def run(tag):
+    rows = []
+    for line in (work / f"run-{tag}").read_text().splitlines():
+        ms, code, path = line.split()
+        rows.append((int(ms), code, path.rsplit("/", 1)[-1]))
+    return rows
+
+
+def records(replica, name):
+    text = (out / replica / name).read_text()
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def reached(rows):
+    """Each replica's questions of this run: request -> when it got it."""
+    names = {name for _, _, name in rows}
+    got = {}
+    for replica in REPLICAS:
+        got[replica] = {}
+        for check in records(replica, "checks.jsonl"):
+            name = check["path"].rsplit("/", 1)[-1]
+            if name in names:
+                got[replica][name] = check["ms"]
+    return got
+
+
+def statuses(rows):
+    return ", ".join(f"{n} x {c}" for c, n in sorted(Counter(code for _, code, _ in rows).items()))
+
+
+def summary(tag, rows, got):
+    print(f"{tag}: {len(rows)} request(s), {statuses(rows)}; questions reached "
+          + ", ".join(f"{r} {len(got[r])}" for r in REPLICAS))
+
+
+if case == "only":
+    # Every request of the run was answered and asked at `serving` alone.
+    tag, serving = args
+    rows = run(tag)
+    got = reached(rows)
+    summary(tag, rows, got)
+    if not rows:
+        fail(f"{tag}: no request was sent")
+    for ms, code, name in rows:
+        if code != "200" or name not in got[serving]:
+            fail(f"{tag}: {name} got {code}, asked at {serving}: {name in got[serving]}")
+    for replica in REPLICAS:
+        if replica != serving and got[replica]:
+            fail(f"{tag}: {replica} got {len(got[replica])} question(s), and it does not lead")
+
+elif case == "switch":
+    # At t0 `old` began to answer NOT_SERVING and `new` SERVING.
+    tag, t0, old, new = args[0], int(args[1]), args[2], args[3]
+    rows = run(tag)
+    got = reached(rows)
+    summary(tag, rows, got)
+    cut = next((h["ms"] for h in records(old, "health.jsonl") if h["ms"] >= t0 and h["answer"] != "SERVING"), None)
+    began = next((h["ms"] for h in records(new, "health.jsonl") if h["ms"] >= t0 and h["answer"] == "SERVING"), None)
+    if cut is None or began is None:
+        fail(f"{tag}: the door did not ask {old} or {new} after the change")
+    else:
+        print(f"{tag}: {old} first said NOT_SERVING at t0+{cut - t0} ms, {new} first said SERVING at t0+{began - t0} ms")
+        last_old = max(got[old].values(), default=None)
+        first_new = min(got[new].values(), default=None)
+        print(f"{tag}: {old}'s last question at "
+              + ("none" if last_old is None else f"t0+{last_old - t0} ms")
+              + f"; {new}'s first question at "
+              + ("none" if first_new is None else f"t0+{first_new - t0} ms"))
+        late = sorted(ms - cut for ms in got[old].values() if ms > cut + GRACE_MS)
+        if late:
+            fail(f"{tag}: {old} got {len(late)} question(s) after it said NOT_SERVING, at +{late} ms")
+    after = [row for row in rows if row[0] >= t0 + 3000]
+    print(f"{tag}: {len(after)} request(s) sent 3 s or more after the change, {statuses(after)}")
+    if not after:
+        fail(f"{tag}: no request was sent 3 s after the change")
+    for ms, code, name in after:
+        if code != "200" or name not in got[new]:
+            fail(f"{tag}: {name}, sent at t0+{ms - t0} ms, got {code}, asked at {new}: {name in got[new]}")
+    refused = [row for row in rows if row[1] != "200"]
+    print(f"{tag}: the door refused {len(refused)} request(s) while the places changed: "
+          + (", ".join(f"{code} at t0+{ms - t0} ms" for ms, code, _ in refused) or "none"))
+    for replica in REPLICAS:
+        if replica not in (old, new) and got[replica]:
+            fail(f"{tag}: {replica} got {len(got[replica])} question(s)")
+    # The access log moves with the leader.
+    names = {name for _, _, name in after}
+    logged_new = {e["path"].rsplit("/", 1)[-1] for e in records(new, "access.jsonl")} & names
+    logged_old = {e["path"].rsplit("/", 1)[-1] for e in records(old, "access.jsonl")} & names
+    print(f"{tag}: of those {len(names)}, {len(logged_new)} logged at {new} and {len(logged_old)} at {old}")
+    if logged_old:
+        fail(f"{tag}: {old} got the access log of {len(logged_old)} request(s) after it stopped leading")
+    if logged_new != names:
+        fail(f"{tag}: {new} did not get the access log of {len(names - logged_new)} request(s)")
+
+elif case == "refused":
+    # No replica serves: every request is refused and no replica is asked.
+    (tag,) = args
+    rows = run(tag)
+    got = reached(rows)
+    summary(tag, rows, got)
+    if not rows or any(code != "503" for _, code, _ in rows):
+        fail(f"{tag}: not every request was refused with 503: {statuses(rows)}")
+    for replica in REPLICAS:
+        if got[replica]:
+            fail(f"{tag}: {replica} got {len(got[replica])} question(s), and it does not lead")
+
+elif case == "late":
+    # `late` appeared in the door's cluster at `appeared`, not serving.
+    tag, late, appeared, serving = args[0], args[1], int(args[2]), args[3]
+    rows = run(tag)
+    got = reached(rows)
+    summary(tag, rows, got)
+    after = [row for row in rows if row[0] >= appeared]
+    first = [row for row in after if row[0] < appeared + 1000]
+    print(f"{tag}: {len(after)} request(s) after {late} appeared, {len(first)} in its first second")
+    if not first:
+        fail(f"{tag}: no request was sent in the first second after {late} appeared")
+    for ms, code, name in rows:
+        if code != "200" or name not in got[serving]:
+            fail(f"{tag}: {name} got {code}, asked at {serving}: {name in got[serving]}")
+    checks = records(late, "checks.jsonl")
+    if checks:
+        fail(f"{tag}: {late} got {len(checks)} question(s), the first at +{checks[0]['ms'] - appeared} ms")
+    answers = records(late, "health.jsonl")
+    print(f"{tag}: the door asked {late} {len(answers)} time(s) whether it leads, the first at "
+          + (f"+{answers[0]['ms'] - appeared} ms" if answers else "never")
+          + f", answers {dict(Counter(a['answer'] for a in answers))}")
+    if not answers:
+        fail(f"{tag}: the door never asked {late}")
+
+elif case == "rhythm":
+    # The door's health checks of each replica between two times.
+    start, end, replicas = int(args[0]), int(args[1]), args[2:]
+    seconds = (end - start) / 1000
+    for replica in replicas:
+        count = sum(1 for h in records(replica, "health.jsonl") if start <= h["ms"] <= end)
+        print(f"rhythm: {replica} was asked {count} time(s) in {seconds:.1f} s without a request")
+        if count < int(seconds) - 2:
+            fail(f"rhythm: {replica} was asked {count} time(s) in {seconds:.1f} s, not every second")
+
+sys.exit(1 if failed else 0)
+PY
+leader() { python3 "${work}/leader.py" "${out}" "${work}" "$@" || failed=1; }
+# Milliseconds since the epoch, from bash's own clock: the runner's `date`
+# gave times out of step with the stand-ins' within each second (run
+# 48444103819).
+now_ms() { echo $((${EPOCHREALTIME/./} / 1000)); }
+answer() { printf '%s\n' "$2" >"${work}/health-$1"; }
+flags_of() {
+  admin /clusters | awk -F'::' -v h="$1:9001" '$1 == "driver_claims" && $2 == h && $3 == "health_flags" { print $4 }'
+}
+# Waits at most $3 seconds until claims' host $1 is healthy, or unhealthy.
+wait_flags() {
+  local host="$1" want="$2" end flags
+  end=$(($(now_ms) + $3 * 1000))
+  while [[ "$(now_ms)" -lt "${end}" ]]; do
+    flags=$(flags_of "${host}")
+    [[ "${want}" == healthy && "${flags}" == healthy ]] && return 0
+    [[ "${want}" == unhealthy && -n "${flags}" && "${flags}" != healthy ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+# Run $1: claims' requests one after another for $2 seconds, or until the
+# file ${work}/stop-$1 exists. Each line of ${work}/run-$1 is when it was
+# sent (ms), its status and its path.
+burst() {
+  local tag="$1" seconds="$2" i=0 end start code
+  : >"${work}/run-${tag}"
+  end=$(($(now_ms) + seconds * 1000))
+  while [[ "$(now_ms)" -lt "${end}" && ! -e "${work}/stop-${tag}" ]]; do
+    i=$((i + 1))
+    start=$(now_ms)
+    code=$(curl -sk -m 5 -o /dev/null -w '%{http_code}' "${auth[@]}" -H "x-test-answer: own" \
+      "${door}/claims/triage-helper/${tag}-${i}")
+    echo "${start} ${code} /claims/triage-helper/${tag}-${i}" >>"${work}/run-${tag}"
+  done
+}
+claims_hosts() { admin /clusters | grep -E '^driver_claims::[0-9.:]+::health_flags::' | tr '\n' ' '; }
+
+echo "-- one replica serves and the other does not"
+echo "claims' hosts: $(claims_hosts)"
+burst one 3
+leader only one driver-claims
+echo "the standby answered NOT_SERVING $(grep -c NOT_SERVING "${out}/driver-claims-b/health.jsonl") time(s); its record of questions holds $(lines "${out}/driver-claims-b/checks.jsonl")"
+[[ ! -s "${out}/driver-claims-b/checks.jsonl" ]] ||
+  fail "one serves: the standby's record holds $(lines "${out}/driver-claims-b/checks.jsonl") question(s)"
+
+echo "-- they change places"
+t0=$(now_ms)
+answer driver-claims NOT_SERVING
+answer driver-claims-b SERVING
+burst switch 6
+sleep 2 # the access log's buffer is flushed every second
+leader switch switch "${t0}" driver-claims driver-claims-b
+echo "claims' hosts: $(claims_hosts)"
+
+echo "-- none serves"
+answer driver-claims-b NOT_SERVING
+wait_flags 127.0.0.7 unhealthy 5 || fail "none serves: 127.0.0.7 is still healthy 5 s after it stopped serving"
+echo "claims' hosts: $(claims_hosts)"
+before=$(routed)
+errors=$(admin /stats | awk -F': ' '$1 == "http.door.ext_authz.error" { print $2 }')
+burst none 2
+leader refused none
+# The refusal when no driver answers: the authorisation filter cannot ask,
+# and refuses with its status on error and no body of its own.
+expect 503 "claims' route, no replica serves" "${auth[@]}" -H "x-test-answer: own" -D "${work}/head" \
+  "${door}/claims/triage-helper/none"
+echo "none serves: the body is $(wc -c <"${work}/body" | tr -d ' ') byte(s); the headers: $(tr -d '\r' <"${work}/head" | tail -n +2 | tr '\n' ' ')"
+[[ ! -s "${work}/body" ]] || fail "none serves: the refusal has a body: $(head -c 200 "${work}/body")"
+nothing_routed "${before}" "none serves"
+errors_after=$(admin /stats | awk -F': ' '$1 == "http.door.ext_authz.error" { print $2 }')
+sent=$(($(lines "${work}/run-none") + 1))
+echo "none serves: the authorisation filter's errors, http.door.ext_authz.error, went from ${errors:-0} to ${errors_after:-0} for ${sent} request(s)"
+[[ $((${errors_after:-0} - ${errors:-0})) -eq "${sent}" ]] ||
+  fail "none serves: the refusals are not the authorisation filter's error, the refusal when no driver answers"
+
+echo "-- the one that serves stops answering at all"
+answer driver-claims-b SERVING
+wait_flags 127.0.0.7 healthy 5 || fail "stopped: 127.0.0.7 is not healthy 5 s after it serves again"
+burst serving 1
+leader only serving driver-claims-b
+kill -STOP "${replica_pid[driver-claims-b]}"
+t0=$(now_ms)
+if wait_flags 127.0.0.7 unhealthy 6; then
+  dropped=$(($(now_ms) - t0))
+  echo "stopped: the door dropped 127.0.0.7 ${dropped} ms after its process stopped; its settings promise at most 2000 ms (an interval and a timeout), read here every 100 ms or so"
+  [[ "${dropped}" -le 2500 ]] || fail "stopped: dropped after ${dropped} ms, not within the 2 s the settings promise"
+else
+  fail "stopped: 127.0.0.7 is still healthy 6 s after its process stopped"
+fi
+echo "claims' hosts: $(claims_hosts)"
+kill -CONT "${replica_pid[driver-claims-b]}"
+wait_flags 127.0.0.7 healthy 5 || fail "stopped: 127.0.0.7 is not healthy again 5 s after its process went on"
+
+echo "-- a replica that appears later and does not serve"
+# Requests run from before the replica is in the hosts file until three
+# seconds after the door's cluster holds it. The hosts file is read again by
+# Envoy's resolver on its own time, which here took longer than the 2 s
+# refresh (run 48444103819): a cluster's DNS answers at once.
+(
+  for _ in $(seq 1 400); do
+    if admin /clusters | grep -q '^driver_claims::127\.0\.0\.8:9001::'; then
+      now_ms >"${work}/appeared"
+      sleep 3
+      break
+    fi
+    sleep 0.05
+  done
+  touch "${work}/stop-late"
+) &
+watcher=$!
+sleep 1
+# Appended in place, so that the container's mount of the file sees it.
+added=$(now_ms)
+echo "127.0.0.8 session-driver.tenir-runs-claims.svc" >>"${work}/hosts"
+burst late 40
+wait "${watcher}"
+if [[ ! -s "${work}/appeared" ]]; then
+  fail "late: 127.0.0.8 is not in claims' cluster 20 s after it was added to the hosts file"
+else
+  appeared=$(cat "${work}/appeared")
+  echo "late: 127.0.0.8 appeared in claims' cluster $((appeared - added)) ms after it was added to the hosts file"
+  leader late late driver-claims-late "${appeared}" driver-claims-b
+fi
+echo "claims' hosts: $(claims_hosts)"
+
+echo "-- ten seconds without a request, then they change places"
+quiet=$(now_ms)
+sleep 10
+leader rhythm "${quiet}" "$(now_ms)" driver-claims driver-claims-b driver-claims-late
+t0=$(now_ms)
+answer driver-claims-b NOT_SERVING
+answer driver-claims SERVING
+burst quiet 5
+sleep 2
+leader switch quiet "${t0}" driver-claims-b driver-claims
+
+echo "-- a replica whose certificate is for another name"
+# 127.0.0.9 has said SERVING since the start, behind claims' name, with the
+# certificate of growth's driver. Now it is the only replica that says so.
+answer driver-claims NOT_SERVING
+wait_flags 127.0.0.2 unhealthy 5 || fail "wrong name: 127.0.0.2 is still healthy 5 s after it stopped serving"
+echo "claims' hosts: $(claims_hosts)"
+before=$(routed)
+burst wrong 2
+leader refused wrong
+nothing_routed "${before}" "wrong name"
+# And not serving, beside a leader.
+answer driver-claims-wrong NOT_SERVING
+answer driver-claims SERVING
+wait_flags 127.0.0.2 healthy 5 || fail "wrong name: 127.0.0.2 is not healthy 5 s after it serves again"
+burst wrong-beside 2
+leader only wrong-beside driver-claims
+flags=$(flags_of 127.0.0.9)
+san=$(admin /stats | awk -F': ' '$1 == "cluster.driver_claims.ssl.fail_verify_san" { print $2 }')
+echo "wrong name: 127.0.0.9's flags '${flags}', its record holds $(lines "${out}/driver-claims-wrong/checks.jsonl") question(s) and $(lines "${out}/driver-claims-wrong/health.jsonl") health check(s); cluster.driver_claims.ssl.fail_verify_san: ${san:-none}"
+[[ ! -s "${out}/driver-claims-wrong/checks.jsonl" ]] || fail "wrong name: 127.0.0.9 got a question"
+[[ ! -s "${out}/driver-claims-wrong/health.jsonl" ]] || fail "wrong name: a health check reached 127.0.0.9"
+[[ -n "${flags}" && "${flags}" != healthy ]] || fail "wrong name: 127.0.0.9 is healthy"
+[[ "${san:-0}" -ge 1 ]] || fail "wrong name: the door counted no certificate refused for its name"
+answer driver-claims-wrong SERVING
 
 echo "== the key relay"
 # What the stand-in API server got: the relay's requests, with the pod's

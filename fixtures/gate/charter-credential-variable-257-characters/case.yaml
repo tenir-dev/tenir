@@ -1,0 +1,7 @@
+# The variable a credential names has 257 characters, one more than an agent's template holds.
+base: agents-accepted
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: credentials", outcome: refused, why: "names a variable of 257 characters" }

@@ -135,7 +135,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-f2dfeab28a9930ada38cf80cd69981c3f44f786452d46b5a79411f91c4385338
+        cluster_name: routes-0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -143,10 +143,30 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-f2dfeab28a9930ada38cf80cd69981c3f44f786452d46b5a79411f91c4385338
+      name: routes-0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      common_lb_config:
+        healthy_panic_threshold:
+          value: 0.0
+        ignore_new_hosts_until_first_hc: true
+        update_merge_window: 0s
       connect_timeout: 5s
+      dns_refresh_rate: 2s
+      health_checks:
+      - grpc_health_check:
+          authority: session-driver.tenir-runs-claims.svc
+          service_name: tenir.session_driver.v1.Leader
+        healthy_threshold: 1
+        interval: 1s
+        no_traffic_healthy_interval: 1s
+        no_traffic_interval: 1s
+        timeout: 1s
+        tls_options:
+          alpn_protocols:
+          - h2
+        unhealthy_interval: 1s
+        unhealthy_threshold: 1
       load_assignment:
         cluster_name: driver_claims
         endpoints:
@@ -185,7 +205,27 @@ data:
           explicit_http_config:
             http2_protocol_options: {}
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      common_lb_config:
+        healthy_panic_threshold:
+          value: 0.0
+        ignore_new_hosts_until_first_hc: true
+        update_merge_window: 0s
       connect_timeout: 5s
+      dns_refresh_rate: 2s
+      health_checks:
+      - grpc_health_check:
+          authority: session-driver.tenir-runs-growth.svc
+          service_name: tenir.session_driver.v1.Leader
+        healthy_threshold: 1
+        interval: 1s
+        no_traffic_healthy_interval: 1s
+        no_traffic_interval: 1s
+        timeout: 1s
+        tls_options:
+          alpn_protocols:
+          - h2
+        unhealthy_interval: 1s
+        unhealthy_threshold: 1
       load_assignment:
         cluster_name: driver_growth
         endpoints:
@@ -223,7 +263,7 @@ data:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
           explicit_http_config:
             http2_protocol_options: {}
-    version_info: f2dfeab28a9930ada38cf80cd69981c3f44f786452d46b5a79411f91c4385338
+    version_info: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
   lds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
@@ -317,6 +357,35 @@ data:
                         prefix: tenir-door-
                   response_mutations:
                   - remove: set-cookie
+            - name: drop_driver_location
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher
+                extension_config:
+                  name: drop_driver_location
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+                    mutations:
+                      response_mutations:
+                      - remove: location
+                      - remove: tenir-door-driver-redirect
+                xds_matcher:
+                  matcher_list:
+                    matchers:
+                    - on_match:
+                        action:
+                          name: skip
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.filters.common.matcher.action.v3.SkipFilter
+                      predicate:
+                        not_matcher:
+                          single_predicate:
+                            input:
+                              name: mark
+                              typed_config:
+                                "@type": type.googleapis.com/envoy.type.matcher.v3.HttpResponseHeaderMatchInput
+                                header_name: tenir-door-driver-redirect
+                            value_match:
+                              exact: driver
             - name: envoy.filters.http.jwt_authn
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
@@ -423,6 +492,32 @@ data:
               - address_prefix: "255.255.255.255"
                 prefix_len: 32
               unix_sockets: false
+            local_reply_config:
+              mappers:
+              - filter:
+                  and_filter:
+                    filters:
+                    - response_flag_filter:
+                        flags:
+                        - UAEX
+                    - status_code_filter:
+                        comparison:
+                          op: GE
+                          value:
+                            default_value: 300
+                            runtime_key: door.driver_redirect.lowest
+                    - status_code_filter:
+                        comparison:
+                          op: LE
+                          value:
+                            default_value: 399
+                            runtime_key: door.driver_redirect.highest
+                headers_to_add:
+                - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                  header:
+                    key: tenir-door-driver-redirect
+                    value: driver
+                status_code: 403
             merge_slashes: true
             normalize_path: true
             path_with_escaped_slashes_action: REJECT_REQUEST
@@ -509,7 +604,7 @@ data:
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD
                     header:
                       key: tenir-door-status
-                      value: f2dfeab28a9930ada38cf80cd69981c3f44f786452d46b5a79411f91c4385338
+                      value: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
             http_filters:
             - name: envoy.filters.http.router
               typed_config:
@@ -525,7 +620,7 @@ data:
               route_config_name: door_routes
             stat_prefix: status
       name: status
-    version_info: f2dfeab28a9930ada38cf80cd69981c3f44f786452d46b5a79411f91c4385338
+    version_info: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
   rds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -543,10 +638,10 @@ data:
             headers:
             - name: tenir-door-status
               string_match:
-                exact: f2dfeab28a9930ada38cf80cd69981c3f44f786452d46b5a79411f91c4385338
-            path: /routes/f2dfeab28a9930ada38cf80cd69981c3f44f786452d46b5a79411f91c4385338
+                exact: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
+            path: /routes/0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
           route:
-            cluster: routes-f2dfeab28a9930ada38cf80cd69981c3f44f786452d46b5a79411f91c4385338
+            cluster: routes-0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
             prefix_rewrite: /ready
             timeout: 5s
           typed_per_filter_config:
@@ -940,9 +1035,9 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
-    version_info: f2dfeab28a9930ada38cf80cd69981c3f44f786452d46b5a79411f91c4385338
+    version_info: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
   routes-version: |
-    f2dfeab28a9930ada38cf80cd69981c3f44f786452d46b5a79411f91c4385338
+    0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
   sds-client.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
@@ -1085,7 +1180,7 @@ spec:
         lifecycle:
           preStop:
             sleep:
-              seconds: 10
+              seconds: 11
         name: key-relay
         resources:
           limits:

@@ -45,6 +45,10 @@ pub struct PoolSize {
     pub replicas: u32,
     pub cpu: Quantity,
     pub memory: Quantity,
+    /// Whether `replicas` is an estimate from a charter that lets agents run,
+    /// where the planner counts each accepted agent's own `atOnce`. The
+    /// count is the same either way; this says how far to trust it.
+    pub estimated: bool,
 }
 
 pub fn worker_pool<'a>(allocations: impl IntoIterator<Item = &'a WorkloadAllocation>) -> PoolSize {
@@ -104,6 +108,7 @@ fn sized(runs: impl Iterator<Item = Runs>) -> PoolSize {
         replicas: 1,
         cpu: default(DEFAULT_CPU),
         memory: default(DEFAULT_MEMORY),
+        estimated: false,
     };
     for run in runs {
         size.replicas = size.replicas.saturating_add(run.at_once);

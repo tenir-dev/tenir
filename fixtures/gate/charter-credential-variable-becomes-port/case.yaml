@@ -1,0 +1,8 @@
+# Ops change growth-openai to read its key from PORT, which the platform sets for every agent. Two accepted agents reach it: the gate
+# refuses the change, names each of them and the rule, and asks ops nothing. (Row T18.)
+base: agents-accepted
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: credentials", outcome: refused, why: "agent growth/digest-bot: the model's credential reads its key from PORT" }
