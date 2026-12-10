@@ -40,11 +40,23 @@ fn drafted_memory_millis(memory_millis: u128) -> u128 {
     wanted.div_ceil(step) * step * 1000
 }
 
+/// The smallest session that a team's share is counted against: the sandbox
+/// overhead that every worker has besides its run's limits. A session whose
+/// limits are smaller than this is not one that a worker is sized for, so
+/// a team's CPU and memory cannot hold more sessions than
+/// `share / smallest`, and the planner's count of workers cannot pass it.
+pub const SMALLEST_SESSION_CPU_MILLIS: u128 = OVERHEAD_CPU_MILLIS;
+pub const SMALLEST_SESSION_MEMORY_MIB: u128 = OVERHEAD_MEMORY_MIB;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolSize {
     pub replicas: u32,
     pub cpu: Quantity,
     pub memory: Quantity,
+    /// Whether `replicas` is an estimate, not the planner's count: it is
+    /// counted from a charter that lets agents run, where the planner counts
+    /// each accepted agent's own `atOnce`.
+    pub estimated: bool,
 }
 
 pub fn worker_pool<'a>(allocations: impl IntoIterator<Item = &'a WorkloadAllocation>) -> PoolSize {
@@ -68,7 +80,50 @@ pub fn charter_pool<'a>(
     teams: impl IntoIterator<Item = &'a Allocation>,
     draft: Option<&Allocation>,
 ) -> PoolSize {
+    pool_of(teams, draft, false)
+}
+
+/// The pool for a charter that lets agents run, which is an estimate.
+///
+/// A team's `atOnce` counts its tasks' runs only. The planner counts each
+/// accepted agent's own `atOnce`, in sessions, which the gate holds to the
+/// team's CPU and memory alone (design 19.8): sixteen small sessions in a team
+/// with `atOnce: 3` make 16 workers where the team's `atOnce` says 3. No
+/// charter says how many agents there will be, but the team's CPU and
+/// memory, against the [smallest session](SMALLEST_SESSION_CPU_MILLIS), and
+/// its cap on sessions where it has one, bound the count the planner cannot
+/// pass. A team's runs are counted at that bound where it is above the team's
+/// `atOnce`, and the pool says that it is an estimate.
+pub fn charter_pool_with_agents<'a>(
+    teams: impl IntoIterator<Item = &'a Allocation>,
+    draft: Option<&Allocation>,
+) -> PoolSize {
+    pool_of(teams, draft, true)
+}
+
+/// The most sessions that a team may have running at once under the
+/// charter, as far as the charter says: its CPU and memory against the
+/// smallest session, and its cap on sessions.
+fn sessions_bound(team: &Allocation) -> u32 {
+    let by_cpu = team.cpu.millis() / SMALLEST_SESSION_CPU_MILLIS;
+    let by_memory = team.memory.millis() / (SMALLEST_SESSION_MEMORY_MIB * MIB_MILLIS);
+    let bound = by_cpu.min(by_memory);
+    let bound = team
+        .sessions
+        .map_or(bound, |cap| bound.min(u128::from(cap)));
+    u32::try_from(bound).unwrap_or(u32::MAX)
+}
+
+fn pool_of<'a>(
+    teams: impl IntoIterator<Item = &'a Allocation>,
+    draft: Option<&Allocation>,
+    agents: bool,
+) -> PoolSize {
+    let mut extra: u32 = 0;
     let teams = teams.into_iter().map(|team| {
+        if agents {
+            extra = extra.saturating_add(sessions_bound(team).saturating_sub(team.at_once));
+        }
         let runs = u128::from(team.at_once.max(1));
         let cap = |as_drafted: Option<u128>, share: u128| match as_drafted {
             Some(drafted) => (share / runs).min(drafted),
@@ -88,7 +143,11 @@ pub fn charter_pool<'a>(
         memory_millis: d.memory.millis(),
         at_once: d.at_once,
     });
-    sized(teams.chain(trials))
+    let teams: Vec<Runs> = teams.collect();
+    let mut size = sized(teams.into_iter().chain(trials));
+    size.replicas = size.replicas.saturating_add(extra);
+    size.estimated = agents;
+    size
 }
 
 /// So many runs at once, each of this much CPU and memory, in thousandths.
@@ -104,6 +163,7 @@ fn sized(runs: impl Iterator<Item = Runs>) -> PoolSize {
         replicas: 1,
         cpu: default(DEFAULT_CPU),
         memory: default(DEFAULT_MEMORY),
+        estimated: false,
     };
     for run in runs {
         size.replicas = size.replicas.saturating_add(run.at_once);

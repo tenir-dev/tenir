@@ -282,6 +282,14 @@ pub fn platform_room<'a>(
         listed_parts(&parts)
     );
     let (status, mut reason) = room(cpu_millis, memory_bytes, &needs, observed);
+    if size.estimated {
+        reason.push_str(
+            ". The worker count is an estimate from the charter, not the planner's count: \
+             the charter lets agents run, the planner counts each accepted agent's own atOnce, \
+             and the estimate takes a team's runs at most as many as its CPU and memory (and \
+             its cap on sessions) allow",
+        );
+    }
     if pool.is_none() {
         reason.push_str(
             ". The charter's allocations add a worker for each run they allow at once: \

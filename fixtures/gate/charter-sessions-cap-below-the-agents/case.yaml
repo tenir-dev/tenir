@@ -1,0 +1,7 @@
+# growth's cap on sessions goes from 300 to 50: release-helper allows 100.
+base: agents-accepted
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: allocations", outcome: refused, why: "agent growth/release-helper: sessions.max 100 is beyond growth's cap of 50 sessions" }

@@ -433,7 +433,11 @@ pub fn memory_bytes(memory: &Quantity) -> Result<u64, String> {
     let millis = memory.millis();
     if let Some(n) = text.strip_suffix('m') {
         let hint = if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
-            format!(". {text} is {n} thousandths of a byte: did you mean {n}Mi?")
+            if mebibytes_meant(n) {
+                format!(". {text} is {n} thousandths of a byte: did you mean {n}Mi?")
+            } else {
+                format!(". {text} is {n} thousandths of a byte")
+            }
         } else {
             String::new()
         };
@@ -451,7 +455,7 @@ pub fn memory_bytes(memory: &Quantity) -> Result<u64, String> {
             "memory {text} is no memory, and Agent Substrate reads 0 as no limit: give at least 1 MiB"
         )),
         Ok(b) if b < MEMORY_BYTES_MIN => {
-            let hint = if text.bytes().all(|b| b.is_ascii_digit()) {
+            let hint = if mebibytes_meant(text) {
                 format!(": did you mean {text}Mi?")
             } else {
                 String::new()
@@ -465,6 +469,22 @@ pub fn memory_bytes(memory: &Quantity) -> Result<u64, String> {
             "memory {text} is more than the {MEMORY_BYTES_MAX} bytes that Substrate's API holds"
         )),
     }
+}
+
+/// The largest number of mebibytes that a slip for a limit in mebibytes
+/// can plainly mean: 64 GiB. `1048575` is a byte short of 1 MiB and nobody
+/// meant a tebibyte, so a larger number gets no "did you mean …Mi?".
+const MEBIBYTES_MEANT_MAX: u64 = 65_536;
+
+/// Whether `digits` is a whole number small enough that mebibytes were
+/// plainly meant. Text that is not plain digits, such as `1e6` or `1.5`, is
+/// not.
+fn mebibytes_meant(digits: &str) -> bool {
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits
+            .parse::<u64>()
+            .is_ok_and(|n| (1..=MEBIBYTES_MEANT_MAX).contains(&n))
 }
 
 /// A list or a text longer than `ateapi.proto` lets the field be: its

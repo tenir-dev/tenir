@@ -252,6 +252,20 @@ impl Judge<'_> {
             }
             return self.decide(vec![self.ops_of_all("only ops add a charter")], "");
         }
+        // Before asking ops what the gate would refuse anyway: the accepted
+        // agents that the new charter breaks (design 19.8).
+        if let Change::CharterChanged { .. } = c.change {
+            let broken = self.agents_broken(cluster);
+            if !broken.is_empty() {
+                return refused(format!(
+                    "the change would break {} accepted agent{}: {}. Change the agent{} first, or choose another value",
+                    broken.len(),
+                    if broken.len() == 1 { "" } else { "s" },
+                    broken.join("; "),
+                    if broken.len() == 1 { "" } else { "s" },
+                ));
+            }
+        }
         match self.base.charters.get(cluster) {
             None => no_charter(cluster),
             Some(charter) => self.decide(
@@ -373,17 +387,7 @@ impl Judge<'_> {
                 "a new version of a workload is its owner's to accept",
             ));
         }
-        let others: Vec<&Workload> = self
-            .head
-            .workloads
-            .iter()
-            .filter(|(other, dir)| {
-                other.team == w.team
-                    && *other != w
-                    && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
-            })
-            .map(|(_, dir)| &dir.workload)
-            .collect();
+        let others = self.team_beside(w);
         for (class, why) in beyond_charter(charter, w, workload, &others) {
             let before = needs.len();
             if let Some(Outcome::Refused { why: rule }) =
@@ -397,6 +401,68 @@ impl Judge<'_> {
         }
         let alone = format!("the charter lets Tenir resize {w} inside its allocation alone");
         self.decide(needs, &alone)
+    }
+
+    /// The team's other workloads in the head that count against its share:
+    /// every one that is more than declared.
+    fn team_beside(&self, w: &WorkloadRef) -> Vec<&Workload> {
+        self.head
+            .workloads
+            .iter()
+            .filter(|(other, dir)| {
+                other.team == w.team
+                    && *other != w
+                    && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+            })
+            .map(|(_, dir)| &dir.workload)
+            .collect()
+    }
+
+    /// The accepted agents that a change of the charter would break, each
+    /// with the rules it would no longer keep (design 5 and 19.8, row T18).
+    ///
+    /// A charter change reaches an agent's file through what `agent_file`
+    /// and the gate's agent rules take from the charter: the credential of
+    /// its model (its variable, its host and so the host names of its egress
+    /// rule, and whether the charter still defines it), whether the charter
+    /// still allows agents, and the team's allocation and cap on sessions.
+    /// The header, prefix and key of a credential, the team's reach and its
+    /// callers change what the file holds or what the agent was accepted
+    /// under, but no rule refuses the agent for them: they stay the
+    /// approval's. Each agent is judged with the rules it is judged by when
+    /// it changes itself, against the head's charter, and a rule counts only
+    /// when the base's charter kept it: an agent that already broke a rule
+    /// does not hold up every later change of the charter.
+    ///
+    /// A task is not judged: the gate does nothing for a task when the
+    /// charter changes under it, and this change leaves that as it is.
+    fn agents_broken(&self, cluster: &Name) -> Vec<String> {
+        let (Some(base), Some(head)) = (
+            self.base.charters.get(cluster),
+            self.head.charters.get(cluster),
+        ) else {
+            return Vec::new();
+        };
+        if self.base.charters.len() != 1 {
+            return Vec::new();
+        }
+        let mut broken = Vec::new();
+        for (w, dir) in &self.head.workloads {
+            let workload = &dir.workload;
+            if !workload.is_agent()
+                || workload.completeness(dir.scenarios.len()) == Completeness::Declared
+            {
+                continue;
+            }
+            let others = self.team_beside(w);
+            let before = agent_charter_rules(base, w, workload, &others);
+            for (rule, why) in agent_charter_rules(head, w, workload, &others) {
+                if before.iter().all(|(kept, _)| *kept != rule) {
+                    broken.push(format!("agent {w}: {why}"));
+                }
+            }
+        }
+        broken
     }
 
     /// What is wrong with the workload that no one's approval mends, as the
@@ -971,6 +1037,47 @@ fn beyond_charter(
         }
     }
     out
+}
+
+/// The rules of an accepted agent that read the charter, each with a name
+/// that stays the same when the charter changes and the reason it breaks. An
+/// empty list: the charter keeps them all.
+fn agent_charter_rules(
+    charter: &Charter,
+    w: &WorkloadRef,
+    workload: &Workload,
+    others: &[&Workload],
+) -> Vec<(&'static str, String)> {
+    let mut rules = Vec::new();
+    if !charter.allows(workload.workload_type, Sandbox::Gvisor) {
+        rules.push((
+            "allowed",
+            format!(
+                "the charter of {} does not allow agents in gVisor sandboxes",
+                charter.cluster
+            ),
+        ));
+    }
+    if let Some(model) = &workload.reach.model
+        && !charter.credentials.contains_key(model)
+    {
+        rules.push((
+            "credential",
+            format!("reach.model names {model}, which the charter's credentials do not define"),
+        ));
+    }
+    if let Some(why) = agent_render_limits(w, workload, charter) {
+        rules.push(("render", why));
+    }
+    let share: Vec<String> = beyond_charter(charter, w, workload, others)
+        .into_iter()
+        .filter(|(class, _)| *class == ChangeClass::Allocation)
+        .map(|(_, why)| why)
+        .collect();
+    if !share.is_empty() {
+        rules.push(("allocation", share.join("; ")));
+    }
+    rules
 }
 
 fn article(kind: &str) -> String {
