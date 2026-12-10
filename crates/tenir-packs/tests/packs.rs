@@ -416,6 +416,35 @@ fn a_door_with_no_agent_admits_only_the_keeper_to_its_status_and_answers_404_to_
     );
 }
 
+/// The door's namespace is fixed (design 19.6): the host, the tokens'
+/// audience, the router's identity and the egress rule all name it, so a
+/// platform file that sets one gets no door nothing can reach.
+#[test]
+fn a_platform_file_cannot_set_the_door_s_namespace() {
+    let case = "door-without-agents";
+    let (mut record, errors) = Snapshot::from_dir(&fixtures().join(case)).expect("readable");
+    assert!(errors.is_empty(), "{case}: {errors:#?}");
+    let lab = Name::new("lab").unwrap();
+    let door = record
+        .platforms
+        .get_mut(&lab)
+        .unwrap()
+        .components
+        .iter_mut()
+        .find(|c| c.pack.as_str() == "door")
+        .unwrap();
+    assert!(!door.parameters.contains_key("namespace"));
+    door.parameters
+        .insert("namespace".into(), Parameter::Text("elsewhere".into()));
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let refused = render(&record, &lab, &packs, &ArgoCd)
+        .err()
+        .expect("a door with a namespace of its own is refused");
+    let text = format!("{refused:#?}");
+    assert!(text.contains("namespace"), "{text}");
+    assert_eq!(tenir_packs::render::door::NAMESPACE, "tenir-door");
+}
+
 #[test]
 fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity() {
     use tenir_packs::render::door;
