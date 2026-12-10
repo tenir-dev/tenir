@@ -1102,8 +1102,10 @@ elif case == "gap":
               f"no replica served for {began - cut} ms")
         if began - cut < 2000:
             fail(f"{tag}: the gap lasted {began - cut} ms, not the three seconds the case makes")
-        gap = [row for row in rows if cut + GRACE_MS <= row[0] < began]
-        print(f"{tag}: {len(gap)} request(s) sent in the gap, {statuses(gap)}")
+        # A request is asked about a few ms after it is sent (TLS, the
+        # token): one sent in the gap's last GRACE_MS may be asked after it.
+        gap = [row for row in rows if cut + GRACE_MS <= row[0] < began - GRACE_MS]
+        print(f"{tag}: {len(gap)} request(s) sent in the gap, but for {GRACE_MS} ms at either end, {statuses(gap)}")
         if not gap:
             fail(f"{tag}: no request was sent in the gap")
         for ms, code, name in gap:
