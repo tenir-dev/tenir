@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The door's Envoy configuration, from the record's accepted agents.
+//! The door's Envoy configuration, from the platform's placed agents.
 //!
 //! The door is Agent Substrate's pinned Envoy, in `tenir-door`, configured
 //! from files alone: a bootstrap, listeners, clusters, routes and two secrets,
@@ -104,11 +104,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tenir_record::Name;
 use tenir_record::agent::{ANSWER_LIMIT_SECONDS, Caller, DRIVER_HEALTH_SERVICE};
-use tenir_record::charter::WorkloadType;
 use tenir_record::platform::{Parameter, Platform};
-use tenir_record::workload::Completeness;
-use tenir_record::{Name, Snapshot};
 
 use crate::Index;
 
@@ -462,41 +460,39 @@ pub struct Agent {
     pub callers: Vec<Caller>,
 }
 
-/// The accepted agents of the record, by team and name: workloads of the
-/// type agent that are more than declared.
-pub fn agents(record: &Snapshot) -> Vec<Agent> {
-    let mut agents: Vec<Agent> = record
-        .workloads
+/// The placed agents of the platform, by team and name, as their placement
+/// entries hold them (design 19.13). A route is rendered from the entry and
+/// never from the workload's file as it stands, so an owner's change to an
+/// agent's callers or answer time reaches the door when Tenir places the
+/// agent again, as the rest of the agent does.
+pub fn agents(platform: &Platform) -> Vec<Agent> {
+    let mut agents: Vec<Agent> = platform
+        .agents
         .iter()
-        .filter(|(_, dir)| {
-            dir.workload.workload_type == WorkloadType::Agent
-                && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
-        })
-        .map(|(workload, dir)| {
-            let serve = dir.workload.serve.as_ref();
-            Agent {
-                team: workload.team.clone(),
-                name: workload.name.clone(),
-                answer_seconds: serve
-                    .and_then(|s| s.answer_within.as_ref())
-                    .map_or(ANSWER_LIMIT_SECONDS, |d| {
-                        d.seconds().min(ANSWER_LIMIT_SECONDS)
-                    }),
-                callers: serve.map(|s| s.callers.clone()).unwrap_or_default(),
-            }
+        .map(|placed| Agent {
+            team: placed.workload.team.clone(),
+            name: placed.workload.name.clone(),
+            answer_seconds: placed
+                .serve
+                .answer_within
+                .as_ref()
+                .map_or(ANSWER_LIMIT_SECONDS, |d| {
+                    d.seconds().min(ANSWER_LIMIT_SECONDS)
+                }),
+            callers: placed.serve.callers.clone(),
         })
         .collect();
     agents.sort_by(|a, b| (&a.team, &a.name).cmp(&(&b.team, &b.name)));
     agents
 }
 
-/// The door's files for the record's accepted agents, on this platform. The
+/// The door's files for the platform's placed agents. The
 /// namespace of Agent Substrate, where the router and the issuer of actor
 /// tokens are, the keeper's namespace, and the issuer of the API server's
 /// tokens come from the platform's components, and from the packs' defaults
 /// where a component names none. Without a door component the config is
 /// empty, and no template reads it.
-pub(super) fn config_of(record: &Snapshot, platform: &Platform, packs: &Index) -> Config {
+pub(super) fn config_of(platform: &Platform, packs: &Index) -> Config {
     let parameter = |pack: &str, name: &str| -> Option<String> {
         let default = || {
             packs
@@ -526,7 +522,7 @@ pub(super) fn config_of(record: &Snapshot, platform: &Platform, packs: &Index) -
         parameter("agent-substrate", "namespace").unwrap_or_else(|| "ate-system".into());
     let issuer = parameter("door", "serviceAccountIssuer").unwrap_or_else(|| DEFAULT_ISSUER.into());
     let keeper = parameter("tenir", "namespace").unwrap_or_else(|| "tenir-system".into());
-    let mut config = config(&agents(record), &substrate, &issuer);
+    let mut config = config(&agents(platform), &substrate, &issuer);
     config.keeper = keeper;
     config.relay_image = tenir_image(platform, packs);
     config

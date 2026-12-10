@@ -422,11 +422,11 @@ fn an_agent_is_not_described_as_a_task() {
             .find(|v| v.workload == name)
             .unwrap_or_else(|| panic!("{name}: {views:#?}"))
     };
-    // Accepted, with a scenario: it waits for the placement of agents.
+    // Accepted, with a scenario: it waits to be placed.
     let accepted = view("growth/release-helper");
     assert_eq!(accepted.state, WorkloadState::Unmet);
     assert!(
-        accepted.because.contains("does not place agents yet"),
+        accepted.because.contains("waiting to be placed"),
         "{}",
         accepted.because
     );

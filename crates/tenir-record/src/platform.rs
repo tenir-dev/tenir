@@ -37,10 +37,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::Version;
+use crate::charter::WorkloadType;
 use crate::name::{Id, Name};
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{Date, Duration, ImageRef, Timestamp, WorkloadRef};
-use crate::workload::{Schedule, WorkloadAllocation, WorkloadReach};
+use crate::workload::{
+    Keep, Run, Schedule, Serve, WhileOpen, Workload, WorkloadAllocation, WorkloadKind,
+    WorkloadReach,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -62,6 +66,117 @@ pub struct Platform {
     /// Tenir materialises it here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workloads: Vec<Placed>,
+    /// The agents whose files and whose team's session driver are on the
+    /// platform, each as it was last accepted. An agent is not wrapped and
+    /// has no run: Agent Substrate runs its image as it was accepted, one
+    /// copy for each session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<PlacedAgent>,
+}
+
+/// An agent as it was placed: everything of its accepted file that renders
+/// (design 19.13). Its file, in a ConfigMap under `apps/`, the door's route
+/// to it, and its team's session driver under `system/` are rendered from
+/// this entry and the charter, never from the workload's file as it stands.
+/// So an owner's later change to the file, its retirement or its removal
+/// waits in the record until Tenir places the agent again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PlacedAgent {
+    pub workload: WorkloadRef,
+    /// The owner's image, pinned by digest, as it was accepted. Agent
+    /// Substrate runs it as it is.
+    pub image: ImageRef,
+    /// How it is called, as it was accepted: who may call, per session or
+    /// per tenant, the ready path, the times and the session limits.
+    pub serve: Serve,
+    /// What each session keeps, as it was accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Keep>,
+    /// What its sessions reach, as it was accepted.
+    #[serde(default)]
+    pub reach: WorkloadReach,
+    /// What one session may use, and how many run at once, as it was
+    /// accepted.
+    pub allocation: WorkloadAllocation,
+    /// When Tenir placed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_at: Option<Timestamp>,
+}
+
+impl PlacedAgent {
+    /// The entry for `accepted`, the file of `workload`, placed at `at`.
+    pub fn of(
+        workload: &WorkloadRef,
+        accepted: &Workload,
+        at: Option<Timestamp>,
+    ) -> Result<Self, String> {
+        if !accepted.is_agent() {
+            return Err(format!("{workload} is not an agent"));
+        }
+        Ok(Self {
+            workload: workload.clone(),
+            image: accepted.image.clone(),
+            serve: accepted
+                .serve
+                .clone()
+                .ok_or_else(|| format!("{workload} has no serve"))?,
+            keep: accepted.keep.clone(),
+            reach: accepted.reach.clone(),
+            allocation: accepted
+                .allocation
+                .clone()
+                .ok_or_else(|| format!("{workload} has no allocation"))?,
+            placed_at: at,
+        })
+    }
+
+    /// The fields of `accepted` that this entry does not hold as they are,
+    /// by their names in the workload file; empty when the entry is the
+    /// accepted file's.
+    pub fn differs(&self, accepted: &Workload) -> Vec<&'static str> {
+        if !accepted.is_agent() {
+            return vec!["type"];
+        }
+        let mut differs = Vec::new();
+        if self.image != accepted.image {
+            differs.push("image");
+        }
+        if Some(&self.serve) != accepted.serve.as_ref() {
+            differs.push("serve");
+        }
+        if self.keep != accepted.keep {
+            differs.push("keep");
+        }
+        if self.reach != accepted.reach {
+            differs.push("reach");
+        }
+        if Some(&self.allocation) != accepted.allocation.as_ref() {
+            differs.push("allocation");
+        }
+        differs
+    }
+
+    /// The agent's file as far as anything renders it: the accepted form
+    /// this entry was made from. The renderer reads the placed agent through
+    /// this and never through the record's workload file.
+    pub fn form(&self) -> Workload {
+        Workload {
+            kind: WorkloadKind::Workload,
+            version: Version::V1alpha1,
+            workload_type: WorkloadType::Agent,
+            team: self.workload.team.clone(),
+            image: self.image.clone(),
+            run: Run::default(),
+            serve: Some(self.serve.clone()),
+            keep: self.keep.clone(),
+            reach: self.reach.clone(),
+            pass: None,
+            allocation: Some(self.allocation.clone()),
+            ask_first: Vec::new(),
+            while_open: WhileOpen::default(),
+        }
+    }
 }
 
 /// A workload as it was materialised. Its objects under `system/`, `apps/`
@@ -269,7 +384,7 @@ impl Validate for Platform {
                     );
                 }
             }
-            if !self.workloads.is_empty() {
+            if !self.workloads.is_empty() || !self.agents.is_empty() {
                 errors.push(
                     "workloads",
                     "nothing is placed while a build is under way: a placement is a change of its own",
@@ -386,6 +501,21 @@ impl Validate for Platform {
             }
             if w.allocation.at_once == 0 {
                 errors.push(format!("{field}.allocation.atOnce"), "must be at least 1");
+            }
+        }
+        for (i, a) in self.agents.iter().enumerate() {
+            let field = format!("agents[{i}]");
+            if !placed.insert(&a.workload) {
+                errors.push(
+                    format!("{field}.workload"),
+                    format!(
+                        "{} is placed more than once, as a task or as an agent",
+                        a.workload
+                    ),
+                );
+            }
+            if a.image.digest().is_none() {
+                errors.push(format!("{field}.image"), "must be pinned by digest");
             }
         }
         errors.into_vec()

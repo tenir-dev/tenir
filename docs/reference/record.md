@@ -745,6 +745,7 @@ One of: string.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
+| `agents` | list of `PlacedAgent` | no | The agents whose files and whose team's session driver are on the platform, each as it was last accepted. An agent is not wrapped and has no run: Agent Substrate runs its image as it was accepted, one copy for each session. |
 | `build` | `Build` | no | Set while the first build of an empty cluster is under way, from the pull request that opens it to the one that ends it, done or undone. Its components are in the build's order, and none carries `change`. |
 | `cluster` | `Name` | yes |  |
 | `components` | list of `Component` | no |  |
@@ -761,6 +762,12 @@ The first build of an empty cluster, under way: every install step of every comp
 | --- | --- | --- | --- |
 | `entry` | `Id` | yes | The build's changelog entry, which holds all its steps. |
 | `from` | string | yes | The record's revision when the build opened, as a full commit id. An undo takes out every component that the platform there does not hold, so it never changes while the build is under way. |
+
+### `Caller`
+
+A caller of an agent: team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account.
+
+One of: string.
 
 ### `Component`
 
@@ -825,6 +832,21 @@ One of: string.
 | `target` | string | no | The version an upgrade moves the component to. An install or a removal has none. |
 | `wrapped` | map of `ImageRef` | no | The workloads' images wrapped with the runner the change moves to, by `<team>/<name>`. |
 
+### `Keep`
+
+What each session of an agent keeps.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `files` | list of `KeptDir` | no | The directories that survive a suspend, a new version, a replaced worker and a Substrate upgrade. Nothing else does. |
+| `saveEvery` | `Duration` | no | How often a session that never goes idle is saved: a suspend that waits until its files are in storage. |
+
+### `KeptDir`
+
+An absolute directory that a session keeps, such as /data.
+
+One of: string.
+
 ### `Name`
 
 Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.
@@ -836,6 +858,12 @@ One of: string.
 A parameter's value: text, a whole number, a flag, or a map of text by name, for a parameter that the pack takes as a map, such as settings passed on from the charter.
 
 One of: boolean or integer or string or map of string.
+
+### `Per`
+
+What one actor serves.
+
+One of: `session` or `tenant`.
 
 ### `Phase`
 
@@ -868,6 +896,20 @@ A workload as it was materialised. Its objects under `system/`, `apps/` and `ax/
 | `schedule` | `Schedule` | no | Without a schedule, the workload runs on demand only. |
 | `workload` | `WorkloadRef` | yes |  |
 
+### `PlacedAgent`
+
+An agent as it was placed: everything of its accepted file that renders (design 19.13). Its file, in a ConfigMap under `apps/`, the door's route to it, and its team's session driver under `system/` are rendered from this entry and the charter, never from the workload's file as it stands. So an owner's later change to the file, its retirement or its removal waits in the record until Tenir places the agent again.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `allocation` | `WorkloadAllocation` | yes | What one session may use, and how many run at once, as it was accepted. |
+| `image` | `ImageRef` | yes | The owner's image, pinned by digest, as it was accepted. Agent Substrate runs it as it is. |
+| `keep` | `Keep` | no | What each session keeps, as it was accepted. |
+| `placedAt` | `Timestamp` | no | When Tenir placed it. |
+| `reach` | `WorkloadReach` | no | What its sessions reach, as it was accepted. |
+| `serve` | `Serve` | yes | How it is called, as it was accepted: who may call, per session or per tenant, the ready path, the times and the session limits. |
+| `workload` | `WorkloadRef` | yes |  |
+
 ### `PlatformKind`
 
 One of: `Platform`.
@@ -884,9 +926,40 @@ A five-field cron schedule, or @hourly, @daily, @weekly, @monthly or @yearly, in
 
 One of: string.
 
+### `Serve`
+
+How an agent is called and kept running. Without `per`, one actor serves each session.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `answerWithin` | `Duration` | no | How long one answer may take, at most 5 minutes. |
+| `callers` | list of `Caller` | no | Who may call: `team/name` for a Tenir task or agent, or `pod:namespace/account` for a pod's service account. |
+| `moveEveryone` | boolean | no | Marks this version "move everyone": each session moves to it at its next suspend, instead of finishing on the version it started on. It keeps the same files as the version it replaces. The mark holds for the version it came with and for no later one: a later version that carries it still is refused, and one without it moves nobody. |
+| `per` | `Per` | no | `session`: one actor for each caller and `Tenir-Session` value. `tenant`: one actor for each tenant. |
+| `ready` | `UrlPath` | no | The path that answers 200 when the agent can take requests. |
+| `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. |
+| `sessions` | `Sessions` | no | How many sessions may exist, and how long an idle one is kept. |
+| `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended. |
+| `tenantsFrom` | list of `Caller` | no | For `per: tenant` only: the callers trusted to name the tenant in `Tenir-Tenant`. Without it, each caller is its own tenant. |
+
+### `Sessions`
+
+How many sessions of an agent may exist, and how long an idle one is kept.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is deleted with its files. Without it, 7 days. |
+| `max` | integer | no | The most sessions that may exist, running or suspended. Without it, 100. |
+
 ### `Timestamp`
 
 An RFC 3339 time such as 2026-11-20T07:00:03Z.
+
+One of: string.
+
+### `UrlPath`
+
+A path on the agent's HTTP server, such as /healthz.
 
 One of: string.
 
