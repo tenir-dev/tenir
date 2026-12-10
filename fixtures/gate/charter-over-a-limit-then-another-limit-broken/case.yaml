@@ -1,0 +1,8 @@
+# The same base, and ops change growth-openai to read its key from PORT as well: the host names are the base's old fault, the variable is a
+# new one. The gate refuses for the variable alone (digest-bot's entry holds one reason), and does not call the 257 host names new. (Row T21.)
+base: agents-over-a-limit
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: credentials", outcome: refused, why: "would leave 2 accepted agents that Tenir could no longer render: agent growth/digest-bot: the model's credential reads its key from PORT, which the platform sets for every agent: name another variable in the charter's credential, or reach another model. agent growth/release-helper: the model's credential reads its key from PORT" }

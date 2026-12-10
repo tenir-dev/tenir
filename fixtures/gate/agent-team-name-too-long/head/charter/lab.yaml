@@ -24,6 +24,8 @@ reach:
   growth:
     credentials: [growth-openai]
     hosts: [api.github.com]
+credentials:
+  growth-openai: { host: api.openai.com, env: OPENAI_API_KEY }
 mustReuse:
   registry: ghcr.io/acme/agents
 authority:
