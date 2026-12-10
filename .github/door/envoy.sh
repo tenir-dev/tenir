@@ -23,6 +23,13 @@
 # The relay is the binary at $TENIR (default: target/debug/tenir), built by
 # the job before this script runs.
 #
+# Last, team growth's stand-in driver gives way to the session driver's real
+# server, the binary at $DOOR_DRIVER (default:
+# target/debug/examples/door-driver, tenir-sessions' example, built by the
+# job too), with the stand-in Agent Substrate and a lease in memory: the
+# real Envoy checks its health, asks it and sends it its access log, and the
+# cases named `real driver:` say what it answered.
+#
 # Each stand-in has the name the door's files call it by (the container's
 # /etc/hosts, a file of the job's that it changes while Envoy runs), its own
 # loopback address, and a certificate of a CA made here, which stands for the
@@ -1265,6 +1272,143 @@ for _ in $(seq 1 20); do
   sleep 1
 done
 expect 200 "/keys/pod, the issuer back" http://127.0.0.1:8090/keys/pod
+
+echo "== the real session driver, for growth"
+# Growth's stand-in steps aside, and the driver's real server takes its
+# address and its certificate: tenir-sessions' example door-driver, the
+# server of `tenir session-driver` with the stand-in Agent Substrate
+# (tenir-substrate's fake) and a lease kept in memory, serving the fixture
+# fixtures/agents/files/release-helper.yaml, whose callers are
+# support/nightly-triage and pod:support/helpdesk. Claims keeps its
+# stand-ins. The server writes its counts to state.json every 100 ms, and
+# stops, as on SIGTERM, once its switch file says `stop`.
+real="${out}/real-driver-growth"
+mkdir -p "${real}"
+door_driver="${DOOR_DRIVER:-${root}/target/debug/examples/door-driver}"
+growth_flags() {
+  admin /clusters | awk -F'::' '$1 == "driver_growth" && $2 == "127.0.0.3:9001" && $3 == "health_flags" { print $4 }'
+}
+# A number from the real server's state, by a jq expression.
+real_state() { jq -r "$1" "${real}/state.json" 2>/dev/null; }
+# Waits for `growth_flags` to be healthy, or not, for $2 seconds.
+wait_growth() {
+  local want="$1" end flags
+  end=$(($(now_ms) + $2 * 1000))
+  while [[ "$(now_ms)" -lt "${end}" ]]; do
+    flags=$(growth_flags)
+    [[ "${want}" == healthy && "${flags}" == healthy ]] && return 0
+    [[ "${want}" == unhealthy && -n "${flags}" && "${flags}" != healthy ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+# Waits until the jq expression $1 on the real server's state is true, for
+# $2 seconds.
+wait_state() {
+  local end
+  end=$(($(now_ms) + $2 * 1000))
+  while [[ "$(now_ms)" -lt "${end}" ]]; do
+    [[ "$(real_state "$1")" == true ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+if [[ ! -x "${door_driver}" ]]; then
+  fail "real driver: no door-driver example at ${door_driver}"
+else
+  kill "${replica_pid[driver-growth]}" 2>/dev/null
+  wait "${replica_pid[driver-growth]}" 2>/dev/null
+  cat "${pki}/driver-growth.key" "${pki}/driver-growth.pem" >"${work}/driver-growth-bundle.pem"
+  "${door_driver}" --listen 127.0.0.3:9001 --team growth \
+    --agent "${root}/fixtures/agents/files/release-helper.yaml" \
+    --bundle "${work}/driver-growth-bundle.pem" --client-ca "${pki}/ca.pem" \
+    --state "${real}/state.json" --switch "${work}/switch-growth" >"${real}/driver.log" 2>&1 &
+  pids+=($!)
+  listed_pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:support:helpdesk)
+  listed_actor=$(token "${work}/actor-key.pem" https://agents.tenir-door.svc https://idp.ate-system.svc \
+    actor/support/nightly-triage--20261210t101500-1a2b)
+
+  echo "-- real driver: Envoy's health check finds the real server and uses it while it serves"
+  wait_growth healthy 15 || fail "real driver: 127.0.0.3 is not healthy 15 s after the real server started"
+  echo "growth's host: $(growth_flags); the server's health answers: $(real_state '.health_serving') SERVING, $(real_state '.health_not_serving') NOT_SERVING"
+  [[ "$(real_state '.health_serving')" -ge 1 ]] || fail "real driver: no health check reached the real server"
+
+  echo "-- real driver: a listed caller calls twice with one Tenir-Session"
+  expect 200 "real driver: helpdesk, session one, first" -H "Authorization: Bearer ${listed_pod}" \
+    -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  first_target=$(echoed '.headers["ate-target-actor"][0]')
+  expect 200 "real driver: helpdesk, session one, again" -H "Authorization: Bearer ${listed_pod}" \
+    -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  again_target=$(echoed '.headers["ate-target-actor"][0]')
+  echo "real driver: the router got ${first_target}, then ${again_target}; actors created: $(real_state '.create_actor')"
+  [[ "${first_target}" == '"growth/release-helper--'* ]] || fail "real driver: the target ${first_target} is not one of release-helper's sessions"
+  [[ "${first_target}" == "${again_target}" ]] || fail "real driver: one session reached two actors"
+  wait_state '.create_actor == 1' 2 || fail "real driver: $(real_state '.create_actor') actors created for one session"
+  [[ "$(real_state '.from_memory')" -ge 1 ]] || fail "real driver: the second request was not answered from memory"
+
+  echo "-- real driver: a second listed caller with the same session name gets its own actor"
+  expect 200 "real driver: nightly-triage's run, session one" -H "Authorization: Bearer ${listed_actor}" \
+    -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  second_target=$(echoed '.headers["ate-target-actor"][0]')
+  echo "real driver: the router got ${second_target}"
+  [[ "${second_target}" == '"growth/release-helper--'* && "${second_target}" != "${first_target}" ]] ||
+    fail "real driver: the second caller's session is ${second_target}"
+  wait_state '.create_actor == 2' 2 || fail "real driver: $(real_state '.create_actor') actors created for two callers"
+
+  echo "-- real driver: an unlisted caller gets 403, and no token gets the door's 401"
+  before=$(routed)
+  expect 403 "real driver: helpdesk/portal, not listed" "${auth[@]}" -H "Tenir-Session: one" \
+    "${door}/growth/release-helper/whoami"
+  grep -q 'is not among the callers of release-helper' "${work}/body" || fail "real driver: the 403 is not the driver's"
+  nothing_routed "${before}" "real driver: not listed"
+  asked=$(real_state '.checks')
+  expect 401 "real driver: no token" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  sleep 0.5
+  [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: a request with no token reached the server"
+  expect 400 "real driver: helpdesk, no Tenir-Session" -H "Authorization: Bearer ${listed_pod}" \
+    "${door}/growth/release-helper/whoami"
+  expect 501 "real driver: helpdesk, _tenir/session" -X DELETE -H "Authorization: Bearer ${listed_pod}" \
+    -H "Tenir-Session: one" "${door}/growth/release-helper/_tenir/session"
+  nothing_routed "${before}" "real driver: refused requests"
+
+  echo "-- real driver: the log lines arrive and the requests in flight return to zero"
+  # Envoy flushes its gRPC access log every second.
+  wait_state '.log_lines >= 7 and .in_flight == 0' 10 ||
+    fail "real driver: $(real_state '.log_lines') log lines, $(real_state '.in_flight') in flight"
+  echo "real driver: $(real_state '.allowed') allowed, $(real_state '.log_lines') log lines, $(real_state '.unmatched') unmatched, $(real_state '.in_flight') in flight"
+  [[ "$(real_state '.allowed')" -eq 3 ]] || fail "real driver: $(real_state '.allowed') questions allowed, not 3"
+
+  echo "-- real driver: a client without the door's certificate cannot ask"
+  grpc_probe() {
+    curl -s --http2 -m 5 -o /dev/null -w '%{http_code}' --cacert "${pki}/ca.pem" \
+      --resolve session-driver.tenir-runs-growth.svc:9001:127.0.0.3 \
+      -H 'content-type: application/grpc' -H 'te: trailers' --data-binary @/dev/null "$@" \
+      https://session-driver.tenir-runs-growth.svc:9001/grpc.health.v1.Health/Check
+  }
+  with_door=$(grpc_probe --cert "${pki}/client.pem" --key "${pki}/client.key")
+  without=$(grpc_probe)
+  other=$(grpc_probe --cert "${pki}/driver-claims.pem" --key "${pki}/driver-claims.key")
+  echo "real driver: with the door's certificate ${with_door}, with none ${without}, with another of the same CA ${other}"
+  [[ "${with_door}" == 200 ]] || fail "real driver: the door's certificate was refused"
+  [[ "${without}" == 000 ]] || fail "real driver: a client with no certificate got an answer"
+  [[ "${other}" == 000 ]] || fail "real driver: a client with another identity got an answer"
+
+  echo "-- real driver: a switch stops the real server serving, and the door refuses the team"
+  stopped_at=$(now_ms)
+  echo stop >"${work}/switch-growth"
+  wait_growth unhealthy 5 || fail "real driver: 127.0.0.3 is still healthy 5 s after the server stopped serving"
+  echo "real driver: unhealthy $(($(now_ms) - stopped_at)) ms after the switch; log streams ended: $(real_state '.streams_ended')"
+  asked=$(real_state '.checks')
+  before=$(routed)
+  expect 503 "real driver: helpdesk, session one, no replica serves" -H "Authorization: Bearer ${listed_pod}" \
+    -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  nothing_routed "${before}" "real driver: stopped"
+  sleep 0.5
+  [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: a question reached the stopped server"
+  [[ "$(real_state '.streams_ended')" -ge 1 ]] || fail "real driver: the access log's stream was not ended at the stop"
+  cp "${real}/state.json" "${real}/state-at-the-end.json"
+  echo "real driver: its state at the end: $(cat "${real}/state-at-the-end.json")"
+fi
 
 echo "-- what the relay said"
 cat "${out}/relay.log"

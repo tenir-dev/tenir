@@ -1,0 +1,157 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The harness of CI's job `door`: the driver's real server on the door's
+//! port ([`tenir_sessions::door`]), for one team, beside the real Envoy, with
+//! the stand-in of Agent Substrate (`tenir-substrate`'s `fake`) and a lease
+//! kept in memory that this replica holds. It is not Tenir's command: the
+//! command, `tenir session-driver`, needs a cluster.
+//!
+//! ```text
+//! door-driver --listen 127.0.0.3:9001 --team growth --agent <agent file> \
+//!   --bundle <credential bundle> --client-ca <trust bundle> \
+//!   --state <file> --switch <file> [--identity <spiffe id>]
+//! ```
+//!
+//! - `--agent`: an agent's file, as the agent's ConfigMap carries it.
+//! - `--bundle`: the server's private key and certificate chain, PEM.
+//! - `--client-ca`: what the door's client certificate is verified against.
+//! - `--state`: written every 100 ms, one JSON object: whether the replica
+//!   serves and acts, the server's counts ([`tenir_sessions::door::Stats`]),
+//!   and the calls the stand-in Substrate got (`CreateActor` and all).
+//! - `--switch`: read every 100 ms; once it holds `stop`, the replica stops,
+//!   as on SIGTERM: it no longer serves or acts, for good.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tenir_record::Name;
+use tenir_record::agent::AgentFile;
+use tenir_sessions::door::tls::{Tls, TlsFiles};
+use tenir_sessions::door::{Door, Fixed};
+use tenir_sessions::leader::memory::Memory;
+use tenir_sessions::{Driver, Leadership, Timing};
+use tenir_substrate::control::{Config, Control, Limits, Retry, ate};
+use tenir_substrate::fake::Fake;
+
+fn args() -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    let mut each = std::env::args().skip(1);
+    while let Some(flag) = each.next() {
+        let name = flag
+            .strip_prefix("--")
+            .ok_or_else(|| format!("{flag}: flags only"))?;
+        let value = each.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        out.insert(name.to_owned(), value);
+    }
+    Ok(out)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("door-driver: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let args = args()?;
+    let get = |name: &str| {
+        args.get(name)
+            .cloned()
+            .ok_or_else(|| format!("--{name} is required"))
+    };
+    let team = Name::new(&get("team")?).map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(get("agent")?).map_err(|e| e.to_string())?;
+    let file = AgentFile::read_for_driver(&text).map_err(|e| format!("{e:?}"))?;
+    let (state, switch) = (PathBuf::from(get("state")?), PathBuf::from(get("switch")?));
+
+    let fake = Fake::new();
+    fake.add_worker("w1", ate::WorkerState::Active);
+    let serving = fake.serve().await;
+    let control = Control::connect(&Config {
+        uri: serving.uri.clone(),
+        tls: None,
+        token_file: None,
+        limits: Limits {
+            connect: Duration::from_secs(5),
+            call: Duration::from_secs(5),
+            resume: Duration::from_secs(5),
+            suspend: Duration::from_secs(5),
+        },
+        retry: Retry::default(),
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let timing = Timing::default();
+    let leadership = Arc::new(Leadership::new(
+        Memory::new().holder("door-driver", timing.duration),
+        timing,
+    ));
+    {
+        let leadership = leadership.clone();
+        tokio::spawn(async move {
+            leadership
+                .run(std::future::pending(), |e| {
+                    eprintln!("door-driver: the lease: {e}")
+                })
+                .await;
+        });
+    }
+    let driver = Arc::new(Driver::new(control, &team, leadership.clone()));
+    let door = Door::new(driver, Arc::new(Fixed::of([file])));
+    let tls = Arc::new(Tls::new(TlsFiles {
+        bundle: PathBuf::from(get("bundle")?),
+        client_ca: PathBuf::from(get("client-ca")?),
+        client_identity: args
+            .get("identity")
+            .cloned()
+            .unwrap_or_else(|| "spiffe://cluster.local/ns/tenir-door/sa/door".to_owned()),
+    }));
+    tls.reload().map_err(|e| e.to_string())?;
+    let listen = get("listen")?;
+    let listener = tokio::net::TcpListener::bind(&listen)
+        .await
+        .map_err(|e| format!("{listen}: {e}"))?;
+    eprintln!("door-driver: team {team} on {listen}");
+    tokio::spawn(door.clone().serve(listener, tls, std::future::pending()));
+    let mut stopped = false;
+    loop {
+        if !stopped && std::fs::read_to_string(&switch).is_ok_and(|s| s.trim() == "stop") {
+            eprintln!("door-driver: stopping, as the switch says");
+            leadership.stop();
+            stopped = true;
+        }
+        let stats = door.stats();
+        let calls = fake.calls();
+        let line = serde_json::json!({
+            "serving": leadership.serving(),
+            "acting": leadership.acting(),
+            "checks": stats.checks,
+            "allowed": stats.allowed,
+            "from_memory": stats.from_memory,
+            "opened": stats.opened,
+            "log_lines": stats.log_lines,
+            "unmatched": stats.unmatched,
+            "given_up": stats.given_up,
+            "in_flight": stats.in_flight,
+            "streams_ended": stats.streams_ended,
+            "health_serving": stats.health_serving,
+            "health_not_serving": stats.health_not_serving,
+            "create_actor": fake.count("CreateActor"),
+            "calls": calls,
+        });
+        let next = state.with_extension("next");
+        if std::fs::write(&next, format!("{line}\n")).is_ok() {
+            let _ = std::fs::rename(&next, &state);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

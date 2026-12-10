@@ -403,6 +403,28 @@ impl Drop for Suspending<'_> {
     }
 }
 
+/// What the driver tells the door's server ([`crate::door`]) about the
+/// sessions it knows, so that the server's memory of whole sessions drops
+/// what may no longer hold. Sent on [`Driver::news`]; a receiver that falls
+/// behind is told so by the channel, and forgets everything it kept.
+#[derive(Debug, Clone)]
+pub enum SessionNews {
+    /// This driver is deleting a session's actor, or trying to.
+    Deleting { actor: String },
+    /// A pass listed the team's actors, in `term`, after `since`: every actor
+    /// Substrate held then and was not deleting. A session the server found
+    /// before `since` and that the list lacks is gone.
+    Listed {
+        term: u64,
+        since: tokio::time::Instant,
+        actors: Arc<BTreeSet<String>>,
+    },
+}
+
+/// How many pieces of news wait for a slow receiver before it is told it
+/// fell behind.
+const NEWS: usize = 256;
+
 /// A team's session driver.
 pub struct Driver<L> {
     control: Control,
@@ -429,6 +451,8 @@ pub struct Driver<L> {
     refused_templates: std::sync::Mutex<BTreeMap<String, RefusedTemplate>>,
     /// [`TEMPLATE_RETRY_FIRST`], or less in a test.
     template_retry: Duration,
+    /// What the door's server hears about the sessions ([`SessionNews`]).
+    news: tokio::sync::broadcast::Sender<SessionNews>,
 }
 
 /// How long the driver waits before it asks Substrate again for a template
@@ -538,6 +562,8 @@ impl Drop for Counting<'_> {
 pub struct CountStamp {
     term: u64,
     changes: u64,
+    /// When it was read: the list that follows is newer.
+    at: tokio::time::Instant,
 }
 
 impl Counts {
@@ -615,7 +641,14 @@ impl<L: Lease> Driver<L> {
             events: None,
             refused_templates: std::sync::Mutex::new(BTreeMap::new()),
             template_retry: TEMPLATE_RETRY_FIRST,
+            news: tokio::sync::broadcast::channel(NEWS).0,
         }
+    }
+
+    /// What the driver will tell the door's server about its sessions from
+    /// now on: each delete it starts, and each list of a pass.
+    pub fn news(&self) -> tokio::sync::broadcast::Receiver<SessionNews> {
+        self.news.subscribe()
     }
 
     /// Another first wait than [`TEMPLATE_RETRY_FIRST`], for the tests that
@@ -685,6 +718,7 @@ impl<L: Lease> Driver<L> {
         CountStamp {
             term,
             changes: counts.changes,
+            at: tokio::time::Instant::now(),
         }
     }
 
@@ -694,6 +728,17 @@ impl<L: Lease> Driver<L> {
     /// or is changing now: the count it has follows that change. A list of
     /// another term is not used at all.
     pub fn recount(&self, stamp: CountStamp, actors: &[ate::Actor]) {
+        let listed = actors
+            .iter()
+            .filter(|a| a.state() != ate::ActorState::Deleting)
+            .map(|a| a.name().to_owned())
+            .collect();
+        // Nobody listening is no fault.
+        let _ = self.news.send(SessionNews::Listed {
+            term: stamp.term,
+            since: stamp.at,
+            actors: Arc::new(listed),
+        });
         let mut counts = self.counts();
         if counts.term != stamp.term {
             return;
@@ -1364,6 +1409,11 @@ impl<L: Lease> Driver<L> {
     /// one `GetActor`, one `GetActorEgressPolicy`, and a
     /// `DeleteActorEgressPolicy` only for a policy left behind.
     async fn delete_session(&self, actor: &ate::Actor) -> Result<Deleted, Error> {
+        // The door's server answers no request from memory for this session
+        // from now on, whatever the delete comes to.
+        let _ = self.news.send(SessionNews::Deleting {
+            actor: actor.name().to_owned(),
+        });
         let term = self.leadership.term();
         let counted = match agent_of(actor.name()) {
             Some((agent, Kind::Serving)) => Some(agent),

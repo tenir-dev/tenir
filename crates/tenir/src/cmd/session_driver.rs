@@ -13,9 +13,20 @@
 //! start, since two replicas under one name would both take the lease as
 //! their own, and both act.
 //!
+//! It answers the door on `--door-listen` (`[::]:9001`), gRPC over TLS, and
+//! nothing else: Envoy's external authorisation, its access log and gRPC's
+//! health check, which says whether this replica leads
+//! ([`tenir_sessions::door`], design 19.6 and 19.9). It serves with the
+//! pod's certificate from the `servicedns` signer (`--serving-bundle`,
+//! read again as the kubelet rotates it), and admits one client, the door's
+//! pod certificate, `--door-identity`, verified against the trust bundle of
+//! the signer that issues it, `podidentity` (`--door-ca-file`). Until the
+//! certificate can be read the port closes every connection and the log
+//! says why; the rest of the driver goes on.
+//!
 //! It serves its probes in plain HTTP on `--probes` (`[::]:8080`, which
 //! takes IPv4 and IPv6 alike; on a node without IPv6, `0.0.0.0:8080`), apart
-//! from the door's port 9001, which serves Envoy alone (design 19.6). Every
+//! from the door's port, which serves Envoy alone (design 19.6). Every
 //! connection is accepted at once. When [`PROBE_CONNECTIONS`] are already
 //! open, the oldest that has sent nothing for [`PROBE_GRACE`] since it was
 //! accepted is closed, else the oldest, so a client that holds connections
@@ -39,7 +50,7 @@
 //!   going round. A standby is alive.
 //!
 //! Whether this replica leads is [`Leadership::serving`], which the door
-//! will ask by gRPC's health check on its port.
+//! asks by gRPC's health check on its port.
 //!
 //! The replica that acts writes Kubernetes Events in its own namespace
 //! ([`tenir_sessions::events`]). Its writer acts in that namespace alone;
@@ -65,6 +76,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tenir_cluster::{Reader, Scope, Writer};
 use tenir_record::Name;
+use tenir_sessions::door::tls::{Tls, TlsFiles};
+use tenir_sessions::door::{Agents, Door};
 use tenir_sessions::{
     ConfigMaps, Driver, EgressOutcome, Events, KubeEvents, KubeLease, Leadership, Lease, Made,
     ReachOutcome, Service, Tick, Timing,
@@ -129,6 +142,28 @@ pub struct SessionDriver {
     /// Seconds between passes over the team's agents.
     #[arg(long, default_value_t = 30)]
     pub tick: u64,
+    /// Where the door's port listens: gRPC over TLS, for Envoy alone
+    /// (design 19.6). `[::]` takes IPv4 too, and falls back to `0.0.0.0` on
+    /// a node without IPv6.
+    #[arg(long, env = "TENIR_DOOR_LISTEN", default_value = "[::]:9001")]
+    pub door_listen: SocketAddr,
+    /// The pod's certificate for the Service's name, from the `servicedns`
+    /// signer: the private key and the certificate chain in one PEM file,
+    /// as the kubelet writes a pod certificate. Read again as it rotates.
+    #[arg(
+        long,
+        default_value = "/run/session-driver/serving/credential-bundle.pem"
+    )]
+    pub serving_bundle: PathBuf,
+    /// The trust bundle of the signer of the door's own certificate,
+    /// `podidentity.podcert.ate.dev/identity`, which the door's client
+    /// certificate is verified against.
+    #[arg(long, default_value = "/run/podidentity-ca/trust-bundle.pem")]
+    pub door_ca_file: PathBuf,
+    /// The one client the door's port admits: a URI name of its
+    /// certificate.
+    #[arg(long, default_value = "spiffe://cluster.local/ns/tenir-door/sa/door")]
+    pub door_identity: String,
 }
 
 /// `--lease-seconds`: 6 to 3600.
@@ -223,12 +258,27 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
             )
             .into_future(),
         );
+        let door_listener = bind_probes(args.door_listen)
+            .await
+            .with_context(|| format!("listening for the door on {}", args.door_listen))?;
         let driver = Arc::new(Driver::new(control, &team, leadership).with_events(events));
-        let service = Service::new(driver, ConfigMaps::new(reader, &namespace));
+        let service = Arc::new(Service::new(driver.clone(), ConfigMaps::new(reader, &namespace)));
+        let tls = Arc::new(Tls::new(TlsFiles {
+            bundle: args.serving_bundle.clone(),
+            client_ca: args.door_ca_file.clone(),
+            client_identity: args.door_identity.clone(),
+        }));
+        let agents: Arc<dyn Agents> = service.clone();
+        let door = tokio::spawn(Door::new(driver, agents).serve(
+            door_listener,
+            tls,
+            std::future::pending(),
+        ));
         eprintln!(
-            "tenir session-driver {} serves team {team} from {namespace}, a pass every {}s",
+            "tenir session-driver {} serves team {team} from {namespace}, a pass every {}s, the door on {}",
             env!("CARGO_PKG_VERSION"),
-            args.tick
+            args.tick,
+            args.door_listen
         );
         let mut said = Said::default();
         service
@@ -243,6 +293,9 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
             )
             .await;
         eprintln!("tenir session-driver: stopped, and gave the lease back");
+        // The door's port refuses every question from the stop on, and its
+        // log streams ended within a tenth of a second of it.
+        door.abort();
         probes.abort();
         anyhow::Ok(())
     })?;
@@ -646,6 +699,22 @@ mod tests {
         assert_eq!(timing.attempt, Duration::from_millis(2500));
         assert_eq!(a.tick, 30);
         assert_eq!(a.probes, "[::]:8080".parse::<SocketAddr>().unwrap());
+        // The door's port, design 19.6, and the files the placement mounts:
+        // the pod's servicedns certificate, and the podidentity bundle that
+        // the door's own certificate is issued under.
+        assert_eq!(a.door_listen, "[::]:9001".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            a.serving_bundle,
+            PathBuf::from("/run/session-driver/serving/credential-bundle.pem")
+        );
+        assert_eq!(
+            a.door_ca_file,
+            PathBuf::from("/run/podidentity-ca/trust-bundle.pem")
+        );
+        assert_eq!(
+            a.door_identity,
+            "spiffe://cluster.local/ns/tenir-door/sa/door"
+        );
         // The pod's namespace, when it says one.
         let cli =
             Cli::try_parse_from(["x", "--team", "growth", "--namespace", "elsewhere"]).unwrap();
@@ -988,7 +1057,7 @@ mod tests {
     /// replicas are ready once their loops have looked at the lease, the
     /// standby too, and stay ready while the other leads or takes over;
     /// whether a replica leads is [`Leadership::serving`], which the door
-    /// will ask. A stopped replica is not ready, and still alive. In real
+    /// asks. A stopped replica is not ready, and still alive. In real
     /// time, as the probes' sockets are real.
     #[tokio::test]
     async fn the_probes_do_not_follow_the_lease_and_serving_does() {
