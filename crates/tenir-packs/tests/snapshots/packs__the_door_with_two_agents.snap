@@ -156,6 +156,7 @@ data:
         healthy_panic_threshold:
           value: 0.0
         ignore_new_hosts_until_first_hc: true
+        update_merge_window: 0s
       connect_timeout: 5s
       health_checks:
       - grpc_health_check:
@@ -221,6 +222,7 @@ data:
         healthy_panic_threshold:
           value: 0.0
         ignore_new_hosts_until_first_hc: true
+        update_merge_window: 0s
       connect_timeout: 5s
       health_checks:
       - grpc_health_check:
