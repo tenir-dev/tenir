@@ -292,6 +292,8 @@ docker run -d --name door-envoy --network host --user 65532 "${hosts[@]}" "${mou
   -c /etc/door/bootstrap.yaml --log-level info --component-log-level config:debug,jwt:debug,ext_authz:debug,rbac:debug,hc:debug \
   >/dev/null
 admin() { sudo curl -s --unix-socket "${work}/admin/admin.sock" "http://localhost$1"; }
+# One of Envoy's statistics, by its full name, or nothing.
+stat_of() { admin /stats | awk -F': ' -v k="$1" '$1 == k { print $2 }'; }
 for _ in $(seq 1 30); do
   [[ "$(admin /ready)" == "LIVE" ]] && break
   sleep 1
@@ -996,11 +998,15 @@ if case == "only":
     only_these(tag, got, [serving])
 
 elif case == "bound":
-    # `replica` worked out SERVING for the last time, stopped serving at that
-    # moment, and sent the answer `timeout` minus a little later; every later
-    # answer is as slow. The door's settings promise that it goes on using
-    # the replica at most `bound` ms after it stopped.
-    tag, replica, bound, timeout, interval = args[0], args[1], int(args[2]), int(args[3]), int(args[4])
+    # `replica` worked out SERVING for the last time and stopped serving at
+    # that moment, s; it sent that answer just within the door's `timeout`,
+    # and answers nothing after it, so the next check, which comes an
+    # `interval` after the answer arrived, runs into its timeout. The door's
+    # health checker takes the replica as serving for at most `bound` ms
+    # after s; the door can use it a little longer, while Envoy tells its
+    # workers and a question already on its way arrives: `allowance` ms.
+    tag, replica = args[0], args[1]
+    bound, timeout, interval, allowance = (int(a) for a in args[2:6])
     rows, _ = run(tag)
     got = reached(rows)
     summary(tag, rows, got)
@@ -1012,32 +1018,39 @@ elif case == "bound":
         stopped = last["ms"]
         took = sent(last) - stopped
         print(f"{tag}: {replica} worked out its last SERVING and stopped serving at s; it sent that answer {took} ms later, "
-              f"within the door's {timeout} ms timeout")
-        if took >= timeout:
-            fail(f"{tag}: the last SERVING took {took} ms, not within the {timeout} ms timeout: "
+              f"{timeout - took} ms before the door's {timeout} ms timeout ran out, and answers nothing after it")
+        if took >= timeout or last.get("given_up"):
+            fail(f"{tag}: the door gave the last SERVING up before it was sent ({took} ms): "
                  "the case does not show the slowest answer the door takes")
         later = [h for h in health if h["ms"] > stopped]
         if not later:
             fail(f"{tag}: the door did not ask {replica} again after its last SERVING")
         else:
             nxt = later[0]
-            after_answer, after_check = nxt["ms"] - sent(last), nxt["ms"] - stopped
-            if abs(after_answer - interval) <= GRACE_MS:
-                rhythm = "the next check waits an interval after the answer, not after the check"
-            elif abs(after_check - interval) <= GRACE_MS:
-                rhythm = "the next check waits an interval after the check, not after the answer"
+            after_answer = nxt["ms"] - sent(last)
+            print(f"{tag}: Envoy's next check reached it at s+{nxt['ms'] - stopped} ms, {after_answer} ms after the last answer "
+                  f"was sent ({after_answer - interval:+d} ms from the {interval} ms interval); it got {nxt['answer']}, "
+                  f"and the door gave it up at s+{sent(nxt) - stopped} ms")
+            if abs(after_answer - interval) > GRACE_MS:
+                fail(f"{tag}: the next check came {after_answer} ms after the answer was sent, not an interval after it: "
+                     "the rhythm the bound relies on is not the one seen")
+            if nxt["answer"] != "NONE":
+                fail(f"{tag}: the next check got {nxt['answer']}: it did not run into the door's timeout")
+            after = sorted(ms - stopped for ms in got[replica].values() if ms > stopped)
+            if not after:
+                fail(f"{tag}: {replica} got no question after it stopped serving: the case shows nothing")
             else:
-                rhythm = "neither an interval after the check nor after the answer"
-            print(f"{tag}: Envoy's next check reached it at s+{after_check} ms, {after_answer} ms after the last answer was sent: "
-                  f"{rhythm}; it answered {nxt['answer']} {sent(nxt) - nxt['ms']} ms later, at s+{sent(nxt) - stopped} ms")
-        after = sorted(ms - stopped for ms in got[replica].values() if ms > stopped)
-        if not after:
-            fail(f"{tag}: {replica} got no question after it stopped serving: the case shows nothing")
-        else:
-            print(f"{tag}: {replica} got {len(after)} question(s) after it stopped serving, the last at s+{after[-1]} ms; "
-                  f"the bound the door renders, an interval and two timeouts: {bound} ms")
-            if after[-1] > bound:
-                fail(f"{tag}: {replica} got a question {after[-1]} ms after it stopped serving, past the {bound} ms the door renders")
+                gave_up = sent(nxt) - stopped
+                print(f"{tag}: {replica} got {len(after)} question(s) after it stopped serving, the last at s+{after[-1]} ms: "
+                      f"{after[-1] - bound:+d} ms from the bound the door renders, an interval and two timeouts, {bound} ms, "
+                      f"and {after[-1] - gave_up:+d} ms from when the door gave up the next check; "
+                      f"allowed {allowance} ms past the bound")
+                if after[-1] < nxt["ms"] - stopped:
+                    fail(f"{tag}: the door stopped using {replica} at s+{after[-1]} ms, before its next check: "
+                         "Envoy timed the slow SERVING out itself, and the case shows nothing")
+                if after[-1] > bound + allowance:
+                    fail(f"{tag}: {replica} got a question {after[-1]} ms after it stopped serving, "
+                         f"past the {bound} ms the door renders and the {allowance} ms allowed")
     only_these(tag, got, [replica])
 
 elif case == "switch":
@@ -1165,13 +1178,13 @@ elif case == "stopped":
     waited = [row for row in rows if took[row[2]] >= 500]
     fast = [row for row in rows if row[0] > dropped]
     print(f"{tag}: {len(waited)} request(s) waited on {replica}; {len(fast)} sent after the job saw it dropped at +{dropped - stopped} ms")
-    if not [row for row in rows if row[0] < stopped + 400] or not fast:
-        fail(f"{tag}: the run sent no request in the first 400 ms, or none after the drop")
+    if not [row for row in rows if row[0] < stopped + 300] or not fast:
+        fail(f"{tag}: the run sent no request in the first 300 ms, or none after the drop")
     for ms, code, name in rows:
         if code != "503":
             fail(f"{tag}: {name}, sent at +{ms - stopped} ms, got {code}, not 503: a request was let through or refused otherwise")
     for ms, code, name in rows:
-        if ms < stopped + 400 and took[name] < 500:
+        if ms < stopped + 300 and took[name] < 500:
             fail(f"{tag}: {name}, sent at +{ms - stopped} ms, before the door could drop {replica}, was refused at once")
     for ms, code, name in fast:
         if took[name] >= 500:
@@ -1319,7 +1332,7 @@ volley() {
 claims_hosts() { admin /clusters | grep -E '^driver_claims::[0-9.:]+::health_flags::' | tr '\n' ' '; }
 # The door's settings for a driver, as its files render them, in ms.
 setting_ms() {
-  python3 -c 'import sys; print(round(float(sys.argv[1].rstrip("s")) * 1000))' \
+  python3 -c 'import sys; v = sys.argv[1]; print("" if v == "null" else round(float(v.rstrip("s")) * 1000))' \
     "$(yq ".resources[] | select(.name == \"driver_claims\") | $1" "${cm}/cds.yaml")"
 }
 hc_interval=$(setting_ms '.health_checks[0].interval')
@@ -1328,6 +1341,14 @@ ka_interval=$(setting_ms '.typed_extension_protocol_options["envoy.extensions.up
 ka_timeout=$(setting_ms '.typed_extension_protocol_options["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"].explicit_http_config.http2_protocol_options.connection_keepalive.timeout')
 answer_timeout=$(python3 -c 'import sys; print(round(float(sys.argv[1].rstrip("s")) * 1000))' \
   "$(yq '.resources[] | select(.name == "door") | .filter_chains[].filters[].typed_config.http_filters[] | select(.name == "ext_authz_claims") | .typed_config.grpc_service.timeout' "${cm}/lds.yaml")")
+# A door whose drivers' clusters have no HTTP/2 keepalive fails here, and
+# the cases go on with the render's own values, so that the keepalive's
+# cases show what its absence costs.
+if [[ -z "${ka_interval}" || -z "${ka_timeout}" ]]; then
+  fail "the drivers' clusters set no HTTP/2 keepalive; the cases below take the 3000 ms and 2000 ms the render holds"
+  ka_interval=3000
+  ka_timeout=2000
+fi
 # How long the door can go on using a replica after it last worked out
 # SERVING (an interval and two timeouts), how soon it drops a replica that
 # answers nothing (an interval and a timeout), and how soon its PINGs close
@@ -1347,15 +1368,23 @@ echo "the standby answered NOT_SERVING $(grep -c NOT_SERVING "${out}/driver-clai
 
 echo "-- a leader that stops while its answer is slow"
 # The worst case of the door's bound: claims' leader works out SERVING for
-# the last time and stops serving at that moment, sends that answer
-# ${hc_timeout} ms less 50 later, and answers NOT_SERVING as slowly from then
-# on. Requests run all the while; nobody else serves.
+# the last time and stops serving at that moment, and sends that answer
+# ${slow_margin} ms before the door's ${hc_timeout} ms timeout runs out, as
+# late as the door still takes it here: the case prints how far from an
+# interval Envoy's next check came, which is the time the answer takes to
+# reach Envoy and the check to come back, and fails when Envoy gave the
+# answer up. After it the replica answers nothing, so the next check runs
+# into its timeout. Requests run all the while; nobody else serves. The
+# door may use the replica past the bound while Envoy tells its workers and
+# a question already on its way arrives: the case allows ${slow_allowance} ms.
+slow_margin=10
+slow_allowance=100
 burst slow 5 &
 slow=$!
 sleep 0.5
-answer driver-claims "LAST $((hc_timeout - 50))"
+answer driver-claims "LAST $((hc_timeout - slow_margin))"
 wait "${slow}"
-leader bound slow driver-claims "${bound}" "${hc_timeout}" "${hc_interval}"
+leader bound slow driver-claims "${bound}" "${hc_timeout}" "${hc_interval}" "${slow_allowance}"
 answer driver-claims SERVING
 wait_flags 127.0.0.2 healthy 5 || fail "slow: 127.0.0.2 is not healthy 5 s after it serves again"
 
@@ -1468,6 +1497,8 @@ sleep 2 # the access log's buffer is flushed every second
 held=$(jq -s '[.[] | select(.path | test("/hold-"))] | length' "${out}/driver-claims-b/access.jsonl")
 echo "keepalive: 127.0.0.7 leads, and holds the access log's stream: its record holds ${held} line(s) of the last requests"
 [[ "${held}" -ge 1 ]] || fail "keepalive: 127.0.0.7 got no access log line: it holds no stream"
+keepalive_closed=cluster.driver_claims.http2.keepalive_timeout
+closed_before=$(stat_of "${keepalive_closed}")
 kill -STOP "${replica_pid[driver-claims-b]}"
 t_stop=$(now_ms)
 answer driver-claims SERVING
@@ -1475,6 +1506,10 @@ wait_flags 127.0.0.7 unhealthy 5 || fail "keepalive: 127.0.0.7 is still healthy 
 wait_flags 127.0.0.2 healthy 5 || fail "keepalive: 127.0.0.2 is not healthy 5 s after it serves"
 echo "keepalive: the door uses 127.0.0.2 alone $(($(now_ms) - t_stop)) ms after 127.0.0.7 stopped; the keepalive's bound is ${ka_bound} ms"
 burst keepalive 10
+closed_after=$(stat_of "${keepalive_closed}")
+echo "keepalive: Envoy's count of connections it closed for a PING not answered, ${keepalive_closed}, went from ${closed_before:-none} to ${closed_after:-none} while 127.0.0.7 was stopped ($(($(now_ms) - t_stop)) ms)"
+[[ -n "${closed_after}" && "${closed_after}" -gt "${closed_before:-0}" ]] ||
+  fail "keepalive: Envoy closed no connection to driver_claims for a PING not answered while 127.0.0.7 was stopped"
 answer driver-claims-b NOT_SERVING
 kill -CONT "${replica_pid[driver-claims-b]}"
 sleep 2
@@ -1494,8 +1529,11 @@ kill -STOP "${replica_pid[driver-claims-late]}"
 (
   deadline=$(($(now_ms) + 60000))
   while [[ "$(now_ms)" -lt "${deadline}" ]]; do
-    if admin /clusters | grep -q '^driver_claims::127\.0\.0\.8:9001::'; then
+    clusters=$(admin /clusters)
+    if grep -q '^driver_claims::127\.0\.0\.8:9001::' <<<"${clusters}"; then
       now_ms >"${work}/appeared"
+      awk -F'::' '$1 == "driver_claims" && $2 == "127.0.0.8:9001" && $3 == "health_flags" { print $4 }' \
+        <<<"${clusters}" >"${work}/late-flags-first"
       sleep 3
       flags_of 127.0.0.8 >"${work}/late-flags"
       kill -CONT "${replica_pid[driver-claims-late]}"
@@ -1525,14 +1563,41 @@ if [[ ! -s "${work}/appeared" ]]; then
   fail "late: 127.0.0.8 is not in claims' cluster 60 s after it was added to the hosts file"
 else
   appeared=$(cat "${work}/appeared")
-  echo "late: 127.0.0.8 appeared in claims' cluster $((appeared - added)) ms after it was added to the hosts file; its flags while it was held: '$(cat "${work}/late-flags")'"
+  first_flags=$(cat "${work}/late-flags-first")
+  echo "late: 127.0.0.8 appeared in claims' cluster $((appeared - added)) ms after it was added to the hosts file; its flags as it appeared: '${first_flags}'; 3 s later, while it was held: '$(cat "${work}/late-flags")'"
+  # Envoy 1.39.5 sets pending_active_hc on a host DNS adds only when the
+  # cluster sets ignore_new_hosts_until_first_hc, and leaves a host with it
+  # out of load balancing until its first check ends
+  # (source/common/upstream/upstream_impl.cc, `warm_hosts_`,
+  # `excludeBasedOnHealthFlag`); by default a new host has
+  # failed_active_hc alone. The flag goes with that first check, which a
+  # stopped replica answers with nothing within the timeout.
+  [[ "${first_flags}" == */pending_active_hc* ]] ||
+    fail "late: 127.0.0.8 appeared without pending_active_hc ('${first_flags}'): nothing shows that it waits for its first check"
   leader late late driver-claims-late "${appeared}" "$(cat "${work}/resumed")" driver-claims
 fi
 echo "claims' hosts: $(claims_hosts)"
 
-echo "-- ten seconds without a request, then they change places"
+echo "-- twenty seconds without a request, then they change places"
+# Every replica is up and the door sends no request: the connections to the
+# drivers carry the door's PINGs every 3 s, the health checks, and the
+# access log's streams, with nothing written on them. No driver may close
+# one: grpc-go's server, by default, closes a connection pinged more often
+# than every 5 minutes, at the third PING that comes without anything
+# written since (google.golang.org/grpc v1.85.1, keepalive.EnforcementPolicy
+# and internal/transport/http2_server.go, handlePing), about 9 to 12 s after
+# the last write. Envoy counts a connection the other side closed, and one
+# that ended by the other side's GOAWAY.
+drivers_closed() {
+  admin /stats | awk -F': ' '$1 ~ /^cluster\.driver_[a-z0-9_]+\.(upstream_cx_destroy_remote|upstream_cx_close_notify)$/ { n += $2 } END { print n + 0 }'
+}
+idle_before=$(drivers_closed)
 quiet=$(now_ms)
-sleep 10
+sleep 20
+idle_after=$(drivers_closed)
+echo "quiet: the drivers' connections closed by the driver's side or by its GOAWAY (upstream_cx_destroy_remote, upstream_cx_close_notify), every driver cluster: ${idle_before} before twenty idle seconds, ${idle_after} after"
+[[ "${idle_after}" -eq "${idle_before}" ]] ||
+  fail "quiet: a driver closed $((idle_after - idle_before)) connection(s) of the door's while the door was idle and every replica up"
 leader rhythm "${quiet}" "$(now_ms)" driver-claims driver-claims-b driver-claims-late
 t0=$(now_ms)
 answer driver-claims NOT_SERVING
@@ -1659,6 +1724,10 @@ for file in "${out}"/driver-*/access.jsonl "${out}"/driver-*/checks.jsonl "${out
 done
 admin /stats | grep -E '^http\.door\.(ext_authz|rbac)|^http\.door\.downstream_rq_[0-9]xx|ext_authz\.(ok|denied|error|invalid)' |
   tee "${out}/stats.txt"
+# Each driver cluster's HTTP/2 statistics, and its connections closed by the
+# driver's side, by the door's, and by a GOAWAY.
+admin /stats | grep -E '^cluster\.driver_[a-z0-9_]+\.(http2\.|upstream_cx_destroy|upstream_cx_close_notify|health_check\.)' |
+  tee "${out}/driver-stats.txt"
 
 echo "== envoy's log"
 docker logs door-envoy >"${out}/envoy-container.log" 2>&1

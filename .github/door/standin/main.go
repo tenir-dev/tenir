@@ -49,15 +49,22 @@
 //
 //	SERVING [ms]      SERVING, sent ms milliseconds after it was worked out
 //	NOT_SERVING [ms]  NOT_SERVING, the same way; so is anything else
+//	SILENT            no answer at all: the check waits until the door
+//	                  gives it up, and the replica does not serve
 //	LAST ms           SERVING, worked out when asked, and the replica stops
-//	                  serving at that moment: it writes `NOT_SERVING ms` to
-//	                  the file before it waits ms milliseconds and sends the
-//	                  SERVING it worked out, as a driver whose lease ends just
-//	                  after it answered, with its answer slow to arrive
+//	                  serving at that moment: it writes `SILENT` to the file
+//	                  before it waits ms milliseconds and sends the SERVING
+//	                  it worked out, as a driver whose lease ends just after
+//	                  it answered, with its answer slow to arrive and none
+//	                  after it
 //
-// It writes each health check to <out>/health.jsonl: `ms`, when it was asked
-// and worked out its answer; `sent`, when it sent it; the service asked; the
-// answer; and `stopped` on the check whose answer was its last SERVING.
+// It reads the file once for each check, and works out from that one read
+// both what it answers and what it records. It writes each health check to
+// <out>/health.jsonl: `ms`, when it was asked and worked out its answer;
+// `sent`, when it sent it, or when the door gave up a check it did not
+// answer; the service asked; the answer, NONE for a check it did not
+// answer; `stopped` on the check whose answer was its last SERVING; and
+// `given_up` when the door had given the check up before the answer went.
 // While its answer is not SERVING it ends every access log stream it holds,
 // within a tenth of a second, as a driver that does not lead must.
 //
@@ -461,29 +468,47 @@ func (h *healthServer) state() (string, time.Duration) {
 	return fields[0], delay
 }
 
-// answer is the replica's health as its file says now. A replica told that
+// serving is the answer a word of the file stands for. A replica told that
 // its next SERVING is its last still serves until it works that one out.
-func (h *healthServer) answer() healthpb.HealthCheckResponse_ServingStatus {
-	if word, _ := h.state(); word == "SERVING" || word == "LAST" {
+func serving(word string) healthpb.HealthCheckResponse_ServingStatus {
+	if word == "SERVING" || word == "LAST" {
 		return healthpb.HealthCheckResponse_SERVING
 	}
 	return healthpb.HealthCheckResponse_NOT_SERVING
 }
 
-func (h *healthServer) Check(_ context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+// answer is the replica's health as its file says now.
+func (h *healthServer) answer() healthpb.HealthCheckResponse_ServingStatus {
+	word, _ := h.state()
+	return serving(word)
+}
+
+func (h *healthServer) Check(ctx context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
 	asked := time.Now().UnixMilli()
+	// One read of the file: the answer and the record both come from it.
 	word, delay := h.state()
-	answer := h.answer()
+	answer := serving(word)
 	if req.GetService() != h.service {
 		h.seen.write(map[string]any{"ms": asked, "sent": asked, "service": req.GetService(), "answer": "NOT_FOUND"})
 		return nil, grpcstatus.Errorf(codes.NotFound, "no service %q", req.GetService())
 	}
+	if word == "SILENT" {
+		// No answer: the door's timeout ends the check, and it resets the
+		// stream or closes the connection.
+		select {
+		case <-ctx.Done():
+		case <-time.After(30 * time.Second):
+		}
+		h.seen.write(map[string]any{"ms": asked, "sent": time.Now().UnixMilli(), "service": req.GetService(),
+			"answer": "NONE"})
+		return nil, grpcstatus.Error(codes.Unavailable, "this replica answers nothing")
+	}
 	stopped := word == "LAST"
 	if stopped {
-		// It stops serving now: every later check, and its access log
-		// streams, see NOT_SERVING, with the same wait.
+		// It stops serving now: every later check gets no answer, and its
+		// access log streams see that it does not serve.
 		next := filepath.Join(filepath.Dir(h.file), "."+filepath.Base(h.file)+".next")
-		if err := os.WriteFile(next, fmt.Appendf(nil, "NOT_SERVING %d\n", delay.Milliseconds()), 0o644); err != nil {
+		if err := os.WriteFile(next, []byte("SILENT\n"), 0o644); err != nil {
 			log.Print(err)
 		} else if err := os.Rename(next, h.file); err != nil {
 			log.Print(err)
@@ -491,7 +516,7 @@ func (h *healthServer) Check(_ context.Context, req *healthpb.HealthCheckRequest
 	}
 	time.Sleep(delay)
 	h.seen.write(map[string]any{"ms": asked, "sent": time.Now().UnixMilli(), "service": req.GetService(),
-		"answer": answer.String(), "stopped": stopped})
+		"answer": answer.String(), "stopped": stopped, "given_up": ctx.Err() != nil})
 	return &healthpb.HealthCheckResponse{Status: answer}, nil
 }
 
