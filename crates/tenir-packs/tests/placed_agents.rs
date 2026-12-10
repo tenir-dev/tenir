@@ -397,8 +397,9 @@ fn the_driver_s_deployment_is_what_design_19_9_says() {
         Some(true)
     );
     // The certificate from the servicedns signer, mounted as the door mounts
-    // its own, and Agent Substrate's token and trust bundle where the
-    // command's defaults look for them.
+    // its own, Agent Substrate's token and trust bundle, and the trust bundle
+    // of the door's client certificate, from the podidentity signer, where
+    // the command's defaults look for them.
     let volumes = serde_json::to_value(pod.volumes.as_ref().unwrap()).unwrap();
     let projected = |name: &str| {
         volumes
@@ -421,6 +422,16 @@ fn the_driver_s_deployment_is_what_design_19_9_says() {
         projected("servicedns-ca")["clusterTrustBundle"]["signerName"],
         "servicedns.podcert.ate.dev/identity"
     );
+    let door_ca = projected("podidentity-ca")["clusterTrustBundle"].clone();
+    assert_eq!(
+        door_ca["signerName"],
+        "podidentity.podcert.ate.dev/identity"
+    );
+    assert_eq!(
+        door_ca["labelSelector"]["matchLabels"]["podcert.ate.dev/canarying"],
+        "live"
+    );
+    assert_eq!(door_ca["path"], "trust-bundle.pem");
     let mounts: BTreeMap<_, _> = container
         .volume_mounts
         .as_ref()
@@ -431,6 +442,16 @@ fn the_driver_s_deployment_is_what_design_19_9_says() {
     assert_eq!(mounts["ateapi-token"], "/var/run/secrets/ateapi");
     assert_eq!(mounts["servicedns-ca"], "/run/servicedns-ca");
     assert_eq!(mounts["serving"], "/run/session-driver/serving");
+    assert_eq!(mounts["podidentity-ca"], "/run/podidentity-ca");
+    assert!(
+        container
+            .volume_mounts
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|m| m.read_only == Some(true)),
+        "every mount of the driver is read-only"
+    );
 }
 
 #[test]

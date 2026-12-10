@@ -829,13 +829,16 @@ mod tests {
             defaults.ca_file.parent().unwrap(),
             mount("servicedns-ca").as_path()
         );
-        // The door's port serves with the pod's servicedns certificate. The
-        // trust bundle of the door's own signer, podidentity, which
-        // `--door-ca-file` reads, is not mounted by the render yet: until it
-        // is, every handshake from the door fails.
+        // The door's port serves with the pod's servicedns certificate, and
+        // admits a client that the trust bundle of the door's own signer,
+        // podidentity, verifies.
         assert_eq!(
             defaults.serving_bundle.parent().unwrap(),
             mount("serving").as_path()
+        );
+        assert_eq!(
+            defaults.door_ca_file.parent().unwrap(),
+            mount("podidentity-ca").as_path()
         );
         let grpc = container["ports"]
             .as_array()

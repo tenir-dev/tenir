@@ -814,6 +814,30 @@ async fn a_replica_that_does_not_act_refuses_every_question() {
     assert_eq!((status, retry.as_deref()), (503, Some("2")));
 }
 
+/// S39 e: a replica that stops acting while a question waits on Substrate
+/// refuses it, and does not count it in flight.
+#[tokio::test]
+async fn a_replica_that_stops_acting_during_an_open_refuses_the_question() {
+    let r = rig().await;
+    r.fake.delay("CreateActor", Duration::from_millis(600));
+    let asking = tokio::spawn({
+        let mut client = AuthorizationClient::new(r.channel().await);
+        async move {
+            client
+                .check(serving("x", Claims::Pod(LISTED_POD), Some("late")))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    r.driver.leadership().stop();
+    let answer = asking.await.unwrap().unwrap().into_inner();
+    assert_eq!(target(&answer), None);
+    let (status, _, retry) = refusal(&answer);
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert_eq!(r.door.stats().allowed, 0);
+    assert_eq!(r.door.stats().in_flight, 0);
+}
+
 #[tokio::test]
 async fn the_health_check_says_serving_exactly_while_the_replica_serves() {
     let r = rig().await;

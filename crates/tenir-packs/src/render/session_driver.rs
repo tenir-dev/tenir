@@ -66,6 +66,12 @@ const CA_DIR: &str = "/run/servicedns-ca";
 const SERVING_DIR: &str = "/run/session-driver/serving";
 /// The signer of the certificates for the names of Services, as the door's.
 const SIGNER: &str = "servicedns.podcert.ate.dev/identity";
+/// Where the pod mounts the trust bundle of the door's client certificate:
+/// the default of the command's `--door-ca-file`.
+const DOOR_CA_DIR: &str = "/run/podidentity-ca";
+/// The signer of the door's client certificate, for its pod's identity
+/// (`packs/door/templates/door.yaml`, the door's `client` volume).
+const DOOR_SIGNER: &str = "podidentity.podcert.ate.dev/identity";
 
 /// What a team's driver needs from the platform.
 pub struct On<'a> {
@@ -294,6 +300,7 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
                                 { "name": "ateapi-token", "mountPath": TOKEN_DIR, "readOnly": true },
                                 { "name": "servicedns-ca", "mountPath": CA_DIR, "readOnly": true },
                                 { "name": "serving", "mountPath": SERVING_DIR, "readOnly": true },
+                                { "name": "podidentity-ca", "mountPath": DOOR_CA_DIR, "readOnly": true },
                             ],
                         }],
                         "volumes": [
@@ -318,6 +325,14 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
                                     "signerName": SIGNER,
                                     "keyType": "ECDSAP256",
                                     "credentialBundlePath": "credential-bundle.pem",
+                                } }] } },
+                            // What the door's client certificate is verified
+                            // against: the driver admits the door alone.
+                            { "name": "podidentity-ca", "projected": { "sources": [{
+                                "clusterTrustBundle": {
+                                    "signerName": DOOR_SIGNER,
+                                    "labelSelector": { "matchLabels": { "podcert.ate.dev/canarying": "live" } },
+                                    "path": "trust-bundle.pem",
                                 } }] } },
                         ],
                     },
