@@ -1256,7 +1256,10 @@ fn tls_cluster(name: &str, host: &str, port: u16, client: bool, http2: bool) -> 
 ///   reaches Envoy's workers at once: by default Envoy holds every change
 ///   that follows another within a second, so a new leader that answered
 ///   `SERVING` in the same round as the old one's `NOT_SERVING` waited a
-///   second longer (CI's job `door`, run 48444103819).
+///   second longer (CI's job `door`, run 48444103819). The job fails if the
+///   window comes back: the old leader is asked after its `NOT_SERVING`
+///   (run 48550230165), or callers are refused after the new one's
+///   `SERVING` (run 48551286843, the case "a handover").
 /// - The access log's stream stays open on the replica it began with, even
 ///   once that replica is unhealthy (run 48444103819): a replica that stops
 ///   leading ends its streams, and Envoy opens the next on the leader. A
