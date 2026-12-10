@@ -676,6 +676,44 @@ async fn an_object_the_record_does_not_explain_fails_and_is_named() {
     );
 }
 
+/// A ConfigMap that carries Tenir's label is not explained by it: a team's
+/// session driver serves the agent of any ConfigMap with its label, so only
+/// the generated tree explains one. A Job with the label, as a trial's, is.
+#[tokio::test]
+async fn a_config_map_with_tenir_s_label_is_explained_only_by_the_tree() {
+    let packs = Index::builtin().unwrap();
+    let record = built(&packs);
+    let labelled = BTreeMap::from([(
+        "app.kubernetes.io/managed-by".to_owned(),
+        "tenir".to_owned(),
+    )]);
+    let mut fake = Fake::healthy(&packs);
+    fake.extra.push((
+        "tenir-workers".into(),
+        LiveObject {
+            kind: "ConfigMap".into(),
+            name: "planted".into(),
+            owned: false,
+            labels: labelled.clone(),
+        },
+    ));
+    fake.extra.push((
+        "tenir-workers".into(),
+        LiveObject {
+            kind: "Job".into(),
+            name: "trial-growth-release-notes".into(),
+            owned: false,
+            labels: labelled,
+        },
+    ));
+    let found = checks(fake).unexplained(&record, &lab()).await;
+    assert_eq!(found.result, CheckResult::Failed);
+    assert_eq!(
+        found.evidence,
+        "not in the record: ConfigMap tenir-workers/planted"
+    );
+}
+
 #[tokio::test]
 async fn an_image_no_pack_pins_fails_the_versions_check() {
     let packs = Index::builtin().unwrap();

@@ -36,7 +36,7 @@ const DRAIN_SECONDS: u32 = 30;
 
 /// The door's identity for Agent Substrate's router: the account `door` in
 /// `tenir-door`. The router lists it once the record has an agent.
-const DOOR_IDENTITY: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
+pub const DOOR_IDENTITY: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
 
 /// Agent Substrate's parameters of its database's volume, which its
 /// installer makes once, on a new install: an upgrade keeps them as the
@@ -238,48 +238,72 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     let Some(charter) = record.charters.get(cluster) else {
         return Plan::default();
     };
-    // A placed agent stays as placed until retiring is built (design
-    // 19.13), whatever its file now says: it keeps its share of the pool,
-    // its team's atespace and the door, as an accepted one does.
-    let still_placed: Vec<&tenir_record::platform::PlacedAgent> = record
+    // The platform is planned for what is placed, not for what waits
+    // (design 19.13). While an agent is placed, its team's atespace, the
+    // door and its share of the worker pool stay, whether the agent is
+    // still accepted, whether the charter still allows agents, and whatever
+    // its workload file now asks: the pool counts the larger of the entry's
+    // allocation and the file's.
+    let placed_agents: &[tenir_record::platform::PlacedAgent] = record
         .platforms
         .get(cluster)
-        .map(|p| {
-            p.agents
-                .iter()
-                .filter(|a| {
-                    !record.workloads.get(&a.workload).is_some_and(|dir| {
-                        dir.workload.workload_type == WorkloadType::Agent
-                            && dir.workload.completeness(dir.scenarios.len())
-                                != Completeness::Declared
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        .map_or(&[], |p| p.agents.as_slice());
+    let more_than_declared = |dir: &tenir_record::snapshot::WorkloadDir| {
+        dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+    };
     let allocations: Vec<WorkloadAllocation> = record
         .workloads
-        .values()
-        .filter(|dir| dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared)
-        .filter_map(|dir| dir.workload.allocation.clone())
-        .chain(still_placed.iter().map(|a| a.allocation.clone()))
+        .iter()
+        .filter(|(workload, dir)| {
+            more_than_declared(dir) && !placed_agents.iter().any(|a| &a.workload == *workload)
+        })
+        .filter_map(|(_, dir)| dir.workload.allocation.clone())
+        .chain(placed_agents.iter().map(|a| {
+            let file = record
+                .workloads
+                .get(&a.workload)
+                .filter(|dir| more_than_declared(dir))
+                .and_then(|dir| dir.workload.allocation.as_ref());
+            larger(&a.allocation, file)
+        }))
         .collect();
     let may_run = |kind: WorkloadType| charter.may_run.iter().any(|m| m.kind == kind);
     let tasks = may_run(WorkloadType::Task)
-        && record.workloads.values().any(|dir| {
-            dir.workload.workload_type == WorkloadType::Task
-                && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
-        });
+        && record
+            .workloads
+            .values()
+            .any(|dir| dir.workload.workload_type == WorkloadType::Task && more_than_declared(dir));
     let mut agent_teams = if may_run(WorkloadType::Agent) {
         agent_teams(record)
     } else {
         BTreeSet::new()
     };
-    agent_teams.extend(still_placed.iter().map(|a| a.workload.team.to_string()));
+    agent_teams.extend(placed_agents.iter().map(|a| a.workload.team.to_string()));
     let agents = !agent_teams.is_empty();
     if !tasks && !agents {
+        // No workload is left, so the planner wants no Agent Substrate and
+        // would change none of its settings: its router would still list
+        // the door when the door's removal comes. A settings change takes
+        // the door off the router's list first, as when the last agent
+        // retires beside tasks (design 19.7): the router drops the door,
+        // then the door goes, then the worker pool and Agent Substrate.
+        // When that change cannot be planned, the door's removal waits, and
+        // the plan says why.
+        let settings: Vec<Settings> = record
+            .platforms
+            .get(cluster)
+            .filter(|p| had_agents(p))
+            .and_then(|p| door_leaves_the_router(record, packs, p))
+            .into_iter()
+            .collect();
         return Plan {
+            summary: settings.iter().flat_map(settings_words).collect(),
+            settings,
             components: removals(record, cluster, packs, tasks, agents),
+            blocked: router_keeps_the_door(record, cluster, packs, inputs)
+                .map(|why| format!("The door's removal waits: {why}"))
+                .into_iter()
+                .collect(),
             ..Plan::default()
         };
     }
@@ -1195,6 +1219,135 @@ fn agent_teams(record: &Snapshot) -> BTreeSet<String> {
         })
         .map(|(workload, _)| workload.team.to_string())
         .collect()
+}
+
+/// The larger of a placed agent's allocation and its file's, field by
+/// field: the pool is planned for the sessions the placed file allows and
+/// for those a new version would bring (design 19.13). Taken field by
+/// field, it can plan more room than either version needs, such as the
+/// one's sessions at the other's CPU, and never less.
+fn larger(placed: &WorkloadAllocation, file: Option<&WorkloadAllocation>) -> WorkloadAllocation {
+    let Some(file) = file else {
+        return placed.clone();
+    };
+    let pick = |a: &tenir_record::values::Quantity, b: &tenir_record::values::Quantity| {
+        if b.millis() > a.millis() {
+            b.clone()
+        } else {
+            a.clone()
+        }
+    };
+    WorkloadAllocation {
+        cpu: pick(&placed.cpu, &file.cpu),
+        memory: pick(&placed.memory, &file.memory),
+        at_once: placed.at_once.max(file.at_once),
+    }
+}
+
+/// Agent Substrate's settings change that takes the door off its router's
+/// list, on a platform that no workload needs any more: its other settings
+/// stay as they are, since Agent Substrate's removal follows. Nothing when
+/// the router's list does not hold the door, or when Agent Substrate is
+/// under change or at another version than this release's.
+fn door_leaves_the_router(
+    record: &Snapshot,
+    packs: &Index,
+    platform: &tenir_record::Platform,
+) -> Option<Settings> {
+    let found = platform
+        .component("agent-substrate")
+        .filter(|c| c.change.is_none())?;
+    let pack = packs.get(found.pack.as_str())?;
+    if found.version != pack.pin.version() {
+        return None;
+    }
+    let listed = entries(found.parameters.get("routerIdentities"));
+    if !listed.contains(DOOR_IDENTITY) {
+        return None;
+    }
+    let mut wanted = found.parameters.clone();
+    wanted.insert(
+        "routerIdentities".into(),
+        Parameter::Text(
+            listed
+                .iter()
+                .filter(|i| i.as_str() != DOOR_IDENTITY)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+    );
+    settings_of(
+        record,
+        packs,
+        pack,
+        found,
+        "No workload needs the door any more: the router drops it before the door's removal.",
+        &wanted,
+        Workloads {
+            tasks: false,
+            agents: false,
+        },
+    )
+}
+
+/// Why the door's removal cannot have the router drop the door now: Agent
+/// Substrate has a change under way, which comes first, or its router's
+/// list in the record holds the door and it is at another version than
+/// this release's. This release renders Agent Substrate's files only at the
+/// version it pins, and keeps another version's byte for byte, so it cannot
+/// change that version's settings (`tenir_packs::render`'s `waiting`).
+/// Nothing on a platform without the door, and nothing when the settings
+/// change that drops the door can be planned or has merged.
+pub fn router_keeps_the_door(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    inputs: &Inputs,
+) -> Option<String> {
+    let charter = record.charters.get(cluster)?;
+    let platform = record.platforms.get(cluster)?;
+    platform.component("door")?;
+    let found = platform.component("agent-substrate")?;
+    let pack = packs.get(found.pack.as_str())?;
+    if let Some(change) = &found.change {
+        let what = match change.phase {
+            Phase::Install => "install".to_owned(),
+            Phase::Remove => "removal".to_owned(),
+            Phase::Upgrade => match change.target.as_deref() {
+                Some(to) if to != found.version => format!("upgrade to {to}"),
+                _ => "settings change".to_owned(),
+            },
+        };
+        return Some(format!(
+            "{}'s {what} is under way, at its {} step, and comes first; the router's hour does not run until a settings change has taken the door off the router's list",
+            found.name, change.step
+        ));
+    }
+    if found.version == pack.pin.version()
+        || !entries(found.parameters.get("routerIdentities")).contains(DOOR_IDENTITY)
+    {
+        return None;
+    }
+    let pinned = pin_of(charter, pack.name.as_str(), inputs)
+        .map(|pin| {
+            let until = pin
+                .until
+                .as_ref()
+                .map(|u| format!(" until {}", u.as_str()))
+                .unwrap_or_default();
+            format!(
+                ", where the charter's pin at {}{until} holds it",
+                pin.version
+            )
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "{} is at {}{pinned}, and this release changes its settings only at {}, so the router's list in the record keeps the door; nothing of the door goes while the router lists it, and the router's hour does not run",
+        found.name,
+        found.version,
+        pack.pin.version()
+    ))
 }
 
 /// The Kubernetes principal of a SPIFFE identity of a service account, as

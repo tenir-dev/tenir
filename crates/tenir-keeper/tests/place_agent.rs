@@ -619,8 +619,10 @@ fn keeper(host: LocalHost) -> Keeper<LocalHost, GitDir> {
 }
 
 /// Ticks the keeper `n` times over `record`, with every other agent placed,
-/// and returns what its last views said of release-helper.
-async fn ticks(record: &Snapshot, n: usize) -> (TempDir, String) {
+/// and returns what its last views said of release-helper, and what the
+/// placing step itself said of it at the last tick: a tick that stopped
+/// before placing would have said nothing.
+async fn ticks(record: &Snapshot, n: usize) -> (TempDir, String, Option<String>) {
     let dir = TempDir::new().unwrap();
     let keeper = keeper(host(&dir, record));
     let mut because = String::new();
@@ -639,16 +641,25 @@ async fn ticks(record: &Snapshot, n: usize) -> (TempDir, String) {
             because.clone_from(&view.because);
         }
     }
-    (dir, because)
+    let said = keeper
+        .agents_said()
+        .get(&workload("growth/release-helper"))
+        .cloned();
+    (dir, because, said)
 }
 
 #[tokio::test]
 async fn over_several_ticks_a_changed_placed_agent_is_left_as_placed() {
     let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
     let record = edited(&all, |t| t.replace("cpu: 500m", "cpu: 750m"));
-    let (dir, because) = ticks(&record, 4).await;
+    let (dir, because, said) = ticks(&record, 4).await;
     assert_eq!(pulls(&dir), 0, "no pull request opened or closed");
     assert!(because.contains(NEW_VERSION_WAITS), "{because}");
+    assert_eq!(
+        said.as_deref(),
+        Some(NEW_VERSION_WAITS),
+        "the placing step said it"
+    );
 }
 
 #[tokio::test]
@@ -658,7 +669,476 @@ async fn over_several_ticks_a_placed_agent_no_longer_accepted_is_left_as_placed(
     files.retain(|path, _| !path.starts_with("workloads/growth/release-helper/"));
     let (record, errors) = Snapshot::from_files(files);
     assert!(errors.is_empty(), "{errors:#?}");
-    let (dir, because) = ticks(&record, 4).await;
+    let (dir, because, said) = ticks(&record, 4).await;
     assert_eq!(pulls(&dir), 0, "no pull request opened or closed");
     assert!(because.contains(REMOVAL_WAITS), "{because}");
+    assert_eq!(
+        said.as_deref(),
+        Some(REMOVAL_WAITS),
+        "the placing step said it"
+    );
+}
+
+/// `record` with its charter as `edit` makes it.
+fn with_charter(record: &Snapshot, edit: impl Fn(&str) -> String) -> Snapshot {
+    let path = "charter/lab.yaml";
+    let text = String::from_utf8(record.files[path].clone()).unwrap();
+    let changed = edit(&text);
+    assert_ne!(changed, text, "the edit changes the charter");
+    with(
+        record,
+        &Files::from([(path.to_owned(), Some(changed.into_bytes()))]),
+    )
+}
+
+/// The charter no longer lets agents run: tasks only.
+fn no_agents(charter: &str) -> String {
+    charter.replace(
+        "  - { type: agent, sandbox: gvisor }",
+        "  - { type: task, sandbox: gvisor }",
+    )
+}
+
+/// The platform is planned for what is placed (design 19.13): ops stop
+/// allowing agents while accepted agents are placed, and the plan takes
+/// nothing off, not the door, a team's atespace, nor the door's identity on
+/// the router's list.
+#[test]
+fn while_agents_are_placed_a_charter_without_agents_removes_nothing() {
+    let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let record = with_charter(&all, no_agents);
+    let planned = plan(&record, &lab(), &packs(), &inputs());
+    assert!(planned.is_empty(), "{planned:#?}");
+}
+
+/// The same with only release-helper placed: growth's atespace, the door
+/// and the router's identity stay for it, and growth's second agent is not
+/// placed, since the charter does not allow agents; its status says so.
+#[tokio::test]
+async fn a_second_agent_of_a_placed_team_is_not_placed_while_the_charter_does_not_allow_agents() {
+    let record = with_charter(&fixture(), no_agents);
+    let planned = plan(&record, &lab(), &packs(), &inputs());
+    assert!(
+        !planned
+            .components
+            .iter()
+            .any(|p| p.phase == tenir_record::platform::Phase::Remove),
+        "{planned:#?}"
+    );
+    for settings in &planned.settings {
+        for change in &settings.changes {
+            let after = format!("{:?}", change.to);
+            match change.parameter.as_str() {
+                "routerIdentities" => panic!("the router's list changes: {change:?}"),
+                "agentTeams" => assert!(after.contains("growth"), "{change:?}"),
+                _ => {}
+            }
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let (status, said) = next_said(&host, &record).await;
+    assert!(
+        matches!(&status, Some(Status::Materialising { .. })),
+        "{status:?}"
+    );
+    for agent in ["growth/notes", "claims/intake"] {
+        let why = &said[&workload(agent)];
+        assert!(
+            why.contains("the charter does not allow agents"),
+            "{agent}: {why}"
+        );
+    }
+    assert_eq!(pulls(&dir), 0);
+}
+
+/// The worker pool is sized for what is placed: an owner who lowers a
+/// placed agent's `atOnce` from 10 to 2 does not shrink the pool under the
+/// sessions the placed file still allows, and one who raises it gets room
+/// planned before the new version is placed.
+#[test]
+fn the_worker_pool_is_sized_for_the_larger_of_the_placed_entry_and_the_file() {
+    let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let lowered = edited(&all, |t| t.replace("atOnce: 10", "atOnce: 2"));
+    let planned = plan(&lowered, &lab(), &packs(), &inputs());
+    assert!(planned.is_empty(), "{planned:#?}");
+    let raised = edited(&all, |t| t.replace("atOnce: 10", "atOnce: 14"));
+    let planned = plan(&raised, &lab(), &packs(), &inputs());
+    let pool = planned
+        .settings
+        .iter()
+        .find(|s| s.component.pack.as_str() == "worker-pool")
+        .unwrap_or_else(|| panic!("the pool grows: {planned:#?}"));
+    let size = pool.changes.iter().find(|c| c.parameter == "size").unwrap();
+    let number = |p: &Option<tenir_record::platform::Parameter>| match p {
+        Some(tenir_record::platform::Parameter::Number(n)) => *n,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(number(&size.to) - number(&size.from), 4, "{size:?}");
+}
+
+/// The pool takes the larger CPU and the larger memory of a placed entry
+/// and its file too, each field by itself. release-helper is placed asking
+/// more CPU, or more memory, than any other run, the draft's included, so
+/// its entry sizes every worker; its owner then lowers that field in the
+/// file, and the plan stays empty: the workers keep the room the placed
+/// version runs in.
+#[test]
+fn the_worker_pool_keeps_the_placed_entry_s_larger_cpu_and_memory() {
+    let worker = |record: &Snapshot, parameter: &str| {
+        record.platforms[&lab()]
+            .component("tenir-workers")
+            .unwrap()
+            .parameters[parameter]
+            .clone()
+    };
+    for (parameter, asked, larger) in [
+        ("workerCpu", "cpu: 500m", "cpu: \"3\""),
+        ("workerMemory", "memory: 1Gi", "memory: 6Gi"),
+    ] {
+        let asking = edited(&fixture(), |t| t.replace(asked, larger));
+        let placed = with(&asking, &build(&asking, &["growth/release-helper"]));
+        assert_ne!(
+            worker(&placed, parameter),
+            worker(&fixture(), parameter),
+            "the placed entry sizes the workers' {parameter}"
+        );
+        let planned = plan(&placed, &lab(), &packs(), &inputs());
+        assert!(planned.is_empty(), "{parameter}: {planned:#?}");
+        let lowered = edited(&placed, |t| t.replace(larger, asked));
+        let planned = plan(&lowered, &lab(), &packs(), &inputs());
+        assert!(planned.is_empty(), "{parameter} lowered: {planned:#?}");
+    }
+}
+
+/// A trial runner that cannot wrap a task's image.
+struct TaskWrapsFail;
+
+impl Trials for TaskWrapsFail {
+    fn wrap<'a>(
+        &'a self,
+        _key: &'a str,
+        _image: &'a str,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Wrap> + Send + 'a>> {
+        Box::pin(async { Wrap::Failed("its image cannot be wrapped: no such manifest".into()) })
+    }
+
+    fn clean_wrap<'a>(&'a self, _key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    fn advance<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Progress> + Send + 'a>> {
+        Box::pin(async { Progress::Running })
+    }
+
+    fn clean<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+/// A placed agent whose owner changed it waits, and says so in its own
+/// status; a task whose image cannot be wrapped is still the keeper's
+/// answer.
+#[tokio::test]
+async fn a_waiting_placed_agent_does_not_hide_a_task_s_failure() {
+    let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let changed = edited(&all, |t| t.replace("cpu: 500m", "cpu: 750m"));
+    let mut files = Files::new();
+    files.insert(
+        "workloads/growth/triage/workload.yaml".into(),
+        Some(
+            b"kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/triage@sha256:3333333333333333333333333333333333333333333333333333333333333333
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+            .to_vec(),
+        ),
+    );
+    let record = with_charter(&with(&changed, &files), |c| {
+        c.replace(
+            "  - { type: agent, sandbox: gvisor }",
+            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+        )
+    });
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let packs = packs();
+    let planned = plan(&record, &lab(), &packs, &inputs());
+    let pending = pending(&record, &lab(), &planned);
+    let mut said = BTreeMap::new();
+    let status = materialise(
+        &host,
+        &TaskWrapsFail,
+        &record,
+        &lab(),
+        &record.platforms[&lab()],
+        &packs,
+        "tenir/",
+        &Closed::default(),
+        &pending,
+        &mut said,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&status, Some(Status::Materialising { workload, why })
+            if workload == "growth/triage" && why.contains("cannot be wrapped")),
+        "{status:?}"
+    );
+    assert_eq!(
+        said.get(&workload("growth/release-helper"))
+            .map(String::as_str),
+        Some(NEW_VERSION_WAITS)
+    );
+}
+
+/// An agent already placed whose entry no longer renders, as a stricter
+/// release could make it: the failure names that agent, the others wait
+/// for it without taking its error as theirs, and nothing opens.
+#[tokio::test]
+async fn a_placed_entry_that_no_longer_renders_is_that_agent_s_failure_alone() {
+    let record = fixture();
+    let path = "platform/lab/platform.yaml";
+    let text = String::from_utf8(record.files[path].clone()).unwrap();
+    let broken = text.replace("model: growth-openai", "model: growth-nowhere");
+    assert_ne!(broken, text);
+    let record = with(
+        &record,
+        &Files::from([(path.to_owned(), Some(broken.into_bytes()))]),
+    );
+    let error =
+        tenir_keeper::execute::platform_files(&record, &lab(), &packs(), &record.platforms[&lab()])
+            .unwrap_err();
+    assert!(
+        error.starts_with("the placed agent growth/release-helper no longer renders")
+            && error.contains("growth-nowhere"),
+        "{error}"
+    );
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let (status, said) = next_said(&host, &record).await;
+    assert!(
+        matches!(&status, Some(Status::Materialising { workload, why })
+            if workload == "growth/release-helper" && why.contains("growth-nowhere")),
+        "{status:?}"
+    );
+    let own = &said[&workload("growth/release-helper")];
+    assert!(own.contains("growth-nowhere"), "{own}");
+    for agent in ["claims/intake", "growth/notes"] {
+        let why = &said[&workload(agent)];
+        assert!(
+            why.contains("waits until the placed agent growth/release-helper renders again")
+                && !why.contains("growth-nowhere"),
+            "{agent}: {why}"
+        );
+    }
+    assert_eq!(pulls(&dir), 0);
+}
+
+/// A placed entry that no longer renders, found while an agent is tried,
+/// does not take the place of a failure recorded earlier in the same pass:
+/// a task before it in the record's order that cannot be wrapped is still
+/// the keeper's answer, and the broken agent still says its own error.
+#[tokio::test]
+async fn a_placed_entry_that_no_longer_renders_does_not_hide_an_earlier_task_s_failure() {
+    // `claims/billing`, a task, comes before every agent still to place,
+    // on a platform built for it and release-helper, AX included.
+    let record = with_charter(&fixture(), |c| {
+        c.replace(
+            "  - { type: agent, sandbox: gvisor }",
+            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+        )
+    });
+    let task = Files::from([(
+        "workloads/claims/billing/workload.yaml".to_owned(),
+        Some(
+            b"kind: Workload
+version: v1alpha1
+type: task
+team: claims
+image: ghcr.io/acme/billing@sha256:4444444444444444444444444444444444444444444444444444444444444444
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+            .to_vec(),
+        ),
+    )]);
+    let record = with(&record, &task);
+    let record = with(&record, &build(&record, &["growth/release-helper"]));
+    let path = "platform/lab/platform.yaml";
+    let text = String::from_utf8(record.files[path].clone()).unwrap();
+    let broken = text.replace("model: growth-openai", "model: growth-nowhere");
+    assert_ne!(broken, text);
+    let record = with(
+        &record,
+        &Files::from([(path.to_owned(), Some(broken.into_bytes()))]),
+    );
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let packs = packs();
+    let planned = plan(&record, &lab(), &packs, &inputs());
+    let pending = pending(&record, &lab(), &planned);
+    let mut said = BTreeMap::new();
+    let status = materialise(
+        &host,
+        &TaskWrapsFail,
+        &record,
+        &lab(),
+        &record.platforms[&lab()],
+        &packs,
+        "tenir/",
+        &Closed::default(),
+        &pending,
+        &mut said,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&status, Some(Status::Materialising { workload, why })
+            if workload == "claims/billing" && why.contains("cannot be wrapped")),
+        "{status:?}"
+    );
+    let own = &said[&workload("growth/release-helper")];
+    assert!(own.contains("growth-nowhere"), "{own}");
+    let intake = &said[&workload("claims/intake")];
+    assert!(
+        intake.contains("waits until the placed agent growth/release-helper renders again"),
+        "{intake}"
+    );
+    assert_eq!(pulls(&dir), 0);
+}
+
+/// The fixture with a task beside its agents, the charter allowing both,
+/// built with release-helper placed: AX is installed, and the router lists
+/// AX's server and the door.
+fn a_task_beside_a_placed_agent() -> Snapshot {
+    let record = with_charter(&fixture(), |c| {
+        c.replace(
+            "  - { type: agent, sandbox: gvisor }",
+            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+        )
+    });
+    let task = Files::from([(
+        "workloads/growth/triage/workload.yaml".to_owned(),
+        Some(
+            b"kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/triage@sha256:3333333333333333333333333333333333333333333333333333333333333333
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+            .to_vec(),
+        ),
+    )]);
+    let record = with(&record, &task);
+    with(&record, &build(&record, &["growth/release-helper"]))
+}
+
+const AX_IDENTITY: &str = "spiffe://cluster.local/ns/ax-system/sa/ax-server";
+const DOOR_IDENTITY: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
+
+fn router_list(record: &Snapshot) -> String {
+    match record.platforms[&lab()]
+        .component("agent-substrate")
+        .unwrap()
+        .parameters
+        .get("routerIdentities")
+    {
+        Some(tenir_record::platform::Parameter::Text(t)) => t.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A placed agent beside tasks, once the charter no longer allows agents:
+/// the router's list keeps AX's identity and the door's, and nothing is
+/// removed.
+#[test]
+fn a_placed_agent_beside_tasks_keeps_ax_and_the_door_on_the_router_s_list() {
+    let record = a_task_beside_a_placed_agent();
+    let list = router_list(&record);
+    assert!(
+        list.contains(AX_IDENTITY) && list.contains(DOOR_IDENTITY),
+        "{list}"
+    );
+    let planned = plan(&record, &lab(), &packs(), &inputs());
+    assert!(planned.is_empty(), "{planned:#?}");
+    let tasks_only = with_charter(&record, |c| {
+        c.replace("  - { type: agent, sandbox: gvisor }\n", "")
+    });
+    let planned = plan(&tasks_only, &lab(), &packs(), &inputs());
+    assert!(
+        !planned
+            .components
+            .iter()
+            .any(|p| p.phase == tenir_record::platform::Phase::Remove),
+        "{planned:#?}"
+    );
+    for settings in &planned.settings {
+        assert!(
+            !settings
+                .changes
+                .iter()
+                .any(|c| c.parameter == "routerIdentities"),
+            "the router's list changes: {settings:#?}"
+        );
+    }
+}
+
+/// The last task retires while an agent is placed: AX goes, and AX's
+/// server leaves the router's list; the door, growth's atespace, the
+/// worker pool and Agent Substrate stay.
+#[test]
+fn the_last_task_retires_while_an_agent_is_placed() {
+    let record = a_task_beside_a_placed_agent();
+    let retired = with(
+        &record,
+        &Files::from([("workloads/growth/triage/workload.yaml".to_owned(), None)]),
+    );
+    let planned = plan(&retired, &lab(), &packs(), &inputs());
+    let changed: Vec<(String, tenir_record::platform::Phase)> = planned
+        .components
+        .iter()
+        .map(|p| (p.component.name.to_string(), p.phase))
+        .collect();
+    assert_eq!(
+        changed,
+        [("ax".to_owned(), tenir_record::platform::Phase::Remove)],
+        "{planned:#?}"
+    );
+    let substrate = planned
+        .settings
+        .iter()
+        .find(|s| s.component.name.as_str() == "agent-substrate")
+        .unwrap_or_else(|| panic!("AX leaves the router's list: {planned:#?}"));
+    let list = match substrate.component.parameters.get("routerIdentities") {
+        Some(tenir_record::platform::Parameter::Text(t)) => t.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        list.contains(DOOR_IDENTITY) && !list.contains(AX_IDENTITY),
+        "{list}"
+    );
+    assert!(
+        !substrate
+            .changes
+            .iter()
+            .any(|c| c.parameter == "agentTeams"),
+        "growth's atespace stays: {substrate:#?}"
+    );
 }

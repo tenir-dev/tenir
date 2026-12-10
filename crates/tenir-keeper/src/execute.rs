@@ -123,12 +123,61 @@ pub fn files(
             Some(yaml(decision).into_bytes()),
         );
     }
-    rendered(record, &next, cluster, packs, files)
+    rendered(record, &next, cluster, packs, files).map_err(|why| {
+        match unrendered_agent(record, cluster, packs, &t.platform) {
+            Some(agent) => format!(
+                "the placed agent {agent} no longer renders, and every change of the platform waits until its entry is mended: {why}"
+            ),
+            None => why,
+        }
+    })
 }
 
 /// The files of a change that brings only a new platform file, such as a
 /// workload placed on the platform, against the record at the head.
+///
+/// When it does not render because of an agent already placed, whose entry
+/// no longer renders, the error names that agent (design 19.13).
 pub fn platform_files(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    platform: &Platform,
+) -> Result<Files, String> {
+    files_of(record, cluster, packs, platform).map_err(|why| {
+        match unrendered_agent(record, cluster, packs, platform) {
+            Some(agent) => format!(
+                "the placed agent {agent} no longer renders, and every change of the platform waits until its entry is mended: {why}"
+            ),
+            None => why,
+        }
+    })
+}
+
+/// The agent placed on `record`'s platform, and still on `platform`,
+/// without which `platform` renders: the one whose entry no longer renders.
+/// Nothing when `platform` renders, or when no such agent alone explains
+/// why it does not.
+pub fn unrendered_agent(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    platform: &Platform,
+) -> Option<tenir_record::values::WorkloadRef> {
+    let placed = record.platforms.get(cluster)?;
+    platform
+        .agents
+        .iter()
+        .filter(|a| placed.agents.iter().any(|p| p.workload == a.workload))
+        .find(|a| {
+            let mut without = platform.clone();
+            without.agents.retain(|b| b.workload != a.workload);
+            files_of(record, cluster, packs, &without).is_ok()
+        })
+        .map(|a| a.workload.clone())
+}
+
+fn files_of(
     record: &Snapshot,
     cluster: &Name,
     packs: &Index,

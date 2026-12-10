@@ -121,6 +121,11 @@ impl GitHub {
         &self.config
     }
 
+    /// The working copy's folder, as the last fetch left it.
+    pub fn workdir_path(&self) -> &std::path::Path {
+        &self.config.workdir
+    }
+
     /// The working copy, fetched from GitHub now, for reading the record.
     pub async fn fetched(&self) -> Result<PathBuf, Error> {
         let work = self.workdir().await?;
