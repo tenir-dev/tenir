@@ -98,6 +98,13 @@ pub trait Lease: Send + Sync + 'static {
     /// by reading again ([`conflict`]).
     fn take(&self) -> impl Future<Output = Result<Taken, Error>> + Send;
 
+    /// Reads the lease and writes nothing: who holds it, when another holder
+    /// does and its lease is judged fresh as [`Lease::take`] would judge it;
+    /// `None` when a take would write (nobody holds it, its holder stopped
+    /// renewing it, or it is this holder's). For a replica that may look but
+    /// not take ([`Leadership::taking_only_while`]).
+    fn look(&self) -> impl Future<Output = Result<Option<String>, Error>> + Send;
+
     /// Gives the lease back, if this holder has it.
     fn release(&self) -> impl Future<Output = Result<(), Error>> + Send;
 }
@@ -268,6 +275,15 @@ impl Lease for KubeLease {
         }
     }
 
+    async fn look(&self) -> Result<Option<String>, Error> {
+        Ok(self
+            .writer
+            .look_at_lease_judged(&self.config, |seen| {
+                self.watch.fresh(&seen.version, seen.duration)
+            })
+            .await?)
+    }
+
     /// A hand-back that meets a renewal of this replica's still on its way
     /// reads again and tries once more, and is an error while the lease is
     /// still this replica's ([`Writer::hand_back_lease`]).
@@ -305,6 +321,9 @@ pub struct Leadership<L> {
     /// Whether a look at the lease has answered once: this replica holds it,
     /// or another does. What makes the pod ready (design 19.9).
     answered_once: AtomicBool,
+    /// Whether this replica may take the lease now, when it does not act:
+    /// else it only looks ([`Leadership::taking_only_while`]).
+    may_take: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -342,7 +361,25 @@ impl<L: Lease> Leadership<L> {
             until: watch::channel(None).0,
             looks: watch::channel(0).0,
             answered_once: AtomicBool::new(false),
+            may_take: Box::new(|| true),
         }
+    }
+
+    /// The same, for a replica that may take the lease only while `may_take`
+    /// says so (design 19.9: a replica whose port for the door cannot serve
+    /// does not lead). While it says no, and this replica does not act, each
+    /// renewal is a look ([`Lease::look`]): it reads the lease and writes
+    /// nothing, so a look that answers still makes the replica ready, and a
+    /// replica that reads a free lease does not take it. A replica that
+    /// acts renews whatever `may_take` says: this does not make a leader
+    /// give the lease up.
+    #[must_use]
+    pub fn taking_only_while(
+        mut self,
+        may_take: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.may_take = Box::new(may_take);
+        self
     }
 
     /// The same, with `wall` for this replica's wall clock: for the tests
@@ -381,8 +418,22 @@ impl<L: Lease> Leadership<L> {
         }
         let sent = Instant::now();
         let sent_wall = (self.wall)();
-        let taken = self.lease.take().await?;
+        let taken = self.take_or_look().await?;
         Ok(self.answer(sent, sent_wall, taken))
+    }
+
+    /// A take, or only a look while this replica does not act and may not
+    /// take ([`Leadership::taking_only_while`]). A look's answer is as a
+    /// take's that found the lease another's: this replica does not act, and
+    /// the holder is empty when nobody holds it.
+    async fn take_or_look(&self) -> Result<Taken, Error> {
+        if self.acting() || (self.may_take)() {
+            return self.lease.take().await;
+        }
+        let holder = self.lease.look().await?;
+        Ok(Taken::ByOther {
+            holder: holder.unwrap_or_default(),
+        })
     }
 
     /// What a renewal sent at `sent` found. Only an answer from the renewal
@@ -420,7 +471,7 @@ impl<L: Lease> Leadership<L> {
                 Role::Leading
             }
             Taken::ByOther { holder } => {
-                state.holder = Some(holder.clone());
+                state.holder = Some(holder.clone()).filter(|h| !h.is_empty());
                 self.until.send_replace(None);
                 Role::Standby { holder }
             }
@@ -577,7 +628,7 @@ impl<L: Lease> Leadership<L> {
     async fn attempt(&self, sent: Instant) -> Attempt {
         let sent_wall = (self.wall)();
         let life = self.timing.duration.saturating_sub(self.timing.margin);
-        let answer = tokio::time::timeout_at(sent + life, self.lease.take())
+        let answer = tokio::time::timeout_at(sent + life, self.take_or_look())
             .await
             .ok();
         (sent, sent_wall, answer)
@@ -913,6 +964,13 @@ pub mod memory {
             }
         }
 
+        async fn look(&self) -> Result<Option<String>, Error> {
+            match self.read()? {
+                Read::Other(holder) => Ok(Some(holder)),
+                Read::Write(_) => Ok(None),
+            }
+        }
+
         async fn release(&self) -> Result<(), Error> {
             self.check()?;
             let mut held = self.store.0.held.lock().expect("the lease");
@@ -1235,6 +1293,9 @@ pub(crate) mod tests {
                 sleep(secs(6)).await;
                 taken
             }
+            async fn look(&self) -> Result<Option<String>, Error> {
+                self.0.look().await
+            }
             async fn release(&self) -> Result<(), Error> {
                 self.0.release().await
             }
@@ -1365,6 +1426,167 @@ pub(crate) mod tests {
         running_b.await.unwrap();
     }
 
+    /// Design 19.9, S41 a: a replica that may not take the lease (its port
+    /// for the door cannot serve) races another for a free lease and never
+    /// holds it: it looks, writes nothing, and is ready all the same; the
+    /// other takes it. A lease handed back stays free while it may not
+    /// take; once it may, it takes a free lease at its next look.
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_that_may_not_take_looks_and_never_holds_the_lease() {
+        let lease = Memory::new();
+        let timing = Timing::default();
+        let may = Arc::new(AtomicBool::new(false));
+        let a = Arc::new(
+            Leadership::new(lease.holder("driver-a", timing.duration), timing).taking_only_while({
+                let may = may.clone();
+                move || may.load(Ordering::SeqCst)
+            }),
+        );
+        let b = Arc::new(Leadership::new(
+            lease.holder("driver-b", timing.duration),
+            timing,
+        ));
+        // Alone, it reads the free lease and does not take it.
+        assert_eq!(
+            a.renew().await.unwrap(),
+            Role::Standby {
+                holder: String::new()
+            }
+        );
+        assert_eq!(lease.version(), None, "a look writes nothing");
+        assert!(!a.acting() && a.ready(), "it looked, with an answer");
+        assert!(matches!(
+            a.require(),
+            Err(Error::NotLeader { holder: None })
+        ));
+        let (stop_a, stopped_a) = tokio::sync::oneshot::channel::<()>();
+        let (stop_b, stopped_b) = tokio::sync::oneshot::channel::<()>();
+        let run = |l: Arc<Leadership<memory::MemoryLease>>,
+                   stopped: tokio::sync::oneshot::Receiver<()>| {
+            tokio::spawn(async move {
+                l.run(
+                    async {
+                        let _ = stopped.await;
+                    },
+                    |e| panic!("the lease: {e}"),
+                )
+                .await;
+            })
+        };
+        // Both race for the free lease; A looks first.
+        let running_a = run(a.clone(), stopped_a);
+        let running_b = run(b.clone(), stopped_b);
+        a.first_look().await;
+        b.first_look().await;
+        for _ in 0..30 {
+            advance(secs(1)).await;
+            assert!(!a.acting(), "A never acts");
+            assert!(a.ready(), "A is ready by its looks");
+        }
+        assert!(b.acting());
+        assert_eq!(lease.holder_now().as_deref(), Some("driver-b"));
+        // B hands it back: A still may not take, and the lease stays free.
+        stop_b.send(()).unwrap();
+        running_b.await.unwrap();
+        for _ in 0..30 {
+            advance(secs(1)).await;
+            assert!(!a.acting());
+        }
+        assert_eq!(lease.holder_now(), None);
+        // Its files become usable: it takes the free lease at its next look.
+        may.store(true, Ordering::SeqCst);
+        let may_from = Instant::now();
+        while !a.acting() {
+            advance(Duration::from_millis(100)).await;
+        }
+        assert!(may_from.elapsed() < secs(2), "{:?}", may_from.elapsed());
+        assert_eq!(lease.holder_now().as_deref(), Some("driver-a"));
+        stop_a.send(()).unwrap();
+        running_a.await.unwrap();
+    }
+
+    /// Design 19.9: the condition only keeps a replica from taking the
+    /// lease. A leader for which it turns false goes on renewing and acting.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_that_may_no_longer_take_keeps_the_lease() {
+        let lease = Memory::new();
+        let timing = Timing::default();
+        let may = Arc::new(AtomicBool::new(true));
+        let a = Leadership::new(lease.holder("driver-a", timing.duration), timing)
+            .taking_only_while({
+                let may = may.clone();
+                move || may.load(Ordering::SeqCst)
+            });
+        let b = Leadership::new(lease.holder("driver-b", timing.duration), timing);
+        assert_eq!(a.renew().await.unwrap(), Role::Leading);
+        may.store(false, Ordering::SeqCst);
+        for _ in 0..30 {
+            advance(secs(5)).await;
+            assert_eq!(a.renew().await.unwrap(), Role::Leading);
+            assert!(matches!(b.renew().await.unwrap(), Role::Standby { .. }));
+            assert!(a.acting() && !b.acting());
+        }
+        assert_eq!(lease.holder_now().as_deref(), Some("driver-a"));
+    }
+
+    /// A look at the Kubernetes lease reads it and writes nothing: another
+    /// holder's fresh lease is named, and a free one, or none at all, is
+    /// `None`.
+    #[tokio::test]
+    async fn a_look_at_the_kubernetes_lease_writes_nothing() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const AT: &str =
+            "/apis/coordination.k8s.io/v1/namespaces/tenir-runs-growth/leases/tenir-session-driver";
+        let lease = |holder: &str| {
+            json!({
+                "apiVersion": "coordination.k8s.io/v1", "kind": "Lease",
+                "metadata": { "name": "tenir-session-driver", "namespace": "tenir-runs-growth",
+                    "resourceVersion": "7" },
+                "spec": { "holderIdentity": holder, "leaseDurationSeconds": 15,
+                    "renewTime": "2026-12-06T00:00:00.000000Z", "leaseTransitions": 0 },
+            })
+        };
+        let server = MockServer::start().await;
+        let b = KubeLease::new(
+            mock_writer(&server).await,
+            "tenir-runs-growth",
+            "tenir-session-driver",
+            "driver-b",
+            Timing::default(),
+        );
+        for (served, looked) in [
+            (Some("driver-a"), Some("driver-a")),
+            (Some(""), None),
+            (None, None),
+        ] {
+            server.reset().await;
+            let get = Mock::given(method("GET")).and(path(AT));
+            match served {
+                Some(holder) => {
+                    get.respond_with(ResponseTemplate::new(200).set_body_json(lease(holder)))
+                }
+                None => get.respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                    "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                    "reason": "NotFound", "code": 404, "message": "not found",
+                }))),
+            }
+            .mount(&server)
+            .await;
+            for write in ["PUT", "POST", "PATCH", "DELETE"] {
+                Mock::given(method(write))
+                    .respond_with(ResponseTemplate::new(500))
+                    .expect(0)
+                    .mount(&server)
+                    .await;
+            }
+            assert_eq!(b.look().await.unwrap().as_deref(), looked, "{served:?}");
+            server.verify().await;
+        }
+    }
+
     /// S12: a stop is seen at once, between renewals and in the middle of
     /// one that hangs: the replica stops acting in the same instant. Then
     /// the hand-back is bounded by `renew_every`, and what it could not do is
@@ -1382,6 +1604,9 @@ pub(crate) mod tests {
                     std::future::pending::<()>().await;
                 }
                 self.0.take().await
+            }
+            async fn look(&self) -> Result<Option<String>, Error> {
+                self.0.look().await
             }
             async fn release(&self) -> Result<(), Error> {
                 std::future::pending::<()>().await;
@@ -1528,6 +1753,10 @@ pub(crate) mod tests {
                 Step::SlowWrite(after) => self.inner.take_with_write_after(after).await,
                 Step::Conflict => self.inner.take_meeting_own_write().await,
             }
+        }
+
+        async fn look(&self) -> Result<Option<String>, Error> {
+            self.inner.look().await
         }
 
         async fn release(&self) -> Result<(), Error> {
@@ -2148,6 +2377,10 @@ pub(crate) mod tests {
             tokio::spawn(async move { lease.take_with_write_after(after).await })
                 .await
                 .expect("the take's task")
+        }
+
+        async fn look(&self) -> Result<Option<String>, Error> {
+            self.store.holder(&self.holder, self.duration).look().await
         }
 
         async fn release(&self) -> Result<(), Error> {
