@@ -1346,7 +1346,7 @@ else
   [[ "${first_target}" == '"growth/release-helper--'* ]] || fail "real driver: the target ${first_target} is not one of release-helper's sessions"
   [[ "${first_target}" == "${again_target}" ]] || fail "real driver: one session reached two actors"
   wait_state '.create_actor == 1' 2 || fail "real driver: $(real_state '.create_actor') actors created for one session"
-  [[ "$(real_state '.from_memory')" -ge 1 ]] || fail "real driver: the second request was not answered from memory"
+  wait_state '.from_memory >= 1' 2 || fail "real driver: the second request was not answered from memory"
 
   echo "-- real driver: a second listed caller with the same session name gets its own actor"
   expect 200 "real driver: nightly-triage's run, session one" -H "Authorization: Bearer ${listed_actor}" \
